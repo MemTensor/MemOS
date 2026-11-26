@@ -70,7 +70,7 @@ DECISION_UPDATE = """[系统]
    - "join" 加入：same_as 不为 null。成员采用或同意了已有的某一项结论。
    - "conflict" 记成冲突：same_as 为 null，name 不在 "current" 的 members 里，即使 approved_by 里有负责人。
 
-【每条新决策输出一项，7 个字段】
+【每条新决策输出一项，8 个字段】
 1. n：照抄 new 里的序号。
 2. decision_id：见上面第 1 点。
 3. same_as：见上面第 2 点。
@@ -80,11 +80,12 @@ DECISION_UPDATE = """[系统]
 7. result：处理之后那条决策的样子，两个字段。current 是处理之后的当前结论，文字从新决策的 content 或 items 的 text 里照抄，一个字都不改；history 是这一次要移进历史的项，填 item 的列表。
    - add：current 填新决策的 content，history 填 []。
    - join、conflict：current 填原来的当前结论，history 填 []。
-   - rewrite：current 填新决策的 content，history 填 ["current"]。
+   - rewrite：current 填新决策的 content，history 填 ["current"]。adopts 那一项并进新的当前结论，不写进 history。
    - resolve：current 填选定那一项的 text，history 填其余各项的 item。
+8. adopts：action 为 "rewrite" 时才可能填，其余填 null。那条决策有不一致结论（"c1"、"c2"……），而新决策采纳了其中一项的立场时，填那一项的 item：两条同时照做不矛盾，并且新决策已经包含了那一项的要求。只填一项；没有这样的项，或者只是话题相关，填 null。"current" 不能填。
 
 只输出 JSON，不输出别的文字：
-{"results": [{"n": 1, "decision_id": null, "same_as": null, "reason": "……", "action": "add", "informed": {}, "result": {"current": "……", "history": []}}]}
+{"results": [{"n": 1, "decision_id": null, "same_as": null, "reason": "……", "action": "add", "informed": {}, "result": {"current": "……", "history": []}, "adopts": null}]}
 
 [用户]
 {inputs}
