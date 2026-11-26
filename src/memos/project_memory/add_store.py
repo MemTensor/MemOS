@@ -115,6 +115,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "extract_status": extraction.get("status"),
         "anchors": extraction.get("anchors") or [],
         "anchor_keys": extraction.get("anchor_keys") or [],
+        "draft_notes": extraction.get("draft_notes") or [],
         "boundary": kept.get("boundary"),
         "commit_key": receipt.get("commit_key"),
         "result": {**receipt, "topic_ids": list(row["topic_ids"] or [])},

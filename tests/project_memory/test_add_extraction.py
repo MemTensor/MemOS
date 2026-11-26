@@ -97,7 +97,7 @@ def test_invalid_model_result_does_not_turn_into_a_skip():
         extract_episode(writer, {"id": "episode"}, [row("msg", "user", "更新项目版本")])
 
 
-def test_draft_rejects_numeric_value_missing_from_the_witness():
+def test_unwitnessed_value_falls_back_to_the_source_words():
     writer = Writer(
         {
             "episode_summary": "调整池容量",
@@ -114,9 +114,14 @@ def test_draft_rejects_numeric_value_missing_from_the_witness():
     result = extract_episode(
         writer, {"id": "episode"}, [row("one", "user", "确认限制为 32 个连接")]
     )
-    assert result["drafts"] == []
-    assert result["extract_status"] == "skipped"
-    assert result["dropped_drafts"] == 1
+    # The invented 64 is never stored; the member's own conclusion is.
+    (draft,) = result["drafts"]
+    assert draft["content"] == "确认限制为 32 个连接"
+    assert result["extract_status"] == "drafted"
+    assert result["dropped_drafts"] == 0
+    (note,) = result["draft_notes"]
+    assert note["reason"] == "content_replaced_by_quote"
+    assert note["unwitnessed"] == ["64"]
 
 
 @pytest.mark.parametrize("role", ["user", "tool"])
@@ -201,9 +206,14 @@ def test_extraction_prompt_preserves_the_source_numeral_and_unit():
     assert "原样保留数量和单位" in writer.prompts[0]
     assert result["drafts"][0]["content"] == quote
     assert result["drafts"][0]["key_values"] == ["三次"]
-    for unsupported in ("重试次数限制为 3 次", "重试次数限制为 4 次"):
-        draft["content"] = unsupported
-        assert extract_episode(writer, {"id": "episode"}, [current, later])["drafts"] == []
+    # The same Turn's reply states "3 次", so that wording is supported; "4 次" is not, and the
+    # member's own words are stored instead of the invented value.
+    draft["content"] = "重试次数限制为 3 次"
+    (kept,) = extract_episode(writer, {"id": "episode"}, [current, later])["drafts"]
+    assert kept["content"] == "重试次数限制为 3 次"
+    draft["content"] = "重试次数限制为 4 次"
+    (fallback,) = extract_episode(writer, {"id": "episode"}, [current, later])["drafts"]
+    assert fallback["content"] == quote
 
 
 def test_quote_ref_tolerates_whitespace_layout_but_never_guesses():
@@ -336,7 +346,7 @@ def test_draft_accepts_path_tokens_across_source_punctuation(content, quote):
     assert result["episode_summary"] == content
 
 
-def test_draft_still_rejects_a_path_token_absent_from_the_witness():
+def test_draft_never_stores_a_path_token_absent_from_the_witness():
     writer = Writer(
         {
             "episode_summary": "改用 src/cache.py",
@@ -351,7 +361,9 @@ def test_draft_still_rejects_a_path_token_absent_from_the_witness():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", "改用 src/store.py")])
-    assert result["drafts"] == []
+    (draft,) = result["drafts"]
+    assert draft["content"] == "改用 src/store.py"
+    assert "src/cache.py" not in json.dumps(result["drafts"], ensure_ascii=False)
 
 
 def test_unverifiable_summary_token_is_removed_without_discarding_the_summary():
@@ -433,11 +445,12 @@ def _timezone_decision(context):
     ("context", "kept"),
     [
         ([{"message_id": "reply", "quote": "按 UTC+8 算月初月末"}], True),
-        ([], False),
-        ([{"message_id": "reply", "quote": "不在原文里的 UTC+8"}], False),
+        # The same Turn's reply supports the value even when the model cites nothing.
+        ([], True),
+        ([{"message_id": "reply", "quote": "不在原文里的 UTC+8"}], True),
     ],
 )
-def test_same_turn_agent_quote_can_witness_a_normalized_value(context, kept):
+def test_same_turn_agent_reply_witnesses_a_normalized_value(context, kept):
     member = row("ask", "user", "月报的月初月末按东八区算，别用 UTC。", role_id="lin")
     reply = row("reply", "assistant", "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。")
     drafts = extract_episode(
@@ -485,3 +498,67 @@ def test_experience_validation_is_witnessed_by_the_whole_episode(validation, wit
     result = extract_episode(Writer(output), {"id": "episode"}, [ask, reply, tool])
     (draft,) = result["drafts"]
     assert draft["card"]["validation_witnessed"] is witnessed
+
+
+def test_example_value_from_the_same_turn_reply_keeps_the_decision():
+    """v3 t_ledger_loc: the member names the rule, the Agent gives the example file name."""
+    member = row("ask", "user", "月报结果写到 reports 目录下，按月份命名。", role_id="lin")
+    reply = row("reply", "assistant", "月报结果写到 reports/ 下，文件名按月份，比如 2026-10.txt。")
+    output = {
+        "episode_summary": "月报输出位置",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "月报结果写到 reports 目录下，文件名按月份命名，例如 2026-10.txt。",
+                "message_id": "ask",
+                "quote": "月报结果写到 reports 目录下，按月份命名。",
+                "origin": "member",
+            }
+        ],
+    }
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
+    assert "2026-10.txt" in draft["content"]
+    assert draft["source_refs"][0]["message_id"] == "ask"
+
+
+def test_file_name_in_source_path_falls_back_to_the_message_body():
+    """v3 t_ledger_tz: the model wrote the file the reply is about as source_path."""
+    member = row("ask", "user", "月报的月初月末按东八区算，别用 UTC。", role_id="lin")
+    reply = row("reply", "assistant", "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。")
+    output = {
+        "episode_summary": "月报时区",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "report.ts 切月份时已改为按 UTC+8 计算月初月末。",
+                "message_id": "reply",
+                "quote": "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。",
+                "origin": "delegated",
+                "source_path": "/content/report.ts",
+            }
+        ],
+    }
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
+    assert draft["source_refs"][0]["source_path"] == "/content"
+
+
+def test_dropped_drafts_say_why():
+    member = row("ask", "user", "导出价格表。", role_id="lin")
+    output = {
+        "episode_summary": "导出",
+        "drafts": [
+            {"kind": "decision", "content": "导出价格表", "message_id": "ask", "quote": "不在原文"},
+            {
+                "kind": "decision",
+                "content": "导出价格表",
+                "message_id": "gone",
+                "quote": "导出价格表",
+            },
+        ],
+    }
+    result = extract_episode(Writer(output), {"id": "e"}, [member])
+    assert result["drafts"] == []
+    assert [note["reason"] for note in result["draft_notes"]] == [
+        "quote_not_found",
+        "message_not_in_episode",
+    ]
