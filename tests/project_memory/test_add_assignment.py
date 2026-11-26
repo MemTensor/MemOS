@@ -464,7 +464,8 @@ def test_formation_prompt_follows_the_prd_same_work_rule():
     assert "互不影响、可分别交付的规则必须分别建 cluster" in _FORMATION
     assert "同一功能或产出物的多个设置与子问题属于同一项工作" in _FORMATION
     assert "same_conversation 只说明发生在同一会话" in _FORMATION
-    assert "拿不准时拆开" in _FORMATION
+    assert "拿不准时按交付对象判断：同一对象合并，对象不同分开" in _FORMATION
+    assert "拿不准时拆开" not in _FORMATION
 
 
 def test_formation_links_ignore_phrasing_shared_by_most_summaries():
@@ -837,3 +838,56 @@ def test_unlinked_episodes_join_on_a_stated_deliverable_from_their_own_text(deli
         assert plan["formation"]["rejected"] == [
             {"episode_ids": ["new", "old"], "reason": "unlinked_episode"}
         ]
+
+
+@pytest.mark.parametrize("prompt", [_ASSIGN, _ASSIGN_BATCH], ids=["direct", "batch"])
+def test_assignment_compares_the_episode_with_the_topic_deliverable(prompt):
+    assert "候选 Topic 的 deliverable 字段是它的交付对象" in prompt
+    assert "同一份报表的时区、输出目录、取整、去重和金额来源" in prompt
+    assert "sqlite-utils 的导入检查点和 validate 命令的退出码" in prompt
+
+
+def test_formation_prompt_names_the_object_not_a_conclusion():
+    from memos.project_memory.add_algorithm import _FORMATION
+
+    assert "不写结论、取值或立场" in _FORMATION
+    assert "「ledger 导出拷贝暂缓」" in _FORMATION and "「ledger 月报导出」" in _FORMATION
+    assert "deliverable 相同的 cluster 必须合并" in _FORMATION
+    assert "同一事项上不同成员的不同结论放在同一个 cluster" in _FORMATION
+
+
+def test_candidate_view_carries_the_stored_deliverable():
+    from memos.project_memory.add_algorithm import _assignment_input
+
+    current = episode("new")
+    stored = topic("stored", "project", deliverable="ledger 月报")
+    legacy = topic("legacy", "project")
+    inputs = _assignment_input(current, recall_candidates(current, [stored, legacy]))
+    views = {view["id"]: view for view in inputs["candidates"]}
+    assert views["stored"]["deliverable"] == "ledger 月报"
+    assert "deliverable" not in views["legacy"]
+
+
+def test_formation_stores_the_cluster_deliverable_on_the_new_topic():
+    new = episode("new")
+    old = episode("old", staged_at=NOW - timedelta(hours=3))
+    reply = formation_reply(["new", "old"])
+    reply["clusters"][0]["deliverable"] = "Cache deployment"
+    plan = _formation_plan(Writer([reply]), new, [old])
+    (assignment,) = plan["assignments"]
+    assert assignment["topic"]["deliverable"] == "Cache deployment"
+
+    plan = _formation_plan(Writer([formation_reply(["new", "old"])]), new, [old])
+    (assignment,) = plan["assignments"]
+    assert "deliverable" not in assignment["topic"]
+
+
+def test_formation_warns_about_a_stance_in_the_name_without_rejecting():
+    new = episode("new")
+    old = episode("old", staged_at=NOW - timedelta(hours=3))
+    reply = formation_reply(["new", "old"], name="Cache 部署暂缓")
+    plan = _formation_plan(Writer([reply]), new, [old])
+    (assignment,) = plan["assignments"]
+    assert assignment["topic"]["topic_name"] == "Cache 部署暂缓"
+    assert "rejected" not in plan["formation"]
+    assert "FORMATION_STANCE_NAME:Cache 部署暂缓" in plan["warnings"]
