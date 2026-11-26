@@ -562,3 +562,21 @@ def test_dropped_drafts_say_why():
         "quote_not_found",
         "message_not_in_episode",
     ]
+
+
+def test_extraction_prompt_states_the_v3_review_rules():
+    """Restatements, rules about memory itself and execution steps are not decisions; an
+    Agent describing delivered behaviour with “会” reports a result, a wait is a plan."""
+    from memos.project_memory.add_extraction import _EXTRACT
+
+    for phrase in (
+        "复述已有的结论",
+        "README 里写明金额还在 journal 正文",
+        "对记忆系统本身或 Agent 记录方式的规定",
+        "目录没有就先建，再写文件",
+        "描述代码或产出已经具备的行为",
+        "保留路径、文件名和格式",
+        "等 dry-run 报告",
+        "同一轮里谁都没说过的取值不要写",
+    ):
+        assert phrase in _EXTRACT
