@@ -3,7 +3,7 @@
     𝒰 = 𝒲 ∘ 𝒢 ∘ ℳ ∘ 𝒱 ∘ 𝒳
     𝒳  第一次调用：判定 + 抽取（9 个字段）             → extract()
     𝒱  代码核对：成员消息、原话、sure、content、listed  → verify()
-    ℳ  第二次调用：更新 + 冲突识别与解决（7 个字段）    → update()
+    ℳ  第二次调用：更新 + 冲突识别与解决（8 个字段）    → update()
     𝒢  代码护栏：动作由代码按模型给的指向和条件重算      → decide()
     𝒲  落库：五种动作的状态转移 + 三条不变式            → apply()
 
@@ -271,6 +271,7 @@ class Plan:
     guarded: list[str] = field(default_factory=list)  # 被护栏改掉的原因
     informed: dict[str, str] = field(default_factory=dict)
     merge_with: str = ""  # rewrite 时并入某一项（decide 给，或负责人改投时由 apply 补）
+    absorb: str = ""  # rewrite 时新结论采纳了某一项不一致结论的立场：那一项并进新的当前结论
 
 
 def decide(draft: DecisionDraft, row: dict[str, Any], candidates: dict[str, Decision]) -> Plan:
@@ -340,6 +341,13 @@ def decide(draft: DecisionDraft, row: dict[str, Any], candidates: dict[str, Deci
         elif model_action == OP_REWRITE and not late:
             why = "这句话早于当前结论，不能改写"
         plan.guarded.append(f"模型给 {model_action}，代码改为 {action}：{why}")
+
+    adopts = row.get("adopts")
+    if adopts and action == OP_REWRITE:
+        if isinstance(adopts, str) and adopts != "current" and adopts in items:
+            plan.absorb = adopts
+        else:
+            plan.guarded.append(f"adopts {adopts} 不是这条决策里的不一致结论，不吸收")
     return _finish(plan, action)
 
 
@@ -382,6 +390,7 @@ def apply(
     new_item = ConflictItem(0, draft.content or "", draft.time, [u], src)
     before = {c.seq: c.content for c in out.conflicts}
     h0 = len(out.history)
+    absorbed: set[int] = set()
 
     def to_history(item: ConflictItem, reason: str) -> None:
         out.history.append(
@@ -472,6 +481,12 @@ def apply(
                 src,
                 [u],
             )
+            if plan.absorb:
+                # 新结论采纳了这一项的立场：它的成员并进当前结论，这一项不再算不一致，也不进历史
+                item = out.conflict(plan.absorb)
+                out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
+                out.user_ids += [x for x in item.user_ids if x != u]
+                absorbed.add(item.seq)
         move_out("current")
 
     elif action == OP_RESOLVE:
@@ -492,7 +507,8 @@ def apply(
     out.version += 1
     out.rev = dec.rev
     out.check()
-    gone = [c for s, c in before.items() if s not in {x.seq for x in out.conflicts}]
+    kept = {x.seq for x in out.conflicts} | absorbed
+    gone = [c for s, c in before.items() if s not in kept]
     landed = {h.content for h in out.history[h0:]} | {out.content}
     for c in gone:
         if c not in landed:
