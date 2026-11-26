@@ -195,7 +195,17 @@ def update_inputs(
                     "quote": cut_at_sentence(it.source.quote or "", LIMITS.quote)[0],
                 }
             )
-        olds.append({"id": dec.id, "topic": topic_name, "items": items})
+        # Recent superseded conclusions only help recognise the same matter; the prompt never
+        # lets them be a same_as or an action target.
+        history = [
+            {
+                "text": h.content,
+                "members": [dec.user_labels.get(u, u) for u in h.user_ids],
+                "quote": cut_at_sentence(h.source.quote or "", LIMITS.quote)[0],
+            }
+            for h in dec.history[-2:]
+        ]
+        olds.append({"id": dec.id, "topic": topic_name, "items": items, "history": history})
     return {"new": new, "decisions": olds}
 
 
