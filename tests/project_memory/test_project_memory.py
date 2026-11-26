@@ -549,6 +549,57 @@ def test_owner_switching_merges_into_that_item():
     assert after.history[0].content == "A 方案"
 
 
+def test_owner_rewrite_adopting_a_conflict_absorbs_that_item():
+    """负责人改写后的结论采纳了 c1 的立场：c1 的成员并进当前结论，c1 不再挂着，也不进历史。"""
+    d = _decision()
+    d.conflicts = [
+        dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], Source()),
+        dec.ConflictItem(2, "C 方案", "2026-10-30T11:00:00+08:00", ["user_d"], Source()),
+    ]
+    draft = DecisionDraft(
+        "m", "q", "A 方案，并按 B 方案", user_id="user_b", name="用户B", time="2026-10-31"
+    )
+    row = {"decision_id": "d1", "same_as": None, "action": "rewrite", "adopts": "c1"}
+    plan = dec.decide(draft, row, {"d1": d})
+    assert plan.action == "rewrite" and plan.absorb == "c1"
+    after, plan = dec.apply(d, plan, draft, "c")
+    assert after.content == "A 方案，并按 B 方案"
+    assert after.user_ids == ["user_b", "user_c"]
+    assert [c.content for c in after.conflicts] == ["C 方案"], "只吸收 adopts 那一项"
+    assert [h.content for h in after.history] == ["A 方案"], "被吸收的项不进历史"
+
+    d.conflicts = d.conflicts[:1]
+    after, _ = dec.apply(d, dec.decide(draft, row, {"d1": d}), draft, "c")
+    assert after.conflicts == [] and set(after.user_ids) == {"user_b", "user_c"}
+
+
+def test_adopts_is_ignored_unless_owner_rewrites_with_a_real_conflict_item():
+    d = _decision()
+    d.conflicts = [dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], Source())]
+    owner = DecisionDraft("m", "q", "D 方案", user_id="user_b", name="用户B", time="2026-10-31")
+    other = DecisionDraft("m", "q", "D 方案", user_id="user_e", name="用户E", time="2026-10-31")
+    row = {"decision_id": "d1", "same_as": None, "action": "rewrite"}
+    for adopts in (None, "current", "c9", ["c1"]):
+        plan = dec.decide(owner, {**row, "adopts": adopts}, {"d1": d})
+        assert plan.action == "rewrite" and plan.absorb == ""
+        if adopts is not None:
+            assert any("adopts" in why for why in plan.guarded)
+    plan = dec.decide(other, {**row, "adopts": "c1"}, {"d1": d})
+    assert plan.action == "conflict" and plan.absorb == "", "只有负责人改写才能吸收"
+
+
+def test_complete_decision_update_accepts_missing_or_null_adopts():
+    target = _decision()
+    draft = DecisionDraft("m", "q", "B 方案", user_id="user_b")
+    hub = Mock()
+    for extra in ({}, {"adopts": None}, {"adopts": "c1"}):
+        row = {"n": 1, "decision_id": target.id, "same_as": None, "action": "rewrite", **extra}
+        hub.write.return_value = {"results": [row]}
+        assert dec.update(hub, [draft], [target], "Topic", require_complete=True) == [row]
+    assert "8. adopts：" in dec.DECISION_UPDATE
+    assert "两条同时照做不矛盾，并且新决策已经包含了那一项的要求" in dec.DECISION_UPDATE
+
+
 def test_invariant_owner_not_empty():
     d = _decision()
     d.user_ids = []

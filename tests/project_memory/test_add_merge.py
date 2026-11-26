@@ -555,6 +555,39 @@ def test_decision_update_keeps_parallel_variants_and_name_differences_apart():
     assert "接口名或参数名有一处不同就算不同" in DECISION_UPDATE
 
 
+def test_decision_update_shows_recent_history_only_for_matching():
+    from memos.project_memory.decision import update_inputs
+    from memos.project_memory.prompts import DECISION_UPDATE
+    from memos.project_memory.types import Decision, DecisionDraft, HistoryItem, Source
+
+    draft = DecisionDraft("m9", "q", "金额放 meta", user_id="bob")
+    decision = Decision(
+        content="金额放 meta 字段",
+        user_ids=["alice"],
+        source=Source("conv", "m3", "Put amounts in meta."),
+        user_labels={"alice": "林工", "bob": "周工"},
+    )
+    decision.history = [
+        HistoryItem(i, f"旧结论 {i}", "t", ["bob"], Source("conv", f"m{i}", f"old {i}"))
+        for i in (1, 2, 3)
+    ]
+    (row,) = update_inputs([draft], [decision], "journal")["decisions"]
+    assert row["history"] == [
+        {"text": "旧结论 2", "members": ["周工"], "quote": "old 2"},
+        {"text": "旧结论 3", "members": ["周工"], "quote": "old 3"},
+    ]
+    assert [item["item"] for item in row["items"]] == ["current"], "history 不是可选的项"
+    assert "history 只用来帮你判断新决策和这条决策是不是同一件事" in DECISION_UPDATE
+    assert "不能填进 same_as，也不能作为动作的对象" in DECISION_UPDATE
+
+
+def test_decision_update_says_restating_a_conclusion_is_not_changing_it():
+    from memos.project_memory.prompts import DECISION_UPDATE
+
+    assert "只是在文档、README、注释或说明里写明、引用或复述一条已有结论" in DECISION_UPDATE
+    assert "不算把它改了，填 null，按新的事处理" in DECISION_UPDATE
+
+
 @pytest.mark.parametrize(
     ("author", "recorded"),
     [("other", True), ("newcomer", False)],
