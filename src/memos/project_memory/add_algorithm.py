@@ -50,6 +50,8 @@ _ASSIGN = (
 正面依据为实际操作共同资源、上段承接、明确指代或摘要和描述所指的具体目标吻合，且交付对象相同。
 明确指代（如“刚才那个导出接口”“上次定的阈值”）以 explicit_reference 为依据时，reference_quote 逐字引用
 evidence 或 episode_summary 里指代候选工作的那句原话。
+输入含 formation_rejected 时，Formation 没有把本段建成新工作（字段值是原因）：按交付对象挑出它推进的那个候选 Topic，
+确实没有就返回 stage。
 输出 JSON：{\"action\":\"attach\"/\"stage\",\"topic_id\":候选ID,\"reference_quote\":原话或空,
 \"episode_deliverable\":本段交付对象,\"topic_deliverable\":候选交付对象,\"same_deliverable\":布尔值,
 \"relationship\":\"same_work\"/\"other\",\"independently_deliverable\":布尔值,
@@ -336,11 +338,37 @@ def _assignment_input(episode: dict, candidates: list[dict]) -> dict:
     }
 
 
-def _choose_topic(hub: ModelHub, episode: dict, candidates: list[dict]) -> dict | None:
+def _choose_topic(
+    hub: ModelHub, episode: dict, candidates: list[dict], *, formation_rejected: str | None = None
+) -> dict | None:
     if not candidates:
         return None
-    output = hub.write("episode.assign", _ASSIGN, _assignment_input(episode, candidates))
+    inputs = _assignment_input(episode, candidates)
+    if formation_rejected:
+        inputs = {"formation_rejected": formation_rejected, **inputs}
+    output = hub.write("episode.assign", _ASSIGN, inputs)
     return _assignment_choice(output, candidates, episode)
+
+
+# Formation found no new work here; the Episode may still advance a Topic it recalled.
+_FALLBACK_REASONS = frozenset({"not_independent", "insufficient_evidence"})
+
+
+def _rejection_fallback(
+    hub: ModelHub, rejected: list[dict], episodes: list[dict], candidates: dict[str, list[dict]]
+) -> list[tuple[dict, list[dict]]]:
+    """Ask once more, per Episode, which recalled Topic a rejected Formation cluster advances."""
+    by_id = {ep["id"]: ep for ep in episodes}
+    chosen = []
+    for row in rejected:
+        if row["reason"] not in _FALLBACK_REASONS:
+            continue
+        for eid in row["episode_ids"]:
+            recalled = candidates.get(eid) or []
+            target = _choose_topic(hub, by_id[eid], recalled, formation_rejected=row["reason"])
+            if target:
+                chosen.append((target, [by_id[eid]]))
+    return chosen
 
 
 def _seen_text(episode: dict | None) -> str:
@@ -840,6 +868,7 @@ def _form(
         selected.extend(
             _formation_topics(hub, pending, pending_candidates, space, rejected, warnings)
         )
+        selected.extend(_rejection_fallback(hub, rejected, pending, pending_candidates))
     except ModelError:
         plan["warnings"].append("FORMATION_MODEL_UNAVAILABLE")
         return
@@ -852,6 +881,12 @@ def _form(
     for topic, grouped in selected:
         _assign(plan, topic, [_episode_input(ep) for ep in grouped])
         destinations.update({ep["id"]: topic["id"] for ep in grouped})
+    # Episodes that stay staged keep why Formation turned them down.
+    reasons = {
+        eid: f"FORMATION_{row['reason'].upper()}" for row in rejected for eid in row["episode_ids"]
+    }
+    if carrier is not None and carrier["id"] in reasons and carrier["id"] not in destinations:
+        plan["staging"]["reason"] = reasons[carrier["id"]]
     for ep in [*([carrier] if carrier else []), *staged]:
         target = destinations.get(ep["id"])
         if carrier is not None and ep["id"] == carrier["id"] and not target:
@@ -865,12 +900,13 @@ def _form(
         elif attempts >= 3 or aged:
             has_entry = any(d["kind"] != "timeline" for d in ep["drafts"])
             status = "long_unassigned" if has_entry else "archived"
-        plan["staged_updates"].append(
-            {
-                "episode_id": ep["id"],
-                "status": status,
-                "topic_id": target,
-                "expected_updated_at": ep.get("updated_at"),
-                "attempts": attempts,
-            }
-        )
+        update = {
+            "episode_id": ep["id"],
+            "status": status,
+            "topic_id": target,
+            "expected_updated_at": ep.get("updated_at"),
+            "attempts": attempts,
+        }
+        if not target and ep["id"] in reasons:
+            update["reason"] = reasons[ep["id"]]
+        plan["staged_updates"].append(update)

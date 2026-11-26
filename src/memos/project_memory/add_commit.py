@@ -272,7 +272,7 @@ def _write_staged_updates(
         staged = {
             "status": update["status"],
             "domain": episode.get("staged_domain"),
-            "reason": episode.get("staged_reason"),
+            "reason": update.get("reason") or episode.get("staged_reason"),
             "at": (episode.get("staged_at") or now).isoformat(),
             "attempts": update["attempts"],
             "moved_to": target,
