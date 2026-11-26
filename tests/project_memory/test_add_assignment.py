@@ -891,3 +891,79 @@ def test_formation_warns_about_a_stance_in_the_name_without_rejecting():
     assert assignment["topic"]["topic_name"] == "Cache 部署暂缓"
     assert "rejected" not in plan["formation"]
     assert "FORMATION_STANCE_NAME:Cache 部署暂缓" in plan["warnings"]
+
+
+def _rejected_formation(reason, fallback):
+    """The carrier and one staged Episode both recall `existing`; Formation turns them down."""
+    existing = topic("ledger", "project", name="Cache rollout", deliverable="Cache rollout")
+    drafts = None
+    if reason == "insufficient_evidence":
+        drafts = [{"kind": "timeline", "origin": "delegated", "source": {"turn_ids": ["t"]}}]
+    # One timeline result between them is not enough work for a new Topic.
+    new = episode("new", **({"drafts": drafts, "turn_count": 1} if drafts else {}))
+    old = episode("old", staged_at=NOW - timedelta(hours=3), **({"drafts": []} if drafts else {}))
+    reply = formation_reply(["new", "old"])
+    if reason == "not_independent":
+        reply["clusters"][0]["independently_deliverable"] = False
+    elif reason == "invalid_name":
+        reply["clusters"][0]["name"] = "2026-11 cache"
+    writer = Writer(
+        [
+            {"action": "stage"},
+            {"assignments": [{"episode_id": "old", "action": "stage"}]},
+            reply,
+            *fallback,
+        ]
+    )
+    plan = _formation_plan(
+        writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
+    )
+    return writer, plan
+
+
+@pytest.mark.parametrize("reason", ["not_independent", "insufficient_evidence"])
+def test_rejected_formation_falls_back_to_the_topic_the_episode_advances(reason):
+    attach = {k: v for k, v in staged_choice("new", "ledger").items() if k != "episode_id"}
+    writer, plan = _rejected_formation(reason, [attach, {"action": "stage"}])
+    assert plan["formation"]["rejected"] == [{"episode_ids": ["new", "old"], "reason": reason}]
+    fallback = [inputs for scope, inputs in writer.calls if scope == "episode.assign"][1:]
+    assert [row["formation_rejected"] for row in fallback] == [reason, reason]
+    (assignment,) = plan["assignments"]
+    assert assignment["topic"]["id"] == "ledger"
+    assert [row["id"] for row in assignment["episodes"]] == ["new"]
+    updates = {u["episode_id"]: u for u in plan["staged_updates"]}
+    assert updates["new"]["status"] == "moved" and "reason" not in updates["new"]
+    assert updates["old"]["status"] == "active"
+    assert updates["old"]["reason"] == f"FORMATION_{reason.upper()}"
+
+
+def test_rejected_formation_stays_staged_when_the_fallback_picks_no_topic():
+    writer, plan = _rejected_formation("not_independent", [{"action": "stage"}] * 2)
+    assert plan["assignments"] == []
+    assert plan["staging"]["reason"] == "FORMATION_NOT_INDEPENDENT"
+    (update,) = plan["staged_updates"]
+    assert update["episode_id"] == "old"
+    assert (update["status"], update["attempts"]) == ("active", 1)
+    assert update["reason"] == "FORMATION_NOT_INDEPENDENT"
+
+
+def test_fallback_attach_still_passes_the_assignment_guards():
+    independent = {
+        **{k: v for k, v in staged_choice("new", "ledger").items() if k != "episode_id"},
+        "independently_deliverable": True,
+        "affects_existing_decisions": False,
+    }
+    _, plan = _rejected_formation("not_independent", [independent, {"action": "stage"}])
+    assert plan["assignments"] == []
+
+
+def test_other_formation_rejections_do_not_fall_back():
+    writer, plan = _rejected_formation("invalid_name", [])
+    assert plan["formation"]["rejected"][0]["reason"] == "invalid_name"
+    assert [scope for scope, _ in writer.calls].count("episode.assign") == 1
+    assert plan["staging"]["reason"] == "FORMATION_INVALID_NAME"
+
+
+def test_assign_prompt_handles_a_formation_rejection():
+    assert "输入含 formation_rejected 时" in _ASSIGN
+    assert "按交付对象挑出它推进的那个候选 Topic" in _ASSIGN
