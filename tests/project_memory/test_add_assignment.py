@@ -464,7 +464,10 @@ def test_formation_prompt_follows_the_prd_same_work_rule():
     assert "互不影响、可分别交付的规则必须分别建 cluster" in _FORMATION
     assert "同一功能或产出物的多个设置与子问题属于同一项工作" in _FORMATION
     assert "same_conversation 只说明发生在同一会话" in _FORMATION
-    assert "拿不准时按交付对象判断：同一对象合并，对象不同分开" in _FORMATION
+    assert "拿不准时看能否单独验收" in _FORMATION
+    assert "不能单独验收的合并" in _FORMATION
+    assert "deliverable 写到能单独验收的那一级" in _FORMATION
+    assert "不写「sqlite-utils 导入」，写「sqlite-utils 导入检查点」" in _FORMATION
     assert "拿不准时拆开" not in _FORMATION
 
 
