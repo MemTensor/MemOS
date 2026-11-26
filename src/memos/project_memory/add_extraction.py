@@ -167,6 +167,21 @@ def _context_refs(raw: Any, allowed: dict[str, dict]) -> list[dict]:
     ]
 
 
+def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> None:
+    """Record why a draft was dropped or changed; the Episode keeps these as warnings."""
+    if notes is not None:
+        notes.append(
+            {
+                "kind": raw.get("kind"),
+                "reason": reason,
+                "message_id": raw.get("message_id"),
+                "quote": raw.get("quote"),
+                "content": raw.get("content"),
+                **extra,
+            }
+        )
+
+
 def _draft(
     episode: dict,
     raw: dict,
@@ -175,7 +190,11 @@ def _draft(
     previous: dict[str, dict],
     anchors: list[dict],
     support: dict[str, dict] | None = None,
+    notes: list[dict] | None = None,
 ) -> dict | None:
+    def drop(reason: str) -> None:
+        _note(notes, raw, reason)
+
     kind = raw.get("kind")
     content = raw.get("content")
     field = raw.get("source_path", "/content")
@@ -186,15 +205,22 @@ def _draft(
         or not content.strip()
         or not isinstance(field, str)
     ):
-        return None
+        return drop("invalid_shape")
     ref = quote_ref(row, raw.get("quote"), field)
+    if ref is None and field != "/content":
+        # Models put the file a message is about into source_path ("/content/report.ts");
+        # the quote itself is still in the message body.
+        field = "/content"
+        ref = quote_ref(row, raw.get("quote"), field)
     owner = _origin_task(member)
-    if not ref or not owner or _origin_task(row) != owner:
-        return None
+    if not ref:
+        return drop("quote_not_found")
+    if not owner or _origin_task(row) != owner:
+        return drop("other_task")
     member_statement = row["role"] in _ROLE_MEMBER and field == "/content"
     origin = raw.get("origin")
     if kind == "decision" and (not member_statement or origin == "delegated"):
-        return None
+        return drop("decision_not_from_member")
     contexts = _context_refs(raw.get("context"), previous)
     contextual_text = []
     proposals = []
@@ -208,23 +234,21 @@ def _draft(
         ):
             proposals.append({"ref": context, "quote": quote, "kind": "assistant_proposal"})
     if origin == "adopted" and not (member_statement and proposals):
-        return None
-    # Later Agent replies of the same Turn may support a value the member said in other words
-    # ("东八区" → "UTC+8"); they never authorize the draft.
-    supporting = []
-    for item in raw.get("context") or []:
-        later = (support or {}).get(item.get("message_id")) if isinstance(item, dict) else None
-        support_ref = quote_ref(later, item.get("quote")) if later is not None else None
-        if support_ref is not None:
-            text = text_at(later, support_ref["source_path"]) or ""
-            supporting.append(text[support_ref["start"] : support_ref["end"]])
+        return drop("adoption_without_proposal")
+    # Later Agent replies of the same Turn support a value the member said in other words
+    # ("东八区" → "UTC+8", an example file name); they never authorize the draft. Every such
+    # reply is a witness, whether or not the model listed it in context.
+    supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
     witness = [raw["quote"], *contextual_text, *supporting, raw.get("_support_quote") or ""]
-    if unwitnessed_tokens(content, "\n".join(witness)):
-        return None
+    if missing := unwitnessed_tokens(content, "\n".join(witness)):
+        # A value nothing in the Turn states is not stored; the source's own words are, so the
+        # member's (or Agent's) conclusion survives without the unsupported value.
+        _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
+        content = raw["quote"].strip()
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
     if not author:
-        return None
+        return drop("no_author")
     source = {
         "task_id": owner,
         "episode_id": episode["id"],
@@ -358,6 +382,7 @@ def extract_episode(
         "anchor_keys": anchor_keys(anchors),
         "extract_status": "skipped",
         "input_truncations": [],
+        "draft_notes": [],
     }
     if not messages or all(_GREETING.fullmatch(m.get("content") or "") for m in messages):
         return result
@@ -405,15 +430,18 @@ def extract_episode(
         history[mid] = row
 
     valid = {}
+    notes: list[dict] = []
     for item in raw_drafts:
         if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
             raise ModelError("Invalid Episode draft structure")
         mid = item["message_id"]
         row = by_id.get(mid)
         if row is None:
+            _note(notes, item, "message_not_in_episode")
             continue
         member = members.get(str(row.get("turn_id") or mid))
         if member is None:
+            _note(notes, item, "no_member_turn")
             continue
         item, row = _member_anchored(item, row, member)
         turn = str(member.get("turn_id") or member["message_id"])
@@ -425,7 +453,7 @@ def extract_episode(
             and mid not in prior_to[str(row["message_id"])]
         }
         draft = _draft(
-            episode, item, row, member, prior_to[str(row["message_id"])], anchors, support
+            episode, item, row, member, prior_to[str(row["message_id"])], anchors, support, notes
         )
         if draft:
             valid[draft["draft_id"]] = draft
@@ -440,6 +468,8 @@ def extract_episode(
             len(raw_drafts),
         )
     result["dropped_drafts"] = dropped
+    # Why each dropped or rewritten draft did not survive as written; persisted with the Episode.
+    result["draft_notes"] = notes
     if valid and not summary.strip():
         raise ModelError("An Episode with accepted drafts requires a summary")
     corpus = "\n".join(row.get("content") or "" for row in messages + previous_messages)
