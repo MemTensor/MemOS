@@ -57,10 +57,11 @@ DECISION_UPDATE = """[系统]
 输入是一个 JSON：
 - new：这一段会话里新抽出的决策。每条有 n（序号）、name（说这句话的成员）、time、content（决策内容）、final（成员是不是在下最终结论）、approved_by（成员说已经和谁确认过）、listed（他说这句话之前，Agent 说给他听的已有结论，是 Agent 的原话）。
 - decisions：项目里已有的、可能相关的决策。每条有 id、topic、items。items 里 item 为 "current" 的一项是当前结论，它的 members 是负责人；item 为 "c1"、"c2"…… 的是还没有解决的不一致结论，members 是提出或同意它的成员。
+- decisions 里每条还有 history：这条决策最近被替换下来的旧结论（最多 2 项，每项有 text、members、quote）。history 只用来帮你判断新决策和这条决策是不是同一件事；它不是可选的项，不能填进 same_as，也不能作为动作的对象。
 - new 和 items 里的 quote 是这条结论的原话。content、text 是概括；判断是不是同一件事、结论是否相同时，遇到冲突、修订、否定或一句话里有多个要求，以 quote 原话为准。
 
 【对 new 里的每一条，依次做三件事】
-1. 找同一件事（decision_id）。在 decisions 里找和这条新决策定的是同一件事的那一条：同一个对象上的同一个选择，例如都在定「本机整理结果存在哪」。判断办法：这条新决策写进去以后，那条已有的结论还要不要单独留着。新结论和它相同、把它改了、把它包含进去或者细化了，照新的做就不用再看旧的，是同一件事。只是话题相关、各管各的、两条都得留着照做的，不是同一件事，例如一条定存储方式、一条定表的命名。在已有的方法、选项或规则之外再加一个并列的变体（另一个方法、另一个参数形态），旧结论照样有效，也不是同一件事。找到了填那条的 id；没有填 null。
+1. 找同一件事（decision_id）。在 decisions 里找和这条新决策定的是同一件事的那一条：同一个对象上的同一个选择，例如都在定「本机整理结果存在哪」。判断办法：这条新决策写进去以后，那条已有的结论还要不要单独留着。新结论和它相同、把它改了、把它包含进去或者细化了，照新的做就不用再看旧的，是同一件事。只是话题相关、各管各的、两条都得留着照做的，不是同一件事，例如一条定存储方式、一条定表的命名。在已有的方法、选项或规则之外再加一个并列的变体（另一个方法、另一个参数形态），旧结论照样有效，也不是同一件事。只是在文档、README、注释或说明里写明、引用或复述一条已有结论（例如「在 README 里写明 X 还是按原来的做法」），没有改变那条结论要求做的事，不算把它改了，填 null，按新的事处理。找到了填那条的 id；没有填 null。
 2. 找相同的结论（same_as）。decision_id 不为 null 时，把新决策的 content 和那条决策 items 里的每一项逐项比。照着做出来的结果完全一样才算相同；对象、取值、数字、条件、范围、接口名或参数名有一处不同就算不同，哪怕只差一个词。和某一项相同，填那一项的 item（"current"、"c1"……）；和哪一项都不同，填 null。
 3. 定动作（action），五选一，从上往下先符合哪条用哪条：
    - "add" 新增：decision_id 为 null，这是一件新的事。
@@ -69,7 +70,7 @@ DECISION_UPDATE = """[系统]
    - "join" 加入：same_as 不为 null。成员采用或同意了已有的某一项结论。
    - "conflict" 记成冲突：same_as 为 null，name 不在 "current" 的 members 里，即使 approved_by 里有负责人。
 
-【每条新决策输出一项，7 个字段】
+【每条新决策输出一项，8 个字段】
 1. n：照抄 new 里的序号。
 2. decision_id：见上面第 1 点。
 3. same_as：见上面第 2 点。
@@ -79,11 +80,12 @@ DECISION_UPDATE = """[系统]
 7. result：处理之后那条决策的样子，两个字段。current 是处理之后的当前结论，文字从新决策的 content 或 items 的 text 里照抄，一个字都不改；history 是这一次要移进历史的项，填 item 的列表。
    - add：current 填新决策的 content，history 填 []。
    - join、conflict：current 填原来的当前结论，history 填 []。
-   - rewrite：current 填新决策的 content，history 填 ["current"]。
+   - rewrite：current 填新决策的 content，history 填 ["current"]。adopts 那一项并进新的当前结论，不写进 history。
    - resolve：current 填选定那一项的 text，history 填其余各项的 item。
+8. adopts：action 为 "rewrite" 时才可能填，其余填 null。那条决策有不一致结论（"c1"、"c2"……），而新决策采纳了其中一项的立场时，填那一项的 item：两条同时照做不矛盾，并且新决策已经包含了那一项的要求。只填一项；没有这样的项，或者只是话题相关，填 null。"current" 不能填。
 
 只输出 JSON，不输出别的文字：
-{"results": [{"n": 1, "decision_id": null, "same_as": null, "reason": "……", "action": "add", "informed": {}, "result": {"current": "……", "history": []}}]}
+{"results": [{"n": 1, "decision_id": null, "same_as": null, "reason": "……", "action": "add", "informed": {}, "result": {"current": "……", "history": []}, "adopts": null}]}
 
 [用户]
 {inputs}
