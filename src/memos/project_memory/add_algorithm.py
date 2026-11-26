@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 _DELIVERABLE_RULE = """同一模块、同一数据格式族、同一配置前缀或同一流程的不同阶段，只要交付对象和验收条件不同，就是不同工作。
 例如同一导出模块里的“失败重试”和“结果落盘”，同一解析器里“格式 A 的容错”和“格式 B 的容错”。
 按候选已有的规则或决定去落实的回报（按规则建好、放好、已完成）推进的就是那项工作，交付对象相同。
+候选 Topic 的 deliverable 字段是它的交付对象；有这个字段时，拿 Episode 的交付对象和它比对，标题和摘要只作参考。
+同一产出物的设置或子问题属于同一项工作，例如同一份报表的时区、输出目录、取整、去重和金额来源；
+同一仓库或模块里能分别交付、分别验收的功能或命令是不同工作，例如 sqlite-utils 的导入检查点和 validate 命令的退出码。
 """
 
 # Summaries flatten revisions and multi-part requests; the verified quotes keep the source text.
@@ -47,6 +50,8 @@ _ASSIGN = (
 正面依据为实际操作共同资源、上段承接、明确指代或摘要和描述所指的具体目标吻合，且交付对象相同。
 明确指代（如“刚才那个导出接口”“上次定的阈值”）以 explicit_reference 为依据时，reference_quote 逐字引用
 evidence 或 episode_summary 里指代候选工作的那句原话。
+输入含 formation_rejected 时，Formation 没有把本段建成新工作（字段值是原因）：按交付对象挑出它推进的那个候选 Topic，
+确实没有就返回 stage。
 输出 JSON：{\"action\":\"attach\"/\"stage\",\"topic_id\":候选ID,\"reference_quote\":原话或空,
 \"episode_deliverable\":本段交付对象,\"topic_deliverable\":候选交付对象,\"same_deliverable\":布尔值,
 \"relationship\":\"same_work\"/\"other\",\"independently_deliverable\":布尔值,
@@ -96,7 +101,9 @@ _FORMATION = (
    操作同一文件或模块（shared_anchor）是强线索。
 3. 互不影响、可分别交付的规则必须分别建 cluster，即使它们属于同一领域、同一会话、同一发言人，
    或者摘要的句式和措辞相似。例如“轮胎更换标准”和“加油付款方式”是两个主题。
-4. 拿不准时拆开：单个 Episode 可以独立成为一个 cluster，不要为了减少主题数量合并。
+4. 拿不准时按交付对象判断：同一对象合并，对象不同分开。单个 Episode 可以独立成为一个 cluster，
+   不要为了减少主题数量合并，也不要因为结论不同拆开。
+5. deliverable 相同的 cluster 必须合并成一个；同一事项上不同成员的不同结论放在同一个 cluster，冲突交给后续合并。
 """
     + _DELIVERABLE_RULE
     + _SOURCE_RULE
@@ -106,6 +113,8 @@ shared_mention 只是都提到同一路径或符号，不能单独作为同一�
 以轨迹摘要、资源证据和连边为主。一致领域必须来自各 Episode 候选领域的交集。
 每个 cluster 写出组内共同的交付对象 deliverable（功能、接口、配置项、规则或产出物，保留原文标识符）；
 组内 Episode 没有共同资源时，deliverable 是判定它们属于同一工作的唯一依据，必须来自它们的摘要或证据。
+name 和 deliverable 只写对象（功能、产出物、配置项，保留原文标识符），不写结论、取值或立场。
+反例：「月报金额从journal正文提取」「ledger 导出拷贝暂缓」；正例：「ledger 月报」「ledger 月报导出」。
 输出 JSON {\"clusters\":[{\"episode_ids\":[...],\"domain\":... ,\"name\":... ,\"deliverable\":... ,
 \"independently_deliverable\": true,\"affects_existing_decisions\":false}]}。
 name 是 20 字以内、点明这项工作的名词短语，不含日期或进展，不得用“规则确认”“相关事项”
@@ -119,6 +128,8 @@ existing_topics 的 episode_ids 标明召回该 Topic 的待归类 Episode。先
 """
 )
 
+# A Topic name or deliverable should name the object; these words name a stance on it.
+_STANCE_WORDS = ("暂缓", "移植", "采用", "改为", "不再")
 _WORDS = re.compile(r"[a-z0-9_./-]{2,}|[\u3400-\u9fff]+", re.I)
 _DATE_IN_NAME = re.compile(r"\b20\d{2}(?:[-./]\d{1,2})?|\d+月\d+日")
 
@@ -300,6 +311,9 @@ def _candidate_view(candidate: dict, *, quotes: bool = False) -> dict:
         "progress": _progress(candidate),
         "recall": candidate.get("recall") or {},
     }
+    # Topics formed before deliverables were stored are compared by title and summary alone.
+    if deliverable := candidate.get("deliverable"):
+        view["deliverable"] = deliverable
     if quotes and (decision_quotes := _decision_quotes(candidate)):
         view["decision_quotes"] = decision_quotes
     return view
@@ -324,11 +338,37 @@ def _assignment_input(episode: dict, candidates: list[dict]) -> dict:
     }
 
 
-def _choose_topic(hub: ModelHub, episode: dict, candidates: list[dict]) -> dict | None:
+def _choose_topic(
+    hub: ModelHub, episode: dict, candidates: list[dict], *, formation_rejected: str | None = None
+) -> dict | None:
     if not candidates:
         return None
-    output = hub.write("episode.assign", _ASSIGN, _assignment_input(episode, candidates))
+    inputs = _assignment_input(episode, candidates)
+    if formation_rejected:
+        inputs = {"formation_rejected": formation_rejected, **inputs}
+    output = hub.write("episode.assign", _ASSIGN, inputs)
     return _assignment_choice(output, candidates, episode)
+
+
+# Formation found no new work here; the Episode may still advance a Topic it recalled.
+_FALLBACK_REASONS = frozenset({"not_independent", "insufficient_evidence"})
+
+
+def _rejection_fallback(
+    hub: ModelHub, rejected: list[dict], episodes: list[dict], candidates: dict[str, list[dict]]
+) -> list[tuple[dict, list[dict]]]:
+    """Ask once more, per Episode, which recalled Topic a rejected Formation cluster advances."""
+    by_id = {ep["id"]: ep for ep in episodes}
+    chosen = []
+    for row in rejected:
+        if row["reason"] not in _FALLBACK_REASONS:
+            continue
+        for eid in row["episode_ids"]:
+            recalled = candidates.get(eid) or []
+            target = _choose_topic(hub, by_id[eid], recalled, formation_rejected=row["reason"])
+            if target:
+                chosen.append((target, [by_id[eid]]))
+    return chosen
 
 
 def _seen_text(episode: dict | None) -> str:
@@ -537,11 +577,13 @@ def _formation_topics(
     candidates: dict[str, list[dict]],
     space: dict,
     rejected: list[dict] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[tuple[dict, list[dict]]]:
     """Turn Formation clusters into new or existing Topics, recording each rejected cluster."""
     if not episodes:
         return []
     rejected = [] if rejected is None else rejected
+    warnings = [] if warnings is None else warnings
     links = _formation_links(episodes)
     existing = _formation_candidates(candidates)
     output = hub.write(
@@ -588,7 +630,7 @@ def _formation_topics(
         if len(set(ids)) != len(ids) or used.intersection(ids):
             raise ModelError("Formation assigns an Episode more than once")
         used.update(ids)
-        if reason := _formation_rejection(cluster, ids, by_id, linked, shown, recalled):
+        if reason := _formation_rejection(cluster, ids, by_id, linked, shown, recalled, warnings):
             if ids:
                 rejected.append({"episode_ids": list(ids), "reason": reason})
             continue
@@ -613,6 +655,9 @@ def _formation_topics(
             "topic_description": "",
             "version": None,
         }
+        if isinstance(deliverable := cluster.get("deliverable"), str) and deliverable.strip():
+            # The Topic's identity for later assignment: what it delivers, not how it was named.
+            topic["deliverable"] = deliverable.strip()
         topics[key] = (topic, batch)
     return [*attached.values(), *topics.values()]
 
@@ -634,8 +679,12 @@ def _formation_rejection(
     linked: set[frozenset[str]],
     shown: set[str],
     recalled: dict[str, dict[str, dict]],
+    warnings: list[str] | None = None,
 ) -> str | None:
-    """Name the first guard a Formation cluster fails, or None when it can be applied."""
+    """Name the first guard a Formation cluster fails, or None when it can be applied.
+
+    A name or deliverable that states a stance (暂缓, 改为, ...) is only warned about: the
+    cluster can still be right, but its identity will compare poorly with later work."""
     if not ids:
         return "empty"
     batch = [by_id[eid] for eid in ids]
@@ -676,6 +725,9 @@ def _formation_rejection(
         return "invalid_name"
     if not _has_evidence(batch):
         return "insufficient_evidence"
+    labels = [str(cluster.get(key) or "") for key in ("name", "deliverable")]
+    if warnings is not None and any(word in text for text in labels for word in _STANCE_WORDS):
+        warnings.append(f"FORMATION_STANCE_NAME:{name.strip()}")
     return None
 
 
@@ -812,11 +864,16 @@ def _form(
                 pending.append(ep)
                 pending_candidates[ep["id"]] = staged_candidates.get(ep["id"], [])
         rejected: list[dict] = []
-        selected.extend(_formation_topics(hub, pending, pending_candidates, space, rejected))
+        warnings: list[str] = []
+        selected.extend(
+            _formation_topics(hub, pending, pending_candidates, space, rejected, warnings)
+        )
+        selected.extend(_rejection_fallback(hub, rejected, pending, pending_candidates))
     except ModelError:
         plan["warnings"].append("FORMATION_MODEL_UNAVAILABLE")
         return
 
+    plan["warnings"].extend(warnings)
     plan["formation"] = {"version": int(space.get("formation_version") or 0), "consumed": count}
     if rejected:
         plan["formation"]["rejected"] = rejected
@@ -824,6 +881,12 @@ def _form(
     for topic, grouped in selected:
         _assign(plan, topic, [_episode_input(ep) for ep in grouped])
         destinations.update({ep["id"]: topic["id"] for ep in grouped})
+    # Episodes that stay staged keep why Formation turned them down.
+    reasons = {
+        eid: f"FORMATION_{row['reason'].upper()}" for row in rejected for eid in row["episode_ids"]
+    }
+    if carrier is not None and carrier["id"] in reasons and carrier["id"] not in destinations:
+        plan["staging"]["reason"] = reasons[carrier["id"]]
     for ep in [*([carrier] if carrier else []), *staged]:
         target = destinations.get(ep["id"])
         if carrier is not None and ep["id"] == carrier["id"] and not target:
@@ -837,12 +900,13 @@ def _form(
         elif attempts >= 3 or aged:
             has_entry = any(d["kind"] != "timeline" for d in ep["drafts"])
             status = "long_unassigned" if has_entry else "archived"
-        plan["staged_updates"].append(
-            {
-                "episode_id": ep["id"],
-                "status": status,
-                "topic_id": target,
-                "expected_updated_at": ep.get("updated_at"),
-                "attempts": attempts,
-            }
-        )
+        update = {
+            "episode_id": ep["id"],
+            "status": status,
+            "topic_id": target,
+            "expected_updated_at": ep.get("updated_at"),
+            "attempts": attempts,
+        }
+        if not target and ep["id"] in reasons:
+            update["reason"] = reasons[ep["id"]]
+        plan["staged_updates"].append(update)
