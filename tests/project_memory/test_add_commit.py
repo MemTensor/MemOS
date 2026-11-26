@@ -122,6 +122,7 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
         "topic_name": "Connection pool",
         "topic_summary": "",
         "topic_description": "",
+        "deliverable": "Connection pool",
     }
     draft = draft_for("one")
     episode(store, "one", draft)
@@ -150,6 +151,7 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
     assert topic["id"].startswith("topic_") and first["topic_ids"] == [topic["id"]]
     assert first["created_topic_ids"] == [topic["id"]]
     assert topic["created_by_episode_id"] == "one" and topic["last_commit_key"] == "one:1"
+    assert topic["deliverable"] == "Connection pool"
     committed = store.load_episode("one")
     assert committed["commit_key"] == "one:1" and committed["topic_id"] == topic["id"]
     assert committed["outcome"] == "committed" and committed["stage"] == "done"

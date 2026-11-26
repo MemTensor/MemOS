@@ -2,7 +2,8 @@
 
 The organize algorithm keeps working with one in-memory Topic dict per Topic: `decisions`,
 `experiences` and `timeline` lists of entry dicts plus the Add fields `committed_at`,
-`last_commit_key`, `created_by_episode_id` and `embedding_model_id` (kept in `topics.extra`).
+`last_commit_key`, `created_by_episode_id`, `embedding_model_id` and the `deliverable` Formation
+named it after (kept in `topics.extra`).
 This module is the adapter between that representation and the storage layer:
 
 - read: topic and entry rows are assembled into the item models of `memos.project_dbs.item`
@@ -70,6 +71,7 @@ TOPIC_EXTRA_FIELDS = (
     "last_commit_key",
     "created_by_episode_id",
     "embedding_model_id",
+    "deliverable",
 )
 ITEM_VERSION = "item_version"
 
