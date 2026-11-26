@@ -89,3 +89,47 @@ def test_revision_record_fits_the_timeline_limit_and_keeps_both_sides():
     assert count_units(text) <= 40
     assert text.startswith("张三 将结论从「旧") and "改为「新" in text
     assert _revision_text("张三", "8", "16") == "张三 将结论从「8」改为「16」"
+
+
+def _contested_changeset():
+    decision = {
+        "content": "月报金额改为从 amount 列读取",
+        "time": "2026-11-05T00:00:00Z",
+        "user_ids": ["u1"],
+        "user_labels": {"u1": "林工", "u2": "周工"},
+        "conflicts": [
+            {"content": "月报金额继续从 journal 正文提取", "user_ids": ["u2"]},
+        ],
+    }
+    topic = {
+        "id": "topic-2",
+        "topic_name": "ledger 月报",
+        "decisions": [decision, {"content": "月报按 UTC 统计", "time": "2026-11-01T00:00:00Z"}],
+        "experiences": [],
+        "timeline": [],
+    }
+    return {"topics": [{"topic": topic}], "warnings": []}
+
+
+def test_a_contested_decision_is_stated_as_undecided_with_every_side():
+    answer = {
+        "summary": "ledger 月报",
+        "description": "金额来源尚未定论：林工主张读 amount 列，周工主张从 journal 正文提取。",
+    }
+    writer = Writer(answer)
+    out = rewrite_metadata(writer, _contested_changeset())
+    facts = writer.inputs[0]["current_facts"]
+    assert facts[0] == (
+        "尚未定论：当前结论「月报金额改为从 amount 列读取」（林工）；"
+        "另有周工主张「月报金额继续从 journal 正文提取」"
+    )
+    assert facts[1] == "月报按 UTC 统计"
+    assert out["topics"][0]["topic"]["topic_description"] == answer["description"]
+    assert out["warnings"] == []
+
+
+def test_prompt_requires_undecided_decisions_to_list_each_side():
+    writer = Writer({"summary": "导出重试", "description": "导出失败重试 2 次。"})
+    rewrite_metadata(writer, _changeset(), LIMITS)
+    assert "尚未定论" in writer.prompts[0]
+    assert "不能只写其中一方" in writer.prompts[0]
