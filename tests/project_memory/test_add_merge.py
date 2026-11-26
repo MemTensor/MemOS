@@ -704,3 +704,81 @@ def test_witnessed_validation_lets_an_experience_be_verified(witnessed, status):
     (experience,) = change["topics"][0]["topic"]["experiences"]
     assert experience["exp_status"] == status
     assert "validation_witnessed" not in experience["card"]
+
+
+class JudgingWriter(Writer):
+    """dec.update says the new rule conflicts; the judge answers the same-object question."""
+
+    def __init__(self, same, output):
+        super().__init__(output)
+        self.same = same
+        self.questions = []
+
+    def judge(self, scope, state, questions):
+        self.calls.append(scope)
+        self.questions.append((state, questions))
+        if isinstance(self.same, Exception):
+            raise self.same
+        return {"same": SimpleNamespace(value=self.same)}
+
+
+def _shift_conflict(same):
+    """v3 fleet: 赵工's morning-shift rule exists; 孙工 states the night-shift departure time."""
+    stored = {
+        "id": "morning",
+        "content": "早班 6 点发车，晚到 10 分钟这班就取消。",
+        "time": "2026-10-22T01:00:00Z",
+        "user_ids": ["zhao"],
+        "source": {"quote": "早班 6 点发车，晚到 10 分钟这班就取消。"},
+        "history": [],
+        "conflicts": [],
+    }
+    data = plan_for(
+        {
+            "kind": "decision",
+            "content": "夜班 22 点发车。",
+            "quote": "夜班 22 点发车。",
+            "authors": ["sun"],
+            "author_name": "孙工",
+        }
+    )
+    data["assignments"][0]["topic"]["decisions"] = [stored]
+    writer = JudgingWriter(
+        same,
+        {
+            "dec.update": {
+                "results": [
+                    {"n": 1, "decision_id": "morning", "same_as": None, "action": "conflict"}
+                ]
+            }
+        },
+    )
+    return writer, prepare_merge(writer, data)["topics"][0]["topic"]["decisions"]
+
+
+def test_a_rule_on_another_object_is_a_new_decision_not_a_conflict():
+    writer, decisions = _shift_conflict("no")
+    assert writer.calls == ["dec.update", "dec.same_object"]
+    assert [d["content"] for d in decisions] == [
+        "早班 6 点发车，晚到 10 分钟这班就取消。",
+        "夜班 22 点发车。",
+    ]
+    assert all(not d["conflicts"] for d in decisions)
+    state, questions = writer.questions[0]
+    assert state["new"]["content"] == "夜班 22 点发车。"
+    assert state["existing"]["content"].startswith("早班 6 点发车")
+    assert "早班和夜班" in questions["same"]["instructions"]
+
+
+@pytest.mark.parametrize("same", ["yes", "unsure", ModelError("judge down")])
+def test_same_object_or_any_doubt_keeps_the_conflict(same):
+    _, decisions = _shift_conflict(same)
+    (decision,) = decisions
+    assert [c["content"] for c in decision["conflicts"]] == ["夜班 22 点发车。"]
+
+
+def test_decision_update_says_different_objects_are_different_matters():
+    from memos.project_memory.prompts import DECISION_UPDATE
+
+    assert "同一件事要求对象相同" in DECISION_UPDATE
+    assert "「早班 6 点发车」和「夜班 22 点发车」" in DECISION_UPDATE
