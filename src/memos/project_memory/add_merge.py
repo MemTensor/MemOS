@@ -159,6 +159,35 @@ def _own_revision(before: Decision, after: Decision, user_id: str) -> tuple[str,
     return (old, new) if old != new else None
 
 
+# A conflict or rewrite needs both decisions to rule on the same object. Sibling rules of one Topic
+# (the morning and the night shift, chilled and frozen goods) look like disagreeing values of one
+# rule to dec.update; one yes/no judge question keeps them as separate decisions.
+_SAME_OBJECT = (
+    "`new` 和 `existing` 是不是在给同一个对象定规则？对象指规则作用的那个具体事物，例如某个班次、"
+    "某类货品、某个接口、某个命令、某个文件、某张报表或某个配置项。对象不同时（如早班和夜班、"
+    "冷链货和冷冻货、写 README 和改表结构），即使规则写法一样、取值不同，也答 no；"
+    "对象相同、只是做法或取值不同，答 yes。"
+)
+
+
+def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
+    """False only when the judge says the two rule on different objects; any doubt keeps the plan."""
+    judge = getattr(hub, "judge", None)
+    if judge is None:
+        return True
+    state = {
+        "new": {"content": draft.content, "quote": draft.quote},
+        "existing": {"content": target.content, "quote": target.source.quote or ""},
+    }
+    try:
+        answers = judge(
+            "dec.same_object", state, {"same": {"type": "noul", "instructions": _SAME_OBJECT}}
+        )
+    except ModelError:
+        return True
+    return getattr((answers or {}).get("same"), "value", None) != "no"
+
+
 def _prepare_decision(hub: ModelHub, snapshot: dict, episode: dict, item: dict) -> None:
     topic_id = snapshot["id"]
     draft = _decision_draft(item)
@@ -172,6 +201,15 @@ def _prepare_decision(hub: ModelHub, snapshot: dict, episode: dict, item: dict) 
         else {}
     )
     plan = decision.decide(draft, model, candidates)
+    chosen = candidates.get(plan.decision_id or "")
+    if (
+        chosen is not None
+        and plan.action in (decision.OP_CONFLICT, decision.OP_REWRITE)
+        and not _same_object(hub, draft, chosen)
+    ):
+        plan.decision_id = None
+        plan.action = decision.OP_ADD
+        plan.guarded.append("新决策和那条决策的对象不同：按新增，不记冲突、不改写")
     conversation = episode.get("conversation_id") or ""
     target = candidates.get(plan.decision_id or "")
     if target is None:
