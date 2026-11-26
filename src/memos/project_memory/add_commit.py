@@ -209,6 +209,7 @@ def _write_topics(
         marks = {"last_commit_key": key, "embedding_model_id": model}
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
+            marks["deliverable"] = edit["topic"].get("deliverable")
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
     return ids, [ids[edit["topic"]["id"]] for edit in creates]
 
@@ -271,7 +272,7 @@ def _write_staged_updates(
         staged = {
             "status": update["status"],
             "domain": episode.get("staged_domain"),
-            "reason": episode.get("staged_reason"),
+            "reason": update.get("reason") or episode.get("staged_reason"),
             "at": (episode.get("staged_at") or now).isoformat(),
             "attempts": update["attempts"],
             "moved_to": target,
