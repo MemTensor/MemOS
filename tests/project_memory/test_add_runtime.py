@@ -636,3 +636,30 @@ def test_a_switch_drops_the_previous_topic_from_recall(store, monkeypatch):
     # First Episode: nothing before it; second: a switch; third: continues the second.
     assert seen[0] is None and seen[1] is None
     assert seen[2]["outcome"] == "staged"
+
+
+def test_dropped_drafts_are_kept_with_the_episode(store):
+    def judge(_scope, _prompt, _inputs):
+        return {"answers": {"continues": {"noul": "no"}}}
+
+    def write(_scope, _prompt, _inputs):
+        # The quote is not in the message, so this draft cannot be kept.
+        return {
+            "episode_summary": "导出",
+            "drafts": [
+                {"kind": "decision", "content": "导出 csv", "message_id": "x", "quote": "?"}
+            ],
+        }
+
+    hub = Mock()
+    hub.write.side_effect = write
+    hub.judge.side_effect = judge
+    work = []
+    runtime = EpisodeAddRuntime(store, hub, work.extend, Mock(), RuntimeSettings())
+    _conversation(runtime, "task", "Export prices.")
+    (closed,) = _close_and_publish(runtime)
+    _drain(runtime, work)
+    episode = store.load_episode(closed)
+    assert episode["outcome"] == "skipped"
+    assert "DRAFT_MESSAGE_NOT_IN_EPISODE" in episode["warnings"]
+    assert episode["draft_notes"][0]["reason"] == "message_not_in_episode"

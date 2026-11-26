@@ -567,8 +567,13 @@ class EpisodeAddRuntime:
                 "status": result["extract_status"],
                 "anchors": result["anchors"],
                 "anchor_keys": result["anchor_keys"],
+                # Dropped or rewritten drafts and why, so a review can see what extraction lost.
+                "draft_notes": result.get("draft_notes") or [],
             },
-            "warnings": warnings,
+            "warnings": [
+                *warnings,
+                *(f"DRAFT_{note['reason'].upper()}" for note in result.get("draft_notes") or []),
+            ],
         }
         summary = {"episode_summary": result["episode_summary"] or None}
         if result["drafts"]:
