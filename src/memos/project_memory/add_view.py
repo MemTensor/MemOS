@@ -343,6 +343,17 @@ class RelationalProjectView:
                 raise LookupError(f"主题不在这个 Space 里：{sorted(missing)}")
             return sorted(removed)
 
+    def delete_topics_by_id(self, topic_ids: list[str]) -> list[str]:
+        """Delete topics by ID in whichever space they are; entries cascade. Unknown IDs are
+        ignored. Returns the deleted IDs."""
+        if not topic_ids:
+            return []
+        with self.store.transaction() as cursor:
+            cursor.execute(
+                "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id", (list(topic_ids),)
+            )
+            return sorted(row["id"] for row in cursor.fetchall())
+
     def delete_index(self, key: str) -> None:
         """Indexes are derived by the database and cleared with their authoritative rows."""
 
