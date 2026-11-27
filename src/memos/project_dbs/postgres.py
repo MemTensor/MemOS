@@ -42,7 +42,11 @@ from memos.project_dbs.item import (
     TopicChangeSet,
     TopicFilter,
 )
-from memos.project_dbs.postgres_migration import is_legacy_layout, migrate_legacy_layout
+from memos.project_dbs.postgres_migration import (
+    is_legacy_layout,
+    migrate_legacy_layout,
+    upgrade_spec_layout,
+)
 from memos.project_dbs.postgres_rows import (
     _ENTRY_COLS,
     _TOPIC_COLS,
@@ -131,7 +135,8 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
     """Create the schema when project_entries is missing and migrate a legacy layout in
     place (see postgres_migration); a current install is left untouched so a restart needs
     no DDL privileges. Run in one transaction under _INIT_LOCK_KEY.
-    Returns "created", "migrated" or "current"."""
+    An install of an earlier spec revision is upgraded in place (upgrade_spec_layout).
+    Returns "created", "migrated", "upgraded" or "current"."""
     with tuple_cursor(cursor) as cur:
         cur.execute("SELECT to_regclass(%s)", (f"{schema}.project_entries",))
         if cur.fetchone()[0] is None:
@@ -140,6 +145,8 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
         if is_legacy_layout(cur, schema):
             migrate_legacy_layout(cur, ddl, schema)
             return "migrated"
+        if upgrade_spec_layout(cur, schema):
+            return "upgraded"
     return "current"
 
 

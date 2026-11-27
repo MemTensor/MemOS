@@ -269,7 +269,7 @@ class Message(BaseModel):  # one messages row: a raw message shared by all space
     project_id: str
     conversation_key: str  # the conversation id, or task:{task_id} without one
     message_id: str  # caller message id, generated on acceptance when missing
-    msg_seq: int  # order within the conversation, from 1, assigned on acceptance
+    message_seq: int  # order within the conversation, from 1, assigned on acceptance
     role: Literal["user", "assistant", "tool", "system"]
     role_id: str | None = None  # speaking member; user messages default to the caller user_id
     role_name: str | None = None
@@ -288,8 +288,8 @@ class Episode(BaseModel):  # one episodes row: consecutive messages of one conve
     id: str
     space_id: str
     conversation_key: str
-    message_seq_start: int  # msg_seq of the first message (closed range)
-    message_seq_end: int  # msg_seq of the last message (closed range), advanced while open
+    message_seq_start: int  # message_seq of the first message (closed range)
+    message_seq_end: int  # message_seq of the last message (closed range), advanced while open
     previous_episode_id: str | None = None  # reopen plan B: previous Episode after clear_time
     topic_id: str | None = None  # topic it went to; None when not filed
     episode_summary: str | None = None  # M02 trajectory summary

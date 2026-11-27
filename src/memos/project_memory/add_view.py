@@ -523,8 +523,8 @@ class RelationalProjectView:
                        SELECT 1 FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
                        WHERE e.space_id = %s AND e.conversation_key = m.conversation_key
                          AND j.project_id = m.project_id
-                         AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end)
-                   ORDER BY m.msg_seq""",
+                         AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end)
+                   ORDER BY m.message_seq""",
                 (conversation_id, space_id),
             )
             rows = cursor.fetchall()
@@ -544,7 +544,7 @@ class RelationalProjectView:
                     tool_args=tool.get("arguments", ""),
                     tool_call_id=row["tool_call_id"] or "",
                     notes=row["experience_notes"] or [],
-                    seq=row["msg_seq"],
+                    seq=row["message_seq"],
                     node_id=row["message_id"],
                 )
             )
