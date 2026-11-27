@@ -176,7 +176,7 @@ def check_migrated(cur, s: str) -> None:
         (s,),
     )
     assert {r[0] for r in tables} == {
-        "spaces", "domains", "topics", "project_entries", "messages", "episodes",
+        "spaces", "domains", "topics", "project_entries", "messages", "turns", "episodes",
         "add_space_state", "add_episode_events",
         "legacy_messages_v1", "legacy_episodes_v1", "legacy_episode_turns_v1",
     }  # fmt: skip
@@ -322,7 +322,7 @@ def test_init_migrates_the_project_memory_schema(pg_db, pg_conn, monkeypatch):
 
 
 def test_earlier_spec_install_is_upgraded(pg_conn, scratch_schema):
-    """An install with messages.msg_seq gets the column renamed to message_seq, once."""
+    """An install with messages.msg_seq and no turns table is brought up to date, once."""
     from memos.project_dbs.postgres import install_schema, render_ddl
 
     s = scratch_schema("pm_upgrade_test")
@@ -330,6 +330,7 @@ def test_earlier_spec_install_is_upgraded(pg_conn, scratch_schema):
     with pg_conn.cursor() as cur:
         cur.execute(ddl)
         cur.execute(f"ALTER TABLE {s}.messages RENAME COLUMN message_seq TO msg_seq")
+        cur.execute(f"DROP TABLE {s}.turns")
         assert install_schema(cur, ddl, schema=s) == "upgraded"
         assert install_schema(cur, ddl, schema=s) == "current"
         cur.execute(
@@ -338,3 +339,5 @@ def test_earlier_spec_install_is_upgraded(pg_conn, scratch_schema):
             (s, "%seq%"),
         )
         assert [row[0] for row in cur.fetchall()] == ["message_seq"]
+        cur.execute("SELECT to_regclass(%s)", (f"{s}.turns",))
+        assert cur.fetchone()[0] is not None

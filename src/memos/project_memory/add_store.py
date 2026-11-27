@@ -37,6 +37,7 @@ from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_dbs.postgres import install_schema, render_ddl
 
 from .add_layout import ADD_TABLES, aware_time, load_topics
+from .add_turns import backfill_turns
 
 
 if TYPE_CHECKING:
@@ -347,6 +348,12 @@ class PostgresAddStore:
             )
         if not present("add_jobs") or not present("add_episode_events"):
             cursor.execute(ADD_TABLES)
+        cursor.execute(
+            "SELECT EXISTS (SELECT 1 FROM messages) AND NOT EXISTS (SELECT 1 FROM turns) AS due"
+        )
+        if cursor.fetchone()["due"]:
+            # Conversations stored before the turns table existed.
+            backfill_turns(cursor)
         if present("add_space_state"):
             # Formation state now lives on spaces (resource_bindings, last_formation_time,
             # formation_version); copy what the layout migration has not, then drop the table.
