@@ -250,18 +250,18 @@ def check_migrated(cur, s: str) -> None:
          "quality_score": 0.7}
     ]  # fmt: skip
     assert entries["tl1"]["status"] == 0
-    # messages: msg_seq per conversation, role_id / agent_id filled
+    # messages: message_seq per conversation, role_id / agent_id filled
     assert fetch(
         cur,
-        f"""SELECT conversation_key, message_id, msg_seq, role_id, agent_id, accept_time
-            FROM {s}.messages ORDER BY conversation_key, msg_seq""",
+        f"""SELECT conversation_key, message_id, message_seq, role_id, agent_id, accept_time
+            FROM {s}.messages ORDER BY conversation_key, message_seq""",
     ) == [
         ("c1", "m1", 1, "alice", "codex", T),
         ("c1", "m2", 2, None, "codex", T),
         ("c1", "m3", 3, "carol", None, T + timedelta(minutes=5)),
         ("task:t9", "m9", 1, "alice", None, T),
     ]
-    # episodes: msg_seq ranges, topic from result / moved_to_topic_id, chat times
+    # episodes: message_seq ranges, topic from result / moved_to_topic_id, chat times
     assert fetch(
         cur,
         f"""SELECT id, message_seq_start, message_seq_end, previous_episode_id, topic_id,
@@ -319,3 +319,22 @@ def test_init_migrates_the_project_memory_schema(pg_db, pg_conn, monkeypatch):
         with pg_conn.cursor() as cur:
             cur.execute("DROP SCHEMA project_memory CASCADE")
         pg_db._init_schema()
+
+
+def test_earlier_spec_install_is_upgraded(pg_conn, scratch_schema):
+    """An install with messages.msg_seq gets the column renamed to message_seq, once."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    s = scratch_schema("pm_upgrade_test")
+    ddl = render_ddl(DIM, "simple", schema=s)
+    with pg_conn.cursor() as cur:
+        cur.execute(ddl)
+        cur.execute(f"ALTER TABLE {s}.messages RENAME COLUMN message_seq TO msg_seq")
+        assert install_schema(cur, ddl, schema=s) == "upgraded"
+        assert install_schema(cur, ddl, schema=s) == "current"
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = 'messages' AND column_name LIKE %s",
+            (s, "%seq%"),
+        )
+        assert [row[0] for row in cur.fetchall()] == ["message_seq"]
