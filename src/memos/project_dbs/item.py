@@ -264,7 +264,7 @@ class Page(BaseModel, Generic[T]):
     size: int
 
 
-# ---------- Add: raw messages and Episodes (messages, episodes tables) ----------
+# ---------- Add: raw messages, Turns and Episodes (messages, turns, episodes tables) ----------
 class Message(BaseModel):  # one messages row: a raw message shared by all spaces
     project_id: str
     conversation_key: str  # the conversation id, or task:{task_id} without one
@@ -282,6 +282,15 @@ class Message(BaseModel):  # one messages row: a raw message shared by all space
     accept_time: AwareDatetime  # first acceptance time
     task_id: str  # task that first accepted it
     content_sha256: str  # same id, different content -> MESSAGE_ID_CONFLICT
+
+
+class Turn(BaseModel):  # one turns row: a question-and-answer skeleton for retrieval
+    project_id: str
+    conversation_key: str  # same as messages
+    turn_id: str  # message_id of the Turn's first message
+    message_ids: list[str]  # the Turn's messages in message_seq order; short follow-ups merged in
+    content: str  # member words, the last Agent reply and the tools used
+    embedding: list[float] | None = Field(default=None, exclude=True)  # filled after acceptance
 
 
 class Episode(BaseModel):  # one episodes row: consecutive messages of one conversation in a space

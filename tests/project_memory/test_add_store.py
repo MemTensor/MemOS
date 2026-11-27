@@ -40,6 +40,7 @@ def test_schema_and_rollback(add_store):
             "add_jobs",
             "add_episode_events",
             "messages",
+            "turns",
             "episodes",
         }
 

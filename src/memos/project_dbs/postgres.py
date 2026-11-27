@@ -145,7 +145,7 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
         if is_legacy_layout(cur, schema):
             migrate_legacy_layout(cur, ddl, schema)
             return "migrated"
-        if upgrade_spec_layout(cur, schema):
+        if upgrade_spec_layout(cur, ddl, schema):
             return "upgraded"
     return "current"
 
