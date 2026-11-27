@@ -222,8 +222,8 @@ def _draft(
     owner = _origin_task(member)
     if not ref:
         return drop("quote_not_found")
-    if not owner or _origin_task(row) != owner:
-        return drop("other_task")
+    if not owner:
+        return drop("missing_task")
     member_statement = row["role"] in _ROLE_MEMBER and field == "/content"
     origin = raw.get("origin")
     if kind == "decision" and (not member_statement or origin == "delegated"):

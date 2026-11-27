@@ -166,21 +166,34 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
         }
 
 
-def test_commit_accepts_extracted_quote_with_source_whitespace(store):
+@pytest.mark.parametrize("separate_tasks", [False, True])
+def test_commit_accepts_extracted_quote_with_source_whitespace(store, separate_tasks):
     source_quote = "Updated the\u00a0connection pool."
-    acceptance = AddAcceptance(store, AcceptanceSettings(max_turns=1))
-    (episode_id,) = acceptance.accept(
+    acceptance = AddAcceptance(store, AcceptanceSettings())
+    messages = [
+        {"message_id": "request", "role": "user", "content": "Update the pool."},
+        {"message_id": "result", "role": "assistant", "content": f"Done. {source_quote}"},
+    ]
+    acceptance.accept(
         SimpleNamespace(
             task_id="pool-task",
             user_id="user",
             space_ids=["space"],
             conversation_id="pool",
-            messages=[
-                {"message_id": "request", "role": "user", "content": "Update the pool."},
-                {"message_id": "result", "role": "assistant", "content": f"Done. {source_quote}"},
-            ],
+            messages=messages[:1] if separate_tasks else messages,
         )
-    ).closed_episode_ids
+    )
+    if separate_tasks:
+        acceptance.accept(
+            SimpleNamespace(
+                task_id="result-task",
+                user_id="user",
+                space_ids=["space"],
+                conversation_id="pool",
+                messages=messages[1:],
+            )
+        )
+    (episode_id,) = acceptance.close_open("space")
     current = store.load_episode(episode_id)
     writer = SimpleNamespace(
         write=lambda *_args: {
@@ -196,6 +209,10 @@ def test_commit_accepts_extracted_quote_with_source_whitespace(store):
         }
     )
     (draft,) = extract_episode(writer, current, current["messages"])["drafts"]
+    assert draft["origin_task_id"] == "pool-task"
+    assert current["messages"][1]["origin_task_id"] == (
+        "result-task" if separate_tasks else "pool-task"
+    )
     with store.transaction() as cursor:
         cursor.execute(
             "UPDATE add_jobs SET stage = 'committing', attempt = 1, drafts = %s "

@@ -65,6 +65,28 @@ def test_decision_authorization_is_current_task_owned_and_quote_is_exact():
     assert not draft["reason_quote"]
 
 
+def test_timeline_keeps_turn_attribution_when_the_quote_is_from_another_task():
+    member = row("ask", "user", "Update the pool.", "request-task", role_id="alice")
+    reply = row("reply", "assistant", "Updated the pool.", "reply-task")
+    output = {
+        "episode_summary": "Pool update",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "Updated the pool.",
+                "message_id": "reply",
+                "quote": "Updated the pool.",
+            }
+        ],
+    }
+
+    (draft,) = extract_episode(Writer(output), {"id": "episode"}, [member, reply])["drafts"]
+
+    assert draft["origin_task_id"] == draft["source"]["task_id"] == "request-task"
+    assert draft["authors"] == ["alice"]
+    assert draft["source_refs"][0]["message_id"] == "reply"
+
+
 def test_truncation_preserves_original_and_revalidates_anchor_source():
     args = '{"file_path":"src/cache.py","text":"' + "x" * 20000 + '"}'
     messages = [
