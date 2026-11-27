@@ -51,16 +51,6 @@ def _occurs_whole(token: str, witness: str) -> bool:
     return re.search(pattern, witness) is not None
 
 
-def strip_tokens(text: str, tokens: set[str]) -> str:
-    """Remove whole key tokens from text, leaving values that merely contain them intact."""
-    spans = [
-        match.span() for match in _KEY_TOKEN.finditer(text) if match.group().rstrip(".-") in tokens
-    ]
-    for start, end in reversed(spans):
-        text = text[:start] + text[end:]
-    return text
-
-
 def _tool_action(name: str) -> str:
     name = name.lower()
     if any(word in name for word in ("write", "patch", "edit", "replace")):
