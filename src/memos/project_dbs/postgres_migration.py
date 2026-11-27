@@ -69,14 +69,19 @@ def is_legacy_layout(cursor: Any, schema: str = SCHEMA) -> bool:
         return bool({"time", "history"} & _columns(cur, schema, "project_entries"))
 
 
-def upgrade_spec_layout(cursor: Any, schema: str = SCHEMA) -> bool:
+def upgrade_spec_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> bool:
     """Bring an install of an earlier spec revision up to date: messages.msg_seq became
-    message_seq. Returns whether anything changed."""
+    message_seq, and the turns table was added (`ddl` is idempotent and creates it). Returns
+    whether anything changed."""
+    changed = False
     with tuple_cursor(cursor) as cur:
-        if "msg_seq" not in _columns(cur, schema, "messages"):
-            return False
-        cur.execute(f"ALTER TABLE {schema}.messages RENAME COLUMN msg_seq TO message_seq")
-        return True
+        if "msg_seq" in _columns(cur, schema, "messages"):
+            cur.execute(f"ALTER TABLE {schema}.messages RENAME COLUMN msg_seq TO message_seq")
+            changed = True
+        if not _exists(cur, schema, "turns"):
+            cur.execute(ddl)
+            changed = True
+    return changed
 
 
 def migrate_legacy_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> dict[str, int]:

@@ -151,6 +151,24 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
 -- 原文全文检索
 CREATE INDEX IF NOT EXISTS idx_messages_search_tsv ON project_memory.messages USING gin (search_tsv);
 
+-- 轮次：从一条成员原话到下一条成员原话之前的一轮，存问答骨架供按问题检索；由 Add 插件的存储读写
+CREATE TABLE IF NOT EXISTS project_memory.turns (
+    project_id          TEXT NOT NULL,                          -- 租户
+    conversation_key    TEXT NOT NULL,                          -- 同 messages
+    turn_id             TEXT NOT NULL,                          -- 本轮第一条消息的 message_id
+    message_ids         TEXT[] NOT NULL,                        -- 本轮消息，按 message_seq 排列；过短的成员原话并入上一轮
+    content             TEXT NOT NULL,                          -- 问答骨架：成员原话、最后一条 Agent 回复、用到的工具名
+    embedding           vector({embedding_dimension}),          -- 问答骨架的检索向量；受理不调模型，由 Add 后台补齐
+
+    PRIMARY KEY (project_id, conversation_key, turn_id),
+    FOREIGN KEY (project_id, conversation_key, turn_id)
+        REFERENCES project_memory.messages (project_id, conversation_key, message_id) ON DELETE CASCADE
+);
+-- 按消息找所在轮次
+CREATE INDEX IF NOT EXISTS idx_turns_message_ids ON project_memory.turns USING gin (message_ids);
+-- 问答骨架向量检索
+CREATE INDEX IF NOT EXISTS idx_turns_embedding   ON project_memory.turns USING hnsw (embedding vector_cosine_ops);
+
 -- Episode：一个 Space 内同一会话一段连续消息，messages.message_seq 的闭区间；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.episodes (
     id                  TEXT PRIMARY KEY,                       -- Episode ID

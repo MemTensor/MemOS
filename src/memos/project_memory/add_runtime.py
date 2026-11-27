@@ -45,6 +45,7 @@ from .add_dispatch import EpisodeDispatch, StageLease, label_for
 from .add_extraction import extract_episode, jsonable
 from .add_index import index_changeset, ranked_topics
 from .add_merge import VersionConflictError, prepare_merge, rebase_append_only, rewrite_metadata
+from .add_turns import embed_turns
 from .judge import ModelError
 
 
@@ -541,6 +542,14 @@ class EpisodeAddRuntime:
         if previous and previous["state"] != "extracted" and previous["outcome"] == "pending":
             self._wait(lease, episode, "previous", self.settings.previous_wait_seconds, 5)
             return
+        # Turn vectors are best-effort; acceptance stored the skeletons without one.
+        embed_turns(
+            self.store,
+            self.embedder,
+            episode["project_id"],
+            episode["conversation_key"],
+            [message["message_id"] for message in episode["messages"]],
+        )
         warnings = list(episode.get("warnings") or [])
         boundary = episode.get("boundary") or self._judge_boundary(lease, episode, warnings)
         result = extract_episode(

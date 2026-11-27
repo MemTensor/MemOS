@@ -7,6 +7,8 @@ different content is MESSAGE_ID_CONFLICT. A Turn is a user message plus the non-
 after it. In each Space the Turns join the conversation's open Episode, a contiguous message_seq
 range (`episodes`) with its `add_jobs` row; the Task that sent them is recorded in
 `add_jobs.task_ids` and its range in `organize_result.task_ranges`.
+The same transaction rewrites the conversation's last row of `turns` and adds the new ones
+(add_turns.sync_turns); their vectors are filled later by the worker.
 
 Whether an Episode closes is decided by M02 (add_boundary.CloseRules): idle and maximum wait
 (close_due_time), Turn count, input volume, a change of the domain set, a Turn that does not
@@ -34,6 +36,7 @@ from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
 from .add_metrics import task_metrics
 from .add_store import json_value, record_event
+from .add_turns import sync_turns
 
 
 if TYPE_CHECKING:
@@ -199,6 +202,14 @@ class AddAcceptance:
                 else self._switch_verdicts(cursor, ctx, spaces, raw_turns, stored)
             )
             turns = self._store_messages(cursor, ctx, raw_turns, stored)
+            new_seqs = [
+                message["message_seq"]
+                for turn in turns
+                for message in turn.messages
+                if message["message_id"] not in stored
+            ]
+            if new_seqs:
+                sync_turns(cursor, ctx.project_id, ctx.conversation_key, min(new_seqs))
             if exact_replay:
                 return AcceptedAdd(exact_replay, [], duplicate=True)
             closed = []
