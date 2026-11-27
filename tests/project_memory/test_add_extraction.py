@@ -8,15 +8,16 @@ from memos.project_memory.judge import ModelError
 
 
 class Writer:
-    def __init__(self, output):
+    def __init__(self, output, *retries):
         self.output = output
+        self.retries = iter(retries)
         self.calls = []
         self.prompts = []
 
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
-        return self.output
+        return self.output if len(self.calls) == 1 else next(self.retries, self.output)
 
 
 def row(mid, role, content, task="task-current", **extra):
@@ -388,9 +389,16 @@ def test_draft_never_stores_a_path_token_absent_from_the_witness():
     assert "src/cache.py" not in json.dumps(result["drafts"], ensure_ascii=False)
 
 
-def test_unverifiable_summary_token_is_removed_without_discarding_the_summary():
+@pytest.mark.parametrize(
+    ("summary", "reason"),
+    [
+        ("新增 safe_bulk_insert/upsert 两个安全批量接口", "summary_unwitnessed_tokens"),
+        ("", "summary_empty"),
+    ],
+)
+def test_retries_invalid_summary_and_keeps_verified_drafts(summary, reason):
     quote = "Add `safe_bulk_insert` and `safe_bulk_upsert` on `Database`."
-    summary = "成员要求在 Database 上新增 safe_bulk_insert/upsert 两个安全批量接口"
+    repaired = "在 Database 上新增 safe_bulk_insert 和 safe_bulk_upsert 两个安全批量接口"
     writer = Writer(
         {
             "episode_summary": summary,
@@ -402,10 +410,17 @@ def test_unverifiable_summary_token_is_removed_without_discarding_the_summary():
                     "quote": quote,
                 }
             ],
-        }
+        },
+        {"episode_summary": repaired, "drafts": []},
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", quote)])
-    assert result["episode_summary"] == "成员要求在 Database 上新增  两个安全批量接口"
+    assert result["episode_summary"] == repaired
+    assert [draft["content"] for draft in result["drafts"]] == ["新增安全批量接口"]
+    assert len(writer.calls) == 2
+    feedback = writer.calls[1][1]["validation_errors"]["summary"]
+    assert feedback["reason"] == reason
+    if summary:
+        assert feedback["unwitnessed"] == ["safe_bulk_insert/upsert"]
 
 
 def test_extraction_summary_leads_with_every_requested_deliverable():
@@ -433,7 +448,7 @@ def test_path_tokens_still_need_their_own_boundaries(claimed, source):
     assert unwitnessed_tokens(claimed, source)
 
 
-def test_summary_stripping_removes_whole_tokens_only():
+def test_summary_stays_empty_when_repairs_exhausted():
     quote = "重试次数改为 10，接口 api/v10，另记 3 次"
     writer = Writer(
         {
@@ -444,7 +459,12 @@ def test_summary_stripping_removes_whole_tokens_only():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", quote)])
-    assert result["episode_summary"] == "重试次数从 10 改为  次，接口"
+    assert result["episode_summary"] == ""
+    assert result["extract_status"] == "drafted"
+    assert [draft["content"] for draft in result["drafts"]] == ["重试 10 次"]
+    assert len(writer.calls) == 3
+    assert writer.calls[2][1]["validation_errors"]["summary"]["unwitnessed"] == ["1", "api/v1"]
+    assert result["draft_notes"][-1]["reason"] == "summary_unwitnessed_tokens"
 
 
 def _timezone_decision(context):
@@ -578,12 +598,55 @@ def test_dropped_drafts_say_why():
             },
         ],
     }
-    result = extract_episode(Writer(output), {"id": "e"}, [member])
+    writer = Writer(output)
+    result = extract_episode(writer, {"id": "e"}, [member])
     assert result["drafts"] == []
+    assert result["episode_summary"] == ""
+    assert len(writer.calls) == 3
     assert [note["reason"] for note in result["draft_notes"]] == [
         "quote_not_found",
         "message_not_in_episode",
     ]
+
+
+@pytest.mark.parametrize(
+    ("invalid", "reason", "message_id"),
+    [
+        (
+            {"kind": "decision", "content": "导出价格表", "message_id": "ask", "quote": "不在原文"},
+            "quote_not_found",
+            "ask",
+        ),
+        ({"kind": "decision", "quote": "导出价格表"}, "invalid_draft_structure", None),
+    ],
+)
+def test_retries_all_invalid_drafts_with_feedback(invalid, reason, message_id):
+    member = row("ask", "user", "导出价格表。")
+    draft = {"kind": "decision", "content": "导出价格表", "message_id": "ask"}
+    writer = Writer(
+        {"episode_summary": "导出价格表", "drafts": [invalid]},
+        {"episode_summary": "", "drafts": []},
+        {"episode_summary": "导出价格表", "drafts": [{**draft, "quote": "导出价格表"}]},
+    )
+
+    result = extract_episode(writer, {"id": "e"}, [member])
+
+    assert result["episode_summary"] == "导出价格表"
+    assert [item["content"] for item in result["drafts"]] == ["导出价格表"]
+    assert len(writer.calls) == 3
+    assert writer.calls[1][1]["validation_errors"]["drafts"] == [
+        {"reason": reason, "message_id": message_id}
+    ]
+
+
+def test_empty_extraction_without_validation_errors_is_skipped():
+    writer = Writer({"episode_summary": "", "drafts": []})
+
+    result = extract_episode(writer, {"id": "e"}, [row("ask", "user", "请重复刚才的话。")])
+
+    assert result["extract_status"] == "skipped"
+    assert result["episode_summary"] == ""
+    assert len(writer.calls) == 1
 
 
 def test_extraction_prompt_states_the_v3_review_rules():
