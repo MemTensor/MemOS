@@ -4,7 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from memos.project_memory.add_layout import import_topics
-from memos.project_memory.add_merge import prepare_merge, rebase_append_only, rewrite_metadata
+from memos.project_memory.add_merge import (
+    prepare_merge,
+    rebase_append_only,
+    refresh_metadata,
+)
 from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.judge import ModelError
 from memos.project_memory.service import ProjectMemoryService
@@ -113,8 +117,24 @@ def test_existing_decision_rewrite_retains_history_and_does_not_mutate_snapshot(
     assert record["source_refs"][0]["message_id"] == "message"
 
 
+def test_merge_carries_the_metadata_written_when_the_episode_attached():
+    """stage3 writes summary and description; stage4 merges entries and keeps them as is."""
+    plan = plan_for({"kind": "timeline", "content": "池大小设为 16"})
+    plan["assignments"][0]["metadata"] = {
+        "topic_summary": "连接池大小",
+        "topic_description": "连接池调为 16，已发布。",
+    }
+    writer = Writer()
+    change = prepare_merge(writer, plan)
+    proposed = change["topics"][0]["topic"]
+    assert proposed["topic_summary"] == "连接池大小"
+    assert proposed["topic_description"] == "连接池调为 16，已发布。"
+    assert writer.calls == []
+
+
 def test_append_rebase_keeps_concurrent_entries_and_rewrites_metadata():
-    change = prepare_merge(Writer(), plan_for({"kind": "timeline", "content": "池大小设为 16"}))
+    plan = plan_for({"kind": "timeline", "content": "池大小设为 16"})
+    change = prepare_merge(Writer(), plan)
     assert change["kind"] == "append"
     base = change["topics"][0]["topic"]
     concurrent = {
@@ -129,7 +149,7 @@ def test_append_rebase_keeps_concurrent_entries_and_rewrites_metadata():
     writer = Writer(
         {"episode.metadata": {"summary": "已发布 99 台机器", "description": "后续扩大部署"}}
     )
-    ready = rewrite_metadata(writer, rebased)
+    ready = refresh_metadata(writer, rebased, plan, [base | {"version": 2}])
     assert writer.calls == ["episode.metadata", "episode.metadata"]
     proposed = ready["topics"][0]["topic"]
     assert "99" not in proposed["topic_summary"]
