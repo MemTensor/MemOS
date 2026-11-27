@@ -44,7 +44,13 @@ from .add_commit import (
 from .add_dispatch import EpisodeDispatch, StageLease, label_for
 from .add_extraction import extract_episode, jsonable
 from .add_index import index_changeset, ranked_topics
-from .add_merge import VersionConflictError, prepare_merge, rebase_append_only, rewrite_metadata
+from .add_merge import (
+    VersionConflictError,
+    attach_metadata,
+    prepare_merge,
+    rebase_append_only,
+    refresh_metadata,
+)
 from .add_turns import embed_turns
 from .judge import ModelError
 
@@ -372,7 +378,7 @@ class EpisodeAddRuntime:
             self._back_off(space_id)
             return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
         changeset = index_changeset(
-            rewrite_metadata(self.hub, prepare_merge(self.hub, plan)),
+            prepare_merge(self.hub, attach_metadata(self.hub, plan)),
             self.embedder,
             self.store.dim,
             model_id=self.embedding_model_id,
@@ -661,6 +667,10 @@ class EpisodeAddRuntime:
         if data.get("lock_token") and not self._renew(episode, data["lock_token"]):
             self._restart(lease, episode)
             return
+        if plan["assignments"]:
+            # Stage3 writes the summary and description as the Episodes attach; stage4 only
+            # merges entries.
+            plan = attach_metadata(self.hub, plan)
         data = {**data, "plan": plan, "retries": 0}
         if plan["assignments"]:
             self._advance(lease, stage="awaiting_merge", organize_result=data)
@@ -687,7 +697,7 @@ class EpisodeAddRuntime:
             self._restart(lease, episode)
             return
         changeset = index_changeset(
-            rewrite_metadata(self.hub, data["changeset"]),
+            data["changeset"],
             self.embedder,
             self.store.dim,
             model_id=self.embedding_model_id,
@@ -727,10 +737,12 @@ class EpisodeAddRuntime:
             ids = [edit["topic"]["id"] for edit in changes["topics"]]
             topics = self.store.read_topics(episode["space_id"], topic_ids=ids)
             try:
-                data["changeset"] = rebase_append_only(changes, topics)
+                rebased = rebase_append_only(changes, topics)
             except VersionConflictError:
                 pass
             else:
+                plan = lease.data.get("plan") or {}
+                data.update(plan=plan, changeset=refresh_metadata(self.hub, rebased, plan, topics))
                 self._advance(
                     lease, stage="committing", attempt=lease.attempt + 1, organize_result=data
                 )
