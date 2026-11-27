@@ -73,6 +73,7 @@ _ASSIGN_BATCH = (
     + _DELIVERABLE_RULE
     + _SOURCE_RULE
     + """上段承接和同一会话只说明发生顺序，连续的请求常常已转到下一项工作，不能单独作为归入依据。
+每条可能带 formation_rejected（Formation 没能把这组分建成新工作的原因）：按交付对象挑出它推进的那个候选 Topic，确实没有就返回 stage。
 为每个 episode_id 原样返回一行，不得重复、遗漏或从其他行借用 Topic ID。
 输出 JSON {"assignments":[{"episode_id":输入ID,"action":"stage"},
 {"episode_id":输入ID,"action":"attach","topic_id":该条候选ID,
@@ -350,23 +351,45 @@ def _choose_topic(
     return _assignment_choice(output, candidates, episode)
 
 
-# Formation found no new work here; the Episode may still advance a Topic it recalled.
-_FALLBACK_REASONS = frozenset({"not_independent", "insufficient_evidence"})
+# A group that cannot be its own Topic may still be progress of a Topic a member recalled. A
+# different Domain or an unusable name is a different matter: those are not retried.
+_NOT_ATTACHABLE = frozenset({"empty", "domain_mismatch", "invalid_name", "name_collision"})
 
 
-def _rejection_fallback(
+def _attach_rejected(
     hub: ModelHub, rejected: list[dict], episodes: list[dict], candidates: dict[str, list[dict]]
 ) -> list[tuple[dict, list[dict]]]:
-    """Ask once more, per Episode, which recalled Topic a rejected Formation cluster advances."""
+    """One batched assignment round for every Episode Formation could not make a Topic of.
+
+    Each Episode keeps its own recalled candidates, so a group turned down for its grouping can
+    still be attached to the Topic that Episode actually advances.
+    """
     by_id = {ep["id"]: ep for ep in episodes}
+    rows = [
+        {
+            "episode_id": eid,
+            "formation_rejected": row["reason"],
+            **_assignment_input(by_id[eid], candidates.get(eid) or []),
+        }
+        for row in rejected
+        if row["reason"] not in _NOT_ATTACHABLE
+        for eid in row["episode_ids"]
+        if candidates.get(eid)
+    ]
     chosen = []
-    for row in rejected:
-        if row["reason"] not in _FALLBACK_REASONS:
-            continue
-        for eid in row["episode_ids"]:
-            recalled = candidates.get(eid) or []
-            target = _choose_topic(hub, by_id[eid], recalled, formation_rejected=row["reason"])
-            if target:
+    for start in range(0, len(rows), _ASSIGN_BATCH_SIZE):
+        batch = rows[start : start + _ASSIGN_BATCH_SIZE]
+        expected = {row["episode_id"] for row in batch}
+        result = hub.write("episode.assign.batch", _ASSIGN_BATCH, {"episodes": batch})
+        answers = result.get("assignments") if isinstance(result, dict) else None
+        if not isinstance(answers, list) or len(answers) != len(expected):
+            raise ModelError("Batch Topic assignment requires one result per Episode")
+        for answer in answers:
+            eid = answer.get("episode_id") if isinstance(answer, dict) else None
+            if not isinstance(eid, str) or eid not in expected:
+                raise ModelError("Batch Topic assignment has an invalid or duplicate Episode ID")
+            expected.remove(eid)
+            if target := _assignment_choice(answer, candidates[eid], by_id.get(eid)):
                 chosen.append((target, [by_id[eid]]))
     return chosen
 
@@ -418,39 +441,6 @@ def _quoted_reference(quote: Any, episode: dict | None) -> bool:
     if not isinstance(quote, str) or len(_squash(quote)) < 2:
         return False
     return _squash(quote) in _seen_text(episode)
-
-
-def _reassign_staged(
-    hub: ModelHub, staged: list[dict], topics: list[dict]
-) -> tuple[dict[str, dict], dict[str, list[dict]]]:
-    """Decide independent scoped assignments and retain the topic recalls for clustering."""
-    if len({episode["id"] for episode in staged}) != len(staged):
-        raise ModelError("Formation has duplicate staged Episode IDs")
-    scoped = {}
-    inputs = []
-    by_id = {episode["id"]: episode for episode in staged}
-    for episode in staged:
-        if candidates := recall_candidates(episode, topics):
-            eid = episode["id"]
-            scoped[eid] = candidates
-            inputs.append({"episode_id": eid, **_assignment_input(episode, candidates)})
-
-    choices = {}
-    for start in range(0, len(inputs), _ASSIGN_BATCH_SIZE):
-        batch = inputs[start : start + _ASSIGN_BATCH_SIZE]
-        expected = {row["episode_id"] for row in batch}
-        result = hub.write("episode.assign.batch", _ASSIGN_BATCH, {"episodes": batch})
-        rows = result.get("assignments") if isinstance(result, dict) else None
-        if not isinstance(rows, list) or len(rows) != len(expected):
-            raise ModelError("Batch Topic assignment requires one result per Episode")
-        for row in rows:
-            eid = row.get("episode_id") if isinstance(row, dict) else None
-            if not isinstance(eid, str) or eid not in expected:
-                raise ModelError("Batch Topic assignment has an invalid or duplicate Episode ID")
-            expected.remove(eid)
-            if target := _assignment_choice(row, scoped[eid], by_id.get(eid)):
-                choices[eid] = target
-    return choices, scoped
 
 
 def _assign(plan: dict, topic: dict, episodes: list[dict]) -> None:
@@ -604,7 +594,7 @@ def _formation_topics(
             "existing_topics": existing,
         },
     )
-    clusters = output.get("clusters")
+    clusters = output.get("clusters") if isinstance(output, dict) else None
     if not isinstance(clusters, list):
         raise ModelError("Formation must return clusters")
     by_id = {ep["id"]: ep for ep in episodes}
@@ -854,21 +844,19 @@ def _form(
     """Reassign staged Episodes, cluster the rest and record each Episode's staged update."""
     pending = [carrier] if carrier else []
     pending_candidates = {carrier["id"]: candidates or []} if carrier else {}
+    for ep in staged:
+        pending.append(ep)
+        pending_candidates.setdefault(ep["id"], recall_candidates(ep, topics))
     selected = []
     try:
-        reassigned, staged_candidates = _reassign_staged(hub, staged, topics)
-        for ep in staged:
-            if target := reassigned.get(ep["id"]):
-                selected.append((target, [ep]))
-            else:
-                pending.append(ep)
-                pending_candidates[ep["id"]] = staged_candidates.get(ep["id"], [])
         rejected: list[dict] = []
         warnings: list[str] = []
+        # One clustering round: each group either becomes a Topic or names one it continues.
+        # A group that cannot be a Topic then gets one batched attach round (see below).
         selected.extend(
             _formation_topics(hub, pending, pending_candidates, space, rejected, warnings)
         )
-        selected.extend(_rejection_fallback(hub, rejected, pending, pending_candidates))
+        selected.extend(_attach_rejected(hub, rejected, pending, pending_candidates))
     except ModelError:
         plan["warnings"].append("FORMATION_MODEL_UNAVAILABLE")
         return

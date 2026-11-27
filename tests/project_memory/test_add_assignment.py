@@ -245,7 +245,7 @@ def staged_choice(eid, target):
     }
 
 
-def test_formation_reassigns_old_episodes_in_scoped_bounded_batches():
+def test_formation_clusters_every_staged_episode_with_its_own_candidates():
     current = episode("new")
     candidates = [topic("project-topic", "project"), topic("other-topic", "other")]
     old = [episode(f"old-{i}", domains=["project"] if i % 2 == 0 else ["other"]) for i in range(10)]
@@ -254,19 +254,7 @@ def test_formation_reassigns_old_episodes_in_scoped_bounded_batches():
     old[1]["drafts"] = [{"kind": "timeline"}]
     no_match = episode("no-match", domains=["unavailable"])
     foreign = episode("foreign", space_id="foreign-space")
-    choices = [
-        {"episode_id": "old-0", "action": "stage"},
-        {"episode_id": "old-1", "action": "stage"},
-        *[staged_choice(f"old-{i}", candidates[i % 2]["id"]) for i in range(2, len(old))],
-    ]
-    writer = Writer(
-        [
-            {"action": "stage"},
-            {"assignments": list(reversed(choices[:8]))},
-            {"assignments": list(reversed(choices[8:]))},
-            {"clusters": []},
-        ]
-    )
+    writer = Writer([{"action": "stage"}, {"clusters": []}])
     plan = organize_episode(
         writer,
         current,
@@ -276,22 +264,11 @@ def test_formation_reassigns_old_episodes_in_scoped_bounded_batches():
         now=NOW,
         all_topics=[*candidates, topic("foreign-topic", "project", space_id="foreign-space")],
     )
-    assert [scope for scope, _ in writer.calls] == [
-        "episode.assign",
-        "episode.assign.batch",
-        "episode.assign.batch",
-        "episode.formation",
-    ]
-    assert [len(inputs["episodes"]) for _, inputs in writer.calls[1:3]] == [8, 2]
-    judged = [ep for _, inputs in writer.calls[1:3] for ep in inputs["episodes"]]
-    assert [(ep["episode_id"], [c["id"] for c in ep["candidates"]]) for ep in judged] == [
-        (f"old-{i}", [candidates[i % 2]["id"]]) for i in range(10)
-    ]
-    assert "secret draft content" not in str(judged)
-    assert [ep["id"] for ep in writer.calls[-1][1]["episodes"]] == [
+    # One clustering round after the carrier's own assignment; no per-Episode pre-pass.
+    assert [scope for scope, _ in writer.calls] == ["episode.assign", "episode.formation"]
+    assert [ep["id"] for ep in writer.calls[1][1]["episodes"]] == [
         "new",
-        "old-0",
-        "old-1",
+        *[f"old-{i}" for i in range(10)],
         "no-match",
     ]
     assert plan["formation"] == {"version": 2, "consumed": 11}
@@ -300,37 +277,13 @@ def test_formation_reassigns_old_episodes_in_scoped_bounded_batches():
     assert by_id["old-1"]["status"] == "archived"
     assert by_id["no-match"]["status"] == "active"
     assert [row["attempts"] for row in plan["staged_updates"]] == [3, 3, *([1] * 9)]
-    assert [ep["id"] for ep in plan["assignments"][0]["episodes"]] == [
-        "old-2",
-        "old-4",
-        "old-6",
-        "old-8",
-    ]
 
 
 @pytest.mark.parametrize(
     "reply",
-    [
-        [],
-        {"assignments": [{"episode_id": "old-b", "action": "stage"}]},
-        {"assignments": [{"episode_id": "old-a", "action": "stage"}] * 2},
-        {
-            "assignments": [
-                {"episode_id": "old-a", "action": "stage"},
-                {"episode_id": "foreign", "action": "stage"},
-            ]
-        },
-        {
-            "assignments": [
-                staged_choice("old-a", "other-topic"),
-                staged_choice("old-b", "other-topic"),
-            ]
-        },
-        {"assignments": [staged_choice("old-a", "project-topic"), "bad-slot"]},
-        ModelError("batch backend unavailable"),
-    ],
+    [[], {"assignments": []}, {"clusters": "none"}, ModelError("formation backend unavailable")],
 )
-def test_invalid_formation_reassignment_preserves_the_staging_plan(reply):
+def test_invalid_formation_reply_preserves_the_staging_plan(reply):
     current = episode("new")
     candidates = [topic("project-topic", "project"), topic("other-topic", "other")]
     writer = Writer([reply])
@@ -343,90 +296,99 @@ def test_invalid_formation_reassignment_preserves_the_staging_plan(reply):
         now=NOW,
         all_topics=candidates,
     )
-    assert [scope for scope, _ in writer.calls] == ["episode.assign.batch"]
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     assert plan["staging"]["episode_id"] == "new"
     assert plan["warnings"] == ["FORMATION_MODEL_UNAVAILABLE"]
     assert plan["assignments"] == plan["staged_updates"] == []
     assert plan["formation"] is None
 
 
-def test_failed_later_batch_discards_earlier_reassignments():
-    old = [episode(f"old-{index}") for index in range(9)]
+def test_a_failed_attach_round_discards_the_whole_plan():
     candidate = topic("existing", "project")
-    writer = Writer(
-        [
-            {"assignments": [staged_choice(ep["id"], "existing") for ep in old[:8]]},
-            ModelError("batch backend unavailable"),
+    formation = {
+        "clusters": [
+            {
+                "episode_ids": ["new"],
+                "domain": "project",
+                "name": "Cache deployment",
+                "independently_deliverable": True,
+                "affects_existing_decisions": False,
+            },
+            {
+                "episode_ids": ["old"],
+                "domain": "project",
+                "name": "Cache rollout",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True,
+            },
         ]
-    )
+    }
+    writer = Writer([formation, ModelError("attach backend unavailable")])
     plan = organize_episode(
         writer,
         episode("new"),
         [],
-        old,
+        [episode("old")],
         {"staged_since_last_formation": 9},
         now=NOW,
         all_topics=[candidate],
     )
-    assert len(writer.calls) == 2
+    assert [scope for scope, _ in writer.calls] == ["episode.formation", "episode.assign.batch"]
     assert plan["staging"]["episode_id"] == "new"
     assert plan["warnings"] == ["FORMATION_MODEL_UNAVAILABLE"]
     assert plan["assignments"] == plan["staged_updates"] == []
     assert plan["formation"] is None
 
 
-def test_batched_formation_reassignment_uses_the_same_evidence_guards():
-    current = episode("new")
+def test_attach_after_rejection_uses_the_same_evidence_guards():
     old = episode("old", anchor_keys=["path:README.md"])
     candidate = topic("existing", "project", anchor_keys=["path:README.md"])
     weak_choice = {**staged_choice("old", "existing"), "positive_basis": "shared_anchor"}
-    writer = Writer([{"assignments": [weak_choice]}, {"clusters": []}])
+    formation = {
+        "clusters": [
+            {
+                "episode_ids": ["old"],
+                "domain": "project",
+                "name": "Cache rollout",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True,
+            },
+        ]
+    }
+    writer = Writer([formation, {"assignments": [weak_choice]}])
     plan = organize_episode(
         writer,
-        current,
+        episode("new"),
         [],
         [old],
         {"staged_since_last_formation": 9},
         now=NOW,
         all_topics=[candidate],
     )
-    assert [ep["id"] for ep in writer.calls[-1][1]["episodes"]] == ["new", "old"]
-    assert plan["assignments"] == plan["warnings"] == []
-    assert plan["staged_updates"][0]["status"] == "active"
+    assert [scope for scope, _ in writer.calls] == ["episode.formation", "episode.assign.batch"]
+    assert plan["assignments"] == []
+    updates = {row["episode_id"]: row for row in plan["staged_updates"]}
+    assert updates["old"]["status"] == "active"
 
 
 def test_formation_keeps_bounded_context_from_unresolved_episode_domains():
     current = episode("new")
     unresolved = episode("unresolved", domains=["reliability"])
     related = episode("related", domains=["reliability"])
-    resolved = episode("resolved", domains=["other"])
     primary = [topic(f"primary-{i:02}", "project") for i in range(20)]
     secondary = [topic(f"secondary-{i:02}", "reliability") for i in range(20)]
     all_topics = [
         *primary,
         *secondary,
-        topic("attached", "other"),
         topic("out-of-scope", "unrelated"),
         topic("foreign", "reliability", space_id="foreign"),
     ]
-    writer = Writer(
-        [
-            {"action": "stage"},
-            {
-                "assignments": [
-                    {"episode_id": "unresolved", "action": "stage"},
-                    {"episode_id": "related", "action": "stage"},
-                    staged_choice("resolved", "attached"),
-                ]
-            },
-            {"clusters": []},
-        ]
-    )
+    writer = Writer([{"action": "stage"}, {"clusters": []}])
     plan = organize_episode(
         writer,
         current,
         recall_candidates(current, all_topics),
-        [unresolved, related, resolved],
+        [unresolved, related],
         {"staged_since_last_formation": 9},
         now=NOW,
         all_topics=all_topics,
@@ -441,7 +403,7 @@ def test_formation_keeps_bounded_context_from_unresolved_episode_domains():
             ["new"] if candidate["domain"] == "project" else ["unresolved", "related"]
         )
     assert {candidate["domain"] for candidate in existing} == {"project", "reliability"}
-    assert plan["assignments"][0]["topic"]["id"] == "attached"
+    assert plan["assignments"] == []
 
 
 def formation_reply(ids, name="Cache deployment"):
@@ -547,9 +509,7 @@ def test_formation_attaches_a_cluster_to_an_existing_topic_every_member_recalled
             {"episode_ids": ["new", "old"], "topic_id": "combine", "same_deliverable": True}
         ]
     }
-    writer = Writer(
-        [{"action": "stage"}, {"assignments": [{"episode_id": "old", "action": "stage"}]}, reply]
-    )
+    writer = Writer([{"action": "stage"}, reply])
     candidates = recall_candidates(new, [existing])
     plan = _formation_plan(writer, new, [old], candidates, all_topics=[existing])
     (assignment,) = plan["assignments"]
@@ -570,7 +530,13 @@ def test_formation_rejects_an_existing_topic_not_recalled_by_every_member():
             {"episode_ids": ["new", "old"], "topic_id": "combine", "same_deliverable": True}
         ]
     }
-    writer = Writer([{"action": "stage"}, reply])
+    writer = Writer(
+        [
+            {"action": "stage"},
+            reply,
+            {"assignments": [{"episode_id": "new", "action": "stage"}]},
+        ]
+    )
     candidates = recall_candidates(new, [existing])
     plan = _formation_plan(writer, new, [old], candidates, all_topics=[existing])
     assert plan["assignments"] == []
@@ -763,7 +729,16 @@ def test_formation_attach_needs_the_same_deliverable_judgment():
     old = episode("old", staged_at=NOW - timedelta(hours=3))
     reply = {"clusters": [{"episode_ids": ["new", "old"], "topic_id": "combine"}]}
     writer = Writer(
-        [{"action": "stage"}, {"assignments": [{"episode_id": "old", "action": "stage"}]}, reply]
+        [
+            {"action": "stage"},
+            reply,
+            {
+                "assignments": [
+                    {"episode_id": "new", "action": "stage"},
+                    {"episode_id": "old", "action": "stage"},
+                ]
+            },
+        ]
     )
     plan = _formation_plan(
         writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
@@ -893,7 +868,7 @@ def test_formation_warns_about_a_stance_in_the_name_without_rejecting():
     assert "FORMATION_STANCE_NAME:Cache 部署暂缓" in plan["warnings"]
 
 
-def _rejected_formation(reason, fallback):
+def _rejected_formation(reason, fallback=()):
     """The carrier and one staged Episode both recall `existing`; Formation turns them down."""
     existing = topic("ledger", "project", name="Cache rollout", deliverable="Cache rollout")
     drafts = None
@@ -907,14 +882,9 @@ def _rejected_formation(reason, fallback):
         reply["clusters"][0]["independently_deliverable"] = False
     elif reason == "invalid_name":
         reply["clusters"][0]["name"] = "2026-11 cache"
-    writer = Writer(
-        [
-            {"action": "stage"},
-            {"assignments": [{"episode_id": "old", "action": "stage"}]},
-            reply,
-            *fallback,
-        ]
-    )
+    elif reason == "domain_mismatch":
+        reply["clusters"][0]["domain"] = "other"
+    writer = Writer([{"action": "stage"}, reply, {"assignments": list(fallback)}])
     plan = _formation_plan(
         writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
     )
@@ -922,12 +892,21 @@ def _rejected_formation(reason, fallback):
 
 
 @pytest.mark.parametrize("reason", ["not_independent", "insufficient_evidence"])
-def test_rejected_formation_falls_back_to_the_topic_the_episode_advances(reason):
-    attach = {k: v for k, v in staged_choice("new", "ledger").items() if k != "episode_id"}
-    writer, plan = _rejected_formation(reason, [attach, {"action": "stage"}])
+def test_rejected_formation_attaches_in_one_batched_round(reason):
+    writer, plan = _rejected_formation(
+        reason, [staged_choice("new", "ledger"), {"episode_id": "old", "action": "stage"}]
+    )
     assert plan["formation"]["rejected"] == [{"episode_ids": ["new", "old"], "reason": reason}]
-    fallback = [inputs for scope, inputs in writer.calls if scope == "episode.assign"][1:]
-    assert [row["formation_rejected"] for row in fallback] == [reason, reason]
+    assert [scope for scope, _ in writer.calls] == [
+        "episode.assign",
+        "episode.formation",
+        "episode.assign.batch",
+    ]
+    batch = writer.calls[2][1]["episodes"]
+    assert [(row["episode_id"], row["formation_rejected"]) for row in batch] == [
+        ("new", reason),
+        ("old", reason),
+    ]
     (assignment,) = plan["assignments"]
     assert assignment["topic"]["id"] == "ledger"
     assert [row["id"] for row in assignment["episodes"]] == ["new"]
@@ -937,8 +916,11 @@ def test_rejected_formation_falls_back_to_the_topic_the_episode_advances(reason)
     assert updates["old"]["reason"] == f"FORMATION_{reason.upper()}"
 
 
-def test_rejected_formation_stays_staged_when_the_fallback_picks_no_topic():
-    writer, plan = _rejected_formation("not_independent", [{"action": "stage"}] * 2)
+def test_rejected_formation_stays_staged_when_the_attach_round_picks_no_topic():
+    writer, plan = _rejected_formation(
+        "not_independent",
+        [{"episode_id": "new", "action": "stage"}, {"episode_id": "old", "action": "stage"}],
+    )
     assert plan["assignments"] == []
     assert plan["staging"]["reason"] == "FORMATION_NOT_INDEPENDENT"
     (update,) = plan["staged_updates"]
@@ -947,21 +929,25 @@ def test_rejected_formation_stays_staged_when_the_fallback_picks_no_topic():
     assert update["reason"] == "FORMATION_NOT_INDEPENDENT"
 
 
-def test_fallback_attach_still_passes_the_assignment_guards():
+def test_attach_after_rejection_still_passes_the_assignment_guards():
     independent = {
         **{k: v for k, v in staged_choice("new", "ledger").items() if k != "episode_id"},
         "independently_deliverable": True,
         "affects_existing_decisions": False,
     }
-    _, plan = _rejected_formation("not_independent", [independent, {"action": "stage"}])
+    _, plan = _rejected_formation(
+        "not_independent",
+        [independent, {"episode_id": "old", "action": "stage"}],
+    )
     assert plan["assignments"] == []
 
 
-def test_other_formation_rejections_do_not_fall_back():
-    writer, plan = _rejected_formation("invalid_name", [])
-    assert plan["formation"]["rejected"][0]["reason"] == "invalid_name"
-    assert [scope for scope, _ in writer.calls].count("episode.assign") == 1
-    assert plan["staging"]["reason"] == "FORMATION_INVALID_NAME"
+@pytest.mark.parametrize("reason", ["invalid_name", "domain_mismatch"])
+def test_a_bad_name_or_domain_is_not_retried(reason):
+    writer, plan = _rejected_formation(reason)
+    assert plan["formation"]["rejected"][0]["reason"] == reason
+    assert [scope for scope, _ in writer.calls] == ["episode.assign", "episode.formation"]
+    assert plan["staging"]["reason"] == f"FORMATION_{reason.upper()}"
 
 
 def test_assign_prompt_handles_a_formation_rejection():
