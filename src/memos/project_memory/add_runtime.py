@@ -9,7 +9,6 @@ import time
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -35,7 +34,7 @@ from memos.mem_scheduler.schemas.task_schemas import (
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_episode, organize_staged, recall_candidates
-from .add_boundary import judge_boundary, unjudged
+from .add_boundary import judge_continuation, unjudged
 from .add_commit import (
     DraftWitnessError,
     EpisodeFenceError,
@@ -118,7 +117,7 @@ class EpisodeAddRuntime:
         self.embedder = self._metered(embedder, embedding_model_id) if embedder else None
         self.legacy_status = legacy_status
         self.embedding_model_id = embedding_model_id
-        self.acceptance = AddAcceptance(store, clock=self.now)
+        self.acceptance = AddAcceptance(store, clock=self.now, judge=hub)
         self.dispatch = EpisodeDispatch(store, lease_seconds=self.settings.stage_lease_seconds)
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
@@ -543,17 +542,7 @@ class EpisodeAddRuntime:
             self._wait(lease, episode, "previous", self.settings.previous_wait_seconds, 5)
             return
         warnings = list(episode.get("warnings") or [])
-        if episode.get("boundary") is None:
-            boundary = self._judge_boundary(lease, episode, warnings)
-            segments = _segments(episode["turns"], boundary["starts"])
-            siblings = self.dispatch.settle_boundary(lease, self.now(), episode, boundary, segments)
-            if siblings is None:
-                return  # Another worker owns the stage now.
-            for sibling in siblings:
-                self._publish(sibling)
-            if siblings:
-                episode = self.store.load_episode(lease.episode_id)
-                previous = episode.get("previous")
+        boundary = episode.get("boundary") or self._judge_boundary(lease, episode, warnings)
         result = extract_episode(
             self.hub,
             episode,
@@ -574,6 +563,7 @@ class EpisodeAddRuntime:
                 *warnings,
                 *(f"DRAFT_{note['reason'].upper()}" for note in result.get("draft_notes") or []),
             ],
+            "boundary": boundary,
         }
         summary = {"episode_summary": result["episode_summary"] or None}
         if result["drafts"]:
@@ -597,9 +587,10 @@ class EpisodeAddRuntime:
             )
 
     def _judge_boundary(self, lease: StageLease, episode: dict, warnings: list[str]) -> dict:
-        """Where the member's tasks start in this Episode and whether it continues the previous
-        one. A model failure is retried by the stage; on the last try the Episode keeps one
-        segment and is flagged BOUNDARY_MODEL_UNAVAILABLE instead of failing."""
+        """Does this Episode continue the previous Episode's work? The work itself was already
+        judged per Turn at Add time (add_boundary.judge_switch), so nothing is split here. A
+        model failure is retried by the stage; on the last try continuity is assumed and the
+        Episode is flagged BOUNDARY_MODEL_UNAVAILABLE instead of failing."""
         previous = episode.get("previous")
         prior = (
             {
@@ -610,7 +601,7 @@ class EpisodeAddRuntime:
             else None
         )
         try:
-            judged = judge_boundary(self.hub, boundary_turns(episode), prior)
+            judged = judge_continuation(self.hub, boundary_turns(episode), prior)
         except ModelError:
             if lease.data.get("retries", 0) < 3:
                 raise
@@ -856,14 +847,4 @@ def boundary_turns(episode: dict) -> list[dict]:
     return [
         {"member": "\n".join(turn["member"]), "agent": "\n".join(turn["agent"])}
         for turn in turns.values()
-    ]
-
-
-def _segments(turns: list[dict], starts: list[int]) -> list[tuple[int, int]]:
-    """msg_seq ranges of the segments that begin at the given Turn indexes."""
-    bounds = [*starts, len(turns)]
-    return [
-        (turns[begin]["seq_start"], turns[end - 1]["seq_end"])
-        for begin, end in pairwise(bounds)
-        if begin < end
     ]

@@ -530,13 +530,16 @@ def _close_and_publish(runtime):
     return closed
 
 
-def test_boundary_split_creates_sibling_episodes_before_extraction(store):
+def test_a_work_switch_closes_the_episode_at_acceptance(store):
     calls = []
 
     def judge(scope, state, questions):
         calls.append(scope)
-        assert [turn["member"] for turn in state["turns"]] == ["Fix the export.", "Now docs."]
-        return {q: Answer(q, "yes") for q in questions}
+        if scope == "episode.switch":
+            assert state["turns"][1]["member"] == "Now docs."
+            assert state["turns"][1]["before"]["member"] == "Fix the export."
+            return {q: Answer(q, "yes") for q in questions}
+        return {q: Answer(q, "no") for q in questions}
 
     def write(scope, _prompt, inputs):
         calls.append(scope)
@@ -548,25 +551,36 @@ def test_boundary_split_creates_sibling_episodes_before_extraction(store):
     work = []
     runtime = EpisodeAddRuntime(store, hub, work.extend, Mock(), RuntimeSettings())
     task = _conversation(runtime, "task", "Fix the export.", "Now docs.")["task_id"]
-    (closed,) = _close_and_publish(runtime)
-    _drain(runtime, work)
-    assert calls == ["episode.boundary", "episode.extract", "episode.extract"]
-
-    first = store.load_episode(closed)
-    assert (first["message_seq_start"], first["message_seq_end"]) == (1, 1)
-    assert first["boundary"]["starts"] == [0, 1] and first["boundary"]["judged"]
+    # The switch closed the first Episode before the second Turn was appended, so both are
+    # processed at once instead of after the idle timeout.
     with store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT id FROM episodes WHERE id <> %s", (closed,))
-        sibling = store.load_episode(cursor.fetchone()["id"])
-    assert (sibling["message_seq_start"], sibling["message_seq_end"]) == (2, 2)
-    assert sibling["previous_episode_id"] == closed
-    assert sibling["boundary"]["continues_previous"] is False
-    assert sibling["boundary"]["judged"] is False
-    assert sibling["task_ranges"] == {"task": [2, 2]}
+        cursor.execute("SELECT id FROM episodes ORDER BY message_seq_start")
+        first_id, second_id = [row["id"] for row in cursor.fetchall()]
+    assert store.load_episode(first_id)["close_reason"] == "work_switch"
+    assert store.load_episode(first_id)["stage"] != "episode_open"
+    assert calls == ["episode.switch"]
+    _drain(runtime, work)
+    # The first Episode is processed at once; the second is still open until it closes.
+    assert calls == ["episode.switch", "episode.extract"]
+    assert store.load_episode(second_id)["stage"] == "episode_open"
+    (tail,) = _close_and_publish(runtime)
+    assert tail == second_id
+    _drain(runtime, work)
+    # Extraction asks no boundary question of its own: the second Episode was opened by a
+    # switch, so it keeps no previous-Episode basis.
+    assert calls == ["episode.switch", "episode.extract", "episode.extract"]
+
+    first = store.load_episode(first_id)
+    assert (first["message_seq_start"], first["message_seq_end"]) == (1, 1)
+    second = store.load_episode(second_id)
+    assert (second["message_seq_start"], second["message_seq_end"]) == (2, 2)
+    assert second["previous_episode_id"] == first_id
+    assert second["boundary"]["continues_previous"] is False
+    assert second["boundary"]["judged"] is False
+    assert second["boundary"].get("switch") is True
+    assert second["task_ranges"] == {"task": [2, 2]}
     assert first["task_ranges"] == {"task": [1, 1]}
-    assert sibling["close_reason"] == "split"
-    assert sibling["accept_time"] == first["accept_time"]
-    assert {first["outcome"], sibling["outcome"]} == {"skipped"}
+    assert {first["outcome"], second["outcome"]} == {"skipped"}
     assert runtime.status(task, "member")["status"] == "completed"
 
 
@@ -582,7 +596,13 @@ def test_boundary_model_outage_falls_back_after_the_retries(store):
     runtime = EpisodeAddRuntime(
         store, hub, work.extend, Mock(), RuntimeSettings(), clock=lambda: clock[0]
     )
-    _conversation(runtime, "task", "First part.", "Second part.")
+    _conversation(runtime, "one", "First work.")
+    _close_and_publish(runtime)
+    _drain(runtime, work)
+    # The second Episode has a previous one, so extraction asks whether it continues it. An
+    # outage keeps it together with continuity assumed instead of failing the Episode; the
+    # switch judgment at acceptance already fell back the same way.
+    _conversation(runtime, "two", "Second part.")
     (closed,) = _close_and_publish(runtime)
     for _ in range(4):
         _drain(runtime, work)
@@ -593,7 +613,7 @@ def test_boundary_model_outage_falls_back_after_the_retries(store):
     assert episode["warnings"] == ["BOUNDARY_MODEL_UNAVAILABLE"]
     assert episode["boundary"] == {
         "starts": [0],
-        "continues_previous": False,
+        "continues_previous": True,
         "judged": False,
         "reasons": [],
     }

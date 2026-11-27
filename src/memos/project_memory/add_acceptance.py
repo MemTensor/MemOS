@@ -8,25 +8,28 @@ after it. In each Space the Turns join the conversation's open Episode, a contig
 range (`episodes`) with its `add_jobs` row; the Task that sent them is recorded in
 `add_jobs.task_ids` and its range in `organize_result.task_ranges`.
 
-An Episode closes on budgets only: idle and maximum wait (close_due_time), Turn count, input
-volume, a change of the domain set, a Turn that does not continue its range (another Space's
-messages in between, or an older message), the end of a request without a conversation id, and
-flush. Whether the member switched tasks is judged by the model before extraction
-(add_boundary).
+Whether an Episode closes is decided by M02 (add_boundary.CloseRules): idle and maximum wait
+(close_due_time), Turn count, input volume, a change of the domain set, a Turn that does not
+continue its range (another Space's messages in between, or an older message), a work switch,
+the end of a request without a conversation id, and flush. Each Add judges the new Turns once
+(add_boundary.judge_switch); a switch closes the Episode before that Turn, so the closed
+Episode holds one piece of work and is processed without waiting for the idle timeout. That
+judgment is read-only and outside the acceptance transaction; if the open Episode moved on in
+between, the judgment is dropped and the Turns stay together.
 """
 
 from __future__ import annotations
 
 import json
-import os
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 
+from .add_boundary import AcceptanceSettings as AcceptanceSettings
+from .add_boundary import judge_switch
 from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
 from .add_metrics import task_metrics
@@ -35,29 +38,10 @@ from .add_store import json_value, record_event
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import datetime
 
     from .add_store import PostgresAddStore
-
-
-@dataclass(frozen=True)
-class AcceptanceSettings:
-    idle_seconds: int = 15 * 60
-    wait_seconds: int = 30 * 60
-    max_turns: int = 8
-    max_characters: int = 12_000 * 2
-
-    def __post_init__(self) -> None:
-        if min(self.idle_seconds, self.wait_seconds, self.max_turns, self.max_characters) <= 0:
-            raise ValueError("Project memory Episode thresholds must be positive")
-
-    @classmethod
-    def from_env(cls) -> AcceptanceSettings:
-        return cls(
-            idle_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_IDLE_SECONDS", str(15 * 60))),
-            wait_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_WAIT_SECONDS", str(30 * 60))),
-            max_turns=int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", "8")),
-            max_characters=2 * int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TOKENS", "12000")),
-        )
+    from .judge import ModelHub
 
 
 @dataclass(frozen=True)
@@ -106,6 +90,30 @@ def _chars(message: dict[str, Any]) -> int:
     )
 
 
+def _raw_turn_text(messages: list[dict[str, Any]]) -> dict[str, str]:
+    """A Turn's member words and Agent replies, for M02's work-switch judgment."""
+    return {
+        "member": "\n".join(m.get("content") or "" for m in messages if m["role"] == "user"),
+        "agent": "\n".join(
+            m.get("content") or ""
+            for m in messages
+            if m["role"] == "assistant" and m.get("content")
+        ),
+    }
+
+
+def _switched_boundary() -> dict[str, Any]:
+    """The boundary of an Episode that starts because the member switched work: extraction
+    does not ask again, and recall keeps no previous-Episode basis."""
+    return {
+        "starts": [0],
+        "continues_previous": False,
+        "judged": False,
+        "reasons": [],
+        "switch": True,
+    }
+
+
 def _first_agent(agent_id: Any) -> str | None:
     """messages.agent_id is text: the first of a list."""
     if isinstance(agent_id, list):
@@ -119,10 +127,13 @@ class AddAcceptance:
         store: PostgresAddStore,
         settings: AcceptanceSettings | None = None,
         clock: Callable[[], datetime] | None = None,
+        judge: ModelHub | None = None,
     ) -> None:
         self.store = store
         self.settings = settings or AcceptanceSettings.from_env()
         self.clock = clock
+        # M02's per-Turn work-switch judgment; without a judge every Turn stays in its Episode.
+        self.judge = judge
 
     def accept(self, request: Any) -> AcceptedAdd:
         """Commit messages and ownership before handing any closed Episode to the scheduler."""
@@ -182,14 +193,25 @@ class AddAcceptance:
             exact_replay = self._replayed_task(
                 cursor, ctx, len(scopes), raw_turns, stored, owners, set(domains)
             )
+            verdicts = (
+                {}
+                if exact_replay
+                else self._switch_verdicts(cursor, ctx, spaces, raw_turns, stored)
+            )
             turns = self._store_messages(cursor, ctx, raw_turns, stored)
             if exact_replay:
                 return AcceptedAdd(exact_replay, [], duplicate=True)
             closed = []
             for space in scopes:
-                new_turns = [turn for turn in turns if (space["id"], turn.start) not in owners]
+                new_turns = [
+                    (index, turn)
+                    for index, turn in enumerate(turns)
+                    if (space["id"], turn.start) not in owners
+                ]
                 if new_turns:
-                    closed.extend(self._append_space(cursor, ctx, space, new_turns))
+                    closed.extend(
+                        self._append_space(cursor, ctx, space, new_turns, verdicts.get(space["id"]))
+                    )
             return AcceptedAdd(task_id, closed)
 
     def _lock(self, cursor: Any, key_type: str, key: str) -> None:
@@ -424,8 +446,16 @@ class AddAcceptance:
         return out
 
     def _append_space(
-        self, cursor: Any, ctx: _Request, space: dict[str, Any], turns: list[_Turn]
+        self,
+        cursor: Any,
+        ctx: _Request,
+        space: dict[str, Any],
+        turns: list[tuple[int, _Turn]],
+        verdict: dict[str, Any] | None = None,
     ) -> list[str]:
+        """Append this request's new Turns to the Space's open Episode, closing it at every
+        reason M02 gives (`CloseRules`): a work switch before that Turn, then idle, domain
+        change, a gap in the range, Turn count, volume."""
         cursor.execute(
             """SELECT j.episode_id AS id, j.domains, j.accept_time, j.close_due_time,
                       e.message_seq_start, e.message_seq_end
@@ -441,37 +471,114 @@ class AddAcceptance:
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
+        switched: set[int] = set()
+        if verdict:
+            judged_end = verdict.get("end")
+            # A judgment on an open Episode's range is dropped if that range moved on; one on
+            # the request's own Turns (no Episode open yet) always applies.
+            if judged_end is None or (episode and judged_end == episode["message_seq_end"]):
+                switched = verdict["starts"]
         count, size = self._current_volume(cursor, ctx, episode) if episode else (0, 0)
-        for turn in turns:
+        for index, turn in turns:
             if episode:
-                reason = None
-                if episode["domains"] != space["domains"]:
-                    reason = "domain_change"
-                elif turn.start != episode["message_seq_end"] + 1:
-                    reason = "interleaved"
+                reason = self.settings.before_turn(
+                    domains_changed=episode["domains"] != space["domains"],
+                    contiguous=turn.start == episode["message_seq_end"] + 1,
+                    switched=index in switched,
+                )
                 if reason:
                     closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                     episode = None
             if episode is None:
-                episode = self._open(cursor, ctx, space, turn)
+                episode = self._open(
+                    cursor,
+                    ctx,
+                    space,
+                    turn,
+                    boundary=_switched_boundary() if index in switched else None,
+                )
                 count, size = 0, 0
             else:
                 self._extend(cursor, ctx, episode, turn)
             count += 1
             size += turn.chars
             self._turn_event(cursor, ctx, episode["id"], turn)
-            reason = None
-            if ctx.conversation_id:
-                if count >= self.settings.max_turns:
-                    reason = "turn_count"
-                elif size >= self.settings.max_characters:
-                    reason = "volume"
+            reason = self.settings.after_turn(
+                turns=count,
+                characters=size,
+                has_conversation=bool(ctx.conversation_id),
+            )
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
-        if episode and not ctx.conversation_id:
-            closed.append(self._close(cursor, episode["id"], "no_conversation", ctx.now))
         return closed
+
+    def _switch_verdicts(
+        self,
+        cursor: Any,
+        ctx: _Request,
+        spaces: list[str],
+        turns: list[list[dict[str, Any]]],
+        stored: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Ask M02, once per Add, which of this request's new Turns start another work.
+
+        Returns {space_id: {"end": judged message_seq_end, "starts": {request Turn indexes}}},
+        computed before this request's messages are written. A verdict whose Episode moved on
+        before the write is dropped, keeping its Turns together.
+        """
+        if self.judge is None or not turns:
+            return {}
+        cursor.execute(
+            """SELECT j.episode_id AS id, j.space_id, e.message_seq_start, e.message_seq_end
+               FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+               WHERE j.project_id = %s AND j.space_id = ANY(%s::text[])
+                 AND j.conversation_key = %s AND j.stage = 'episode_open'""",
+            (ctx.project_id, spaces, ctx.conversation_key),
+        )
+        open_episodes = {row["space_id"]: row for row in cursor.fetchall()}
+        fresh = [
+            (index, _raw_turn_text(turn))
+            for index, turn in enumerate(turns)
+            if turn[0]["message_id"] not in stored
+        ]
+        if not fresh:
+            return {}
+        texts = [text for _, text in fresh]
+        verdicts: dict[str, dict[str, Any]] = {}
+        for space_id in spaces:
+            row = open_episodes.get(space_id)
+            # A request that opens the Episode itself is judged against its own Turns: the
+            # second Turn may already start another work than the first.
+            before = (
+                self._last_turn(cursor, ctx, row["message_seq_start"], row["message_seq_end"])
+                if row
+                else None
+            )
+            switch = judge_switch(self.judge, texts, before)
+            if switch.starts:
+                verdicts[space_id] = {
+                    "end": row["message_seq_end"] if row else None,
+                    "starts": {fresh[position][0] for position in switch.starts},
+                }
+        return verdicts
+
+    @staticmethod
+    def _last_turn(cursor: Any, ctx: _Request, start: int, end: int) -> dict[str, str] | None:
+        """The open Episode's last Turn: from its last member message to its end."""
+        cursor.execute(
+            """SELECT role, content FROM messages
+               WHERE project_id = %s AND conversation_key = %s AND role <> 'system'
+                 AND msg_seq BETWEEN %s AND %s
+               ORDER BY msg_seq DESC""",
+            (ctx.project_id, ctx.conversation_key, start, end),
+        )
+        turn = []
+        for row in cursor.fetchall():
+            turn.append(row)
+            if row["role"] == "user":
+                break
+        return _raw_turn_text(list(reversed(turn))) if turn else None
 
     @staticmethod
     def _current_volume(cursor: Any, ctx: _Request, episode: dict[str, Any]) -> tuple[int, int]:
@@ -494,13 +601,16 @@ class AddAcceptance:
         return max(1, row["turns"]), row["size"]
 
     def _close_due(self, ctx: _Request, accept_time: datetime) -> datetime:
-        return min(
-            ctx.now + timedelta(seconds=self.settings.idle_seconds),
-            accept_time + timedelta(seconds=self.settings.wait_seconds),
-        )
+        """M02 owns the idle and maximum-wait windows."""
+        return self.settings.close_due(accept_time, ctx.now)
 
     def _open(
-        self, cursor: Any, ctx: _Request, space: dict[str, Any], turn: _Turn
+        self,
+        cursor: Any,
+        ctx: _Request,
+        space: dict[str, Any],
+        turn: _Turn,
+        boundary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         episode_id = str(uuid4())
         times = [message["chat_time"] for message in turn.messages]
@@ -535,6 +645,7 @@ class AddAcceptance:
             ),
         )
         organize = {
+            **({"boundary": boundary} if boundary else {}),
             "task_ranges": {ctx.task_id: [turn.start, turn.end]},
             "task_owners": {
                 ctx.task_id: {"user_id": ctx.user_id, "accepted_at": ctx.now.isoformat()}
@@ -624,10 +735,8 @@ class AddAcceptance:
         )
 
     def _due_reason(self, episode: dict[str, Any], now: datetime) -> str | None:
-        if episode["close_due_time"] is None or episode["close_due_time"] > now:
-            return None
-        waited = episode["accept_time"] + timedelta(seconds=self.settings.wait_seconds)
-        return "max_wait" if waited <= now else "idle"
+        """M02 owns the idle and maximum-wait windows."""
+        return self.settings.due_reason(episode["accept_time"], episode["close_due_time"], now)
 
     @staticmethod
     def _close(cursor: Any, episode_id: str, reason: str, now: datetime) -> str:
