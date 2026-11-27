@@ -102,6 +102,11 @@ def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
 
 def _assert_witnesses(cursor: Any, episode: dict) -> None:
     rows = _witness_rows(cursor, episode)
+    turn_owners = {
+        row["turn_id"]: row["origin_task_id"]
+        for row in episode["messages"]
+        if row["role"] == "user"
+    }
     for draft in episode["drafts"]:
         owner = draft.get("origin_task_id")
         refs = draft.get("source_refs") or []
@@ -109,13 +114,10 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
             raise DraftWitnessError("Draft missing its Episode and source witnesses")
         for ref in refs:
             row = rows.get(ref["message_id"])
-            if (
-                row is None
-                or row["origin_task_id"] != owner
-                or row["witness_episode_id"] != episode["id"]
-                or row["role"] == "system"
-            ):
-                raise DraftWitnessError("Draft source is not owned by its original Task")
+            if row is None or row["witness_episode_id"] != episode["id"] or row["role"] == "system":
+                raise DraftWitnessError("Draft source must be a non-system message in its Episode")
+            if turn_owners.get(row["turn_id"]) != owner:
+                raise DraftWitnessError("Draft Task does not match the Turn's member message")
             if not _quote_matches(row, ref, draft["quote"]):
                 raise DraftWitnessError("Draft quote differs from the committed trajectory")
             if draft["kind"] == "decision":
