@@ -15,8 +15,8 @@ migrate_legacy_layout runs in the caller's transaction (install_schema, under th
   a decision's extra.source becomes extra.sources; experience extras normalised to
   ExperienceExtra and experiences with confidence < 0.1 retired (status 1).
 * messages / episodes / episode_turns are renamed to legacy_*_v1 and kept as a backup of
-  the Add-only data the spec has no place for. New messages get msg_seq renumbered per
-  (project_id, conversation_key) in (turn_seq, msg_seq) order; new episodes become msg_seq
+  the Add-only data the spec has no place for. New messages get message_seq renumbered per
+  (project_id, conversation_key) in (turn_seq, msg_seq) order; new episodes become message_seq
   ranges of their turns, filed under moved_to_topic_id or result.topic_ids[0]. Episodes
   without messages, or overlapping an earlier one of the same conversation, stay only in the
   backup. Foreign keys of other tables (Add's add_episode_events) are re-pointed NOT VALID.
@@ -67,6 +67,16 @@ def is_legacy_layout(cursor: Any, schema: str = SCHEMA) -> bool:
         if _exists(cur, schema, "episode_turns"):
             return True
         return bool({"time", "history"} & _columns(cur, schema, "project_entries"))
+
+
+def upgrade_spec_layout(cursor: Any, schema: str = SCHEMA) -> bool:
+    """Bring an install of an earlier spec revision up to date: messages.msg_seq became
+    message_seq. Returns whether anything changed."""
+    with tuple_cursor(cursor) as cur:
+        if "msg_seq" not in _columns(cur, schema, "messages"):
+            return False
+        cur.execute(f"ALTER TABLE {schema}.messages RENAME COLUMN msg_seq TO message_seq")
+        return True
 
 
 def migrate_legacy_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> dict[str, int]:
@@ -322,7 +332,7 @@ def _experience_extra(extra: dict, content: str) -> tuple[dict, int]:
 
 def _migrate_messages(cur: Any, schema: str) -> int:
     cur.execute(
-        f"""INSERT INTO {schema}.messages (project_id, conversation_key, message_id, msg_seq,
+        f"""INSERT INTO {schema}.messages (project_id, conversation_key, message_id, message_seq,
                 role, role_id, role_name, agent_id, content, tool_calls, tool_call_id,
                 chat_time, accept_time, task_id, experience_notes, content_sha256)
             SELECT project_id, conversation_key, message_id,
@@ -342,10 +352,10 @@ def _migrate_episodes(cur: Any, schema: str) -> int:
     s = schema
     cur.execute(
         f"""WITH spans AS (
-                SELECT et.episode_id, min(m.msg_seq) AS seq_start, max(m.msg_seq) AS seq_end,
+                SELECT et.episode_id, min(m.message_seq) AS seq_start, max(m.message_seq) AS seq_end,
                        min(et.accepted_at) AS accepted,
-                       (array_agg(m.chat_time ORDER BY m.msg_seq))[1] AS first_chat,
-                       (array_agg(m.chat_time ORDER BY m.msg_seq DESC))[1] AS last_chat
+                       (array_agg(m.chat_time ORDER BY m.message_seq))[1] AS first_chat,
+                       (array_agg(m.chat_time ORDER BY m.message_seq DESC))[1] AS last_chat
                 FROM {s}.{legacy_name("episode_turns")} et
                 JOIN {s}.{legacy_name("messages")} lm
                   ON lm.project_id = et.project_id AND lm.conversation_key = et.conversation_key

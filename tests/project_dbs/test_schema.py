@@ -129,7 +129,7 @@ def test_episode_ranges_do_not_overlap(cur):
 
 
 def test_message_seq_unique_per_conversation(cur):
-    insert = f"""INSERT INTO {S}.messages (project_id, conversation_key, message_id, msg_seq,
+    insert = f"""INSERT INTO {S}.messages (project_id, conversation_key, message_id, message_seq,
                      role, content, chat_time, accept_time, task_id, content_sha256)
                  VALUES ('p', %s, %s, %s, 'user', 'hi', now(), now(), 't', 'h')"""
     cur.execute(insert, ("c1", "m1", 1))
