@@ -163,22 +163,13 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
     assert direct["id"] == "prior-topic"
     assert direct["recall"]["previous"]
     writer = Mock()
+    # One Formation round: the staged Episode names the Topic its predecessor was moved to.
     writer.write.side_effect = [
         {
-            "assignments": [
-                {
-                    "episode_id": staged_id,
-                    "action": "attach",
-                    "topic_id": "prior-topic",
-                    "relationship": "same_work",
-                    "same_deliverable": True,
-                    "positive_basis": "previous_episode",
-                    "independently_deliverable": False,
-                    "affects_existing_decisions": True,
-                }
+            "clusters": [
+                {"episode_ids": [staged_id], "topic_id": "prior-topic", "same_deliverable": True}
             ]
-        },
-        {"clusters": []},
+        }
     ]
     plan = organize_episode(
         writer,
@@ -190,12 +181,9 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
         formation_count=1,
         all_topics=topics,
     )
-    assert [args.args[0] for args in writer.write.call_args_list] == [
-        "episode.assign.batch",
-        "episode.formation",
-    ]
-    (candidate,) = writer.write.call_args_list[0].args[2]["episodes"][0]["candidates"]
-    assert candidate["recall"]["previous"] and candidate["recall"]["must_consider"]
+    assert [args.args[0] for args in writer.write.call_args_list] == ["episode.formation"]
+    existing = writer.write.call_args_list[0].args[2]["existing_topics"]
+    assert {row["id"]: row["episode_ids"] for row in existing}["prior-topic"] == [staged_id]
     (assignment,) = plan["assignments"]
     assert assignment["topic"]["id"] == "prior-topic"
     assert [episode["id"] for episode in assignment["episodes"]] == [staged_id]
