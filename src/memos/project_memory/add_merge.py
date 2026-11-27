@@ -52,10 +52,13 @@ class VersionConflictError(MemOSError):
 _TOPIC_LISTS = ("decisions", "experiences", "timeline", "sources", "anchors")
 _MEMBER_STANCE_TIMES = "_member_stance_times"
 _METADATA = """[系统]
-从拟提交主题的当前快照输出 JSON {\"summary\": ..., \"description\": ...}。
+一个或多个 Episode 刚归入这个主题，输出更新后的 JSON {\"summary\": ..., \"description\": ...}。
 summary 不超过 {summary_limit} 字，说明这项工作的目标；description 不超过 {description_limit} 字，
 说明做法、进展和计划。字数按一个汉字或一个英文单词计一字。
-只写当前有效的结论、经验和可核对的进展；计划只写事实里明确写出的，不自行推测后续安排。
+current_facts 是主题已发布的结论、经验和进展；new_facts 是本次归入的 Episode 摘要和草稿，
+还没有和已有条目合并：把它们当作这项工作新推进的内容写进去，不据此改写 current_facts 里决策的结论。
+有 deliverable 时，它是这项工作的交付对象。
+只写有效的结论、经验和可核对的进展；计划只写事实里明确写出的，不自行推测后续安排。
 数值、单位、代码路径、接口名、错误码照录。
 以「尚未定论」开头的事实是还没有定论的决策：summary 和 description 都要写明尚未定论，
 并列出各方的结论和主张它的成员，不能只写其中一方，也不能把当前结论写成已经定下。
@@ -511,6 +514,8 @@ def prepare_merge(hub: ModelHub, plan: dict) -> dict:
         proposed = deepcopy(basis)
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
+        # Written in stage3 as the Episodes attached (attach_metadata).
+        proposed.update(assignment.get("metadata") or {})
         episodes = assignment["episodes"]
         drafts = _apply_drafts(hub, proposed, episodes)
         episode_ids = [ep["id"] for ep in episodes]
@@ -619,37 +624,55 @@ def _decision_fact(item: dict) -> str:
     return "；".join(parts)
 
 
-def _metadata_text(topic: dict, limit: int) -> list[str]:
-    """Current facts for the metadata prompt, newest decisions first, within `limit` 字."""
-    decisions = sorted(topic["decisions"], key=lambda row: time_key(row.get("time")), reverse=True)
-    experiences = [
-        str((item.get("card") or {}).get("principle") or "")
-        for item in topic["experiences"]
-        if not experience_retired(item)
-    ]
-    updates = sorted(topic["timeline"], key=lambda row: time_key(row.get("time")))
-    lines, used = [], 0
-    for line in [
-        *(_decision_fact(item) for item in decisions),
-        *experiences,
-        *(row["content"] for row in updates[-5:]),
-    ]:
+def _within(lines: list[str], limit: int) -> list[str]:
+    kept, used = [], 0
+    for line in lines:
         size = count_units(line)
         if not line or used + size > limit:
             continue
-        lines.append(line)
+        kept.append(line)
         used += size
-    return lines
+    return kept
 
 
-def _active_entries(topic: dict) -> int:
-    return len(topic["decisions"]) + sum(
-        not experience_retired(item) for item in topic["experiences"]
+def _metadata_text(topic: dict, limit: int) -> list[str]:
+    """Published facts for the metadata prompt, newest decisions first, within `limit` 字."""
+    decisions = sorted(
+        topic.get("decisions") or [], key=lambda row: time_key(row.get("time")), reverse=True
+    )
+    experiences = [
+        str((item.get("card") or {}).get("principle") or "")
+        for item in topic.get("experiences") or []
+        if not experience_retired(item)
+    ]
+    updates = sorted(topic.get("timeline") or [], key=lambda row: time_key(row.get("time")))
+    return _within(
+        [
+            *(_decision_fact(item) for item in decisions),
+            *experiences,
+            *(row["content"] for row in updates[-5:]),
+        ],
+        limit,
     )
 
 
-def _well_formed(out: Any, facts: list[str], name: str) -> bool:
-    """Non-empty strings whose key tokens (paths, codes, numbers) all come from the facts."""
+def _episode_facts(episodes: list[dict], limit: int) -> list[str]:
+    """What the attached Episodes bring: each summary, then its drafts, within `limit` 字."""
+    lines = []
+    for episode in episodes:
+        lines.append(str(episode.get("episode_summary") or ""))
+        lines.extend(str(draft.get("content") or "") for draft in episode.get("drafts") or [])
+    return _within(lines, limit)
+
+
+def _active_entries(topic: dict) -> int:
+    return len(topic.get("decisions") or []) + sum(
+        not experience_retired(item) for item in topic.get("experiences") or []
+    )
+
+
+def _well_formed(out: Any, facts: list[str], sources: list[str]) -> bool:
+    """Non-empty strings whose key tokens (paths, codes, numbers) all come from the inputs."""
     if not isinstance(out, dict):
         return False
     summary, description = out.get("summary"), out.get("description")
@@ -658,58 +681,107 @@ def _well_formed(out: Any, facts: list[str], name: str) -> bool:
     if not summary.strip() or not description.strip():
         return False
     combined = f"{summary}\n{description}"
-    sources = "\n".join([name, *facts])
-    return set(_KEY.findall(combined)).issubset(_KEY.findall(sources))
+    return set(_KEY.findall(combined)).issubset(_KEY.findall("\n".join([*sources, *facts])))
 
 
-def rewrite_metadata(hub: ModelHub, changeset: dict, limits: LengthSettings = LIMITS) -> dict:
-    """Write each Topic's summary and description within the server's length policy.
+def topic_metadata(
+    hub: ModelHub, topic: dict, episodes: list[dict], limits: LengthSettings = LIMITS
+) -> tuple[dict[str, str], str | None]:
+    """Summary and description of `topic` once `episodes` are attached, before their drafts
+    are merged; returns them with a METADATA_* warning when a fallback was used.
 
-    A well-formed answer that is too long is sent back once to be compressed; if it is still
-    too long it is cut at a sentence end. Only when the model gives nothing usable is the text
-    built from the facts. Both fallbacks leave a warning on the changeset.
+    The input is the Topic as published plus the Episodes' summaries and drafts. A well-formed
+    answer that is too long is sent back once to be compressed; if it is still too long it is
+    cut at a sentence end. Only when the model gives nothing usable is the text built from the
+    facts.
     """
+    name = topic["topic_name"]
+    deliverable = str(topic.get("deliverable") or "")
+    new = _episode_facts(episodes, limits.metadata_input // 2)
+    current = _metadata_text(topic, limits.metadata_input - sum(map(count_units, new)))
+    facts = [*current, *new]
+    drafted = sum(
+        draft.get("kind") in {"decision", "experience"}
+        for episode in episodes
+        for draft in episode.get("drafts") or []
+    )
+    room = {
+        "summary": limits.topic_summary,
+        "description": limits.description(_active_entries(topic) + drafted),
+    }
+    prompt = fill(
+        _METADATA,
+        {
+            "{summary_limit}": str(room["summary"]),
+            "{description_limit}": str(room["description"]),
+        },
+    )
+    usable, warning = None, None
+    for _ in range(2):
+        inputs: dict[str, Any] = {"name": name, "current_facts": current, "new_facts": new}
+        if deliverable:
+            inputs["deliverable"] = deliverable
+        if usable is not None:
+            inputs["previous_output"] = usable
+            inputs["previous_length"] = {key: count_units(usable[key]) for key in room}
+        try:
+            metadata = hub.write("episode.metadata", prompt, inputs)
+        except ModelError:
+            continue
+        if not _well_formed(metadata, facts, [name, deliverable]):
+            continue
+        usable = {key: metadata[key].strip() for key in room}
+        if all(count_units(usable[key]) <= room[key] for key in room):
+            break
+    else:
+        if usable is None:
+            usable = {
+                "summary": facts[0] if facts else name,
+                "description": "\n".join(facts) or name,
+            }
+            warning = f"METADATA_FALLBACK:{topic.get('id')}"
+        elif any(count_units(usable[key]) > room[key] for key in room):
+            warning = f"METADATA_TRUNCATED:{topic.get('id')}"
+        usable = {key: cut_at_sentence(usable[key], room[key])[0] for key in room}
+    return {
+        "topic_summary": usable["summary"],
+        "topic_description": usable["description"],
+    }, warning
+
+
+def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) -> dict:
+    """Write each assigned Topic's summary and description as its Episodes attach (stage3);
+    prepare_merge carries them into the ChangeSet unchanged."""
+    out = deepcopy(plan)
+    warnings = out.setdefault("warnings", [])
+    for assignment in out["assignments"]:
+        assignment["metadata"], warning = topic_metadata(
+            hub, assignment["topic"], assignment["episodes"], limits
+        )
+        if warning:
+            warnings.append(warning)
+    return out
+
+
+def refresh_metadata(
+    hub: ModelHub,
+    changeset: dict,
+    plan: dict,
+    topics: list[dict],
+    limits: LengthSettings = LIMITS,
+) -> dict:
+    """After an append-only rebase, write the summary and description again from the Topics
+    as now published, with the same Episodes."""
+    by_id = {topic["id"]: topic for topic in topics}
+    episodes = {row["topic"]["id"]: row["episodes"] for row in plan.get("assignments") or []}
     out = deepcopy(changeset)
     warnings = out.setdefault("warnings", [])
     for edit in out["topics"]:
-        topic = edit["topic"]
-        name = topic["topic_name"]
-        facts = _metadata_text(topic, limits.metadata_input)
-        room = {
-            "summary": limits.topic_summary,
-            "description": limits.description(_active_entries(topic)),
-        }
-        prompt = fill(
-            _METADATA,
-            {
-                "{summary_limit}": str(room["summary"]),
-                "{description_limit}": str(room["description"]),
-            },
-        )
-        usable = None
-        for _ in range(2):
-            inputs: dict[str, Any] = {"name": name, "current_facts": facts}
-            if usable is not None:
-                inputs["previous_output"] = usable
-                inputs["previous_length"] = {key: count_units(usable[key]) for key in room}
-            try:
-                metadata = hub.write("episode.metadata", prompt, inputs)
-            except ModelError:
-                continue
-            if not _well_formed(metadata, facts, name):
-                continue
-            usable = {key: metadata[key].strip() for key in room}
-            if all(count_units(usable[key]) <= room[key] for key in room):
-                break
-        else:
-            if usable is None:
-                usable = {
-                    "summary": facts[0] if facts else name,
-                    "description": "\n".join(facts) or name,
-                }
-                warnings.append(f"METADATA_FALLBACK:{topic.get('id')}")
-            elif any(count_units(usable[key]) > room[key] for key in room):
-                warnings.append(f"METADATA_TRUNCATED:{topic.get('id')}")
-            usable = {key: cut_at_sentence(usable[key], room[key])[0] for key in room}
-        topic.update(topic_summary=usable["summary"], topic_description=usable["description"])
+        topic_id = edit["topic"]["id"]
+        if topic_id not in by_id or topic_id not in episodes:
+            continue
+        metadata, warning = topic_metadata(hub, by_id[topic_id], episodes[topic_id], limits)
+        edit["topic"].update(metadata)
+        if warning:
+            warnings.append(warning)
     return out
