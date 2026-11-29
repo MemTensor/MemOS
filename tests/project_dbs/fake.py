@@ -317,7 +317,7 @@ class FakeProjectDB(BaseProjectDB):
             ]
             ids.sort()
             ids.sort(key=lambda k: self._topics[k]["update_time"], reverse=True)
-            chosen = ids[(page - 1) * size : page * size]
+            chosen = ids if size is None else ids[(page - 1) * size : page * size]
             items = [self._topic(k, max(preview_size, 0)) for k in chosen]
             return Page[Topic](items=items, total=len(ids), page=page, size=size)
 

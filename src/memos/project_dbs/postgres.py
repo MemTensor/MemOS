@@ -477,7 +477,7 @@ class PostgresProjectDB(BaseProjectDB):
         space_id: str,
         filters: list[TopicFilter] | None = None,
         page: int = 1,
-        size: int = 10,
+        size: int | None = 10,
         preview_size: int = 5,
     ) -> Page[Topic]:
         params: list[Any] = [space_id]
@@ -491,7 +491,8 @@ class PostgresProjectDB(BaseProjectDB):
                     JOIN {SCHEMA}.domains d ON d.id = t.domain_id
                     WHERE {where} ORDER BY {TOPIC_ORDER} LIMIT %s OFFSET %s"""
                 ),
-                [*params, size, (page - 1) * size],
+                # LIMIT NULL is no limit
+                [*params, size, (page - 1) * size if size is not None else 0],
             )
             topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
             if topics and preview_size > 0:
