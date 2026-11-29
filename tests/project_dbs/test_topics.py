@@ -556,10 +556,10 @@ def test_list_topics_previews_newest_written_entries_per_type(db, space):
     )  # fmt: skip
     old = {d.content: d for d in detail(db, topic_id).decisions}
     update(db, space, topic_id=topic_id, expected_version=1,
-           upsert_entries=[decision("d_new", 0), timeline("t1", 31),
+           upsert_entries=[decision("d_new", 0), timeline("t1", 30),
                            experience(2, task_intent="x_new")])  # fmt: skip
     update(db, space, topic_id=topic_id, expected_version=2,
-           upsert_entries=[decision("d_old1", 9, id=old["d_old1"].id), timeline("t2", 30)])  # fmt: skip
+           upsert_entries=[decision("d_old1", 9, id=old["d_old1"].id), timeline("t2", 31)])  # fmt: skip
     (topic,) = db.list_topics(space.id, preview_size=2).items
     assert topic.id == topic_id
     # newest update_time first: the rewritten decision, then the one added before it
@@ -567,7 +567,7 @@ def test_list_topics_previews_newest_written_entries_per_type(db, space):
     assert all(d.history == [] and d.conflicts == [] for d in topic.decisions)
     # verified status and confidence no longer order the preview
     assert [e.extra.card.task_intent for e in topic.experiences] == ["x_new", "x_old"]
-    # the two newest written timeline entries (not the latest chat_time), oldest chat first
+    # the two newest written timeline entries (not the latest chat_time), newest written first
     assert [t.content for t in topic.timeline] == ["t2", "t1"]
     (empty,) = db.list_topics(space.id, preview_size=0).items
     assert empty.decisions == [] and empty.timeline == []

@@ -236,7 +236,7 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_INIT_LOCK_KEY,))
             outcome = install_schema(cur, ddl, self.schema)
         if outcome != "current":
-            logger.info(f"Project memory schema {self.schema} {outcome}")
+            logger.info("Project memory schema %s %s", self.schema, outcome)
 
     def close(self) -> None:
         self.pool.closeall()
@@ -457,7 +457,7 @@ class PostgresProjectDB(BaseProjectDB):
             )
             topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
             if topics and preview_size > 0:
-                # Pick the latest modified entries per type; timeline is shown oldest first.
+                # The latest modified entries per type, newest first (timeline too).
                 cur.execute(
                     self._q(
                         f"""SELECT {_ENTRY_COLS} FROM (
@@ -467,8 +467,7 @@ class PostgresProjectDB(BaseProjectDB):
                             FROM {SCHEMA}.project_entries e
                             WHERE e.topic_id = ANY(%s) AND e.status = %s) e
                         WHERE e.rn <= %s
-                        ORDER BY e.topic_id, e.entry_type,
-                            CASE WHEN e.entry_type = 'timeline' THEN e.chat_time END, e.rn"""
+                        ORDER BY e.topic_id, e.entry_type, e.rn"""
                     ),
                     (list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
@@ -925,7 +924,14 @@ class PostgresProjectDB(BaseProjectDB):
         with self._tx() as cur:
             return evidence.messages_by_ids(cur, self.schema, scope, list(pairs))
 
-    def _find(self, kind, memory_id, space_ids, conversation_key, domains) -> list:
+    def _find(
+        self,
+        kind: str,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None,
+        domains: list[str] | None,
+    ) -> list:
         scope = self._scope(space_ids, domains)
         with self._tx() as cur:
             return evidence.find(cur, self.schema, scope, kind, memory_id, conversation_key)
