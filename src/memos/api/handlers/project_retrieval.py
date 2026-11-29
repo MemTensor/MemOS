@@ -19,6 +19,7 @@ from memos.api.product_models import (
     ProjectListRequest,
     ProjectMessagesRequest,
 )
+from memos.exceptions import ConfigurationError
 from memos.log import get_logger
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval
@@ -100,29 +101,16 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
         return
 
     project_db = components.get("project_db")
-    shared = project_db or components.get("project_add_store")
+    if project_db is None:
+        if components.get("project_add_store") is not None or os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
+            # Retrieval reads through project_db; a pool alone cannot serve it. Fail at startup.
+            raise ConfigurationError("Project retrieval requires project_db")
+        yield
+        return
     with ExitStack() as cleanup:
-        if shared is not None:
-            pool = shared.pool
-        elif dsn := os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
-            # Standalone read services may supply a DSN without initializing server components.
-            try:
-                from psycopg2.pool import ThreadedConnectionPool
-            except ImportError as exc:
-                raise ImportError("Project retrieval requires psycopg2-binary") from exc
-
-            pool = ThreadedConnectionPool(1, 16, dsn, connect_timeout=3)
-            cleanup.callback(pool.closeall)
-        else:
-            yield
-            return
-        if project_db is None:
-            # get/memory and get/message read through project_db; fail at startup, not per request.
-            raise RuntimeError("Project retrieval requires project_db")
-
         embedder = components.get("project_embedder") or components.get("embedder")
         service = ProjectRetrieval(
-            RetrievalStore(pool, project_db.schema, project_db),
+            RetrievalStore(project_db),
             _query_embedder(embedder),
         )
         cleanup.callback(service.close)

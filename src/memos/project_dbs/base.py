@@ -27,8 +27,9 @@ raw: ts_rank_cd for full text, 1 - cosine distance for vectors; thresholds are t
 """
 
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from memos.project_dbs.item import (
     AnyEntry,
@@ -202,10 +203,28 @@ class BaseProjectDB(ABC):
         """Delete topics and entries and record clear_time; keep space and domains.
         Returns the number of deleted topics."""
 
+    # ---------- transactions ----------
+    # The search methods (search_* and get_messages_by_ids) take cur first: the cursor of a
+    # transaction() to run inside it, or None to run in a transaction of their own. They may
+    # execute on that cursor itself: rows of cur not yet fetched are lost.
+    @abstractmethod
+    def transaction(self, timeout_ms: float | None = None) -> AbstractContextManager[Any]:
+        """A transaction yielding cur: one snapshot for every statement in the block
+        (repeatable read; not enforced read-only), each statement limited to timeout_ms when
+        given. Commits when the block ends normally, rolls back on an error."""
+
+    @abstractmethod
+    def savepoint(self, cur: Any, timeout_ms: float) -> AbstractContextManager[None]:
+        """Run the block in a savepoint of cur with its statements limited to timeout_ms. A
+        statement that times out or rejects its input rolls back to the savepoint and raises
+        QueryAbortedError; cur stays usable and gets its own timeout back. Any other database
+        error leaves cur aborted (releasing the savepoint then fails as well)."""
+
     # ---------- search ----------
     @abstractmethod
     def search_topics_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
         domains: list[str] | None = None,
@@ -221,6 +240,7 @@ class BaseProjectDB(ABC):
     @abstractmethod
     def search_topics_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_text: str,
         domains: list[str] | None = None,
@@ -234,46 +254,44 @@ class BaseProjectDB(ABC):
     @abstractmethod
     def search_entries_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
+        topic_ids: list[str],
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
-        top_k: int = 20,
         per_topic: int = 6,
-        topic_ids: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        """Recall entries; decision child rows count for their decision (best score kept);
-        retired experiences are skipped. filters apply to the topic modification times.
-
-        topic_ids None: across the spaces, not limited to recalled topics; score is
-        1 - cosine distance; returns the entries of the top_k best topics, at most per_topic
-        each, best first.
-        topic_ids given ([] gives []): only inside those topics (still within space_ids,
-        domains and filters); top_k is not used. This is the entry stage of retrieval: per
-        topic the per_topic best entries (score, then entry id), all of them ordered by
-        score (raw: 1 - cosine distance, no threshold), then entries of topics from
-        conversation_id, then entry id, then space id (conversation_id is used only here)."""
+        """The entry stage of retrieval: entries of the given topics only (still within
+        space_ids, domains and filters; [] gives []). Decision child rows count for their
+        decision (best score kept); retired experiences are skipped; filters apply to the
+        topic modification times. Per topic the per_topic best entries (score, then entry id),
+        all of them ordered by score (raw: 1 - cosine distance, no threshold), then entries of
+        topics from conversation_id (as the topic stage: conversation_id = ANY(conversation_ids)
+        DESC NULLS LAST, so with no conversation_id topics without conversations come first),
+        then entry id, then space id."""
 
     @abstractmethod
     def search_entries_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_text: str,
+        topic_ids: list[str],
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
-        top_k: int = 20,
         per_topic: int = 6,
-        topic_ids: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        """Same as search_entries_by_embedding, matching any query term. Scores: ts_rank
-        without topic_ids; ts_rank_cd with topic_ids (as the retrieval entry stage)."""
+        """Same as search_entries_by_embedding, matching any query term; score is
+        ts_rank_cd. Blank text gives []."""
 
     # ---------- retrieval reads: Episodes, messages, Turns (see the module docstring) ----------
     @abstractmethod
     def search_episodes_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
         domains: list[str] | None = None,
@@ -285,6 +303,7 @@ class BaseProjectDB(ABC):
     @abstractmethod
     def search_episodes_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_vec: list[float],
         domains: list[str] | None = None,
@@ -296,6 +315,7 @@ class BaseProjectDB(ABC):
     @abstractmethod
     def search_messages_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
         domains: list[str] | None = None,
@@ -308,6 +328,7 @@ class BaseProjectDB(ABC):
     @abstractmethod
     def search_turns_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_vec: list[float],
         domains: list[str] | None = None,
@@ -320,6 +341,7 @@ class BaseProjectDB(ABC):
     @abstractmethod
     def get_messages_by_ids(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         domains: list[str] | None,
         pairs: list[tuple[str, str]],

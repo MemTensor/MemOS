@@ -71,3 +71,9 @@ class VersionConflictError(ProjectDBError):
 class AmbiguousConversationError(ProjectDBError):
     """Without a project restriction, the conversation key is visible under more than one
     project; the caller must narrow the scope."""
+
+
+class QueryAbortedError(ProjectDBError):
+    """A statement inside BaseProjectDB.savepoint failed (timeout, or bad input such as a
+    vector of the wrong dimension); the savepoint was rolled back and the transaction stays
+    usable."""
