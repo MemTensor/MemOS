@@ -93,18 +93,15 @@ class H:
     DREAM_EXECUTE = "dream.execute"
 
     # project memory (memory view `project`) — single-provider business hooks.
-    # The core only validates fields, routes requests, and runs the scheduler entry;
+    # The core only validates fields, routes requests, and dispatches the Add stages;
     # the active project-memory plugin implements all of them.
     PROJECT_MEMORY_ACCEPT = "project_memory.accept"
-    PROJECT_MEMORY_EXECUTE = "project_memory.execute"
     PROJECT_MEMORY_PROCESS = "project_memory.process"
     PROJECT_MEMORY_SPACE = "project_memory.space"
     PROJECT_MEMORY_MERGE = "project_memory.merge"
     PROJECT_MEMORY_MERGE_RESULT = "project_memory.merge_result"
     PROJECT_MEMORY_DELETE = "project_memory.delete"
     PROJECT_MEMORY_TASK_STATUS = "project_memory.task_status"
-    # optional: distributed lock for multi-replica deployments (see project_memory/locks.py)
-    PROJECT_MEMORY_LOCK = "project_memory.lock"
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -206,12 +203,6 @@ define_hook(
     params=["request"],
 )
 
-define_hook(
-    H.PROJECT_MEMORY_EXECUTE,
-    description="Run project-memory organization for one space (scheduler entry)",
-    params=["space_id", "batch", "scheduler_context"],
-)
-
 for hook, purpose in (
     (H.PROJECT_MEMORY_PROCESS, "Extract one closed Episode"),
     (H.PROJECT_MEMORY_SPACE, "Recall and organize an Episode in its Space"),
@@ -224,15 +215,6 @@ define_hook(
     H.PROJECT_MEMORY_DELETE,
     description="Delete topics of a project space (by memory_ids or whole space)",
     params=["request"],
-)
-
-define_hook(
-    H.PROJECT_MEMORY_LOCK,
-    description=(
-        "Optional. Return a context manager that holds a lock on `key` across processes; "
-        "when not registered, project memory uses in-process locks"
-    ),
-    params=["key"],
 )
 
 define_hook(
