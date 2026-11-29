@@ -206,8 +206,9 @@ def check_migrated(cur, s: str) -> None:
     assert ids == ["c1", "c2"] and ids2 == []
     assert commit_time == datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     assert commit_time2 == T + timedelta(hours=1)  # no committed_at: update_time
-    assert extra == {"committed_at": "2026-11-18T12:00:00+00:00", "last_commit_key": "k"}
-    assert extra2 == {}  # no rank keys are written any more
+    assert extra["committed_at"] == "2026-11-18T12:00:00+00:00"
+    assert extra["last_commit_key"] == "k" and "rank_time" in extra and "rank" in extra2
+    assert extra["rank"]["total"] == 12 + 4 + 6 + 3
     # the old chat-time columns fill the conversation times; their values are kept
     assert times1 == [T - timedelta(hours=5), T, T - timedelta(hours=5), T]
     assert times2 == [T, T + timedelta(hours=1), T, T + timedelta(hours=1)]
@@ -318,7 +319,7 @@ def test_init_migrates_the_project_memory_schema(pg_db, pg_conn, monkeypatch):
         assert [e.id for e in topic.experiences] == ["x_ok"]  # x_low retired
         assert topic.sources[0].user_id == ["alice"] and topic.sources[0].agent_id == "codex"
         assert store.get_entry(d.conflicts[0].id).id == "d1"
-        assert store.get_entry("x_low").status == 1
+        assert store.get_entry("x_low") is None  # retired: not read by id
         page = store.list_topics("sp")
         assert [t.id for t in page.items] == ["topic_old2", "topic_old1"]  # update_time
         assert store.assert_spaces(["sp"])[0].clear_time == T - timedelta(days=1)

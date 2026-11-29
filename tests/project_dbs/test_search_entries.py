@@ -35,8 +35,8 @@ Q = vec(1.0)  # the query vector
 def world(pg_db):
     """Three topics in one space plus a foreign space with a perfect match."""
     domains = [Domain(domain="dev"), Domain(domain="ops")]
-    space = pg_db.create_space("search-entries", "s", domains=domains)
-    other = pg_db.create_space("search-entries", "o", domains=domains)
+    space, _ = pg_db.create_space("search-entries", "s", domains=domains)
+    other, _ = pg_db.create_space("search-entries", "o", domains=domains)
 
     def create(space_id, name, entries, domain="dev", updated=NOW):
         (result,) = pg_db.apply_changes(
@@ -188,7 +188,7 @@ def tied(pg_db):
     source conversation each."""
     from memos.project_dbs.item import Source
 
-    space = pg_db.create_space("search-tied", "s", domains=[Domain(domain="dev")])
+    space, _ = pg_db.create_space("search-tied", "s", domains=[Domain(domain="dev")])
 
     def decision(content, embedding, **kw):
         return Decision(content=content, chat_time=NOW, user_ids=[], embedding=embedding, **kw)
@@ -330,7 +330,7 @@ def tied_topics(pg_db):
     from memos.project_dbs.item import Source
 
     spaces = [
-        pg_db.create_space("topics-tied", f"s{n}", domains=[Domain(domain="dev"), Domain(domain="ops")])
+        pg_db.create_space("topics-tied", f"s{n}", domains=[Domain(domain="dev"), Domain(domain="ops")])[0]
         for n in range(2)
     ]  # fmt: skip
     creates = [  # space, domain, name, embedding, conversation

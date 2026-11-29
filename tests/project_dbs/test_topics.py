@@ -53,7 +53,7 @@ def now() -> datetime:
 def space(db):
     return db.create_space(
         f"project_{uuid.uuid4().hex}", "s", domains=[Domain(domain="开发"), Domain(domain="运维")]
-    )
+    )[0]
 
 
 def decision(content="采用方案B", minute=10, users=("user_a",), **kw):
@@ -306,7 +306,7 @@ def test_update_errors(db, space, kwargs, error):
 
 
 def test_update_cannot_touch_topic_of_another_space(db, space):
-    other = db.create_space("p", "other", domains=[Domain(domain="开发")])
+    other, _ = db.create_space("p", "other", domains=[Domain(domain="开发")])
     foreign = create(db, other)
     with pytest.raises(TopicNotFoundError):
         update(db, space, topic_id=foreign, expected_version=1, topic_summary="x")
@@ -445,15 +445,14 @@ def test_experiences_can_be_retired_and_reactivated(db, space):
     assert detail(db, topic_id).experiences == []
     assert db.list_entries(topic_id, "experience").total == 0
     assert db.list_topics(space.id).items[0].experiences == []
-    got = db.get_entry(x.id)
-    assert (got.status, got.version) == (EntryStatus.ARCHIVED, 2)
+    assert db.get_entry(x.id) is None  # a retired experience is not read by id
 
+    # delete_entry_ids takes ACTIVE rows only: the retired row stays and can come back
     update(db, space, topic_id=topic_id, expected_version=2, delete_entry_ids=[x.id])
-    assert db.get_entry(x.id) is not None  # delete_entry_ids takes ACTIVE rows only
-
     active = x.model_copy(update={"status": EntryStatus.ACTIVE})
     update(db, space, topic_id=topic_id, expected_version=3, upsert_entries=[active])
-    assert [e.id for e in detail(db, topic_id).experiences] == [x.id]
+    assert [(e.id, e.version) for e in detail(db, topic_id).experiences] == [(x.id, 3)]
+    assert db.get_entry(x.id).status == EntryStatus.ACTIVE
 
 
 # ---------- clear and delete ----------

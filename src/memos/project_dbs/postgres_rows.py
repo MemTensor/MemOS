@@ -65,35 +65,10 @@ TOPIC_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline"
 _RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
 
 # Topic order of get/memory: latest modification first, stable for paging.
-TOPIC_ORDER = 't.update_time DESC, t.id COLLATE "C"'
+TOPIC_ORDER = "t.update_time DESC, t.id"
 # Entry order of get/memory (list_entries, and the list_topics preview pick): latest
 # modification first, stable for paging.
-RECENT_ORDER = 'e.update_time DESC, e.id COLLATE "C"'
-
-_K2 = (  # more members first; higher confidence first
-    "CASE e.entry_type WHEN 'decision' THEN cardinality(e.user_ids)::float8 "
-    "WHEN 'experience' THEN COALESCE((e.extra->>'confidence')::float8, 0) ELSE 0 END"
-)
-
-
-def display_order(schema: str) -> str:
-    """Entry order of get_topics_detail: decisions with open conflicts first, verified
-    experiences first (k1), then more members / higher confidence (k2), then the newest;
-    timeline (k1 = k2 = 0) runs oldest first."""
-    open_conflict = (
-        f"EXISTS (SELECT 1 FROM {schema}.project_entries c "
-        f"WHERE c.parent_decision_id = e.id AND c.status = {int(EntryStatus.CONFLICT)})"
-    )
-    k1 = (
-        f"CASE e.entry_type WHEN 'decision' THEN ({open_conflict})::int "
-        "WHEN 'experience' THEN COALESCE(e.extra->>'exp_status' = 'verified', false)::int "
-        "ELSE 0 END"
-    )
-    return (
-        f"{k1} DESC, {_K2} DESC, "
-        "CASE WHEN e.entry_type = 'timeline' THEN e.chat_time END ASC, "
-        'e.chat_time DESC, e.id COLLATE "C"'
-    )
+RECENT_ORDER = "e.update_time DESC, e.id"
 
 
 def filters_sql(
@@ -154,7 +129,7 @@ def load_children(
     cur.execute(
         f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
             WHERE e.parent_decision_id = ANY(%s)
-            ORDER BY e.chat_time, e.id COLLATE "C" """,
+            ORDER BY e.chat_time, e.id """,
         (list(decision_ids),),
     )
     for row in cur.fetchall():
