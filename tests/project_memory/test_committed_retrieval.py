@@ -5,6 +5,7 @@ import uuid
 
 import pytest
 
+from memos.project_dbs.item import Domain, DomainUpdate
 from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import prepare_merge
@@ -13,7 +14,7 @@ from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.config import postgres_config
 from memos.project_memory.index import Vector
 from memos.project_memory.store import RetrievalStore, Scope
-from memos.project_memory.types import Domain, Space
+from tests.project_memory.helpers import project_db_on
 
 
 @pytest.fixture
@@ -23,7 +24,7 @@ def setup(monkeypatch):
         pytest.skip("PG_TEST_DSN is required for committed retrieval")
     from psycopg2 import sql
 
-    tenant, space = f"tenant-{uuid.uuid4().hex}", f"space-{uuid.uuid4().hex}"
+    tenant = f"tenant-{uuid.uuid4().hex}"
     monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
     store = PostgresAddStore(
         {
@@ -34,12 +35,12 @@ def setup(monkeypatch):
         },
     )
     view = RelationalProjectView(store)
-    view.put_space(
-        Space(space_id=space, project_id=tenant, space_name="Ledger", domains=[Domain("开发")])
-    )
+    project_db = project_db_on(dsn, store.schema_name)
+    space = project_db.create_space(tenant, "Ledger", domains=[Domain(domain="开发")]).id
     try:
-        yield store, view, RetrievalStore(store.pool, store.schema_name), tenant, space
+        yield store, view, RetrievalStore(store.pool, store.schema_name), tenant, space, project_db
     finally:
+        project_db.close()
         with store.transaction() as cursor:
             cursor.execute(
                 sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(store.schema_name))
@@ -136,7 +137,7 @@ def _recall(retrieval, tenant, space, query, vector=None):
 
 
 def test_committed_topic_entries_and_vectors_are_searchable(setup):
-    store, _, retrieval, tenant, space = setup
+    store, _, retrieval, tenant, space, _ = setup
     basis = {
         "id": "topic-pool",
         "space_id": space,
@@ -164,7 +165,7 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
 
 
 def test_clear_rename_delete_follow_the_add_space(setup):
-    store, view, retrieval, tenant, space = setup
+    store, view, retrieval, tenant, space, project_db = setup
     basis = {
         "id": "topic-a",
         "space_id": space,
@@ -176,9 +177,8 @@ def test_clear_rename_delete_follow_the_add_space(setup):
     }
     _commit(store, space, "a1", "月报归档到 archive 目录", basis)
 
-    current = view.get_space(space)
-    current.domains[0].name = "研发"
-    view.put_space(current)
+    (domain,) = project_db.list_domains(space)
+    project_db.update_domains(space, [DomainUpdate(domain_id=domain.id, new_domain="研发")])
     (hit,) = _recall(retrieval, tenant, space, "月报归档到")
     assert hit.data["domain"] == "研发"
     retrieval.validate(Scope(tenant, (space,), ("研发",)))
@@ -187,7 +187,7 @@ def test_clear_rename_delete_follow_the_add_space(setup):
     assert _recall(retrieval, tenant, space, "月报保留十二个月")
     view.clear_space_topics(space)
     assert not _recall(retrieval, tenant, space, "月报保留十二个月")
-    view.delete_space_nodes(space)
+    assert project_db.delete_space(space)
     with pytest.raises(LookupError):
         retrieval.validate(Scope(tenant, (space,)))
 
@@ -195,7 +195,7 @@ def test_clear_rename_delete_follow_the_add_space(setup):
 def test_list_orders_topics_by_update_time_and_entries_by_page_order(setup):
     from memos.project_memory.topic_projection import topic_snapshot
 
-    store, _, retrieval, tenant, space = setup
+    store, _, retrieval, tenant, space, _ = setup
     newer = _commit(
         store,
         space,

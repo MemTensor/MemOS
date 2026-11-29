@@ -478,7 +478,7 @@ def test_archived_member_stance_still_fences_an_older_statement():
     assert late["decisions"] == [current]
 
 
-def test_relational_search_and_get_keep_member_stance_times_private(add_store):
+def test_relational_search_and_get_keep_member_stance_times_private(add_store, project_db):
     topic = with_stance(None, "alice", "Export daily.", 1)
     topic = with_stance(topic, "bob", "Export daily.", 5, same_as="current")
     (stored,) = topic["decisions"]
@@ -507,7 +507,9 @@ def test_relational_search_and_get_keep_member_stance_times_private(add_store):
     (projected_decision,) = projected_topic["decisions"]
     assert projected_decision["_member_stance_times"]["bob"] == "2026-11-19T05:00:00+00:00"
 
-    service = ProjectMemoryService(RelationalProjectView(add_store), Writer())
+    service = ProjectMemoryService(
+        RelationalProjectView(add_store), Writer(), project_db=project_db
+    )
     request = SimpleNamespace(
         project_id="project-a",
         space_ids=["space"],
