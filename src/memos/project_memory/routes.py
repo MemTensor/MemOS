@@ -13,9 +13,12 @@
 接入方在会话结束时调它；不调的话要等同 Space 下一次写入时按空闲超时关。是否进 PRD 待产品定。
 
 领域用 `domain_id` 标识：create_domains、list_domains（以及 Space 对象）返回每个领域的 `domain_id`，
-update_domains、delete_domains 按它定位，改名不改变它；这两个接口成功时 data 为空。
+update_domains、delete_domains 按它定位，改名不改变它。create_domains 只返回这次新登记的领域（按请求里的
+顺序）；update_space、delete_space、update_domains、delete_domains 成功时 data 为空。
 
-错误：Space 不存在 → 404；参数 / 配置错误（领域未登记、未配置领域、改名冲突、仍被引用）→ 400。
+错误：参数 / 配置错误（领域未登记、未配置领域、改名冲突、仍被引用）→ 400。Space 不存在：get_space、
+create_domains → 404；update_space、delete_space、delete_domains 什么也不做，list_domains 返回空清单，
+update_domains 报领域未登记（400）。
 """
 
 from __future__ import annotations
@@ -120,9 +123,8 @@ def create_router(plugin, *, legacy_flush: bool = False) -> APIRouter:
 
     @router.post("/update_space", summary="Update space name / instructions")
     def update_space(req: UpdateSpaceRequest):
-        return _ok(
-            guarded(svc().update_space, req.space_id, req.space_name, req.instructions).to_api()
-        )
+        guarded(svc().update_space, req.space_id, req.space_name, req.instructions)
+        return _ok(None)
 
     @router.post("/get_space", summary="Get a project space")
     def get_space(req: SpaceIdRequest):
@@ -132,9 +134,12 @@ def create_router(plugin, *, legacy_flush: bool = False) -> APIRouter:
         "/delete_space", summary="Delete a space with all its topics, instructions and domains"
     )
     def delete_space(req: SpaceIdRequest):
-        return _ok(guarded(svc().delete_space, req.space_id), "Space deleted")
+        guarded(svc().delete_space, req.space_id)
+        return _ok(None, "Space deleted")
 
-    @router.post("/create_domains", summary="Register domains (whole batch validated)")
+    @router.post(
+        "/create_domains", summary="Register domains (whole batch validated); returns the new ones"
+    )
     def create_domains(req: CreateDomainsRequest):
         return _ok(
             {

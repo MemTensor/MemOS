@@ -11,8 +11,8 @@ class SpaceNotFoundError(ProjectDBError):
 
 
 class DomainNotFoundError(ProjectDBError):
-    """Domain is not registered in the space. `domain_id` names the unknown id when the
-    lookup was by id (update_domains)."""
+    """Domain is not registered in the space. `domain_id` names the first unknown id in
+    request order when the lookup was by id (update_domains)."""
 
     def __init__(self, message: str, domain_id: str | None = None):
         super().__init__(message)
@@ -24,9 +24,10 @@ class DomainAlreadyExistsError(ProjectDBError):
 
 
 class DomainRenameConflictError(DomainAlreadyExistsError):
-    """A rename in update_domains is invalid: the new name is empty, is the current name of
-    another domain of the space, or is the new name of an earlier item of the batch.
-    `old` is the domain's current name, `new` the requested one."""
+    """A rename in update_domains hit the unique domain name of the space: the reported item
+    is the first one whose new name is the current name of another domain of the space or the
+    new name of an earlier item of the batch. `old` is the domain's current name, `new` the
+    requested one."""
 
     def __init__(self, message: str, old: str, new: str):
         super().__init__(message)
