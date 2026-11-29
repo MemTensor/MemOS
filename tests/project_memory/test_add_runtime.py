@@ -1,6 +1,10 @@
 import os
+import threading
+import time
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 from uuid import uuid4
@@ -197,15 +201,20 @@ def test_formation_reuses_committed_topic_for_another_staged_domain(store, monke
                 ]
             }
         if scope == "episode.formation":
+            target = next(iter(inputs["existing_topics"]), None)
+            assignment = (
+                {"topic_id": target["id"], "same_deliverable": True}
+                if target
+                else {
+                    "domain": "reliability",
+                    "name": "Connection pool",
+                    "independently_deliverable": True,
+                    "affects_existing_decisions": False,
+                }
+            )
             return {
                 "clusters": [
-                    {
-                        "episode_ids": [ep["id"]],
-                        "domain": "reliability",
-                        "name": "Connection pool",
-                        "independently_deliverable": True,
-                        "affects_existing_decisions": False,
-                    }
+                    {"episode_ids": [ep["id"]], **assignment}
                     for ep in inputs["episodes"]
                     if ep["domains"] == ["reliability"]
                 ]
@@ -259,7 +268,9 @@ def test_formation_reuses_committed_topic_for_another_staged_domain(store, monke
     assert len(topics) == 1
     (topic_after,) = topics
     assert topic_after["id"] == topic_before["id"]
-    assert topic_after["version"] == topic_before["version"] + 1
+    from memos.project_memory.add_commit import entry_version
+
+    assert entry_version(topic_after) == entry_version(topic_before) + 1
     (decision,) = topic_after["decisions"]
     assert decision["id"] == topic_before["decisions"][0]["id"]
     assert decision["content"] == original
@@ -683,3 +694,188 @@ def test_dropped_drafts_are_kept_with_the_episode(store):
     assert episode["outcome"] == "skipped"
     assert "DRAFT_MESSAGE_NOT_IN_EPISODE" in episode["warnings"]
     assert episode["draft_notes"][0]["reason"] == "message_not_in_episode"
+
+
+@pytest.mark.parametrize("metadata_first", [True, False], ids=["metadata-first", "entries-first"])
+def test_stage3_metadata_and_stage4_entries_publish_independently(
+    store, monkeypatch, metadata_first
+):
+    from redis import Redis
+
+    from memos.project_memory import add_runtime
+
+    redis_url = os.getenv("REDIS_TEST_URL")
+    if not redis_url:
+        pytest.skip("REDIS_TEST_URL is required")
+    entered = threading.Event()
+    release = threading.Event()
+    published = threading.Event()
+    hub = _staging_hub()
+    write = hub.write.side_effect
+
+    def gated_write(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            from memos.llms.usage import CHAT, record_usage
+
+            if not metadata_first:
+                entered.set()
+                assert release.wait(10)
+            record_usage(CHAT, "metadata-test", {"prompt_tokens": 17, "completion_tokens": 5})
+        return write(scope, prompt, inputs)
+
+    queued = Queue()
+
+    def submit(batch):
+        for message in batch:
+            queued.put(message)
+        if batch[0].label == "project_add_merge":
+            published.set()
+
+    hub.write.side_effect = gated_write
+    original_merge = add_runtime.prepare_merge
+
+    def gated_merge(model, plan):
+        if metadata_first and plan["assignments"]:
+            entered.set()
+            assert release.wait(10)
+        return original_merge(model, plan)
+
+    monkeypatch.setattr(add_runtime, "prepare_merge", gated_merge)
+    runtime = EpisodeAddRuntime(
+        store, hub, submit, Redis.from_url(redis_url), RuntimeSettings(formation_count=1)
+    )
+    expected = "Connection pool"
+
+    def wait_for_summary():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            topics = store.read_topics("test")
+            if topics and topics[0]["topic_summary"] == expected:
+                return topics[0]
+            time.sleep(0.02)
+        pytest.fail("Stage3 did not publish the Topic summary")
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            task = runtime.accept(
+                SimpleNamespace(
+                    user_id="alice",
+                    space_ids=["test"],
+                    domains=["product"],
+                    messages=[{"message_id": "m", "role": "user", "content": "Pool size is 8."}],
+                )
+            )
+            runtime.handle([queued.get(timeout=5)])
+            organizing = worker.submit(runtime.handle, [queued.get(timeout=5)])
+            assert published.wait(5), "Stage3 waited for metadata before handing off Stage4"
+            organizing.result(timeout=5)
+            merging = worker.submit(runtime.handle, [queued.get(timeout=5)])
+            assert entered.wait(5)
+            if metadata_first:
+                assert wait_for_summary()["decisions"] == []
+                assert runtime.status(task["task_id"], "alice")["status"] == "in_progress"
+                release.set()
+            merging.result(timeout=5)
+            runtime.handle([queued.get(timeout=5)])
+            assert runtime.status(task["task_id"], "alice")["status"] == "completed"
+            topic = store.read_topics("test")[0]
+            assert len(topic["decisions"]) == 1
+            if not metadata_first:
+                assert topic["topic_summary"] != expected
+                metrics = runtime.status(task["task_id"], "alice")["memory_views"]["project"][
+                    "metrics"
+                ]
+                assert metrics["usage"]["complete"] is False
+                release.set()
+            final = wait_for_summary()
+            assert final["topic_description"] == "Connection pool sizing"
+            assert len(final["decisions"]) == 1
+            metrics = runtime.status(task["task_id"], "alice")["memory_views"]["project"]["metrics"]
+            assert metrics["usage"]["total_tokens"] == 22
+        finally:
+            release.set()
+            runtime.stop()
+
+
+def test_quiet_scan_resumes_attached_formation_without_regrouping(store, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    hub = _staging_hub()
+    runtime, _ = _settled_runtime(store, hub)
+    original_merge = add_runtime.prepare_merge
+
+    def interrupt(_hub, _plan):
+        raise ConnectionError("worker stopped after durable Topic assignment")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(add_runtime, "prepare_merge", interrupt)
+            with pytest.raises(ConnectionError):
+                runtime.flush("test")
+        assert store.staged_count("test") == 0
+        assert store.read_topics("test")[0]["decisions"] == []
+        assert add_runtime.prepare_merge is original_merge
+
+        (result,) = runtime.form_due_spaces()
+
+        assert result["ran"] and result["created_topic_ids"] == [store.read_topics("test")[0]["id"]]
+        assert len(store.read_topics("test")[0]["decisions"]) == 2
+        assert [call.args[0] for call in hub.write.call_args_list].count("episode.formation") == 1
+        assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize("failure", ["lost-handoff", "entry-conflict"])
+def test_attached_episode_retries_on_its_original_topic(store, monkeypatch, failure):
+    from redis import Redis
+
+    redis_url = os.getenv("REDIS_TEST_URL")
+    if not redis_url:
+        pytest.skip("REDIS_TEST_URL is required")
+    work = []
+    hub = _staging_hub()
+    runtime = EpisodeAddRuntime(
+        store, hub, work.extend, Redis.from_url(redis_url), RuntimeSettings(formation_count=1)
+    )
+    task = runtime.accept(
+        SimpleNamespace(
+            user_id="alice",
+            space_ids=["test"],
+            domains=["product"],
+            messages=[{"message_id": "m", "role": "user", "content": "Pool size is 8."}],
+        )
+    )
+    try:
+        runtime.handle([work.pop(0)])
+        if failure == "lost-handoff":
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    runtime, "_advance", Mock(side_effect=ConnectionError("handoff lost"))
+                )
+                runtime.handle([work.pop(0)])
+            assert work == []
+            real_now = runtime.now
+            runtime.now = lambda: real_now() + timedelta(seconds=3)
+            runtime.recover()
+        else:
+            runtime.handle([work.pop(0)])
+            runtime.handle([work.pop(0)])
+            assert work[0].label == "project_add_merge_result"
+            # A concurrent Entry commit invalidates this prepared change set.
+            with store.transaction() as cur:
+                cur.execute("UPDATE topics SET version = version + 1 WHERE space_id = 'test'")
+            runtime.handle([work.pop(0)])
+            assert work[0].label == "project_add_merge"
+        (attached,) = store.read_topics("test")
+
+        _drain(runtime, work)
+
+        status = runtime.status(task["task_id"], "alice")
+        assert status["status"] == "completed"
+        assert status["memory_views"]["project"]["memory_ids"] == [attached["id"]]
+        (committed,) = store.read_topics("test")
+        assert committed["id"] == attached["id"] and len(committed["decisions"]) == 1
+        assert [call.args[0] for call in hub.write.call_args_list].count("episode.formation") == 1
+    finally:
+        runtime.stop()

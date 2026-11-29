@@ -1,5 +1,6 @@
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -130,6 +131,22 @@ def test_merge_carries_the_metadata_written_when_the_episode_attached():
     assert proposed["topic_summary"] == "连接池大小"
     assert proposed["topic_description"] == "连接池调为 16，已发布。"
     assert writer.calls == []
+
+
+def test_attached_merge_uses_durable_topic_and_passes_attachment_to_commit():
+    plan = plan_for({"kind": "timeline", "content": "Completed the change"})
+    marker = {"key": "standalone", "owner": "episode", "created_topic_ids": ["topic"]}
+    plan["attachment"] = marker
+    row = plan["assignments"][0]
+    row["topic"]["topic_summary"] = "Already published"
+    row["metadata"] = {"topic_summary": "Stale metadata from a previous attempt"}
+
+    change = prepare_merge(Writer(), plan)
+
+    assert change["attachment"] == marker
+    assert change["created_topic_ids"] == ["topic"]
+    assert change["topics"][0]["topic"]["topic_summary"] == "Already published"
+    assert change["topics"][0]["expected_version"] == 1
 
 
 def test_append_rebase_keeps_concurrent_entries_and_rewrites_metadata():
@@ -326,6 +343,38 @@ def test_invalid_decision_update_cannot_add_a_new_current_decision(rows):
 
     with pytest.raises(ModelError, match="Decision update"):
         prepare_merge(writer, plan)
+
+
+def test_empty_topic_adds_decision_without_calling_matcher():
+    plan = plan_for({"kind": "decision", "content": "Export CSV."})
+    writer = Writer()
+
+    change = prepare_merge(writer, plan)
+
+    assert [d["content"] for d in change["topics"][0]["topic"]["decisions"]] == ["Export CSV."]
+    assert writer.calls == []
+
+
+def test_matcher_sees_all_current_decisions_including_earlier_drafts():
+    plan = plan_with_disagreement({"kind": "decision", "content": "Export CSV."})
+    row = plan["assignments"][0]
+    source = row["topic"]["decisions"][0]
+    row["topic"]["decisions"].append({**deepcopy(source), "id": "another"})
+    drafts = row["episodes"][0]["drafts"]
+    drafts.append({**drafts[0], "draft_id": "next", "content": "Export gzip."})
+    hub = Mock()
+    hub.write.return_value = {
+        "results": [{"n": 1, "action": "add", "decision_id": None, "same_as": None}]
+    }
+
+    changes = prepare_merge(hub, plan)
+
+    before, after = [
+        [d["id"] for d in call.args[2]["decisions"]] for call in hub.write.call_args_list
+    ]
+    assert before == ["export-cadence", "another"]
+    created = changes["topics"][0]["topic"]["decisions"][2]
+    assert after == [*before, created["id"]]
 
 
 def test_explicit_new_decision_is_allowed_when_existing_decisions_are_unrelated():
