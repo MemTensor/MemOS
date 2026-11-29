@@ -99,10 +99,11 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
         yield
         return
 
-    project_db = components.get("project_db") or components.get("project_add_store")
+    project_db = components.get("project_db")
+    shared = project_db or components.get("project_add_store")
     with ExitStack() as cleanup:
-        if project_db is not None:
-            pool = project_db.pool
+        if shared is not None:
+            pool = shared.pool
         elif dsn := os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
             # Standalone read services may supply a DSN without initializing server components.
             try:
@@ -115,16 +116,13 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
         else:
             yield
             return
+        if project_db is None:
+            # get/memory and get/message read through project_db; fail at startup, not per request.
+            raise RuntimeError("Project retrieval requires project_db")
 
         embedder = components.get("project_embedder") or components.get("embedder")
         service = ProjectRetrieval(
-            RetrievalStore(
-                pool,
-                getattr(project_db, "schema_name", None)
-                or os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA")
-                or "project_memory",
-                components.get("project_db"),
-            ),
+            RetrievalStore(pool, project_db.schema, project_db),
             _query_embedder(embedder),
         )
         cleanup.callback(service.close)
