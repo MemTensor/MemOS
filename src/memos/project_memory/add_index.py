@@ -118,10 +118,11 @@ def index_changeset(
         topic = edit["topic"]
         edit.update(embedding_model_id=model_id, item_embeddings={})
         edit.pop("embedding", None)
-        texts.append(
-            "\n".join(topic[k] for k in ("topic_name", "topic_summary", "topic_description"))
-        )
-        destinations.append((edit, "embedding"))
+        if "attachment" not in changeset:
+            texts.append(
+                "\n".join(topic[k] for k in ("topic_name", "topic_summary", "topic_description"))
+            )
+            destinations.append((edit, "embedding"))
         for kind, field in (
             ("decision", "decisions"),
             ("experience", "experiences"),
@@ -151,6 +152,8 @@ def index_changeset(
                     if row.get("content"):
                         texts.append(row["content"])
                         destinations.append((edit["item_embeddings"], key))
+    if not texts:
+        return out
     try:
         vectors = _vectors(embedder, texts, dimension)
     except Exception as exc:
