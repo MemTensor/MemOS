@@ -1849,6 +1849,82 @@
           {
             "decisions": [
               {
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
+                "user_ids": [
+                  "carol",
+                  "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
+                "exp_status": "verified",
+                "id": "exp-cache-1",
+                "lifecycle": "active",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "id": "topic_cache_strategy",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "sign release artifacts",
                 "id": "dec-release-6",
                 "time": "2026-03-05T11:00:00+08:00",
@@ -2001,7 +2077,51 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "rollback to the previous tag",
+                "id": "dec-rollback-1",
+                "time": "2026-02-01T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "运维",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "failed deploy｜bad migration｜make migrations reversible",
+                "exp_status": "candidate",
+                "id": "exp-rollback-1",
+                "lifecycle": "active",
+                "task_intent": "failed deploy",
+                "time": "2026-02-26T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_deploy_rollback",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "rollback drill done",
+                "id": "tl-rollback-1",
+                "time": "2026-03-01T09:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "topic_description": "steps to roll back a bad deploy",
+            "topic_name": "deploy rollback",
+            "topic_summary": "rollback procedure when a release fails",
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
@@ -2032,127 +2152,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-15T10:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 5
@@ -2177,6 +2177,163 @@
           {
             "decisions": [
               {
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "changelog required for each release",
+                "id": "dec-release-5",
+                "time": "2026-03-01T11:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob",
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
+                "exp_status": "candidate",
+                "id": "exp-release-6",
+                "lifecycle": "active",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.6,
+                "content": "release notes｜missing context｜generate notes from PR titles",
+                "exp_status": "verified",
+                "id": "exp-release-5",
+                "lifecycle": "stale",
+                "task_intent": "release notes",
+                "time": "2026-02-20T10:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
+                "lifecycle": "active",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_release_pipeline",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "content": "CI tagging enabled",
+                "id": "tl-release-3",
+                "time": "2026-02-02T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "how the team cuts and ships releases",
+            "topic_name": "release pipeline",
+            "topic_summary": "build and release flow with friday cadence",
+            "update_time": "2026-02-15T10:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "rollback to the previous tag",
                 "id": "dec-rollback-1",
                 "time": "2026-02-01T10:00:00+08:00",
@@ -2216,61 +2373,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           }
         ],
         "total": 5
@@ -2297,6 +2400,82 @@
           {
             "decisions": [
               {
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
+                "user_ids": [
+                  "carol",
+                  "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
+                "exp_status": "verified",
+                "id": "exp-cache-1",
+                "lifecycle": "active",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "id": "topic_cache_strategy",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "sign release artifacts",
                 "id": "dec-release-6",
                 "time": "2026-03-05T11:00:00+08:00",
@@ -2449,82 +2628,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           }
         ],
         "total": 5
@@ -2550,47 +2654,21 @@
           {
             "decisions": [
               {
-                "content": "sign release artifacts",
-                "id": "dec-release-6",
-                "time": "2026-03-05T11:00:00+08:00",
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
+                  "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -2598,118 +2676,41 @@
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.5,
-                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
-                "exp_status": "candidate",
-                "id": "exp-release-7",
-                "lifecycle": "active",
-                "task_intent": "rollback drills",
-                "time": "2026-03-06T10:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
                 "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
+                "id": "exp-cache-1",
                 "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
                 "user_ids": [
                   "carol"
                 ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
               }
             ],
-            "id": "topic_release_pipeline",
+            "id": "topic_cache_strategy",
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "artifact signing live",
-                "id": "tl-release-6",
-                "time": "2026-03-08T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
                 "user_ids": [
                   "carol"
                 ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
               }
             ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
             "update_time": "2026-03-10T18:00:00+08:00"
           },
           {
             "decisions": [
               {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
                 "user_ids": [
                   "alice"
                 ],
@@ -2718,22 +2719,13 @@
             ],
             "domain": "开发",
             "experiences": [],
-            "id": "topic_test_flaky",
+            "id": "topic_api_naming",
             "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
           }
         ],
         "total": 5
@@ -2781,6 +2773,37 @@
           {
             "decisions": [
               {
+                "content": "rotate oncall weekly",
+                "id": "dec-oncall-1",
+                "time": "2026-01-03T10:00:00+08:00",
+                "user_ids": [
+                  "dave"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "值班",
+            "experiences": [],
+            "id": "topic_oncall_rotation",
+            "space_id": "space-ops",
+            "timeline": [
+              {
+                "content": "dave starts oncall",
+                "id": "tl-oncall-1",
+                "time": "2026-01-30T09:00:00+08:00",
+                "user_ids": [
+                  "dave"
+                ]
+              }
+            ],
+            "topic_description": "who is on call",
+            "topic_name": "oncall rotation",
+            "topic_summary": "weekly oncall rotation",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "infra releases on tuesday",
                 "id": "dec-infra-1",
                 "time": "2026-02-10T10:00:00+08:00",
@@ -2811,38 +2834,7 @@
             "topic_description": "",
             "topic_name": "infra release window",
             "topic_summary": "release window for infra changes",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rotate oncall weekly",
-                "id": "dec-oncall-1",
-                "time": "2026-01-03T10:00:00+08:00",
-                "user_ids": [
-                  "dave"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "值班",
-            "experiences": [],
-            "id": "topic_oncall_rotation",
-            "space_id": "space-ops",
-            "timeline": [
-              {
-                "content": "dave starts oncall",
-                "id": "tl-oncall-1",
-                "time": "2026-01-30T09:00:00+08:00",
-                "user_ids": [
-                  "dave"
-                ]
-              }
-            ],
-            "topic_description": "who is on call",
-            "topic_name": "oncall rotation",
-            "topic_summary": "weekly oncall rotation",
-            "update_time": "2026-01-30T09:00:00+08:00"
+            "update_time": "2026-02-20T12:00:00+08:00"
           }
         ],
         "total": 2
@@ -2912,7 +2904,7 @@
             "topic_description": "",
             "topic_name": "beta release",
             "topic_summary": "release notes for the beta tenant",
-            "update_time": "2026-01-25T09:00:00+08:00"
+            "update_time": "2026-03-01T09:00:00+08:00"
           }
         ],
         "total": 1
@@ -2961,9 +2953,45 @@
           {
             "decisions": [
               {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "changelog required for each release",
+                "id": "dec-release-5",
+                "time": "2026-03-01T11:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob",
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
                 "user_ids": [
                   "alice"
                 ],
@@ -2971,13 +2999,112 @@
               }
             ],
             "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
+                "exp_status": "candidate",
+                "id": "exp-release-6",
+                "lifecycle": "active",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.6,
+                "content": "release notes｜missing context｜generate notes from PR titles",
+                "exp_status": "verified",
+                "id": "exp-release-5",
+                "lifecycle": "stale",
+                "task_intent": "release notes",
+                "time": "2026-02-20T10:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
+                "lifecycle": "active",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_release_pipeline",
             "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
+            "timeline": [
+              {
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "content": "CI tagging enabled",
+                "id": "tl-release-3",
+                "time": "2026-02-02T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "how the team cuts and ships releases",
+            "topic_name": "release pipeline",
+            "topic_summary": "build and release flow with friday cadence",
             "update_time": "2026-02-15T10:00:00+08:00"
           }
         ],
@@ -3008,238 +3135,6 @@
           {
             "decisions": [
               {
-                "content": "sign release artifacts",
-                "id": "dec-release-6",
-                "time": "2026-03-05T11:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
-                "exp_status": "candidate",
-                "id": "exp-release-7",
-                "lifecycle": "active",
-                "task_intent": "rollback drills",
-                "time": "2026-03-06T10:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
-                "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_release_pipeline",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "artifact signing live",
-                "id": "tl-release-6",
-                "time": "2026-03-08T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
@@ -3289,7 +3184,104 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "rollback to the previous tag",
+                "id": "dec-rollback-1",
+                "time": "2026-02-01T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "运维",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "failed deploy｜bad migration｜make migrations reversible",
+                "exp_status": "candidate",
+                "id": "exp-rollback-1",
+                "lifecycle": "active",
+                "task_intent": "failed deploy",
+                "time": "2026-02-26T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_deploy_rollback",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "rollback drill done",
+                "id": "tl-rollback-1",
+                "time": "2026-03-01T09:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "topic_description": "steps to roll back a bad deploy",
+            "topic_name": "deploy rollback",
+            "topic_summary": "rollback procedure when a release fails",
+            "update_time": "2026-01-30T09:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_test_flaky",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "quarantine list created",
+                "id": "tl-flaky-1",
+                "time": "2026-01-21T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 4
@@ -3319,6 +3311,82 @@
           {
             "decisions": [
               {
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
+                "user_ids": [
+                  "carol",
+                  "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
+                "exp_status": "verified",
+                "id": "exp-cache-1",
+                "lifecycle": "active",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "id": "topic_cache_strategy",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "sign release artifacts",
                 "id": "dec-release-6",
                 "time": "2026-03-05T11:00:00+08:00",
@@ -3471,38 +3539,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -3546,68 +3583,14 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
               {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
                 "user_ids": [
                   "alice"
                 ],
@@ -3616,13 +3599,22 @@
             ],
             "domain": "开发",
             "experiences": [],
-            "id": "topic_api_naming",
+            "id": "topic_test_flaky",
             "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-15T10:00:00+08:00"
+            "timeline": [
+              {
+                "content": "quarantine list created",
+                "id": "tl-flaky-1",
+                "time": "2026-01-21T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 5
@@ -3652,9 +3644,45 @@
           {
             "decisions": [
               {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "changelog required for each release",
+                "id": "dec-release-5",
+                "time": "2026-03-01T11:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob",
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
                 "user_ids": [
                   "alice"
                 ],
@@ -3662,13 +3690,112 @@
               }
             ],
             "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
+                "exp_status": "candidate",
+                "id": "exp-release-6",
+                "lifecycle": "active",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.6,
+                "content": "release notes｜missing context｜generate notes from PR titles",
+                "exp_status": "verified",
+                "id": "exp-release-5",
+                "lifecycle": "stale",
+                "task_intent": "release notes",
+                "time": "2026-02-20T10:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
+                "lifecycle": "active",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_release_pipeline",
             "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
+            "timeline": [
+              {
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "content": "CI tagging enabled",
+                "id": "tl-release-3",
+                "time": "2026-02-02T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "how the team cuts and ships releases",
+            "topic_name": "release pipeline",
+            "topic_summary": "build and release flow with friday cadence",
             "update_time": "2026-02-15T10:00:00+08:00"
           }
         ],
@@ -3699,238 +3826,6 @@
           {
             "decisions": [
               {
-                "content": "sign release artifacts",
-                "id": "dec-release-6",
-                "time": "2026-03-05T11:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
-                "exp_status": "candidate",
-                "id": "exp-release-7",
-                "lifecycle": "active",
-                "task_intent": "rollback drills",
-                "time": "2026-03-06T10:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
-                "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_release_pipeline",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "artifact signing live",
-                "id": "tl-release-6",
-                "time": "2026-03-08T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
@@ -3980,10 +3875,32 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
           }
         ],
-        "total": 4
+        "total": 2
       },
       "message": "Memories retrieved successfully"
     },
@@ -4010,6 +3927,82 @@
           {
             "decisions": [
               {
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
+                "user_ids": [
+                  "carol",
+                  "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
+                "exp_status": "verified",
+                "id": "exp-cache-1",
+                "lifecycle": "active",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "id": "topic_cache_strategy",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "sign release artifacts",
                 "id": "dec-release-6",
                 "time": "2026-03-05T11:00:00+08:00",
@@ -4162,7 +4155,76 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
+          }
+        ],
+        "total": 3
+      },
+      "message": "Memories retrieved successfully"
+    },
+    "json": {
+      "filter": {
+        "update_time": {
+          "gte": "2026-02-15T10:00:00+08:00"
+        }
+      },
+      "space_id": "space-alpha"
+    },
+    "method": "POST",
+    "name": "list.filter.update_time.gte",
+    "path": "/product/get_memory",
+    "status": 200
+  },
+  {
+    "auth": "alpha",
+    "body": {
+      "code": 200,
+      "data": {
+        "space_id": "space-alpha",
+        "topic_detail_list": [
+          {
+            "decisions": [
+              {
+                "content": "rollback to the previous tag",
+                "id": "dec-rollback-1",
+                "time": "2026-02-01T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "运维",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "failed deploy｜bad migration｜make migrations reversible",
+                "exp_status": "candidate",
+                "id": "exp-rollback-1",
+                "lifecycle": "active",
+                "task_intent": "failed deploy",
+                "time": "2026-02-26T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_deploy_rollback",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "rollback drill done",
+                "id": "tl-rollback-1",
+                "time": "2026-03-01T09:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "topic_description": "steps to roll back a bad deploy",
+            "topic_name": "deploy rollback",
+            "topic_summary": "rollback procedure when a release fails",
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
@@ -4193,7 +4255,189 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
+          }
+        ],
+        "total": 2
+      },
+      "message": "Memories retrieved successfully"
+    },
+    "json": {
+      "filter": {
+        "update_time": {
+          "lt": "2026-02-15T10:00:00+08:00"
+        }
+      },
+      "space_id": "space-alpha"
+    },
+    "method": "POST",
+    "name": "list.filter.update_time.lt",
+    "path": "/product/get_memory",
+    "status": 200
+  },
+  {
+    "auth": "alpha",
+    "body": {
+      "code": 200,
+      "data": {
+        "space_id": "space-alpha",
+        "topic_detail_list": [
+          {
+            "decisions": [
+              {
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "changelog required for each release",
+                "id": "dec-release-5",
+                "time": "2026-03-01T11:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob",
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
+                "exp_status": "candidate",
+                "id": "exp-release-6",
+                "lifecycle": "active",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.6,
+                "content": "release notes｜missing context｜generate notes from PR titles",
+                "exp_status": "verified",
+                "id": "exp-release-5",
+                "lifecycle": "stale",
+                "task_intent": "release notes",
+                "time": "2026-02-20T10:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
+                "lifecycle": "active",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_release_pipeline",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "content": "CI tagging enabled",
+                "id": "tl-release-3",
+                "time": "2026-02-02T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "how the team cuts and ships releases",
+            "topic_name": "release pipeline",
+            "topic_summary": "build and release flow with friday cadence",
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -4237,157 +4481,41 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
               {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
                 "user_ids": [
-                  "carol",
                   "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ],
                 "user_labels": {}
               }
             ],
             "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
+            "experiences": [],
+            "id": "topic_test_flaky",
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
+                "content": "quarantine list created",
+                "id": "tl-flaky-1",
+                "time": "2026-01-21T18:00:00+08:00",
                 "user_ids": [
-                  "carol"
+                  "alice"
                 ]
               }
             ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-15T10:00:00+08:00"
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
-        "total": 5
-      },
-      "message": "Memories retrieved successfully"
-    },
-    "json": {
-      "filter": {
-        "update_time": {
-          "gte": "2026-02-15T10:00:00+08:00"
-        }
-      },
-      "space_id": "space-alpha"
-    },
-    "method": "POST",
-    "name": "list.filter.update_time.gte",
-    "path": "/product/get_memory",
-    "status": 200
-  },
-  {
-    "auth": "alpha",
-    "body": {
-      "code": 200,
-      "data": {
-        "space_id": "space-alpha",
-        "topic_detail_list": [],
-        "total": 0
-      },
-      "message": "Memories retrieved successfully"
-    },
-    "json": {
-      "filter": {
-        "update_time": {
-          "lt": "2026-02-15T10:00:00+08:00"
-        }
-      },
-      "space_id": "space-alpha"
-    },
-    "method": "POST",
-    "name": "list.filter.update_time.lt",
-    "path": "/product/get_memory",
-    "status": 200
-  },
-  {
-    "auth": "alpha",
-    "body": {
-      "code": 200,
-      "data": {
-        "space_id": "space-alpha",
-        "topic_detail_list": [
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-15T10:00:00+08:00"
-          }
-        ],
-        "total": 1
+        "total": 3
       },
       "message": "Memories retrieved successfully"
     },
@@ -4414,9 +4542,45 @@
           {
             "decisions": [
               {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "changelog required for each release",
+                "id": "dec-release-5",
+                "time": "2026-03-01T11:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob",
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
                 "user_ids": [
                   "alice"
                 ],
@@ -4424,13 +4588,112 @@
               }
             ],
             "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
+            "experiences": [
+              {
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
+                "exp_status": "candidate",
+                "id": "exp-release-6",
+                "lifecycle": "active",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.6,
+                "content": "release notes｜missing context｜generate notes from PR titles",
+                "exp_status": "verified",
+                "id": "exp-release-5",
+                "lifecycle": "stale",
+                "task_intent": "release notes",
+                "time": "2026-02-20T10:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob"
+                ]
+              },
+              {
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
+                "lifecycle": "active",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_release_pipeline",
             "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
+            "timeline": [
+              {
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
+              },
+              {
+                "content": "CI tagging enabled",
+                "id": "tl-release-3",
+                "time": "2026-02-02T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "how the team cuts and ships releases",
+            "topic_name": "release pipeline",
+            "topic_summary": "build and release flow with friday cadence",
             "update_time": "2026-02-15T10:00:00+08:00"
           }
         ],
@@ -4461,47 +4724,21 @@
           {
             "decisions": [
               {
-                "content": "sign release artifacts",
-                "id": "dec-release-6",
-                "time": "2026-03-05T11:00:00+08:00",
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
+                  "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -4509,145 +4746,37 @@
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.5,
-                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
-                "exp_status": "candidate",
-                "id": "exp-release-7",
-                "lifecycle": "active",
-                "task_intent": "rollback drills",
-                "time": "2026-03-06T10:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
                 "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
+                "id": "exp-cache-1",
                 "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
                 "user_ids": [
                   "carol"
                 ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
               }
             ],
-            "id": "topic_release_pipeline",
+            "id": "topic_cache_strategy",
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "artifact signing live",
-                "id": "tl-release-6",
-                "time": "2026-03-08T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
                 "user_ids": [
                   "carol"
                 ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
               }
             ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
             "update_time": "2026-03-10T18:00:00+08:00"
           }
         ],
-        "total": 2
+        "total": 1
       },
       "message": "Memories retrieved successfully"
     },
@@ -4671,307 +4800,6 @@
       "data": {
         "space_id": "space-alpha",
         "topic_detail_list": [
-          {
-            "decisions": [
-              {
-                "content": "sign release artifacts",
-                "id": "dec-release-6",
-                "time": "2026-03-05T11:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
-                "exp_status": "candidate",
-                "id": "exp-release-7",
-                "lifecycle": "active",
-                "task_intent": "rollback drills",
-                "time": "2026-03-06T10:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
-                "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_release_pipeline",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "artifact signing live",
-                "id": "tl-release-6",
-                "time": "2026-03-08T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
-          }
-        ],
-        "total": 3
-      },
-      "message": "Memories retrieved successfully"
-    },
-    "json": {
-      "filter": {
-        "update_time": {
-          "gte": "2026-03-01"
-        }
-      },
-      "space_id": "space-alpha"
-    },
-    "method": "POST",
-    "name": "list.filter.update_time.naive_date",
-    "path": "/product/get_memory",
-    "status": 200
-  },
-  {
-    "auth": "alpha",
-    "body": {
-      "code": 200,
-      "data": {
-        "space_id": "space-alpha",
-        "topic_detail_list": [
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
-          },
           {
             "decisions": [
               {
@@ -5024,10 +4852,57 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           }
         ],
-        "total": 2
+        "total": 1
+      },
+      "message": "Memories retrieved successfully"
+    },
+    "json": {
+      "filter": {
+        "update_time": {
+          "gte": "2026-03-01"
+        }
+      },
+      "space_id": "space-alpha"
+    },
+    "method": "POST",
+    "name": "list.filter.update_time.naive_date",
+    "path": "/product/get_memory",
+    "status": 200
+  },
+  {
+    "auth": "alpha",
+    "body": {
+      "code": 200,
+      "data": {
+        "space_id": "space-alpha",
+        "topic_detail_list": [
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
+          }
+        ],
+        "total": 1
       },
       "message": "Memories retrieved successfully"
     },
@@ -5055,47 +4930,21 @@
           {
             "decisions": [
               {
-                "content": "sign release artifacts",
-                "id": "dec-release-6",
-                "time": "2026-03-05T11:00:00+08:00",
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
+                  "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -5103,145 +4952,37 @@
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.5,
-                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
-                "exp_status": "candidate",
-                "id": "exp-release-7",
-                "lifecycle": "active",
-                "task_intent": "rollback drills",
-                "time": "2026-03-06T10:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
                 "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
+                "id": "exp-cache-1",
                 "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
                 "user_ids": [
                   "carol"
                 ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
               }
             ],
-            "id": "topic_release_pipeline",
+            "id": "topic_cache_strategy",
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "artifact signing live",
-                "id": "tl-release-6",
-                "time": "2026-03-08T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
                 "user_ids": [
                   "carol"
                 ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
               }
             ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
             "update_time": "2026-03-10T18:00:00+08:00"
           }
         ],
-        "total": 2
+        "total": 1
       },
       "message": "Memories retrieved successfully"
     },
@@ -5297,7 +5038,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 2
@@ -5482,7 +5223,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -5513,7 +5254,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 2
@@ -5693,7 +5434,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -5737,7 +5478,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           }
         ],
         "total": 2
@@ -5919,7 +5660,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -5950,7 +5691,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 2
@@ -5997,6 +5738,82 @@
       "data": {
         "space_id": "space-alpha",
         "topic_detail_list": [
+          {
+            "decisions": [
+              {
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
+                "user_ids": [
+                  "carol",
+                  "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
+                "exp_status": "verified",
+                "id": "exp-cache-1",
+                "lifecycle": "active",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "id": "topic_cache_strategy",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "endpoints use snake_case",
+                "id": "dec-api-1",
+                "time": "2026-02-15T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_api_naming",
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "api naming",
+            "topic_summary": "naming rules for public endpoints",
+            "update_time": "2026-02-28T09:00:00+08:00"
+          },
           {
             "decisions": [
               {
@@ -6152,38 +5969,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -6227,68 +6013,14 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
               {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
                 "user_ids": [
                   "alice"
                 ],
@@ -6297,13 +6029,22 @@
             ],
             "domain": "开发",
             "experiences": [],
-            "id": "topic_api_naming",
+            "id": "topic_test_flaky",
             "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-15T10:00:00+08:00"
+            "timeline": [
+              {
+                "content": "quarantine list created",
+                "id": "tl-flaky-1",
+                "time": "2026-01-21T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 5
@@ -7543,7 +7284,7 @@
       "code": 200,
       "data": {
         "cache_policy": "live",
-        "create_time": "2026-01-05T09:00:00+08:00",
+        "create_time": "2026-02-15T10:00:00+08:00",
         "decisions": [
           {
             "conflicts": [
@@ -7900,7 +7641,7 @@
         "topic_id": "topic_release_pipeline",
         "topic_name": "release pipeline",
         "topic_summary": "build and release flow with friday cadence",
-        "update_time": "2026-03-10T18:00:00+08:00"
+        "update_time": "2026-02-15T10:00:00+08:00"
       },
       "message": "Memory retrieved successfully"
     },
@@ -7941,7 +7682,7 @@
       "code": 200,
       "data": {
         "cache_policy": "live",
-        "create_time": "2026-02-01T09:00:00+08:00",
+        "create_time": "2026-01-03T09:00:00+08:00",
         "decisions": [
           {
             "conflicts": [
@@ -8033,12 +7774,12 @@
         "topic_id": "topic_deploy_rollback",
         "topic_name": "deploy rollback",
         "topic_summary": "rollback procedure when a release fails",
-        "update_time": "2026-03-01T09:00:00+08:00"
+        "update_time": "2026-01-30T09:00:00+08:00"
       },
       "message": "Memory retrieved successfully"
     },
     "method": "GET",
-    "name": "get.topic.rank_time",
+    "name": "get.topic.extra_hidden",
     "params": {
       "space_id": "space-alpha"
     },
@@ -8051,7 +7792,7 @@
       "code": 200,
       "data": {
         "cache_policy": "live",
-        "create_time": "2026-01-10T09:00:00+08:00",
+        "create_time": "2026-01-20T09:00:00+08:00",
         "decisions": [
           {
             "content": "evict with LRU and ttl",
@@ -8126,7 +7867,7 @@
         "topic_id": "topic_cache_strategy",
         "topic_name": "cache strategy",
         "topic_summary": "redis cache layering and eviction",
-        "update_time": "2026-02-20T12:00:00+08:00"
+        "update_time": "2026-03-10T18:00:00+08:00"
       },
       "message": "Memory retrieved successfully"
     },
@@ -8141,7 +7882,7 @@
       "code": 200,
       "data": {
         "cache_policy": "live",
-        "create_time": "2026-01-06T09:00:00+08:00",
+        "create_time": "2026-02-01T09:00:00+08:00",
         "decisions": [
           {
             "content": "beta releases monthly",
@@ -8181,7 +7922,7 @@
         "topic_id": "topic_beta_release",
         "topic_name": "beta release",
         "topic_summary": "release notes for the beta tenant",
-        "update_time": "2026-01-25T09:00:00+08:00"
+        "update_time": "2026-03-01T09:00:00+08:00"
       },
       "message": "Memory retrieved successfully"
     },
@@ -8241,7 +7982,7 @@
       "code": 200,
       "data": {
         "cache_policy": "live",
-        "create_time": "2026-01-06T09:00:00+08:00",
+        "create_time": "2026-02-01T09:00:00+08:00",
         "decisions": [
           {
             "content": "beta releases monthly",
@@ -8281,7 +8022,7 @@
         "topic_id": "topic_beta_release",
         "topic_name": "beta release",
         "topic_summary": "release notes for the beta tenant",
-        "update_time": "2026-01-25T09:00:00+08:00"
+        "update_time": "2026-03-01T09:00:00+08:00"
       },
       "message": "Memory retrieved successfully"
     },
@@ -10059,7 +9800,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -10207,7 +9948,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -10220,7 +9961,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -10307,7 +10048,7 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           },
           {
             "content": "deploy the cache layer",
@@ -10478,7 +10219,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -10491,7 +10232,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "how do we release the build",
@@ -10564,7 +10305,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "release discussion with build cache",
@@ -10594,7 +10335,7 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           }
         ],
         "truncated": true
@@ -10703,7 +10444,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -10716,7 +10457,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "cache eviction and flaky tests",
@@ -10820,7 +10561,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -10898,7 +10639,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -10911,7 +10652,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "flaky release tests again — retry them twice",
@@ -10989,7 +10730,7 @@
             "topic_description": "who is on call",
             "topic_name": "oncall rotation",
             "topic_summary": "weekly oncall rotation",
-            "update_time": "2026-01-30T09:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           },
           {
             "content": "rollback if the release fails — rollback uses the previous tag",
@@ -11013,7 +10754,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           }
         ],
         "truncated": false
@@ -11101,7 +10842,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -11249,7 +10990,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -11262,7 +11003,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -11337,7 +11078,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -11410,7 +11151,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           }
         ],
         "truncated": false
@@ -11467,7 +11208,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -11615,7 +11356,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -11628,7 +11369,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -11844,7 +11585,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -11992,7 +11733,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -12005,7 +11746,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -12114,7 +11855,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "truncated": true
@@ -12205,7 +11946,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -12353,7 +12094,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -12366,7 +12107,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -12468,7 +12209,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -12616,7 +12357,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -12629,7 +12370,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -12731,7 +12472,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -12879,7 +12620,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -12892,7 +12633,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -12967,7 +12708,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -13115,7 +12856,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -13324,7 +13065,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -13452,7 +13193,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -13600,7 +13341,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -13613,7 +13354,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -13688,7 +13429,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -13836,7 +13577,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -13849,7 +13590,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -13937,7 +13678,7 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           },
           {
             "content": "deploy the cache layer",
@@ -14016,7 +13757,7 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           },
           {
             "decisions": [],
@@ -14029,7 +13770,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "release discussion with build cache",
@@ -14117,7 +13858,7 @@
             "topic_description": "where caches live and how they expire",
             "topic_name": "cache strategy",
             "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           },
           {
             "content": "deploy the cache layer",
@@ -14139,7 +13880,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "truncated": true
@@ -14187,7 +13928,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -14265,7 +14006,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -14278,7 +14019,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "flaky release tests again — retry them twice",
@@ -14357,7 +14098,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -14505,7 +14246,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -14518,7 +14259,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -14593,7 +14334,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -14741,7 +14482,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -14754,7 +14495,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -14869,7 +14610,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "we release every friday after CI",
@@ -14909,7 +14650,7 @@
             "topic_description": "",
             "topic_name": "infra release window",
             "topic_summary": "release window for infra changes",
-            "update_time": "2026-02-28T09:00:00+08:00"
+            "update_time": "2026-02-20T12:00:00+08:00"
           },
           {
             "decisions": [
@@ -15021,7 +14762,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -15034,7 +14775,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           }
         ],
         "truncated": true
@@ -15093,7 +14834,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -15241,7 +14982,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -15254,7 +14995,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -15358,7 +15099,7 @@
             "topic_description": "who is on call",
             "topic_name": "oncall rotation",
             "topic_summary": "weekly oncall rotation",
-            "update_time": "2026-01-30T09:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           },
           {
             "content": "rollback uses the previous tag",
@@ -15437,7 +15178,7 @@
             "topic_description": "",
             "topic_name": "beta release",
             "topic_summary": "release notes for the beta tenant",
-            "update_time": "2026-01-25T09:00:00+08:00"
+            "update_time": "2026-03-01T09:00:00+08:00"
           },
           {
             "content": "beta release schedule",
@@ -15501,7 +15242,7 @@
             "topic_description": "",
             "topic_name": "beta release",
             "topic_summary": "release notes for the beta tenant",
-            "update_time": "2026-01-25T09:00:00+08:00"
+            "update_time": "2026-03-01T09:00:00+08:00"
           },
           {
             "content": "beta release schedule",
@@ -15747,7 +15488,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "how do we release the build",
@@ -15779,7 +15520,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "we release every friday after CI",
@@ -15910,7 +15651,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -15987,7 +15728,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "how do we release the build",
@@ -16019,7 +15760,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "we release every friday after CI",
@@ -16150,7 +15891,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -16441,7 +16182,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -16464,7 +16205,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "how do we release the build",
@@ -16486,7 +16227,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "we release every friday after CI",
@@ -16674,7 +16415,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -16697,7 +16438,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "how do we release the build",
@@ -16719,7 +16460,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "we release every friday after CI",
@@ -16835,7 +16576,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -16983,7 +16724,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -16996,7 +16737,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -17068,7 +16809,7 @@
             "topic_description": "which tests are retried",
             "topic_name": "flaky tests",
             "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-01-25T09:00:00+08:00"
           },
           {
             "content": "rollback and cache deploy",
@@ -17216,7 +16957,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [],
@@ -17229,7 +16970,7 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "content": "build log: cache hit, release artifact ERR409 resolved",
@@ -17383,7 +17124,7 @@
       "code": 200,
       "data": {
         "cache_policy": "live",
-        "create_time": "2026-02-10T09:00:00+08:00",
+        "create_time": "2026-01-10T09:00:00+08:00",
         "decisions": [
           {
             "content": "infra releases on tuesday",
@@ -17438,7 +17179,7 @@
         "topic_id": "topic_infra_release",
         "topic_name": "infra release window",
         "topic_summary": "release window for infra changes",
-        "update_time": "2026-02-28T09:00:00+08:00"
+        "update_time": "2026-02-20T12:00:00+08:00"
       },
       "message": "Memory retrieved successfully"
     },
@@ -17457,6 +17198,37 @@
       "data": {
         "space_id": "space-ops",
         "topic_detail_list": [
+          {
+            "decisions": [
+              {
+                "content": "rotate oncall weekly",
+                "id": "dec-oncall-1",
+                "time": "2026-01-03T10:00:00+08:00",
+                "user_ids": [
+                  "dave"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "值班",
+            "experiences": [],
+            "id": "topic_oncall_rotation",
+            "space_id": "space-ops",
+            "timeline": [
+              {
+                "content": "dave starts oncall",
+                "id": "tl-oncall-1",
+                "time": "2026-01-30T09:00:00+08:00",
+                "user_ids": [
+                  "dave"
+                ]
+              }
+            ],
+            "topic_description": "who is on call",
+            "topic_name": "oncall rotation",
+            "topic_summary": "weekly oncall rotation",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
           {
             "decisions": [
               {
@@ -17490,38 +17262,7 @@
             "topic_description": "",
             "topic_name": "infra release window",
             "topic_summary": "release window for infra changes",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rotate oncall weekly",
-                "id": "dec-oncall-1",
-                "time": "2026-01-03T10:00:00+08:00",
-                "user_ids": [
-                  "dave"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "值班",
-            "experiences": [],
-            "id": "topic_oncall_rotation",
-            "space_id": "space-ops",
-            "timeline": [
-              {
-                "content": "dave starts oncall",
-                "id": "tl-oncall-1",
-                "time": "2026-01-30T09:00:00+08:00",
-                "user_ids": [
-                  "dave"
-                ]
-              }
-            ],
-            "topic_description": "who is on call",
-            "topic_name": "oncall rotation",
-            "topic_summary": "weekly oncall rotation",
-            "update_time": "2026-01-30T09:00:00+08:00"
+            "update_time": "2026-02-20T12:00:00+08:00"
           }
         ],
         "total": 2
@@ -17580,7 +17321,7 @@
             "topic_description": "",
             "topic_name": "infra release window",
             "topic_summary": "release window for infra changes",
-            "update_time": "2026-02-28T09:00:00+08:00"
+            "update_time": "2026-02-20T12:00:00+08:00"
           }
         ],
         "truncated": false
@@ -17832,6 +17573,60 @@
           {
             "decisions": [
               {
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
+                "user_ids": [
+                  "carol",
+                  "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
+                "exp_status": "verified",
+                "id": "exp-cache-1",
+                "lifecycle": "active",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "id": "topic_cache_strategy",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "sign release artifacts",
                 "id": "dec-release-6",
                 "time": "2026-03-05T11:00:00+08:00",
@@ -17984,38 +17779,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -18059,61 +17823,38 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
               {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
                 "user_ids": [
-                  "carol",
                   "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ],
                 "user_labels": {}
               }
             ],
             "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
+            "experiences": [],
+            "id": "topic_test_flaky",
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
+                "content": "quarantine list created",
+                "id": "tl-flaky-1",
+                "time": "2026-01-21T18:00:00+08:00",
                 "user_ids": [
-                  "carol"
+                  "alice"
                 ]
               }
             ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 4
@@ -18328,6 +18069,60 @@
           {
             "decisions": [
               {
+                "content": "evict with LRU and ttl",
+                "id": "dec-cache-2",
+                "time": "2026-02-18T10:00:00+08:00",
+                "user_ids": [
+                  "carol",
+                  "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.8,
+                "content": "cache invalidation｜stale reads｜version the cache keys",
+                "exp_status": "verified",
+                "id": "exp-cache-1",
+                "lifecycle": "active",
+                "task_intent": "cache invalidation",
+                "time": "2026-02-19T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "id": "topic_cache_strategy",
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "redis cluster provisioned",
+                "id": "tl-cache-1",
+                "time": "2026-01-12T18:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              }
+            ],
+            "topic_description": "where caches live and how they expire",
+            "topic_name": "cache strategy",
+            "topic_summary": "redis cache layering and eviction",
+            "update_time": "2026-03-10T18:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
                 "content": "sign release artifacts",
                 "id": "dec-release-6",
                 "time": "2026-03-05T11:00:00+08:00",
@@ -18480,38 +18275,7 @@
             "topic_description": "how the team cuts and ships releases",
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-03-10T18:00:00+08:00"
+            "update_time": "2026-02-15T10:00:00+08:00"
           },
           {
             "decisions": [
@@ -18555,61 +18319,38 @@
             "topic_description": "steps to roll back a bad deploy",
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-03-01T09:00:00+08:00"
+            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
               {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
                 "user_ids": [
-                  "carol",
                   "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ],
                 "user_labels": {}
               }
             ],
             "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
+            "experiences": [],
+            "id": "topic_test_flaky",
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
+                "content": "quarantine list created",
+                "id": "tl-flaky-1",
+                "time": "2026-01-21T18:00:00+08:00",
                 "user_ids": [
-                  "carol"
+                  "alice"
                 ]
               }
             ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-02-20T12:00:00+08:00"
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
         "total": 4
@@ -19086,7 +18827,7 @@
             "topic_description": "who is on call",
             "topic_name": "oncall rotation",
             "topic_summary": "weekly oncall rotation",
-            "update_time": "2026-01-30T09:00:00+08:00"
+            "update_time": "2026-03-10T18:00:00+08:00"
           }
         ],
         "total": 1
