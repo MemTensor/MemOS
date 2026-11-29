@@ -97,35 +97,3 @@ def topic_snapshot(row: dict) -> Topic:
             "timeline": timeline,
         }
     )
-
-
-ENTRY_FIELDS = (("decision", "decisions"), ("experience", "experiences"), ("timeline", "timeline"))
-
-
-def stored_topic_snapshot(topic: Any, entries: list | None = None) -> dict:
-    """The public snapshot (as a dict) of a project_dbs Topic: the same projection the read
-    path builds from load_topics rows. `entries` replaces the Topic's own entries; they are
-    projected in load_topics order (chat time, then id) and keep only what the projection
-    keeps (retired experiences are dropped)."""
-    from .add_layout import entry_item
-
-    rows = (
-        entries
-        if entries is not None
-        else [entry for _, field in ENTRY_FIELDS for entry in getattr(topic, field)]
-    )
-    row: dict[str, Any] = {
-        "id": topic.id,
-        "domain": topic.domain,
-        "topic_name": topic.topic_name,
-        "topic_summary": topic.topic_summary,
-        "topic_description": topic.topic_description,
-        "create_time": topic.create_time,
-        "update_time": topic.update_time,
-        "sources": [s.model_dump(mode="json", exclude_unset=True) for s in topic.sources],
-        **{field: [] for _, field in ENTRY_FIELDS},
-    }
-    fields = dict(ENTRY_FIELDS)
-    for entry in sorted(rows, key=lambda e: (e.chat_time, e.id)):
-        row[fields[entry.entry_type]].append(entry_item(entry))
-    return topic_snapshot(row).model_dump(exclude_none=True)

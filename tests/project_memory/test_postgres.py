@@ -3,6 +3,7 @@
 import os
 import time
 
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -17,7 +18,6 @@ from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore
-from tests.project_memory.helpers import project_db_on
 
 
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
@@ -33,8 +33,7 @@ def service():
     db = PostgresAddStore(
         {"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3}
     )
-    project_db = project_db_on(dsn, db.schema_name)
-    store = RetrievalStore(db.pool, db.schema_name, db=project_db)
+    store = RetrievalStore(db.pool, db.schema_name)
     with store.cursor() as cur:
         cur.execute("""
           INSERT INTO spaces(id,project_id,space_name)
@@ -77,7 +76,6 @@ def service():
         retrieval.close()
         with store.cursor() as cur:
             cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
-        project_db.close()
         db.close()
 
 
@@ -302,14 +300,11 @@ def test_timeout_in_personal_recall_keeps_project_results(client):
 def test_lifespan_reuses_the_shared_database(service, monkeypatch):
     from memos.api.handlers.project_retrieval import project_retrieval_lifespan
 
-    db = service.store.db
+    monkeypatch.setenv("PROJECT_MEMORY_POSTGRES_SCHEMA", service.store.schema)
     app = FastAPI()
-    with project_retrieval_lifespan(app, {"project_db": db}):
-        assert app.state.project_retrieval.store.db is db
-        assert app.state.project_retrieval.store.pool is db.pool
-        assert app.state.project_retrieval.store.schema == db.schema
-    with project_retrieval_lifespan(app, {}):
-        assert getattr(app.state, "project_retrieval", None) is None
+    with project_retrieval_lifespan(app, {"project_db": SimpleNamespace(pool=service.store.pool)}):
+        assert app.state.project_retrieval.store.pool is service.store.pool
+        assert app.state.project_retrieval.store.schema == service.store.schema
 
 
 def test_same_messages_shared_to_two_spaces_only_score_once(client, service):
@@ -449,12 +444,9 @@ def test_project_tool_input_survives_api_validation():
 
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     with service.store.cursor() as cur:
-        # Written in the reverse order of their chat times: entry 1 is the latest modified.
-        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra,
-                                                   update_time)
+        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
                        SELECT kind||n, 'topic-db', 'A', kind, 'entry '||n, now()+n*interval '1 day',
-                              CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END,
-                              now()+(8-n)*interval '1 day'
+                              CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END
                        FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n""")
     topic = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
         "topic_detail_list"
@@ -464,13 +456,12 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
         ("experience", "experiences"),
         ("timeline", "timeline"),
     ):
-        # latest modified first (not latest chat time), for every type
-        assert [r["id"] for r in topic[field]] == [f"{kind}{n}" for n in (1, 2, 3, 4, 5)]
+        assert [r["id"] for r in topic[field]] == [f"{kind}{n}" for n in (7, 6, 5, 4, 3)]
         page = client.post(
             "/product/get_memory", json={"topic_id": "topic-db", "type": kind, "page": 2, "size": 3}
         ).json()["data"]
         assert page["total"] == 8
-        assert [r["id"] for r in page["entry_detail_list"]] == [f"{kind}{n}" for n in (4, 5, 6)]
+        assert [r["id"] for r in page["entry_detail_list"]] == [f"{kind}{n}" for n in (4, 3, 2)]
     assert (
         client.post(
             "/product/get_memory", json={"topic_id": "topic-db", "type": "decision", "size": 51}
