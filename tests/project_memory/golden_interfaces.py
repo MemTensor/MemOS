@@ -1206,10 +1206,22 @@ def seed(cursor: Any) -> None:
     cursor.executemany(
         """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
                                topic_description, sources, conversation_ids, extra, embedding,
-                               create_time, update_time, commit_time)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s)""",
+                               create_time, update_time, commit_time,
+                               first_chat_time, last_chat_time)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s, %s, %s)""",
         [
-            (*row[:6], Json(row[6]), row[7], Json(row[8]), row[9], row[10], row[11], row[11])
+            (
+                *row[:6],
+                Json(row[6]),
+                row[7],
+                Json(row[8]),
+                row[9],
+                row[10],
+                row[11],
+                row[11],
+                row[10],
+                row[11],
+            )
             for row in TOPICS
         ],
     )
