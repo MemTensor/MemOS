@@ -13,7 +13,14 @@ Filter parameters mean the same everywhere:
            means no filter. Only create_time and update_time exist this phase, and they
            compare modification times.
   domains  domain names; None means no filter.
-messages, episodes and add_jobs are written by the Add plugin's storage, not here.
+messages, episodes, turns and add_jobs are written by the Add plugin's storage, not here;
+the retrieval reads below only read them.
+
+Retrieval reads of messages, Episodes and Turns share one scope: space_ids (None: any space;
+[]: none), domains (None or []: any; else the domain of the Episode's topic, so unfiled
+Episodes drop out) and only Episodes created after their space's clear_time. A message or
+Turn is visible only through such an Episode (a Turn needs both ends inside it). Scores are
+raw: ts_rank_cd for full text, 1 - cosine distance for vectors; thresholds are the caller's.
 """
 
 from abc import ABC, abstractmethod
@@ -22,10 +29,16 @@ from typing import Literal
 
 from memos.project_dbs.item import (
     AnyEntry,
+    ConversationMessage,
     Decision,
     Domain,
     DomainUpdate,
     EntryHit,
+    Episode,
+    EpisodeHit,
+    EvidenceMessage,
+    EvidenceTurn,
+    MessageHit,
     Page,
     SearchHit,
     Space,
@@ -33,6 +46,7 @@ from memos.project_dbs.item import (
     TopicChangeResult,
     TopicChangeSet,
     TopicFilter,
+    TurnHit,
 )
 
 
@@ -231,6 +245,109 @@ class BaseProjectDB(ABC):
     ) -> list[EntryHit]:
         """Same as search_entries_by_embedding, matching any query term. Scores: ts_rank
         without topic_ids; ts_rank_cd with topic_ids (as the retrieval entry stage)."""
+
+    # ---------- retrieval reads: Episodes, messages, Turns (see the module docstring) ----------
+    @abstractmethod
+    def search_episodes_by_fulltext(
+        self,
+        space_ids: list[str] | None,
+        query_text: str,
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[EpisodeHit]:
+        """Visible Episodes with a non-empty summary matching any query term; best ts_rank_cd
+        first, then Episode id, then space id; at most top_k. Blank text gives []."""
+
+    @abstractmethod
+    def search_episodes_by_embedding(
+        self,
+        space_ids: list[str] | None,
+        query_vec: list[float],
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[EpisodeHit]:
+        """Visible Episodes with a non-empty summary and a vector; nearest first, then
+        Episode id, then space id; at most top_k."""
+
+    @abstractmethod
+    def search_messages_by_fulltext(
+        self,
+        space_ids: list[str] | None,
+        query_text: str,
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[MessageHit]:
+        """Non-system messages matching any query term, each through one visible Episode
+        (lowest space id, then Episode id); best ts_rank_cd first, then message id, space id,
+        conversation; at most top_k. Blank text gives []."""
+
+    @abstractmethod
+    def search_turns_by_embedding(
+        self,
+        space_ids: list[str] | None,
+        query_vec: list[float],
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[TurnHit]:
+        """Turns with a vector whose first and last messages lie inside one visible Episode
+        (lowest space id, then Episode id); nearest first, then Turn id, space id,
+        conversation; at most top_k."""
+
+    @abstractmethod
+    def get_messages_by_ids(
+        self,
+        space_ids: list[str] | None,
+        domains: list[str] | None,
+        pairs: list[tuple[str, str]],
+    ) -> list[EvidenceMessage]:
+        """For each (episode_id, message_id): the non-system message of that id inside that
+        Episode, when the Episode is visible. In the order of pairs; misses are skipped."""
+
+    @abstractmethod
+    def find_episode(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+        domains: list[str] | None = None,
+    ) -> list[Episode]:
+        """The visible Episode with this id and a non-empty summary, optionally in one
+        conversation. At most 2 results, one per (space, conversation) by space id then
+        conversation; more than one means ambiguous, which the caller decides."""
+
+    @abstractmethod
+    def find_message(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+        domains: list[str] | None = None,
+    ) -> list[EvidenceMessage]:
+        """Like find_episode for a non-system message id (message ids are per conversation),
+        each through its lowest-id visible Episode in that (space, conversation)."""
+
+    @abstractmethod
+    def find_turn(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+        domains: list[str] | None = None,
+    ) -> list[EvidenceTurn]:
+        """Like find_message for a Turn id; both Turn ends must lie inside the Episode."""
+
+    @abstractmethod
+    def list_conversation_messages(
+        self,
+        conversation_key: str,
+        space_ids: list[str] | None,
+        limit: int | None,
+        domains: list[str] | None = None,
+    ) -> list[ConversationMessage]:
+        """The newest `limit` (None: all) user / assistant / tool messages of the
+        conversation covered by a visible Episode, each once, returned oldest first (by
+        msg_seq). SpaceNotFoundError if a given space does not exist;
+        AmbiguousConversationError if the conversation is visible in more than one project."""
 
     # ---------- lifecycle ----------
     def close(self) -> None:  # noqa: B027 - optional hook
