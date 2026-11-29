@@ -34,6 +34,7 @@ from memos.mem_scheduler.schemas.task_schemas import (
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_episode, organize_staged, recall_candidates
+from .add_attachment import attach_plan, pending_formation_plans, refresh_attached_plan
 from .add_boundary import judge_continuation, unjudged
 from .add_commit import (
     DraftWitnessError,
@@ -46,11 +47,11 @@ from .add_extraction import extract_episode, jsonable
 from .add_index import index_changeset, ranked_topics
 from .add_merge import (
     VersionConflictError,
-    attach_metadata,
     prepare_merge,
     rebase_append_only,
     refresh_metadata,
 )
+from .add_metadata import MetadataWorker
 from .add_turns import embed_turns
 from .judge import ModelError
 
@@ -122,6 +123,7 @@ class EpisodeAddRuntime:
         self.settings = settings or RuntimeSettings.from_env()
         self.now = clock or (lambda: datetime.now(timezone.utc))
         self.embedder = self._metered(embedder, embedding_model_id) if embedder else None
+        self.metadata = MetadataWorker(store, hub, self.embedder, embedding_model_id)
         self.legacy_status = legacy_status
         self.embedding_model_id = embedding_model_id
         self.acceptance = AddAcceptance(store, clock=self.now, judge=hub)
@@ -242,6 +244,7 @@ class EpisodeAddRuntime:
         if self._thread is not None:
             return
         self._stopped.clear()
+        self.metadata.start()
         self._thread = threading.Thread(
             target=self._run_timer, name="project-add-recovery", daemon=True
         )
@@ -255,6 +258,7 @@ class EpisodeAddRuntime:
         if self._formation_thread:
             self._formation_thread.join(timeout=5)
             self._formation_thread = None
+        self.metadata.stop()
 
     def _run_timer(self) -> None:
         # One scanner per schema: the due scan covers every project stored in it.
@@ -296,7 +300,9 @@ class EpisodeAddRuntime:
     def form_due_spaces(self) -> list[dict[str, Any]]:
         """Run Formation for quiet Spaces whose staged Episodes waited past the interval."""
         results = []
-        for space_id in self.store.staged_space_ids():
+        # An interrupted Formation may have moved its last staged Episode in Stage3.
+        pending_spaces = [plan["space_id"] for plan in pending_formation_plans(self.store)]
+        for space_id in dict.fromkeys([*pending_spaces, *self.store.staged_space_ids()]):
             if self._stopped.is_set():
                 break
             try:
@@ -333,82 +339,94 @@ class EpisodeAddRuntime:
         outcome: dict[str, Any] = {"space_id": space_id, "ran": False}
         if not force and self.redis.exists(self._formation_key("backoff", space_id)):
             return {**outcome, "reason": "BACKING_OFF"}
-        space = self.store.read_space(space_id)
-        staged = self.store.read_staged(space_id) if space else []
-        if not staged:
-            return {**outcome, "reason": "NO_STAGED"}
-        now = self.now()
-        due = formation_due(
-            space,
-            staged,
-            now,
-            formation_count=self.settings.formation_count,
-            formation_interval=self.settings.formation_interval,
-        )
-        if not force and not due:
-            return {**outcome, "reason": "NOT_DUE"}
         planning = self._formation_key("planning", space_id)
         token = f"formation:{uuid4().hex}"
         if not self.redis.set(planning, token, nx=True, ex=self.settings.lock_wait_seconds):
             return {**outcome, "reason": "FORMATION_RUNNING"}
         try:
-            return self._form_and_commit(space_id, space, staged, now, force, outcome)
-        finally:
-            self.redis.eval(_RELEASE_LOCK, 1, planning, token)
-
-    def _form_and_commit(
-        self,
-        space_id: str,
-        space: dict,
-        staged: list[dict],
-        now: datetime,
-        force: bool,
-        outcome: dict[str, Any],
-    ) -> dict[str, Any]:
-        domains = sorted({domain for ep in staged for domain in ep["domains"]})
-        plan = organize_staged(
-            self.hub,
-            staged,
-            space,
-            self.store.read_topics(space_id, domains),
-            now=now,
-            count_attempt=not force,
-        )
-        if plan["formation"] is None:
-            self._back_off(space_id)
-            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
-        changeset = index_changeset(
-            prepare_merge(self.hub, attach_metadata(self.hub, plan)),
-            self.embedder,
-            self.store.dim,
-            model_id=self.embedding_model_id,
-        )
-        key = self._space_key({"space_id": space_id})
-        token = f"formation:{uuid4().hex}"
-        deadline = time.monotonic() + 30
-        while not self.redis.set(key, token, nx=True, ex=30):
-            if time.monotonic() >= deadline:
-                self._back_off(space_id, self.settings.scan_seconds * 5)
-                return {**outcome, "reason": "SPACE_LOCKED"}
-            time.sleep(0.2)
-        try:
-            committed = commit_formation(self.store, changeset)
+            pending = pending_formation_plans(self.store, space_id)
+            if pending:
+                for plan in pending:
+                    result = self._complete_formation(plan)
+                    if not result["ran"]:
+                        break
+                return result
+            space = self.store.read_space(space_id)
+            staged = self.store.read_staged(space_id) if space else []
+            if not staged:
+                return {**outcome, "reason": "NO_STAGED"}
+            now = self.now()
+            if not force and not formation_due(
+                space,
+                staged,
+                now,
+                formation_count=self.settings.formation_count,
+                formation_interval=self.settings.formation_interval,
+            ):
+                return {**outcome, "reason": "NOT_DUE"}
+            domains = sorted({domain for ep in staged for domain in ep["domains"]})
+            plan = organize_staged(
+                self.hub,
+                staged,
+                space,
+                self.store.read_topics(space_id, domains),
+                now=now,
+                count_attempt=not force,
+            )
+            if plan["formation"] is None:
+                self._back_off(space_id)
+                return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
+            if plan["assignments"]:
+                plan = attach_plan(self.store, plan)
+            return self._complete_formation(plan)
         except VersionConflictError:
-            # An Episode ran Formation or changed a staged Episode first; plan again later.
             self._back_off(space_id, self.settings.scan_seconds * 5)
             return {**outcome, "reason": "FORMATION_CONFLICT"}
         except (EpisodeFenceError, DraftWitnessError):
             self._back_off(space_id)
             return {**outcome, "reason": "FORMATION_REJECTED"}
         finally:
-            self.redis.eval(_RELEASE_LOCK, 1, key, token)
-        return {
-            **outcome,
-            "ran": True,
-            **committed,
-            "staged": len(staged),
-            "rejected": plan["formation"].get("rejected", []),
-        }
+            self.redis.eval(_RELEASE_LOCK, 1, planning, token)
+
+    def _complete_formation(self, plan: dict) -> dict[str, Any]:
+        """Resume Stage4 from persisted assignments even when there are no staged Episodes."""
+        space_id = plan["space_id"]
+        outcome = {"space_id": space_id, "ran": False}
+        key = self._space_key({"space_id": space_id})
+        if plan.get("attachment"):
+            self.metadata.wake()
+        for _ in range(3):
+            if plan.get("attachment"):
+                plan = refresh_attached_plan(self.store, plan)
+            changeset = index_changeset(
+                prepare_merge(self.hub, plan),
+                self.embedder,
+                self.store.dim,
+                model_id=self.embedding_model_id,
+            )
+            token = f"formation:{uuid4().hex}"
+            deadline = time.monotonic() + 30
+            while not self.redis.set(key, token, nx=True, ex=30):
+                if time.monotonic() >= deadline:
+                    self._back_off(space_id, self.settings.scan_seconds * 5)
+                    return {**outcome, "reason": "SPACE_LOCKED"}
+                time.sleep(0.2)
+            try:
+                committed = commit_formation(self.store, changeset)
+            except VersionConflictError:
+                if not plan.get("attachment"):
+                    raise
+            else:
+                return {
+                    **outcome,
+                    "ran": True,
+                    **committed,
+                    "staged": len(plan["staged_updates"]),
+                    "rejected": plan["formation"].get("rejected", []),
+                }
+            finally:
+                self.redis.eval(_RELEASE_LOCK, 1, key, token)
+        raise VersionConflictError("Repeated concurrent Formation changes")
 
     def flush(
         self, space_id: str, conversation_id: str | None = None, *, wait_seconds: float = 0.0
@@ -631,6 +649,11 @@ class EpisodeAddRuntime:
 
     def _organize(self, lease: StageLease, episode: dict) -> None:
         data = lease.data
+        if attached := episode.get("attached_plan"):
+            # A worker may have committed the attachment and died before queue hand-off.
+            self.metadata.wake()
+            self._advance(lease, stage="awaiting_merge", organize_result={**data, "plan": attached})
+            return
         if data.get("conflicts", 0) >= 3 and not data.get("lock_token"):
             token = self._new_lock_token(lease)
             if not self.redis.set(self._space_key(episode), token, nx=True, ex=120):
@@ -668,9 +691,14 @@ class EpisodeAddRuntime:
             self._restart(lease, episode)
             return
         if plan["assignments"]:
-            # Stage3 writes the summary and description as the Episodes attach; stage4 only
-            # merges entries.
-            plan = attach_metadata(self.hub, plan)
+            plan = attach_plan(
+                self.store,
+                plan,
+                carrier_id=lease.episode_id,
+                attempt=lease.attempt,
+                work_token=lease.token,
+            )
+            self.metadata.wake()
         data = {**data, "plan": plan, "retries": 0}
         if plan["assignments"]:
             self._advance(lease, stage="awaiting_merge", organize_result=data)
@@ -683,7 +711,16 @@ class EpisodeAddRuntime:
         if token and not self._renew(episode, token):
             self._restart(lease, episode)
             return
-        prepared = prepare_merge(self.hub, lease.data["plan"])
+        plan = lease.data["plan"]
+        if plan.get("attachment"):
+            if lease.data.get("conflicts", 0) >= 3 and not token:
+                token = self._new_lock_token(lease)
+                if not self.redis.set(self._space_key(episode), token, nx=True, ex=120):
+                    self._wait(lease, episode, "lock", self.settings.lock_wait_seconds, 1)
+                    return
+                lease.data["lock_token"] = token
+            plan = refresh_attached_plan(self.store, plan)
+        prepared = prepare_merge(self.hub, plan)
         if token and not self._renew(episode, token):
             self._restart(lease, episode)
             return
@@ -733,6 +770,16 @@ class EpisodeAddRuntime:
             return
         data = {"conflicts": conflicts}
         self._release(episode, lease.data.get("lock_token"))
+        plan = lease.data.get("plan") or episode.get("attached_plan") or {}
+        if plan.get("attachment"):
+            self._advance(
+                lease,
+                stage="awaiting_merge",
+                attempt=lease.attempt + 1,
+                organize_result={**data, "plan": plan},
+            )
+            return
+        # An older in-flight change set still owns its metadata and its attachment.
         if conflicts < 3 and changes.get("kind") == "append":
             ids = [edit["topic"]["id"] for edit in changes["topics"]]
             topics = self.store.read_topics(episode["space_id"], topic_ids=ids)
@@ -751,11 +798,17 @@ class EpisodeAddRuntime:
 
     def _restart(self, lease: StageLease, episode: dict) -> None:
         self._release(episode, lease.data.get("lock_token"))
-        self._advance(
-            lease,
-            stage="organizing",
-            organize_result={"conflicts": lease.data.get("conflicts", 0), "queued": True},
-        )
+        data = {"conflicts": lease.data.get("conflicts", 0)}
+        plan = lease.data.get("plan") or episode.get("attached_plan") or {}
+        if plan.get("attachment"):
+            self._advance(
+                lease,
+                stage="awaiting_merge",
+                attempt=lease.attempt + 1,
+                organize_result={**data, "plan": plan},
+            )
+        else:
+            self._advance(lease, stage="organizing", organize_result={**data, "queued": True})
 
     def _wait(
         self, lease: StageLease, episode: dict, kind: str, max_wait: int, base_delay: int
@@ -786,9 +839,14 @@ class EpisodeAddRuntime:
         self._release(episode, token)
         stage = {}
         if token and label != PROCESS:
-            # The Space lock is gone: organize again in a new round.
-            data = {"retries": retries, "conflicts": data.get("conflicts", 0), "queued": True}
-            stage = {"stage": "organizing"}
+            plan = data.get("plan") or episode.get("attached_plan") or {}
+            data = {"retries": retries, "conflicts": data.get("conflicts", 0)}
+            if plan.get("attachment"):
+                data["plan"] = plan
+                stage = {"stage": "awaiting_merge", "attempt": lease.attempt + 1}
+            else:
+                data["queued"] = True
+                stage = {"stage": "organizing"}
         now = self.now()
         self.dispatch.advance(
             lease,
