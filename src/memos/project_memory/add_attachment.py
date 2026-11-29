@@ -27,16 +27,86 @@ from .add_store import PostgresAddStore, json_value, load_episode, read_space
 from .types import time_key
 
 
+def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
+    """Keep only Episodes that still belong to the original Topic and Domain after deletion."""
+    assignments = plan["assignments"]
+    episode_ids = [ep["id"] for group in assignments for ep in group["episodes"]]
+    cur.execute(
+        """SELECT e.id, e.topic_id, t.domain_id FROM episodes e
+           JOIN add_jobs j ON j.episode_id=e.id JOIN topics t ON t.id=e.topic_id
+           JOIN spaces s ON s.id=e.space_id
+           WHERE e.space_id=%s AND t.space_id=e.space_id AND e.id=ANY(%s)
+             AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)""",
+        (plan["space_id"], episode_ids),
+    )
+    bound = {row["id"]: (row["topic_id"], row["domain_id"]) for row in cur.fetchall()}
+    surviving = []
+    for assignment in assignments:
+        topic = assignment["topic"]
+        target = (topic["id"], topic["domain_id"])
+        episodes = [ep for ep in assignment["episodes"] if bound.get(ep["id"]) == target]
+        if episodes:
+            surviving.append({**assignment, "episodes": episodes})
+    return surviving
+
+
+def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
+    """Retire invalid work under the caller's Space lock, preserving other jobs and receipts."""
+    cur.execute(
+        """SELECT episode_id, organize_result->'formation_plan' AS plan FROM add_jobs
+           WHERE space_id=%s AND organize_result ? 'formation_plan'
+           ORDER BY episode_id FOR UPDATE""",
+        (space_id,),
+    )
+    pending = []
+    for row in cur.fetchall():
+        plan = row["plan"]
+        kept = _retain_bound_assignments(cur, plan)
+        if kept != plan["assignments"]:
+            targets = {a["topic"]["id"] for a in kept}
+            episodes = {ep["id"] for a in kept for ep in a["episodes"]}
+            plan["assignments"] = kept
+            plan["staged_updates"] = [
+                u
+                for u in plan["staged_updates"]
+                if not u.get("topic_id") or u["episode_id"] in episodes
+            ]
+            batch = plan["attachment"]
+            batch["created_topic_ids"] = [
+                tid for tid in batch["created_topic_ids"] if tid in targets
+            ]
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=(organize_result - 'formation_plan') || %s::jsonb
+                   WHERE episode_id=%s AND space_id=%s
+                     AND organize_result->'formation_plan'->'attachment'->>'key'=%s""",
+                (
+                    json_value({"formation_plan": plan} if kept else {}),
+                    row["episode_id"],
+                    space_id,
+                    batch["key"],
+                ),
+            )
+        if kept:
+            pending.append(plan)
+    return pending
+
+
 def pending_formation_plans(store: PostgresAddStore, space_id: str | None = None) -> list[dict]:
-    """Detached Formation work on already-staged jobs, including after a process restart."""
-    with store.transaction(readonly=True) as cur:
+    """Discover detached work, including invalidated targets deleted by other storage clients."""
+    if space_id is None:
+        with store.transaction(readonly=True) as cur:
+            cur.execute("""SELECT DISTINCT space_id FROM add_jobs
+                           WHERE organize_result ? 'formation_plan' ORDER BY space_id""")
+            spaces = [row["space_id"] for row in cur.fetchall()]
+        return [plan for space in spaces for plan in pending_formation_plans(store, space)]
+    with store.transaction() as cur:
         cur.execute(
-            """SELECT organize_result->'formation_plan' AS plan FROM add_jobs
-               WHERE organize_result ? 'formation_plan' AND (%s::text IS NULL OR space_id = %s)
-               ORDER BY space_id, episode_id""",
+            """SELECT id FROM spaces WHERE id=%s AND EXISTS(
+                   SELECT 1 FROM add_jobs WHERE space_id=%s AND organize_result ? 'formation_plan')
+               FOR UPDATE""",
             (space_id, space_id),
         )
-        return [row["plan"] for row in cur.fetchall()]
+        return reconcile_formation_plans(cur, space_id) if cur.fetchone() else []
 
 
 def _snapshots(cur: Any, space: str, ids: list[str]) -> dict:
