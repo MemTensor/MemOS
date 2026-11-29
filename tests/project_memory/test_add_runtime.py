@@ -641,6 +641,7 @@ def test_a_switch_drops_the_previous_topic_from_recall(store, monkeypatch):
 def test_extraction_indexes_turn_members_and_episode_summary(store):
     from memos.project_memory.index import Vector
     from memos.project_memory.store import RetrievalStore, Scope
+    from tests.project_memory.helpers import project_db_on
 
     work = []
     hub = Mock()
@@ -674,7 +675,8 @@ def test_extraction_indexes_turn_members_and_episode_summary(store):
     task = work.pop()
     runtime.handle([task])
     runtime.handle([task])
-    reader = RetrievalStore(store.pool, store.schema_name)
+    project_db = project_db_on(os.environ["PG_TEST_DSN"], store.schema_name)
+    reader = RetrievalStore(project_db)
     scope = Scope("project", ("test",))
     vector = Vector(model="fixture", values=[1, 0, 0])
     hits, partial = reader.recall(scope, "trajectory", "unmatched", vector, None, 9)
@@ -683,6 +685,7 @@ def test_extraction_indexes_turn_members_and_episode_summary(store):
     assert "verbose" not in hits[0].data["content"]
     hits, _ = reader.recall(scope, "episode", "unmatched", vector, None, 9)
     assert [h.data["content"] for h in hits] == ["release succeeded"]
+    project_db.close()
 
 
 def test_transient_embedding_failure_retries_without_partial_turns(store):
