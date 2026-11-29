@@ -622,23 +622,26 @@ class PostgresProjectDB(BaseProjectDB):
         if expected_update_time.tzinfo is None:
             raise ValueError("expected_update_time must be timezone-aware")
         with self._tx() as cur:
+            # The conflicts go only when the decision was updated.
             cur.execute(
-                f"""UPDATE {self.schema}.project_entries SET content = %s,
-                        embedding = %s::vector, version = version + 1,
-                        update_time = clock_timestamp()
-                    WHERE id = %s AND entry_type = 'decision' AND status = %s
-                      AND update_time = %s""",
-                (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time),
-            )
-            if cur.rowcount == 0:
+                f"""WITH updated AS (
+                        UPDATE {self.schema}.project_entries SET content = %s,
+                            embedding = %s::vector, version = version + 1,
+                            update_time = clock_timestamp()
+                        WHERE id = %s AND entry_type = 'decision' AND status = %s
+                          AND update_time = %s
+                        RETURNING id),
+                    conflicts AS (
+                        DELETE FROM {self.schema}.project_entries c USING updated
+                        WHERE c.parent_decision_id = updated.id AND c.status = %s)
+                    SELECT count(*) FROM updated""",
+                (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time,
+                 int(EntryStatus.CONFLICT)),
+            )  # fmt: skip
+            if cur.fetchone()[0] == 0:
                 raise UpdateConflictError(
                     f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
                 )
-            cur.execute(
-                f"""DELETE FROM {self.schema}.project_entries
-                    WHERE parent_decision_id = %s AND status = %s""",
-                (decision_id, int(EntryStatus.CONFLICT)),
-            )
 
     def delete_topics(self, topic_ids: list[str]) -> None:
         if not topic_ids:
@@ -1075,7 +1078,8 @@ class PostgresProjectDB(BaseProjectDB):
             return [EvidenceMessage(**_message(row)) for row in cur.fetchall()]
 
     # Episodes of one space and conversation do not overlap, and a space belongs to one
-    # project: a find matches at most one row per (space, conversation).
+    # project: an Episode or message id matches at most one row per (space, conversation).
+    # A Turn whose msg_ids are out of order can lie in several Episodes (find_turn).
     def find_episode(
         self,
         memory_id: str,
@@ -1133,14 +1137,15 @@ class PostgresProjectDB(BaseProjectDB):
             params.append(conversation_key)
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT {_TURN_COLS} FROM {self.schema}.turns u {self._turn_ends()}
+                f"""SELECT DISTINCT ON (e.space_id, u.conversation_key) {_TURN_COLS}
+                    FROM {self.schema}.turns u {self._turn_ends()}
                     JOIN {self.schema}.episodes e ON e.conversation_key = u.conversation_key
                         AND first_msg.msg_seq >= e.message_seq_start
                         AND last_msg.msg_seq <= e.message_seq_end
                     JOIN {self.schema}.spaces s
                         ON s.id = e.space_id AND s.project_id = u.project_id
                     WHERE u.turn_id = %s AND {visible}
-                    ORDER BY e.space_id, u.conversation_key LIMIT 2""",
+                    ORDER BY e.space_id, u.conversation_key, e.id LIMIT 2""",
                 [memory_id, *params],
             )
             return [EvidenceTurn(**_turn(row)) for row in cur.fetchall()]
@@ -1157,31 +1162,32 @@ class PostgresProjectDB(BaseProjectDB):
             JOIN {self.schema}.spaces s ON s.id = e.space_id
             WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
               AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
-        fields = ", ".join(f"m.{name}" for name in _CONVERSATION_FIELDS)
+        fields = ", ".join(f"page.{name}" for name in _CONVERSATION_FIELDS)
         with self._tx() as cur:
-            # Both statements see one snapshot.
-            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            # One statement: the number of projects the visible messages (any role) belong
+            # to, joined with the page; a single row of NULLs when the page is empty.
             cur.execute(
-                f"""SELECT DISTINCT m.project_id FROM {self.schema}.messages m
-                    WHERE m.conversation_key = %s AND EXISTS ({covered}) LIMIT 2""",
-                [conversation_key, *params],
-            )
-            if len(cur.fetchall()) > 1:
-                raise AmbiguousConversationError(
-                    f"Conversation {conversation_key} is visible in more than one project"
-                )
-            cur.execute(
-                f"""SELECT * FROM (
-                        SELECT {fields} FROM {self.schema}.messages m
-                        WHERE m.conversation_key = %s AND m.role IN ('user', 'assistant', 'tool')
-                          AND EXISTS ({covered})
-                        ORDER BY m.msg_seq DESC LIMIT %s) page
-                    ORDER BY msg_seq""",
+                f"""WITH visible AS (
+                        SELECT m.* FROM {self.schema}.messages m
+                        WHERE m.conversation_key = %s AND EXISTS ({covered})),
+                    page AS (
+                        SELECT * FROM visible WHERE role IN ('user', 'assistant', 'tool')
+                        ORDER BY msg_seq DESC LIMIT %s)
+                    SELECT n.projects, {fields}
+                    FROM (SELECT count(DISTINCT project_id) AS projects FROM visible) n
+                    LEFT JOIN page ON true
+                    ORDER BY page.msg_seq""",
                 [conversation_key, *params, limit],
             )
-            return [
-                ConversationMessage.model_validate(
-                    dict(zip(_CONVERSATION_FIELDS, row, strict=True))
-                )
-                for row in cur.fetchall()
-            ]
+            rows = cur.fetchall()
+        if rows[0][0] > 1:
+            raise AmbiguousConversationError(
+                f"Conversation {conversation_key} is visible in more than one project"
+            )
+        return [
+            ConversationMessage.model_validate(
+                dict(zip(_CONVERSATION_FIELDS, row[1:], strict=True))
+            )
+            for row in rows
+            if row[1] is not None
+        ]
