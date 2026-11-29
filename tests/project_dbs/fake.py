@@ -243,16 +243,13 @@ class FakeProjectDB(BaseProjectDB):
 
     def _ordered(self, rows: list[dict], entry_type: str, limit: int | None = None) -> list[dict]:
         """Without a limit: get_topics_detail order. With one: the list_topics preview, the
-        `limit` latest modified rows, timeline then shown oldest chat_time first."""
+        `limit` latest modified rows, newest first for every type."""
         if limit is None:
             rows = sorted(rows, key=self._display_key)
             if entry_type == "timeline":
                 rows.sort(key=lambda r: (r["chat_time"], r["id"]))
             return rows
-        rows = self._recent(rows)[:limit]
-        if entry_type == "timeline":
-            rows = sorted(rows, key=lambda r: r["chat_time"])  # stable: ties keep recency
-        return rows
+        return self._recent(rows)[:limit]
 
     def _active(self, topic_id: str, entry_type: str) -> list[dict]:
         return [
