@@ -262,11 +262,9 @@ def test_domains_are_addressed_by_id(add_store, project_db):
     b = service.create_space("project-a", "B", "", [{"name": "development"}])
     ids = {d["name"]: d["domain_id"] for d in service.list_domains(a.space_id)}
     created = service.create_domains(a.space_id, [{"name": "testing"}, {"name": "design"}])
-    # The whole list comes back: the new domain with a fresh ID, the skipped one with its own.
-    by_name = {d["name"]: d["domain_id"] for d in created}
-    assert set(by_name) == {"development", "design", "testing"}
-    assert by_name["design"] == ids["design"] and by_name["development"] == ids["development"]
-    testing_id = by_name["testing"]
+    # Only the new domain comes back, with a fresh ID; the existing name is skipped.
+    assert [d["name"] for d in created] == ["testing"]
+    testing_id = created[0]["domain_id"]
     assert testing_id and testing_id not in ids.values()
     assert {d["domain_id"] for d in service.list_domains(a.space_id)} == {*ids.values(), testing_id}
 
