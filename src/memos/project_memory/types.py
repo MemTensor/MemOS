@@ -1,12 +1,8 @@
 """项目记忆（memory view `project`）的数据结构。
 
-口径（11/16–11/17 定）：
-- Space 就是一个 mem_cube：`space_id` 即 cube id，隔离沿用 `user_name = space_id`，不新造 tenant_id。
-- Space 的名称、项目指令、领域清单也放在这个 cube 里：一条 `ProjectSpaceMemory` 节点。
-- 主题、决策、经验、会话消息、episode 都是 `Memory` 表里的一行，靠 `properties.memory_type` 区分。
-- 决策一行的样子照《决策抽取 · 维护 · 冲突处理 模块方案评审》§2.3；
-  经验一行的样子照《经验抽取 · 验证 · 维护 模块方案评审》§2.3。
-- 节点 id 一律 UUID：`Memory.id` 是全表主键，核心读节点时还会按 UUID 校验。
+Add 流水线与合并规则在内存里用的决策、经验、Episode、消息等；落库在 PostgreSQL 的关系表。
+- 决策的样子照《决策抽取 · 维护 · 冲突处理 模块方案评审》§2.3；
+  经验的样子照《经验抽取 · 验证 · 维护 模块方案评审》§2.3。
 """
 
 from __future__ import annotations

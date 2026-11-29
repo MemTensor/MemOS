@@ -181,7 +181,7 @@ echo "Python 环境：$VENV"
 
 # ── 4. .env ──────────────────────────────────────────────────────────────────
 step "4/6 准备 .env"
-if [ -f "$REPO/.env" ] && grep -q '^MEMOS_ENABLED_PLUGINS=project_memory' "$REPO/.env"; then
+if [ -f "$REPO/.env" ] && grep -Eq '^MEMOS_ENABLED_PLUGINS=(.*,)?project_memory(,|$)' "$REPO/.env"; then
   echo "沿用已有的 ${REPO}/.env（要重新生成就先删掉它）"
   if ! grep -q '^PROJECT_MEMORY_NAIVE_TZ=' "$REPO/.env"; then
     echo 'PROJECT_MEMORY_NAIVE_TZ=+08:00' >> "$REPO/.env"

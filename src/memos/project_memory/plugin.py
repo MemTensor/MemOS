@@ -227,7 +227,8 @@ def _tagged(fn):
 
 
 def _require_scope(request: Any) -> None:
-    """带 project 的写入与检索：user_id、space_ids 必填，space_ids 最多 20 个（PRD 规则）。
+    """带 project 的写入：user_id、space_ids 必填，space_ids 最多 20 个（PRD 规则）。
+    检索的同样校验在检索服务里。
 
     在插件里校验而不是放进共享的请求模型：企业版的请求模型自己有一套校验，两边叠加会互相干扰。
     """
