@@ -305,3 +305,64 @@ class Episode(BaseModel):  # one episodes row: consecutive messages of one conve
     last_chat_time: AwareDatetime
     create_time: datetime | None = None  # filled by storage: first message acceptance time
     embedding: list[float] | None = Field(default=None, exclude=True)  # write-only
+
+
+class Turn(BaseModel):  # one turns row: the semantic search document of one ordered Turn
+    project_id: str
+    conversation_key: str
+    turn_id: str
+    msg_ids: list[str]  # message_ids in order; visible only when both ends share one Episode
+    content: str
+    embedding: list[float] | None = Field(default=None, exclude=True)  # write-only
+
+
+# ---------- retrieval reads of Add's rows (see BaseProjectDB: episodes, messages, turns) ----------
+# A message or Turn is visible through an Episode of the scope (space, domain of the Episode's
+# topic, Episode created after the space clear_time); space_id / episode_id / topic_id say which.
+class EpisodeHit(BaseModel):  # candidate from search_episodes_by_*
+    episode: Episode
+    score: float  # raw: ts_rank_cd, or 1 - cosine distance (no threshold)
+
+
+class EvidenceMessage(BaseModel):  # a message as retrieval reads it, through one Episode
+    message_id: str
+    conversation_key: str
+    space_id: str
+    episode_id: str
+    topic_id: str | None = None
+    content: str
+    role: Literal["user", "assistant", "tool", "system"]
+    role_id: str | None = None
+    role_name: str | None = None
+    agent_id: str | None = None
+    tool_calls: list[JsonPart] | None = None
+    tool_call_id: str | None = None
+    chat_time: AwareDatetime
+    task_id: str  # task that first accepted it
+
+
+class MessageHit(EvidenceMessage):  # candidate from search_messages_by_fulltext
+    score: float  # raw ts_rank_cd
+
+
+class EvidenceTurn(BaseModel):  # a Turn as retrieval reads it, through one Episode
+    turn: Turn
+    space_id: str
+    episode_id: str
+    topic_id: str | None = None
+
+
+class TurnHit(EvidenceTurn):  # candidate from search_turns_by_embedding
+    score: float  # raw 1 - cosine distance (no threshold)
+
+
+class ConversationMessage(BaseModel):  # one message of list_conversation_messages
+    message_id: str
+    msg_seq: int
+    role: Literal["user", "assistant", "tool"]
+    content: str
+    chat_time: AwareDatetime
+    role_id: str | None = None
+    role_name: str | None = None
+    tool_calls: list[JsonPart] | None = None
+    tool_call_id: str | None = None
