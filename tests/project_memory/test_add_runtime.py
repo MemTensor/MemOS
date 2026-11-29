@@ -15,6 +15,11 @@ from memos.project_memory.add_dispatch import label_for
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
+from memos.project_memory.store import Scope
+from tests.project_memory import test_add_publish
+
+
+retrieval_setup = test_add_publish.setup
 
 
 @pytest.fixture
@@ -324,7 +329,7 @@ def test_episode_lifecycle_events_carry_stage_usage(store):
     assert events[-2]["detail"]["outcome"] == "skipped"
 
 
-def _staging_hub(formation_ids=None, *, cluster=True, formation_error=False):
+def _staging_hub(formation_ids=None, *, cluster=True, formation_error=False, domain="product"):
     """A hub that stages every Episode and clusters all of them when asked."""
     hub = Mock()
 
@@ -359,7 +364,7 @@ def _staging_hub(formation_ids=None, *, cluster=True, formation_error=False):
                 "clusters": [
                     {
                         "episode_ids": ids,
-                        "domain": "product",
+                        "domain": domain,
                         "name": "Connection pool sizing",
                         "independently_deliverable": True,
                         "affects_existing_decisions": False,
@@ -698,7 +703,7 @@ def test_dropped_drafts_are_kept_with_the_episode(store):
 
 @pytest.mark.parametrize("metadata_first", [True, False], ids=["metadata-first", "entries-first"])
 def test_stage3_metadata_and_stage4_entries_publish_independently(
-    store, monkeypatch, metadata_first
+    retrieval_setup, monkeypatch, metadata_first
 ):
     from redis import Redis
 
@@ -707,10 +712,15 @@ def test_stage3_metadata_and_stage4_entries_publish_independently(
     redis_url = os.getenv("REDIS_TEST_URL")
     if not redis_url:
         pytest.skip("REDIS_TEST_URL is required")
+    store, _, retrieval, tenant, space = retrieval_setup
+    scope = Scope(tenant, (space,), ("开发",))
+    entry_text = "Limit perworker connections to eight."
+    summary = "Connection pool allocation"
+    description = "Worker pool sizing policy."
     entered = threading.Event()
     release = threading.Event()
     published = threading.Event()
-    hub = _staging_hub()
+    hub = _staging_hub(domain="开发")
     write = hub.write.side_effect
 
     def gated_write(scope, prompt, inputs):
@@ -721,6 +731,7 @@ def test_stage3_metadata_and_stage4_entries_publish_independently(
                 entered.set()
                 assert release.wait(10)
             record_usage(CHAT, "metadata-test", {"prompt_tokens": 17, "completion_tokens": 5})
+            return {"summary": summary, "description": description}
         return write(scope, prompt, inputs)
 
     queued = Queue()
@@ -744,52 +755,75 @@ def test_stage3_metadata_and_stage4_entries_publish_independently(
     runtime = EpisodeAddRuntime(
         store, hub, submit, Redis.from_url(redis_url), RuntimeSettings(formation_count=1)
     )
-    expected = "Connection pool"
 
-    def wait_for_summary():
+    def search(keyword):
+        hits, _ = retrieval.recall(scope, "project", keyword, None, None, 5, threshold=0)
+        return [hit.data for hit in hits]
+
+    def wait_for_summary(topic_id):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            topics = store.read_topics("test")
-            if topics and topics[0]["topic_summary"] == expected:
-                return topics[0]
+            public = retrieval.get(scope, topic_id, metadata_only=False)
+            if public and public["topic_summary"] == summary:
+                return
             time.sleep(0.02)
-        pytest.fail("Stage3 did not publish the Topic summary")
+        pytest.fail("Get did not expose the Stage3 summary")
+
+    def assert_visible(topic_id, *, has_metadata, has_entry):
+        topic = retrieval.get(scope, topic_id, metadata_only=False)
+        assert topic["id"] == topic_id and topic["space_id"] == space
+        assert topic["topic_summary"] == (summary if has_metadata else "")
+        assert topic["topic_description"] == (description if has_metadata else "")
+        assert [decision["content"] for decision in topic["decisions"]] == (
+            [entry_text] if has_entry else []
+        )
+        by_summary = search("allocation")
+        assert [hit["id"] for hit in by_summary] == ([topic_id] if has_metadata else [])
+        if by_summary:
+            assert by_summary[0]["topic_summary"] == summary
+        by_entry = search("perworker")
+        assert [hit["id"] for hit in by_entry] == ([topic_id] if has_entry else [])
+        if by_entry:
+            (decision,) = by_entry[0]["decisions"]
+            assert decision["content"] == entry_text
+            assert retrieval.get(scope, decision["id"], metadata_only=False)["topic_id"] == topic_id
 
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:
             task = runtime.accept(
                 SimpleNamespace(
                     user_id="alice",
-                    space_ids=["test"],
-                    domains=["product"],
-                    messages=[{"message_id": "m", "role": "user", "content": "Pool size is 8."}],
+                    project_id=tenant,
+                    space_ids=[space],
+                    domains=["开发"],
+                    messages=[{"message_id": "m", "role": "user", "content": entry_text}],
                 )
             )
             runtime.handle([queued.get(timeout=5)])
             organizing = worker.submit(runtime.handle, [queued.get(timeout=5)])
             assert published.wait(5), "Stage3 waited for metadata before handing off Stage4"
             organizing.result(timeout=5)
+            (shell,) = search("sizing")
+            topic_id = shell["id"]
             merging = worker.submit(runtime.handle, [queued.get(timeout=5)])
             assert entered.wait(5)
             if metadata_first:
-                assert wait_for_summary()["decisions"] == []
+                wait_for_summary(topic_id)
+                assert_visible(topic_id, has_metadata=True, has_entry=False)
                 assert runtime.status(task["task_id"], "alice")["status"] == "in_progress"
                 release.set()
             merging.result(timeout=5)
             runtime.handle([queued.get(timeout=5)])
             assert runtime.status(task["task_id"], "alice")["status"] == "completed"
-            topic = store.read_topics("test")[0]
-            assert len(topic["decisions"]) == 1
             if not metadata_first:
-                assert topic["topic_summary"] != expected
+                assert_visible(topic_id, has_metadata=False, has_entry=True)
                 metrics = runtime.status(task["task_id"], "alice")["memory_views"]["project"][
                     "metrics"
                 ]
                 assert metrics["usage"]["complete"] is False
                 release.set()
-            final = wait_for_summary()
-            assert final["topic_description"] == "Connection pool sizing"
-            assert len(final["decisions"]) == 1
+            wait_for_summary(topic_id)
+            assert_visible(topic_id, has_metadata=True, has_entry=True)
             metrics = runtime.status(task["task_id"], "alice")["memory_views"]["project"]["metrics"]
             assert metrics["usage"]["total_tokens"] == 22
         finally:
