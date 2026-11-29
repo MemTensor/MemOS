@@ -26,6 +26,7 @@ import re
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock, patch
@@ -126,6 +127,22 @@ def ts(day: str, clock: str = "09:00:00") -> str:
     return f"2026-{day}T{clock}{T}"
 
 
+def _topic_modified(index: int) -> tuple[str, str]:
+    """A topic's modification times (create_time, update_time), deliberately unlike its
+    conversation times: those of the topic three places further on. Orderings and filters
+    on modification time therefore differ from ones on conversation time."""
+    donor = TOPICS[(index + 3) % len(TOPICS)]
+    return donor[10], donor[11]
+
+
+def _entry_modified(chat_time: str) -> str:
+    """An entry's modification time, in reverse order of its chat_time: the entry said
+    first was written last. Orderings on update_time and on chat_time disagree."""
+    origin = datetime.fromisoformat("2026-01-01T00:00:00+08:00")
+    said = datetime.fromisoformat(chat_time)
+    return (datetime.fromisoformat("2026-06-01T00:00:00+08:00") - (said - origin)).isoformat()
+
+
 SPACES = [
     # id, project_id, space_name, instructions, create_time, update_time, clear_time
     ("space-alpha", "proj-alpha", "Alpha 主空间", "按模块整理", ts("01-01"), ts("01-02"), None),
@@ -209,7 +226,7 @@ TOPICS = [
         "steps to roll back a bad deploy",
         [_src("conv-build", ["bob"], "agent-ops")],
         ["conv-build"],
-        {"rank_time": ts("03-20", "08:00:00")},
+        {"note": "storage only, never returned"},
         "[0.6,0.8,0]",
         ts("02-01"),
         ts("03-01"),
@@ -1216,13 +1233,12 @@ def seed(cursor: Any) -> None:
                 row[7],
                 Json(row[8]),
                 row[9],
-                row[10],
-                row[11],
+                *_topic_modified(i),
                 row[11],
                 row[10],
                 row[11],
             )
-            for row in TOPICS
+            for i, row in enumerate(TOPICS)
         ],
     )
     # Parents first: child rows reference their decision.
@@ -1232,7 +1248,7 @@ def seed(cursor: Any) -> None:
                    parent_decision_id, content, chat_time, user_ids, extra, embedding,
                    create_time, update_time)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s)""",
-            (*row[:9], Json(row[9]), row[10], row[7], row[7]),
+            (*row[:9], Json(row[9]), row[10], _entry_modified(row[7]), _entry_modified(row[7])),
         )
     cursor.executemany(
         """INSERT INTO messages (project_id, conversation_key, message_id, msg_seq, role,
@@ -1977,7 +1993,7 @@ def _get_requests() -> list[Req]:
     return [
         _get("get.topic.content", "topic_release_pipeline", {**alpha, "view": "content"}),
         _get("get.topic.metadata", "topic_release_pipeline", {**alpha, "view": "metadata"}),
-        _get("get.topic.rank_time", "topic_deploy_rollback", alpha),
+        _get("get.topic.extra_hidden", "topic_deploy_rollback", alpha),
         _get("get.topic.gateway_scope", "topic_cache_strategy"),
         _get("get.topic.no_gateway", "topic_beta_release", auth="none"),
         _get(
