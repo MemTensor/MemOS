@@ -99,16 +99,31 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
         yield
         return
 
-    # Project reads go through the shared project_dbs storage; without it there is no
-    # retrieval service and the project memory plugin answers project reads itself.
-    project_db = components.get("project_db")
-    if project_db is None:
-        yield
-        return
+    project_db = components.get("project_db") or components.get("project_add_store")
     with ExitStack() as cleanup:
+        if project_db is not None:
+            pool = project_db.pool
+        elif dsn := os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
+            # Standalone read services may supply a DSN without initializing server components.
+            try:
+                from psycopg2.pool import ThreadedConnectionPool
+            except ImportError as exc:
+                raise ImportError("Project retrieval requires psycopg2-binary") from exc
+
+            pool = ThreadedConnectionPool(1, 16, dsn, connect_timeout=3)
+            cleanup.callback(pool.closeall)
+        else:
+            yield
+            return
+
         embedder = components.get("project_embedder") or components.get("embedder")
         service = ProjectRetrieval(
-            RetrievalStore(project_db.pool, project_db.schema, db=project_db),
+            RetrievalStore(
+                pool,
+                getattr(project_db, "schema_name", None)
+                or os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA")
+                or "project_memory",
+            ),
             _query_embedder(embedder),
         )
         cleanup.callback(service.close)
