@@ -1,7 +1,10 @@
 """Abstract storage interface for project memory.
 
 Ownership is checked by the outer layer (Playground): storage reads and writes by space_id,
-topic id or entry id directly; only create_space takes project_id.
+topic id or entry id directly; only create_space takes project_id. Storage does not check that a
+space exists before writing: a write that finds no space does nothing, unless the write itself
+reveals it (inserting domains into a missing space is SpaceNotFoundError). Reads that return the
+space (assert_spaces) raise SpaceNotFoundError.
 
 Times: a topic carries conversation times (first_chat_time / last_chat_time, the chat_time of
 its messages, given by the organizer) and modification times (create_time / update_time,
@@ -27,7 +30,6 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Literal
 
-from memos.project_dbs.exceptions import DomainNotFoundError, DomainRenameConflictError
 from memos.project_dbs.item import (
     AnyEntry,
     ConversationMessage,
@@ -54,29 +56,6 @@ from memos.project_dbs.item import (
 MAX_DOMAINS_PER_SPACE = 20
 
 
-def check_domain_updates(names: dict[str, str], updates: list[DomainUpdate]) -> None:
-    """The update_domains rules on the space's current domains (domain_id -> name), item by
-    item in order; the first violation is raised. A new name (new_domain not None) must be
-    non-empty, must not be the current name of another domain (even one renamed in the same
-    batch) and must not repeat the new name of an earlier item. Checking against current names
-    keeps the result independent of the order of the batch and lets one statement apply it."""
-    taken: set[str] = set()
-    for item in updates:
-        old = names.get(item.domain_id)
-        if old is None:
-            raise DomainNotFoundError(f"Domain not found: {item.domain_id}", item.domain_id)
-        new = item.new_domain
-        if new is None:
-            continue
-        if (
-            not new
-            or new in taken
-            or any(name == new and i != item.domain_id for i, name in names.items())
-        ):
-            raise DomainRenameConflictError(f"Domain rename conflict: {old} -> {new}", old, new)
-        taken.add(new)
-
-
 class BaseProjectDB(ABC):
     # ---------- spaces ----------
     @abstractmethod
@@ -87,7 +66,9 @@ class BaseProjectDB(ABC):
         instructions: str | None = None,
         domains: list[Domain] | None = None,
     ) -> Space:
-        """Create the space and its initial domains in one transaction."""
+        """Create the space and its initial domains in one transaction. The returned Space
+        carries the created domains (Space.domains, with their ids; names are unique, a repeated
+        name is inserted once). DomainLimitExceededError if they exceed the cap."""
 
     @abstractmethod
     def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
@@ -98,39 +79,44 @@ class BaseProjectDB(ABC):
     @abstractmethod
     def update_space(
         self, space_id: str, space_name: str | None = None, instructions: str | None = None
-    ) -> Space:
+    ) -> None:
         """Omitted fields are kept; an empty instructions string clears it. update_time is
-        bumped even when neither field is given. SpaceNotFoundError if the space is missing."""
+        bumped even when neither field is given. A missing space: nothing happens."""
 
     @abstractmethod
-    def delete_space(self, space_id: str) -> bool:
-        """Delete the space; domains, topics, entries and Episodes cascade. Idempotent:
-        returns True if a space was deleted, False if there was none."""
+    def delete_space(self, space_id: str) -> None:
+        """Delete the space; domains, topics, entries and Episodes cascade. A missing space:
+        nothing happens."""
 
     # ---------- domains ----------
-    # create_domains, update_domains and delete_domains lock the space row and bump its
-    # update_time (the domains are part of the space), also when the batch changes nothing;
-    # a rejected batch leaves both untouched. A missing space is SpaceNotFoundError.
+    # Domain writes touch only domain rows (each written row gets update_time = now()); the
+    # space row's update_time is left alone. A rejected batch changes nothing.
     @abstractmethod
     def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
         """Register in batch; existing names are skipped and keep their values. Returns only
-        the newly registered domains. DomainLimitExceededError if the space would exceed the cap."""
+        the newly registered domains. DomainLimitExceededError if the space would exceed the
+        cap, also under concurrent batches. SpaceNotFoundError if the space is missing (seen by
+        the insert); an empty batch writes nothing and returns []."""
 
     @abstractmethod
-    def update_domains(self, space_id: str, updates: list[DomainUpdate]) -> list[Domain]:
-        """Locate each item by domain_id within the space and validate the batch in order
-        against the current domains (check_domain_updates): DomainNotFoundError (unknown id or
-        an id of another space, carrying domain_id) / DomainRenameConflictError (carrying old
-        and new) reject the whole batch. Then apply it at once (new_domain None keeps the name,
-        description None keeps it, "" clears it) and return the updated rows in the order of
-        updates. Topics refer to domains by id, so renames need no topic writes."""
+    def update_domains(self, space_id: str, updates: list[DomainUpdate]) -> None:
+        """Apply the batch in one write (new_domain None keeps the name, description None keeps
+        it, "" clears it); domain_ids must be distinct (the caller rejects duplicates). Rejects
+        the whole batch with DomainRenameConflictError (carrying old and new) when a rename hits
+        the unique name of the space: the first item in request order whose new name is the
+        current name of another domain or the new name of an earlier item. Otherwise
+        DomainNotFoundError (carrying domain_id) for the first requested id, in request order,
+        that is not a domain of the space (unknown, of another space, or the space is missing).
+        Renames are applied by the database row by row, so a chained rename (a -> c together
+        with b -> a) may pass or fail depending on row order; swaps and two items with the same
+        new name always fail. Topics refer to domains by id, so renames need no topic writes."""
 
     @abstractmethod
-    def delete_domains(self, space_id: str, domain_ids: list[str]) -> list[Domain]:
-        """Delete by domain_id within the space. Unknown ids and ids of another space are
-        ignored; returns the deleted rows. DomainInUseError rejects the whole batch if any
-        domain is used by a topic; its names are the referenced domains of the batch in list
-        order (create_time, then name)."""
+    def delete_domains(self, space_id: str, domain_ids: list[str]) -> None:
+        """Delete by domain_id within the space. Unknown ids, ids of another space and a
+        missing space are ignored. DomainInUseError rejects the whole batch if any domain is
+        used by a topic; its names are the referenced domains of the batch in list order
+        (create_time, then name)."""
 
     @abstractmethod
     def list_domains(self, space_id: str) -> list[Domain]:

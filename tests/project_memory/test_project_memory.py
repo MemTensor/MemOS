@@ -125,7 +125,8 @@ def test_space_and_domain_crud(app):
     got = client.post("/product/get_space", json={"space_id": sid}).json()["data"]
     assert got["space_name"] == "MemOS 云服务" and got["instructions"] == "术语以 PRD 为准"
 
-    client.post("/product/update_space", json={"space_id": sid, "instructions": "新的项目指令"})
+    r = client.post("/product/update_space", json={"space_id": sid, "instructions": "新的项目指令"})
+    assert r.status_code == 200 and r.json()["data"] is None
     assert (
         client.post("/product/get_space", json={"space_id": sid}).json()["data"]["instructions"]
         == "新的项目指令"
@@ -134,9 +135,16 @@ def test_space_and_domain_crud(app):
     r = client.post(
         "/product/create_domains", json={"space_id": sid, "domains": [{"name": "运营物料"}]}
     )
-    assert [d["name"] for d in r.json()["data"]["domains"]] == ["代码开发", "产品设计", "运营物料"]
+    # create_domains 只返回新登记的领域（按请求里的顺序）
+    assert [d["name"] for d in r.json()["data"]["domains"]] == ["运营物料"]
+
+    def listed():
+        return client.post("/product/list_domains", json={"space_id": sid}).json()["data"][
+            "domains"
+        ]
+
     # 已有的同名领域跳过、保留原说明，其余照常创建（PRD）
-    before = {d["name"]: d["description"] for d in r.json()["data"]["domains"]}
+    before = {d["name"]: d["description"] for d in listed()}
     r = client.post(
         "/product/create_domains",
         json={
@@ -145,23 +153,20 @@ def test_space_and_domain_crud(app):
         },
     )
     assert r.status_code == 200
-    after = {d["name"]: d["description"] for d in r.json()["data"]["domains"]}
+    assert [(d["name"], d["description"]) for d in r.json()["data"]["domains"]] == [("测试", "")]
+    after = {d["name"]: d["description"] for d in listed()}
     assert list(after) == ["代码开发", "产品设计", "运营物料", "测试"]
     assert after["代码开发"] == before["代码开发"]
 
-    # 每个领域带稳定的 domain_id，create_domains 返回完整清单（含被跳过的同名领域）
-    ids = {d["name"]: d["domain_id"] for d in r.json()["data"]["domains"]}
+    # 每个领域带稳定的 domain_id
+    ids = {d["name"]: d["domain_id"] for d in listed()}
     assert list(ids) == list(after) and all(ids.values()) and len(set(ids.values())) == 4
-    assert r.json()["data"]["domains"][0] == {
+    assert r.json()["data"]["domains"][0]["domain_id"] == ids["测试"]
+    assert listed()[0] == {
         "domain_id": ids["代码开发"],
         "name": "代码开发",
         "description": before["代码开发"],
     }
-
-    def listed():
-        return client.post("/product/list_domains", json={"space_id": sid}).json()["data"][
-            "domains"
-        ]
 
     assert {d["name"]: d["domain_id"] for d in listed()} == ids
     space_domains = client.post("/product/get_space", json={"space_id": sid}).json()["data"][
@@ -220,11 +225,11 @@ def test_space_and_domain_crud(app):
         "/product/create_space",
         json={"project_id": "project", "space_name": "另一个", "domains": [{"name": "代码开发"}]},
     ).json()["data"]
-    # create_space、update_space 返回的 Space 也带 domain_id
+    # create_space、get_space 返回的 Space 也带 domain_id；update_space 的 data 为空
     assert other["domains"][0]["domain_id"] and other["domains"][0]["name"] == "代码开发"
-    updated = client.post(
-        "/product/update_space", json={"space_id": sid, "space_name": "MemOS 云服务"}
-    ).json()["data"]
+    r = client.post("/product/update_space", json={"space_id": sid, "space_name": "MemOS 云服务"})
+    assert r.json()["data"] is None
+    updated = client.post("/product/get_space", json={"space_id": sid}).json()["data"]
     assert {d["name"]: d["domain_id"] for d in updated["domains"]} == {
         "代码开发": ids["代码开发"],
         "产品设计": ids["产品设计"],

@@ -228,7 +228,7 @@ def test_domain_writers_do_not_block_topic_inserts(pg_db):
 
     space = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
     with pg_db._tx() as cur:
-        pg_db._touch_space(cur, space.id)  # what domain writers hold; apply_changes must not wait
+        pg_db._lock_space(cur, space.id)  # what create_domains holds; apply_changes must not wait
         inserted = threading.Event()
         t = threading.Thread(target=lambda: (add_topic(pg_db, space.id, "开发"), inserted.set()))
         t.start()

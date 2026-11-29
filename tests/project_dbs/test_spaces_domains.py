@@ -40,9 +40,16 @@ def test_create_space_with_initial_domains(db, project):
     assert uuid.UUID(space.id)
     assert (space.project_id, space.space_name, space.instructions) == (project, "Memmy 开发", None)
     assert space.create_time == space.update_time and space.create_time.tzinfo is not None
+    # the created domains come back with the space, with their storage ids
+    assert sorted((d.domain, d.description) for d in space.domains) == [
+        ("开发", "实现"),
+        ("运维", ""),
+    ]
+    assert all(d.id and d.space_id == space.id for d in space.domains)
     domains = db.list_domains(space.id)
-    assert {d.domain: d.description for d in domains} == {"开发": "实现", "运维": ""}
-    assert all(d.id and d.space_id == space.id for d in domains)
+    assert {d.id: d.domain for d in domains} == {d.id: d.domain for d in space.domains}
+    assert db.create_space(project, "空").domains == []
+    assert db.assert_spaces([space.id])[0].domains is None  # only create_space fills it
 
 
 def test_create_space_same_name_gets_new_id(db, project):
@@ -76,21 +83,27 @@ def test_assert_spaces_checks_existence_and_domains(db, project):
 
 def test_update_space_keeps_omitted_fields(db, project):
     space = db.create_space(project, "旧名", instructions="指令")
-    renamed = db.update_space(space.id, space_name="新名")
+
+    def stored():
+        return db.assert_spaces([space.id])[0]
+
+    assert db.update_space(space.id, space_name="新名") is None
+    renamed = stored()
     assert (renamed.space_name, renamed.instructions) == ("新名", "指令")
     assert renamed.update_time > space.update_time and renamed.create_time == space.create_time
-    assert db.update_space(space.id, instructions="新指令").space_name == "新名"
-    assert db.update_space(space.id, instructions="").instructions is None
-    assert db.assert_spaces([space.id])[0].space_name == "新名"
-    with pytest.raises(SpaceNotFoundError):
-        db.update_space("space_missing", space_name="x")
+    db.update_space(space.id, instructions="新指令")
+    assert (stored().space_name, stored().instructions) == ("新名", "新指令")
+    db.update_space(space.id, instructions="")
+    assert stored().instructions is None
+    # a missing space is not checked: nothing to update, no error
+    assert db.update_space("space_missing", space_name="x") is None
 
 
 def test_delete_space_is_idempotent_and_removes_config(db, project):
     space = db.create_space(project, "s", domains=[Domain(domain="开发")])
     add_topic(db, space.id, "开发")
-    assert db.delete_space(space.id) is True
-    assert db.delete_space(space.id) is False
+    assert db.delete_space(space.id) is None
+    assert db.delete_space(space.id) is None  # already gone: nothing happens
     with pytest.raises(SpaceNotFoundError):
         db.assert_spaces([space.id])
     assert db.list_domains(space.id) == []
@@ -132,11 +145,14 @@ def test_update_domains_renames_and_keeps_id(db, project):
             DomainUpdate(domain_id=before["运维"], description="值班"),
         ],
     )
-    assert [(d.domain, d.description) for d in result] == [("工程", "说明"), ("运维", "值班")]
-    assert result[0].id == before["开发"]
-    assert ids(db, space.id) == {"工程": before["开发"], "运维": before["运维"]}
-    cleared = db.update_domains(space.id, [DomainUpdate(domain_id=before["开发"], description="")])
-    assert cleared[0].description == ""
+    assert result is None
+    assert [(d.id, d.domain, d.description) for d in db.list_domains(space.id)] == [
+        (before["开发"], "工程", "说明"),
+        (before["运维"], "运维", "值班"),
+    ]
+    db.update_domains(space.id, [DomainUpdate(domain_id=before["开发"], description="")])
+    assert db.list_domains(space.id)[0].description == ""
+    assert db.update_domains(space.id, []) is None
 
 
 def test_update_domains_rejects_whole_batch_on_error(db, project):
@@ -174,14 +190,13 @@ def test_domain_of_another_space_cannot_be_changed_or_deleted(db, project):
     other = ids(db, b.id)["运维"]
     with pytest.raises(DomainNotFoundError):
         db.update_domains(a.id, [DomainUpdate(domain_id=other, new_domain="x")])
-    assert db.delete_domains(a.id, [other]) == []
+    assert db.delete_domains(a.id, [other]) is None
     assert ids(db, b.id) == {"运维": other}
 
 
 def test_delete_domains_ignores_missing(db, project):
     space = db.create_space(project, "s", domains=[Domain(domain="开发"), Domain(domain="运维")])
-    deleted = db.delete_domains(space.id, [ids(db, space.id)["运维"], "不存在"])
-    assert names(deleted) == ["运维"]
+    assert db.delete_domains(space.id, [ids(db, space.id)["运维"], "不存在"]) is None
     assert names(db.list_domains(space.id)) == ["开发"]
 
 
@@ -192,7 +207,8 @@ def test_delete_domains_rejects_whole_batch_when_in_use(db, project):
     with pytest.raises(DomainInUseError):
         db.delete_domains(space.id, [by_name["运维"], by_name["开发"]])
     assert sorted(names(db.list_domains(space.id))) == ["开发", "运维"]
-    assert names(db.delete_domains(space.id, [by_name["运维"]])) == ["运维"]
+    db.delete_domains(space.id, [by_name["运维"]])
+    assert names(db.list_domains(space.id)) == ["开发"]
 
 
 def test_create_domains_dedupes_within_batch_and_lists_earliest_first(db, project):
@@ -206,18 +222,18 @@ def test_create_domains_dedupes_within_batch_and_lists_earliest_first(db, projec
 
 def test_update_space_without_fields_only_bumps_update_time(db, project):
     space = db.create_space(project, "s", instructions="指令")
-    touched = db.update_space(space.id)
+    db.update_space(space.id)
+    touched = db.assert_spaces([space.id])[0]
     assert (touched.space_name, touched.instructions) == ("s", "指令")
     assert touched.update_time > space.update_time
-    with pytest.raises(SpaceNotFoundError):
-        db.update_space("space_missing")
+    assert db.update_space("space_missing") is None
 
 
 def test_update_domains_rename_to_own_name_is_allowed(db, project):
     space = db.create_space(project, "s", domains=[Domain(domain="a"), Domain(domain="b")])
     by_name = ids(db, space.id)
-    renamed = db.update_domains(space.id, [DomainUpdate(domain_id=by_name["a"], new_domain="a")])
-    assert names(renamed) == ["a"]
+    db.update_domains(space.id, [DomainUpdate(domain_id=by_name["a"], new_domain="a")])
+    assert names(db.list_domains(space.id)) == ["a", "b"]
 
 
 def conflict(db, space_id, updates):
@@ -233,67 +249,43 @@ def test_update_domains_rename_conflicts(db, project):
     )
     by_name = ids(db, space.id)
     a, b = by_name["a"], by_name["b"]
-    # a current name of another domain, even when that domain is renamed in the same batch
+    # the current name of another domain
+    assert conflict(db, space.id, [DomainUpdate(domain_id=a, new_domain="b")]) == ("a", "b")
+    # a swap: the first item in request order whose new name is taken is reported
     assert conflict(
         db,
         space.id,
-        [DomainUpdate(domain_id=a, new_domain="c"), DomainUpdate(domain_id=b, new_domain="a")],
+        [DomainUpdate(domain_id=b, new_domain="a"), DomainUpdate(domain_id=a, new_domain="b")],
     ) == ("b", "a")
-    assert conflict(
-        db,
-        space.id,
-        [DomainUpdate(domain_id=a, new_domain="b"), DomainUpdate(domain_id=b, new_domain="a")],
-    ) == ("a", "b")
     # the same new name twice in one batch: the later item conflicts
     assert conflict(
         db,
         space.id,
         [DomainUpdate(domain_id=a, new_domain="c"), DomainUpdate(domain_id=b, new_domain="c")],
     ) == ("b", "c")
-    # an empty new name is never valid
-    assert conflict(db, space.id, [DomainUpdate(domain_id=b, new_domain="")]) == ("b", "")
     assert {d.domain: d.description for d in db.list_domains(space.id)} == {"a": "", "b": "说明"}
 
 
-def test_update_domains_reports_the_first_error_in_order(db, project):
+def test_update_domains_unknown_ids_are_reported_in_request_order(db, project):
     space = db.create_space(project, "s", domains=[Domain(domain="a"), Domain(domain="b")])
     by_name = ids(db, space.id)
     with pytest.raises(DomainNotFoundError) as caught:
         db.update_domains(
             space.id,
             [
-                DomainUpdate(domain_id="unknown"),
-                DomainUpdate(domain_id=by_name["a"], new_domain="b"),
+                DomainUpdate(domain_id=by_name["a"], description="改了"),
+                DomainUpdate(domain_id="unknown-2"),
+                DomainUpdate(domain_id="unknown-1"),
             ],
         )
-    assert caught.value.domain_id == "unknown"
+    assert caught.value.domain_id == "unknown-2"
+    assert db.list_domains(space.id)[0].description == ""  # the whole batch rolled back
+    # a name conflict is raised by the write itself, before unknown ids are looked at
     assert conflict(
         db,
         space.id,
-        [
-            DomainUpdate(domain_id=by_name["a"], new_domain="b"),
-            DomainUpdate(domain_id="unknown"),
-        ],
+        [DomainUpdate(domain_id="unknown"), DomainUpdate(domain_id=by_name["a"], new_domain="b")],
     ) == ("a", "b")
-
-
-def test_update_domains_returns_rows_in_request_order(db, project):
-    space = db.create_space(
-        project, "s", domains=[Domain(domain="a"), Domain(domain="b"), Domain(domain="c")]
-    )
-    by_name = ids(db, space.id)
-    result = db.update_domains(
-        space.id,
-        [
-            DomainUpdate(domain_id=by_name["c"], description="三"),
-            DomainUpdate(domain_id=by_name["a"], new_domain="甲"),
-        ],
-    )
-    assert [(d.id, d.domain, d.description) for d in result] == [
-        (by_name["c"], "c", "三"),
-        (by_name["a"], "甲", ""),
-    ]
-    assert db.update_domains(space.id, []) == []
 
 
 def test_delete_domains_in_use_names_the_referenced_domains(db, project):
@@ -314,38 +306,25 @@ def test_delete_domains_in_use_names_the_referenced_domains(db, project):
     assert sorted(names(db.list_domains(space.id))) == ["a", "b", "c", "z"]
 
 
-def test_domain_writes_bump_the_space_update_time(db, project):
+def test_domain_writes_leave_the_space_update_time(db, project):
     space = db.create_space(project, "s", domains=[Domain(domain="a")])
     by_name = ids(db, space.id)
-
-    def touched(write) -> bool:
-        before = db.assert_spaces([space.id])[0].update_time
-        write()
-        return db.assert_spaces([space.id])[0].update_time > before
-
-    assert touched(lambda: db.create_domains(space.id, [Domain(domain="a")]))  # nothing new
-    assert touched(lambda: db.create_domains(space.id, [Domain(domain="b")]))
-    assert touched(lambda: db.update_domains(space.id, []))
-    assert touched(lambda: db.update_domains(space.id, [DomainUpdate(domain_id=by_name["a"])]))
-    assert touched(lambda: db.delete_domains(space.id, ["unknown"]))
-    assert touched(lambda: db.delete_domains(space.id, [ids(db, space.id)["b"]]))
-
-    def rejected():
-        with pytest.raises(DomainNotFoundError):
-            db.update_domains(space.id, [DomainUpdate(domain_id="unknown")])
-
-    assert not touched(rejected)  # a rejected batch rolls the bump back
+    db.create_domains(space.id, [Domain(domain="b")])
+    db.update_domains(space.id, [DomainUpdate(domain_id=by_name["a"], new_domain="甲")])
+    db.delete_domains(space.id, [ids(db, space.id)["b"]])
+    assert db.assert_spaces([space.id])[0].update_time == space.update_time
 
 
 def test_domain_methods_on_missing_space(db):
+    # existence is not checked; only the create insert reveals it (foreign key)
     with pytest.raises(SpaceNotFoundError):
+        db.create_domains("missing", [Domain(domain="x")])
+    with pytest.raises(DomainNotFoundError) as caught:
         db.update_domains("missing", [DomainUpdate(domain_id="a", description="x")])
-    with pytest.raises(SpaceNotFoundError):
-        db.update_domains("missing", [])
-    with pytest.raises(SpaceNotFoundError):
-        db.delete_domains("missing", ["a"])
-    with pytest.raises(SpaceNotFoundError):
-        db.delete_domains("missing", [])
+    assert caught.value.domain_id == "a"
+    assert db.update_domains("missing", []) is None
+    assert db.delete_domains("missing", ["a"]) is None
+    assert db.delete_domains("missing", []) is None
     assert db.list_domains("missing") == []
 
 
@@ -358,8 +337,8 @@ def test_full_space_and_domain_flow(db, project):
     (got,) = db.assert_spaces([space.id], ["代码开发"])
     assert got.space_name == "Memmy 开发"
 
-    updated = db.update_space(space.id, instructions="只记录工程决策")
-    assert updated.instructions == "只记录工程决策"
+    db.update_space(space.id, instructions="只记录工程决策")
+    assert db.assert_spaces([space.id])[0].instructions == "只记录工程决策"
 
     added = db.create_domains(space.id, [Domain(domain="运维", description="部署")])
     assert names(added) == ["运维"]
@@ -374,7 +353,8 @@ def test_full_space_and_domain_flow(db, project):
     add_topic(db, space.id, "工程开发")
     with pytest.raises(DomainInUseError):
         db.delete_domains(space.id, [by_name["代码开发"], by_name["运维"]])
-    assert names(db.delete_domains(space.id, [by_name["运维"]])) == ["运维"]
+    db.delete_domains(space.id, [by_name["运维"]])
+    assert names(db.list_domains(space.id)) == ["工程开发"]
 
     db.delete_space(space.id)
     with pytest.raises(SpaceNotFoundError):

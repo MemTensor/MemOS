@@ -1,7 +1,8 @@
 """Space, Domain and delete/memory over HTTP on the relational store.
 
-These pin the current behaviour of the interfaces whose storage moves to project_dbs:
-the bodies stay the same while the store underneath changes.
+These pin the behaviour of the interfaces served by project_dbs. Storage does not check that
+a space exists: get_space reads it (404) and create_domains learns it from the insert (404);
+the other writes do nothing on a missing space, and update/delete_space answer data null.
 """
 
 from __future__ import annotations
@@ -140,16 +141,25 @@ def test_space_create_get_update_delete(http):
     }
     assert got["domains"] == space["domains"]
 
-    updated = post(http, "update_space", space_id=sid, space_name=" MemOS ").json()["data"]
+    response = post(http, "update_space", space_id=sid, space_name=" MemOS ")
+    assert response.status_code == 200 and response.json()["data"] is None
+    updated = post(http, "get_space", space_id=sid).json()["data"]
     assert (updated["space_name"], updated["instructions"]) == ("MemOS", "先写测试")
-    updated = post(http, "update_space", space_id=sid, instructions="").json()["data"]
+    assert post(http, "update_space", space_id=sid, instructions="").json()["data"] is None
+    updated = post(http, "get_space", space_id=sid).json()["data"]
     assert (updated["space_name"], updated["instructions"]) == ("MemOS", "")
     assert updated["update_time"] >= got["update_time"]
 
     deleted = post(http, "delete_space", space_id=sid)
-    assert deleted.status_code == 200 and deleted.json()["data"]["space_id"] == sid
+    assert deleted.status_code == 200 and deleted.json()["data"] is None
+    assert deleted.json()["message"] == "Space deleted"
     missing = post(http, "get_space", space_id=sid)
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
+
+
+def test_create_space_lists_domains_in_request_order(http):
+    space = create(http, domains=("运维", "开发", "测试"))
+    assert [d["name"] for d in space["domains"]] == ["运维", "开发", "测试"]
 
 
 @pytest.mark.parametrize(
@@ -180,35 +190,56 @@ def test_create_space_rejects_invalid_input(http, body, reason):
         assert cursor.fetchone()["n"] == 0
 
 
-def test_missing_space_is_404_everywhere(http):
-    for path, body in (
-        ("update_space", {"space_name": "x"}),
-        ("delete_space", {}),
-        ("create_domains", {"domains": [{"name": "x"}]}),
-        ("update_domains", {"domains": [{"domain_id": "d", "new_name": "x"}]}),
-        ("delete_domains", {"domain_ids": ["d"]}),
-        ("list_domains", {}),
-    ):
-        response = post(http, path, space_id="nope", **body)
-        assert response.status_code == 404, path
-        assert response.json()["reason"] == "SPACE_NOT_FOUND", path
+@pytest.mark.parametrize(
+    ("path", "body", "status", "expected"),
+    [
+        ("get_space", {}, 404, "Space 不存在：nope"),
+        ("create_domains", {"domains": [{"name": "x"}]}, 404, "Space 不存在：nope"),
+        ("update_space", {"space_name": "x"}, 200, None),
+        ("delete_space", {}, 200, None),
+        (
+            "update_domains",
+            {"domains": [{"domain_id": "d", "new_name": "x"}]},
+            400,
+            "领域未登记：d",
+        ),
+        ("delete_domains", {"domain_ids": ["d"]}, 200, None),
+        ("list_domains", {}, 200, {"domains": []}),
+    ],
+)
+def test_missing_space(http, path, body, status, expected):
+    response = post(http, path, space_id="nope", **body)
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json()["data"] == expected
+    else:
+        assert response.json()["message"] == expected
+    assert post(http, "get_space", space_id="nope").status_code == 404  # nothing was created
 
 
 @pytest.mark.parametrize(
-    ("path", "body"),
+    ("path", "body", "message"),
     [
-        ("update_space", {"space_name": " "}),
-        ("create_domains", {"domains": [{"name": " "}]}),
-        ("create_domains", {"domains": [{"name": "甲"}, {"name": "甲"}]}),
-        ("update_domains", {"domains": [{"domain_id": " "}]}),
-        ("update_domains", {"domains": [{"domain_id": "d"}, {"domain_id": "d"}]}),
-        ("delete_domains", {"domain_ids": ["d", "d"]}),
+        ("update_space", {"space_name": " "}, "space_name 不能为空"),
+        ("create_domains", {"domains": [{"name": " "}]}, "领域名称不能为空"),
+        (
+            "create_domains",
+            {"domains": [{"name": "甲"}, {"name": "甲"}]},
+            "同一批里领域重名：['甲']",
+        ),
+        ("update_domains", {"domains": [{"domain_id": " "}]}, "domain_id 不能为空"),
+        (
+            "update_domains",
+            {"domains": [{"domain_id": "d"}, {"domain_id": "d"}]},
+            "同一批里 domain_id 重复：['d']",
+        ),
+        ("delete_domains", {"domain_ids": ["d", "d"]}, "同一批里 domain_id 重复：['d']"),
     ],
 )
-def test_missing_space_wins_over_invalid_input(http, path, body):
+def test_invalid_input_is_reported_without_checking_the_space(http, path, body, message):
     response = post(http, path, space_id="nope", **body)
-    assert response.status_code == 404, response.text
-    assert response.json()["message"] == "Space 不存在：nope"
+    assert response.status_code == 400, response.text
+    assert response.json()["message"] == message
 
 
 def test_domain_create_update_delete_list(http):
@@ -216,19 +247,17 @@ def test_domain_create_update_delete_list(http):
     sid = space["space_id"]
     ids = {d["name"]: d["domain_id"] for d in space["domains"]}
 
-    # An existing name is skipped and keeps its description; the full list comes back.
+    # An existing name is skipped and keeps its description; only new domains come back,
+    # in request order.
     created = post(
         http,
         "create_domains",
         space_id=sid,
-        domains=[{"name": "开发", "description": "改不了"}, {"name": "测试"}],
+        domains=[{"name": "测试"}, {"name": "开发", "description": "改不了"}, {"name": "文档"}],
     ).json()["data"]["domains"]
-    assert [(d["name"], d["description"]) for d in created] == [
-        ("开发", "开发说明"),
-        ("运维", "运维说明"),
-        ("测试", ""),
-    ]
-    ids["测试"] = created[2]["domain_id"]
+    assert [(d["name"], d["description"]) for d in created] == [("测试", ""), ("文档", "")]
+    ids["测试"] = created[0]["domain_id"]
+    ids["文档"] = created[1]["domain_id"]
 
     # Rename keeps the ID; description alone leaves the name; empty string clears it.
     assert (
@@ -247,6 +276,7 @@ def test_domain_create_update_delete_list(http):
     assert [(d["domain_id"], d["name"], d["description"]) for d in listed] == [
         (ids["开发"], "研发", "开发说明"),
         (ids["运维"], "运维", ""),
+        (ids["文档"], "文档", ""),
         (ids["测试"], "测试", ""),
     ]
     assert post(http, "get_space", space_id=sid).json()["data"]["domains"] == listed
@@ -261,6 +291,7 @@ def test_domain_create_update_delete_list(http):
     ] == [
         "研发",
         "运维",
+        "文档",
     ]
 
 
@@ -287,6 +318,8 @@ def test_domain_rename_reaches_topics(http):
         ("update_domains", [{"domain_id": "unknown", "new_name": "x"}], "DOMAIN_NOT_REGISTERED"),
         ("update_domains", [{"domain_id": " ", "new_name": "x"}], "FIELD_EMPTY"),
         ("update_domains", "rename_to_existing", "DOMAIN_RENAME_CONFLICT"),
+        ("update_domains", "swap", "DOMAIN_RENAME_CONFLICT"),
+        ("update_domains", "rename_to_blank", "DOMAIN_RENAME_CONFLICT"),
         ("update_domains", "duplicate_ids", "DOMAIN_DUPLICATE"),
         ("delete_domains", "duplicate_ids", "DOMAIN_DUPLICATE"),
         ("delete_domains", "in_use", "DOMAIN_IN_USE"),
@@ -296,8 +329,13 @@ def test_domain_errors_leave_the_space_unchanged(http, path, items, reason):
     space = create(http)
     sid = space["space_id"]
     dev, ops = (d["domain_id"] for d in space["domains"])
+    original = items
     if items == "rename_to_existing":
         items = [{"domain_id": dev, "new_name": "运维"}]
+    elif items == "swap":
+        items = [{"domain_id": ops, "new_name": "开发"}, {"domain_id": dev, "new_name": "运维"}]
+    elif items == "rename_to_blank":
+        items = [{"domain_id": dev, "description": "x"}, {"domain_id": ops, "new_name": "  "}]
     elif items == "duplicate_ids":
         items = (
             [{"domain_id": dev, "description": "a"}, {"domain_id": dev, "description": "b"}]
@@ -310,6 +348,9 @@ def test_domain_errors_leave_the_space_unchanged(http, path, items, reason):
     key = "domain_ids" if path == "delete_domains" else "domains"
     response = post(http, path, space_id=sid, **{key: items})
     assert response.status_code == 400 and response.json()["reason"] == reason
+    message = {"swap": "领域改名冲突：运维 → 开发", "rename_to_blank": "领域改名冲突：运维 → "}
+    if isinstance(original, str) and original in message:
+        assert response.json()["message"] == message[original]
     assert post(http, "list_domains", space_id=sid).json()["data"]["domains"] == space["domains"]
 
 
@@ -337,3 +378,4 @@ def test_delete_memory_by_topic_ids_and_by_space(http):
     ]
     missing = post(http, "delete_memory", space_id="nope")
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
+
