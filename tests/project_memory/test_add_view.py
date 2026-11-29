@@ -34,7 +34,6 @@ def domain_names(project_db, space_id: str) -> list[str]:
 
 
 def test_preserves_domain_identity_and_topic_reads(add_store, project_db):
-    view = RelationalProjectView(add_store)
     seed_space(add_store, "space", "project-a", "A", "development")
     with add_store.transaction() as cursor:
         cursor.execute("SELECT id FROM domains WHERE space_id = 'space'")
@@ -53,9 +52,9 @@ def test_preserves_domain_identity_and_topic_reads(add_store, project_db):
         )
     project_db.update_domains("space", [DomainUpdate(domain_id=domain_id, new_domain="deployment")])
     assert domain_names(project_db, "space") == ["deployment"]
-    assert view.get_topic("topic").domain == "deployment"
-    assert view.get_decision("decision", "space").content == "Choose Python"
-    assert view.get_topic("topic", "wrong-space") is None
+    (topic,) = project_db.get_topics_detail(["topic"], with_entries=False)
+    assert topic.domain == "deployment"
+    assert project_db.get_entry("decision").content == "Choose Python"
 
 
 def test_delete_topics_by_id_across_spaces(add_store, project_db):
@@ -92,7 +91,7 @@ def test_delete_topics_by_id_across_spaces(add_store, project_db):
     assert domain_names(project_db, "s2") == ["dev"]
 
 
-def test_service_delete_without_space_uses_relational_delete(add_store):
+def test_service_delete_without_space_uses_relational_delete(add_store, project_db):
     """service.delete with Topic IDs only goes to the relational delete (the production path)."""
     from memos.project_memory.judge import ModelHub
     from memos.project_memory.service import ProjectMemoryService
@@ -111,7 +110,7 @@ def test_service_delete_without_space_uses_relational_delete(add_store):
     out = service.delete(SimpleNamespace(space_id=None, memory_ids=["topic_a", "topic_gone"]))
 
     assert out == {"deleted_topic_ids": ["topic_a"]}
-    assert view.get_topic("topic_a") is None
+    assert project_db.get_topics_detail(["topic_a"]) == []
 
 
 def test_clear_fences_open_episodes(add_store):
@@ -215,41 +214,6 @@ def test_spaces_keep_the_project_they_were_created_in(add_store, project_db):
         assert [r["id"] for r in cursor.fetchall()] == [domain["domain_id"]]
 
 
-def test_get_memory_lists_latest_modified_topics_first(add_store, project_db):
-    from memos.project_memory.judge import ModelHub
-    from memos.project_memory.service import ProjectMemoryService
-
-    view = RelationalProjectView(add_store)
-    seed_space(add_store, "space", "p", "A", "dev")
-    with add_store.transaction() as cursor:
-        cursor.execute("SELECT id FROM domains WHERE space_id = 'space'")
-        domain_id = cursor.fetchone()["id"]
-        # "busy" has the later conversation, but "quiet" was modified more recently.
-        for tid, hours_ago, chat_hours_ago in (("quiet", 1, 6), ("busy", 6, 1)):
-            cursor.execute(
-                """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                       topic_description, first_chat_time, last_chat_time,
-                                       update_time)
-                   VALUES (%s, 'space', %s, %s, '', '', now() - interval '7 hour',
-                           now() - %s * interval '1 hour', now() - %s * interval '1 hour')""",
-                (tid, domain_id, tid, chat_hours_ago, hours_ago),
-            )
-        cursor.execute(
-            """INSERT INTO project_entries (id, topic_id, space_id, entry_type, content,
-                                           chat_time, user_ids)
-               VALUES ('old', 'busy', 'space', 'decision', 'Older, one member',
-                       now() - interval '2 hour', '{a}'),
-                      ('wide', 'busy', 'space', 'decision', 'Agreed by two',
-                       now() - interval '3 hour', '{a,b}'),
-                      ('new', 'busy', 'space', 'decision', 'Newest, one member',
-                       now() - interval '1 hour', '{a}')"""
-        )
-    service = ProjectMemoryService(view, ModelHub(llm=None), project_db=project_db)
-    out = service.list_topics(SimpleNamespace(space_id="space", filter=None, size=None, page=1))
-    assert [t["id"] for t in out["topic_detail_list"]] == ["quiet", "busy"]
-    assert [d["id"] for d in out["topic_detail_list"][1]["decisions"]] == ["wide", "new", "old"]
-
-
 def test_domains_are_addressed_by_id(add_store, project_db):
     """Updates and deletes locate a domain by its ID; a rename keeps the ID and the Topic link."""
     from memos.project_memory.judge import ModelHub
@@ -283,7 +247,7 @@ def test_domains_are_addressed_by_id(add_store, project_db):
     )
     after = {d["domain_id"]: d["name"] for d in service.list_domains(a.space_id)}
     assert after[ids["development"]] == "engineering"
-    assert service.store.get_topic("topic").domain == "engineering"
+    assert project_db.get_topics_detail(["topic"], with_entries=False)[0].domain == "engineering"
 
     # A domain of another Space cannot be changed or removed through this one.
     other_id = service.list_domains(b.space_id)[0]["domain_id"]

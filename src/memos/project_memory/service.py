@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -42,17 +41,11 @@ from memos.project_dbs.item import DomainUpdate
 from . import decision as dec
 from . import experience as exp
 from . import topic as topic_mod
-from .add_limits import LIMITS, cut_at_sentence
 from .add_view import RelationalProjectView
-from .graph_store import ProjectStore, cosine, lexical_sim
 from .locks import InProcessLocks, conv_key, task_key, topic_key, topics_key
 from .segmenter import IDLE_MINUTES, idle_minutes_between, segment, split_turns
 from .types import (
-    EXP_VERIFIED,
     OP_ADD,
-    PROJECT_DECISION,
-    PROJECT_EXPERIENCE,
-    Decision,
     Domain,
     Episode,
     Fenced,
@@ -64,7 +57,6 @@ from .types import (
     as_list,
     new_uuid,
     now_iso,
-    time_key,
 )
 
 
@@ -72,6 +64,7 @@ if TYPE_CHECKING:
     from memos.project_dbs.base import BaseProjectDB
     from memos.project_dbs.item import Space as SpaceRow
 
+    from .graph_store import ProjectStore
     from .judge import ModelHub
 
 
@@ -79,10 +72,6 @@ logger = logging.getLogger(__name__)
 
 PROJECT_MEMORY_TASK_LABEL = "project_memory"  # re-exported for callers; source of truth is handler
 MAX_DOMAINS = 20
-DEFAULT_LIMIT = 9  # PRD search/memory 的默认条数
-MAX_LIMIT = 25  # PRD 的上限；超过按上限截断、不报错（校验在工程层）
-REL_MIN = 0.12  # 条目与 query 的最低相关度（二元组相似度；接真向量后在评测集上定）
-MAX_ENTRIES = 5
 MAX_CAS_RETRIES = 3
 MAX_TRACE_LINES = 80
 MAX_ORGANIZE_RETRIES = 3  # 一段整理失败最多重试几次，之后标 failed
@@ -927,281 +916,7 @@ class ProjectMemoryService:
         )
         r.log(f"  决策 add：{new.content}")
 
-    # ═════════════════════════════════ 读取 ══════════════════════════════════
-
-    def search(self, req: Any) -> list[dict[str, Any]]:
-        return self.search_result(req)["project_item_list"]
-
-    def search_result(self, req: Any) -> dict[str, Any]:
-        """Graph-backed project searches can provide only the topic lane."""
-        # 没显式传就用项目记忆自己的默认值：企业版请求模型里这个字段默认 10、上限 30，
-        # 是给个人记忆用的，不能直接拿来当主题条数
-        explicit = "memory_limit_number" in (getattr(req, "model_fields_set", None) or set())
-        given = getattr(req, "memory_limit_number", None) if explicit else None
-        limit = max(1, min(int(given or DEFAULT_LIMIT), MAX_LIMIT))
-        query = req.query
-        conv = getattr(req, "conversation_id", None) or getattr(req, "session_id", None)
-        scored = self._scored_topics(req, query, conv, limit)
-        return {
-            "project_item_list": [
-                self.topic_detail(t, query=query, relativity=min(1.0, s)) for s, t in scored[:limit]
-            ]
-        }
-
-    def check_search(self, req: Any) -> None:
-        """只做校验（Space 存在、领域已登记、组件参数合法），混合检索在核心链路里真正检索前调。"""
-        domains = as_list(getattr(req, "domains", None))
-        for space_id in as_list(req.space_ids):
-            space = self.get_space(space_id)
-            bad = [d for d in domains if d not in space.domain_names()]
-            if bad:
-                raise ValueError(f"领域未登记：{bad}（Space {space_id}）")
-
-    def _scored_topics(self, req: Any, query: str, conv: str | None, limit: int):
-        scored: list[tuple[float, Topic]] = []
-        domains = as_list(getattr(req, "domains", None))  # 字符串按单元素数组处理
-        for space_id in as_list(req.space_ids):
-            space = self.get_space(space_id)
-            bad = [d for d in domains if d not in space.domain_names()]
-            if bad:
-                raise ValueError(f"领域未登记：{bad}（Space {space_id}）")
-            for s, t in self.store.recall_topics(space_id, query, limit * 2, domains=domains):
-                if conv and any(src.get("conversation_id") == conv for src in t.sources):
-                    s += 0.1  # 来源会话包含当前会话的主题优先
-                scored.append((s, t))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return scored
-
-    # —— 组件（主题、决策、经验、进展各自平铺成一项）——
-    def _item(self, kind: str, t: Topic, base: dict[str, Any], rel: float | None) -> dict[str, Any]:
-        out = {
-            "item_type": kind,
-            **base,
-            "topic_id": t.id,
-            "space_id": t.space_id,
-            "domain": t.domain,
-            "topic_name": t.name,
-        }
-        if rel is not None:
-            out["relativity"] = round(rel, 4)
-        return out
-
-    @staticmethod
-    def _timeline_base(x: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "id": x.get("id", ""),
-            "content": x.get("content", ""),
-            "time": x.get("time", ""),
-            "user_ids": x.get("user_ids", []),
-        }
-
-    def get_by_id(self, memory_id: str) -> dict[str, Any] | None:
-        """主题 ID → `topic_detail_list`；决策、经验、进展条目的 ID → `project_item_list`（完整
-        字段）；都不是 → None（走核心原有逻辑）。"""
-        t = self.store.get_topic(memory_id)
-        if t is not None:
-            return {"topic_detail_list": [self.topic_detail(t)]}
-        idx = self.store.get_index(f"timeline:{memory_id}")
-        if idx:
-            t = self.store.get_topic(idx.get("topic_id", ""), idx.get("space_id"))
-            x = next((x for x in (t.timeline if t else []) if x.get("id") == memory_id), None)
-            if t is None or x is None:
-                return None
-            return {"project_item_list": [self._item("timeline", t, self._timeline_base(x), None)]}
-        node = self.store.find_node(memory_id)
-        if node is None:
-            return None
-        mt = node["metadata"].get("memory_type")
-        space_id = node["metadata"].get("user_name")
-        if mt == PROJECT_DECISION:
-            d = self.store.get_decision(memory_id, space_id)
-            t = self.store.get_topic(d.topic_id, space_id) if d else None
-            if d is None or t is None:
-                return None
-            return {
-                "project_item_list": [self._item("decision", t, self._decision_out(d, True), None)]
-            }
-        if mt == PROJECT_EXPERIENCE:
-            e = self.store.get_experience(memory_id, space_id)
-            if e is None or exp.lifecycle(e) == "archived":
-                return None
-            t = next(
-                (
-                    x
-                    for x in (self.store.get_topic(tid, space_id) for tid in reversed(e.topic_ids))
-                    if x is not None
-                ),
-                None,
-            )
-            base = self._experience_out(e, True)
-            if t is None:  # 关联的主题都删了：只返回经验本身
-                return {
-                    "project_item_list": [{"item_type": "experience", **base, "space_id": space_id}]
-                }
-            return {"project_item_list": [self._item("experience", t, base, None)]}
-        return None
-
-    def topic_detail(
-        self,
-        t: Topic,
-        query: str | None = None,
-        user_id: str = "",
-        relativity: float | None = None,
-    ) -> dict[str, Any]:
-        """query 为 None：完整返回（get/memory）；否则只带与 query 相关的条目、不带来源（search/memory）。"""
-        full = query is None
-        decisions = self.store.list_decisions(t.space_id, t.id)
-        experiences = [
-            e
-            for e in self.store.list_experiences(t.space_id)
-            if t.id in e.topic_ids and exp.lifecycle(e) != "archived"
-        ]  # 11/18 定：待验证的经验也对 Space 所有成员可见，不按调用者过滤
-        timeline = list(t.timeline)
-        if not full:
-            decisions = self._relevant(query, decisions, lambda d: d.index_text)
-            experiences = self._relevant(
-                query, experiences, lambda e: e.memory_text, weight=lambda e: e.confidence
-            )
-            timeline = self._relevant(query, timeline, lambda x: x.get("content", ""))
-        else:
-            # Topic-page order: open conflicts and wider agreement first, then the newest;
-            # verified experiences first, then by confidence; timeline stays chronological.
-            decisions.sort(key=lambda d: (not d.conflicts, -len(d.user_ids), _newest(d.time)))
-            experiences.sort(
-                key=lambda e: (e.exp_status != EXP_VERIFIED, -e.confidence, _newest(e.time))
-            )
-        out = {
-            "id": t.id,
-            "space_id": t.space_id,
-            "domain": t.domain,
-            "topic_name": t.name,
-            "topic_summary": t.summary,
-            "topic_description": t.description,
-            "decisions": [self._decision_out(d, full) for d in decisions],
-            "experiences": [self._experience_out(e, full) for e in experiences],
-            "timeline": [
-                {
-                    **({"id": x["id"]} if x.get("id") else {}),
-                    "content": x.get("content", ""),
-                    "time": x.get("time", ""),
-                    "user_ids": x.get("user_ids", []),
-                }
-                for x in sorted(timeline, key=lambda x: x.get("time", ""))
-            ],
-            "update_time": t.update_time,
-        }
-        if relativity is not None:
-            out["relativity"] = round(relativity, 4)
-        if full:
-            out["sources"] = t.sources
-            out["create_time"] = t.create_time
-        return out
-
-    def _relevant(
-        self, query: str, items: list, text: Callable, weight: Callable | None = None
-    ) -> list:
-        return [it for _, it in self._scored(query, items, text, weight)[:MAX_ENTRIES]]
-
-    def _scored(
-        self, query: str, items: list, text: Callable, weight: Callable | None = None
-    ) -> list[tuple[float, Any]]:
-        """条目与 query 的相关度（字面二元组与向量余弦取大，≥REL_MIN），由高到低。"""
-        scored = []
-        if not items:
-            return []
-        texts = [text(it) for it in items]
-        qv, vecs = None, None
-        if self.store.embedder is not None:
-            # 查询与条目一次批量算向量（逐条调向量模型，一次检索要调上百次）
-            try:
-                out = self.store.embedder([query, *texts])
-                qv, vecs = out[0], out[1:]
-            except Exception:
-                qv, vecs = None, None
-        for i, it in enumerate(items):
-            s = lexical_sim(query, texts[i])
-            if qv is not None and vecs is not None:
-                with contextlib.suppress(Exception):
-                    s = max(s, cosine(qv, vecs[i]))
-            if s >= REL_MIN:
-                scored.append((s * (weight(it) if weight else 1.0), it))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return scored
-
-    @staticmethod
-    def _decision_out(d: Decision, full: bool) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "id": d.id,
-            "content": d.content,
-            "time": d.time,
-            "user_ids": d.user_ids,
-            "user_labels": d.user_labels,
-        }
-        if full:
-            out["source"] = d.source.to_json()
-        if d.history:
-            out["history"] = [
-                {
-                    "content": h.content,
-                    "time": h.time,
-                    "user_ids": h.user_ids,
-                    "reason": h.reason,
-                    **(
-                        {"source": h.source.to_json(), "change_source": h.change_source.to_json()}
-                        if full
-                        else {}
-                    ),
-                }
-                for h in sorted(d.history, key=lambda h: time_key(h.time))
-            ]
-        if d.conflicts:
-            out["conflicts"] = [
-                {
-                    "content": c.content,
-                    "time": c.time,
-                    "user_ids": c.user_ids,
-                    **({"source": c.source.to_json()} if full else {}),
-                }
-                for c in d.conflicts
-            ]
-        return out
-
-    @staticmethod
-    def _experience_out(e, full: bool) -> dict[str, Any]:
-        out = {
-            "id": e.id,
-            "content": cut_at_sentence(e.memory_text, LIMITS.experience)[0],
-            "time": e.time,
-            "user_ids": e.author_ids,
-            "task_intent": e.task_intent,
-            "exp_status": e.exp_status,
-            "confidence": e.confidence,
-            "lifecycle": exp.lifecycle(e),
-        }
-        if full:
-            out["card"] = e.card()
-            out["version"] = e.version
-            out["sources"] = e.sources
-        return out
-
-    def list_topics(self, req: Any) -> dict[str, Any]:
-        space = self.get_space(req.space_id)
-        topics = self.store.list_topics(space.space_id)
-        topics = [t for t in topics if _match_filter(t, getattr(req, "filter", None) or {})]
-        size = getattr(req, "size", None) or getattr(req, "page_size", None)
-        page = getattr(req, "page", None) or 1
-        total = len(topics)
-        if size:
-            topics = topics[(page - 1) * size : page * size]
-        return {
-            "space_id": space.space_id,
-            "total": total,
-            "topic_detail_list": [self.topic_detail(t) for t in topics],
-        }
-
-    def get_topic(self, memory_id: str) -> dict[str, Any] | None:
-        t = self.store.get_topic(memory_id)
-        return self.topic_detail(t) if t else None
+    # ═════════════════════════════════ 删除 ══════════════════════════════════
 
     def delete(self, req: Any) -> dict[str, Any]:
         ids = list(getattr(req, "memory_ids", None) or [])
@@ -1242,43 +957,6 @@ class ProjectMemoryService:
                     n += len(mine.intersection(e.message_ids))
         task.open_episode_messages = n
         return task.to_api()
-
-    def get_message(
-        self, conversation_id: str, space_id: str | None = None, limit: int | None = None
-    ) -> list[dict[str, Any]]:
-        spaces = (
-            [space_id]
-            if space_id
-            else (self.store.get_index(f"conv:{conversation_id}") or {}).get("space_ids", [])
-        )
-        seen: set[str | tuple] = set()
-        out: list[dict[str, Any]] = []
-        for sid in spaces:
-            for m in self.store.list_messages(sid, conversation_id):
-                key = (
-                    m.id
-                    if isinstance(self.store, RelationalProjectView)
-                    else (m.role, m.chat_time, m.text, m.tool_args)
-                )
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append(
-                    {
-                        "message_id": m.id,
-                        "role": {"member": "user", "agent": "assistant"}.get(m.role, m.role),
-                        "content": m.text,
-                        "chat_time": m.chat_time,
-                        "role_id": m.user_id,
-                        "role_name": m.name,
-                        **(
-                            {"tool_name": m.tool_name, "tool_args": m.tool_args}
-                            if m.role == "tool"
-                            else {}
-                        ),
-                    }
-                )
-        return out[-limit:] if limit else out
 
 
 # ═════════════════════════════════ 消息解析 ══════════════════════════════════
@@ -1366,51 +1044,6 @@ def _text(content: Any) -> str:
     if isinstance(content, dict):
         return str(content.get("text", ""))
     return "" if content is None else str(content)
-
-
-_TIME_OPS = {
-    "gte": lambda a, b: a >= b,
-    "gt": lambda a, b: a > b,
-    "lte": lambda a, b: a <= b,
-    "lt": lambda a, b: a < b,
-    "eq": lambda a, b: a == b,
-}
-
-
-def _newest(value: Any) -> float:
-    """Sort key that puts later times first."""
-    return -time_key(value) if value else 0.0
-
-
-def _match_filter(t: Topic, flt: dict[str, Any]) -> bool:
-    """get/memory 的 filter：`related_id`（来源会话的成员或 Agent）、`create_time` / `update_time`
-    （`{"gte": "2026-11-01", "lt": ...}`；只给日期的按 `PROJECT_MEMORY_NAIVE_TZ` 当天 0 点）。"""
-    if not isinstance(flt, dict):
-        raise ValueError("filter 必须是对象")
-    related = flt.get("related_id")
-    if isinstance(related, dict):
-        related = related.get("contains") or related.get("eq")
-    if related is not None:
-        if not isinstance(related, str):
-            raise ValueError("filter.related_id 只接受单个字符串")
-        if related not in t.related_user_ids() and related not in t.related_agent_ids():
-            return False
-    for field_name in ("create_time", "update_time"):
-        cond = flt.get(field_name)
-        if cond is None:
-            continue
-        if not isinstance(cond, dict):
-            cond = {"eq": cond}
-        value = time_key(ensure_tz(getattr(t, field_name)))
-        for op, bound in cond.items():
-            if op not in _TIME_OPS:
-                raise ValueError(f"filter.{field_name} 不支持 {op}")
-            b = str(bound)
-            if len(b) == 10:  # 只给日期
-                b += "T00:00:00"
-            if not _TIME_OPS[op](value, time_key(ensure_tz(b))):
-                return False
-    return True
 
 
 def parse_messages(raw: list[Any], user_id: str) -> list[Msg]:

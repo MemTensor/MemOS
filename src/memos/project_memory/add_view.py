@@ -1,98 +1,26 @@
-"""Expose the existing project read and management operations over Add's authoritative tables.
+"""Clear and delete Topics over Add's authoritative tables, and answer legacy task status.
 
-Spaces and domains are not served here: ProjectMemoryService reads and writes them through
-memos.project_dbs (its project_db)."""
+Reads are served by the retrieval service; spaces and domains go through memos.project_dbs."""
 
 from __future__ import annotations
 
-import contextlib
-
 from typing import TYPE_CHECKING, Any
 
-from .add_entry_fields import (
-    experience_conversation_id,
-    experience_retired,
-    experience_status,
-    experience_user_id,
-)
-from .add_layout import load_topics
 from .add_store import json_value, record_event
-from .graph_store import cosine, lexical_sim
-from .types import (
-    PROJECT_DECISION,
-    PROJECT_EXPERIENCE,
-    Decision,
-    ExperienceCard,
-    Msg,
-    Topic,
-)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from .add_legacy import LegacyArchive
     from .add_store import PostgresAddStore
-
-
-def _topic(row: dict[str, Any]) -> Topic:
-    return Topic.from_node(
-        row["id"],
-        {
-            **row,
-            "topic_sources": row["sources"],
-            "create_time": row["create_time"].isoformat(),
-            "update_time": row["update_time"].isoformat(),
-        },
-    )
-
-
-def _decision(row: dict[str, Any], item: dict[str, Any]) -> Decision:
-    return Decision.from_node(
-        item["id"],
-        item.get("content", ""),
-        {"project": {**item, "space_id": row["space_id"], "topic_id": row["id"]}},
-    )
-
-
-def _experience(row: dict[str, Any], item: dict[str, Any]) -> ExperienceCard:
-    card = item.get("card") or {}
-    return ExperienceCard.from_node(
-        item["id"],
-        {
-            "user_name": row["space_id"],
-            "user_id": experience_user_id(item),
-            "session_id": experience_conversation_id(item),
-            "confidence": item.get("confidence", 0.5),
-            "version": item.get("version", 1),
-            "topic_ids": list(dict.fromkeys([*item.get("legacy_topic_ids", []), row["id"]])),
-            "anchors": card.get("anchors", []),
-            "info": {
-                **card,
-                "exp_status": experience_status(item),
-                "quality_score": item.get("quality_score"),
-                "signal": item.get("signal"),
-                "author_ids": item.get("user_ids") or [],
-                "time": item.get("time") or "",
-                "last_supported_at": item.get("last_supported_at") or "",
-                "use_count": item.get("use_count", 0),
-            },
-            "status": "archived" if experience_retired(item) else "activated",
-            "sources": item.get("sources") or [],
-            "history": item.get("history") or [],
-        },
-    )
 
 
 class RelationalProjectView:
     def __init__(
         self,
         store: PostgresAddStore,
-        embedder: Callable[[list[str]], list[list[float]]] | None = None,
         legacy: LegacyArchive | None = None,
     ) -> None:
         self.store = store
-        self.embedder = embedder
         self.legacy = legacy
 
     def _clear_topics(self, cursor: Any, space_id: str, now: Any) -> list[str]:
@@ -163,28 +91,6 @@ class RelationalProjectView:
                 raise LookupError("Space 不存在")
             return self._clear_topics(cursor, space_id, row["cleared_at"])
 
-    def _topic_by_id(self, topic_id: str, space_id: str | None = None) -> dict[str, Any] | None:
-        with self.store.transaction(readonly=True) as cursor:
-            rows = load_topics(
-                cursor,
-                "t.id = %s AND (%s::text IS NULL OR t.space_id = %s)",
-                (topic_id, space_id, space_id),
-            )
-            return rows[0] if rows else None
-
-    def get_topic(self, topic_id: str, space_id: str | None = None) -> Topic | None:
-        row = self._topic_by_id(topic_id, space_id)
-        return _topic(row) if row else None
-
-    def list_topics(self, space_id: str) -> list[Topic]:
-        return [_topic(row) for row in self.store.read_topics(space_id)]
-
-    def delete_topic(self, topic: Topic) -> None:
-        with self.store.transaction() as cursor:
-            cursor.execute(
-                "DELETE FROM topics WHERE space_id = %s AND id = %s", (topic.space_id, topic.id)
-            )
-
     def delete_topics_by_id(self, topic_ids: list[str]) -> list[str]:
         """Delete topics by ID in whichever space they are; entries cascade. Unknown IDs are
         ignored. Returns the deleted IDs."""
@@ -195,39 +101,6 @@ class RelationalProjectView:
                 "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id", (list(topic_ids),)
             )
             return sorted(row["id"] for row in cursor.fetchall())
-
-    def delete_index(self, key: str) -> None:
-        """Indexes are derived by the database and cleared with their authoritative rows."""
-
-    def _scoped_component(self, memory_id: str) -> dict[str, Any] | None:
-        with self.store.transaction(readonly=True) as cursor:
-            cursor.execute(
-                """SELECT i.entry_type AS kind, i.topic_id, i.space_id FROM project_entries i
-                   WHERE i.id = %s AND i.parent_decision_id IS NULL""",
-                (memory_id,),
-            )
-            return cursor.fetchone()
-
-    def get_index(self, key: str) -> dict[str, Any] | None:
-        kind, _, identifier = key.partition(":")
-        if kind == "timeline":
-            row = self._scoped_component(identifier)
-            if row and row["kind"] == "timeline":
-                return {"space_id": row["space_id"], "topic_id": row["topic_id"]}
-        if kind == "conv":
-            with self.store.transaction(readonly=True) as cursor:
-                cursor.execute(
-                    """SELECT DISTINCT space_id FROM add_jobs
-                       WHERE conversation_key = %s ORDER BY space_id""",
-                    (identifier,),
-                )
-                spaces = {row["space_id"] for row in cursor.fetchall()}
-            if self.legacy:
-                for space in (self.legacy.get_index(key) or {}).get("space_ids", []):
-                    if self._legacy_allowed(space):
-                        spaces.add(space)
-            return {"space_ids": sorted(spaces)}
-        return None
 
     def _legacy_allowed(self, space_id: str) -> bool:
         row = self.store.read_space(space_id)
@@ -245,130 +118,3 @@ class RelationalProjectView:
             )
             visible = {row["id"] for row in cursor.fetchall()}
         return self.legacy.task_status(task_id, user_id, self._legacy_allowed, visible)
-
-    def find_node(self, memory_id: str) -> dict[str, Any] | None:
-        """Adapt the component projection to the existing by-ID result dispatcher."""
-        row = self._scoped_component(memory_id)
-        if row and row["kind"] in ("experience", "decision"):
-            return {
-                "id": memory_id,
-                "metadata": {
-                    "user_name": row["space_id"],
-                    "memory_type": PROJECT_DECISION
-                    if row["kind"] == "decision"
-                    else PROJECT_EXPERIENCE,
-                },
-            }
-        if self.legacy:
-            node = self.legacy.find_node(memory_id)
-            if node and self._legacy_allowed(node["metadata"].get("user_name", "")):
-                return node
-        return None
-
-    def list_decisions(self, space_id: str, topic_id: str | None = None) -> list[Decision]:
-        rows = self.store.read_topics(space_id, topic_ids=[topic_id] if topic_id else None)
-        return [_decision(row, item) for row in rows for item in row["decisions"]]
-
-    def get_decision(self, decision_id: str, space_id: str) -> Decision | None:
-        row = self._scoped_component(decision_id)
-        if row and row["space_id"] == space_id and row["kind"] == "decision":
-            return next(
-                (
-                    item
-                    for item in self.list_decisions(space_id, row["topic_id"])
-                    if item.id == decision_id
-                ),
-                None,
-            )
-        return None
-
-    def list_experiences(
-        self, space_id: str, include_archived: bool = False
-    ) -> list[ExperienceCard]:
-        rows = self.store.read_topics(space_id)
-        return [
-            _experience(row, item)
-            for row in rows
-            for item in row["experiences"]
-            if include_archived or not experience_retired(item)
-        ]
-
-    def get_experience(self, experience_id: str, space_id: str) -> ExperienceCard | None:
-        row = self._scoped_component(experience_id)
-        if row and row["space_id"] == space_id and row["kind"] == "experience":
-            topics = self.store.read_topics(space_id, topic_ids=[row["topic_id"]])
-            return next(
-                (
-                    _experience(topic, item)
-                    for topic in topics
-                    for item in topic["experiences"]
-                    if item["id"] == experience_id
-                ),
-                None,
-            )
-        if self.legacy and self._legacy_allowed(space_id):
-            return self.legacy.get_experience(experience_id, space_id)
-        return None
-
-    def recall_topics(
-        self, space_id: str, text: str, top_k: int, domains: list[str] | None = None
-    ) -> list[tuple[float, Topic]]:
-        rows = self.store.read_topics(space_id, domains or None)
-        embedding = None
-        if self.embedder and rows:
-            with contextlib.suppress(Exception):
-                embedding = self.embedder([text])[0]
-        ranked = []
-        for row in rows:
-            topic = _topic(row)
-            score = lexical_sim(text, topic.index_text)
-            if embedding and row["embedding"]:
-                vector = [float(part) for part in row["embedding"].strip("[]").split(",")]
-                if len(vector) == len(embedding):
-                    score = max(score, cosine(vector, embedding))
-            ranked.append((score, topic))
-        return sorted(ranked, key=lambda entry: (-entry[0], entry[1].id))[:top_k]
-
-    def list_messages(self, space_id: str, conversation_id: str) -> list[Msg]:
-        with self.store.transaction(readonly=True) as cursor:
-            # The conversation's messages that some Episode of this Space covers.
-            cursor.execute(
-                """SELECT m.* FROM messages m
-                   WHERE m.conversation_key = %s AND EXISTS (
-                       SELECT 1 FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
-                       WHERE e.space_id = %s AND e.conversation_key = m.conversation_key
-                         AND j.project_id = m.project_id
-                         AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end)
-                   ORDER BY m.msg_seq""",
-                (conversation_id, space_id),
-            )
-            rows = cursor.fetchall()
-        calls = {call["id"]: call["function"] for row in rows for call in row["tool_calls"] or []}
-        messages = []
-        for row in rows:
-            tool = calls.get(row["tool_call_id"], {})
-            messages.append(
-                Msg(
-                    id=row["message_id"],
-                    role={"user": "member", "assistant": "agent"}.get(row["role"], row["role"]),
-                    text=row["content"],
-                    chat_time=row["chat_time"].isoformat(),
-                    user_id=row["role_id"] or "",
-                    name=row["role_name"] or "",
-                    tool_name=tool.get("name", ""),
-                    tool_args=tool.get("arguments", ""),
-                    tool_call_id=row["tool_call_id"] or "",
-                    notes=row["experience_notes"] or [],
-                    seq=row["msg_seq"],
-                    node_id=row["message_id"],
-                )
-            )
-        if self.legacy and self._legacy_allowed(space_id):
-            ids = {item.id for item in messages}
-            messages.extend(
-                item
-                for item in self.legacy.list_messages(space_id, conversation_id)
-                if item.id not in ids
-            )
-            messages.sort(key=lambda item: (item.chat_time, item.seq))
-        return messages
