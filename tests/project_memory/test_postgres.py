@@ -303,11 +303,13 @@ def test_timeout_in_personal_recall_keeps_project_results(client):
 def test_lifespan_reuses_the_shared_database(service, monkeypatch):
     from memos.api.handlers.project_retrieval import project_retrieval_lifespan
 
-    monkeypatch.setenv("PROJECT_MEMORY_POSTGRES_SCHEMA", service.store.schema)
+    monkeypatch.delenv("PROJECT_MEMORY_POSTGRES_SCHEMA", raising=False)
+    project_db = SimpleNamespace(pool=service.store.pool, schema=service.store.schema)
     app = FastAPI()
-    with project_retrieval_lifespan(app, {"project_db": SimpleNamespace(pool=service.store.pool)}):
-        assert app.state.project_retrieval.store.pool is service.store.pool
-        assert app.state.project_retrieval.store.schema == service.store.schema
+    with project_retrieval_lifespan(app, {"project_db": project_db}):
+        store = app.state.project_retrieval.store
+        assert store.pool is service.store.pool and store.db is project_db
+        assert store.schema == service.store.schema  # from project_db, not the environment
 
 
 def test_same_messages_shared_to_two_spaces_only_score_once(client, service):
