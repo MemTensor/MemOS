@@ -1,14 +1,19 @@
 """Abstract storage interface for project memory.
 
 Ownership is checked by the outer layer (Playground): storage reads and writes by space_id,
-topic id or entry id directly; only the space-level methods create_space, list_spaces and
-assert_spaces take project_id.
+topic id or entry id directly; only create_space takes project_id.
+
+Times: a topic carries conversation times (first_chat_time / last_chat_time, the chat_time of
+its messages, given by the organizer) and modification times (create_time / update_time,
+written by storage from the database clock on every write to the topic row). Entries carry
+chat_time plus their own create_time / update_time.
 
 Filter parameters mean the same everywhere:
   filters  list[TopicFilter]; groups are ORed, conditions inside a group ANDed; None or []
-           means no filter. Only create_time and update_time exist this phase.
+           means no filter. Only create_time and update_time exist this phase, and they
+           compare modification times.
   domains  domain names; None means no filter.
-messages, episodes and add_jobs are read and written by the Add plugin's storage, not here.
+messages, episodes and add_jobs are written by the Add plugin's storage, not here.
 """
 
 from abc import ABC, abstractmethod
@@ -47,15 +52,10 @@ class BaseProjectDB(ABC):
         """Create the space and its initial domains in one transaction."""
 
     @abstractmethod
-    def list_spaces(self, project_id: str, space_ids: list[str] | None = None) -> list[Space]:
-        """All spaces of the project when space_ids is None, else only the given ones ([] gives []).
-        SpaceNotFoundError if any given space is missing or foreign. Newest first."""
-
-    @abstractmethod
-    def assert_spaces(
-        self, project_id: str, space_ids: list[str], domains: list[str] | None = None
-    ) -> list[Space]:
-        """Check existence, ownership and domain registration; get/space uses the result directly."""
+    def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
+        """Check that every space exists (SpaceNotFoundError) and has every given domain
+        registered (DomainNotFoundError). Returns the spaces in the given order, duplicates
+        dropped, [] for []. Ownership is the caller's check: each Space carries project_id."""
 
     @abstractmethod
     def update_space(
@@ -101,12 +101,11 @@ class BaseProjectDB(ABC):
         size: int = 10,
         preview_size: int = 5,
     ) -> Page[Topic]:
-        """get/memory by space_id. Topics by importance (extra.rank_time, see ranking.py)
-        newest first, then update_time newest first, then id. Each topic carries at most
-        preview_size ACTIVE entries per type, without history/conflicts: decisions with open
-        conflicts first, then more user_ids, then newest chat_time; experiences verified
-        first, then higher confidence, then newest chat_time; timeline the newest
-        preview_size, returned oldest first."""
+        """get/memory by space_id. Topics by update_time (modification) newest first, then
+        id. Each topic carries at most preview_size ACTIVE entries per type, without
+        history/conflicts: the entries of the type with the newest entry update_time (then
+        id). Decisions and experiences are returned in that order; timeline entries are
+        returned oldest chat_time first."""
 
     @abstractmethod
     def list_entries(
@@ -117,10 +116,9 @@ class BaseProjectDB(ABC):
         page: int = 1,
         size: int = 10,
     ) -> Page[AnyEntry]:
-        """get/memory by topic_id. ACTIVE entries of one type in the list_topics preview
-        order (timeline oldest first), paginated; decisions carry their full history and
-        conflicts. Filter ranges (create_time and update_time alike) compare the entry
-        chat_time."""
+        """get/memory by topic_id. ACTIVE entries of one type by entry update_time newest
+        first, then id (timeline too), paginated; decisions carry their full history and
+        conflicts. Filter ranges compare the entry create_time / update_time."""
 
     @abstractmethod
     def get_topics_detail(self, topic_ids: list[str], with_entries: bool = True) -> list[Topic]:
@@ -136,7 +134,10 @@ class BaseProjectDB(ABC):
     # ---------- topic writes ----------
     @abstractmethod
     def apply_changes(self, change_set: TopicChangeSet) -> list[TopicChangeResult]:
-        """Write creates and updates in one transaction; any failure rolls back the batch:
+        """Write creates and updates in one transaction; any failure rolls back the batch.
+        first_chat_time / last_chat_time come from the change set (an update moves
+        last_chat_time only when given); create_time / update_time are the database clock
+        (a create sets both, an update sets update_time). Errors:
         SpaceNotFoundError, SpaceClearedError (accept_time <= clear_time), VersionConflictError,
         DomainNotFoundError (unregistered domain), TopicNotFoundError (unknown topic),
         EntryNotFoundError (upserted entry or child id not found).
@@ -156,14 +157,14 @@ class BaseProjectDB(ABC):
     ) -> Decision:
         """update/memory. Replace content and embedding (None clears it), delete the
         CONFLICT child rows and bump the entry version, in one transaction; the topic
-        version is unchanged. UpdateConflictError if update_time differs (exact, microsecond
-        precision) or the id is not an ACTIVE decision. expected_update_time must be
-        timezone-aware."""
+        version and modification times are unchanged. UpdateConflictError if update_time
+        differs (exact, microsecond precision) or the id is not an ACTIVE decision.
+        expected_update_time must be timezone-aware."""
 
     @abstractmethod
-    def delete_topics(self, topic_ids: list[str]) -> int:
+    def delete_topics(self, topic_ids: list[str]) -> None:
         """Entries cascade with topics; Episodes filed under them get topic_id NULL.
-        Returns the number of deleted topics."""
+        Unknown ids are ignored."""
 
     @abstractmethod
     def clear_space(self, space_id: str) -> int:
@@ -202,11 +203,20 @@ class BaseProjectDB(ABC):
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
     ) -> list[EntryHit]:
-        """Recall entries across the spaces, not limited to recalled topics. Decision child
-        rows count for their decision (best score kept); retired experiences are skipped.
-        Returns the entries of the top_k best topics, at most per_topic each, best first.
-        filters apply to the topic times."""
+        """Recall entries; decision child rows count for their decision (best score kept);
+        retired experiences are skipped. filters apply to the topic modification times.
+
+        topic_ids None: across the spaces, not limited to recalled topics; score is
+        1 - cosine distance; returns the entries of the top_k best topics, at most per_topic
+        each, best first.
+        topic_ids given ([] gives []): only inside those topics (still within space_ids,
+        domains and filters); top_k is not used. This is the entry stage of retrieval: per
+        topic the per_topic best entries (score, then entry id), all of them ordered by
+        score (raw: 1 - cosine distance, no threshold), then entry id, then space id. Ties
+        on score are not ordered by the current conversation; callers that need it re-sort
+        stably."""
 
     @abstractmethod
     def search_entries_by_fulltext(
@@ -217,8 +227,10 @@ class BaseProjectDB(ABC):
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
     ) -> list[EntryHit]:
-        """Same as search_entries_by_embedding, matching any query term by full-text rank."""
+        """Same as search_entries_by_embedding, matching any query term. Scores: ts_rank
+        without topic_ids; ts_rank_cd with topic_ids (as the retrieval entry stage)."""
 
     # ---------- lifecycle ----------
     def close(self) -> None:  # noqa: B027 - optional hook

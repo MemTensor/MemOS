@@ -1,4 +1,4 @@
-"""Write side of the PostgreSQL backend: the transactional change-set writer and rank refresh.
+"""Write side of the PostgreSQL backend: the transactional change-set writer.
 
 write_change_set runs inside the caller's transaction, so Add can commit topics together with
 its own tables; PostgresProjectDB.apply_changes opens a transaction and calls it.
@@ -9,7 +9,7 @@ import uuid
 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
@@ -34,7 +34,6 @@ from memos.project_dbs.item import (
     TopicUpdate,
 )
 from memos.project_dbs.postgres_rows import SCHEMA, qualify
-from memos.project_dbs.ranking import RankSignals, rank_time
 
 
 EXPERIENCE_SEPARATOR = "｜"
@@ -285,9 +284,9 @@ def _create_topic(
         qualify(
             f"""INSERT INTO {SCHEMA}.topics (id, space_id, domain_id, topic_name, topic_summary,
                 topic_description, sources, conversation_ids, embedding, anchors, anchor_keys,
-                create_time, update_time, commit_time)
+                first_chat_time, last_chat_time, create_time, update_time, commit_time)
             VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::vector, %s::jsonb,
-                    %s::text[], %s, %s, %s)""",
+                    %s::text[], %s, %s, %s, %s, %s)""",
             schema,
         ),
         (
@@ -302,8 +301,10 @@ def _create_topic(
             item.embedding,
             json.dumps([a.model_dump(mode="json") for a in item.anchors]),
             anchor_keys(item.anchors),
-            item.create_time,
-            item.update_time,
+            item.first_chat_time,
+            item.last_chat_time,
+            stamp,
+            stamp,
             stamp,
         ),
     )
@@ -334,7 +335,8 @@ def _update_topic(
                 anchor_keys = COALESCE(%s::text[], anchor_keys),
                 sources = %s::jsonb,
                 conversation_ids = %s::text[],
-                update_time = COALESCE(%s, update_time),
+                last_chat_time = COALESCE(%s, last_chat_time),
+                update_time = %s,
                 commit_time = %s,
                 version = version + 1
             WHERE id = %s AND space_id = %s AND version = %s""",
@@ -350,7 +352,8 @@ def _update_topic(
             None if anchors is None else anchor_keys(anchors),
             json.dumps(sources),
             conversation_ids(sources),
-            item.update_time,
+            item.last_chat_time,
+            stamp,
             stamp,
             item.topic_id,
             space_id,
@@ -383,8 +386,11 @@ def write_change_set(
 ) -> list[TopicChangeResult]:
     """Write one change set inside the caller's transaction; raising leaves the rollback to
     the caller. Locks the space row (FOR KEY SHARE: waits for clear_space, not for domain
-    writers) and the updated topics in id order. `now` stamps commit_time and entry
-    create/update_time; default clock_timestamp() after the locks. Results list creates (ADD)
+    writers) and the updated topics in id order. `now` stamps the server-written times:
+    commit_time, the topic create_time (creates) / update_time (creates and updates) and the
+    entry create/update_time; default clock_timestamp() after the locks. first_chat_time /
+    last_chat_time come from the change set (TopicUpdate.last_chat_time moves last_chat_time
+    only when given). Results list creates (ADD)
     then updates (UPDATE). Errors: SpaceNotFoundError, SpaceClearedError, DomainNotFoundError,
     TopicNotFoundError, VersionConflictError, EntryNotFoundError. `schema` replaces project_memory
     for callers that install the tables elsewhere (Add's configurable schema)."""
@@ -439,51 +445,4 @@ def write_change_set(
                 cur, space_id, domain_id, item, current_sources[item.topic_id], now, schema
             )
             results.append(TopicChangeResult(topic_id=item.topic_id, operation="UPDATE"))
-        refresh_topic_ranks(cur, [r.topic_id for r in results], schema)
     return results
-
-
-# ---------- ranking ----------
-_RANK_SIGNALS = f"""
-SELECT t.id, t.update_time,
-    (SELECT count(*) FROM {SCHEMA}.project_entries e
-        WHERE e.topic_id = t.id AND e.status = 2),
-    (SELECT count(*) FROM {SCHEMA}.project_entries e
-        WHERE e.topic_id = t.id AND e.entry_type = 'decision' AND e.status = 0),
-    (SELECT count(*) FROM {SCHEMA}.project_entries e
-        WHERE e.topic_id = t.id AND e.entry_type = 'experience' AND e.status = 0
-          AND e.extra->>'exp_status' = 'verified'),
-    (SELECT count(DISTINCT m.u) FROM (
-        SELECT unnest(e.user_ids) AS u FROM {SCHEMA}.project_entries e
-            WHERE e.topic_id = t.id AND e.status = 0
-        UNION ALL
-        SELECT jsonb_array_elements_text(CASE jsonb_typeof(s->'user_id')
-                WHEN 'array' THEN s->'user_id'
-                WHEN 'string' THEN jsonb_build_array(s->'user_id')
-                ELSE '[]'::jsonb END)
-            FROM jsonb_array_elements(t.sources) s) m
-        WHERE m.u <> ''),
-    cardinality(t.conversation_ids)
-FROM {SCHEMA}.topics t WHERE t.id = ANY(%s)"""
-
-
-def refresh_topic_ranks(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> None:
-    """Recompute topics.extra.rank_time / extra.rank (see ranking.py) for the given topics."""
-    if not topic_ids:
-        return
-    from psycopg2.extras import execute_values
-
-    with tuple_cursor(cursor) as cur:
-        cur.execute(qualify(_RANK_SIGNALS, schema), (list(set(topic_ids)),))
-        values = []
-        for topic_id, update_time, *counts in cur.fetchall():
-            key, bonus = rank_time(update_time, RankSignals(*counts))
-            values.append((topic_id, key.astimezone(timezone.utc).isoformat(), json.dumps(bonus)))
-        execute_values(
-            cur,
-            f"""UPDATE {schema}.topics t
-                SET extra = t.extra || jsonb_build_object('rank_time', v.rank_time,
-                                                          'rank', v.rank::jsonb)
-                FROM (VALUES %s) AS v(id, rank_time, rank) WHERE t.id = v.id""",
-            values,
-        )

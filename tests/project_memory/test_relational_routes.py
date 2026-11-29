@@ -93,7 +93,7 @@ def add_topic(http, topic_id, space_id, domain_name):
     with http.store.transaction() as cursor:
         cursor.execute(
             """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                   topic_description, create_time, update_time)
+                                   topic_description, first_chat_time, last_chat_time)
                SELECT %s, %s, id, 'T', '', '', now(), now() FROM domains
                WHERE space_id = %s AND domain = %s""",
             (topic_id, space_id, space_id, domain_name),

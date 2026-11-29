@@ -157,7 +157,7 @@ def postgres_config(embedding_dimension: int | None = None) -> dict[str, Any]:
         "user": pick("USER", "USER", "POSTGRES_USER", "postgres"),
         "password": pick("PASSWORD", "PASSWORD", "POSTGRES_PASSWORD", ""),
         "db_name": pick("NAME", "DB", "POSTGRES_DB", "postgres"),
-        # The shared storage layer uses the fixed schema project_memory.
+        # The shared storage layer (memos.project_dbs, schema_name) reads the same variable.
         "schema_name": os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA", "project_memory"),
         "dsn": os.getenv("PROJECT_MEMORY_POSTGRES_DSN") or None,
         "max_connections": int(

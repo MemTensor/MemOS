@@ -49,13 +49,19 @@ def world(pg_db):
                         topic_name=name,
                         topic_summary="s",
                         topic_description="d",
-                        create_time=updated,
-                        update_time=updated,
+                        first_chat_time=NOW,
+                        last_chat_time=NOW,
                         entries=entries,
                     )
                 ],
             )
         )
+        if updated != NOW:  # filters compare the topic modification time
+            with pg_db._tx() as cur:
+                cur.execute(
+                    "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
+                    (updated, result.topic_id),
+                )
         return result.topic_id
 
     def decision(content, embedding, **kw):
@@ -173,3 +179,138 @@ def test_fulltext_matches_any_term_and_folds_children(pg_db, world):
     assert all(h.score > 0 for h in hits)
     assert pg_db.search_entries_by_fulltext([space_id], "   ") == []
     assert pg_db.search_entries_by_fulltext([space_id], "nothing") == []
+
+
+# ---------- topic_ids: the second stage of RetrievalStore._topics ----------
+@pytest.fixture
+def tied(pg_db):
+    """Three topics whose entries tie on score, with child rows, a retired experience and a
+    source conversation each."""
+    from memos.project_dbs.item import Source
+
+    space = pg_db.create_space("search-tied", "s", domains=[Domain(domain="dev")])
+
+    def decision(content, embedding, **kw):
+        return Decision(content=content, chat_time=NOW, user_ids=[], embedding=embedding, **kw)
+
+    topics = []
+    for i in range(3):
+        entries = [
+            decision(
+                f"plan {i}",
+                vec(0.0, 1.0),
+                history=[
+                    DecisionCard(
+                        content="rollback rollback", chat_time=NOW, user_ids=[], embedding=Q
+                    )
+                ],  # fmt: skip
+                conflicts=[
+                    ConflictCard(
+                        content="rollback drill",
+                        chat_time=NOW,
+                        user_ids=[],
+                        embedding=vec(0.6, 0.8),
+                    )
+                ],  # fmt: skip
+            ),
+            decision("rollback", Q),
+            decision("rollback", Q),
+            Timeline(content="rollback drill", chat_time=NOW, user_ids=[], embedding=vec(0.6, 0.8)),
+            Experience(content="", chat_time=NOW, user_ids=[], extra={"card": CARD}, embedding=Q),
+        ]
+        (result,) = pg_db.apply_changes(
+            TopicChangeSet(
+                space_id=space.id,
+                accept_time=NOW,
+                creates=[
+                    TopicCreate(domain="dev", topic_name=f"t{i}", topic_summary="s",
+                                topic_description="d", first_chat_time=NOW, last_chat_time=NOW,
+                                sources=[Source(conversation_id=f"c{i}")], entries=entries)
+                ],
+            )
+        )  # fmt: skip
+        topics.append(result.topic_id)
+    with pg_db._tx() as cur:  # retire the experience of the first topic
+        cur.execute(
+            """UPDATE project_memory.project_entries SET status = 1
+               WHERE topic_id = %s AND entry_type = 'experience'""",
+            (topics[0],),
+        )
+    yield {"space": space, "topics": topics}
+    pg_db.delete_space(space.id)
+
+
+def _store_rows(pg_db, topic_ids, per_topic, query="", vector=None, session=None):
+    """The entry query of RetrievalStore._topics (second stage), as the store runs it."""
+    import json
+
+    from memos.project_memory.store import TOPICS, RetrievalStore, _ranked
+
+    cols = """COALESCE(x.parent_decision_id,x.id) AS id,t.space_id,t.id AS topic_id,
+              t.conversation_ids,x.entry_type AS kind"""
+    params = {
+        "tenant": None,
+        "spaces": None,
+        "domains": [],
+        "k": per_topic,
+        "query": query,
+        "session": session,
+        "config": "project_memory.zh",
+        "vector": None if vector is None else json.dumps(vector),
+        "ids": topic_ids,
+    }
+    with RetrievalStore(pg_db.pool).cursor() as cur:
+        rows = _ranked(
+            cur,
+            cols,
+            TOPICS + " JOIN project_entries x ON x.topic_id=t.id",
+            "t.id=ANY(%(ids)s) AND (x.status=0 OR x.parent_decision_id IS NOT NULL)",
+            params,
+            "x",
+            semantic=vector is not None,
+            per_topic=True,
+        )
+    return [(r["topic_id"], r["id"], r["measure"]) for r in rows]
+
+
+@pytest.mark.parametrize("per_topic", [1, 2, 10])
+def test_topic_ids_reproduce_the_retrieval_store_entry_query(pg_db, tied, per_topic):
+    space_id = tied["space"].id
+    ids = [tied["topics"][2], tied["topics"][0], "topic_missing"]
+    expected = _store_rows(pg_db, ids, per_topic, query="rollback drill")
+    hits = pg_db.search_entries_by_fulltext(
+        [space_id], "rollback drill", topic_ids=ids, per_topic=per_topic
+    )
+    assert expected and [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
+    expected = [(t, i, 1 - m) for t, i, m in _store_rows(pg_db, ids, per_topic, vector=Q)]
+    hits = pg_db.search_entries_by_embedding([space_id], Q, topic_ids=ids, per_topic=per_topic)
+    assert expected and [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
+    # child rows fold into their decision; the retired experience stays out
+    first = [h.entry.entry_type for h in hits if h.entry.topic_id == tied["topics"][0]]
+    assert "experience" not in first
+    assert all(h.entry.status == EntryStatus.ACTIVE for h in hits)
+
+
+def test_topic_ids_stay_inside_the_scope_and_the_given_topics(pg_db, tied, world):
+    space_id = tied["space"].id
+    hits = pg_db.search_entries_by_embedding([space_id], Q, topic_ids=[tied["topics"][1]])
+    assert {h.entry.topic_id for h in hits} == {tied["topics"][1]}
+    # topics of another space are not recalled through topic_ids
+    assert pg_db.search_entries_by_embedding([space_id], Q, topic_ids=[world["a"]]) == []
+    assert pg_db.search_entries_by_fulltext([space_id], "rollback", topic_ids=[]) == []
+    assert pg_db.search_entries_by_fulltext([space_id], "rollback", topic_ids=["x"]) == []
+    # top_k does not cap the given topics
+    many = pg_db.search_entries_by_embedding([space_id], Q, top_k=1, topic_ids=tied["topics"])
+    assert {h.entry.topic_id for h in many} == set(tied["topics"])
+
+
+def test_session_order_is_a_stable_resort_of_the_result(pg_db, tied):
+    """The store also orders ties by "topic is in the current conversation"; callers get
+    that order by a stable sort of the hits on (score, current conversation)."""
+    ids = tied["topics"]
+    expected = _store_rows(pg_db, ids, 10, query="rollback", session="c1")
+    hits = pg_db.search_entries_by_fulltext([tied["space"].id], "rollback", topic_ids=ids,
+                                            per_topic=10)  # fmt: skip
+    current = {ids[1]}
+    hits = sorted(hits, key=lambda h: (-h.score, h.entry.topic_id not in current))
+    assert [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected

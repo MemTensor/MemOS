@@ -40,7 +40,7 @@ def service():
           VALUES ('A','tenant','A'),('B','tenant','B'),('C','other','C'),('empty','tenant','Empty');
           INSERT INTO domains(id,space_id,domain) VALUES ('dev','A','开发'),('ops','A','运维'),('b','B','开发');
           INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
-                             sources,conversation_ids,create_time,update_time)
+                             sources,conversation_ids,first_chat_time,last_chat_time)
           VALUES ('topic-db','A','dev','release','build summary','release notes',
             '[{"user_id":["author"],"conversation_id":"builder"}]','{builder}',now(),now());
           UPDATE topics SET embedding='[0,1,0]';
@@ -325,7 +325,7 @@ def test_three_channel_search_latency(client, service):
         # The request's SQL timeout does not apply to building the benchmark fixture.
         cur.execute("SET LOCAL statement_timeout=0")
         cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
-                          create_time,update_time,embedding)
+                          first_chat_time,last_chat_time,embedding)
                        SELECT 'bench-'||n, 'A','dev','bench-'||n,'bench','',now(),now(),
                               ARRAY[0,1,n/10000.0]::vector
                        FROM generate_series(1,10000) n""")
@@ -395,7 +395,7 @@ def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
     service.embed = None
     with service.store.cursor() as cur:
         cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
-                          conversation_ids,create_time,update_time)
+                          conversation_ids,first_chat_time,last_chat_time)
                        SELECT 't-'||n,'A','dev','repair','', '',
                               CASE WHEN n=29 THEN '{builder}'::text[] ELSE '{}'::text[] END,
                               now(), now() FROM generate_series(1,29) n""")
@@ -485,10 +485,10 @@ def test_invalid_listing_does_not_fall_through_to_personal_memory(client, params
 def test_listing_sorts_by_update_time_and_filters_by_topic_times(client, service):
     with service.store.cursor() as cur:
         cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
-                          create_time,update_time)
-                       VALUES ('t-old','A','dev','old','','','2026-01-01T00:00:00+08:00','2026-01-05T00:00:00+08:00'),
-                              ('t-new','A','ops','new','','','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00'),
-                              ('t-b','B','b','other space','','','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00')""")
+                          first_chat_time,last_chat_time,create_time,update_time)
+                       VALUES ('t-old','A','dev','old','','','2026-01-01T00:00:00+08:00','2026-01-05T00:00:00+08:00','2026-01-01T00:00:00+08:00','2026-01-05T00:00:00+08:00'),
+                              ('t-new','A','ops','new','','','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00'),
+                              ('t-b','B','b','other space','','','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00')""")
 
     def ids(**body):
         response = client.post("/product/get_memory", json={"space_id": "A", **body})

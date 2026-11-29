@@ -42,7 +42,7 @@ def _experience_order(item: dict) -> tuple:
 
 def topic_snapshot(row: dict) -> Topic:
     """The public Topic view of one committed Topic (an add_layout Topic dict); entries are
-    in Topic-page order and `rank_time` is the storage ranking key."""
+    in Topic-page order. create_time / update_time are the storage modification times."""
     from .add_index import topic_item_content
 
     decisions = [
@@ -91,7 +91,6 @@ def topic_snapshot(row: dict) -> Topic:
             "topic_description": row["topic_description"] or "",
             "create_time": _iso(row["create_time"]),
             "update_time": _iso(row["update_time"]),
-            "rank_time": row.get("rank_time"),
             "sources": row["sources"] or [],
             "decisions": decisions,
             "experiences": experiences,

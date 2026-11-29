@@ -9,7 +9,9 @@ migrate_legacy_layout runs in the caller's transaction (install_schema, under th
   is left to Add).
 * topics: sources normalised to the Source shape (user_id list, agent_id string; an agent
   list keeps its first item and the full list under agent_ids); conversation_ids derived;
-  commit_time from extra.committed_at, else update_time; chat-time defaults dropped.
+  commit_time from extra.committed_at, else update_time; first_chat_time / last_chat_time
+  added and filled from the old chat-time columns create_time / update_time, which keep
+  their values and get the server-time default of the current layout.
 * project_entries: time -> chat_time; history / conflicts JSON exploded into ARCHIVED /
   CONFLICT child rows (new ids; content, time, user_ids in columns, the rest in extra);
   a decision's extra.source becomes extra.sources; experience extras normalised to
@@ -20,7 +22,7 @@ migrate_legacy_layout runs in the caller's transaction (install_schema, under th
   ranges of their turns, filed under moved_to_topic_id or result.topic_ids[0]. Episodes
   without messages, or overlapping an earlier one of the same conversation, stay only in the
   backup. Foreign keys of other tables (Add's add_episode_events) are re-pointed NOT VALID.
-* Topic rank keys are computed; old ids keep their values.
+Old ids keep their values.
 """
 
 import json
@@ -33,7 +35,7 @@ from memos.log import get_logger
 from memos.project_dbs.exceptions import ProjectDBError
 from memos.project_dbs.item import ExperienceExtra, ExperienceSource
 from memos.project_dbs.postgres_rows import SCHEMA
-from memos.project_dbs.postgres_writer import refresh_topic_ranks, tuple_cursor
+from memos.project_dbs.postgres_writer import tuple_cursor
 
 
 logger = get_logger(__name__)
@@ -84,8 +86,6 @@ def migrate_legacy_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> dict[s
         if {"episodes", "episode_turns"} <= renamed and "messages" in renamed:
             counts["episodes"] = _migrate_episodes(cur, schema)
         _repoint_foreign_keys(cur, schema, renamed)
-        cur.execute(f"SELECT id FROM {schema}.topics")
-        refresh_topic_ranks(cur, [row[0] for row in cur.fetchall()], schema=schema)
     logger.info(f"Migrated legacy project memory layout in {schema}: {counts}")
     return counts
 
@@ -155,8 +155,19 @@ def _migrate_topics(cur: Any, schema: str) -> None:
         f"""ALTER TABLE {schema}.topics
             ADD COLUMN IF NOT EXISTS conversation_ids TEXT[] NOT NULL DEFAULT '{{}}',
             ADD COLUMN IF NOT EXISTS commit_time TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            ALTER COLUMN create_time DROP DEFAULT,
-            ALTER COLUMN update_time DROP DEFAULT"""
+            ADD COLUMN IF NOT EXISTS first_chat_time TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS last_chat_time TIMESTAMPTZ"""
+    )
+    cur.execute(
+        f"""UPDATE {schema}.topics SET first_chat_time = COALESCE(first_chat_time, create_time),
+                last_chat_time = COALESCE(last_chat_time, update_time)"""
+    )
+    cur.execute(
+        f"""ALTER TABLE {schema}.topics
+            ALTER COLUMN first_chat_time SET NOT NULL,
+            ALTER COLUMN last_chat_time SET NOT NULL,
+            ALTER COLUMN create_time SET DEFAULT CURRENT_TIMESTAMP,
+            ALTER COLUMN update_time SET DEFAULT CURRENT_TIMESTAMP"""
     )
     cur.execute(
         f"""UPDATE {schema}.topics t SET sources = COALESCE((

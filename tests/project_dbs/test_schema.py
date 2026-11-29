@@ -22,7 +22,7 @@ def cur(pg_conn, scratch_schema):
         for topic in ("t1", "t2"):
             c.execute(
                 f"""INSERT INTO {S}.topics (id, space_id, domain_id, topic_name, topic_summary,
-                        topic_description, create_time, update_time)
+                        topic_description, first_chat_time, last_chat_time)
                     VALUES (%s, 'sp', 'dm', 'n', 's', 'd', now(), now())""",
                 (topic,),
             )
@@ -64,17 +64,20 @@ def test_tables_and_defaults(cur):
     cur.execute(f"SELECT resource_bindings, formation_version, clear_time FROM {S}.spaces")
     assert cur.fetchone() == ([], 0, None)
     cur.execute(
-        f"SELECT conversation_ids, anchor_keys, version, extra FROM {S}.topics WHERE id = 't1'"
+        f"""SELECT conversation_ids, anchor_keys, version, extra,
+                   create_time = update_time AND update_time = commit_time
+            FROM {S}.topics WHERE id = 't1'"""
     )
-    assert cur.fetchone() == ([], [], 1, {})
+    assert cur.fetchone() == ([], [], 1, {}, True)  # modification times default to now
 
 
-def test_topic_chat_times_have_no_default(cur):
+@pytest.mark.parametrize("column", ["first_chat_time", "last_chat_time"])
+def test_topic_chat_times_have_no_default(cur, column):
     violates(
         cur,
         "NotNullViolation",
         f"""INSERT INTO {S}.topics (id, space_id, domain_id, topic_name, topic_summary,
-                topic_description, update_time) VALUES ('t3', 'sp', 'dm', 'n', 's', 'd', now())""",
+                topic_description, {column}) VALUES ('t3', 'sp', 'dm', 'n', 's', 'd', now())""",
     )
 
 
@@ -173,16 +176,14 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
         topic_summary="s",
         topic_description="d",
         entries=[decision],
-        create_time=at,
-        update_time=at,
+        first_chat_time=at,
+        last_chat_time=at,
     )
     (created,) = write_change_set(
         cur, TopicChangeSet(space_id="sp", accept_time=at, creates=[create]), schema=S
     )
-    cur.execute(
-        f"SELECT version, extra ? 'rank_time' FROM {S}.topics WHERE id = %s", (created.topic_id,)
-    )
-    assert cur.fetchone() == (1, True)
+    cur.execute(f"SELECT version, extra FROM {S}.topics WHERE id = %s", (created.topic_id,))
+    assert cur.fetchone() == (1, {})
     cur.execute(
         f"SELECT {_ENTRY_COLS} FROM {S}.project_entries e WHERE e.parent_decision_id IS NULL"
     )
