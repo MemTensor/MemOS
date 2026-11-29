@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import pytest
 
 from memos.project_memory.add_attachment import attach_plan, pending_formation_plans
-from memos.project_memory.add_commit import commit_formation
-from memos.project_memory.add_merge import prepare_merge
+from memos.project_memory.add_commit import EpisodeFenceError, commit_formation
+from memos.project_memory.add_merge import VersionConflictError, prepare_merge
 from memos.project_memory.add_view import RelationalProjectView
 from tests.project_memory import test_add_commit
 from tests.project_memory.test_add_attachment import make_plan
@@ -71,3 +71,41 @@ def test_prune_only_missing_topics_and_commit_the_rest_after_restart(store, dele
     assert not pending_formation_plans(store)
     assert store.load_episode("three")["topic_id"] == kept
     assert store.read_topics("space")[0]["timeline"][0]["content"] == "池大小设为 16"
+
+
+@pytest.mark.parametrize("external_writer", [False, True])
+def test_detached_formation_keeps_the_same_domain_across_renames(store, external_writer):
+    from memos.project_memory.add_attachment import refresh_attached_plan
+
+    before = _batch(store, ["work"])
+    if external_writer:
+        with store.transaction() as cur:
+            cur.execute("UPDATE domains SET domain='renamed' WHERE id='domain'")
+    else:
+        view = RelationalProjectView(store)
+        current = view.get_space("space")
+        current.domains[0].name = "renamed"
+        view.put_space(current)
+
+    with pytest.raises(VersionConflictError):
+        commit_formation(store, prepare_merge(None, before))
+    (plan,) = pending_formation_plans(store, "space")
+    updated = refresh_attached_plan(store, plan)
+    assert updated["assignments"][0]["topic"]["domain"] == "renamed"
+    receipt = commit_formation(store, prepare_merge(None, updated))
+    assert receipt["moved"] == {"work": updated["assignments"][0]["topic"]["id"]}
+
+
+def test_same_topic_moved_to_another_domain_cannot_publish_old_drafts(store):
+    from memos.project_memory.add_attachment import refresh_attached_plan
+
+    plan = _batch(store, ["work"])
+    topic_id = plan["assignments"][0]["topic"]["id"]
+    with store.transaction() as cur:
+        cur.execute("INSERT INTO domains (id, space_id, domain) VALUES ('other','space','other')")
+        cur.execute("UPDATE topics SET domain_id='other' WHERE id=%s", (topic_id,))
+    refreshed = refresh_attached_plan(store, plan)
+    with pytest.raises(EpisodeFenceError):
+        commit_formation(store, prepare_merge(None, refreshed))
+    assert not pending_formation_plans(store, "space")
+    assert not store.read_topics("space")[0]["timeline"]
