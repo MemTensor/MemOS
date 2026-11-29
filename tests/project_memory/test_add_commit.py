@@ -463,3 +463,36 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
         with pytest.raises(DraftWitnessError, match="earlier assistant proposal"):
             commit_changeset(store, current_id, 1, prepared)
         assert not store.read_topics("space")
+
+
+def test_pre_upgrade_changeset_preserves_new_background_summary(store):
+    """A queued legacy merge may arrive after a newer Episode published its summary."""
+    first = draft_for("first")
+    episode(store, "first", first)
+    basis = {
+        "id": "new",
+        "version": None,
+        "topic_name": "Pool",
+        "space_id": "space",
+        "domain": "project",
+    }
+    commit_changeset(store, "first", 1, changeset("first", first, basis))
+    (previous,) = store.read_topics("space")
+    draft = draft_for("legacy")
+    episode(store, "legacy", draft)
+    queued = changeset("legacy", draft, previous)
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE topics SET topic_summary='Latest progress', version=version+1,
+               extra=extra || '{"metadata_generation":1,"metadata_writes":1,
+                                "metadata_pending":[]}'::jsonb WHERE id=%s""",
+            (previous["id"],),
+        )
+
+    receipt = commit_changeset(store, "legacy", 1, queued)
+    assert commit_changeset(store, "legacy", 1, queued) == receipt
+    (current,) = store.read_topics("space")
+    assert current["topic_summary"] == "Latest progress"
+    assert current["extra"]["metadata_pending"] == ["legacy"]
+    assert current["extra"]["metadata_generation"] == 2
+    assert len(current["timeline"]) == 2
