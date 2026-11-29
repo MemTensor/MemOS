@@ -282,6 +282,7 @@ def load_topics(cursor: Any, where: str, params: tuple) -> list[dict[str, Any]]:
             # Add's recall keys (path:, symbol:, api:, anchor:), derived from the anchors.
             "anchor_keys": anchor_keys(anchors),
             "rank_time": extra.get("rank_time"),
+            "metadata_writes": int(extra.get("metadata_writes") or 0),
             **{key: extra.get(key) for key in TOPIC_EXTRA_FIELDS},
             **{field: [] for _, field in ENTRY_FIELDS},
         }
