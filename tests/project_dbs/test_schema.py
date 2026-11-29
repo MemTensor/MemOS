@@ -160,7 +160,7 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
         TopicCreate,
         TopicUpdate,
     )
-    from memos.project_dbs.postgres_rows import _ENTRY_COLS, entries_from_rows, qualify
+    from memos.project_dbs.postgres_rows import _ENTRY_COLS, entries_from_rows
     from memos.project_dbs.postgres_writer import write_change_set
 
     at = datetime(2026, 11, 19, tzinfo=timezone.utc)
@@ -193,5 +193,3 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
     write_change_set(cur, TopicChangeSet(space_id="sp", accept_time=at, updates=[update]), schema=S)
     cur.execute(f"SELECT topic_summary FROM {S}.topics WHERE id = %s", (created.topic_id,))
     assert cur.fetchone() == ("s2",)
-    with pytest.raises(ValueError, match="lowercase"):
-        qualify("SELECT 1 FROM project_memory.spaces", "Bad-Schema")

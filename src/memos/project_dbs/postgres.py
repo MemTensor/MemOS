@@ -4,8 +4,7 @@ Module-level API shared with the Add plugin, which installs and writes the same 
 SCHEMA, INIT_SQL, _INIT_LOCK_KEY, render_ddl, required_extensions, install_schema and
 write_change_set (runs in the caller's transaction).
 
-PostgresProjectDB writes its queries against the default schema project_memory and moves
-them to config.schema_name with postgres_rows.qualify (see _q).
+PostgresProjectDB names its tables with config.schema_name.
 """
 
 import json
@@ -36,7 +35,6 @@ from memos.project_dbs.exceptions import (
 from memos.project_dbs.item import (
     AnyEntry,
     ConversationMessage,
-    Decision,
     Domain,
     DomainUpdate,
     EntryHit,
@@ -60,17 +58,16 @@ from memos.project_dbs.postgres_migration import is_legacy_layout, migrate_legac
 from memos.project_dbs.postgres_rows import (
     _ENTRY_COLS,
     _TOPIC_COLS,
-    DISPLAY_ORDER,
     ENTRY_TIME_COLUMNS,
     RECENT_ORDER,
     SCHEMA,
     TOPIC_ORDER,
     TOPIC_TIME_COLUMNS,
     attach_entries,
+    display_order,
     entries_from_rows,
     filters_sql,
     load_entries_by_id,
-    qualify,
     topic_from_row,
 )
 from memos.project_dbs.postgres_writer import tuple_cursor, write_change_set
@@ -179,55 +176,33 @@ def rename_conflict(names: dict[str, str], updates: list[DomainUpdate]) -> Proje
     return DomainAlreadyExistsError("Domain rename conflicts with an existing name")
 
 
-# ---------- retrieval reads of Add's rows: Episodes, messages, Turns ----------
-# A message or Turn is visible only through an Episode of the scope: the spaces (None: any),
-# the domain of the Episode's topic (None or []: any) and Episodes created after the space
-# clear_time. These queries take named (pyformat) parameters.
-_EV_SPACE = "(%(spaces)s::text[] IS NULL OR s.id = ANY(%(spaces)s))"
-_EV_DOMAIN = "(cardinality(%(domains)s::text[]) = 0 OR d.domain = ANY(%(domains)s))"
-_EV_EPISODES = f"""FROM {SCHEMA}.episodes e JOIN {SCHEMA}.spaces s ON s.id = e.space_id
-    LEFT JOIN {SCHEMA}.topics t ON t.id = e.topic_id AND t.space_id = e.space_id
-    LEFT JOIN {SCHEMA}.domains d ON d.id = t.domain_id"""
-_EV_LIVE = "(s.clear_time IS NULL OR e.create_time > s.clear_time)"
-_EV_SCOPE = f"{_EV_SPACE} AND {_EV_DOMAIN} AND {_EV_LIVE}"
-_EV_MESSAGES = f""" JOIN {SCHEMA}.messages m ON m.project_id = s.project_id
-    AND m.conversation_key = e.conversation_key
-    AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
-_EV_TURN_ENDS = f"""JOIN {SCHEMA}.messages first_msg
-        ON (first_msg.project_id, first_msg.conversation_key, first_msg.message_id) =
-           (u.project_id, u.conversation_key, u.msg_ids[1])
-    JOIN {SCHEMA}.messages last_msg
-        ON (last_msg.project_id, last_msg.conversation_key, last_msg.message_id) =
-           (u.project_id, u.conversation_key, u.msg_ids[cardinality(u.msg_ids)])"""
-# Both ends of the ordered Turn must be inside the Episode.
-_EV_TURNS = f""" JOIN {SCHEMA}.turns u ON u.project_id = s.project_id
-    AND u.conversation_key = e.conversation_key
-    {_EV_TURN_ENDS}
-    AND first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"""
-# Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
-_EV_TS_QUERY = (
-    "replace(plainto_tsquery(%(config)s::regconfig, %(query)s)::text, ' & ', ' | ')::tsquery"
-)
+# ---------- rows of the retrieval reads: Episodes, messages, Turns ----------
 _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
                    "previous_episode_id", "topic_id", "episode_summary", "first_chat_time",
                    "last_chat_time", "create_time")  # fmt: skip
-_EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
-# `id` and `conversation_id` are the names the ORDER BY of the ranked reads uses.
-_MESSAGE_COLS = """m.message_id AS id, m.conversation_key AS conversation_id, e.space_id,
-    e.id AS episode_id, e.topic_id, m.content, m.role, m.role_id, m.role_name, m.agent_id,
-    m.tool_calls, m.tool_call_id, m.chat_time, m.task_id"""
 _MESSAGE_FIELDS = ("message_id", "conversation_key", "space_id", "episode_id", "topic_id",
                    "content", "role", "role_id", "role_name", "agent_id", "tool_calls",
                    "tool_call_id", "chat_time", "task_id")  # fmt: skip
-_TURN_COLS = """u.turn_id AS id, u.conversation_key AS conversation_id, u.project_id,
-    u.msg_ids, u.content, e.space_id, e.id AS episode_id, e.topic_id"""
-_FIND = {
-    "episode": (_EPISODE_COLS, "", "e.id = %(id)s AND e.episode_summary <> ''"),
-    "message": (_MESSAGE_COLS, _EV_MESSAGES, "m.message_id = %(id)s AND m.role <> 'system'"),
-    "turn": (_TURN_COLS, _EV_TURNS, "u.turn_id = %(id)s"),
-}
 _CONVERSATION_FIELDS = ("message_id", "role", "content", "chat_time", "role_id", "role_name",
                         "tool_calls", "tool_call_id", "msg_seq")  # fmt: skip
+_EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
+# The Episode columns come from the Episode the message or Turn is read through.
+_MESSAGE_COLS = (
+    "m.message_id, m.conversation_key, e.space_id, e.id, e.topic_id, m.content, m.role, "
+    "m.role_id, m.role_name, m.agent_id, m.tool_calls, m.tool_call_id, m.chat_time, m.task_id"
+)
+_TURN_COLS = (
+    "u.turn_id, u.conversation_key, u.project_id, u.msg_ids, u.content, e.space_id, e.id, "
+    "e.topic_id"
+)
+# Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
+# Parameters: the text search configuration, the query text.
+_ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::tsquery"
+
+
+def _vector_text(query_vec: list[float]) -> str:
+    """A query vector as JSON text, the way retrieval sends it."""
+    return json.dumps([float(x) for x in query_vec], allow_nan=False)
 
 
 def _episode(row: tuple) -> Episode:
@@ -249,29 +224,6 @@ def _turn(row: tuple) -> dict:
     }  # fmt: skip
 
 
-def _vector_text(query_vec: list[float]) -> str:
-    """A query vector as JSON text, the way retrieval sends it."""
-    return json.dumps([float(x) for x in query_vec], allow_nan=False)
-
-
-def _evidence_source(kind: str) -> str:
-    """One visible Episode per message / Turn (lowest space id, then Episode id), chosen
-    before rank and LIMIT. A Turn needs its whole interval, a message its own msg_seq."""
-    if kind == "message":
-        source, alias = f"FROM {SCHEMA}.messages m", "m"
-        bounds = "m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"
-    else:
-        source, alias = f"FROM {SCHEMA}.turns u {_EV_TURN_ENDS}", "u"
-        bounds = (
-            "first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"
-        )
-    return f"""{source} JOIN LATERAL (
-        SELECT e.id, e.topic_id, e.space_id {_EV_EPISODES}
-        WHERE {_EV_SCOPE} AND s.project_id = {alias}.project_id
-          AND e.conversation_key = {alias}.conversation_key AND {bounds}
-        ORDER BY e.space_id, e.id LIMIT 1) e ON true"""
-
-
 class PostgresProjectDB(BaseProjectDB):
     @require_python_package(
         import_name="psycopg2",
@@ -283,6 +235,7 @@ class PostgresProjectDB(BaseProjectDB):
 
         self.config = config
         self.schema = config.schema_name
+        self._ts_config = f"{self.schema}.zh"
         logger.info(
             f"Connecting project memory PostgreSQL: {config.host}:{config.port}/{config.db_name}"
             f" (schema {self.schema})"
@@ -319,10 +272,6 @@ class PostgresProjectDB(BaseProjectDB):
         finally:
             # The pool discards connections that were lost, e.g. after a DB restart.
             self.pool.putconn(conn)
-
-    def _q(self, sql: str) -> str:
-        """`sql`, written against project_memory, moved to the configured schema."""
-        return qualify(sql, self.schema)
 
     def _check_extensions(self) -> None:
         required = required_extensions(self.config.text_search_parser)
@@ -374,7 +323,7 @@ class PostgresProjectDB(BaseProjectDB):
         the cap cannot be overshot. FOR NO KEY UPDATE lets topic inserts (FOR KEY SHARE
         through the foreign key) go on. A missing space locks nothing."""
         cur.execute(
-            self._q(f"SELECT 1 FROM {SCHEMA}.spaces WHERE id = %s FOR NO KEY UPDATE"), (space_id,)
+            f"SELECT 1 FROM {self.schema}.spaces WHERE id = %s FOR NO KEY UPDATE", (space_id,)
         )
 
     def _insert_domains(self, cur: Any, space_id: str, domains: list[Domain]) -> list[Domain]:
@@ -386,11 +335,9 @@ class PostgresProjectDB(BaseProjectDB):
         try:
             rows = execute_values(
                 cur,
-                self._q(
-                    f"""INSERT INTO {SCHEMA}.domains (id, space_id, domain, description)
+                f"""INSERT INTO {self.schema}.domains (id, space_id, domain, description)
                     VALUES %s ON CONFLICT (space_id, domain) DO NOTHING
-                    RETURNING {self._DOMAIN_COLS}"""
-                ),
+                    RETURNING {self._DOMAIN_COLS}""",
                 [(str(uuid.uuid4()), space_id, item.domain, item.description) for item in domains],
                 fetch=True,
             )
@@ -414,10 +361,8 @@ class PostgresProjectDB(BaseProjectDB):
         space_id = str(uuid.uuid4())
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""INSERT INTO {SCHEMA}.spaces (id, project_id, space_name, instructions)
-                    VALUES (%s, %s, %s, %s) RETURNING {self._SPACE_COLS}"""
-                ),
+                f"""INSERT INTO {self.schema}.spaces (id, project_id, space_name, instructions)
+                    VALUES (%s, %s, %s, %s) RETURNING {self._SPACE_COLS}""",
                 (space_id, project_id, space_name, instructions or None),
             )
             space = self._space(cur.fetchone())
@@ -431,22 +376,19 @@ class PostgresProjectDB(BaseProjectDB):
         ordered = list(dict.fromkeys(space_ids))
         if not ordered:
             return []
+        cols = ", ".join(f"s.{name}" for name in self._SPACE_COLS.split(", "))
         with self._tx() as cur:
+            # Each space once with no domain, plus one row per registered domain asked for.
             cur.execute(
-                self._q(f"SELECT {self._SPACE_COLS} FROM {SCHEMA}.spaces WHERE id = ANY(%s)"),
-                (ordered,),
+                f"""SELECT {cols}, d.domain FROM {self.schema}.spaces s
+                    LEFT JOIN {self.schema}.domains d
+                        ON d.space_id = s.id AND d.domain = ANY(%s)
+                    WHERE s.id = ANY(%s)""",
+                (list(domains or []), ordered),
             )
-            found = {row[0]: self._space(row) for row in cur.fetchall()}
-            registered: set = set()
-            if domains:
-                cur.execute(
-                    self._q(
-                        f"""SELECT space_id, domain FROM {SCHEMA}.domains
-                        WHERE space_id = ANY(%s) AND domain = ANY(%s)"""
-                    ),
-                    (ordered, list(domains)),
-                )
-                registered = set(cur.fetchall())
+            rows = cur.fetchall()
+        found = {row[0]: self._space(row[:-1]) for row in rows}
+        registered = {(row[0], row[-1]) for row in rows if row[-1] is not None}
         missing_spaces = [s for s in ordered if s not in found]
         if missing_spaces:
             raise SpaceNotFoundError(f"Space not found: {missing_spaces}")
@@ -467,14 +409,14 @@ class PostgresProjectDB(BaseProjectDB):
             params.append(instructions or None)
         with self._tx() as cur:
             cur.execute(
-                self._q(f"UPDATE {SCHEMA}.spaces SET {', '.join(sets)} WHERE id = %s"),
+                f"UPDATE {self.schema}.spaces SET {', '.join(sets)} WHERE id = %s",
                 [*params, space_id],
             )
 
     def delete_space(self, space_id: str) -> None:
         # Domains, topics, entries and Episodes go with it through ON DELETE CASCADE.
         with self._tx() as cur:
-            cur.execute(self._q(f"DELETE FROM {SCHEMA}.spaces WHERE id = %s"), (space_id,))
+            cur.execute(f"DELETE FROM {self.schema}.spaces WHERE id = %s", (space_id,))
 
     # ---------- domains ----------
     def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
@@ -486,7 +428,7 @@ class PostgresProjectDB(BaseProjectDB):
             self._lock_space(cur, space_id)
             added = self._insert_domains(cur, space_id, domains)
             cur.execute(
-                self._q(f"SELECT count(*) FROM {SCHEMA}.domains WHERE space_id = %s"), (space_id,)
+                f"SELECT count(*) FROM {self.schema}.domains WHERE space_id = %s", (space_id,)
             )
             if cur.fetchone()[0] > MAX_DOMAINS_PER_SPACE:
                 raise self._limit_exceeded(space_id)
@@ -502,15 +444,13 @@ class PostgresProjectDB(BaseProjectDB):
         try:
             with self._tx() as cur:
                 cur.execute(
-                    self._q(
-                        f"""UPDATE {SCHEMA}.domains d
+                    f"""UPDATE {self.schema}.domains d
                         SET domain = COALESCE(v.new_domain, d.domain),
                             description = COALESCE(v.description, d.description),
                             update_time = now()
                         FROM (VALUES {rows}) AS v(id, new_domain, description)
                         WHERE d.space_id = %s AND d.id = v.id
-                        RETURNING d.id"""
-                    ),
+                        RETURNING d.id""",
                     [*params, space_id],
                 )
                 found = {row[0] for row in cur.fetchall()}
@@ -530,7 +470,7 @@ class PostgresProjectDB(BaseProjectDB):
         try:
             with self._tx() as cur:
                 cur.execute(
-                    self._q(f"DELETE FROM {SCHEMA}.domains WHERE space_id = %s AND id = ANY(%s)"),
+                    f"DELETE FROM {self.schema}.domains WHERE space_id = %s AND id = ANY(%s)",
                     (space_id, list(domain_ids)),
                 )
         except errors.ForeignKeyViolation as e:
@@ -544,13 +484,11 @@ class PostgresProjectDB(BaseProjectDB):
         """Names of the given domains that a topic references, in list order."""
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""SELECT d.domain FROM {SCHEMA}.domains d
+                f"""SELECT d.domain FROM {self.schema}.domains d
                     WHERE d.space_id = %s AND d.id = ANY(%s) AND EXISTS (
-                        SELECT 1 FROM {SCHEMA}.topics t
+                        SELECT 1 FROM {self.schema}.topics t
                         WHERE t.space_id = d.space_id AND t.domain_id = d.id)
-                    ORDER BY d.create_time, d.domain"""
-                ),
+                    ORDER BY d.create_time, d.domain""",
                 (space_id, list(domain_ids)),
             )
             return [row[0] for row in cur.fetchall()]
@@ -558,10 +496,8 @@ class PostgresProjectDB(BaseProjectDB):
     def list_domains(self, space_id: str) -> list[Domain]:
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""SELECT {self._DOMAIN_COLS} FROM {SCHEMA}.domains
-                    WHERE space_id = %s ORDER BY create_time, domain"""
-                ),
+                f"""SELECT {self._DOMAIN_COLS} FROM {self.schema}.domains
+                    WHERE space_id = %s ORDER BY create_time, domain""",
                 (space_id,),
             )
             return [self._domain(row) for row in cur.fetchall()]
@@ -578,14 +514,12 @@ class PostgresProjectDB(BaseProjectDB):
         params: list[Any] = [space_id]
         where = "t.space_id = %s" + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         with self._tx() as cur:
-            cur.execute(self._q(f"SELECT count(*) FROM {SCHEMA}.topics t WHERE {where}"), params)
+            cur.execute(f"SELECT count(*) FROM {self.schema}.topics t WHERE {where}", params)
             total = cur.fetchone()[0]
             cur.execute(
-                self._q(
-                    f"""SELECT {_TOPIC_COLS} FROM {SCHEMA}.topics t
-                    JOIN {SCHEMA}.domains d ON d.id = t.domain_id
-                    WHERE {where} ORDER BY {TOPIC_ORDER} LIMIT %s OFFSET %s"""
-                ),
+                f"""SELECT {_TOPIC_COLS} FROM {self.schema}.topics t
+                    JOIN {self.schema}.domains d ON d.id = t.domain_id
+                    WHERE {where} ORDER BY {TOPIC_ORDER} LIMIT %s OFFSET %s""",
                 # LIMIT NULL is no limit
                 [*params, size, (page - 1) * size if size is not None else 0],
             )
@@ -593,16 +527,14 @@ class PostgresProjectDB(BaseProjectDB):
             if topics and preview_size > 0:
                 # The latest modified entries per type, newest first (timeline too).
                 cur.execute(
-                    self._q(
-                        f"""SELECT {_ENTRY_COLS} FROM (
+                    f"""SELECT {_ENTRY_COLS} FROM (
                             SELECT e.*, row_number() OVER (
                                 PARTITION BY e.topic_id, e.entry_type ORDER BY {RECENT_ORDER}
                             ) AS rn
-                            FROM {SCHEMA}.project_entries e
+                            FROM {self.schema}.project_entries e
                             WHERE e.topic_id = ANY(%s) AND e.status = %s) e
                         WHERE e.rn <= %s
-                        ORDER BY e.topic_id, e.entry_type, e.rn"""
-                    ),
+                        ORDER BY e.topic_id, e.entry_type, e.rn""",
                     (list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
                 attach_entries(
@@ -623,14 +555,12 @@ class PostgresProjectDB(BaseProjectDB):
         where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
         with self._tx() as cur:
             cur.execute(
-                self._q(f"SELECT count(*) FROM {SCHEMA}.project_entries e WHERE {where}"), params
+                f"SELECT count(*) FROM {self.schema}.project_entries e WHERE {where}", params
             )
             total = cur.fetchone()[0]
             cur.execute(
-                self._q(
-                    f"""SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e WHERE {where}
-                    ORDER BY {RECENT_ORDER} LIMIT %s OFFSET %s"""
-                ),
+                f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e WHERE {where}
+                    ORDER BY {RECENT_ORDER} LIMIT %s OFFSET %s""",
                 [*params, size, (page - 1) * size],
             )
             items = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=self.schema)
@@ -638,19 +568,15 @@ class PostgresProjectDB(BaseProjectDB):
 
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
         cur.execute(
-            self._q(
-                f"""SELECT {_TOPIC_COLS} FROM {SCHEMA}.topics t
-                JOIN {SCHEMA}.domains d ON d.id = t.domain_id WHERE t.id = ANY(%s)"""
-            ),
+            f"""SELECT {_TOPIC_COLS} FROM {self.schema}.topics t
+                JOIN {self.schema}.domains d ON d.id = t.domain_id WHERE t.id = ANY(%s)""",
             (list(topic_ids),),
         )
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
         if topics and with_entries:
             cur.execute(
-                self._q(
-                    f"""SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e
-                    WHERE e.topic_id = ANY(%s) AND e.status = %s ORDER BY {DISPLAY_ORDER}"""
-                ),
+                f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
+                    WHERE e.topic_id = ANY(%s) AND e.status = %s ORDER BY {display_order(self.schema)}""",
                 (list(topics), int(EntryStatus.ACTIVE)),
             )
             attach_entries(
@@ -668,17 +594,18 @@ class PostgresProjectDB(BaseProjectDB):
 
     def get_entry(self, entry_id: str) -> AnyEntry | None:
         with self._tx() as cur:
+            # A child row id resolves to its decision in the same statement.
             cur.execute(
-                self._q(
-                    f"""SELECT COALESCE(parent_decision_id, id) FROM {SCHEMA}.project_entries
-                    WHERE id = %s"""
-                ),
+                f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
+                    WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
+                                  FROM {self.schema}.project_entries c WHERE c.id = %s)""",
                 (entry_id,),
             )
-            row = cur.fetchone()
-            if row is None:
+            rows = cur.fetchall()
+            if not rows:
                 return None
-            return load_entries_by_id(cur, [row[0]], self.schema).get(row[0])
+            (entry,) = entries_from_rows(cur, rows, with_children=True, schema=self.schema)
+        return entry
 
     # ---------- topic writes ----------
     def apply_changes(self, change_set: TopicChangeSet) -> list[TopicChangeResult]:
@@ -691,65 +618,57 @@ class PostgresProjectDB(BaseProjectDB):
         expected_update_time: datetime,
         content: str,
         embedding: list[float] | None = None,
-    ) -> Decision:
+    ) -> None:
         if expected_update_time.tzinfo is None:
             raise ValueError("expected_update_time must be timezone-aware")
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""UPDATE {SCHEMA}.project_entries SET content = %s,
+                f"""UPDATE {self.schema}.project_entries SET content = %s,
                         embedding = %s::vector, version = version + 1,
                         update_time = clock_timestamp()
                     WHERE id = %s AND entry_type = 'decision' AND status = %s
-                      AND update_time = %s
-                    RETURNING topic_id"""
-                ),
+                      AND update_time = %s""",
                 (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time),
             )
-            if cur.fetchone() is None:
+            if cur.rowcount == 0:
                 raise UpdateConflictError(
                     f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
                 )
             cur.execute(
-                self._q(
-                    f"""DELETE FROM {SCHEMA}.project_entries
-                    WHERE parent_decision_id = %s AND status = %s"""
-                ),
+                f"""DELETE FROM {self.schema}.project_entries
+                    WHERE parent_decision_id = %s AND status = %s""",
                 (decision_id, int(EntryStatus.CONFLICT)),
             )
-            return load_entries_by_id(cur, [decision_id], self.schema)[decision_id]
 
     def delete_topics(self, topic_ids: list[str]) -> None:
         if not topic_ids:
             return
         with self._tx() as cur:
             # Entries cascade; episodes.topic_id is set NULL by its foreign key.
-            cur.execute(
-                self._q(f"DELETE FROM {SCHEMA}.topics WHERE id = ANY(%s)"), (list(topic_ids),)
-            )
+            cur.execute(f"DELETE FROM {self.schema}.topics WHERE id = ANY(%s)", (list(topic_ids),))
 
     def clear_space(self, space_id: str) -> int:
         with self._tx() as cur:
             # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) on this space.
-            cur.execute(
-                self._q(f"SELECT 1 FROM {SCHEMA}.spaces WHERE id = %s FOR UPDATE"), (space_id,)
-            )
+            cur.execute(f"SELECT 1 FROM {self.schema}.spaces WHERE id = %s FOR UPDATE", (space_id,))
             if cur.fetchone() is None:
                 raise SpaceNotFoundError(f"Space not found: {space_id}")
             # clock_timestamp(), not now(): stamp the moment the clear takes effect, after
             # waiting for in-flight write-backs, so tasks accepted meanwhile are rejected.
             cur.execute(
-                self._q(f"UPDATE {SCHEMA}.spaces SET clear_time = clock_timestamp() WHERE id = %s"),
+                f"UPDATE {self.schema}.spaces SET clear_time = clock_timestamp() WHERE id = %s",
                 (space_id,),
             )
-            cur.execute(self._q(f"DELETE FROM {SCHEMA}.topics WHERE space_id = %s"), (space_id,))
+            cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
             return cur.rowcount
 
     # ---------- search ----------
     @staticmethod
-    def _recall_filter(
+    def _topic_scope(
         space_ids: list[str], domains: list[str] | None, filters: list[TopicFilter] | None
     ) -> tuple[str, list[Any]]:
+        """Conditions on topic `t` (joined with its domain `d`): in the spaces and domains,
+        within the topic time filters."""
         params: list[Any] = [list(space_ids)]
         where = "t.space_id = ANY(%s)"
         if domains:
@@ -758,8 +677,24 @@ class PostgresProjectDB(BaseProjectDB):
         where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         return where, params
 
-    # Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
-    _ANY_TERM_QUERY = f"replace(plainto_tsquery('{SCHEMA}.zh', %s)::text, ' & ', ' | ')::tsquery"
+    def _entry_scope(
+        self,
+        alias: str,
+        space_ids: list[str],
+        domains: list[str] | None,
+        filters: list[TopicFilter] | None,
+    ) -> tuple[str, str, list[Any]]:
+        """Joins and conditions keeping entries `alias` in the spaces; their topic `t` and its
+        domain `d` are joined only when the domains or the topic time filters need them."""
+        joins, where, params = "", f"{alias}.space_id = ANY(%s)", [list(space_ids)]
+        if domains or filters:
+            joins = f" JOIN {self.schema}.topics t ON t.id = {alias}.topic_id"
+        if domains:
+            joins += f" JOIN {self.schema}.domains d ON d.id = t.domain_id"
+            where += " AND d.domain = ANY(%s)"
+            params.append(list(domains))
+        where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+        return joins, where, params
 
     def search_topics_by_embedding(
         self,
@@ -771,21 +706,17 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[SearchHit]:
         if not space_ids or top_k <= 0:
             return []
-        where, params = self._recall_filter(space_ids, domains, filters)
+        where, params = self._topic_scope(space_ids, domains, filters)
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""SELECT {_TOPIC_COLS}, t.embedding <=> %s::vector AS distance
-                    FROM {SCHEMA}.topics t JOIN {SCHEMA}.domains d ON d.id = t.domain_id
+                f"""SELECT {_TOPIC_COLS}, t.embedding <=> %s::vector AS distance
+                    FROM {self.schema}.topics t JOIN {self.schema}.domains d ON d.id = t.domain_id
                     WHERE {where} AND t.embedding IS NOT NULL
-                    ORDER BY distance, t.id COLLATE "C" LIMIT %s"""
-                ),
-                [query_vec, *params, top_k],
+                    ORDER BY distance, t.id COLLATE "C" LIMIT %s""",
+                [_vector_text(query_vec), *params, top_k],
             )
-            return [
-                SearchHit(topic=topic_from_row(row[:-1]), score=1.0 - row[-1])
-                for row in cur.fetchall()
-            ]
+            rows = cur.fetchall()
+        return [SearchHit(topic=topic_from_row(row[:-1]), score=1.0 - row[-1]) for row in rows]
 
     def search_topics_by_fulltext(
         self,
@@ -798,21 +729,18 @@ class PostgresProjectDB(BaseProjectDB):
         text = query_text.strip()
         if not space_ids or not text or top_k <= 0:
             return []
-        where, params = self._recall_filter(space_ids, domains, filters)
+        where, params = self._topic_scope(space_ids, domains, filters)
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""SELECT {_TOPIC_COLS}, ts_rank(t.search_tsv, q.value) AS rank
-                    FROM {SCHEMA}.topics t JOIN {SCHEMA}.domains d ON d.id = t.domain_id
-                    CROSS JOIN (SELECT {self._ANY_TERM_QUERY}) AS q(value)
+                f"""SELECT {_TOPIC_COLS}, ts_rank(t.search_tsv, q.value) AS rank
+                    FROM {self.schema}.topics t JOIN {self.schema}.domains d ON d.id = t.domain_id
+                    CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
                     WHERE {where} AND t.search_tsv @@ q.value
-                    ORDER BY rank DESC, t.id COLLATE "C" LIMIT %s"""
-                ),
-                [text, *params, top_k],
+                    ORDER BY rank DESC, t.id COLLATE "C" LIMIT %s""",
+                [self._ts_config, text, *params, top_k],
             )
-            return [
-                SearchHit(topic=topic_from_row(row[:-1]), score=row[-1]) for row in cur.fetchall()
-            ]
+            rows = cur.fetchall()
+        return [SearchHit(topic=topic_from_row(row[:-1]), score=row[-1]) for row in rows]
 
     def _search_entries(
         self,
@@ -828,20 +756,15 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EntryHit]:
         """Fold candidate rows into their decisions (best score), keep the top_k topics by
         their best entry and at most per_topic entries each."""
-        where, params = self._recall_filter(space_ids, domains, filters)
+        joins, where, params = self._entry_scope("e", space_ids, domains, filters)
         limit = max(_ENTRY_CANDIDATES_MIN, top_k * per_topic * 4)
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""SELECT COALESCE(e.parent_decision_id, e.id), e.topic_id,
-                        {score_sql} AS score
-                    FROM {SCHEMA}.project_entries e
-                    JOIN {SCHEMA}.topics t ON t.id = e.topic_id
-                    JOIN {SCHEMA}.domains d ON d.id = t.domain_id
+                f"""SELECT COALESCE(e.parent_decision_id, e.id), e.topic_id, {score_sql} AS score
+                    FROM {self.schema}.project_entries e{joins}
                     WHERE {where} AND {match_sql}
                       AND (e.entry_type = 'decision' OR e.status = %s)
-                    ORDER BY score DESC, e.id COLLATE "C" LIMIT %s"""
-                ),
+                    ORDER BY score DESC, e.id COLLATE "C" LIMIT %s""",
                 [*score_params, *params, *match_params, int(EntryStatus.ACTIVE), limit],
             )
             best: dict[str, tuple[str, float]] = {}
@@ -862,59 +785,44 @@ class PostgresProjectDB(BaseProjectDB):
 
     def _search_entries_in_topics(
         self,
-        semantic: bool,
-        query: Any,
+        query: str | list[float],
         topic_ids: list[str],
         space_ids: list[str],
         domains: list[str] | None,
         filters: list[TopicFilter] | None,
         per_topic: int,
     ) -> list[EntryHit]:
-        """The entry stage of retrieval (RetrievalStore._topics with per_topic): ACTIVE
-        entries and decision child rows of the given topics, a child folded into its
-        decision, the best measure per (topic, entry), at most per_topic entries per topic.
-        Rows, measures and order are those of that query; scores are ts_rank_cd, or
-        1 - cosine distance for vectors."""
-        if semantic:  # the distance itself keeps the ordering indexable, as in the store
-            measure, order = "x.embedding <=> %(vector)s::vector", "ASC"
-            condition, terms = "x.embedding IS NOT NULL", ""
+        """The entry stage of retrieval: ACTIVE entries and decision child rows of the given
+        topics, a child folded into its decision, the best measure per (topic, entry), at most
+        per_topic entries per topic. Scores are ts_rank_cd, or 1 - cosine distance."""
+        semantic = not isinstance(query, str)
+        if semantic:
+            measure, measure_params = "x.embedding <=> %s::vector", [_vector_text(query)]
+            terms, terms_params = "", []
+            condition, order = "x.embedding IS NOT NULL", "ASC"
         else:
-            measure, condition, order = "ts_rank_cd(x.search_tsv, q)", "x.search_tsv @@ q", "DESC"
-            terms = (
-                " CROSS JOIN (SELECT replace(plainto_tsquery(%(config)s::regconfig, %(query)s)"
-                "::text, ' & ', ' | ')::tsquery AS q) query_terms"
-            )
-        scope, scope_params = self._recall_filter(space_ids, domains, filters)
-        names = [f"scope{i}" for i in range(len(scope_params))]
-        scope = scope.replace("%s", "%({})s").format(*names)
-        params = {
-            **dict(zip(names, scope_params, strict=True)),
-            "ids": list(topic_ids),
-            "k": per_topic,
-            "query": None if semantic else query,
-            "vector": query if semantic else None,
-            "config": f"{self.schema}.zh",
-        }
-        matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, t.space_id,
-                t.id AS topic_id, {measure} AS measure
-            FROM {SCHEMA}.topics t JOIN {SCHEMA}.spaces s ON s.id = t.space_id
-            JOIN {SCHEMA}.domains d ON d.id = t.domain_id
-            JOIN {SCHEMA}.project_entries x ON x.topic_id = t.id{terms}
-            WHERE t.id = ANY(%(ids)s) AND (x.status = 0 OR x.parent_decision_id IS NOT NULL)
-              AND {scope} AND {condition}"""
+            measure, measure_params = "ts_rank_cd(x.search_tsv, q.value)", []
+            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
+            terms_params = [self._ts_config, query]
+            condition, order = "x.search_tsv @@ q.value", "DESC"
+        joins, where, scope_params = self._entry_scope("x", space_ids, domains, filters)
+        matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
+                x.topic_id, {measure} AS measure
+            FROM {self.schema}.project_entries x{joins}{terms}
+            WHERE x.topic_id = ANY(%s)
+              AND (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
+              AND {where} AND {condition}"""
         best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
             ORDER BY topic_id, id, measure {order}"""
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""SELECT topic_id, id, measure FROM (
+                f"""SELECT topic_id, id, measure FROM (
                         SELECT scored.*, row_number() OVER (
                             PARTITION BY topic_id ORDER BY measure {order}, id) AS position
                         FROM ({best}) scored) ranked
-                    WHERE position <= %(k)s
-                    ORDER BY measure {order}, id, space_id"""
-                ),
-                params,
+                    WHERE position <= %s
+                    ORDER BY measure {order}, id, space_id""",
+                [*measure_params, *terms_params, list(topic_ids), *scope_params, per_topic],
             )
             rows = cur.fetchall()
             entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
@@ -940,13 +848,13 @@ class PostgresProjectDB(BaseProjectDB):
             if not topic_ids:
                 return []
             return self._search_entries_in_topics(
-                True, query_vec, topic_ids, space_ids, domains, filters, per_topic
+                query_vec, topic_ids, space_ids, domains, filters, per_topic
             )
         if top_k <= 0:
             return []
         return self._search_entries(
             "1 - (e.embedding <=> %s::vector)",
-            [query_vec],
+            [_vector_text(query_vec)],
             "e.embedding IS NOT NULL",
             [],
             space_ids,
@@ -973,16 +881,16 @@ class PostgresProjectDB(BaseProjectDB):
             if not topic_ids:
                 return []
             return self._search_entries_in_topics(
-                False, query_text, topic_ids, space_ids, domains, filters, per_topic
+                query_text, topic_ids, space_ids, domains, filters, per_topic
             )
         if top_k <= 0:
             return []
-        query = self._ANY_TERM_QUERY
+        terms = [self._ts_config, text]
         return self._search_entries(
-            f"ts_rank(e.search_tsv, {query})",
-            [text],
-            f"e.search_tsv @@ {query}",
-            [text],
+            f"ts_rank(e.search_tsv, {_ANY_TERMS})",
+            terms,
+            f"e.search_tsv @@ {_ANY_TERMS}",
+            terms,
             space_ids,
             domains,
             filters,
@@ -991,55 +899,85 @@ class PostgresProjectDB(BaseProjectDB):
         )
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
-    def _evidence_params(self, space_ids: list[str] | None, domains: list[str] | None) -> dict:
-        return {
-            "spaces": None if space_ids is None else list(space_ids),
-            "domains": list(domains or []),
-            "config": f"{self.schema}.zh",
-        }
+    # A message or Turn is read through an Episode that is visible: in the given spaces (None:
+    # any), of a topic in the given domains (None or []: any) and created after its space was
+    # last cleared; each one through the first such Episode by space id, then Episode id.
+    def _visible(
+        self, space_ids: list[str] | None, domains: list[str] | None
+    ) -> tuple[str, list[Any]]:
+        """Conditions on an Episode `e` joined with its space `s`."""
+        where = "(s.clear_time IS NULL OR e.create_time > s.clear_time)"
+        params: list[Any] = []
+        if space_ids is not None:
+            where += " AND e.space_id = ANY(%s)"
+            params.append(list(space_ids))
+        if domains:
+            where += f""" AND EXISTS (SELECT 1 FROM {self.schema}.topics t
+                JOIN {self.schema}.domains d ON d.id = t.domain_id
+                WHERE t.id = e.topic_id AND t.space_id = e.space_id AND d.domain = ANY(%s))"""
+            params.append(list(domains))
+        return where, params
 
-    def _ranked_evidence(
-        self, cur: Any, fields: str, source: str, where: str, params: dict, alias: str,
-        *, semantic: bool,
-    ) -> list[tuple]:  # fmt: skip
-        """Rows plus their raw measure (ts_rank_cd; cosine distance for vectors) last, best
-        first, then id, space id (and conversation for messages and Turns), at most k."""
-        if semantic:  # the distance itself keeps the ordering indexable
-            measure = f"{alias}.embedding <=> %(vector)s::vector"
-            condition = f"{alias}.embedding IS NOT NULL"
-            order = "ASC"
+    def _covering_episode(
+        self, alias: str, space_ids: list[str] | None, domains: list[str] | None
+    ) -> tuple[str, list[Any]]:
+        """LATERAL join on `e`: the first visible Episode of the same project and conversation
+        that covers message `m` (its msg_seq) or Turn `u` (both of its ends)."""
+        if alias == "m":
+            covers = "m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"
         else:
-            measure = f"ts_rank_cd({alias}.search_tsv, q)"
-            source += f" CROSS JOIN (SELECT {_EV_TS_QUERY} AS q) query_terms"
-            condition = f"{alias}.search_tsv @@ q"
-            order = "DESC"
-        tie = ", conversation_id" if alias in {"u", "m"} else ""
-        cur.execute(
-            self._q(
-                f"""SELECT {fields}, {measure} AS measure {source} WHERE {where} AND {condition}
-                    ORDER BY measure {order}, id, space_id{tie} LIMIT %(k)s"""
-            ),
+            covers = (
+                "first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"
+            )
+        visible, params = self._visible(space_ids, domains)
+        return (
+            f"""JOIN LATERAL (
+                SELECT e.id, e.space_id, e.topic_id
+                FROM {self.schema}.episodes e JOIN {self.schema}.spaces s ON s.id = e.space_id
+                WHERE s.project_id = {alias}.project_id
+                  AND e.conversation_key = {alias}.conversation_key AND {covers} AND {visible}
+                ORDER BY e.space_id, e.id LIMIT 1) e ON true""",
             params,
         )
-        return cur.fetchall()
+
+    def _turn_ends(self) -> str:
+        """The first and the last message of Turn `u` (turns store only their message ids)."""
+        return f"""JOIN {self.schema}.messages first_msg
+                ON (first_msg.project_id, first_msg.conversation_key, first_msg.message_id) =
+                   (u.project_id, u.conversation_key, u.msg_ids[1])
+            JOIN {self.schema}.messages last_msg
+                ON (last_msg.project_id, last_msg.conversation_key, last_msg.message_id) =
+                   (u.project_id, u.conversation_key, u.msg_ids[cardinality(u.msg_ids)])"""
 
     def _search_episodes(
-        self, space_ids: list[str] | None, query: str | list[float],
-        domains: list[str] | None, top_k: int, semantic: bool,
-    ) -> list[EpisodeHit]:  # fmt: skip
-        params = {**self._evidence_params(space_ids, domains), "k": top_k}
+        self,
+        space_ids: list[str] | None,
+        query: str | list[float],
+        domains: list[str] | None,
+        top_k: int,
+    ) -> list[EpisodeHit]:
+        semantic = not isinstance(query, str)
         if semantic:
-            params["vector"] = _vector_text(query)
+            measure, terms, head = "e.embedding <=> %s::vector", "", [_vector_text(query)]
+            match, order = "e.embedding IS NOT NULL", "ASC"
         else:
-            params["query"] = query
-        where = f"{_EV_SCOPE} AND e.episode_summary <> ''"
+            measure, head = "ts_rank_cd(e.search_tsv, q.value)", [self._ts_config, query]
+            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
+            match, order = "e.search_tsv @@ q.value", "DESC"
+        visible, params = self._visible(space_ids, domains)
         with self._tx() as cur:
-            rows = self._ranked_evidence(
-                cur, _EPISODE_COLS, _EV_EPISODES, where, params, "e", semantic=semantic
+            cur.execute(
+                f"""SELECT {_EPISODE_COLS}, {measure} AS measure
+                    FROM {self.schema}.episodes e
+                    JOIN {self.schema}.spaces s ON s.id = e.space_id{terms}
+                    WHERE e.episode_summary <> '' AND {match} AND {visible}
+                    ORDER BY measure {order}, e.id, e.space_id LIMIT %s""",
+                [*head, *params, top_k],
             )
+            rows = cur.fetchall()
         return [
-            EpisodeHit(episode=_episode(r[:-1]), score=1 - r[-1] if semantic else r[-1])
-            for r in rows
+            EpisodeHit(episode=_episode(row[:-1]), score=1 - row[-1] if semantic else row[-1])
+            for row in rows
         ]
 
     def search_episodes_by_fulltext(
@@ -1051,7 +989,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EpisodeHit]:
         if not query_text.strip() or top_k <= 0:
             return []
-        return self._search_episodes(space_ids, query_text, domains, top_k, False)
+        return self._search_episodes(space_ids, query_text, domains, top_k)
 
     def search_episodes_by_embedding(
         self,
@@ -1062,7 +1000,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EpisodeHit]:
         if top_k <= 0:
             return []
-        return self._search_episodes(space_ids, query_vec, domains, top_k, True)
+        return self._search_episodes(space_ids, query_vec, domains, top_k)
 
     def search_messages_by_fulltext(
         self,
@@ -1073,13 +1011,20 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[MessageHit]:
         if not query_text.strip() or top_k <= 0:
             return []
-        params = {**self._evidence_params(space_ids, domains), "k": top_k, "query": query_text}
+        covering, params = self._covering_episode("m", space_ids, domains)
         with self._tx() as cur:
-            rows = self._ranked_evidence(
-                cur, _MESSAGE_COLS, _evidence_source("message"), "m.role <> 'system'", params,
-                "m", semantic=False,
-            )  # fmt: skip
-        return [MessageHit(**_message(r[:-1]), score=r[-1]) for r in rows]
+            cur.execute(
+                f"""SELECT {_MESSAGE_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
+                    FROM {self.schema}.messages m
+                    CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
+                    {covering}
+                    WHERE m.role <> 'system' AND m.search_tsv @@ q.value
+                    ORDER BY measure DESC, m.message_id, e.space_id, m.conversation_key
+                    LIMIT %s""",
+                [self._ts_config, query_text, *params, top_k],
+            )
+            rows = cur.fetchall()
+        return [MessageHit(**_message(row[:-1]), score=row[-1]) for row in rows]
 
     def search_turns_by_embedding(
         self,
@@ -1090,16 +1035,18 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[TurnHit]:
         if top_k <= 0:
             return []
-        params = {
-            **self._evidence_params(space_ids, domains),
-            "k": top_k,
-            "vector": _vector_text(query_vec),
-        }
+        covering, params = self._covering_episode("u", space_ids, domains)
         with self._tx() as cur:
-            rows = self._ranked_evidence(
-                cur, _TURN_COLS, _evidence_source("turn"), "TRUE", params, "u", semantic=True
+            cur.execute(
+                f"""SELECT {_TURN_COLS}, u.embedding <=> %s::vector AS measure
+                    FROM {self.schema}.turns u {self._turn_ends()}
+                    {covering}
+                    WHERE u.embedding IS NOT NULL
+                    ORDER BY measure, u.turn_id, e.space_id, u.conversation_key LIMIT %s""",
+                [_vector_text(query_vec), *params, top_k],
             )
-        return [TurnHit(**_turn(r[:-1]), score=1 - r[-1]) for r in rows]
+            rows = cur.fetchall()
+        return [TurnHit(**_turn(row[:-1]), score=1 - row[-1]) for row in rows]
 
     def get_messages_by_ids(
         self,
@@ -1109,50 +1056,26 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EvidenceMessage]:
         if not pairs:
             return []
+        visible, params = self._visible(space_ids, domains)
         with self._tx() as cur:
             cur.execute(
-                self._q(
-                    f"""SELECT {_MESSAGE_COLS} {_EV_EPISODES}{_EV_MESSAGES}
-                    JOIN unnest(%(episodes)s::text[], %(ids)s::text[]) WITH ORDINALITY
-                        AS hit(eid, mid, n) ON hit.eid = e.id AND hit.mid = m.message_id
-                    WHERE {_EV_SCOPE} AND m.role <> 'system'
-                    ORDER BY hit.n"""
-                ),
-                {
-                    **self._evidence_params(space_ids, domains),
-                    "episodes": [p[0] for p in pairs],
-                    "ids": [p[1] for p in pairs],
-                },
+                f"""SELECT {_MESSAGE_COLS}
+                    FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY
+                        AS hit(episode_id, message_id, n)
+                    JOIN {self.schema}.episodes e ON e.id = hit.episode_id
+                    JOIN {self.schema}.spaces s ON s.id = e.space_id
+                    JOIN {self.schema}.messages m ON m.project_id = s.project_id
+                        AND m.conversation_key = e.conversation_key
+                        AND m.message_id = hit.message_id
+                        AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                    WHERE m.role <> 'system' AND {visible}
+                    ORDER BY hit.n""",
+                [[p[0] for p in pairs], [p[1] for p in pairs], *params],
             )
             return [EvidenceMessage(**_message(row)) for row in cur.fetchall()]
 
-    def _find(
-        self,
-        kind: str,
-        memory_id: str,
-        space_ids: list[str] | None,
-        conversation_key: str | None,
-        domains: list[str] | None,
-    ) -> list[tuple]:
-        """Up to two matches, one per (space, conversation), by space id then conversation."""
-        cols, joins, where = _FIND[kind]
-        with self._tx() as cur:
-            cur.execute(
-                self._q(
-                    f"""SELECT DISTINCT ON (e.space_id, e.conversation_key) {cols}
-                    {_EV_EPISODES}{joins}
-                    WHERE {_EV_SCOPE} AND {where}
-                      AND (%(conversation)s::text IS NULL OR e.conversation_key = %(conversation)s)
-                    ORDER BY e.space_id, e.conversation_key, e.id LIMIT 2"""
-                ),
-                {
-                    **self._evidence_params(space_ids, domains),
-                    "id": memory_id,
-                    "conversation": conversation_key,
-                },
-            )
-            return cur.fetchall()
-
+    # Episodes of one space and conversation do not overlap, and a space belongs to one
+    # project: a find matches at most one row per (space, conversation).
     def find_episode(
         self,
         memory_id: str,
@@ -1160,8 +1083,18 @@ class PostgresProjectDB(BaseProjectDB):
         conversation_key: str | None = None,
         domains: list[str] | None = None,
     ) -> list[Episode]:
-        rows = self._find("episode", memory_id, space_ids, conversation_key, domains)
-        return [_episode(row) for row in rows]
+        visible, params = self._visible(space_ids, domains)
+        if conversation_key is not None:
+            visible += " AND e.conversation_key = %s"
+            params.append(conversation_key)
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {_EPISODE_COLS}
+                    FROM {self.schema}.episodes e JOIN {self.schema}.spaces s ON s.id = e.space_id
+                    WHERE e.id = %s AND e.episode_summary <> '' AND {visible}""",
+                [memory_id, *params],
+            )
+            return [_episode(row) for row in cur.fetchall()]
 
     def find_message(
         self,
@@ -1170,8 +1103,22 @@ class PostgresProjectDB(BaseProjectDB):
         conversation_key: str | None = None,
         domains: list[str] | None = None,
     ) -> list[EvidenceMessage]:
-        rows = self._find("message", memory_id, space_ids, conversation_key, domains)
-        return [EvidenceMessage(**_message(row)) for row in rows]
+        visible, params = self._visible(space_ids, domains)
+        if conversation_key is not None:
+            visible += " AND m.conversation_key = %s"
+            params.append(conversation_key)
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {_MESSAGE_COLS} FROM {self.schema}.messages m
+                    JOIN {self.schema}.episodes e ON e.conversation_key = m.conversation_key
+                        AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                    JOIN {self.schema}.spaces s
+                        ON s.id = e.space_id AND s.project_id = m.project_id
+                    WHERE m.message_id = %s AND m.role <> 'system' AND {visible}
+                    ORDER BY e.space_id, m.conversation_key LIMIT 2""",
+                [memory_id, *params],
+            )
+            return [EvidenceMessage(**_message(row)) for row in cur.fetchall()]
 
     def find_turn(
         self,
@@ -1180,8 +1127,23 @@ class PostgresProjectDB(BaseProjectDB):
         conversation_key: str | None = None,
         domains: list[str] | None = None,
     ) -> list[EvidenceTurn]:
-        rows = self._find("turn", memory_id, space_ids, conversation_key, domains)
-        return [EvidenceTurn(**_turn(row)) for row in rows]
+        visible, params = self._visible(space_ids, domains)
+        if conversation_key is not None:
+            visible += " AND u.conversation_key = %s"
+            params.append(conversation_key)
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {_TURN_COLS} FROM {self.schema}.turns u {self._turn_ends()}
+                    JOIN {self.schema}.episodes e ON e.conversation_key = u.conversation_key
+                        AND first_msg.msg_seq >= e.message_seq_start
+                        AND last_msg.msg_seq <= e.message_seq_end
+                    JOIN {self.schema}.spaces s
+                        ON s.id = e.space_id AND s.project_id = u.project_id
+                    WHERE u.turn_id = %s AND {visible}
+                    ORDER BY e.space_id, u.conversation_key LIMIT 2""",
+                [memory_id, *params],
+            )
+            return [EvidenceTurn(**_turn(row)) for row in cur.fetchall()]
 
     def list_conversation_messages(
         self,
@@ -1190,46 +1152,32 @@ class PostgresProjectDB(BaseProjectDB):
         limit: int | None,
         domains: list[str] | None = None,
     ) -> list[ConversationMessage]:
-        params = {
-            **self._evidence_params(space_ids, domains),
-            "conversation": conversation_key,
-            "limit": limit,
-        }
+        visible, params = self._visible(space_ids, domains)
+        covered = f"""SELECT 1 FROM {self.schema}.episodes e
+            JOIN {self.schema}.spaces s ON s.id = e.space_id
+            WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
+              AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
+        fields = ", ".join(f"m.{name}" for name in _CONVERSATION_FIELDS)
         with self._tx() as cur:
-            # The three statements see one snapshot.
+            # Both statements see one snapshot.
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            if space_ids:
-                cur.execute(
-                    self._q(f"SELECT s.id FROM {SCHEMA}.spaces s WHERE {_EV_SPACE}"), params
-                )
-                if {row[0] for row in cur.fetchall()} != set(space_ids):
-                    raise SpaceNotFoundError(f"Space not found among {sorted(set(space_ids))}")
             cur.execute(
-                self._q(
-                    f"""SELECT DISTINCT s.project_id {_EV_EPISODES}{_EV_MESSAGES}
-                    WHERE {_EV_SCOPE} AND e.conversation_key = %(conversation)s LIMIT 2"""
-                ),
-                params,
+                f"""SELECT DISTINCT m.project_id FROM {self.schema}.messages m
+                    WHERE m.conversation_key = %s AND EXISTS ({covered}) LIMIT 2""",
+                [conversation_key, *params],
             )
             if len(cur.fetchall()) > 1:
                 raise AmbiguousConversationError(
                     f"Conversation {conversation_key} is visible in more than one project"
                 )
             cur.execute(
-                self._q(
-                    f"""SELECT * FROM (
-                        SELECT {", ".join(f"m.{name}" for name in _CONVERSATION_FIELDS)}
-                        FROM {SCHEMA}.messages m
-                        WHERE m.conversation_key = %(conversation)s
-                          AND m.role IN ('user', 'assistant', 'tool')
-                          AND EXISTS (SELECT 1 {_EV_EPISODES} WHERE {_EV_SCOPE}
-                              AND m.project_id = s.project_id
-                              AND m.conversation_key = e.conversation_key
-                              AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end)
-                        ORDER BY m.msg_seq DESC LIMIT %(limit)s) page
-                    ORDER BY msg_seq"""
-                ),
-                params,
+                f"""SELECT * FROM (
+                        SELECT {fields} FROM {self.schema}.messages m
+                        WHERE m.conversation_key = %s AND m.role IN ('user', 'assistant', 'tool')
+                          AND EXISTS ({covered})
+                        ORDER BY m.msg_seq DESC LIMIT %s) page
+                    ORDER BY msg_seq""",
+                [conversation_key, *params, limit],
             )
             return [
                 ConversationMessage.model_validate(
