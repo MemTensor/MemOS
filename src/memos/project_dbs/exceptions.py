@@ -44,3 +44,8 @@ class SpaceClearedError(ProjectDBError):
 
 class VersionConflictError(ProjectDBError):
     """A topic version differs from expected_version; the change set is rolled back."""
+
+
+class AmbiguousConversationError(ProjectDBError):
+    """Without a project restriction, the conversation key is visible under more than one
+    project; the caller must narrow the scope."""

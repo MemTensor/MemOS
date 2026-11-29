@@ -20,6 +20,7 @@ from typing import Any, Literal
 from memos.configs.project_db import PostgresProjectDBConfig
 from memos.dependency import require_python_package
 from memos.log import get_logger
+from memos.project_dbs import postgres_evidence as evidence
 from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB
 from memos.project_dbs.exceptions import (
     DomainAlreadyExistsError,
@@ -32,11 +33,17 @@ from memos.project_dbs.exceptions import (
 )
 from memos.project_dbs.item import (
     AnyEntry,
+    ConversationMessage,
     Decision,
     Domain,
     DomainUpdate,
     EntryHit,
     EntryStatus,
+    Episode,
+    EpisodeHit,
+    EvidenceMessage,
+    EvidenceTurn,
+    MessageHit,
     Page,
     SearchHit,
     Space,
@@ -44,6 +51,7 @@ from memos.project_dbs.item import (
     TopicChangeResult,
     TopicChangeSet,
     TopicFilter,
+    TurnHit,
 )
 from memos.project_dbs.postgres_migration import is_legacy_layout, migrate_legacy_layout
 from memos.project_dbs.postgres_rows import (
@@ -848,3 +856,117 @@ class PostgresProjectDB(BaseProjectDB):
             top_k,
             per_topic,
         )
+
+    # ---------- retrieval reads: Episodes, messages, Turns (see postgres_evidence) ----------
+    def _scope(self, space_ids: list[str] | None, domains: list[str] | None) -> dict:
+        return evidence.scope_params(space_ids, domains, self.schema)
+
+    def search_episodes_by_fulltext(
+        self,
+        space_ids: list[str] | None,
+        query_text: str,
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[EpisodeHit]:
+        if not query_text.strip() or top_k <= 0:
+            return []
+        scope = self._scope(space_ids, domains)
+        with self._tx() as cur:
+            return evidence.search_episodes(cur, self.schema, scope, query_text, top_k, False)
+
+    def search_episodes_by_embedding(
+        self,
+        space_ids: list[str] | None,
+        query_vec: list[float],
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[EpisodeHit]:
+        if top_k <= 0:
+            return []
+        scope = self._scope(space_ids, domains)
+        with self._tx() as cur:
+            return evidence.search_episodes(cur, self.schema, scope, query_vec, top_k, True)
+
+    def search_messages_by_fulltext(
+        self,
+        space_ids: list[str] | None,
+        query_text: str,
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[MessageHit]:
+        if not query_text.strip() or top_k <= 0:
+            return []
+        scope = self._scope(space_ids, domains)
+        with self._tx() as cur:
+            return evidence.search_messages(cur, self.schema, scope, query_text, top_k)
+
+    def search_turns_by_embedding(
+        self,
+        space_ids: list[str] | None,
+        query_vec: list[float],
+        domains: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[TurnHit]:
+        if top_k <= 0:
+            return []
+        scope = self._scope(space_ids, domains)
+        with self._tx() as cur:
+            return evidence.search_turns(cur, self.schema, scope, query_vec, top_k)
+
+    def get_messages_by_ids(
+        self,
+        space_ids: list[str] | None,
+        domains: list[str] | None,
+        pairs: list[tuple[str, str]],
+    ) -> list[EvidenceMessage]:
+        if not pairs:
+            return []
+        scope = self._scope(space_ids, domains)
+        with self._tx() as cur:
+            return evidence.messages_by_ids(cur, self.schema, scope, list(pairs))
+
+    def _find(self, kind, memory_id, space_ids, conversation_key, domains) -> list:
+        scope = self._scope(space_ids, domains)
+        with self._tx() as cur:
+            return evidence.find(cur, self.schema, scope, kind, memory_id, conversation_key)
+
+    def find_episode(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+        domains: list[str] | None = None,
+    ) -> list[Episode]:
+        return self._find("episode", memory_id, space_ids, conversation_key, domains)
+
+    def find_message(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+        domains: list[str] | None = None,
+    ) -> list[EvidenceMessage]:
+        return self._find("message", memory_id, space_ids, conversation_key, domains)
+
+    def find_turn(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+        domains: list[str] | None = None,
+    ) -> list[EvidenceTurn]:
+        return self._find("turn", memory_id, space_ids, conversation_key, domains)
+
+    def list_conversation_messages(
+        self,
+        conversation_key: str,
+        space_ids: list[str] | None,
+        limit: int | None,
+        domains: list[str] | None = None,
+    ) -> list[ConversationMessage]:
+        scope = self._scope(space_ids, domains)
+        with self._tx() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            return evidence.conversation_messages(
+                cur, self.schema, scope, space_ids, conversation_key, limit
+            )

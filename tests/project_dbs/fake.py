@@ -565,3 +565,31 @@ class FakeProjectDB(BaseProjectDB):
         topic_ids=None,
     ):  # fmt: skip
         raise NotImplementedError
+
+    # ---------- retrieval reads: not implemented (the fake keeps no messages / Episodes) ----------
+    def search_episodes_by_fulltext(self, space_ids, query_text, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def search_episodes_by_embedding(self, space_ids, query_vec, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def search_messages_by_fulltext(self, space_ids, query_text, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def search_turns_by_embedding(self, space_ids, query_vec, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def get_messages_by_ids(self, space_ids, domains, pairs):
+        raise NotImplementedError
+
+    def find_episode(self, memory_id, space_ids, conversation_key=None, domains=None):
+        raise NotImplementedError
+
+    def find_message(self, memory_id, space_ids, conversation_key=None, domains=None):
+        raise NotImplementedError
+
+    def find_turn(self, memory_id, space_ids, conversation_key=None, domains=None):
+        raise NotImplementedError
+
+    def list_conversation_messages(self, conversation_key, space_ids, limit, domains=None):
+        raise NotImplementedError
