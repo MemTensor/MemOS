@@ -1,13 +1,9 @@
 from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 
-from memos.project_memory.add_layout import import_topics
 from memos.project_memory.add_merge import prepare_merge, rebase_append_only, rewrite_metadata
-from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.judge import ModelError
-from memos.project_memory.service import ProjectMemoryService
 from tests.project_memory import test_add_store
 
 
@@ -476,52 +472,6 @@ def test_archived_member_stance_still_fences_an_older_statement():
 
     late = with_stance(topic, "bob", "Export hourly.", 3)
     assert late["decisions"] == [current]
-
-
-def test_relational_search_and_get_keep_member_stance_times_private(add_store, project_db):
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    topic = with_stance(topic, "bob", "Export daily.", 5, same_as="current")
-    (stored,) = topic["decisions"]
-    decision_id = stored["id"]
-    with add_store.transaction() as cur:
-        cur.execute(
-            "INSERT INTO spaces (id, project_id, space_name) VALUES ('space', 'project-a', 'A')"
-        )
-        cur.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('domain', 'space', 'product')"
-        )
-        import_topics(
-            cur,
-            [
-                {
-                    **topic,
-                    "id": "topic",
-                    "space_id": "space",
-                    "domain_id": "domain",
-                    "topic_name": "Exports",
-                    "topic_summary": "Export daily.",
-                }
-            ],
-        )
-    (projected_topic,) = add_store.read_topics("space")
-    (projected_decision,) = projected_topic["decisions"]
-    assert projected_decision["_member_stance_times"]["bob"] == "2026-11-19T05:00:00+00:00"
-
-    service = ProjectMemoryService(
-        RelationalProjectView(add_store), Writer(), project_db=project_db
-    )
-    request = SimpleNamespace(
-        project_id="project-a",
-        space_ids=["space"],
-        query="Export daily",
-    )
-    (search_topic,) = service.search_result(request)["project_item_list"]
-    (get_topic,) = service.get_by_id("topic")["topic_detail_list"]
-    (get_item,) = service.get_by_id(decision_id)["project_item_list"]
-    for row in (search_topic["decisions"][0], get_topic["decisions"][0], get_item):
-        assert row["id"] == decision_id
-        assert row["time"] == "2026-11-19T01:00:00+00:00"
-        assert "_member_stance_times" not in row
 
 
 def test_decision_update_shows_the_original_quotes():

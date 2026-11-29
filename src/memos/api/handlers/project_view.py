@@ -28,13 +28,9 @@ __all__ = [
     "ProjectHTTPError",
     "accept_add",
     "delete_topics",
-    "get_by_id",
-    "get_topic",
-    "list_topics",
     "merge_task_status",
     "only_project",
     "project_enabled",
-    "search_topics",
     "task_status",
     "wants_project_view",
 ]
@@ -136,19 +132,6 @@ def require_plugin_or_400(request: Any) -> None:
         )
 
 
-def _fill_readable_cube_ids(request: Any) -> None:
-    """When only project memory is requested and readable_cube_ids is not set,
-    fill it with space_ids so the enterprise validator (which requires
-    readable_cube_ids) does not reject the request.
-    """
-    if not getattr(request, "readable_cube_ids", None):
-        space_ids = getattr(request, "space_ids", None) or []
-        if isinstance(space_ids, str):
-            space_ids = [space_ids]
-        if space_ids:
-            object.__setattr__(request, "readable_cube_ids", list(space_ids))
-
-
 def _single(hook: str, **kwargs: Any) -> Any:
     """Call the one plugin callback of a single-provider hook.
 
@@ -186,37 +169,6 @@ def _call(hook: str, **kwargs: Any) -> Any:
 def accept_add(request: Any) -> dict[str, Any]:
     """Store messages and enqueue project-memory work. Returns {task_id, status, ...}."""
     return _call(H.PROJECT_MEMORY_ACCEPT, request=request)
-
-
-def search_topics(request: Any) -> list[dict[str, Any]]:
-    return _call(H.PROJECT_MEMORY_SEARCH, request=request) or []
-
-
-def list_topics(request: Any) -> dict[str, Any]:
-    return _call(H.PROJECT_MEMORY_GET, request=request) or {}
-
-
-def get_by_id(memory_id: str) -> dict[str, Any] | None:
-    """Return a project topic or item by ID, or None for the core lookup."""
-    if not project_enabled():
-        return None
-    return _single(H.PROJECT_MEMORY_GET_BY_ID, memory_id=memory_id)
-
-
-def get_topic(memory_id: str) -> dict[str, Any] | None:
-    found = get_by_id(memory_id) or {}
-    topics = found.get("topic_detail_list") or []
-    return topics[0] if topics else None
-
-
-def get_messages(request: Any) -> dict[str, Any]:
-    messages = _call(
-        H.PROJECT_MEMORY_MESSAGES,
-        conversation_id=request.conversation_id,
-        space_id=request.space_id,
-        limit=request.message_limit_number,
-    )
-    return {"message_detail_list": messages or []}
 
 
 def delete_topics(request: Any) -> dict[str, Any]:
