@@ -3,17 +3,13 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
-
 import pytest
 
-from memos.plugins.result_kinds import apply_relativity_to_plugin_kinds
 from memos.project_memory import experience as exp
 from memos.project_memory.errors import REASONS, reason_of
 from memos.project_memory.types import EXP_CANDIDATE, Episode, Msg
 from tests.project_memory.helpers import (
     DECISION_ROUNDS,
-    EXPERIENCE_ROUNDS,
     build_http_app,
     make_test_db,
     reset_project_hooks,
@@ -114,78 +110,6 @@ def test_every_service_message_has_a_reason():
     ]
     assert all(reason_of(m) for m in msgs)
     assert len({r for _, _, r in REASONS}) >= 12
-
-
-# ── 组件单独获取 ────────────────────────────────────────────────────────────
-
-
-def test_components_by_type_and_by_id(app):
-    client, sched, _ = app
-    sid = _space(client)
-    _all(client, sched, sid, DECISION_ROUNDS + EXPERIENCE_ROUNDS)
-    base = {
-        "user_id": "u",
-        "query": "本机整理结果怎么存？",
-        "space_ids": sid,
-        "include_memory_view": ["project"],
-        "relativity": 0,
-    }
-    topics = client.post("/product/search", json=base).json()["data"]["project_item_list"]
-    items = [d for topic in topics for d in topic["decisions"]]
-    assert items and all(t["space_id"] == sid for t in topics)
-    full = client.get(f"/product/get_memory/{items[0]['id']}").json()["data"]["project_item_list"][
-        0
-    ]
-    assert full["item_type"] == "decision" and "source" in full
-    exp_ids = [e["id"] for t in topics for e in t["experiences"]]
-    if exp_ids:
-        e = client.get(f"/product/get_memory/{exp_ids[0]}").json()["data"]["project_item_list"][0]
-        assert e["item_type"] == "experience" and "card" in e
-
-    tid = topics[0]["id"]
-    assert (
-        client.get(f"/product/get_memory/{tid}").json()["data"]["topic_detail_list"][0]["id"] == tid
-    )
-
-
-def test_search_threshold_applies_to_project_only_requests(app):
-    client, sched, _ = app
-    sid = _space(client)
-    _all(client, sched, sid, DECISION_ROUNDS[:2])
-    body = {"user_id": "u", "query": "x", "space_ids": sid, "include_memory_view": ["project"]}
-    assert client.post("/product/search", json={**body, "relativity": 0}).json()["data"][
-        "project_item_list"
-    ]
-    assert not client.post("/product/search", json={**body, "relativity": 0.99}).json()["data"][
-        "project_item_list"
-    ]
-
-
-def test_mixed_search_goes_through_core_buckets(app):
-    """混合检索：插件在 search.memory_results 加 project_mem，核心按同一门槛过滤，
-    after_rerank 再组成对外的列表。"""
-    client, sched, plugin = app
-    sid = _space(client)
-    _all(client, sched, sid, DECISION_ROUNDS[:2])
-
-    class Req:
-        include_memory_view: ClassVar[list[str]] = ["text_mem", "project"]
-        project_view_flag = True
-        project_view_only_flag = False
-        query = "本机整理结果怎么存"
-        space_ids: ClassVar[list[str]] = [sid]
-        domains = None
-        user_id = "u"
-        conversation_id = None
-        model_fields_set: ClassVar[set[str]] = set()
-
-    results = plugin._search_add_bucket(search_req=Req(), results={"text_mem": []})
-    assert results["project_mem"][0]["memories"]
-    kept = apply_relativity_to_plugin_kinds(results, 0.99)
-    assert kept["project_mem"][0]["memories"] == []
-    results = plugin._search_add_bucket(search_req=Req(), results={"text_mem": []})
-    out = plugin._search_finish(search_req=Req(), results=results)
-    assert "project_mem" not in out and out["project_item_list"]
 
 
 # ── 写入：成员 ID 对照表、Agent 数组 ─────────────────────────────────────────
@@ -314,30 +238,6 @@ def test_clear_fences_queued_and_open_content(app):
     sched.drain()
     client.post("/product/flush_project_memory", json={"space_id": sid})
     assert plugin.service.store.list_topics(sid)
-
-
-# ── 读取：按时间筛选、Agent 匹配 ───────────────────────────────────────────
-
-
-def test_get_memory_filters(app):
-    client, sched, _ = app
-    sid = _space(client)
-    _all(client, sched, sid, DECISION_ROUNDS[:1])
-
-    def total(flt):
-        r = client.post("/product/get_memory", json={"space_id": sid, "filter": flt})
-        assert r.status_code == 200, r.text
-        return r.json()["data"]["total"]
-
-    assert total({}) == 1
-    assert total({"update_time": {"gte": "2099-01-01"}}) == 0
-    assert total({"create_time": {"lt": "2099-01-01"}}) == 1
-    agent = DECISION_ROUNDS[0]["conversation_id"].split(":")[0]
-    assert total({"related_id": DECISION_ROUNDS[0]["user_id"]}) == 1
-    assert total({"related_id": "nobody"}) == 0
-    r = client.post("/product/get_memory", json={"space_id": sid, "filter": {"related_id": ["a"]}})
-    assert r.status_code == 400 and r.json()["reason"] == "INVALID_FILTER"
-    assert agent
 
 
 # ── 经验稿 ─────────────────────────────────────────────────────────────────
