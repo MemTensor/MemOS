@@ -304,13 +304,99 @@ def test_topic_ids_stay_inside_the_scope_and_the_given_topics(pg_db, tied, world
     assert {h.entry.topic_id for h in many} == set(tied["topics"])
 
 
-def test_session_order_is_a_stable_resort_of_the_result(pg_db, tied):
-    """The store also orders ties by "topic is in the current conversation"; callers get
-    that order by a stable sort of the hits on (score, current conversation)."""
+def test_topic_ids_order_ties_by_the_current_conversation(pg_db, tied):
+    """Like the store, ties put the entries of topics from the current conversation first."""
     ids = tied["topics"]
-    expected = _store_rows(pg_db, ids, 10, query="rollback", session="c1")
-    hits = pg_db.search_entries_by_fulltext([tied["space"].id], "rollback", topic_ids=ids,
-                                            per_topic=10)  # fmt: skip
-    current = {ids[1]}
-    hits = sorted(hits, key=lambda h: (-h.score, h.entry.topic_id not in current))
-    assert [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
+    for session in ("c1", "c2", None):
+        expected = _store_rows(pg_db, ids, 10, query="rollback", session=session)
+        hits = pg_db.search_entries_by_fulltext(
+            [tied["space"].id], "rollback", topic_ids=ids, per_topic=10, conversation_id=session
+        )
+        assert [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
+        expected = [
+            (t, i, 1 - m) for t, i, m in _store_rows(pg_db, ids, 10, vector=Q, session=session)
+        ]
+        hits = pg_db.search_entries_by_embedding(
+            [tied["space"].id], Q, topic_ids=ids, per_topic=10, conversation_id=session
+        )
+        assert [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
+
+
+# ---------- topics: the first stage of RetrievalStore._topics ----------
+@pytest.fixture
+def tied_topics(pg_db):
+    """Topics of two spaces and two domains whose text and vectors tie, each from its own
+    source conversation, plus one that matches neither the text nor (no vector) the query."""
+    from memos.project_dbs.item import Source
+
+    spaces = [
+        pg_db.create_space("topics-tied", f"s{n}", domains=[Domain(domain="dev"), Domain(domain="ops")])
+        for n in range(2)
+    ]  # fmt: skip
+    creates = [  # space, domain, name, embedding, conversation
+        (0, "dev", "rollback drill", Q, "c0"), (0, "dev", "rollback drill", Q, "c1"),
+        (0, "ops", "rollback drill", Q, "c2"), (0, "dev", "rollback plan drill", vec(0.6, 0.8), "c3"),
+        (0, "dev", "deploy notes", None, "c4"), (1, "dev", "rollback drill", Q, "c1"),
+    ]  # fmt: skip
+    for space, domain, name, embedding, conversation in creates:
+        pg_db.apply_changes(
+            TopicChangeSet(
+                space_id=spaces[space].id,
+                accept_time=NOW,
+                creates=[
+                    TopicCreate(domain=domain, topic_name=name, topic_summary="s",
+                                topic_description="d", first_chat_time=NOW, last_chat_time=NOW,
+                                sources=[Source(conversation_id=conversation)],
+                                embedding=embedding)
+                ],
+            )
+        )  # fmt: skip
+    yield [s.id for s in spaces]
+    for space in spaces:
+        pg_db.delete_space(space.id)
+
+
+def _store_topics(pg_db, spaces, domains, session, k, query="", vector=None):
+    """The topic query of RetrievalStore._topics (first stage), as the store runs it."""
+    import json
+
+    from memos.project_memory.store import DOMAIN, SPACE, TOPICS, RetrievalStore, _ranked
+
+    params = {
+        "tenant": None,
+        "spaces": spaces,
+        "domains": list(domains or []),
+        "k": k,
+        "query": query,
+        "session": session,
+        "config": "project_memory.zh",
+        "vector": None if vector is None else json.dumps(vector),
+    }
+    cols = "t.id,t.space_id,t.conversation_ids,'topic' AS kind"
+    with RetrievalStore(pg_db.pool).cursor() as cur:
+        rows = _ranked(cur, cols, TOPICS, f"{SPACE} AND {DOMAIN}", params, "t",
+                       semantic=vector is not None)  # fmt: skip
+    return [(r["id"], r["space_id"], r["measure"], session in r["conversation_ids"]) for r in rows]
+
+
+@pytest.mark.parametrize("session", [None, "c1", "c3", "nope"])
+@pytest.mark.parametrize("k", [1, 2, 10])
+def test_topic_recall_reproduces_the_retrieval_store_topic_query(pg_db, tied_topics, session, k):
+    a, b = tied_topics
+    for spaces in ([a], [a, b]):
+        for domains in (None, ["dev"]):
+            expected = _store_topics(pg_db, spaces, domains, session, k, query="rollback drill")
+            hits = pg_db.search_topics_by_fulltext(
+                spaces, "rollback drill", domains=domains, top_k=k, conversation_id=session
+            )
+            got = [(h.topic.id, h.topic.space_id, h.score, h.in_conversation) for h in hits]
+            assert expected and got == expected, (spaces, domains)
+            expected = [
+                (i, s, 1 - m, c)
+                for i, s, m, c in _store_topics(pg_db, spaces, domains, session, k, vector=Q)
+            ]
+            hits = pg_db.search_topics_by_embedding(
+                spaces, Q, domains=domains, top_k=k, conversation_id=session
+            )
+            got = [(h.topic.id, h.topic.space_id, h.score, h.in_conversation) for h in hits]
+            assert expected and got == expected, (spaces, domains)

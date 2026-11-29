@@ -210,8 +210,12 @@ class BaseProjectDB(ABC):
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
+        conversation_id: str | None = None,
     ) -> list[SearchHit]:
-        """Recall topic headers by cosine similarity within the supplied filters."""
+        """The topic stage of retrieval: the top_k topics with a vector, by cosine distance,
+        ties: topics of conversation_id first, then topic id, then space id. Score is
+        1 - cosine distance (raw, no threshold); in_conversation tells whether the topic
+        comes from conversation_id."""
 
     @abstractmethod
     def search_topics_by_fulltext(
@@ -221,8 +225,10 @@ class BaseProjectDB(ABC):
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
+        conversation_id: str | None = None,
     ) -> list[SearchHit]:
-        """Recall topic headers matching any query term, best match first."""
+        """Like search_topics_by_embedding for topics matching any query term (name, summary,
+        description); score is ts_rank_cd, best first."""
 
     @abstractmethod
     def search_entries_by_embedding(
@@ -234,6 +240,7 @@ class BaseProjectDB(ABC):
         top_k: int = 20,
         per_topic: int = 6,
         topic_ids: list[str] | None = None,
+        conversation_id: str | None = None,
     ) -> list[EntryHit]:
         """Recall entries; decision child rows count for their decision (best score kept);
         retired experiences are skipped. filters apply to the topic modification times.
@@ -244,9 +251,8 @@ class BaseProjectDB(ABC):
         topic_ids given ([] gives []): only inside those topics (still within space_ids,
         domains and filters); top_k is not used. This is the entry stage of retrieval: per
         topic the per_topic best entries (score, then entry id), all of them ordered by
-        score (raw: 1 - cosine distance, no threshold), then entry id, then space id. Ties
-        on score are not ordered by the current conversation; callers that need it re-sort
-        stably."""
+        score (raw: 1 - cosine distance, no threshold), then entries of topics from
+        conversation_id, then entry id, then space id (conversation_id is used only here)."""
 
     @abstractmethod
     def search_entries_by_fulltext(
@@ -258,6 +264,7 @@ class BaseProjectDB(ABC):
         top_k: int = 20,
         per_topic: int = 6,
         topic_ids: list[str] | None = None,
+        conversation_id: str | None = None,
     ) -> list[EntryHit]:
         """Same as search_entries_by_embedding, matching any query term. Scores: ts_rank
         without topic_ids; ts_rank_cd with topic_ids (as the retrieval entry stage)."""
