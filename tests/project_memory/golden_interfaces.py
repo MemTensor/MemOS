@@ -1427,7 +1427,9 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
         service = ProjectMemoryService(
             RelationalProjectView(store), ModelHub(llm=None), project_db=project_db
         )
-        retrieval = ProjectRetrieval(RetrievalStore(store.pool, schema), query_vector)
+        retrieval = ProjectRetrieval(
+            RetrievalStore(store.pool, schema, db=project_db), query_vector
+        )
         gateway = {
             AUTH_HEADERS["alpha"]: ProjectAccess(
                 "proj-alpha", frozenset(("space-alpha", "space-ops", "space-empty"))
