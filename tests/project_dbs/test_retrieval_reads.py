@@ -381,6 +381,26 @@ def test_find_matches_the_store_get(pg_db, world, kind, memory_id):
             assert got == want, (spaces, domains, conversation)
 
 
+def test_find_turn_out_of_order_takes_one_episode_per_conversation(pg_db, world):
+    """A Turn whose msg_ids run backwards lies in both Episodes of space a / c1."""
+    a, b, h = world["a"], world["b"], world["h"]
+    with pg_db._tx() as cur:
+        cur.execute(
+            """INSERT INTO project_memory.turns (project_id, conversation_key, turn_id, msg_ids,
+                   content) VALUES (%s, 'c1', 'urev', '{m5,m2}', 'reversed')""",
+            (world["p1"],),
+        )
+    for spaces in ([a], [a, b], None):
+        expected = _store_get(pg_db, spaces, None, "turn", "urev", None)
+        found = pg_db.find_turn("urev", spaces)
+        if expected == "ambiguous":
+            assert len({(x.space_id, x.turn.conversation_key) for x in found}) == 2
+            continue
+        (one,) = found
+        assert (one.space_id, one.episode_id) == (expected["space_id"], expected["episode_id"])
+    assert pg_db.find_turn("urev", [a])[0].episode_id == f"{h}_ea1"
+
+
 def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
     a, b = world["a"], world["b"]
     found = pg_db.find_message("m1", None)
@@ -402,6 +422,8 @@ def _store_messages(pg_db, spaces, domains, conversation, limit):
     try:
         return RetrievalStore(pg_db.pool).messages(scope, conversation, limit)
     except MissingSpaceError:
+        if "missing" not in (spaces or ()):
+            raise
         # The store checked the spaces; storage leaves that to its caller.
         existing = [s for s in spaces if s != "missing"]
         return _store_messages(pg_db, existing, domains, conversation, limit)
@@ -433,10 +455,6 @@ def test_conversation_messages_match_the_store(pg_db, world):
                 assert _projected(got) == expected, (spaces, domains, conversation, limit)
 
 
-def page_all(pg_db, space):
-    return pg_db.list_conversation_messages("c1", [space], None)
-
-
 def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     a, b = world["a"], world["b"]
     page = pg_db.list_conversation_messages("c1", [a], 2)
@@ -446,7 +464,8 @@ def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     with pytest.raises(AmbiguousConversationError):  # c1 exists in both projects
         pg_db.list_conversation_messages("c1", None, None)
     # a missing space adds nothing; existence is the caller's check
-    assert pg_db.list_conversation_messages("c1", [a, "missing"], None) == page_all(pg_db, a)
+    with_missing = pg_db.list_conversation_messages("c1", [a, "missing"], None)
+    assert with_missing == pg_db.list_conversation_messages("c1", [a], None)
     assert pg_db.list_conversation_messages("c1", [], None) == []
 
 

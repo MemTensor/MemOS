@@ -229,7 +229,7 @@ class FakeProjectDB(BaseProjectDB):
         )
 
     def _display_key(self, row: dict):
-        """DISPLAY_ORDER of the PostgreSQL backend (get_topics_detail), before timeline."""
+        """display_order() of the PostgreSQL backend (get_topics_detail), before timeline."""
         if row["entry_type"] == "decision":
             k1, k2 = int(self._has_conflict(row["id"])), len(row["user_ids"])
         elif row["entry_type"] == "experience":
