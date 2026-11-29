@@ -18,6 +18,7 @@ from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore
+from tests.project_memory.helpers import project_db_on
 
 
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
@@ -33,7 +34,8 @@ def service():
     db = PostgresAddStore(
         {"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3}
     )
-    store = RetrievalStore(db.pool, db.schema_name)
+    project_db = project_db_on(dsn, db.schema_name)
+    store = RetrievalStore(db.pool, db.schema_name, project_db)
     with store.cursor() as cur:
         cur.execute("""
           INSERT INTO spaces(id,project_id,space_name)
@@ -41,16 +43,16 @@ def service():
           INSERT INTO domains(id,space_id,domain) VALUES ('dev','A','开发'),('ops','A','运维'),('b','B','开发');
           INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
                              sources,conversation_ids,first_chat_time,last_chat_time)
-          VALUES ('topic-db','A','dev','release','build summary','release notes',
+          VALUES ('topic_db','A','dev','release','build summary','release notes',
             '[{"user_id":["author"],"conversation_id":"builder"}]','{builder}',now(),now());
           UPDATE topics SET embedding='[0,1,0]';
           INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
-          VALUES ('decision-1','topic-db','A','decision','release now',now(),'{}'),
-                 ('exp-1','topic-db','A','experience','test build',now(),
+          VALUES ('decision-1','topic_db','A','decision','release now',now(),'{}'),
+                 ('exp-1','topic_db','A','experience','test build',now(),
                    '{"card":{"task_intent":"test","problem":"build","principle":"cache"},"exp_status":"verified","confidence":0.8}'),
-                 ('event-1','topic-db','A','timeline','release complete',now(),'{}');
+                 ('event-1','topic_db','A','timeline','release complete',now(),'{}');
           INSERT INTO project_entries(id,topic_id,space_id,entry_type,status,parent_decision_id,content,chat_time)
-          VALUES ('old','topic-db','A','decision',1,'decision-1','release later',now());
+          VALUES ('old','topic_db','A','decision',1,'decision-1','release later',now());
           INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,chat_time,accept_time,task_id,content_sha256)
           VALUES ('tenant','builder','u',1,'user','release plan',now(),now(),'job','fixture'),
                  ('tenant','builder','t',2,'tool','verbose output ERR409',now(),now(),'job','fixture'),
@@ -60,8 +62,8 @@ def service():
                  ('other','builder','u',1,'user','foreign release',now(),now(),'job','fixture');
           INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,message_seq_end,
                                topic_id,episode_summary,embedding,first_chat_time,last_chat_time)
-          VALUES ('ep','A','builder',1,3,'topic-db','release summary','[1,0,0]',now(),now()),
-                 ('ep2','A','second',1,1,'topic-db','lexical only',NULL,now(),now()),
+          VALUES ('ep','A','builder',1,3,'topic_db','release summary','[1,0,0]',now(),now()),
+                 ('ep2','A','second',1,1,'topic_db','lexical only',NULL,now(),now()),
                  ('other-ep','C','builder',1,1,NULL,'foreign summary','[1,0,0]',now(),now()),
                  ('partial','B','builder',2,4,NULL,NULL,NULL,now(),now());
           UPDATE messages SET tool_calls='[{"type":"function","id":"call","function":{"name":"build","arguments":"{}"}}]',tool_call_id='call'
@@ -74,6 +76,7 @@ def service():
         yield retrieval
     finally:
         retrieval.close()
+        project_db.close()
         with store.cursor() as cur:
             cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
         db.close()
@@ -156,7 +159,7 @@ def test_three_paths_fuse_highest_messages_and_return_summaries(client, service)
     data = search(client).json()["data"]
     assert not data["degraded"]
     (topic,) = project_hits(data, "topic")
-    assert topic["id"] == "topic-db"
+    assert topic["id"] == "topic_db"
     assert topic["decisions"][0]["history"][0]["content"] == "release later"
     assert [entry["id"] for entry in topic["timeline"]] == ["event-1"]
     hits = project_hits(data, "message", "turn")
@@ -240,13 +243,13 @@ def test_read_and_list_contract(client):
     )
     assert (topic["decisions"][0]["id"], topic["domain"]) == ("decision-1", "开发")
     assert get(client, "old").json()["data"]["id"] == "decision-1"
-    detail = get(client, "topic-db").json()["data"]
+    detail = get(client, "topic_db").json()["data"]
     assert detail["experiences"][0]["card"]["principle"] == "cache"
     assert "content" not in get(client, "decision-1", view="metadata").json()["data"]
     listing = client.post(
         "/product/get_memory", json={"space_id": "A", "filter": {"related_id": "author"}}
     ).json()["data"]
-    assert listing["total"] == 1 and listing["topic_detail_list"][0]["id"] == "topic-db"
+    assert listing["total"] == 1 and listing["topic_detail_list"][0]["id"] == "topic_db"
     assert (
         client.post(
             "/product/get_memory", json={"space_id": "A", "filter": {"bogus": 1}}
@@ -255,7 +258,7 @@ def test_read_and_list_contract(client):
     )
     assert "history" not in listing["topic_detail_list"][0]["decisions"][0]
     page = client.post(
-        "/product/get_memory", json={"topic_id": "topic-db", "type": "decision"}
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "decision"}
     ).json()["data"]
     assert page["total"] == 1 and page["entry_detail_list"][0]["history"]
     assert search(client, views=["trajectory"]).status_code == 400
@@ -378,10 +381,10 @@ def test_mixed_request_uses_core_threshold_and_personal_id_fallback(client):
             relativity=0,
         ).json()["data"]
     assert [m["id"] for m in threshold.call_args.args[0]["project_mem"][0]["memories"]] == [
-        "topic-db"
+        "topic_db"
     ]
     assert [m["id"] for m in data["memory_detail_list"]] == ["personal"]
-    assert any(row["id"] == "topic-db" for row in data["project_item_list"])
+    assert any(row["id"] == "topic_db" for row in data["project_item_list"])
     with patch.object(
         server_router.handlers.memory_handler,
         "handle_get_memory",
@@ -444,8 +447,11 @@ def test_project_tool_input_survives_api_validation():
 
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     with service.store.cursor() as cur:
-        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
-                       SELECT kind||n, 'topic-db', 'A', kind, 'entry '||n, now()+n*interval '1 day',
+        # Later entries are also modified later: lists order by modification time.
+        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,
+                                                   update_time,extra)
+                       SELECT kind||n, 'topic_db', 'A', kind, 'entry '||n, now()+n*interval '1 day',
+                              now()+n*interval '1 day',
                               CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END
                        FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n""")
     topic = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
@@ -458,13 +464,13 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     ):
         assert [r["id"] for r in topic[field]] == [f"{kind}{n}" for n in (7, 6, 5, 4, 3)]
         page = client.post(
-            "/product/get_memory", json={"topic_id": "topic-db", "type": kind, "page": 2, "size": 3}
+            "/product/get_memory", json={"topic_id": "topic_db", "type": kind, "page": 2, "size": 3}
         ).json()["data"]
         assert page["total"] == 8
         assert [r["id"] for r in page["entry_detail_list"]] == [f"{kind}{n}" for n in (4, 3, 2)]
     assert (
         client.post(
-            "/product/get_memory", json={"topic_id": "topic-db", "type": "decision", "size": 51}
+            "/product/get_memory", json={"topic_id": "topic_db", "type": "decision", "size": 51}
         ).status_code
         == 422
     )
@@ -474,8 +480,8 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     "params",
     [
         {"space_id": "A", "size": 51},
-        {"space_id": "A", "topic_id": "topic-db", "type": "decision"},
-        {"topic_id": "topic-db"},
+        {"space_id": "A", "topic_id": "topic_db", "type": "decision"},
+        {"topic_id": "topic_db"},
     ],
 )
 def test_invalid_listing_does_not_fall_through_to_personal_memory(client, params):
@@ -497,7 +503,7 @@ def test_listing_sorts_by_update_time_and_filters_by_topic_times(client, service
         assert data["space_id"] == "A"
         return data["total"], [t["id"] for t in data["topic_detail_list"]]
 
-    assert ids() == (3, ["topic-db", "t-new", "t-old"])
+    assert ids() == (3, ["topic_db", "t-new", "t-old"])
     assert ids(page=2, size=1) == (3, ["t-new"])
     assert ids(filter={"update_time": {"lt": "2026-02-01T00:00:00+08:00"}}) == (1, ["t-old"])
     assert ids(
@@ -529,22 +535,22 @@ def test_read_entries_metadata_and_scope_by_id(client):
     assert (experience["id"], experience["kind"], experience["topic_id"]) == (
         "exp-1",
         "experience",
-        "topic-db",
+        "topic_db",
     )
     assert (experience["domain"], experience["topic_name"]) == ("开发", "release")
     assert experience["card"]["principle"] == "cache"
     event = get(client, "event-1").json()["data"]
     assert (event["kind"], event["content"]) == ("timeline", "release complete")
-    assert get(client, "topic-db", view="metadata").json()["data"] == {
-        "topic_id": "topic-db",
+    assert get(client, "topic_db", view="metadata").json()["data"] == {
+        "topic_id": "topic_db",
         "space_id": "A",
         "kind": "topic",
-        "id": "topic-db",
+        "id": "topic_db",
         "cache_policy": "live",
     }
     # The gateway scope applies when no space_id is given.
-    assert client.get("/product/get_memory/topic-db").json()["data"]["id"] == "topic-db"
-    assert get(client, "topic-db", space="B").status_code == 404
+    assert client.get("/product/get_memory/topic_db").json()["data"]["id"] == "topic_db"
+    assert get(client, "topic_db", space="B").status_code == 404
     assert get(client, "unknown").status_code == 404
     unknown_topic = client.post(
         "/product/get_memory", json={"topic_id": "unknown", "type": "decision"}
