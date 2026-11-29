@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from .add_attachment import reconcile_formation_plans
 from .add_entry_fields import (
     experience_conversation_id,
     experience_retired,
@@ -296,6 +297,7 @@ class RelationalProjectView:
         )
         cursor.execute("DELETE FROM topics WHERE space_id = %s RETURNING id", (space_id,))
         removed = sorted(row["id"] for row in cursor.fetchall())
+        reconcile_formation_plans(cursor, space_id)
         if self.store.retrieval_index:
             # clear_time hides every snapshot accepted before the clear.
             sync_space(cursor, project_id, space_id)
@@ -349,11 +351,14 @@ class RelationalProjectView:
 
     def delete_topic(self, topic: Topic) -> None:
         with self.store.transaction() as cursor:
+            cursor.execute("SELECT id FROM spaces WHERE id=%s FOR UPDATE", (topic.space_id,))
             cursor.execute(
                 "DELETE FROM topics WHERE space_id = %s AND id = %s", (topic.space_id, topic.id)
             )
-            if self.store.retrieval_index and cursor.rowcount:
-                self._retract(cursor, topic.space_id, [topic.id])
+            if cursor.rowcount:
+                reconcile_formation_plans(cursor, topic.space_id)
+                if self.store.retrieval_index:
+                    self._retract(cursor, topic.space_id, [topic.id])
 
     def delete_topics(self, space_id: str, topic_ids: list[str]) -> list[str]:
         if not topic_ids:
@@ -370,6 +375,7 @@ class RelationalProjectView:
             missing = set(topic_ids) - removed
             if missing:
                 raise LookupError(f"主题不在这个 Space 里：{sorted(missing)}")
+            reconcile_formation_plans(cursor, space_id)
             if self.store.retrieval_index:
                 self._retract(cursor, space_id, sorted(removed))
             return sorted(removed)
