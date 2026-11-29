@@ -36,7 +36,8 @@ def qualify(sql: str, schema: str) -> str:
 
 _TOPIC_COLS = (
     "t.id, t.space_id, d.domain, t.topic_name, t.topic_summary, t.topic_description, "
-    "t.sources, t.create_time, t.update_time, t.version, t.anchors"
+    "t.sources, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time, t.version, "
+    "t.anchors"
 )
 _TOPIC_NAMES = (
     "id",
@@ -46,6 +47,8 @@ _TOPIC_NAMES = (
     "topic_summary",
     "topic_description",
     "sources",
+    "first_chat_time",
+    "last_chat_time",
     "create_time",
     "update_time",
     "version",
@@ -72,12 +75,13 @@ _ENTRY_NAMES = (
 )
 ENTRY_TYPES = {"decision": Decision, "experience": Experience, "timeline": Timeline}
 TOPIC_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
-_RANGE_OPS = (("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
+_RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
 
-# Topic order of get/memory: importance key first (see ranking.py), stable for paging.
-TOPIC_ORDER = (
-    "(t.extra->>'rank_time')::timestamptz DESC NULLS LAST, t.update_time DESC, t.id COLLATE \"C\""
-)
+# Topic order of get/memory: latest modification first, stable for paging.
+TOPIC_ORDER = 't.update_time DESC, t.id COLLATE "C"'
+# Entry order of get/memory (list_entries, and the list_topics preview pick): latest
+# modification first, stable for paging.
+RECENT_ORDER = 'e.update_time DESC, e.id COLLATE "C"'
 
 # Per-type entry order. k1/k2 are 0 for timeline, so it falls through to chat_time.
 _HAS_OPEN_CONFLICT = (
@@ -92,9 +96,7 @@ _K2 = (  # more members first; higher confidence first
     "CASE e.entry_type WHEN 'decision' THEN cardinality(e.user_ids)::float8 "
     "WHEN 'experience' THEN COALESCE((e.extra->>'confidence')::float8, 0) ELSE 0 END"
 )
-# Picks the preview rows: timeline takes the newest ones.
-PREVIEW_ORDER = f'{_K1} DESC, {_K2} DESC, e.chat_time DESC, e.id COLLATE "C"'
-# Display order: like PREVIEW_ORDER, except timeline runs oldest first.
+# Display order of get_topics_detail; timeline runs oldest first.
 DISPLAY_ORDER = (
     f"{_K1} DESC, {_K2} DESC, "
     "CASE WHEN e.entry_type = 'timeline' THEN e.chat_time END ASC, "
@@ -123,8 +125,9 @@ def filters_sql(
     return " AND (" + " OR ".join(groups) + ")" if groups else ""
 
 
+# Filters compare modification times, never the conversation (chat) times.
 TOPIC_TIME_COLUMNS = {"create_time": "t.create_time", "update_time": "t.update_time"}
-ENTRY_TIME_COLUMNS = {"create_time": "e.chat_time", "update_time": "e.chat_time"}
+ENTRY_TIME_COLUMNS = {"create_time": "e.create_time", "update_time": "e.update_time"}
 
 
 def topic_from_row(row: tuple) -> Topic:

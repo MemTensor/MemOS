@@ -149,7 +149,7 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
     topic_id = _commit(store, space, "e1", "连接池大小改为 16", basis)
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为")
     assert hit.data["id"] == topic_id and hit.data["domain"] == "开发"
-    assert hit.data["rank_time"]
+    assert "rank_time" not in hit.data  # no ranking key any more
     assert [row["content"] for row in hit.data["timeline"]] == ["连接池大小改为 16"]
     vector = Vector(model="fixture", values=[0.1, 0.2, 0.3])
     assert _recall(retrieval, tenant, space, "完全不相关的词", vector)
@@ -192,7 +192,7 @@ def test_clear_rename_delete_follow_the_add_space(setup):
         retrieval.validate(Scope(tenant, (space,)))
 
 
-def test_list_orders_topics_by_rank_time_and_entries_by_page_order(setup):
+def test_list_orders_topics_by_update_time_and_entries_by_page_order(setup):
     from memos.project_memory.topic_projection import topic_snapshot
 
     store, _, retrieval, tenant, space = setup
@@ -227,11 +227,10 @@ def test_list_orders_topics_by_rank_time_and_entries_by_page_order(setup):
         },
     )
     with store.transaction() as cursor:
-        # The older Topic earns a large importance bonus; storage keeps it in extra.rank_time.
+        # The older Topic has the later conversation; the list follows modification time.
         cursor.execute(
             """UPDATE topics SET update_time = update_time - interval '1 hour',
-                      extra = extra || jsonb_build_object('rank_time',
-                                                          (now() + interval '3 days')::text)
+                      last_chat_time = now() + interval '3 days'
                WHERE id = %s""",
             (older,),
         )

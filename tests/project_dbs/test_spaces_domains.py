@@ -51,32 +51,26 @@ def test_create_space_same_name_gets_new_id(db, project):
 def test_create_space_rolls_back_when_too_many_domains(db, project):
     with pytest.raises(DomainLimitExceededError):
         db.create_space(project, "s", domains=[Domain(domain=f"d{i}") for i in range(21)])
-    assert db.list_spaces(project) == []
 
 
-def test_list_spaces_scoped_to_project_newest_first(db, project):
-    first = db.create_space(project, "a")
-    second = db.create_space(project, "b")
-    other = db.create_space(f"{project}_other", "c")
-    assert [s.id for s in db.list_spaces(project)] == [second.id, first.id]
-    assert [s.id for s in db.list_spaces(project, [first.id])] == [first.id]
-    with pytest.raises(SpaceNotFoundError):
-        db.list_spaces(project, [first.id, other.id])
-    with pytest.raises(SpaceNotFoundError):
-        db.list_spaces(project, ["space_missing"])
-    assert db.list_spaces(project, []) == []
-
-
-def test_assert_spaces_checks_ownership_and_domains(db, project):
+def test_assert_spaces_checks_existence_and_domains(db, project):
     a = db.create_space(project, "a", domains=[Domain(domain="开发"), Domain(domain="运维")])
     b = db.create_space(project, "b", domains=[Domain(domain="开发")])
-    assert [s.id for s in db.assert_spaces(project, [b.id, a.id, b.id])] == [b.id, a.id]
-    assert len(db.assert_spaces(project, [a.id, b.id], ["开发"])) == 2
+    assert [s.id for s in db.assert_spaces([b.id, a.id, b.id])] == [b.id, a.id]
+    assert len(db.assert_spaces([a.id, b.id], ["开发"])) == 2
     with pytest.raises(DomainNotFoundError):
-        db.assert_spaces(project, [a.id, b.id], ["运维"])  # b lacks it
+        db.assert_spaces([a.id, b.id], ["运维"])  # b lacks it
     with pytest.raises(SpaceNotFoundError):
-        db.assert_spaces(f"{project}_other", [a.id])
-    assert db.assert_spaces(project, []) == []
+        db.assert_spaces([a.id, "space_missing"])
+    assert db.assert_spaces([]) == []
+    # ownership is the caller's check: spaces of any project come back with their project_id
+    other = db.create_space(f"{project}_other", "c")
+    (got,) = db.assert_spaces([other.id])
+    assert (got.project_id, got.space_name, got.create_time) == (
+        f"{project}_other",
+        "c",
+        other.create_time,
+    )
 
 
 def test_update_space_keeps_omitted_fields(db, project):
@@ -86,7 +80,7 @@ def test_update_space_keeps_omitted_fields(db, project):
     assert renamed.update_time > space.update_time and renamed.create_time == space.create_time
     assert db.update_space(space.id, instructions="新指令").space_name == "新名"
     assert db.update_space(space.id, instructions="").instructions is None
-    assert db.list_spaces(project, [space.id])[0].space_name == "新名"
+    assert db.assert_spaces([space.id])[0].space_name == "新名"
     with pytest.raises(SpaceNotFoundError):
         db.update_space("space_missing", space_name="x")
 
@@ -96,7 +90,8 @@ def test_delete_space_is_idempotent_and_removes_config(db, project):
     add_topic(db, space.id, "开发")
     db.delete_space(space.id)
     db.delete_space(space.id)
-    assert db.list_spaces(project) == []
+    with pytest.raises(SpaceNotFoundError):
+        db.assert_spaces([space.id])
     assert db.list_domains(space.id) == []
 
 
@@ -241,10 +236,10 @@ def test_domain_methods_on_missing_space(db):
 def test_full_space_and_domain_flow(db, project):
     """create/space -> list -> update -> domains CRUD -> topic blocks delete -> delete/space."""
     space = db.create_space(project, "Memmy 开发", domains=[Domain(domain="代码开发")])
-    assert [s.id for s in db.list_spaces(project)] == [space.id]
+    assert [s.id for s in db.assert_spaces([space.id])] == [space.id]
 
     # get/space and add/message validation both go through assert_spaces
-    (got,) = db.assert_spaces(project, [space.id], ["代码开发"])
+    (got,) = db.assert_spaces([space.id], ["代码开发"])
     assert got.space_name == "Memmy 开发"
 
     updated = db.update_space(space.id, instructions="只记录工程决策")
@@ -258,7 +253,7 @@ def test_full_space_and_domain_flow(db, project):
     )
     assert sorted(names(db.list_domains(space.id))) == ["工程开发", "运维"]
     with pytest.raises(DomainNotFoundError):
-        db.assert_spaces(project, [space.id], ["代码开发"])  # old name is gone
+        db.assert_spaces([space.id], ["代码开发"])  # old name is gone
 
     add_topic(db, space.id, "工程开发")
     with pytest.raises(DomainInUseError):
@@ -266,6 +261,5 @@ def test_full_space_and_domain_flow(db, project):
     assert names(db.delete_domains(space.id, [by_name["运维"]])) == ["运维"]
 
     db.delete_space(space.id)
-    assert db.list_spaces(project) == []
     with pytest.raises(SpaceNotFoundError):
-        db.assert_spaces(project, [space.id])
+        db.assert_spaces([space.id])
