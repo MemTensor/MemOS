@@ -174,7 +174,7 @@ class ProjectMemoryService:
 
     def update_space(
         self, space_id: str, space_name: str | None = None, instructions: str | None = None
-    ) -> Space:
+    ) -> None:
         if self.project_db is not None:
             return self._db_update_space(space_id, space_name, instructions)
         space = self.get_space(space_id)
@@ -183,18 +183,15 @@ class ProjectMemoryService:
         if instructions is not None:
             space.instructions = instructions
         self.store.put_space(space)
-        return space
 
-    def delete_space(self, space_id: str) -> dict[str, Any]:
+    def delete_space(self, space_id: str) -> None:
         if self.project_db is not None:
-            if not self.project_db.delete_space(space_id):
-                raise _space_missing(space_id)
-            return {"space_id": space_id, "deleted_nodes": 1}
+            self.project_db.delete_space(space_id)  # 不存在的 Space 什么也不做
+            return
         self.get_space(space_id)
         for t in self.store.list_topics(space_id):
             self.store.delete_index(f"topic:{t.id}")
-        n = self.store.delete_space_nodes(space_id)
-        return {"space_id": space_id, "deleted_nodes": n}
+        self.store.delete_space_nodes(space_id)
 
     # ═════════════════════════════════ 领域 ══════════════════════════════════
 
@@ -213,14 +210,15 @@ class ProjectMemoryService:
         return out
 
     def create_domains(self, space_id: str, domains: list[dict]) -> list[dict]:
-        """登记领域，返回登记后的完整清单（含已登记而被跳过的同名领域）。"""
+        """登记领域，只返回这次新登记的（按请求里的顺序；已登记的同名领域跳过）。"""
         if self.project_db is not None:
             return self._db_create_domains(space_id, domains)
         space = self.get_space(space_id)
         # 整批校验，失败不落任何一个；同名的跳过（PRD）
-        space.domains += self._validate_new_domains(space, domains)
+        added = self._validate_new_domains(space, domains)
+        space.domains += added
         self.store.put_space(space)
-        return [d.to_api() for d in space.domains]
+        return [d.to_api() for d in added]
 
     def update_domains(self, space_id: str, domains: list[dict]) -> None:
         """每项 {domain_id, new_name?, description?}。改名同步到已有主题。"""
@@ -278,8 +276,9 @@ class ProjectMemoryService:
         return [d.to_api() for d in self.get_space(space_id).domains]
 
     # ═══════════════════ Space 与领域：关系型存储（project_dbs）═══════════════════
-    # 与上面的图存储实现返回一样的结果和报错。不依赖数据的校验先做；校验不过时先确认 Space
-    # 存在（不存在照旧报 404），正常路径不为此多读一次。存储层的异常换成同样的中文报错。
+    # 不依赖数据的校验先做，报错与图存储实现相同。存储层不预先确认 Space 存在：get_space 读到
+    # 才知道（404），create_domains 由插入发现（404），其余写入对不存在的 Space 什么也不做。
+    # 存储层的异常换成同样的中文报错。
 
     def _require_space(self, space_id: str) -> SpaceRow:
         try:
@@ -287,14 +286,6 @@ class ProjectMemoryService:
         except SpaceNotFoundError as e:
             raise _space_missing(space_id) from e
         return row
-
-    def _checked(self, space_id: str, check: Callable[[], Any]) -> Any:
-        """跑一个不读库的校验；不通过时 Space 不存在优先（404 先于 400）。"""
-        try:
-            return check()
-        except ValueError:
-            self._require_space(space_id)
-            raise
 
     @staticmethod
     def _space_of(row: SpaceRow, domains: list[DomainRow]) -> Space:
@@ -324,27 +315,19 @@ class ProjectMemoryService:
             )
         except DomainLimitExceededError as e:
             raise ValueError(f"每个 Space 最多 {MAX_DOMAINS} 个领域") from e
-        # 返回体按请求里的顺序列领域；ID 由存储生成，只在登记了领域时读回
-        registered = {d.domain: d for d in self.project_db.list_domains(row.id)} if names else {}
-        return self._space_of(row, [registered[name] for name in names])
+        return self._space_of(row, _in_request_order(row.domains or [], names))
 
     def _db_get_space(self, space_id: str) -> Space:
         return self._space_of(self._require_space(space_id), self.project_db.list_domains(space_id))
 
     def _db_update_space(
         self, space_id: str, space_name: str | None, instructions: str | None
-    ) -> Space:
-        name = (
-            None if space_name is None else self._checked(space_id, lambda: _space_name(space_name))
-        )
-        try:
-            row = self.project_db.update_space(space_id, name, instructions)
-        except SpaceNotFoundError as e:
-            raise _space_missing(space_id) from e
-        return self._space_of(row, self.project_db.list_domains(space_id))
+    ) -> None:
+        name = None if space_name is None else _space_name(space_name)
+        self.project_db.update_space(space_id, name, instructions)
 
     def _db_create_domains(self, space_id: str, domains: list[dict]) -> list[dict]:
-        names = self._checked(space_id, lambda: _new_domain_names(domains))
+        names = _new_domain_names(domains)
         try:
             added = self.project_db.create_domains(
                 space_id,
@@ -357,47 +340,39 @@ class ProjectMemoryService:
             raise _space_missing(space_id) from e
         except DomainLimitExceededError as e:
             raise ValueError(f"每个 Space 最多 {MAX_DOMAINS} 个领域") from e
-        # 完整清单：已登记的按清单顺序在前，新登记的按请求里的顺序在后
-        new_ids = {d.id for d in added}
-        existing = [d for d in self.project_db.list_domains(space_id) if d.id not in new_ids]
-        order = {name: i for i, name in enumerate(names)}
-        added.sort(key=lambda d: order[d.domain])
-        return [_api_domain(d).to_api() for d in existing + added]
+        return [_api_domain(d).to_api() for d in _in_request_order(added, names)]
 
     def _db_update_domains(self, space_id: str, domains: list[dict]) -> None:
-        ids = self._checked(space_id, lambda: _update_ids(domains))
+        ids = _update_ids(domains)
+        blank = next((i for d, i in zip(domains, ids, strict=True) if _new_name(d) == ""), None)
+        if blank is not None:
+            # 改成空白名称是改名冲突；报错里的原名称只在这条路径上读
+            old = {d.id: d.domain for d in self.project_db.list_domains(space_id)}.get(blank)
+            if old is None:
+                raise ValueError(f"领域未登记：{blank}")
+            raise ValueError(f"领域改名冲突：{old} → ")
         updates = [
             DomainUpdate(
-                domain_id=domain_id,
-                # 新名称去掉首尾空白；没传或传空串不改名，只有空白时存储层判为改名冲突
-                new_domain=d["new_name"].strip() if d.get("new_name") else None,
-                description=d.get("description"),
+                domain_id=domain_id, new_domain=_new_name(d), description=d.get("description")
             )
             for d, domain_id in zip(domains, ids, strict=True)
         ]
         try:
             self.project_db.update_domains(space_id, updates)
-        except SpaceNotFoundError as e:
-            raise _space_missing(space_id) from e
         except DomainNotFoundError as e:
             raise ValueError(f"领域未登记：{e.domain_id}") from e
         except DomainRenameConflictError as e:
             raise ValueError(f"领域改名冲突：{e.old} → {e.new}") from e
 
     def _db_delete_domains(self, space_id: str, domain_ids: list[str]) -> None:
-        ids = self._checked(space_id, lambda: _delete_ids(domain_ids))
+        ids = _delete_ids(domain_ids)
         try:
             self.project_db.delete_domains(space_id, ids)
-        except SpaceNotFoundError as e:
-            raise _space_missing(space_id) from e
         except DomainInUseError as e:
             raise ValueError(f"领域仍被主题引用，不能删除：{e.names}") from e
 
     def _db_list_domains(self, space_id: str) -> list[dict]:
-        listed = self.project_db.list_domains(space_id)
-        if not listed:  # 空清单才需要分辨：Space 不存在还是没有领域
-            self._require_space(space_id)
-        return [_api_domain(d).to_api() for d in listed]
+        return [_api_domain(d).to_api() for d in self.project_db.list_domains(space_id)]
 
     # ═════════════════════════════════ 写入 ══════════════════════════════════
 
@@ -1362,6 +1337,17 @@ def _delete_ids(domain_ids: list[Any]) -> list[str]:
     ids = [i for i in (str(x or "").strip() for x in domain_ids) if i]
     _reject_batch_duplicates(ids, " domain_id 重复")
     return ids
+
+
+def _new_name(d: dict) -> str | None:
+    """update_domains 一项的新名称，去掉首尾空白；没传或传空串不改名（None）。"""
+    return d["new_name"].strip() if d.get("new_name") else None
+
+
+def _in_request_order(rows: list[DomainRow], names: list[str]) -> list[DomainRow]:
+    """存储返回的新领域按请求里的顺序排（同一批名称不重复）。"""
+    order = {name: i for i, name in enumerate(names)}
+    return sorted(rows, key=lambda d: order[d.domain])
 
 
 def _api_domain(row: DomainRow) -> Domain:

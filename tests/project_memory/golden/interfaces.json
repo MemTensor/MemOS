@@ -593,25 +593,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "create_time": "<server-time>",
-        "domains": [
-          {
-            "description": "开发说明",
-            "domain_id": "<uuid-2>",
-            "name": "开发"
-          },
-          {
-            "description": "运维说明",
-            "domain_id": "<uuid-3>",
-            "name": "运维"
-          }
-        ],
-        "instructions": "先写测试",
-        "space_id": "<uuid-1>",
-        "space_name": "MemOS",
-        "update_time": "<server-time>"
-      },
+      "data": null,
       "message": "ok"
     },
     "json": {
@@ -627,25 +609,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "create_time": "<server-time>",
-        "domains": [
-          {
-            "description": "开发说明",
-            "domain_id": "<uuid-2>",
-            "name": "开发"
-          },
-          {
-            "description": "运维说明",
-            "domain_id": "<uuid-3>",
-            "name": "运维"
-          }
-        ],
-        "instructions": "新指令",
-        "space_id": "<uuid-1>",
-        "space_name": "MemOS",
-        "update_time": "<server-time>"
-      },
+      "data": null,
       "message": "ok"
     },
     "json": {
@@ -661,25 +625,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "create_time": "<server-time>",
-        "domains": [
-          {
-            "description": "开发说明",
-            "domain_id": "<uuid-2>",
-            "name": "开发"
-          },
-          {
-            "description": "运维说明",
-            "domain_id": "<uuid-3>",
-            "name": "运维"
-          }
-        ],
-        "instructions": "",
-        "space_id": "<uuid-1>",
-        "space_name": "MemOS",
-        "update_time": "<server-time>"
-      },
+      "data": null,
       "message": "ok"
     },
     "json": {
@@ -695,25 +641,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "create_time": "<server-time>",
-        "domains": [
-          {
-            "description": "开发说明",
-            "domain_id": "<uuid-2>",
-            "name": "开发"
-          },
-          {
-            "description": "运维说明",
-            "domain_id": "<uuid-3>",
-            "name": "运维"
-          }
-        ],
-        "instructions": "最终指令",
-        "space_id": "<uuid-1>",
-        "space_name": "MemOS 2",
-        "update_time": "<server-time>"
-      },
+      "data": null,
       "message": "ok"
     },
     "json": {
@@ -730,14 +658,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "create_time": "<server-time>",
-        "domains": [],
-        "instructions": "",
-        "space_id": "<uuid-4>",
-        "space_name": "Bare",
-        "update_time": "<server-time>"
-      },
+      "data": null,
       "message": "ok"
     },
     "json": {
@@ -768,10 +689,9 @@
   {
     "auth": "alpha",
     "body": {
-      "code": 404,
+      "code": 200,
       "data": null,
-      "message": "Space 不存在：space-missing",
-      "reason": "SPACE_NOT_FOUND"
+      "message": "ok"
     },
     "json": {
       "space_id": "space-missing",
@@ -780,7 +700,7 @@
     "method": "POST",
     "name": "space.update.err.missing",
     "path": "/product/update_space",
-    "status": 404
+    "status": 200
   },
   {
     "auth": "alpha",
@@ -821,16 +741,6 @@
       "code": 200,
       "data": {
         "domains": [
-          {
-            "description": "开发说明",
-            "domain_id": "<uuid-2>",
-            "name": "开发"
-          },
-          {
-            "description": "运维说明",
-            "domain_id": "<uuid-3>",
-            "name": "运维"
-          },
           {
             "description": "",
             "domain_id": "<uuid-27>",
@@ -1029,108 +939,7 @@
     "body": {
       "code": 200,
       "data": {
-        "domains": [
-          {
-            "description": "",
-            "domain_id": "<uuid-7>",
-            "name": "d00"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-8>",
-            "name": "d01"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-9>",
-            "name": "d02"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-10>",
-            "name": "d03"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-11>",
-            "name": "d04"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-12>",
-            "name": "d05"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-13>",
-            "name": "d06"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-14>",
-            "name": "d07"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-15>",
-            "name": "d08"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-16>",
-            "name": "d09"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-17>",
-            "name": "d10"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-18>",
-            "name": "d11"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-19>",
-            "name": "d12"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-20>",
-            "name": "d13"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-21>",
-            "name": "d14"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-22>",
-            "name": "d15"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-23>",
-            "name": "d16"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-24>",
-            "name": "d17"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-25>",
-            "name": "d18"
-          },
-          {
-            "description": "",
-            "domain_id": "<uuid-26>",
-            "name": "d19"
-          }
-        ]
+        "domains": []
       },
       "message": "ok"
     },
@@ -1458,10 +1267,10 @@
   {
     "auth": "alpha",
     "body": {
-      "code": 404,
+      "code": 400,
       "data": null,
-      "message": "Space 不存在：space-missing",
-      "reason": "SPACE_NOT_FOUND"
+      "message": "领域未登记：d",
+      "reason": "DOMAIN_NOT_REGISTERED"
     },
     "json": {
       "domains": [
@@ -1475,7 +1284,7 @@
     "method": "POST",
     "name": "domains.update.err.missing_space",
     "path": "/product/update_domains",
-    "status": 404
+    "status": 400
   },
   {
     "auth": "alpha",
@@ -1569,10 +1378,11 @@
   {
     "auth": "alpha",
     "body": {
-      "code": 404,
-      "data": null,
-      "message": "Space 不存在：space-missing",
-      "reason": "SPACE_NOT_FOUND"
+      "code": 200,
+      "data": {
+        "domains": []
+      },
+      "message": "ok"
     },
     "json": {
       "space_id": "space-missing"
@@ -1580,7 +1390,7 @@
     "method": "POST",
     "name": "domains.list.err.missing_space",
     "path": "/product/list_domains",
-    "status": 404
+    "status": 200
   },
   {
     "auth": "alpha",
@@ -1643,10 +1453,9 @@
   {
     "auth": "alpha",
     "body": {
-      "code": 404,
+      "code": 200,
       "data": null,
-      "message": "Space 不存在：space-missing",
-      "reason": "SPACE_NOT_FOUND"
+      "message": "ok"
     },
     "json": {
       "domain_ids": [
@@ -1657,7 +1466,7 @@
     "method": "POST",
     "name": "domains.delete.err.missing_space",
     "path": "/product/delete_domains",
-    "status": 404
+    "status": 200
   },
   {
     "auth": "alpha",
@@ -1777,10 +1586,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "deleted_nodes": 1,
-        "space_id": "<uuid-5>"
-      },
+      "data": null,
       "message": "Space deleted"
     },
     "json": {
@@ -1810,10 +1616,9 @@
   {
     "auth": "alpha",
     "body": {
-      "code": 404,
+      "code": 200,
       "data": null,
-      "message": "Space 不存在：<uuid-5>",
-      "reason": "SPACE_NOT_FOUND"
+      "message": "Space deleted"
     },
     "json": {
       "space_id": "<uuid-5>"
@@ -1821,15 +1626,14 @@
     "method": "POST",
     "name": "space.delete.err.again",
     "path": "/product/delete_space",
-    "status": 404
+    "status": 200
   },
   {
     "auth": "alpha",
     "body": {
-      "code": 404,
+      "code": 200,
       "data": null,
-      "message": "Space 不存在：space-missing",
-      "reason": "SPACE_NOT_FOUND"
+      "message": "Space deleted"
     },
     "json": {
       "space_id": "space-missing"
@@ -1837,7 +1641,7 @@
     "method": "POST",
     "name": "space.delete.err.missing",
     "path": "/product/delete_space",
-    "status": 404
+    "status": 200
   },
   {
     "auth": "alpha",
@@ -18846,10 +18650,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "deleted_nodes": 1,
-        "space_id": "space-ops"
-      },
+      "data": null,
       "message": "Space deleted"
     },
     "json": {

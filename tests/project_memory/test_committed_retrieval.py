@@ -187,7 +187,7 @@ def test_clear_rename_delete_follow_the_add_space(setup):
     assert _recall(retrieval, tenant, space, "月报保留十二个月")
     view.clear_space_topics(space)
     assert not _recall(retrieval, tenant, space, "月报保留十二个月")
-    assert project_db.delete_space(space)
+    project_db.delete_space(space)
     with pytest.raises(LookupError):
         retrieval.validate(Scope(tenant, (space,)))
 

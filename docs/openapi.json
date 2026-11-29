@@ -1403,7 +1403,7 @@
         "tags": [
           "Project Memory"
         ],
-        "summary": "Register domains (whole batch validated)",
+        "summary": "Register domains (whole batch validated); returns the new ones",
         "operationId": "create_domains_product_create_domains_post",
         "requestBody": {
           "content": {
@@ -4388,18 +4388,19 @@
             "type": "string",
             "title": "Space Id"
           },
-          "domains": {
+          "domain_ids": {
             "items": {
               "type": "string"
             },
             "type": "array",
-            "title": "Domains"
+            "title": "Domain Ids",
+            "description": "\u5f85\u5220\u9664\u7684\u9886\u57df ID\uff1b\u5df2\u4e0d\u5b58\u5728\u7684\u5ffd\u7565"
           }
         },
         "type": "object",
         "required": [
           "space_id",
-          "domains"
+          "domain_ids"
         ],
         "title": "DeleteDomainsRequest"
       },
@@ -4494,7 +4495,7 @@
               }
             ],
             "title": "Memory Ids",
-            "description": "Memory IDs"
+            "description": "Memory IDs. When all of them start with `topic_`, those project memory topics are deleted. Cannot be used together with space_id."
           },
           "file_ids": {
             "anyOf": [
@@ -4583,7 +4584,7 @@
               }
             ],
             "title": "Space Id",
-            "description": "Project memory: delete topics of this space (keeps the space itself)."
+            "description": "Project memory: clear all topics of this space (keeps the space and its domains). Cannot be used together with memory_ids, file_ids, filter, user_id or session_id."
           }
         },
         "type": "object",
@@ -4644,10 +4645,10 @@
       },
       "DomainUpdateItem": {
         "properties": {
-          "name": {
+          "domain_id": {
             "type": "string",
-            "title": "Name",
-            "description": "\u73b0\u6709\u540d\u79f0"
+            "title": "Domain Id",
+            "description": "\u9886\u57df ID\uff08create_domains / list_domains \u8fd4\u56de\uff09"
           },
           "new_name": {
             "anyOf": [
@@ -4675,7 +4676,7 @@
         },
         "type": "object",
         "required": [
-          "name"
+          "domain_id"
         ],
         "title": "DomainUpdateItem"
       },
