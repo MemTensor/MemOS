@@ -89,12 +89,12 @@ def _legacy_snapshot():
     ]
 
 
-def test_migration_preserves_identity_and_archives_exceptions(add_store):
+def test_migration_preserves_identity_and_archives_exceptions(add_store, project_db):
     plan = plan_migration(_legacy_snapshot(), {"legacy-space": "project-a"}, "project-a")
     assert plan.report()["counts"]["messages"] == 1
     apply_migration(add_store, plan)
     view = RelationalProjectView(add_store, legacy=plan.archive)
-    assert view.get_space("legacy-space").domain_names() == ["development"]
+    assert [d.domain for d in project_db.list_domains("legacy-space")] == ["development"]
     assert view.get_experience("experience", "legacy-space").topic_ids == ["topic-a", "topic-b"]
     assert view.get_experience("orphan", "legacy-space").principle == "Keep a backup"
     episode = add_store.load_episode("episode")

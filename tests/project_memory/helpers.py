@@ -824,3 +824,31 @@ def build_http_app(
     plugin._bind_app(app)
     plugin.init_app()
     return TestClient(app), sched, plugin
+
+
+# ═════════════════════════ 关系型存储：project_dbs ═════════════════════════
+
+
+def project_db_on(dsn: str, schema: str):
+    """连到 `dsn` 所指数据库里 Add 存储已装好的 `schema` 的 PostgresProjectDB，与生产同一套表
+    （调用方负责 close）。"""
+    from psycopg2.extensions import parse_dsn
+
+    from memos.configs.project_db import PostgresProjectDBConfig
+    from memos.project_dbs.postgres import PostgresProjectDB
+
+    params = parse_dsn(dsn)
+    return PostgresProjectDB(
+        PostgresProjectDBConfig(
+            schema_name=schema,
+            embedding_dimension=3,
+            text_search_parser="simple",
+            host=params.get("host", "localhost"),
+            port=int(params.get("port", 5432)),
+            user=params.get("user", "postgres"),
+            password=params.get("password", ""),
+            db_name=params.get("dbname", "postgres"),
+            minconn=1,
+            maxconn=4,
+        )
+    )

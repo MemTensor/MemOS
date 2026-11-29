@@ -1,12 +1,13 @@
-"""Expose the existing project read and management operations over Add's authoritative tables."""
+"""Expose the existing project read and management operations over Add's authoritative tables.
+
+Spaces and domains are not served here: ProjectMemoryService reads and writes them through
+memos.project_dbs (its project_db)."""
 
 from __future__ import annotations
 
 import contextlib
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from .add_entry_fields import (
     experience_conversation_id,
@@ -21,10 +22,8 @@ from .types import (
     PROJECT_DECISION,
     PROJECT_EXPERIENCE,
     Decision,
-    Domain,
     ExperienceCard,
     Msg,
-    Space,
     Topic,
 )
 
@@ -34,11 +33,6 @@ if TYPE_CHECKING:
 
     from .add_legacy import LegacyArchive
     from .add_store import PostgresAddStore
-
-
-@dataclass
-class _StoredSpace(Space):
-    """A Space read from the database; writing it back checks it has not changed since."""
 
 
 def _topic(row: dict[str, Any]) -> Topic:
@@ -100,125 +94,6 @@ class RelationalProjectView:
         self.store = store
         self.embedder = embedder
         self.legacy = legacy
-
-    def get_space(self, space_id: str) -> Space | None:
-        with self.store.transaction(readonly=True) as cursor:
-            cursor.execute(
-                """SELECT s.*, COALESCE(jsonb_agg(jsonb_build_object('id', d.id, 'name', d.domain,
-                           'description', d.description) ORDER BY d.create_time, d.domain)
-                       FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS configured_domains
-                   FROM spaces s LEFT JOIN domains d ON d.space_id = s.id
-                   WHERE s.id = %s GROUP BY s.id""",
-                (space_id,),
-            )
-            row = cursor.fetchone()
-        if row is None:
-            return None
-        domains = [
-            Domain(domain["name"], domain["description"], domain["id"])
-            for domain in row["configured_domains"]
-        ]
-        return _StoredSpace(
-            space_id=row["id"],
-            project_id=row["project_id"],
-            space_name=row["space_name"],
-            instructions=row["instructions"] or "",
-            domains=domains,
-            create_time=row["create_time"].isoformat(),
-            update_time=row["update_time"].isoformat(),
-        )
-
-    def put_space(self, space: Space) -> None:
-        with self.store.transaction() as cursor:
-            cursor.execute("SELECT * FROM spaces WHERE id = %s FOR UPDATE", (space.space_id,))
-            current = cursor.fetchone()
-            if current is None:
-                if not space.project_id:
-                    raise ValueError("project_id 不能为空")
-                cursor.execute(
-                    """INSERT INTO spaces (id, project_id, space_name, instructions, create_time, update_time)
-                       VALUES (%s, %s, %s, %s, %s, clock_timestamp()) RETURNING update_time""",
-                    (
-                        space.space_id,
-                        space.project_id,
-                        space.space_name,
-                        space.instructions,
-                        space.create_time,
-                    ),
-                )
-            else:
-                if (
-                    isinstance(space, _StoredSpace)
-                    and space.update_time != current["update_time"].isoformat()
-                ):
-                    raise ValueError(
-                        "Space changed while updating it; retry with the current Space"
-                    )
-                cursor.execute(
-                    """UPDATE spaces SET space_name = %s, instructions = %s, update_time = clock_timestamp()
-                       WHERE id = %s RETURNING update_time""",
-                    (space.space_name, space.instructions, space.space_id),
-                )
-            updated_at = cursor.fetchone()["update_time"]
-            self._replace_domains(cursor, space)
-            space.update_time = updated_at.isoformat()
-
-    def _replace_domains(self, cursor: Any, space: Space) -> None:
-        """Write the Space's domains and update pending domain assignments."""
-        cursor.execute("SELECT id, domain FROM domains WHERE space_id = %s", (space.space_id,))
-        existing = {row["id"]: row["domain"] for row in cursor.fetchall()}
-        names = {name: domain_id for domain_id, name in existing.items()}
-        seen = set()
-        for domain in space.domains:
-            # A domain keeps its ID across renames; one without an ID is matched by name or is new.
-            domain_id = domain.domain_id or names.get(domain.name) or str(uuid4())
-            domain.domain_id = domain_id
-            seen.add(domain_id)
-            cursor.execute(
-                """INSERT INTO domains (id, space_id, domain, description) VALUES (%s, %s, %s, %s)
-                   ON CONFLICT (id) DO UPDATE SET domain = EXCLUDED.domain,
-                       description = EXCLUDED.description, update_time = clock_timestamp()
-                   WHERE domains.space_id = EXCLUDED.space_id""",
-                (domain_id, space.space_id, domain.name, domain.description),
-            )
-            if cursor.rowcount == 0:
-                # The ID belongs to a domain of another Space; never overwrite it.
-                raise ValueError(f"领域未登记：{domain_id}")
-            if domain_id in existing and existing[domain_id] != domain.name:
-                # Unfinished and staged Episodes keep their candidate domains by name.
-                cursor.execute(
-                    """UPDATE add_jobs SET domains = array_replace(domains, %s, %s),
-                          organize_result = CASE
-                              WHEN organize_result->'staged'->>'domain' = %s
-                              THEN jsonb_set(organize_result, '{staged,domain}', to_jsonb(%s::text))
-                              ELSE organize_result END
-                       WHERE space_id = %s AND outcome IN ('pending', 'staged')""",
-                    (
-                        existing[domain_id],
-                        domain.name,
-                        existing[domain_id],
-                        domain.name,
-                        space.space_id,
-                    ),
-                )
-        missing = list(existing.keys() - seen)
-        if missing:
-            cursor.execute(
-                "SELECT domain_id FROM topics WHERE space_id = %s AND domain_id = ANY(%s)",
-                (space.space_id, missing),
-            )
-            if cursor.fetchone():
-                raise ValueError("领域仍被主题引用，不能删除")
-            cursor.execute(
-                """UPDATE add_jobs SET organize_result = jsonb_set(
-                          organize_result, '{staged,domain}', 'null'::jsonb)
-                   WHERE space_id = %s AND organize_result->'staged'->>'domain' = ANY(%s)""",
-                (space.space_id, [existing[domain_id] for domain_id in missing]),
-            )
-            cursor.execute(
-                "DELETE FROM domains WHERE space_id = %s AND id = ANY(%s)",
-                (space.space_id, missing),
-            )
 
     def _clear_topics(self, cursor: Any, space_id: str, now: Any) -> list[str]:
         """Record clear_time, reset Formation, fail the unfinished Episodes, retire the staged
@@ -288,11 +163,6 @@ class RelationalProjectView:
                 raise LookupError("Space 不存在")
             return self._clear_topics(cursor, space_id, row["cleared_at"])
 
-    def delete_space_nodes(self, space_id: str) -> int:
-        with self.store.transaction() as cursor:
-            cursor.execute("DELETE FROM spaces WHERE id = %s", (space_id,))
-            return cursor.rowcount
-
     def _topic_by_id(self, topic_id: str, space_id: str | None = None) -> dict[str, Any] | None:
         with self.store.transaction(readonly=True) as cursor:
             rows = load_topics(
@@ -308,17 +178,6 @@ class RelationalProjectView:
 
     def list_topics(self, space_id: str) -> list[Topic]:
         return [_topic(row) for row in self.store.read_topics(space_id)]
-
-    def put_topic(self, topic: Topic, touch: bool = True) -> None:
-        """Keep the existing domain-update operation working on relational Topic rows."""
-        with self.store.transaction() as cursor:
-            cursor.execute(
-                """UPDATE topics t SET domain_id = d.id,
-                     update_time = CASE WHEN %s THEN clock_timestamp() ELSE t.update_time END
-                   FROM domains d
-                   WHERE t.space_id = %s AND t.id = %s AND d.space_id = t.space_id AND d.domain = %s""",
-                (touch, topic.space_id, topic.id, topic.domain),
-            )
 
     def delete_topic(self, topic: Topic) -> None:
         with self.store.transaction() as cursor:
