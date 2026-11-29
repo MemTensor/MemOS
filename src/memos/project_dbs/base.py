@@ -130,11 +130,11 @@ class BaseProjectDB(ABC):
         space_id: str,
         filters: list[TopicFilter] | None = None,
         page: int = 1,
-        size: int = 10,
+        size: int | None = 10,
         preview_size: int = 5,
     ) -> Page[Topic]:
         """get/memory by space_id. Topics by update_time (modification) newest first, then
-        id. Each topic carries at most preview_size ACTIVE entries per type, without
+        id; size None returns every topic (page is then ignored). Each topic carries at most preview_size ACTIVE entries per type, without
         history/conflicts: the entries of the type with the newest entry update_time (then
         id), returned in that order for every type."""
 

@@ -547,6 +547,13 @@ def test_list_topics_pages_are_stable_on_ties(db, space):
     assert db.list_topics(space.id, page=4, size=2).items == []
 
 
+def test_list_topics_without_size_returns_every_topic(db, space):
+    ids = [create(db, space, name=f"t{i}") for i in range(12)]
+    page = db.list_topics(space.id, page=3, size=None)
+    assert sorted(t.id for t in page.items) == sorted(ids)
+    assert (page.total, page.size) == (12, None)
+
+
 def test_list_topics_previews_newest_written_entries_per_type(db, space):
     topic_id = create(
         db,
