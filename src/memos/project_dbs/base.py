@@ -340,7 +340,7 @@ class BaseProjectDB(ABC):
         domains: list[str] | None = None,
     ) -> list[EvidenceMessage]:
         """Like find_episode for a non-system message id (message ids are per conversation),
-        each through its lowest-id visible Episode in that (space, conversation)."""
+        each through the visible Episode of that (space, conversation) that covers it."""
 
     @abstractmethod
     def find_turn(
@@ -350,7 +350,8 @@ class BaseProjectDB(ABC):
         conversation_key: str | None = None,
         domains: list[str] | None = None,
     ) -> list[EvidenceTurn]:
-        """Like find_message for a Turn id; both Turn ends must lie inside the Episode."""
+        """Like find_message for a Turn id; both Turn ends must lie inside the Episode. Of
+        several such Episodes in one (space, conversation) the lowest id is used."""
 
     @abstractmethod
     def list_conversation_messages(
