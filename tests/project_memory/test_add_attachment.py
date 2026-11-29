@@ -5,10 +5,11 @@ import pytest
 from memos.project_memory.add_attachment import attach_plan, pending_formation_plans
 from memos.project_memory.add_extraction import jsonable
 from memos.project_memory.add_merge import VersionConflictError
-from tests.project_memory import test_add_commit
+from tests.project_memory import test_add_commit, test_add_publish
 
 
 store = test_add_commit.store
+setup = test_add_publish.setup
 
 
 def make_plan(store, eid, *, standalone=False):
@@ -159,3 +160,107 @@ def test_entry_commit_detects_real_entry_change_and_allows_fixed_target_retry(st
         commit_changeset(store, "one", 1, edit)["topic_ids"]
         == attached["attachment"]["created_topic_ids"]
     )
+
+
+@pytest.mark.parametrize("mode", ["disabled", "unavailable", "new_model"])
+def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_commit import commit_changeset
+    from memos.project_memory.add_index import index_changeset
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_add_publish import _episode
+
+    store, _, _, tenant, space = setup
+    eid, text = "first", "池大小设为 16"
+    _episode(store, space, eid, text, "开发")
+    initial = {
+        "id": "pending",
+        "topic_name": "数据库连接配置",
+        "space_id": space,
+        "domain": "开发",
+        "version": None,
+        "topic_summary": "",
+        "topic_description": "",
+    }
+
+    def plan_for(eid, basis, author):
+        draft = dict(
+            test_add_commit.draft_for(eid),
+            kind="decision",
+            authors=[author],
+        )
+        drafts = [draft]
+        if eid == "first":
+            drafts.append(dict(draft, kind="timeline", draft_id="unchanged"))
+        with store.transaction() as cur:
+            cur.execute("UPDATE messages SET role_id=%s WHERE message_id=%s", (author, eid))
+            cur.execute(
+                "UPDATE add_jobs SET drafts=%s WHERE episode_id=%s",
+                (test_add_commit.json_value(drafts), eid),
+            )
+        return jsonable(
+            {
+                "episode_id": eid,
+                "space_id": space,
+                "staged_updates": [],
+                "staging": None,
+                "formation": None,
+                "warnings": [],
+                "assignments": [
+                    {
+                        "topic": basis,
+                        "episodes": [
+                            {
+                                "id": eid,
+                                "space_id": space,
+                                "drafts": drafts,
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+
+    first = prepare_merge(None, plan_for(eid, initial, "owner"))
+    commit_changeset(
+        store,
+        eid,
+        1,
+        index_changeset(first, lambda xs: [[1, 0, 0]] * len(xs), 3, model_id="legacy"),
+    )
+    (old,) = store.read_topics(space)
+    did = old["decisions"][0]["id"]
+    eid = "second"
+    _episode(store, space, eid, text, "开发")
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage='organizing' WHERE episode_id=%s", (eid,))
+    attached = attach_plan(
+        store, plan_for(eid, old, "reviewer"), carrier_id=eid, attempt=1, work_token="t"
+    )
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage='committing' WHERE episode_id=%s", (eid,))
+    hub = Mock()
+    hub.write.return_value = {
+        "results": [{"n": 1, "decision_id": did, "same_as": "current", "action": "join"}]
+    }
+    edit = prepare_merge(hub, attached)
+    # A reaffirmation updates provenance while the Decision's embedding input stays identical.
+    assert set(edit["topics"][0]["topic"]["decisions"][0]["user_ids"]) == {"owner", "reviewer"}
+    embed = {
+        "disabled": None,
+        "unavailable": Mock(side_effect=ValueError("offline")),
+        "new_model": lambda texts: [[0, 1, 0]] * len(texts),
+    }[mode]
+    commit_changeset(store, eid, 1, index_changeset(edit, embed, 3, model_id="next"))
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            """SELECT id, embedding_model, embedding::text AS vector
+                       FROM memos_project.pm_retrieval_items WHERE tenant_id=%s""",
+            (tenant,),
+        )
+        vectors = {row["id"]: (row["embedding_model"], row["vector"]) for row in cur.fetchall()}
+    assert vectors[old["id"]] == ("legacy", "[1,0,0]")
+    expected = ("next", "[0,1,0]") if mode == "new_model" else ("legacy", "[1,0,0]")
+    assert vectors[did] == expected
+    assert vectors[old["timeline"][0]["id"]] == expected

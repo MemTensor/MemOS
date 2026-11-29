@@ -24,10 +24,10 @@ from memos.project_dbs.exceptions import (
 )
 from memos.project_dbs.exceptions import VersionConflictError as StorageVersionConflict
 from memos.project_dbs.item import TopicChangeSet, TopicUpdate
-from memos.project_dbs.postgres_writer import write_change_set
+from memos.project_dbs.postgres_writer import experience_content, write_change_set
 
 from .add_evidence import text_at
-from .add_layout import aware_time, current_schema, load_topics, mark_topics
+from .add_layout import aware_time, current_schema, load_topics, mark_topics, vector_values
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
 from .add_merge import VersionConflictError
@@ -181,7 +181,8 @@ def _write_topics(
             for edit in creates
         ],
         updates=[
-            _update(committed, edit, attached=bool(changeset.get("attachment"))) for edit in updates
+            _update(cursor, committed, edit, attached=bool(changeset.get("attachment")))
+            for edit in updates
         ],
     )
     try:
@@ -211,9 +212,7 @@ def _write_topics(
             marks["metadata_context"] = [
                 eid for eid in (base["extra"].get("metadata_context") or []) if eid not in merged
             ]
-            marks["embedding_model_id"] = (
-                edit.get("embedding_model_id") if edit.get("item_embeddings") else None
-            )
+            marks["embedding_model_id"] = _entry_vector_model(cursor, edit, base)
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return ids, created if created is not None else [ids[edit["topic"]["id"]] for edit in creates]
@@ -225,7 +224,61 @@ def entry_version(topic: dict, version: int | None = None) -> int:
     return version - ((topic.get("extra") or {}).get("metadata_writes") or 0)
 
 
-def _update(committed: dict, edit: dict, *, attached: bool) -> TopicUpdate:
+def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
+    """Switch an Entry model only with its vectors, keeping the old overview model independent."""
+    model = edit.get("embedding_model_id")
+    previous = base.get("embedding_model_id")
+    vectors = edit.get("item_embeddings")
+    if not vectors or not model or model == previous:
+        return previous
+    # Unchanged Entries have storage ids and are omitted from the writer's upserts. Their
+    # replacement vectors were computed in the same batch as new and changed Entries.
+    cursor.execute(
+        """UPDATE project_entries AS e SET embedding = v.value::vector
+           FROM jsonb_each_text(%s::jsonb) v
+           WHERE e.topic_id = %s AND e.id = v.key AND e.parent_decision_id IS NULL AND e.status = 0""",
+        (json_value(vectors), base["id"]),
+    )
+    if base.get("embedding") and "topic_embedding_model_id" not in base["extra"]:
+        # JSON null records a legacy root whose model is unknown; it must never inherit the
+        # newly selected Entry model in the search projection.
+        cursor.execute(
+            """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
+               WHERE id = %s""",
+            (previous, base["id"]),
+        )
+    return model
+
+
+def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
+    """Reuse stored vectors for provenance-only upserts when embedding is unavailable."""
+    targets = {}
+    for entry in update.upsert_entries:
+        if entry.id and entry.embedding is None:
+            content = (
+                experience_content(entry.extra.card)
+                if entry.entry_type == "experience"
+                else entry.content
+            )
+            targets[entry.id] = entry, content
+        if entry.entry_type == "decision":
+            targets.update(
+                {c.id: (c, c.content) for c in entry.conflicts if c.id and c.embedding is None}
+            )
+    if not targets:
+        return
+    cursor.execute(
+        """SELECT id, content, embedding::text AS vector FROM project_entries
+           WHERE topic_id = %s AND id = ANY(%s) AND embedding IS NOT NULL""",
+        (update.topic_id, list(targets)),
+    )
+    for row in cursor.fetchall():
+        entry, content = targets[row["id"]]
+        if row["content"] == content:
+            entry.embedding = vector_values(row["vector"])
+
+
+def _update(cursor: Any, committed: dict, edit: dict, *, attached: bool) -> TopicUpdate:
     proposed = edit["topic"]
     base = committed.get(proposed["id"])
     if base is None:
@@ -235,13 +288,19 @@ def _update(committed: dict, edit: dict, *, attached: bool) -> TopicUpdate:
         expected, actual = entry_version(proposed, expected), entry_version(base)
     if actual != expected:
         raise VersionConflictError("A target Topic changed while preparing this Episode")
+    vectors = edit.get("item_embeddings")
+    if attached and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
+        # Unknown model vectors cannot be published under the previous model name.
+        vectors = None
     update = build_update(
         base,
         proposed,
-        vectors=edit.get("item_embeddings"),
+        vectors=vectors,
         embedding=None if attached else edit.get("embedding"),
     )
     if attached:
+        if not vectors:
+            _retain_vectors(cursor, update)
         update.topic_summary = None
         update.topic_description = None
     return update
