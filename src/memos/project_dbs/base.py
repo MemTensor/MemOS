@@ -64,10 +64,10 @@ class BaseProjectDB(ABC):
         space_name: str,
         instructions: str | None = None,
         domains: list[Domain] | None = None,
-    ) -> Space:
-        """Create the space and its initial domains in one transaction. The returned Space
-        carries the created domains (Space.domains, with their ids; names are unique, a repeated
-        name is inserted once). DomainLimitExceededError if they exceed the cap."""
+    ) -> tuple[Space, list[Domain]]:
+        """Create the space and its initial domains in one transaction; returns the space and
+        the created domains with their ids (a repeated name is inserted once).
+        DomainLimitExceededError if they exceed the cap."""
 
     @abstractmethod
     def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
@@ -152,14 +152,15 @@ class BaseProjectDB(ABC):
 
     @abstractmethod
     def get_topics_detail(self, topic_ids: list[str], with_entries: bool = True) -> list[Topic]:
-        """Full topics with all ACTIVE entries (decisions with history/conflicts), for
-        organizing and retrieval, in the given order. Unknown ids are skipped.
-        with_entries=False returns the topic headers only."""
+        """Full topics with all ACTIVE entries (decisions with history/conflicts; entries by
+        chat_time, then id), in the given order of topics. Unknown ids are skipped.
+        with_entries=False returns the topic headers only. Display order is the caller's."""
 
     @abstractmethod
     def get_entry(self, entry_id: str) -> AnyEntry | None:
-        """get/memory/{id}: one entry with topic_id and space_id; a decision child-row id
-        returns its decision. None when the id does not exist."""
+        """get/memory/{id}: one ACTIVE entry, any type, with topic_id and space_id; a decision
+        child-row id returns its decision. None when the id does not exist or is a retired
+        (ARCHIVED) experience."""
 
     # ---------- topic writes ----------
     @abstractmethod
@@ -332,7 +333,6 @@ class BaseProjectDB(ABC):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
-        domains: list[str] | None = None,
     ) -> list[Episode]:
         """The visible Episode with this id and a non-empty summary, optionally in one
         conversation. At most 2 results, one per (space, conversation) by space id then
@@ -344,7 +344,6 @@ class BaseProjectDB(ABC):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
-        domains: list[str] | None = None,
     ) -> list[EvidenceMessage]:
         """Like find_episode for a non-system message id (message ids are per conversation),
         each through the visible Episode of that (space, conversation) that covers it."""
@@ -355,7 +354,6 @@ class BaseProjectDB(ABC):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
-        domains: list[str] | None = None,
     ) -> list[EvidenceTurn]:
         """Like find_message for a Turn id; both Turn ends must lie inside the Episode. Of
         several such Episodes in one (space, conversation) the lowest id is used."""
@@ -366,7 +364,6 @@ class BaseProjectDB(ABC):
         conversation_key: str,
         space_ids: list[str] | None,
         limit: int | None,
-        domains: list[str] | None = None,
     ) -> list[ConversationMessage]:
         """The newest `limit` (None: all) user / assistant / tool messages of the
         conversation covered by a visible Episode, each once, returned oldest first (by

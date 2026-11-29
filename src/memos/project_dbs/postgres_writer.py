@@ -9,7 +9,7 @@ import uuid
 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
@@ -34,6 +34,7 @@ from memos.project_dbs.item import (
     TopicUpdate,
 )
 from memos.project_dbs.postgres_rows import SCHEMA
+from memos.project_dbs.ranking import RankSignals, rank_time
 
 
 EXPERIENCE_SEPARATOR = "｜"
@@ -421,4 +422,51 @@ def write_change_set(
                 cur, space_id, domain_id, item, current_sources[item.topic_id], now, schema
             )
             results.append(TopicChangeResult(topic_id=item.topic_id, operation="UPDATE"))
+        refresh_topic_ranks(cur, [r.topic_id for r in results], schema)
     return results
+
+
+_RANK_SIGNALS = """
+SELECT t.id, t.last_chat_time,
+    (SELECT count(*) FROM {schema}.project_entries e
+        WHERE e.topic_id = t.id AND e.status = 2),
+    (SELECT count(*) FROM {schema}.project_entries e
+        WHERE e.topic_id = t.id AND e.entry_type = 'decision' AND e.status = 0),
+    (SELECT count(*) FROM {schema}.project_entries e
+        WHERE e.topic_id = t.id AND e.entry_type = 'experience' AND e.status = 0
+          AND e.extra->>'exp_status' = 'verified'),
+    (SELECT count(DISTINCT m.u) FROM (
+        SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
+            WHERE e.topic_id = t.id AND e.status = 0
+        UNION ALL
+        SELECT jsonb_array_elements_text(CASE jsonb_typeof(s->'user_id')
+                WHEN 'array' THEN s->'user_id'
+                WHEN 'string' THEN jsonb_build_array(s->'user_id')
+                ELSE '[]'::jsonb END)
+            FROM jsonb_array_elements(t.sources) s) m
+        WHERE m.u <> ''),
+    cardinality(t.conversation_ids)
+FROM {schema}.topics t WHERE t.id = ANY(%s)"""
+
+
+def refresh_topic_ranks(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> None:
+    """Recompute topics.extra.rank_time / extra.rank (see ranking.py) for the given topics,
+    in the caller's transaction."""
+    if not topic_ids:
+        return
+    from psycopg2.extras import execute_values
+
+    with tuple_cursor(cursor) as cur:
+        cur.execute(_RANK_SIGNALS.format(schema=schema), (list(set(topic_ids)),))
+        values = []
+        for topic_id, last_chat_time, *counts in cur.fetchall():
+            key, bonus = rank_time(last_chat_time, RankSignals(*counts))
+            values.append((topic_id, key.astimezone(timezone.utc).isoformat(), json.dumps(bonus)))
+        execute_values(
+            cur,
+            f"""UPDATE {schema}.topics t
+                SET extra = t.extra || jsonb_build_object('rank_time', v.rank_time,
+                                                          'rank', v.rank::jsonb)
+                FROM (VALUES %s) AS v(id, rank_time, rank) WHERE t.id = v.id""",
+            values,
+        )

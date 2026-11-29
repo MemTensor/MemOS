@@ -57,6 +57,7 @@ from memos.project_dbs.postgres_writer import (
     conversation_ids,
     entry_status,
     merge_sources,
+    refresh_topic_ranks,
     tuple_cursor,
 )
 from memos.project_dbs.postgres_writer import anchor_keys as storage_anchor_keys
@@ -722,3 +723,4 @@ def import_topics(cursor: Any, topics: list[dict]) -> None:
                              int(status), item["id"], *_card_values(card), fallback, fallback)
                         )  # fmt: skip
             _insert_rows(cur, rows + children, schema)
+        refresh_topic_ranks(cur, [topic["id"] for topic in topics], schema)
