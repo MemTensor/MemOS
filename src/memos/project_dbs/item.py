@@ -260,6 +260,7 @@ class TopicChangeResult(BaseModel):  # reported back as change events
 class SearchHit(BaseModel):  # candidate topic from search_topics_by_*
     topic: Topic
     score: float  # raw recall score; ranking and normalization happen in retrieval
+    in_conversation: bool = False  # the topic comes from the conversation searched for
 
 
 class EntryHit(BaseModel):  # candidate entry from search_entries_by_*; see entry.topic_id

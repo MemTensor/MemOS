@@ -699,6 +699,47 @@ class PostgresProjectDB(BaseProjectDB):
         where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         return joins, where, params
 
+    def _search_topics(
+        self,
+        space_ids: list[str],
+        query: str | list[float],
+        domains: list[str] | None,
+        filters: list[TopicFilter] | None,
+        top_k: int,
+        conversation_id: str | None,
+    ) -> list[SearchHit]:
+        semantic = not isinstance(query, str)
+        if semantic:
+            measure, measure_params = "t.embedding <=> %s::vector", [_vector_text(query)]
+            terms, terms_params = "", []
+            match, order = "t.embedding IS NOT NULL", "ASC"
+        else:
+            measure, measure_params = "ts_rank_cd(t.search_tsv, q.value)", []
+            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
+            terms_params = [self._ts_config, query]
+            match, order = "t.search_tsv @@ q.value", "DESC"
+        where, params = self._topic_scope(space_ids, domains, filters)
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
+                        %s = ANY(t.conversation_ids) AS in_conversation
+                    FROM {self.schema}.topics t
+                    JOIN {self.schema}.domains d ON d.id = t.domain_id{terms}
+                    WHERE {where} AND {match}
+                    ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
+                    LIMIT %s""",
+                [*measure_params, conversation_id, *terms_params, *params, top_k],
+            )
+            rows = cur.fetchall()
+        return [
+            SearchHit(
+                topic=topic_from_row(row[:-2]),
+                score=1 - row[-2] if semantic else row[-2],
+                in_conversation=bool(row[-1]),
+            )
+            for row in rows
+        ]
+
     def search_topics_by_embedding(
         self,
         space_ids: list[str],
@@ -706,20 +747,11 @@ class PostgresProjectDB(BaseProjectDB):
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
+        conversation_id: str | None = None,
     ) -> list[SearchHit]:
         if not space_ids or top_k <= 0:
             return []
-        where, params = self._topic_scope(space_ids, domains, filters)
-        with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {_TOPIC_COLS}, t.embedding <=> %s::vector AS distance
-                    FROM {self.schema}.topics t JOIN {self.schema}.domains d ON d.id = t.domain_id
-                    WHERE {where} AND t.embedding IS NOT NULL
-                    ORDER BY distance, t.id COLLATE "C" LIMIT %s""",
-                [_vector_text(query_vec), *params, top_k],
-            )
-            rows = cur.fetchall()
-        return [SearchHit(topic=topic_from_row(row[:-1]), score=1.0 - row[-1]) for row in rows]
+        return self._search_topics(space_ids, query_vec, domains, filters, top_k, conversation_id)
 
     def search_topics_by_fulltext(
         self,
@@ -728,22 +760,12 @@ class PostgresProjectDB(BaseProjectDB):
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
+        conversation_id: str | None = None,
     ) -> list[SearchHit]:
         text = query_text.strip()
         if not space_ids or not text or top_k <= 0:
             return []
-        where, params = self._topic_scope(space_ids, domains, filters)
-        with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {_TOPIC_COLS}, ts_rank(t.search_tsv, q.value) AS rank
-                    FROM {self.schema}.topics t JOIN {self.schema}.domains d ON d.id = t.domain_id
-                    CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
-                    WHERE {where} AND t.search_tsv @@ q.value
-                    ORDER BY rank DESC, t.id COLLATE "C" LIMIT %s""",
-                [self._ts_config, text, *params, top_k],
-            )
-            rows = cur.fetchall()
-        return [SearchHit(topic=topic_from_row(row[:-1]), score=row[-1]) for row in rows]
+        return self._search_topics(space_ids, text, domains, filters, top_k, conversation_id)
 
     def _search_entries(
         self,
@@ -794,10 +816,12 @@ class PostgresProjectDB(BaseProjectDB):
         domains: list[str] | None,
         filters: list[TopicFilter] | None,
         per_topic: int,
+        conversation_id: str | None,
     ) -> list[EntryHit]:
         """The entry stage of retrieval: ACTIVE entries and decision child rows of the given
         topics, a child folded into its decision, the best measure per (topic, entry), at most
-        per_topic entries per topic. Scores are ts_rank_cd, or 1 - cosine distance."""
+        per_topic entries per topic; ties put the topics of conversation_id first. Scores are
+        ts_rank_cd, or 1 - cosine distance."""
         semantic = not isinstance(query, str)
         if semantic:
             measure, measure_params = "x.embedding <=> %s::vector", [_vector_text(query)]
@@ -817,6 +841,11 @@ class PostgresProjectDB(BaseProjectDB):
               AND {where} AND {condition}"""
         best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
             ORDER BY topic_id, id, measure {order}"""
+        current, current_params = "", []
+        if conversation_id is not None:
+            current = f""" topic_id IN (SELECT id FROM {self.schema}.topics
+                WHERE id = ANY(%s) AND %s = ANY(conversation_ids)) DESC,"""
+            current_params = [list(topic_ids), conversation_id]
         with self._tx() as cur:
             cur.execute(
                 f"""SELECT topic_id, id, measure FROM (
@@ -824,8 +853,15 @@ class PostgresProjectDB(BaseProjectDB):
                             PARTITION BY topic_id ORDER BY measure {order}, id) AS position
                         FROM ({best}) scored) ranked
                     WHERE position <= %s
-                    ORDER BY measure {order}, id, space_id""",
-                [*measure_params, *terms_params, list(topic_ids), *scope_params, per_topic],
+                    ORDER BY measure {order},{current} id, space_id""",
+                [
+                    *measure_params,
+                    *terms_params,
+                    list(topic_ids),
+                    *scope_params,
+                    per_topic,
+                    *current_params,
+                ],  # fmt: skip
             )
             rows = cur.fetchall()
             entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
@@ -844,6 +880,7 @@ class PostgresProjectDB(BaseProjectDB):
         top_k: int = 20,
         per_topic: int = 6,
         topic_ids: list[str] | None = None,
+        conversation_id: str | None = None,
     ) -> list[EntryHit]:
         if not space_ids or per_topic <= 0:
             return []
@@ -851,7 +888,7 @@ class PostgresProjectDB(BaseProjectDB):
             if not topic_ids:
                 return []
             return self._search_entries_in_topics(
-                query_vec, topic_ids, space_ids, domains, filters, per_topic
+                query_vec, topic_ids, space_ids, domains, filters, per_topic, conversation_id
             )
         if top_k <= 0:
             return []
@@ -876,6 +913,7 @@ class PostgresProjectDB(BaseProjectDB):
         top_k: int = 20,
         per_topic: int = 6,
         topic_ids: list[str] | None = None,
+        conversation_id: str | None = None,
     ) -> list[EntryHit]:
         text = query_text.strip()
         if not space_ids or not text or per_topic <= 0:
@@ -884,7 +922,7 @@ class PostgresProjectDB(BaseProjectDB):
             if not topic_ids:
                 return []
             return self._search_entries_in_topics(
-                query_text, topic_ids, space_ids, domains, filters, per_topic
+                query_text, topic_ids, space_ids, domains, filters, per_topic, conversation_id
             )
         if top_k <= 0:
             return []
