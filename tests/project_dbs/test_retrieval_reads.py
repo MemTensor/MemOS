@@ -327,83 +327,17 @@ def test_get_messages_by_ids_matches_the_store_back_fill(pg_db, world):
 
 
 # ---------- get by id ----------
-def _store_get(pg_db, spaces, domains, kind, memory_id, conversation):
-    from memos.project_memory.store import AmbiguousMemoryError, RetrievalStore
-
-    params = {**store_params(spaces, domains), "id": memory_id, "kind": kind,
-              "conversation": conversation}  # fmt: skip
-    store = RetrievalStore(pg_db.pool)
-    with store.cursor() as cur:
-        try:
-            return store._get_evidence(cur, params, False)
-        except AmbiguousMemoryError:
-            return "ambiguous"
-
-
-@pytest.mark.parametrize(
-    ("kind", "memory_id"),
-    [("episode", "ea1"), ("episode", "ea3"), ("episode", "ed1"), ("episode", "ed2"),
-     ("message", "m1"), ("message", "m2"), ("message", "m4"), ("message", "n2"),
-     ("turn", "u1"), ("turn", "u2"), ("turn", "v1"), ("turn", "w1"), ("turn", "missing")],
-)  # fmt: skip
-def test_find_matches_the_store_get(pg_db, world, kind, memory_id):
-    h = world["h"]
-    if kind == "episode":
-        memory_id = f"{h}_{memory_id}"
-    finder = {"episode": pg_db.find_episode, "message": pg_db.find_message,
-              "turn": pg_db.find_turn}[kind]  # fmt: skip
-    # get/memory/{id} never narrows by domain
-    for spaces, domains in ((s, None) for s in space_sets(world)):
-        for conversation in (None, "c1", "c2"):
-            expected = _store_get(pg_db, spaces, domains, kind, memory_id, conversation)
-            found = finder(memory_id, spaces, conversation)
-            assert len(found) <= 2
-            if expected is None:
-                assert found == [], (spaces, domains, conversation)
-                continue
-            if expected == "ambiguous":
-                assert len(found) == 2, (spaces, domains, conversation)
-                continue
-            (one,) = found
-            if kind == "episode":
-                got = (
-                    one.id,
-                    one.space_id,
-                    one.conversation_key,
-                    one.topic_id,
-                    one.episode_summary,
-                )
-                want = (expected["id"], expected["space_id"], expected["conversation_id"],
-                        expected["topic_id"], expected["content"])  # fmt: skip
-            elif kind == "message":
-                got, want = message_key(one), message_key(expected)
-            else:
-                got = (one.turn.turn_id, one.turn.conversation_key, one.turn.msg_ids,
-                       one.space_id, one.episode_id, one.topic_id, one.turn.content)  # fmt: skip
-                want = (expected["id"], expected["conversation_id"], expected["message_ids"],
-                        expected["space_id"], expected["episode_id"], expected["topic_id"],
-                        expected["content"])  # fmt: skip
-            assert got == want, (spaces, domains, conversation)
-
-
 def test_find_turn_out_of_order_takes_one_episode_per_conversation(pg_db, world):
     """A Turn whose msg_ids run backwards lies in both Episodes of space a / c1."""
-    a, b, h = world["a"], world["b"], world["h"]
+    a, h = world["a"], world["h"]
     with pg_db._tx() as cur:
         cur.execute(
             """INSERT INTO project_memory.turns (project_id, conversation_key, turn_id, msg_ids,
                    content) VALUES (%s, 'c1', 'urev', '{m5,m2}', 'reversed')""",
             (world["p1"],),
         )
-    for spaces in ([a], [a, b], None):
-        expected = _store_get(pg_db, spaces, None, "turn", "urev", None)
-        found = pg_db.find_turn("urev", spaces)
-        if expected == "ambiguous":
-            assert len({(x.space_id, x.turn.conversation_key) for x in found}) == 2
-            continue
-        (one,) = found
-        assert (one.space_id, one.episode_id) == (expected["space_id"], expected["episode_id"])
-    assert pg_db.find_turn("urev", [a])[0].episode_id == f"{h}_ea1"
+    (one,) = pg_db.find_turn("urev", [a])
+    assert one.episode_id == f"{h}_ea1"
 
 
 def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
@@ -415,52 +349,6 @@ def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
 
 
 # ---------- conversation messages ----------
-def _store_messages(pg_db, spaces, domains, conversation, limit):
-    from memos.project_memory.store import (
-        AmbiguousMemoryError,
-        MissingSpaceError,
-        RetrievalStore,
-        Scope,
-    )
-
-    scope = Scope(None, None if spaces is None else tuple(spaces), tuple(domains or ()))
-    try:
-        return RetrievalStore(pg_db.pool).messages(scope, conversation, limit)
-    except MissingSpaceError:
-        if "missing" not in (spaces or ()):
-            raise
-        # The store checked the spaces; storage leaves that to its caller.
-        existing = [s for s in spaces if s != "missing"]
-        return _store_messages(pg_db, existing, domains, conversation, limit)
-    except AmbiguousMemoryError:
-        return AmbiguousConversationError
-
-
-def _projected(messages) -> list[dict]:
-    """The store's output shape: its columns without msg_seq, None values dropped."""
-    out = []
-    for m in messages:
-        data = m.model_dump(exclude={"msg_seq"})
-        out.append({k: v for k, v in data.items() if v is not None})
-    return out
-
-
-def test_conversation_messages_match_the_store(pg_db, world):
-    w = world
-    # get/message never narrows by domain
-    extra = [[w["a"], "missing"], [w["a"], w["c"]]]
-    for spaces, domains in ((s, None) for s in [*space_sets(w), *extra]):
-        for conversation in ("c1", "c2", "nope"):
-            for limit in (None, 2, 50):
-                expected = _store_messages(pg_db, spaces, domains, conversation, limit)
-                if isinstance(expected, type):
-                    with pytest.raises(expected):
-                        pg_db.list_conversation_messages(conversation, spaces, limit)
-                    continue
-                got = pg_db.list_conversation_messages(conversation, spaces, limit)
-                assert _projected(got) == expected, (spaces, domains, conversation, limit)
-
-
 def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     a, b = world["a"], world["b"]
     page = pg_db.list_conversation_messages("c1", [a], 2)

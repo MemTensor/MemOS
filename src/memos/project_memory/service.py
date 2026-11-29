@@ -152,11 +152,11 @@ class ProjectMemoryService:
 
     # ═════════════════════════════════ 删除 ══════════════════════════════════
 
-    def delete(self, req: Any) -> dict[str, Any]:
+    def delete(self, req: Any) -> dict[str, Any] | None:
         if not getattr(req, "space_id", None):
             # Topic IDs only: the topics may be in different spaces; unknown IDs are ignored.
-            ids = list(getattr(req, "memory_ids", None) or [])
-            return {"deleted_topic_ids": self.store.delete_topics_by_id(ids)}
+            self.project_db.delete_topics(list(getattr(req, "memory_ids", None) or []))
+            return None
         # space_id: clear all topics of the space; the space and its domains stay.
         return {
             "space_id": req.space_id,

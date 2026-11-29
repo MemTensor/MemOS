@@ -367,7 +367,7 @@ def test_delete_memory_by_topic_ids_and_by_space(http):
 
     response = post(http, "delete_memory", memory_ids=["topic_b", "topic_a", "topic_gone"])
     assert response.status_code == 200
-    assert response.json()["data"] == {"deleted_topic_ids": ["topic_a", "topic_b"]}
+    assert response.json()["data"] is None
     assert topic_ids(http) == ["topic_keep"]
 
     cleared = post(http, "delete_memory", space_id=first)
