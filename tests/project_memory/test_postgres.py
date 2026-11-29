@@ -480,3 +480,106 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
 )
 def test_invalid_listing_does_not_fall_through_to_personal_memory(client, params):
     assert client.post("/product/get_memory", json=params).status_code == 422
+
+
+def test_listing_sorts_by_update_time_and_filters_by_topic_times(client, service):
+    with service.store.cursor() as cur:
+        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
+                          create_time,update_time)
+                       VALUES ('t-old','A','dev','old','','','2026-01-01T00:00:00+08:00','2026-01-05T00:00:00+08:00'),
+                              ('t-new','A','ops','new','','','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00'),
+                              ('t-b','B','b','other space','','','2026-01-01T00:00:00+08:00','2026-03-01T00:00:00+08:00')""")
+
+    def ids(**body):
+        response = client.post("/product/get_memory", json={"space_id": "A", **body})
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["space_id"] == "A"
+        return data["total"], [t["id"] for t in data["topic_detail_list"]]
+
+    assert ids() == (3, ["topic-db", "t-new", "t-old"])
+    assert ids(page=2, size=1) == (3, ["t-new"])
+    assert ids(filter={"update_time": {"lt": "2026-02-01T00:00:00+08:00"}}) == (1, ["t-old"])
+    assert ids(
+        filter={"update_time": {"gte": "2026-02-01T00:00:00+08:00", "lte": "2026-03-01"}}
+    ) == (
+        1,
+        ["t-new"],
+    )
+    assert ids(filter={"update_time": {"eq": "2026-01-05T00:00:00+08:00"}}) == (1, ["t-old"])
+    assert ids(
+        filter={"create_time": {"lt": "2026-02-01"}, "update_time": {"gt": "2026-02-01"}}
+    ) == (
+        1,
+        ["t-new"],
+    )
+    topic = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
+        "topic_detail_list"
+    ][1]
+    assert (topic["domain"], topic["space_id"]) == ("运维", "A")
+    assert topic["update_time"].startswith("2026-03-01") and "create_time" not in topic
+    for bad in ({"update_time": {"after": "2026-01-01"}}, {"update_time": {"lt": 1}}, {"x": 1}):
+        response = client.post("/product/get_memory", json={"space_id": "A", "filter": bad})
+        assert response.status_code == 400 and response.json()["reason"] == "INVALID_FILTER"
+    assert client.post("/product/get_memory", json={"space_id": "missing"}).status_code == 404
+
+
+def test_read_entries_metadata_and_scope_by_id(client):
+    experience = get(client, "exp-1").json()["data"]
+    assert (experience["id"], experience["kind"], experience["topic_id"]) == (
+        "exp-1",
+        "experience",
+        "topic-db",
+    )
+    assert (experience["domain"], experience["topic_name"]) == ("开发", "release")
+    assert experience["card"]["principle"] == "cache"
+    event = get(client, "event-1").json()["data"]
+    assert (event["kind"], event["content"]) == ("timeline", "release complete")
+    assert get(client, "topic-db", view="metadata").json()["data"] == {
+        "topic_id": "topic-db",
+        "space_id": "A",
+        "kind": "topic",
+        "id": "topic-db",
+        "cache_policy": "live",
+    }
+    # The gateway scope applies when no space_id is given.
+    assert client.get("/product/get_memory/topic-db").json()["data"]["id"] == "topic-db"
+    assert get(client, "topic-db", space="B").status_code == 404
+    assert get(client, "unknown").status_code == 404
+    unknown_topic = client.post(
+        "/product/get_memory", json={"topic_id": "unknown", "type": "decision"}
+    )
+    assert unknown_topic.status_code == 404
+    assert unknown_topic.json()["reason"] == "MEMORY_NOT_FOUND"
+
+
+def test_messages_follow_space_scope_and_hide_system(client, service):
+    with service.store.cursor() as cur:
+        cur.execute("""INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,
+                          chat_time,accept_time,task_id,content_sha256)
+                       VALUES ('tenant','builder','s',5,'system','policy',now(),now(),'job','fixture')""")
+        cur.execute("UPDATE episodes SET message_seq_end=5 WHERE id='partial'")
+
+    def read(**body):
+        response = client.post("/product/get_message", json={"conversation_id": "builder", **body})
+        if response.status_code != 200:
+            return response.status_code, None
+        return 200, [m["message_id"] for m in response.json()["data"]["message_detail_list"]]
+
+    assert read(space_id="A") == (200, ["u", "t", "a"])
+    assert read(space_id="B") == (200, ["t", "a", "x"])
+    # Without space_id the gateway's readable spaces apply; one of them does not exist.
+    assert read() == (404, None)
+    # Without a gateway scope the conversation is found in two tenants.
+    anonymous = client.post(
+        "/product/get_message",
+        json={"conversation_id": "builder"},
+        headers={"Authorization": "none"},
+    )
+    assert anonymous.status_code == 409
+    message = client.post(
+        "/product/get_message", json={"conversation_id": "builder", "space_id": "A"}
+    ).json()["data"]["message_detail_list"][1]
+    assert (message["role"], message["content"]) == ("tool", "verbose output ERR409")
+    assert message["tool_call_id"] == "call"
+    assert read(space_id="A", conversation_id="nobody") == (200, [])
