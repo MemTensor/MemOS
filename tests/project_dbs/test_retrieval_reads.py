@@ -119,9 +119,13 @@ def world(pg_db):
             )
 
 
-def scopes(w):
+def space_sets(w):
     a, b, c, d = w["a"], w["b"], w["c"], w["d"]
-    for spaces in (None, [a], [b], [a, b], [c], [d], [a, b, c, d], []):
+    return (None, [a], [b], [a, b], [c], [d], [a, b, c, d], [])
+
+
+def scopes(w):
+    for spaces in space_sets(w):
         for domains in (None, ["dev"], ["ops"]):
             yield spaces, domains
 
@@ -348,10 +352,11 @@ def test_find_matches_the_store_get(pg_db, world, kind, memory_id):
         memory_id = f"{h}_{memory_id}"
     finder = {"episode": pg_db.find_episode, "message": pg_db.find_message,
               "turn": pg_db.find_turn}[kind]  # fmt: skip
-    for spaces, domains in scopes(world):
+    # get/memory/{id} never narrows by domain
+    for spaces, domains in ((s, None) for s in space_sets(world)):
         for conversation in (None, "c1", "c2"):
             expected = _store_get(pg_db, spaces, domains, kind, memory_id, conversation)
-            found = finder(memory_id, spaces, conversation, domains)
+            found = finder(memory_id, spaces, conversation)
             assert len(found) <= 2
             if expected is None:
                 assert found == [], (spaces, domains, conversation)
@@ -442,16 +447,17 @@ def _projected(messages) -> list[dict]:
 
 def test_conversation_messages_match_the_store(pg_db, world):
     w = world
-    extra_scopes = [([w["a"], "missing"], None), ([w["a"], w["c"]], None)]
-    for spaces, domains in [*scopes(w), *extra_scopes]:
+    # get/message never narrows by domain
+    extra = [[w["a"], "missing"], [w["a"], w["c"]]]
+    for spaces, domains in ((s, None) for s in [*space_sets(w), *extra]):
         for conversation in ("c1", "c2", "nope"):
             for limit in (None, 2, 50):
                 expected = _store_messages(pg_db, spaces, domains, conversation, limit)
                 if isinstance(expected, type):
                     with pytest.raises(expected):
-                        pg_db.list_conversation_messages(conversation, spaces, limit, domains)
+                        pg_db.list_conversation_messages(conversation, spaces, limit)
                     continue
-                got = pg_db.list_conversation_messages(conversation, spaces, limit, domains)
+                got = pg_db.list_conversation_messages(conversation, spaces, limit)
                 assert _projected(got) == expected, (spaces, domains, conversation, limit)
 
 
