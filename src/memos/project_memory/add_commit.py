@@ -252,17 +252,36 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
     if not plan or plan["attachment"] != changes["attachment"]:
         raise VersionConflictError("Entry work does not own these Stage 3 assignments")
     targets = {
-        a["topic"]["id"]: sorted(ep["id"] for ep in a["episodes"]) for a in plan["assignments"]
+        a["topic"]["id"]: (a["topic"]["domain_id"], sorted(ep["id"] for ep in a["episodes"]))
+        for a in plan["assignments"]
     }
-    if targets != {e["topic"]["id"]: sorted(e["episode_ids"]) for e in changes["topics"]}:
+    edits = {edit["topic"]["id"]: edit for edit in changes["topics"]}
+    if targets != {
+        tid: (e["topic"].get("domain_id"), sorted(e["episode_ids"])) for tid, e in edits.items()
+    }:
         raise EpisodeFenceError("Entry work differs from the stored Topic assignments")
+
+    # Stage 3 authorized a Domain ID. Its display name can change before the entries commit.
+    cursor.execute(
+        """SELECT t.id, t.domain_id, d.domain FROM topics t
+           JOIN domains d ON d.space_id=t.space_id AND d.id=t.domain_id
+           WHERE t.space_id=%s AND t.id=ANY(%s) ORDER BY t.id FOR UPDATE OF t""",
+        (changes["space_id"], list(targets)),
+    )
+    domains = {row["id"]: row for row in cursor.fetchall()}
     scoped = {}
-    for tid, eids in targets.items():
+    for tid, (domain_id, eids) in targets.items():
+        domain = domains.get(tid)
+        if domain is None or domain["domain_id"] != domain_id:
+            raise EpisodeFenceError("An attached Topic no longer belongs to its authorized Domain")
+        if domain["domain"] != edits[tid]["topic"]["domain"]:
+            raise VersionConflictError("An assigned Domain was renamed during Entry preparation")
         for eid in eids:
             ep = load_episode(cursor, eid, lock=True)
             if ep is None or ep["space_id"] != changes["space_id"] or ep["topic_id"] != tid:
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
-            scoped[eid] = ep
+            # Only the current transaction uses the refreshed name. Keep historical jobs intact.
+            scoped[eid] = {**ep, "domains": [domain["domain"]]}
     return scoped
 
 
@@ -439,7 +458,7 @@ def commit_changeset(
 
         if attached:
             scoped = _bound_episodes(cursor, changeset, current["attached_plan"])
-            scoped[current["id"]] = current
+            scoped.setdefault(current["id"], current)
         else:
             scoped = _staged_episodes(cursor, changeset, current)
         for row in scoped.values():
