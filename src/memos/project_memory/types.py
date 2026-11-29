@@ -22,7 +22,6 @@ from typing import Any
 
 # ── memory_type ────────────────────────────────────────────────────────────
 
-MEMORY_VIEW_PROJECT = "project"
 PROJECT_SPACE = "ProjectSpaceMemory"
 PROJECT_TOPIC = "ProjectTopicMemory"
 PROJECT_DECISION = "ProjectDecisionMemory"
@@ -30,10 +29,6 @@ PROJECT_EXPERIENCE = "ExperienceMemory"
 PROJECT_MESSAGE = "ProjectMessageMemory"
 PROJECT_EPISODE = "ProjectEpisodeMemory"
 PROJECT_TASK = "ProjectTaskMemory"
-PROJECT_INDEX = "ProjectIndexMemory"
-
-# 不属于任何 Space 的辅助节点（任务、id → space 的索引）放在这个命名空间
-INDEX_NAMESPACE = "__project_memory_index__"
 
 ROLE_MEMBER = "member"
 ROLE_AGENT = "agent"
@@ -45,7 +40,6 @@ OP_JOIN = "join"
 OP_CONFLICT = "conflict"
 OP_REWRITE = "rewrite"
 OP_RESOLVE = "resolve"
-DECISION_ACTIONS = (OP_ADD, OP_RESOLVE, OP_REWRITE, OP_JOIN, OP_CONFLICT)
 
 # 经验动作（经验方案 §5.2）
 EXP_ADD = "add"
@@ -57,11 +51,6 @@ EXP_ACTIONS = (EXP_ADD, EXP_UPDATE, EXP_CONFIRM, EXP_REFUTE)
 EXP_VERIFIED = "verified"
 EXP_CANDIDATE = "candidate"
 EXP_FAILED = "failed_attempt"
-
-# episode 与段关系（每轮一次判别）
-TURN_FOLLOW_UP = "follow_up"
-TURN_NEW_TASK = "new_task"
-TURN_END_TOPIC = "end_topic"
 
 
 def new_uuid() -> str:
@@ -473,10 +462,6 @@ class HistoryItem:
         )
 
 
-class Fenced(Exception):  # noqa: N818
-    """整理期间 Space 被删除或清空、主题被删除：这一段的结果不再写回（PRD 删除围栏）。"""
-
-
 class InvariantError(AssertionError):
     """三条不变式之一被破坏。写入前自检，不通过就不写。"""
 
@@ -749,31 +734,3 @@ class TaskRecord:
                 },
             },
         }
-
-
-# ── 一次整理的结果（trace 给人看链路）────────────────────────────────────────
-
-
-@dataclass
-class OrganizeResult:
-    topic_ids: list[str] = field(default_factory=list)
-    decision_ops: list[dict[str, Any]] = field(default_factory=list)
-    experience_ops: list[dict[str, Any]] = field(default_factory=list)
-    dropped: list[dict[str, Any]] = field(default_factory=list)
-    trace: list[str] = field(default_factory=list)
-    failed_episodes: int = 0
-    errors: list[str] = field(default_factory=list)
-
-    def log(self, line: str) -> None:
-        self.trace.append(line)
-
-    def merge(self, other: OrganizeResult) -> None:
-        for t in other.topic_ids:
-            if t not in self.topic_ids:
-                self.topic_ids.append(t)
-        self.decision_ops += other.decision_ops
-        self.experience_ops += other.experience_ops
-        self.dropped += other.dropped
-        self.trace += other.trace
-        self.failed_episodes += other.failed_episodes
-        self.errors += other.errors

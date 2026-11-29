@@ -136,25 +136,35 @@ def test_partial_legacy_episode_is_readable_without_being_resubmitted(add_store)
 
 
 def test_legacy_postgres_source_remains_unchanged(add_store):
+    """The legacy source is the old graph store's `memory` table; reading it changes nothing."""
+    import json
     import os
 
     from uuid import uuid4
 
+    import psycopg2
+
+    from psycopg2 import sql
+
     from memos.project_memory.add_legacy import read_legacy_postgres
-    from memos.project_memory.pg_backend import ProjectPostgresStore
 
     dsn = os.environ["PG_TEST_DSN"]
     schema = f"legacy_source_{uuid4().hex}"
-    legacy = ProjectPostgresStore({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
-    try:
+    with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        cur.execute(
+            sql.SQL(
+                "CREATE TABLE {}.memory (seq BIGSERIAL, id TEXT PRIMARY KEY, properties JSONB NOT NULL)"
+            ).format(sql.Identifier(schema))
+        )
         for node in _legacy_snapshot():
-            legacy.add_node(
-                id=node["id"],
-                memory=node["memory"],
-                metadata=node["metadata"],
-                user_name=node["metadata"]["user_name"],
+            cur.execute(
+                sql.SQL("INSERT INTO {}.memory (id, properties) VALUES (%s, %s::jsonb)").format(
+                    sql.Identifier(schema)
+                ),
+                (node["id"], json.dumps({**node["metadata"], "memory": node["memory"]})),
             )
-
+    try:
         snapshot = read_legacy_postgres(dsn, schema)
         plan = plan_migration(snapshot, {"legacy-space": "project-a"}, "project-a")
         apply_migration(add_store, plan)
@@ -162,8 +172,8 @@ def test_legacy_postgres_source_remains_unchanged(add_store):
         assert add_store.load_episode("episode")["outcome"] == "committed"
         assert len(add_store.read_topics("legacy-space")) == 2
     finally:
-        legacy.drop_schema()
-        legacy.close()
+        with psycopg2.connect(dsn) as conn, conn.cursor() as cur:
+            cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
 def test_migration_rolls_back_space_on_failed_topic_insert(add_store):

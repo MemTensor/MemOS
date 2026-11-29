@@ -21,10 +21,9 @@ from . import config as pm_config
 from .add_acceptance import AddRequestError
 from .add_runtime import EpisodeAddRuntime
 from .add_store import PostgresAddStore
+from .add_view import RelationalProjectView
 from .errors import http_error, reason_of
-from .graph_store import ProjectStore
 from .judge import ModelHub
-from .locks import InProcessLocks
 from .service import ProjectMemoryService
 
 
@@ -36,9 +35,7 @@ PROJECT_RESULT_KIND = "project_mem"  # 项目记忆在核心检索结果里的�
 class CommunityProjectMemoryPlugin(MemOSPlugin):
     name = "project_memory"
     version = "0.2.0"
-    description = (
-        "Project memory view: spaces, topics, decisions and experiences over MemOS Memory nodes"
-    )
+    description = "Project memory view: spaces, topics, decisions and experiences"
 
     @property
     def enabled_by_default(self) -> bool:
@@ -52,12 +49,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         self._service: ProjectMemoryService | None = None
         self._runtime: EpisodeAddRuntime | None = None
         self._init_lock = threading.RLock()
-        self._local_locks = InProcessLocks()
         self.register_hook(H.PROJECT_MEMORY_ACCEPT, _tagged(self._accept))
-        self.register_hook(
-            H.PROJECT_MEMORY_EXECUTE,
-            lambda space_id, batch, **kw: self.service.execute(space_id, batch),
-        )
         self.register_hook(
             H.PROJECT_MEMORY_DELETE, _tagged(lambda request, **kw: self.service.delete(request))
         )
@@ -94,20 +86,9 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
 
         # 只接管项目记忆自己的报错类，核心的异常处理不动
         self._app.add_exception_handler(ProjectHTTPError, _project_error)
-        self.register_router(create_router(self, legacy_flush=not self._uses_episode_store()))
-        if self._uses_episode_store():
-            _ = self.service
+        self.register_router(create_router(self))
+        _ = self.service
         logger.info("[ProjectMemory] routes registered")
-
-    def _uses_episode_store(self) -> bool:
-        shared = self.context.get("shared") or {}
-        return bool(shared.get("project_add_store")) or (
-            not shared.get("project_graph_db")
-            and (
-                shared.get("project_db") is not None
-                or os.getenv("PROJECT_MEMORY_GRAPH_DB", "postgres") == "postgres"
-            )
-        )
 
     @property
     def service(self) -> ProjectMemoryService:
@@ -115,8 +96,6 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         with self._init_lock:
             if self._service is None:
                 self._service = self._build_service(shared)
-            if self._service.submit is None and shared.get("submit_scheduler_messages"):
-                self._service.submit = self._submit
             return self._service
 
     def _build_service(self, shared: dict[str, Any]) -> ProjectMemoryService:
@@ -126,17 +105,6 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         judge_llm = shared.get("project_judge_llm") or pm_config.build_llm(
             "PROJECT_MEMORY_JUDGE_LLM"
         )
-        if not self._uses_episode_store():
-            graph_db = shared.get("project_graph_db") or pm_config.build_graph_db(
-                shared.get("graph_db")
-            )
-            return ProjectMemoryService(
-                ProjectStore(graph_db, embedder=project_embed),
-                ModelHub(llm=llm, judge_llm=judge_llm, graph_db=graph_db),
-                lock=self._lock,
-            )
-        from .add_view import RelationalProjectView
-
         project_db = shared.get("project_db")
         if project_db is None:
             raise RuntimeError(
@@ -160,7 +128,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
 
                 archive = LegacyArchive.read(Path(archive_path))
             view = RelationalProjectView(postgres, legacy=archive)
-            hub = ModelHub(llm=llm, judge_llm=judge_llm, graph_db=None)
+            hub = ModelHub(llm=llm, judge_llm=judge_llm)
             self._runtime = EpisodeAddRuntime(
                 postgres,
                 hub,
@@ -176,7 +144,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             )
             self._runtime.start()
             shared["project_add_store"] = postgres
-            return ProjectMemoryService(view, hub, lock=self._lock, project_db=project_db)
+            return ProjectMemoryService(view, project_db)
         except Exception:
             postgres.close()
             raise
@@ -185,8 +153,6 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         from memos.api.handlers.project_view import ProjectHTTPError
 
         _require_scope(request)
-        if not self._uses_episode_store():
-            return self.service.accept(request)
         runtime = self._require_runtime()
         try:
             return runtime.accept(request)
@@ -229,23 +195,10 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         return self._runtime
 
     def _task_status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
-        if self._uses_episode_store():
-            return self._require_runtime().status(task_id, user_id)
-        return self.service.task_status(task_id, user_id)
+        return self._require_runtime().status(task_id, user_id)
 
     def _run_stage(self, space_id: str, batch: list, **kwargs: Any) -> None:
         self._require_runtime().handle(batch)
-
-    def _lock(self, key: str):
-        """项目记忆的按键锁：工程注册了 `H.PROJECT_MEMORY_LOCK`（分布式锁）就用它，否则进程内锁。
-
-        每次取锁时查一次钩子，企业版扩展插件晚于本插件加载也能生效。
-        """
-        from memos.plugins.hooks import _hooks, trigger_single_hook
-
-        if _hooks.get(H.PROJECT_MEMORY_LOCK):
-            return trigger_single_hook(H.PROJECT_MEMORY_LOCK, key=key)
-        return self._local_locks(key)
 
     def _submit(self, items: list) -> None:
         self.context["shared"]["submit_scheduler_messages"](items)
