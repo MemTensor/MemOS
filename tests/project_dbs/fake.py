@@ -545,24 +545,24 @@ class FakeProjectDB(BaseProjectDB):
 
     # ---------- search: not implemented ----------
     def search_topics_by_embedding(
-        self, space_ids, query_vec, domains=None, filters=None, top_k=20
+        self, space_ids, query_vec, domains=None, filters=None, top_k=20, conversation_id=None
     ):
         raise NotImplementedError
 
     def search_topics_by_fulltext(
-        self, space_ids, query_text, domains=None, filters=None, top_k=20
+        self, space_ids, query_text, domains=None, filters=None, top_k=20, conversation_id=None
     ):
         raise NotImplementedError
 
     def search_entries_by_embedding(
         self, space_ids, query_vec, domains=None, filters=None, top_k=20, per_topic=6,
-        topic_ids=None,
+        topic_ids=None, conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_fulltext(
         self, space_ids, query_text, domains=None, filters=None, top_k=20, per_topic=6,
-        topic_ids=None,
+        topic_ids=None, conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 
