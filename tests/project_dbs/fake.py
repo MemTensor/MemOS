@@ -1,7 +1,7 @@
 """In-memory BaseProjectDB for algorithm and API unit tests. Not for production.
 
 Stores rows the way PostgreSQL does (decision child rows with status / parent_decision_id) and
-shares the writer's derivation helpers and the ranking formula. Search is not implemented.
+shares the writer's derivation helpers. Search is not implemented.
 """
 
 import copy
@@ -42,7 +42,6 @@ from memos.project_dbs.postgres_writer import (
     experience_content,
     merge_sources,
 )
-from memos.project_dbs.ranking import RankSignals, rank_time
 
 
 ACTIVE, ARCHIVED, CONFLICT = (int(s) for s in EntryStatus)
@@ -109,26 +108,14 @@ class FakeProjectDB(BaseProjectDB):
             self._domains[space.id] = merged
             return space.model_copy()
 
-    def list_spaces(self, project_id, space_ids=None) -> list[Space]:
-        with self._lock:
-            spaces = [
-                s
-                for s in self._spaces.values()
-                if s.project_id == project_id and (space_ids is None or s.id in space_ids)
-            ]
-            missing = set(space_ids or []) - {s.id for s in spaces}
-            if missing:
-                raise SpaceNotFoundError(f"Space not found: {sorted(missing)}")
-            spaces.sort(key=lambda s: s.id)
-            spaces.sort(key=lambda s: s.create_time, reverse=True)
-            return [s.model_copy() for s in spaces]
-
-    def assert_spaces(self, project_id, space_ids, domains=None) -> list[Space]:
+    def assert_spaces(self, space_ids, domains=None) -> list[Space]:
         with self._lock:
             ordered = list(dict.fromkeys(space_ids))
             if not ordered:
                 return []
-            found = {s.id: s for s in self.list_spaces(project_id, ordered)}
+            missing_spaces = [s for s in ordered if s not in self._spaces]
+            if missing_spaces:
+                raise SpaceNotFoundError(f"Space not found: {missing_spaces}")
             missing = [
                 (s, d)
                 for s in ordered
@@ -137,7 +124,7 @@ class FakeProjectDB(BaseProjectDB):
             ]
             if missing:
                 raise DomainNotFoundError(f"Domain not registered (space, domain): {missing}")
-            return [found[s] for s in ordered]
+            return [self._spaces[s].model_copy() for s in ordered]
 
     def update_space(self, space_id, space_name=None, instructions=None) -> Space:
         if space_name is None and instructions is None:
@@ -237,8 +224,8 @@ class FakeProjectDB(BaseProjectDB):
             for r in self._rows.values()
         )
 
-    def _pick_key(self, row: dict):
-        """PREVIEW_ORDER of the PostgreSQL backend."""
+    def _display_key(self, row: dict):
+        """DISPLAY_ORDER of the PostgreSQL backend (get_topics_detail), before timeline."""
         if row["entry_type"] == "decision":
             k1, k2 = int(self._has_conflict(row["id"])), len(row["user_ids"])
         elif row["entry_type"] == "experience":
@@ -248,11 +235,23 @@ class FakeProjectDB(BaseProjectDB):
             k1 = k2 = 0
         return (-k1, -k2, -row["chat_time"].timestamp(), row["id"])
 
+    @staticmethod
+    def _recent(rows: list[dict]) -> list[dict]:
+        """RECENT_ORDER: entry update_time newest first, then id."""
+        rows = sorted(rows, key=lambda r: r["id"])
+        return sorted(rows, key=lambda r: r["update_time"], reverse=True)
+
     def _ordered(self, rows: list[dict], entry_type: str, limit: int | None = None) -> list[dict]:
-        """Display order; with a limit, the first `limit` by preview order."""
-        rows = sorted(rows, key=self._pick_key)[:limit]
+        """Without a limit: get_topics_detail order. With one: the list_topics preview, the
+        `limit` latest modified rows, timeline then shown oldest chat_time first."""
+        if limit is None:
+            rows = sorted(rows, key=self._display_key)
+            if entry_type == "timeline":
+                rows.sort(key=lambda r: (r["chat_time"], r["id"]))
+            return rows
+        rows = self._recent(rows)[:limit]
         if entry_type == "timeline":
-            rows.sort(key=lambda r: (r["chat_time"], r["id"]))
+            rows = sorted(rows, key=lambda r: r["chat_time"])  # stable: ties keep recency
         return rows
 
     def _active(self, topic_id: str, entry_type: str) -> list[dict]:
@@ -272,7 +271,8 @@ class FakeProjectDB(BaseProjectDB):
             domain=domain,
             **{k: copy.deepcopy(stored[k]) for k in (
                 "space_id", "topic_name", "topic_summary", "topic_description", "sources",
-                "create_time", "update_time", "version", "anchors")},
+                "first_chat_time", "last_chat_time", "create_time", "update_time", "version",
+                "anchors")},
         )  # fmt: skip
         if with_entries:
             for entry_type, field in TOPIC_FIELDS.items():
@@ -286,6 +286,7 @@ class FakeProjectDB(BaseProjectDB):
         if not filters:
             return True
         ops = {
+            "eq": lambda a, b: a == b,
             "gt": lambda a, b: a > b,
             "gte": lambda a, b: a >= b,
             "lt": lambda a, b: a < b,
@@ -315,26 +316,14 @@ class FakeProjectDB(BaseProjectDB):
             ]
             ids.sort()
             ids.sort(key=lambda k: self._topics[k]["update_time"], reverse=True)
-            ids.sort(key=lambda k: self._topics[k]["extra"].get("rank_time") is None)
-            ids.sort(  # rank_time DESC NULLS LAST, stable on ties
-                key=lambda k: datetime.fromisoformat(
-                    self._topics[k]["extra"].get("rank_time") or "0001-01-01T00:00:00+00:00"
-                ),
-                reverse=True,
-            )
             chosen = ids[(page - 1) * size : page * size]
             items = [self._topic(k, max(preview_size, 0)) for k in chosen]
             return Page[Topic](items=items, total=len(ids), page=page, size=size)
 
     def list_entries(self, topic_id, entry_type, filters=None, page=1, size=10):
         with self._lock:
-            rows = [
-                r
-                for r in self._active(topic_id, entry_type)
-                if self._matches({"create_time": r["chat_time"], "update_time": r["chat_time"]},
-                                 filters)
-            ]  # fmt: skip
-            rows = self._ordered(rows, entry_type)
+            rows = [r for r in self._active(topic_id, entry_type) if self._matches(r, filters)]
+            rows = self._recent(rows)
             chosen = [self._entry(r) for r in rows[(page - 1) * size : page * size]]
             return Page(items=chosen, total=len(rows), page=page, size=size)
 
@@ -446,26 +435,6 @@ class FakeProjectDB(BaseProjectDB):
             if child["status"] == CONFLICT and child_id not in kept:
                 del rows[child_id]
 
-    def _refresh_rank(self, topics: dict, rows: dict, topic_id: str) -> None:
-        topic = topics[topic_id]
-        mine = [r for r in rows.values() if r["topic_id"] == topic_id]
-        active = [r for r in mine if r["status"] == ACTIVE]
-        members = {u for r in active for u in r["user_ids"]}
-        members |= {u for s in topic["sources"] for u in s.get("user_id") or []}
-        signals = RankSignals(
-            open_conflicts=sum(r["status"] == CONFLICT for r in mine),
-            active_decisions=sum(r["entry_type"] == "decision" for r in active),
-            verified_experiences=sum(
-                r["entry_type"] == "experience" and r["extra"].get("exp_status") == "verified"
-                for r in active
-            ),
-            members=len(members - {""}),
-            conversations=len(topic["conversation_ids"]),
-        )
-        key, bonus = rank_time(topic["update_time"], signals)
-        topic["extra"]["rank_time"] = key.astimezone(timezone.utc).isoformat()
-        topic["extra"]["rank"] = bonus
-
     def apply_changes(self, change_set):
         with self._lock:
             space = self._require_space(change_set.space_id)
@@ -493,8 +462,10 @@ class FakeProjectDB(BaseProjectDB):
                     "topic_description": item.topic_description,
                     "sources": sources,
                     "conversation_ids": conversation_ids(sources),
-                    "create_time": item.create_time,
-                    "update_time": item.update_time,
+                    "first_chat_time": item.first_chat_time,
+                    "last_chat_time": item.last_chat_time,
+                    "create_time": now,
+                    "update_time": now,
                     "commit_time": now,
                     "version": 1,
                     "anchors": anchors,
@@ -512,7 +483,7 @@ class FakeProjectDB(BaseProjectDB):
                     raise VersionConflictError(f"Topic {item.topic_id} changed")
                 if item.domain is not None:
                     stored["domain_id"] = resolve(item.domain)
-                for field in ("topic_summary", "topic_description", "update_time"):
+                for field in ("topic_summary", "topic_description", "last_chat_time"):
                     if getattr(item, field) is not None:
                         stored[field] = getattr(item, field)
                 if item.anchors is not None:
@@ -521,7 +492,7 @@ class FakeProjectDB(BaseProjectDB):
                 stored["sources"] = merge_sources(stored["sources"], item.add_sources)
                 stored["conversation_ids"] = conversation_ids(stored["sources"])
                 stored["version"] += 1
-                stored["commit_time"] = now
+                stored["update_time"] = stored["commit_time"] = now
                 doomed = {
                     i
                     for i in item.delete_entry_ids
@@ -537,8 +508,6 @@ class FakeProjectDB(BaseProjectDB):
                     else:
                         self._overwrite(rows, space.id, item.topic_id, entry, now)
                 results.append(TopicChangeResult(topic_id=item.topic_id, operation="UPDATE"))
-            for result in results:
-                self._refresh_rank(topics, rows, result.topic_id)
             self._topics, self._rows = topics, rows
             return results
 
@@ -560,12 +529,11 @@ class FakeProjectDB(BaseProjectDB):
                 for k, r in self._rows.items()
                 if not (r["parent_decision_id"] == decision_id and r["status"] == CONFLICT)
             }
-            self._refresh_rank(self._topics, self._rows, row["topic_id"])
             return self._entry(row)
 
     def delete_topics(self, topic_ids):
         with self._lock:
-            return self._drop_topics(list(topic_ids))
+            self._drop_topics(list(topic_ids))
 
     def clear_space(self, space_id):
         with self._lock:
@@ -587,11 +555,13 @@ class FakeProjectDB(BaseProjectDB):
         raise NotImplementedError
 
     def search_entries_by_embedding(
-        self, space_ids, query_vec, domains=None, filters=None, top_k=20, per_topic=6
-    ):
+        self, space_ids, query_vec, domains=None, filters=None, top_k=20, per_topic=6,
+        topic_ids=None,
+    ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_fulltext(
-        self, space_ids, query_text, domains=None, filters=None, top_k=20, per_topic=6
-    ):
+        self, space_ids, query_text, domains=None, filters=None, top_k=20, per_topic=6,
+        topic_ids=None,
+    ):  # fmt: skip
         raise NotImplementedError

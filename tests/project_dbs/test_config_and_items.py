@@ -40,6 +40,25 @@ def test_config_factory_builds_postgres_config():
     )
     assert isinstance(factory.config, PostgresProjectDBConfig)
     assert factory.config.port == 5432
+    assert factory.config.schema_name == "project_memory"
+
+
+@pytest.mark.parametrize("name", ["Bad-Schema", "1abc", "", "a b", "Upper"])
+def test_config_schema_name_must_be_a_lowercase_identifier(name):
+    with pytest.raises(ValidationError):
+        PostgresProjectDBConfig(host="h", user="u", password="p", db_name="d", schema_name=name)
+    ok = PostgresProjectDBConfig(host="h", user="u", password="p", db_name="d", schema_name="pm_2")
+    assert ok.schema_name == "pm_2"
+
+
+def test_build_project_db_config_reads_the_add_schema(monkeypatch):
+    from memos.api.handlers.config_builders import build_project_db_config
+
+    monkeypatch.setenv("PROJECT_DB_HOST", "pg")
+    monkeypatch.delenv("PROJECT_MEMORY_POSTGRES_SCHEMA", raising=False)
+    assert build_project_db_config().config.schema_name == "project_memory"
+    monkeypatch.setenv("PROJECT_MEMORY_POSTGRES_SCHEMA", "pm_custom")
+    assert build_project_db_config().config.schema_name == "pm_custom"
 
 
 def test_config_factory_rejects_unknown_backend():
@@ -84,10 +103,13 @@ def test_topic_assembles_entries():
                 history=[DecisionCard(content="采用方案A", chat_time=NOW, user_ids=["user_a"])],
             )
         ],
+        first_chat_time=NOW,
+        last_chat_time=NOW,
         create_time=NOW,
         update_time=NOW,
     )
     assert topic.decisions[0].history[0].content == "采用方案A"
+    assert (topic.first_chat_time, topic.last_chat_time) == (NOW, NOW)
 
 
 def test_change_set_parses_creates_updates_and_entry_union():
@@ -101,8 +123,8 @@ def test_change_set_parses_creates_updates_and_entry_union():
                     "topic_name": "n",
                     "topic_summary": "s",
                     "topic_description": "d",
-                    "create_time": NOW,
-                    "update_time": NOW,
+                    "first_chat_time": NOW,
+                    "last_chat_time": NOW,
                     "entries": [
                         {
                             "entry_type": "timeline",
@@ -126,12 +148,14 @@ def test_change_set_parses_creates_updates_and_entry_union():
     assert [e.entry_type for e in change_set.creates[0].entries] == ["timeline", "experience"]
     update = change_set.updates[0]
     assert (update.domain, update.topic_description, update.upsert_entries) == (None, None, [])
+    assert update.last_chat_time is None
 
 
 def test_topic_filter_groups():
     f = TopicFilter.model_validate({"create_time": {"gte": NOW}, "update_time": {"lt": NOW}})
     assert f.create_time.gte == NOW and f.update_time.lt == NOW
     assert TopicFilter().create_time is None
+    assert TopicFilter.model_validate({"update_time": {"eq": NOW}}).update_time.eq == NOW
 
 
 def test_base_is_abstract():
@@ -209,8 +233,16 @@ def test_json_parts_keep_unknown_keys_and_strict_models_reject_them():
 
 
 def test_topic_create_requires_chat_times():
+    base = {"domain": "d", "topic_name": "n", "topic_summary": "s", "topic_description": "d"}
     with pytest.raises(ValidationError):
-        TopicCreate(domain="d", topic_name="n", topic_summary="s", topic_description="d")
+        TopicCreate(**base)
+    with pytest.raises(ValidationError):  # modification times are written by storage
+        TopicCreate(**base, create_time=NOW, update_time=NOW)
+    create = TopicCreate(**base, first_chat_time=NOW, last_chat_time=NOW)
+    assert (create.first_chat_time, create.last_chat_time) == (NOW, NOW)
+    with pytest.raises(ValidationError):  # renamed to last_chat_time
+        TopicUpdate(topic_id="t", expected_version=1, update_time=NOW)
+    assert TopicUpdate(topic_id="t", expected_version=1, last_chat_time=NOW).last_chat_time == NOW
 
 
 def test_experience_requires_a_card_and_bounds_confidence():

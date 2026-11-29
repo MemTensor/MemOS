@@ -15,6 +15,10 @@ This module is the adapter between that representation and the storage layer:
   `postgres_writer.write_change_set`, which runs in the caller's transaction. Rows Add creates
   get their ids from storage; ids the algorithm gave new entries and Topics are placeholders.
 
+Topic times: `first_chat_time` / `last_chat_time` are the conversation times the algorithm
+works with; `create_time` / `update_time` are read only (modification times written by
+storage, used by the public read projection).
+
 Field mapping (spec item.py): entry `time` <-> `chat_time`; a decision's `source` is the first
 of `extra.sources`; experience evidence `content` / `segment_id` <-> `quote` / `episode_id`; a
 retired experience (confidence below the floor) is stored ARCHIVED with its confidence clamped
@@ -53,7 +57,6 @@ from memos.project_dbs.postgres_writer import (
     conversation_ids,
     entry_status,
     merge_sources,
-    refresh_topic_ranks,
     tuple_cursor,
 )
 from memos.project_dbs.postgres_writer import anchor_keys as storage_anchor_keys
@@ -252,7 +255,8 @@ def entry_item(entry: Any) -> dict:
 
 _TOPIC_SELECT = """SELECT t.id, t.space_id, t.domain_id, d.domain, t.topic_name, t.topic_summary,
        t.topic_description, t.sources, t.anchors, t.extra, t.embedding::text AS embedding,
-       t.version, t.create_time, t.update_time, t.commit_time
+       t.version, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time,
+       t.commit_time
   FROM topics t
   JOIN spaces s ON s.id = t.space_id
   JOIN domains d ON d.space_id = t.space_id AND d.id = t.domain_id"""
@@ -265,7 +269,7 @@ def load_topics(
 
     Entries are the ACTIVE rows plus retired (ARCHIVED) experiences in chat-time order;
     decisions carry their history and conflicts. Retrieval can restrict entries to matched IDs.
-    Topics use the shared get/memory importance order."""
+    Topics use the shared get/memory order (latest modification first)."""
     cursor.execute(f"{_TOPIC_SELECT} WHERE {where} ORDER BY {TOPIC_ORDER}", params)
     topics = cursor.fetchall()
     if not topics:
@@ -281,7 +285,6 @@ def load_topics(
             "anchors": anchors,
             # Add's recall keys (path:, symbol:, api:, anchor:), derived from the anchors.
             "anchor_keys": anchor_keys(anchors),
-            "rank_time": extra.get("rank_time"),
             **{key: extra.get(key) for key in TOPIC_EXTRA_FIELDS},
             **{field: [] for _, field in ENTRY_FIELDS},
         }
@@ -553,12 +556,11 @@ def topic_anchors(topic: dict) -> list[JsonPart]:
     return anchors
 
 
-def _fallback_time(topic: dict) -> datetime:
-    return (
-        aware_time(topic.get("update_time"))
-        or aware_time(topic.get("create_time"))
-        or datetime.now(timezone.utc)
-    )
+def _fallback_time(
+    topic: dict, first: str = "first_chat_time", last: str = "last_chat_time"
+) -> datetime:
+    """The Topic's latest conversation time, for entries without a chat time."""
+    return aware_time(topic.get(last)) or aware_time(topic.get(first)) or datetime.now(timezone.utc)
 
 
 def topic_create(
@@ -580,8 +582,8 @@ def topic_create(
             for item in topic.get(field) or []
         ],
         sources=topic_sources(topic),
-        create_time=aware_time(topic.get("create_time"), fallback),
-        update_time=aware_time(topic.get("update_time"), fallback),
+        first_chat_time=aware_time(topic.get("first_chat_time"), fallback),
+        last_chat_time=aware_time(topic.get("last_chat_time"), fallback),
         embedding=vector_values(embedding),
         anchors=topic_anchors(topic),
     )
@@ -618,9 +620,9 @@ def topic_update(
         for item in base.get(field) or []
         if item.get("id") and item["id"] not in keep and not item.get("archived")
     ]
-    update_time = None
-    if time_key(proposed.get("update_time")) > time_key(base.get("update_time")):
-        update_time = aware_time(proposed["update_time"])
+    last_chat_time = None
+    if time_key(proposed.get("last_chat_time")) > time_key(base.get("last_chat_time")):
+        last_chat_time = aware_time(proposed["last_chat_time"])
     anchors = None
     if (proposed.get("anchors") or []) != (base.get("anchors") or []):
         anchors = topic_anchors(proposed)
@@ -638,7 +640,7 @@ def topic_update(
         upsert_entries=upserts,
         delete_entry_ids=deleted,
         add_sources=topic_sources(proposed),
-        update_time=update_time,
+        last_chat_time=last_chat_time,
         embedding=vector_values(embedding),
         anchors=anchors,
     )
@@ -663,7 +665,9 @@ def import_topics(cursor: Any, topics: list[dict]) -> None:
 
     Organize writes go through `write_change_set`, which generates ids; an import keeps the
     source ids that Tasks and clients already hold, so it converts the dicts with the same
-    models and row serialization as the writer and inserts them under their ids."""
+    models and row serialization as the writer and inserts them under their ids. Legacy dicts
+    carry their chat times as `create_time` / `update_time`; they fill the conversation times
+    and, as before the split, the stored create_time / update_time."""
     if not topics:
         return
     with tuple_cursor(cursor) as cur:
@@ -671,13 +675,15 @@ def import_topics(cursor: Any, topics: list[dict]) -> None:
         for topic in topics:
             sources = merge_sources([], topic_sources(topic))
             anchors = [anchor.model_dump(mode="json") for anchor in topic_anchors(topic)]
-            fallback = _fallback_time(topic)
+            fallback = _fallback_time(topic, "create_time", "update_time")
+            first = aware_time(topic.get("create_time"), fallback)
+            last = aware_time(topic.get("update_time"), fallback)
             cur.execute(
                 """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
                        topic_description, sources, conversation_ids, anchors, anchor_keys,
-                       create_time, update_time)
+                       first_chat_time, last_chat_time, create_time, update_time)
                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::jsonb, %s::text[],
-                           %s, %s)""",
+                           %s, %s, %s, %s)""",
                 (
                     topic["id"],
                     topic["space_id"],
@@ -689,8 +695,10 @@ def import_topics(cursor: Any, topics: list[dict]) -> None:
                     conversation_ids(sources),
                     json.dumps(anchors),
                     storage_anchor_keys(anchors),
-                    aware_time(topic.get("create_time"), fallback),
-                    aware_time(topic.get("update_time"), fallback),
+                    first,
+                    last,
+                    first,
+                    last,
                 ),
             )
             rows: list[tuple] = []
@@ -714,4 +722,3 @@ def import_topics(cursor: Any, topics: list[dict]) -> None:
                              int(status), item["id"], *_card_values(card), fallback, fallback)
                         )  # fmt: skip
             _insert_rows(cur, rows + children, schema)
-        refresh_topic_ranks(cur, [topic["id"] for topic in topics], schema)

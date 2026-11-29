@@ -44,12 +44,18 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
                         topic_summary="summary",
                         topic_description="description",
                         embedding=embedding,
-                        create_time=old if name.endswith("older") else now,
-                        update_time=old if name.endswith("older") else now,
+                        first_chat_time=now,
+                        last_chat_time=now,
                     )
                 ],
             )
         )
+        if name.endswith("older"):  # filters compare the modification time
+            with pg_db._tx() as cur:
+                cur.execute(
+                    "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
+                    (old, result.topic_id),
+                )
         return result.topic_id
 
     both = create(space.id, "rollback", vector)
@@ -243,7 +249,7 @@ def test_delete_space_waits_for_in_flight_topic_insert(pg_db):
     with pg_db._tx() as cur:  # an organizer transaction that has inserted a topic
         cur.execute(
             """INSERT INTO project_memory.topics (id, space_id, domain_id, topic_name,
-                   topic_summary, topic_description, create_time, update_time)
+                   topic_summary, topic_description, first_chat_time, last_chat_time)
                VALUES (%s, %s, %s, 'n', 's', 'd', now(), now())""",
             (str(uuid.uuid4()), space.id, domain.id),
         )
@@ -343,7 +349,7 @@ def test_embeddings_are_written_kept_and_replaced(pg_db):
             creates=[
                 TopicCreate(
                     domain="开发", topic_name="n", topic_summary="s", topic_description="d",
-                    embedding=vec, create_time=now, update_time=now,
+                    embedding=vec, first_chat_time=now, last_chat_time=now,
                     entries=[Decision(content="c", chat_time=now, user_ids=[], embedding=vec,
                                       history=history, conflicts=conflicts)],
                 )
@@ -471,8 +477,8 @@ def test_task_accepted_while_clear_waits_is_rejected(pg_db, monkeypatch):
                 topic_name="late",
                 topic_summary="s",
                 topic_description="d",
-                create_time=datetime.now(timezone.utc),
-                update_time=datetime.now(timezone.utc),
+                first_chat_time=datetime.now(timezone.utc),
+                last_chat_time=datetime.now(timezone.utc),
             )
         ],
     )
@@ -536,14 +542,14 @@ def test_opposite_order_updates_do_not_deadlock(pg_db, monkeypatch):
     pg_db.delete_space(space.id)
 
 
-# ---------- derived columns, ranking and the shared writer ----------
+# ---------- derived columns, times and the shared writer ----------
 def _row(pg_db, sql, params):
     with pg_db._tx() as cur:
         cur.execute(sql, params)
         return cur.fetchone()
 
 
-def test_derived_columns_commit_time_and_rank_are_written(pg_db):
+def test_derived_columns_and_topic_times_are_written(pg_db):
     from datetime import datetime, timedelta, timezone
 
     from memos.project_dbs.item import (
@@ -569,8 +575,8 @@ def test_derived_columns_commit_time_and_rank_are_written(pg_db):
                     topic_name="n",
                     topic_summary="s",
                     topic_description="d",
-                    create_time=chat,
-                    update_time=chat,
+                    first_chat_time=chat,
+                    last_chat_time=chat + timedelta(hours=1),
                     sources=[
                         Source(conversation_id="c1", user_id=["alice"]),
                         Source(user_id=["carol"]),
@@ -583,39 +589,43 @@ def test_derived_columns_commit_time_and_rank_are_written(pg_db):
         )
     )  # fmt: skip
     topic_id = created.topic_id
-    sql = """SELECT conversation_ids, anchor_keys, commit_time, extra, create_time
+    sql = """SELECT conversation_ids, anchor_keys, commit_time, extra, first_chat_time,
+                    last_chat_time, create_time, update_time
              FROM project_memory.topics WHERE id = %s"""
-    ids, keys, commit_time, extra, create_time = _row(pg_db, sql, (topic_id,))
-    assert ids == ["c1"] and keys == ["file:a.py", '{"path": "b.py"}']
-    assert create_time == chat and commit_time > chat  # commit_time is server time
-    # 1 conflict (12h) + 1 decision (4h) + 2 members alice/carol (6h); bob only backs the
-    # conflict, which is not ACTIVE; 1 conversation (0h)
-    assert extra["rank"] == {
-        "open_conflicts": 12,
-        "active_decisions": 4,
-        "verified_experiences": 0,
-        "members": 6,
-        "conversations": 0,
-        "total": 22,
-    }
-    assert datetime.fromisoformat(extra["rank_time"]) == chat + timedelta(hours=22)
-    pg_db.apply_changes(
-        TopicChangeSet(
-            space_id=space.id,
-            accept_time=datetime.now(timezone.utc),
-            updates=[
-                TopicUpdate(
-                    topic_id=topic_id,
-                    expected_version=1,
-                    add_sources=[Source(conversation_id="c2", user_id=["dave"])],
-                    anchors=[{"key": "k"}],
-                )
-            ],
-        )
+    ids, keys, commit_time, extra, first, last, create_time, update_time = _row(
+        pg_db, sql, (topic_id,)
     )
-    ids, keys, commit_time2, extra, _ = _row(pg_db, sql, (topic_id,))
+    assert ids == ["c1"] and keys == ["file:a.py", '{"path": "b.py"}']
+    assert (first, last) == (chat, chat + timedelta(hours=1))  # conversation times as given
+    # server time of the write: one stamp for commit_time, create_time and update_time
+    assert create_time == update_time == commit_time > chat
+    assert extra == {}  # no rank keys
+
+    def apply_update(**kw):
+        pg_db.apply_changes(
+            TopicChangeSet(
+                space_id=space.id,
+                accept_time=datetime.now(timezone.utc),
+                updates=[TopicUpdate(topic_id=topic_id, **kw)],
+            )
+        )
+
+    apply_update(
+        expected_version=1,
+        add_sources=[Source(conversation_id="c2", user_id=["dave"])],
+        anchors=[{"key": "k"}],
+    )
+    ids, keys, commit_time2, extra, first2, last2, create_time2, update_time2 = _row(
+        pg_db, sql, (topic_id,)
+    )
     assert ids == ["c1", "c2"] and keys == ["k"] and commit_time2 > commit_time
-    assert (extra["rank"]["members"], extra["rank"]["conversations"]) == (12, 3)
+    assert (first2, last2) == (first, last)  # last_chat_time moves only when given
+    assert create_time2 == create_time and update_time2 == commit_time2 > update_time
+    assert extra == {}
+    apply_update(expected_version=2, last_chat_time=chat + timedelta(days=1))
+    _, _, commit_time3, _, first3, last3, create_time3, update_time3 = _row(pg_db, sql, (topic_id,))
+    assert (first3, last3) == (chat, chat + timedelta(days=1))
+    assert create_time3 == create_time and update_time3 == commit_time3 > update_time2
     pg_db.delete_space(space.id)
 
 
@@ -634,16 +644,17 @@ def test_write_change_set_runs_in_the_callers_transaction(pg_db):
         accept_time=datetime.now(timezone.utc),
         creates=[
             TopicCreate(domain="开发", topic_name="n", topic_summary="s", topic_description="d",
-                        create_time=stamp, update_time=stamp)
+                        first_chat_time=stamp, last_chat_time=stamp)
         ],
     )  # fmt: skip
     conn = pg_db.pool.getconn()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:  # what Add hands in
             (result,) = write_change_set(cur, change_set, now=stamp)
-            cur.execute("SELECT commit_time FROM project_memory.topics WHERE id = %s",
-                        (result.topic_id,))  # fmt: skip
-            assert cur.fetchone()["commit_time"] == stamp  # visible inside the transaction
+            cur.execute("SELECT commit_time, create_time, update_time FROM project_memory.topics "
+                        "WHERE id = %s", (result.topic_id,))  # fmt: skip
+            row = cur.fetchone()  # visible inside the transaction; `now` stamps the write
+            assert row["commit_time"] == row["create_time"] == row["update_time"] == stamp
         conn.rollback()  # the caller decides
     finally:
         pg_db.pool.putconn(conn)
@@ -671,7 +682,7 @@ def test_reads_expose_active_entries_only(pg_db):
             accept_time=now,
             creates=[
                 TopicCreate(domain="开发", topic_name="n", topic_summary="s",
-                            topic_description="d", create_time=now, update_time=now,
+                            topic_description="d", first_chat_time=now, last_chat_time=now,
                             entries=[Experience(content="", chat_time=now, user_ids=[],
                                                 extra={"card": card})])
             ],
@@ -695,8 +706,61 @@ def test_deleting_or_clearing_topics_unfiles_episodes(pg_db):
     a, b = add_topic(pg_db, space.id, "开发"), add_topic(pg_db, space.id, "开发")
     ea, eb = _episode(pg_db, space.id, a, 1, 2), _episode(pg_db, space.id, b, 3, 4)
     sql = "SELECT topic_id FROM project_memory.episodes WHERE id = %s"
-    assert pg_db.delete_topics([a]) == 1
+    assert pg_db.delete_topics([a]) is None
     assert _row(pg_db, sql, (ea,)) == (None,) and _row(pg_db, sql, (eb,)) == (b,)
     assert pg_db.clear_space(space.id) == 1
     assert _row(pg_db, sql, (eb,)) == (None,)  # Episodes stay, unfiled
     pg_db.delete_space(space.id)
+
+
+def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
+    """schema_name moves every table, query and the text search configuration."""
+    from datetime import datetime, timezone
+
+    from memos.project_dbs.item import Decision, Domain, TopicChangeSet, TopicCreate
+    from memos.project_dbs.postgres import PostgresProjectDB
+
+    schema = scratch_schema("pm_custom_schema_test")
+    store = PostgresProjectDB(_config(pg_db, schema_name=schema))
+    try:
+        now = datetime.now(timezone.utc)
+        space = store.create_space("p", "s", domains=[Domain(domain="dev")])
+        (created,) = store.apply_changes(
+            TopicChangeSet(
+                space_id=space.id,
+                accept_time=now,
+                creates=[
+                    TopicCreate(domain="dev", topic_name="rollback", topic_summary="s",
+                                topic_description="d", first_chat_time=now, last_chat_time=now,
+                                embedding=[1.0] + [0.0] * (DIM - 1),
+                                entries=[Decision(content="rollback first", chat_time=now,
+                                                  user_ids=[], embedding=[1.0] * DIM)])
+                ],
+            )
+        )  # fmt: skip
+        topic_id = created.topic_id
+        assert [t.id for t in store.list_topics(space.id).items] == [topic_id]
+        (decision,) = store.list_entries(topic_id, "decision").items
+        assert store.get_entry(decision.id).content == "rollback first"
+        assert store.assert_spaces([space.id], ["dev"])[0].id == space.id
+        assert store.search_topics_by_fulltext([space.id], "rollback")[0].topic.id == topic_id
+        assert store.search_entries_by_fulltext([space.id], "rollback")[0].entry.id == decision.id
+        vector = [1.0] + [0.0] * (DIM - 1)
+        assert store.search_topics_by_embedding([space.id], vector)[0].topic.id == topic_id
+        store.update_decision(decision.id, decision.update_time, "rollback second")
+        store.delete_topics([topic_id])
+        assert store.clear_space(space.id) == 0
+        with store._tx() as cur:
+            cur.execute("SELECT count(*) FROM pm_custom_schema_test.spaces WHERE id = %s",
+                        (space.id,))  # fmt: skip
+            assert cur.fetchone()[0] == 1
+            cur.execute("SELECT count(*) FROM project_memory.spaces WHERE id = %s", (space.id,))
+            assert cur.fetchone()[0] == 0  # nothing written to the default schema
+            cur.execute(
+                "SELECT n.nspname FROM pg_ts_config c "
+                "JOIN pg_namespace n ON n.oid = c.cfgnamespace WHERE c.cfgname = 'zh'"
+            )
+            assert schema in {row[0] for row in cur.fetchall()}
+        store.delete_space(space.id)
+    finally:
+        store.close()
