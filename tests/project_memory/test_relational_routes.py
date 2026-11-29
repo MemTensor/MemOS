@@ -379,3 +379,20 @@ def test_delete_memory_by_topic_ids_and_by_space(http):
     missing = post(http, "delete_memory", space_id="nope")
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
 
+
+def test_plugin_needs_project_db_on_the_relational_path():
+    from memos.project_memory.plugin import CommunityProjectMemoryPlugin
+
+    plugin = CommunityProjectMemoryPlugin()
+    plugin.on_load()  # registers the plugin's hooks
+    shared = {
+        "redis_client": Mock(),
+        "mem_scheduler": SimpleNamespace(use_redis_queue=True, disabled_handlers=()),
+        "submit_scheduler_messages": Mock(),
+        "project_add_store": Mock(),
+    }
+    try:
+        with pytest.raises(RuntimeError, match="project_db"):
+            plugin._build_service(shared)
+    finally:
+        reset_project_hooks()
