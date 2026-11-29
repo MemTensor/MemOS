@@ -17,6 +17,7 @@ from .add_commit import (
     _fence,
     _staged_episodes,
     _write_staged_updates,
+    entry_version,
 )
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
@@ -98,7 +99,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
             current = fresh.get(basis["id"])
             if current is None or current["domain_id"] != domains[basis["domain"]]:
                 raise VersionConflictError("Attachment target no longer in scope")
-            if _entry_version(current) != _entry_version(basis):
+            if entry_version(current) != entry_version(basis):
                 raise VersionConflictError("Topic changed before Stage 3 attachment")
     if creates:
         change = TopicChangeSet(
@@ -109,10 +110,6 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
         results = write_change_set(cur, change, schema=current_schema(cur))
         ids.update({key: row.topic_id for (key, _), row in zip(creates, results, strict=True)})
     return ids, [ids[key] for key, _ in creates]
-
-
-def _entry_version(topic: dict) -> int:
-    return topic["version"] - ((topic.get("extra") or {}).get("metadata_writes") or 0)
 
 
 def _bind(cur: Any, plan: dict, ids: dict, created: list[str]) -> None:
