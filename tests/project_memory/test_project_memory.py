@@ -398,75 +398,6 @@ def test_seven_rounds_final_state(app):
     ], "第 7 轮晚于拍板，记成新的不一致结论"
 
 
-def test_search_get_and_delete(app):
-    client, sched, _ = app
-    sid = _space(client)
-    _run_all(client, sched, sid, DECISION_ROUNDS + EXPERIENCE_ROUNDS)
-
-    body = {
-        "user_id": "user_x",
-        "query": "本机整理结果怎么存？",
-        "space_ids": [sid],
-        "include_memory_view": ["project"],
-        "memory_limit_number": 3,
-        "relativity": 0,  # 替身向量的分数偏低，这里只看结构；门槛另有用例
-    }
-    data = client.post("/product/search", json=body).json()["data"]
-    assert set(data) == {"project_item_list", "degraded", "truncated"}, (
-        "只要 project 时不走个人记忆"
-    )
-    topic = data["project_item_list"][0]
-    for k in (
-        "id",
-        "space_id",
-        "domain",
-        "topic_name",
-        "topic_summary",
-        "topic_description",
-        "decisions",
-        "experiences",
-        "timeline",
-        "relativity",
-        "update_time",
-    ):
-        assert k in topic
-    assert "sources" not in topic, "search 不返回来源会话"
-    d = topic["decisions"][0]
-    assert d["conflicts"] and d["history"] and "source" not in d
-
-    full = client.post("/product/get_memory", json={"space_id": sid}).json()["data"]
-    t = full["topic_detail_list"][0]
-    assert t["sources"] and t["create_time"] and t["decisions"][0]["source"]["quote"]
-    one = client.get(f"/product/get_memory/{t['id']}").json()["data"]["topic_detail_list"][0]
-    assert one["id"] == t["id"]
-
-    mine = client.post(
-        "/product/get_memory", json={"space_id": sid, "filter": {"related_id": "user_a"}}
-    ).json()["data"]
-    assert mine["total"] == 1
-    none = client.post(
-        "/product/get_memory", json={"space_id": sid, "filter": {"related_id": "nobody"}}
-    ).json()["data"]
-    assert none["total"] == 0
-
-    msgs = client.post(
-        "/product/get_message", json={"conversation_id": "claude-code:b-1031"}
-    ).json()["data"]
-    assert [m["role"] for m in msgs["message_detail_list"]] == [
-        "user",
-        "assistant",
-        "user",
-        "assistant",
-    ]
-
-    r = client.post("/product/delete_memory", json={"space_id": sid})
-    assert r.status_code == 200 and len(r.json()["data"]["deleted_topic_ids"]) == 1
-    assert client.post("/product/get_memory", json={"space_id": sid}).json()["data"]["total"] == 0
-    assert client.post("/product/list_domains", json={"space_id": sid}).json()["data"]["domains"], (
-        "清空主题保留领域"
-    )
-
-
 def test_delete_memory_routes_by_space_id_or_topic_ids(app, monkeypatch):
     import memos.api.routers.server_router as server_router
 
@@ -1012,8 +943,6 @@ def test_expected_4xx_are_not_logged_as_hook_failures(monkeypatch):
             json={"user_id": "u", "query": "x", "include_memory_view": ["project"]},
         )
         assert r.status_code == 422
-        r = client.post("/product/get_memory", json={"space_id": "no-such-space"})
-        assert r.status_code == 404
         assert logged == []
     finally:
         reset_project_hooks()

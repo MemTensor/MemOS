@@ -93,10 +93,9 @@ def test_migration_preserves_identity_and_archives_exceptions(add_store, project
     plan = plan_migration(_legacy_snapshot(), {"legacy-space": "project-a"}, "project-a")
     assert plan.report()["counts"]["messages"] == 1
     apply_migration(add_store, plan)
-    view = RelationalProjectView(add_store, legacy=plan.archive)
     assert [d.domain for d in project_db.list_domains("legacy-space")] == ["development"]
-    assert view.get_experience("experience", "legacy-space").topic_ids == ["topic-a", "topic-b"]
-    assert view.get_experience("orphan", "legacy-space").principle == "Keep a backup"
+    assert project_db.get_entry("experience").topic_id == "topic-b"
+    assert plan.archive.get_experience("orphan", "legacy-space").principle == "Keep a backup"
     episode = add_store.load_episode("episode")
     assert episode["outcome"] == "committed"
     assert episode["messages"][0]["origin_task_id"] == "task"
@@ -109,7 +108,7 @@ def test_migration_preserves_identity_and_archives_exceptions(add_store, project
     ] == ["topic-b"]
     with pytest.raises(ValueError, match="already exists"):
         apply_migration(add_store, plan)
-    assert len(view.list_topics("legacy-space")) == 2
+    assert project_db.list_topics("legacy-space").total == 2
 
 
 def test_migration_requires_a_trusted_scope_mapping():
@@ -129,12 +128,11 @@ def test_partial_legacy_episode_is_readable_without_being_resubmitted(add_store)
     assert plan.episodes == []
     apply_migration(add_store, plan)
     view = RelationalProjectView(add_store, legacy=plan.archive)
-    assert [message.id for message in view.list_messages("legacy-space", "chat")] == ["message"]
+    assert [m.id for m in plan.archive.list_messages("legacy-space", "chat")] == ["message"]
     assert view.legacy_task_status("task", "other") is None
     assert view.legacy_task_status("task", "owner")["status"] == "failed"
     view.clear_space_topics("legacy-space")
     assert view.legacy_task_status("task", "owner") is None
-    assert view.list_messages("legacy-space", "chat") == []
 
 
 def test_legacy_postgres_source_remains_unchanged(add_store):

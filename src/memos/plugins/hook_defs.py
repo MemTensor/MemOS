@@ -101,12 +101,8 @@ class H:
     PROJECT_MEMORY_SPACE = "project_memory.space"
     PROJECT_MEMORY_MERGE = "project_memory.merge"
     PROJECT_MEMORY_MERGE_RESULT = "project_memory.merge_result"
-    PROJECT_MEMORY_SEARCH = "project_memory.search"
-    PROJECT_MEMORY_GET = "project_memory.get"
-    PROJECT_MEMORY_GET_BY_ID = "project_memory.get_by_id"
     PROJECT_MEMORY_DELETE = "project_memory.delete"
     PROJECT_MEMORY_TASK_STATUS = "project_memory.task_status"
-    PROJECT_MEMORY_MESSAGES = "project_memory.messages"
     # optional: distributed lock for multi-replica deployments (see project_memory/locks.py)
     PROJECT_MEMORY_LOCK = "project_memory.lock"
 
@@ -223,30 +219,6 @@ for hook, purpose in (
     (H.PROJECT_MEMORY_MERGE_RESULT, "Finalize and commit the prepared changes"),
 ):
     define_hook(hook, description=purpose, params=["space_id", "batch", "scheduler_context"])
-
-define_hook(
-    H.PROJECT_MEMORY_SEARCH,
-    description="Search project memory and return topic_detail_list",
-    params=["request"],
-)
-
-define_hook(
-    H.PROJECT_MEMORY_GET,
-    description="List topics of a project space (get_memory with space_id)",
-    params=["request"],
-)
-
-define_hook(
-    H.PROJECT_MEMORY_MESSAGES,
-    description="Read the conversation messages stored for project memory",
-    params=["conversation_id", "space_id", "limit"],
-)
-
-define_hook(
-    H.PROJECT_MEMORY_GET_BY_ID,
-    description="Read one topic by id; return None when the id is not a project topic",
-    params=["memory_id"],
-)
 
 define_hook(
     H.PROJECT_MEMORY_DELETE,

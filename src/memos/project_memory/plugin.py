@@ -21,7 +21,7 @@ from . import config as pm_config
 from .add_acceptance import AddRequestError
 from .add_runtime import EpisodeAddRuntime
 from .add_store import PostgresAddStore
-from .errors import from_service, http_error, reason_of
+from .errors import http_error, reason_of
 from .graph_store import ProjectStore
 from .judge import ModelHub
 from .locks import InProcessLocks
@@ -59,22 +59,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             lambda space_id, batch, **kw: self.service.execute(space_id, batch),
         )
         self.register_hook(
-            H.PROJECT_MEMORY_SEARCH, _tagged(lambda request, **kw: self.service.search(request))
-        )
-        self.register_hook(
-            H.PROJECT_MEMORY_GET, _tagged(lambda request, **kw: self.service.list_topics(request))
-        )
-        self.register_hook(
-            H.PROJECT_MEMORY_GET_BY_ID, lambda memory_id, **kw: self.service.get_by_id(memory_id)
-        )
-        self.register_hook(
             H.PROJECT_MEMORY_DELETE, _tagged(lambda request, **kw: self.service.delete(request))
-        )
-        self.register_hook(
-            H.PROJECT_MEMORY_MESSAGES,
-            lambda conversation_id, space_id=None, limit=None, **kw: self.service.get_message(
-                conversation_id, space_id, limit
-            ),
         )
         self.register_hook(
             H.PROJECT_MEMORY_TASK_STATUS,
@@ -82,11 +67,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         )
         for hook in PROJECT_ADD_STAGE_HOOKS.values():
             self.register_hook(hook, self._run_stage)
-        self.register_hook("search.intercept", self._search_intercept)
-        # 混合检索走核心链路：作为一类结果加进去、过同一道门槛，最后组成对外的列表
         register_result_kind(PROJECT_RESULT_KIND)
-        self.register_hook(H.SEARCH_MEMORY_RESULTS, self._search_add_bucket)
-        self.register_hook(H.SEARCH_RESULTS_AFTER_RERANK, self._search_finish)
         logger.info("[ProjectMemory] plugin loaded")
 
     def init_components(self, context: dict) -> None:
@@ -178,7 +159,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 from .add_legacy import LegacyArchive
 
                 archive = LegacyArchive.read(Path(archive_path))
-            view = RelationalProjectView(postgres, embedder=project_embed, legacy=archive)
+            view = RelationalProjectView(postgres, legacy=archive)
             hub = ModelHub(llm=llm, judge_llm=judge_llm, graph_db=None)
             self._runtime = EpisodeAddRuntime(
                 postgres,
@@ -254,83 +235,6 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
 
     def _run_stage(self, space_id: str, batch: list, **kwargs: Any) -> None:
         self._require_runtime().handle(batch)
-
-    def _search_intercept(self, request: Any) -> Any | None:
-        """Called by hookable('search').intercept before handle_search_memories runs.
-
-        只要项目记忆：插件直接回答（同样按请求的 `relativity` 过门槛）。同时要个人记忆：这里只做
-        校验（报错要在这里抛，钩子里的异常会被吞掉），检索交给核心链路：`search.memory_results`
-        把项目记忆的候选作为 `project_mem` 一类加进结果，核心照常过门槛，`after_rerank` 再组成
-        `project_item_list`。
-        """
-        from memos.api.handlers.project_view import (
-            _fill_readable_cube_ids,
-            has_project_view,
-            only_project,
-        )
-
-        if not has_project_view(request):
-            return None
-        _require_scope(request)
-        _fill_readable_cube_ids(request)
-        try:
-            if not only_project(request):
-                self.service.check_search(request)
-                return None
-            found = self.service.search_result(request)
-        except (LookupError, ValueError) as e:
-            raise from_service(e) from e
-        rel = float(getattr(request, "relativity", 0) or 0)
-        found = {k: [x for x in v if x.get("relativity", 1.0) >= rel] for k, v in found.items()}
-        found.update(degraded=["trajectory", "episode"], truncated=False)
-        return {"code": 200, "message": "Search completed successfully", "data": found}
-
-    def _search_add_bucket(
-        self, handler: Any | None = None, search_req: Any | None = None, results=None, **kw
-    ):
-        """search.memory_results：混合检索时把项目记忆的候选加进核心的结果（`project_mem`）。"""
-        from memos.api.handlers.project_view import has_project_view, only_project
-
-        if not isinstance(results, dict) or not has_project_view(search_req):
-            return results
-        if only_project(search_req):
-            return results
-        found = self.service.search_result(search_req)
-        key, rows = next(iter(found.items()))
-        results[PROJECT_RESULT_KIND] = [
-            {
-                "cube_id": "project",
-                "list_key": key,
-                "memories": [
-                    {
-                        "id": r["id"],
-                        "memory": r.get("topic_summary") or r.get("content", ""),
-                        "metadata": {"relativity": r.get("relativity", 1.0)},
-                        "payload": r,
-                    }
-                    for r in rows
-                ],
-            }
-        ]
-        return results
-
-    def _search_finish(
-        self, handler: Any | None = None, search_req: Any | None = None, results=None, **kw
-    ):
-        """search.results.after_rerank：把过完门槛的 `project_mem` 组成对外的列表。"""
-        if not isinstance(results, dict):
-            return results
-        buckets = results.get(PROJECT_RESULT_KIND)
-        # Only the plugin's own bucket needs conversion. The relational retrieval
-        # adapter reads its ranked project keys after personal search returns.
-        if not buckets or "list_key" not in buckets[0]:
-            return results
-        del results[PROJECT_RESULT_KIND]
-        key = buckets[0]["list_key"]
-        results[key] = [
-            m["payload"] for b in buckets for m in b.get("memories") or [] if m.get("payload")
-        ]
-        return results
 
     def _lock(self, key: str):
         """项目记忆的按键锁：工程注册了 `H.PROJECT_MEMORY_LOCK`（分布式锁）就用它，否则进程内锁。
