@@ -41,7 +41,7 @@ def setup(monkeypatch):
         yield (
             store,
             view,
-            RetrievalStore(store.pool, store.schema_name, project_db),
+            RetrievalStore(project_db),
             tenant,
             space,
             project_db,

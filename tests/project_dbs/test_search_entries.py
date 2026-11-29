@@ -120,7 +120,8 @@ def world(pg_db):
         cur.execute(
             "UPDATE project_memory.project_entries SET status = 1 WHERE topic_id = %s", (retired,)
         )
-    yield {"space": space, "a": a, "b": b, "ops": ops, "old": old}
+    yield {"space": space, "a": a, "b": b, "ops": ops, "old": old, "retired": retired,
+           "topics": [a, b, retired, ops, old]}  # fmt: skip
     pg_db.delete_space(space.id)
     pg_db.delete_space(other.id)
 
@@ -128,60 +129,53 @@ def world(pg_db):
 RECENT = [TopicFilter(update_time=TimeRange(gte=NOW - timedelta(days=1)))]
 
 
-def test_embedding_hits_fold_children_and_group_by_topic(pg_db, world):
+def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
     hits = pg_db.search_entries_by_embedding(
-        [world["space"].id], Q, domains=["dev"], filters=RECENT, per_topic=2
+        None, [world["space"].id], Q, world["topics"], domains=["dev"], filters=RECENT, per_topic=2
     )
     got = [(h.entry.topic_id, h.entry.content, round(h.score, 3)) for h in hits]
     assert got == [
         (world["a"], "use plan B", 1.0),  # its history row matched exactly
-        (world["a"], "ship weekly", 0.8),
         (world["b"], "keep the cache", 0.994),  # its conflict row matched
+        (world["a"], "ship weekly", 0.8),
         (world["b"], "rollback drill done", 0.707),
     ]
     first = hits[0].entry
     assert first.status == EntryStatus.ACTIVE and first.space_id == world["space"].id
     assert [h.content for h in first.history] == ["use rollback plan A"]
-    assert [c.content for c in hits[2].entry.conflicts] == ["drop the cache before rollback"]
-    top1 = pg_db.search_entries_by_embedding([world["space"].id], Q, domains=["dev"],
-                                             filters=RECENT, top_k=1)  # fmt: skip
-    assert {h.entry.topic_id for h in top1} == {world["a"]} and len(top1) == 3
+    assert [c.content for c in hits[1].entry.conflicts] == ["drop the cache before rollback"]
 
 
 def test_embedding_scope_filters(pg_db, world):
-    space_id = world["space"].id
-    topics = {h.entry.topic_id for h in pg_db.search_entries_by_embedding([space_id], Q)}
-    assert topics == {world["a"], world["b"], world["ops"], world["old"]}  # retired skipped
-    ops = pg_db.search_entries_by_embedding([space_id], Q, domains=["ops"])
+    space_id, topics = world["space"].id, world["topics"]
+    found = {
+        h.entry.topic_id for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topics)
+    }
+    assert found == {world["a"], world["b"], world["ops"], world["old"]}  # retired skipped
+    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topics, domains=["ops"])
     assert [h.entry.content for h in ops] == ["rollback ops"]
-    assert pg_db.search_entries_by_embedding([], Q) == []
-    assert pg_db.search_entries_by_embedding([space_id], Q, top_k=0) == []
-    assert pg_db.search_entries_by_embedding([space_id], Q, per_topic=0) == []
+    assert pg_db.search_entries_by_embedding(None, [], Q, topics) == []
+    assert pg_db.search_entries_by_embedding(None, [space_id], Q, []) == []
+    assert pg_db.search_entries_by_embedding(None, [space_id], Q, topics, per_topic=0) == []
 
 
 def test_fulltext_matches_any_term_and_folds_children(pg_db, world):
-    space_id = world["space"].id
+    space_id, topics = world["space"].id, world["topics"]
     hits = pg_db.search_entries_by_fulltext(
-        [space_id], "rollback nothing", domains=["dev"], filters=RECENT
+        None, [space_id], "rollback nothing", topics, domains=["dev"], filters=RECENT
     )
+    scores = [h.score for h in hits]
+    assert scores == sorted(scores, reverse=True) and all(s > 0 for s in scores)
     by_topic: dict[str, list] = {}
     for hit in hits:
-        by_topic.setdefault(hit.entry.topic_id, []).append(hit)
-    assert list(by_topic) == sorted(by_topic, key=lambda t: -max(h.score for h in by_topic[t]))
-    assert [h.entry.content for h in by_topic[world["a"]]] == ["use plan B"]  # history row
-    assert {h.entry.content for h in by_topic[world["b"]]} == {  # conflict row and timeline
-        "keep the cache",
-        "rollback drill done",
-    }
-    for topic_hits in by_topic.values():
-        scores = [h.score for h in topic_hits]
-        assert scores == sorted(scores, reverse=True)
-    assert all(h.score > 0 for h in hits)
-    assert pg_db.search_entries_by_fulltext([space_id], "   ") == []
-    assert pg_db.search_entries_by_fulltext([space_id], "nothing") == []
+        by_topic.setdefault(hit.entry.topic_id, []).append(hit.entry.content)
+    assert by_topic[world["a"]] == ["use plan B"]  # history row
+    assert set(by_topic[world["b"]]) == {"keep the cache", "rollback drill done"}  # conflict
+    assert set(by_topic) == {world["a"], world["b"]}
+    assert pg_db.search_entries_by_fulltext(None, [space_id], "   ", topics) == []
+    assert pg_db.search_entries_by_fulltext(None, [space_id], "nothing", topics) == []
 
 
-# ---------- topic_ids: the second stage of RetrievalStore._topics ----------
 @pytest.fixture
 def tied(pg_db):
     """Three topics whose entries tie on score, with child rows, a retired experience and a
@@ -225,7 +219,8 @@ def tied(pg_db):
                 creates=[
                     TopicCreate(domain="dev", topic_name=f"t{i}", topic_summary="s",
                                 topic_description="d", first_chat_time=NOW, last_chat_time=NOW,
-                                sources=[Source(conversation_id=f"c{i}")], entries=entries)
+                                sources=[Source(conversation_id=f"c{i}")] if i < 2 else [],
+                                entries=entries)
                 ],
             )
         )  # fmt: skip
@@ -236,6 +231,7 @@ def tied(pg_db):
                WHERE topic_id = %s AND entry_type = 'experience'""",
             (topics[0],),
         )
+    # t2 has no source conversation: its conversation_ids is empty (ties without a session)
     yield {"space": space, "topics": topics}
     pg_db.delete_space(space.id)
 
@@ -244,7 +240,7 @@ def _store_rows(pg_db, topic_ids, per_topic, query="", vector=None, session=None
     """The entry query of RetrievalStore._topics (second stage), as the store runs it."""
     import json
 
-    from memos.project_memory.store import TOPICS, RetrievalStore, _ranked
+    from tests.project_dbs.legacy_store_sql import TOPICS, _ranked, legacy_cursor
 
     cols = """COALESCE(x.parent_decision_id,x.id) AS id,t.space_id,t.id AS topic_id,
               t.conversation_ids,x.entry_type AS kind"""
@@ -259,7 +255,7 @@ def _store_rows(pg_db, topic_ids, per_topic, query="", vector=None, session=None
         "vector": None if vector is None else json.dumps(vector),
         "ids": topic_ids,
     }
-    with RetrievalStore(pg_db.pool).cursor() as cur:
+    with legacy_cursor(pg_db.pool) as cur:
         rows = _ranked(
             cur,
             cols,
@@ -279,11 +275,13 @@ def test_topic_ids_reproduce_the_retrieval_store_entry_query(pg_db, tied, per_to
     ids = [tied["topics"][2], tied["topics"][0], "topic_missing"]
     expected = _store_rows(pg_db, ids, per_topic, query="rollback drill")
     hits = pg_db.search_entries_by_fulltext(
-        [space_id], "rollback drill", topic_ids=ids, per_topic=per_topic
+        None, [space_id], "rollback drill", topic_ids=ids, per_topic=per_topic
     )
     assert expected and [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
     expected = [(t, i, 1 - m) for t, i, m in _store_rows(pg_db, ids, per_topic, vector=Q)]
-    hits = pg_db.search_entries_by_embedding([space_id], Q, topic_ids=ids, per_topic=per_topic)
+    hits = pg_db.search_entries_by_embedding(
+        None, [space_id], Q, topic_ids=ids, per_topic=per_topic
+    )
     assert expected and [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
     # child rows fold into their decision; the retired experience stays out
     first = [h.entry.entry_type for h in hits if h.entry.topic_id == tied["topics"][0]]
@@ -293,15 +291,28 @@ def test_topic_ids_reproduce_the_retrieval_store_entry_query(pg_db, tied, per_to
 
 def test_topic_ids_stay_inside_the_scope_and_the_given_topics(pg_db, tied, world):
     space_id = tied["space"].id
-    hits = pg_db.search_entries_by_embedding([space_id], Q, topic_ids=[tied["topics"][1]])
+    hits = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[tied["topics"][1]])
     assert {h.entry.topic_id for h in hits} == {tied["topics"][1]}
     # topics of another space are not recalled through topic_ids
-    assert pg_db.search_entries_by_embedding([space_id], Q, topic_ids=[world["a"]]) == []
-    assert pg_db.search_entries_by_fulltext([space_id], "rollback", topic_ids=[]) == []
-    assert pg_db.search_entries_by_fulltext([space_id], "rollback", topic_ids=["x"]) == []
-    # top_k does not cap the given topics
-    many = pg_db.search_entries_by_embedding([space_id], Q, top_k=1, topic_ids=tied["topics"])
-    assert {h.entry.topic_id for h in many} == set(tied["topics"])
+    assert pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[world["a"]]) == []
+    assert pg_db.search_entries_by_fulltext(None, [space_id], "rollback", topic_ids=[]) == []
+    assert pg_db.search_entries_by_fulltext(None, [space_id], "rollback", topic_ids=["x"]) == []
+
+
+def test_entry_search_gives_the_same_rows_inside_a_transaction(pg_db, tied):
+    space_id, ids = tied["space"].id, tied["topics"]
+    with pg_db.transaction(1000) as cur:
+        for session in ("c1", None):
+            assert pg_db.search_entries_by_fulltext(
+                cur, [space_id], "rollback", ids, conversation_id=session
+            ) == pg_db.search_entries_by_fulltext(
+                None, [space_id], "rollback", ids, conversation_id=session
+            )
+            assert pg_db.search_entries_by_embedding(
+                cur, [space_id], Q, ids, conversation_id=session
+            ) == pg_db.search_entries_by_embedding(
+                None, [space_id], Q, ids, conversation_id=session
+            )
 
 
 def test_topic_ids_order_ties_by_the_current_conversation(pg_db, tied):
@@ -310,14 +321,19 @@ def test_topic_ids_order_ties_by_the_current_conversation(pg_db, tied):
     for session in ("c1", "c2", None):
         expected = _store_rows(pg_db, ids, 10, query="rollback", session=session)
         hits = pg_db.search_entries_by_fulltext(
-            [tied["space"].id], "rollback", topic_ids=ids, per_topic=10, conversation_id=session
+            None,
+            [tied["space"].id],
+            "rollback",
+            topic_ids=ids,
+            per_topic=10,
+            conversation_id=session,
         )
         assert [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
         expected = [
             (t, i, 1 - m) for t, i, m in _store_rows(pg_db, ids, 10, vector=Q, session=session)
         ]
         hits = pg_db.search_entries_by_embedding(
-            [tied["space"].id], Q, topic_ids=ids, per_topic=10, conversation_id=session
+            None, [tied["space"].id], Q, topic_ids=ids, per_topic=10, conversation_id=session
         )
         assert [(h.entry.topic_id, h.entry.id, h.score) for h in hits] == expected
 
@@ -360,7 +376,7 @@ def _store_topics(pg_db, spaces, domains, session, k, query="", vector=None):
     """The topic query of RetrievalStore._topics (first stage), as the store runs it."""
     import json
 
-    from memos.project_memory.store import DOMAIN, SPACE, TOPICS, RetrievalStore, _ranked
+    from tests.project_dbs.legacy_store_sql import DOMAIN, SPACE, TOPICS, _ranked, legacy_cursor
 
     params = {
         "tenant": None,
@@ -373,7 +389,7 @@ def _store_topics(pg_db, spaces, domains, session, k, query="", vector=None):
         "vector": None if vector is None else json.dumps(vector),
     }
     cols = "t.id,t.space_id,t.conversation_ids,'topic' AS kind"
-    with RetrievalStore(pg_db.pool).cursor() as cur:
+    with legacy_cursor(pg_db.pool) as cur:
         rows = _ranked(cur, cols, TOPICS, f"{SPACE} AND {DOMAIN}", params, "t",
                        semantic=vector is not None)  # fmt: skip
     return [(r["id"], r["space_id"], r["measure"], session in r["conversation_ids"]) for r in rows]
@@ -387,7 +403,7 @@ def test_topic_recall_reproduces_the_retrieval_store_topic_query(pg_db, tied_top
         for domains in (None, ["dev"]):
             expected = _store_topics(pg_db, spaces, domains, session, k, query="rollback drill")
             hits = pg_db.search_topics_by_fulltext(
-                spaces, "rollback drill", domains=domains, top_k=k, conversation_id=session
+                None, spaces, "rollback drill", domains=domains, top_k=k, conversation_id=session
             )
             got = [(h.topic.id, h.topic.space_id, h.score, h.in_conversation) for h in hits]
             assert expected and got == expected, (spaces, domains)
@@ -396,7 +412,7 @@ def test_topic_recall_reproduces_the_retrieval_store_topic_query(pg_db, tied_top
                 for i, s, m, c in _store_topics(pg_db, spaces, domains, session, k, vector=Q)
             ]
             hits = pg_db.search_topics_by_embedding(
-                spaces, Q, domains=domains, top_k=k, conversation_id=session
+                None, spaces, Q, domains=domains, top_k=k, conversation_id=session
             )
             got = [(h.topic.id, h.topic.space_id, h.score, h.in_conversation) for h in hits]
             assert expected and got == expected, (spaces, domains)

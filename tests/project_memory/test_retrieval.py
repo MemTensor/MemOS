@@ -62,11 +62,12 @@ def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
     from fastapi import FastAPI
 
     from memos.api.handlers.project_retrieval import project_retrieval_lifespan
+    from memos.exceptions import ConfigurationError
 
     monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
     app = FastAPI()
     with (
-        pytest.raises(RuntimeError, match="project_db"),
+        pytest.raises(ConfigurationError, match="project_db"),
         project_retrieval_lifespan(app, {"project_add_store": SimpleNamespace(pool=Mock())}),
     ):
         pass

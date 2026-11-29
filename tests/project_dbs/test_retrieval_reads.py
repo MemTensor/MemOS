@@ -144,14 +144,14 @@ def store_params(spaces, domains, query="", vector=None, k=10):
 
 
 def store_ranked(pg_db, fields, source, where, params, alias, semantic=False):
-    from memos.project_memory.store import RetrievalStore, _ranked
+    from tests.project_dbs.legacy_store_sql import _ranked, legacy_cursor
 
-    with RetrievalStore(pg_db.pool).cursor() as cur:
+    with legacy_cursor(pg_db.pool) as cur:
         return _ranked(cur, fields, source, where, params, alias, semantic=semantic)
 
 
 def message_key(row_or_hit) -> tuple:
-    """The fields RetrievalStore selects for a message, from a store row or a model."""
+    """The fields the legacy store SQL selects for a message, from a store row or a model."""
     if isinstance(row_or_hit, dict):
         r = row_or_hit
         return (r["id"], r["message_id"], r["conversation_id"], r["space_id"], r["episode_id"],
@@ -168,7 +168,7 @@ def message_key(row_or_hit) -> tuple:
 # ---------- episodes ----------
 @pytest.mark.parametrize("query", ["rollback", "rollback plan", "plan nothing"])
 def test_episode_fulltext_matches_the_store(pg_db, world, query):
-    from memos.project_memory.store import EPISODE_COLS, EPISODES, TRACE_SCOPE
+    from tests.project_dbs.legacy_store_sql import EPISODE_COLS, EPISODES, TRACE_SCOPE
 
     checked = 0
     for spaces, domains in scopes(world):
@@ -181,7 +181,7 @@ def test_episode_fulltext_matches_the_store(pg_db, world, query):
                 store_params(spaces, domains, query, k=k),
                 "e",
             )
-            hits = pg_db.search_episodes_by_fulltext(spaces, query, domains, k)
+            hits = pg_db.search_episodes_by_fulltext(None, spaces, query, domains, k)
             got = [(h.episode.id, h.episode.space_id, h.episode.conversation_key,
                     h.episode.topic_id, h.episode.episode_summary, h.score) for h in hits]  # fmt: skip
             want = [(r["id"], r["space_id"], r["conversation_id"], r["topic_id"], r["content"],
@@ -192,7 +192,7 @@ def test_episode_fulltext_matches_the_store(pg_db, world, query):
 
 
 def test_episode_embedding_matches_the_store_without_threshold(pg_db, world):
-    from memos.project_memory.store import EPISODE_COLS, EPISODES, TRACE_SCOPE
+    from tests.project_dbs.legacy_store_sql import EPISODE_COLS, EPISODES, TRACE_SCOPE
 
     low = 0
     for vector in (Q, Q2):
@@ -206,7 +206,7 @@ def test_episode_embedding_matches_the_store_without_threshold(pg_db, world):
                 "e",
                 semantic=True,
             )
-            hits = pg_db.search_episodes_by_embedding(spaces, vector, domains, 4)
+            hits = pg_db.search_episodes_by_embedding(None, spaces, vector, domains, 4)
             got = [(h.episode.id, h.episode.space_id, h.score) for h in hits]
             want = [(r["id"], r["space_id"], 1 - r["measure"]) for r in expected]
             assert got == want, (vector, spaces, domains)
@@ -217,22 +217,23 @@ def test_episode_embedding_matches_the_store_without_threshold(pg_db, world):
 def test_episode_visibility(pg_db, world):
     h = world["h"]
     found = {
-        x.episode.id for x in pg_db.search_episodes_by_fulltext(None, "rollback plan", None, 20)
+        x.episode.id
+        for x in pg_db.search_episodes_by_fulltext(None, None, "rollback plan", None, 20)
     }
     assert f"{h}_ed1" not in found and f"{h}_ed2" in found  # created before / after the clear
     assert f"{h}_ea3" not in found  # empty summary
-    ops = pg_db.search_episodes_by_fulltext(None, "rollback", ["ops"], 20)
+    ops = pg_db.search_episodes_by_fulltext(None, None, "rollback", ["ops"], 20)
     assert [x.episode.id for x in ops] == [f"{h}_ea2"]  # domain of the Episode's topic
-    assert pg_db.search_episodes_by_fulltext([world["a"]], "  ", None, 5) == []
-    assert pg_db.search_episodes_by_embedding([world["a"]], Q, None, 0) == []
-    (hit,) = pg_db.search_episodes_by_fulltext([world["c"]], "rollback", None, 5)
+    assert pg_db.search_episodes_by_fulltext(None, [world["a"]], "  ", None, 5) == []
+    assert pg_db.search_episodes_by_embedding(None, [world["a"]], Q, None, 0) == []
+    (hit,) = pg_db.search_episodes_by_fulltext(None, [world["c"]], "rollback", None, 5)
     assert (hit.episode.message_seq_start, hit.episode.message_seq_end) == (1, 2)
 
 
 # ---------- messages and Turns ----------
 @pytest.mark.parametrize("query", ["rollback", "rollback plan", "deploy"])
 def test_message_fulltext_matches_the_store(pg_db, world, query):
-    from memos.project_memory.store import MESSAGE_COLS, _evidence_source
+    from tests.project_dbs.legacy_store_sql import MESSAGE_COLS, _evidence_source
 
     for spaces, domains in scopes(world):
         for k in (2, 10):
@@ -244,7 +245,7 @@ def test_message_fulltext_matches_the_store(pg_db, world, query):
                 store_params(spaces, domains, query, k=k),
                 "m",
             )
-            hits = pg_db.search_messages_by_fulltext(spaces, query, domains, k)
+            hits = pg_db.search_messages_by_fulltext(None, spaces, query, domains, k)
             got = [(*message_key(x), x.score) for x in hits]
             want = [(*message_key(r), r["measure"]) for r in expected]
             assert got == want, (spaces, domains, k)
@@ -252,7 +253,7 @@ def test_message_fulltext_matches_the_store(pg_db, world, query):
 
 def test_message_fulltext_picks_one_episode_and_hides_system(pg_db, world):
     a, h = world["a"], world["h"]
-    hits = pg_db.search_messages_by_fulltext(None, "rollback", None, 20)
+    hits = pg_db.search_messages_by_fulltext(None, None, "rollback", None, 20)
     assert all(x.role != "system" for x in hits)
     keys = [(x.conversation_key, x.message_id, x.space_id) for x in hits]
     assert len(keys) == len(set(keys))  # one visible Episode per message
@@ -262,7 +263,7 @@ def test_message_fulltext_picks_one_episode_and_hides_system(pg_db, world):
 
 
 def test_turn_embedding_matches_the_store_without_threshold(pg_db, world):
-    from memos.project_memory.store import TURN_COLS, _evidence_source
+    from tests.project_dbs.legacy_store_sql import TURN_COLS, _evidence_source
 
     for vector in (Q, Q2):
         for spaces, domains in scopes(world):
@@ -276,7 +277,7 @@ def test_turn_embedding_matches_the_store_without_threshold(pg_db, world):
                     "u",
                     semantic=True,
                 )
-                hits = pg_db.search_turns_by_embedding(spaces, vector, domains, k)
+                hits = pg_db.search_turns_by_embedding(None, spaces, vector, domains, k)
                 got = [(x.turn.turn_id, x.turn.conversation_key, x.turn.msg_ids, x.space_id,
                         x.episode_id, x.topic_id, x.turn.content, x.score) for x in hits]  # fmt: skip
                 want = [(r["id"], r["conversation_id"], r["message_ids"], r["space_id"],
@@ -287,23 +288,25 @@ def test_turn_embedding_matches_the_store_without_threshold(pg_db, world):
 
 def test_turns_need_both_ends_in_one_episode(pg_db, world):
     b, d = world["b"], world["d"]
-    hits = pg_db.search_turns_by_embedding(None, Q, None, 20)
+    hits = pg_db.search_turns_by_embedding(None, None, Q, None, 20)
     spaces = {x.turn.turn_id: x.space_id for x in hits}
     assert spaces["u4"] == b  # seq 2..5 only fits B's Episode
     assert spaces["u1"] == world["a"] and spaces["w1"] == world["c"]
     assert spaces["v1"] == world["a"]  # A and D both show it: lowest space id
-    assert {x.turn.turn_id for x in pg_db.search_turns_by_embedding([d], Q, None, 20)} == {"v1"}
+    assert {x.turn.turn_id for x in pg_db.search_turns_by_embedding(None, [d], Q, None, 20)} == {
+        "v1"
+    }
     assert "u5" not in spaces  # no vector
     assert {x.turn.project_id for x in hits} == {world["p1"], world["p2"]}
 
 
 def test_get_messages_by_ids_matches_the_store_back_fill(pg_db, world):
-    from memos.project_memory.store import (
+    from tests.project_dbs.legacy_store_sql import (
         EPISODES,
         MESSAGE_COLS,
         MESSAGES,
         TRACE_SCOPE,
-        RetrievalStore,
+        legacy_cursor,
     )
 
     h = world["h"]
@@ -316,14 +319,30 @@ def test_get_messages_by_ids_matches_the_store_back_fill(pg_db, world):
     for spaces, domains in scopes(world):
         params = {**store_params(spaces, domains), "episodes": [p[0] for p in pairs],
                   "ids": [p[1] for p in pairs]}  # fmt: skip
-        with RetrievalStore(pg_db.pool).cursor() as cur:
+        with legacy_cursor(pg_db.pool) as cur:
             cur.execute(sql, params)
             expected = [message_key(r) for r in cur.fetchall()]
-        got = [message_key(x) for x in pg_db.get_messages_by_ids(spaces, domains, pairs)]
+        got = [message_key(x) for x in pg_db.get_messages_by_ids(None, spaces, domains, pairs)]
         assert sorted(got, key=repr) == sorted(expected, key=repr), (spaces, domains)
         order = [(x[4], x[0]) for x in got]  # the result follows the order of the pairs
         assert order == [p for p in pairs if p in order]
-    assert pg_db.get_messages_by_ids(None, None, []) == []
+    assert pg_db.get_messages_by_ids(None, None, None, []) == []
+
+
+def test_searches_give_the_same_rows_inside_a_transaction(pg_db, world):
+    h = world["h"]
+    pairs = [(f"{h}_eb1", "m3"), (f"{h}_ea1", "m2"), (f"{h}_ea1", "m5")]
+    calls = [
+        lambda cur, s, d: pg_db.search_episodes_by_fulltext(cur, s, "rollback plan", d),
+        lambda cur, s, d: pg_db.search_episodes_by_embedding(cur, s, Q, d),
+        lambda cur, s, d: pg_db.search_messages_by_fulltext(cur, s, "rollback plan", d),
+        lambda cur, s, d: pg_db.search_turns_by_embedding(cur, s, Q, d),
+        lambda cur, s, d: pg_db.get_messages_by_ids(cur, s, d, pairs),
+    ]
+    with pg_db.transaction(1000) as cur:
+        for spaces, domains in scopes(world):
+            for call in calls:
+                assert call(cur, spaces, domains) == call(None, spaces, domains), (spaces, domains)
 
 
 # ---------- get by id ----------
@@ -387,15 +406,17 @@ def test_reads_follow_a_custom_schema(pg_db, scratch_schema):
                         content, embedding) VALUES ('p', 'c', 'u', '{{m1,m2}}', 'x', %s::vector)""",
                 (json.dumps(Q), json.dumps(Q)),
             )
-        assert [h.episode.id for h in store.search_episodes_by_fulltext(["s"], "rollback")] == ["e"]
-        assert [h.episode.id for h in store.search_episodes_by_embedding(["s"], Q)] == ["e"]
-        assert [h.message_id for h in store.search_messages_by_fulltext(["s"], "rollback")] == [
-            "m1"
-        ]
-        assert [h.turn.turn_id for h in store.search_turns_by_embedding(["s"], Q)] == ["u"]
-        assert [m.message_id for m in store.get_messages_by_ids(["s"], None, [("e", "m2")])] == [
-            "m2"
-        ]
+        assert [
+            h.episode.id for h in store.search_episodes_by_fulltext(None, ["s"], "rollback")
+        ] == ["e"]
+        assert [h.episode.id for h in store.search_episodes_by_embedding(None, ["s"], Q)] == ["e"]
+        assert [
+            h.message_id for h in store.search_messages_by_fulltext(None, ["s"], "rollback")
+        ] == ["m1"]
+        assert [h.turn.turn_id for h in store.search_turns_by_embedding(None, ["s"], Q)] == ["u"]
+        assert [
+            m.message_id for m in store.get_messages_by_ids(None, ["s"], None, [("e", "m2")])
+        ] == ["m2"]
         assert [e.id for e in store.find_episode("e", ["s"])] == ["e"]
         assert [m.episode_id for m in store.find_message("m1", ["s"])] == ["e"]
         assert [t.space_id for t in store.find_turn("u", ["s"])] == ["s"]
