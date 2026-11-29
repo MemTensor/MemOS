@@ -3,7 +3,7 @@
 import os
 import time
 
-from types import SimpleNamespace
+from contextlib import contextmanager
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -24,9 +24,17 @@ from tests.project_memory.helpers import project_db_on
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
 
 
+@contextmanager
+def sql(store):
+    """Raw SQL on the test schema: fixture rows and direct edits."""
+    with store.db.transaction() as cur:
+        cur.execute(f"SET LOCAL search_path TO {store.db.schema}, public")
+        yield cur
+
+
 @pytest.fixture
 def service():
-    from psycopg2 import sql
+    from psycopg2 import sql as pg_sql
 
     dsn = os.getenv("PG_TEST_DSN") or os.getenv("MEMOS_TEST_PROJECT_DSN")
     if not dsn:
@@ -35,8 +43,8 @@ def service():
         {"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3}
     )
     project_db = project_db_on(dsn, db.schema_name)
-    store = RetrievalStore(db.pool, db.schema_name, project_db)
-    with store.cursor() as cur:
+    store = RetrievalStore(project_db)
+    with sql(store) as cur:
         cur.execute("""
           INSERT INTO spaces(id,project_id,space_name)
           VALUES ('A','tenant','A'),('B','tenant','B'),('C','other','C'),('empty','tenant','Empty');
@@ -76,9 +84,11 @@ def service():
         yield retrieval
     finally:
         retrieval.close()
+        with sql(store) as cur:
+            cur.execute(
+                pg_sql.SQL("DROP SCHEMA {} CASCADE").format(pg_sql.Identifier(db.schema_name))
+            )
         project_db.close()
-        with store.cursor() as cur:
-            cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
         db.close()
 
 
@@ -224,7 +234,7 @@ def test_domain_tenant_clear_and_partial_scope(client, service):
     assert search(client, space_ids=["A", "missing"]).status_code == 404
     assert search(client, space_ids=["A", "B"], domains="运维").status_code == 400
     assert not project_hits(search(client, domains="运维").json()["data"], "message", "turn")
-    with service.store.cursor() as cur:
+    with sql(service.store) as cur:
         cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='A'")
         cur.execute("DELETE FROM topics WHERE space_id='A'")
     data = search(client).json()["data"]
@@ -300,20 +310,16 @@ def test_timeout_in_personal_recall_keeps_project_results(client):
         assert "personal" in data["degraded"] and project_hits(data, "topic")
 
 
-def test_lifespan_reuses_the_shared_database(service, monkeypatch):
+def test_lifespan_reuses_the_shared_database(service):
     from memos.api.handlers.project_retrieval import project_retrieval_lifespan
 
-    monkeypatch.delenv("PROJECT_MEMORY_POSTGRES_SCHEMA", raising=False)
-    project_db = SimpleNamespace(pool=service.store.pool, schema=service.store.schema)
     app = FastAPI()
-    with project_retrieval_lifespan(app, {"project_db": project_db}):
-        store = app.state.project_retrieval.store
-        assert store.pool is service.store.pool and store.db is project_db
-        assert store.schema == service.store.schema  # from project_db, not the environment
+    with project_retrieval_lifespan(app, {"project_db": service.store.db}):
+        assert app.state.project_retrieval.store.db is service.store.db
 
 
 def test_same_messages_shared_to_two_spaces_only_score_once(client, service):
-    with service.store.cursor() as cur:
+    with sql(service.store) as cur:
         cur.execute("UPDATE episodes SET message_seq_start=1 WHERE id='partial'")
     hits = project_hits(search(client, space_ids=["A", "B"]).json()["data"], "message", "turn")
     keys = [(row["conversation_id"], row["message_id"]) for row in hits]
@@ -326,7 +332,7 @@ def test_same_messages_shared_to_two_spaces_only_score_once(client, service):
 
 def test_three_channel_search_latency(client, service):
     """In-process HTTP p95 for 10,000 topic headers with a deterministic query vector."""
-    with service.store.cursor() as cur:
+    with sql(service.store) as cur:
         # The request's SQL timeout does not apply to building the benchmark fixture.
         cur.execute("SET LOCAL statement_timeout=0")
         cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
@@ -398,7 +404,7 @@ def test_mixed_request_uses_core_threshold_and_personal_id_fallback(client):
 
 def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
     service.embed = None
-    with service.store.cursor() as cur:
+    with sql(service.store) as cur:
         cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
                           conversation_ids,first_chat_time,last_chat_time)
                        SELECT 't-'||n,'A','dev','repair','', '',
@@ -448,7 +454,7 @@ def test_project_tool_input_survives_api_validation():
 
 
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
-    with service.store.cursor() as cur:
+    with sql(service.store) as cur:
         # Later entries are also modified later: lists order by modification time.
         cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,
                                                    update_time,extra)
@@ -491,7 +497,7 @@ def test_invalid_listing_does_not_fall_through_to_personal_memory(client, params
 
 
 def test_listing_sorts_by_update_time_and_filters_by_topic_times(client, service):
-    with service.store.cursor() as cur:
+    with sql(service.store) as cur:
         cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
                           first_chat_time,last_chat_time,create_time,update_time)
                        VALUES ('t-old','A','dev','old','','','2026-01-01T00:00:00+08:00','2026-01-05T00:00:00+08:00','2026-01-01T00:00:00+08:00','2026-01-05T00:00:00+08:00'),
@@ -562,7 +568,7 @@ def test_read_entries_metadata_and_scope_by_id(client):
 
 
 def test_messages_follow_space_scope_and_hide_system(client, service):
-    with service.store.cursor() as cur:
+    with sql(service.store) as cur:
         cur.execute("""INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,
                           chat_time,accept_time,task_id,content_sha256)
                        VALUES ('tenant','builder','s',5,'system','policy',now(),now(),'job','fixture')""")

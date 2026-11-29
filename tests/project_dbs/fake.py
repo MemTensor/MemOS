@@ -8,6 +8,7 @@ import copy
 import threading
 import uuid
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB
@@ -530,42 +531,51 @@ class FakeProjectDB(BaseProjectDB):
             )
 
     # ---------- search: not implemented ----------
+    # ---------- transactions: the fake has no transactions; cur is ignored ----------
+    @contextmanager
+    def transaction(self, timeout_ms=None):
+        yield None
+
+    @contextmanager
+    def savepoint(self, cur, timeout_ms):
+        yield
+
     def search_topics_by_embedding(
-        self, space_ids, query_vec, domains=None, filters=None, top_k=20, conversation_id=None
-    ):
+        self, cur, space_ids, query_vec, domains=None, filters=None, top_k=20, conversation_id=None,
+    ):  # fmt: skip
         raise NotImplementedError
 
     def search_topics_by_fulltext(
-        self, space_ids, query_text, domains=None, filters=None, top_k=20, conversation_id=None
-    ):
+        self, cur, space_ids, query_text, domains=None, filters=None, top_k=20, conversation_id=None,
+    ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_embedding(
-        self, space_ids, query_vec, domains=None, filters=None, top_k=20, per_topic=6,
-        topic_ids=None, conversation_id=None,
+        self, cur, space_ids, query_vec, topic_ids, domains=None, filters=None, per_topic=6,
+        conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_fulltext(
-        self, space_ids, query_text, domains=None, filters=None, top_k=20, per_topic=6,
-        topic_ids=None, conversation_id=None,
+        self, cur, space_ids, query_text, topic_ids, domains=None, filters=None, per_topic=6,
+        conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 
     # ---------- retrieval reads: not implemented (the fake keeps no messages / Episodes) ----------
-    def search_episodes_by_fulltext(self, space_ids, query_text, domains=None, top_k=20):
+    def search_episodes_by_fulltext(self, cur, space_ids, query_text, domains=None, top_k=20):
         raise NotImplementedError
 
-    def search_episodes_by_embedding(self, space_ids, query_vec, domains=None, top_k=20):
+    def search_episodes_by_embedding(self, cur, space_ids, query_vec, domains=None, top_k=20):
         raise NotImplementedError
 
-    def search_messages_by_fulltext(self, space_ids, query_text, domains=None, top_k=20):
+    def search_messages_by_fulltext(self, cur, space_ids, query_text, domains=None, top_k=20):
         raise NotImplementedError
 
-    def search_turns_by_embedding(self, space_ids, query_vec, domains=None, top_k=20):
+    def search_turns_by_embedding(self, cur, space_ids, query_vec, domains=None, top_k=20):
         raise NotImplementedError
 
-    def get_messages_by_ids(self, space_ids, domains, pairs):
+    def get_messages_by_ids(self, cur, space_ids, domains, pairs):
         raise NotImplementedError
 
     def find_episode(self, memory_id, space_ids, conversation_key=None):

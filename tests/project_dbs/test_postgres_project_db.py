@@ -67,24 +67,26 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
 
     filters = [TopicFilter(update_time=TimeRange(gte=now - timedelta(hours=1)))]
     kwargs = {"domains": ["dev"], "filters": filters}
-    hits = pg_db.search_topics_by_embedding([space.id], vector, **kwargs)
+    hits = pg_db.search_topics_by_embedding(None, [space.id], vector, **kwargs)
     assert [hit.topic.id for hit in hits] == [both, vector_only]
     assert [hit.score for hit in hits] == pytest.approx([1.0, 0.0])
 
-    hits = pg_db.search_topics_by_fulltext([space.id], "rollback", **kwargs)
+    hits = pg_db.search_topics_by_fulltext(None, [space.id], "rollback", **kwargs)
     assert {hit.topic.id for hit in hits} == {both, text_only}
     assert hits[0].score >= hits[1].score > 0
-    one_hit = pg_db.search_topics_by_embedding([space.id], vector, top_k=1, **kwargs)
+    one_hit = pg_db.search_topics_by_embedding(None, [space.id], vector, top_k=1, **kwargs)
     assert [hit.topic.id for hit in one_hit] == [both]
-    assert pg_db.search_topics_by_embedding([space.id], vector, top_k=0) == []
-    assert pg_db.search_topics_by_embedding([], vector) == []
-    assert pg_db.search_topics_by_fulltext([], "rollback") == []
-    assert pg_db.search_topics_by_fulltext([space.id], "  ") == []
-    assert pg_db.search_topics_by_fulltext([space.id], "rollback", top_k=1, **kwargs) == hits[:1]
+    assert pg_db.search_topics_by_embedding(None, [space.id], vector, top_k=0) == []
+    assert pg_db.search_topics_by_embedding(None, [], vector) == []
+    assert pg_db.search_topics_by_fulltext(None, [], "rollback") == []
+    assert pg_db.search_topics_by_fulltext(None, [space.id], "  ") == []
+    assert (
+        pg_db.search_topics_by_fulltext(None, [space.id], "rollback", top_k=1, **kwargs) == hits[:1]
+    )
     # any term matches; more matched terms rank higher
-    hits = pg_db.search_topics_by_fulltext([space.id], "notes nothing", **kwargs)
+    hits = pg_db.search_topics_by_fulltext(None, [space.id], "notes nothing", **kwargs)
     assert [hit.topic.id for hit in hits] == [text_only]
-    hits = pg_db.search_topics_by_fulltext([space.id], "rollback notes", **kwargs)
+    hits = pg_db.search_topics_by_fulltext(None, [space.id], "rollback notes", **kwargs)
     assert [hit.topic.id for hit in hits] == [text_only, both]
 
 
@@ -753,10 +755,12 @@ def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
         (decision,) = store.list_entries(topic_id, "decision").items
         assert store.get_entry(decision.id).content == "rollback first"
         assert store.assert_spaces([space.id], ["dev"])[0].id == space.id
-        assert store.search_topics_by_fulltext([space.id], "rollback")[0].topic.id == topic_id
-        assert store.search_entries_by_fulltext([space.id], "rollback")[0].entry.id == decision.id
+        assert store.search_topics_by_fulltext(None, [space.id], "rollback")[0].topic.id == topic_id
+        assert store.search_entries_by_fulltext(None, [space.id], "rollback", [topic_id])[
+            0
+        ].entry.id == (decision.id)
         vector = [1.0] + [0.0] * (DIM - 1)
-        assert store.search_topics_by_embedding([space.id], vector)[0].topic.id == topic_id
+        assert store.search_topics_by_embedding(None, [space.id], vector)[0].topic.id == topic_id
         store.update_decision(decision.id, decision.update_time, "rollback second")
         store.delete_topics([topic_id])
         assert store.clear_space(space.id) == 0

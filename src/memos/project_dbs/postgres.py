@@ -29,6 +29,7 @@ from memos.project_dbs.exceptions import (
     DomainNotFoundError,
     DomainRenameConflictError,
     ProjectDBError,
+    QueryAbortedError,
     SpaceNotFoundError,
     UpdateConflictError,
 )
@@ -93,8 +94,6 @@ logger = get_logger(__name__)
 INIT_SQL = Path(__file__).with_name("sql") / "postgres_init.sql"
 # pg_advisory_lock key: only one instance runs the DDL when several start together.
 _INIT_LOCK_KEY = 0x50524F4A  # "PROJ"
-# Candidate rows fetched per search_entries call before folding into topics.
-_ENTRY_CANDIDATES_MIN = 200
 
 
 def required_extensions(text_search_parser: str) -> list[str]:
@@ -271,6 +270,48 @@ class PostgresProjectDB(BaseProjectDB):
         finally:
             # The pool discards connections that were lost, e.g. after a DB restart.
             self.pool.putconn(conn)
+
+    @contextmanager
+    def _cursor(self, cur: Any) -> Generator[Any, None, None]:
+        """The caller's transaction `cur` when given, else a transaction of its own."""
+        if cur is None:
+            with self._tx() as cur:
+                yield cur
+        else:
+            with tuple_cursor(cur) as cur:
+                yield cur
+
+    @contextmanager
+    def transaction(self, timeout_ms: float | None = None) -> Generator[Any, None, None]:
+        conn = self.pool.getconn()
+        try:
+            with conn, conn.cursor() as cur:
+                # One snapshot for every statement of the block.
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                if timeout_ms is not None:
+                    cur.execute("SET LOCAL statement_timeout = %s", (f"{round(timeout_ms)}ms",))
+                yield cur
+        finally:
+            self.pool.putconn(conn)
+
+    @contextmanager
+    def savepoint(self, cur: Any, timeout_ms: float) -> Generator[None, None, None]:
+        from psycopg2 import DataError, OperationalError
+
+        with tuple_cursor(cur) as cur:
+            cur.execute("SELECT current_setting('statement_timeout')")
+            (previous,) = cur.fetchone()
+            cur.execute("SAVEPOINT project_db_savepoint")
+            cur.execute("SET LOCAL statement_timeout = %s", (f"{round(timeout_ms)}ms",))
+            try:
+                yield
+            except (DataError, OperationalError) as e:
+                cur.execute("ROLLBACK TO SAVEPOINT project_db_savepoint")
+                raise QueryAbortedError(str(e)) from e
+            finally:
+                # RELEASE keeps a SET LOCAL made inside the savepoint: restore the timeout.
+                cur.execute("RELEASE SAVEPOINT project_db_savepoint")
+                cur.execute("SET LOCAL statement_timeout = %s", (previous,))
 
     def _check_extensions(self) -> None:
         required = required_extensions(self.config.text_search_parser)
@@ -702,8 +743,14 @@ class PostgresProjectDB(BaseProjectDB):
         where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         return joins, where, params
 
+    # TODO(perf): the vector searches order by distance plus tie-breakers (ids), so the HNSW
+    # indexes are never used: each one scans and sorts every row with a vector, across all
+    # projects. Dropping the tie-breakers would use the index, but HNSW filters after taking
+    # ~ef_search neighbours, so a small space could get fewer than top_k rows (or none).
+    # Revisit together with timeouts (e.g. pgvector iterative scans).
     def _search_topics(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query: str | list[float],
         domains: list[str] | None,
@@ -722,7 +769,7 @@ class PostgresProjectDB(BaseProjectDB):
             terms_params = [self._ts_config, query]
             match, order = "t.search_tsv @@ q.value", "DESC"
         where, params = self._topic_scope(space_ids, domains, filters)
-        with self._tx() as cur:
+        with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
                         %s = ANY(t.conversation_ids) AS in_conversation
@@ -745,6 +792,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def search_topics_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
         domains: list[str] | None = None,
@@ -754,10 +802,13 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[SearchHit]:
         if not space_ids or top_k <= 0:
             return []
-        return self._search_topics(space_ids, query_vec, domains, filters, top_k, conversation_id)
+        return self._search_topics(
+            cur, space_ids, query_vec, domains, filters, top_k, conversation_id
+        )
 
     def search_topics_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_text: str,
         domains: list[str] | None = None,
@@ -768,51 +819,11 @@ class PostgresProjectDB(BaseProjectDB):
         text = query_text.strip()
         if not space_ids or not text or top_k <= 0:
             return []
-        return self._search_topics(space_ids, text, domains, filters, top_k, conversation_id)
-
-    def _search_entries(
-        self,
-        score_sql: str,
-        score_params: list[Any],
-        match_sql: str,
-        match_params: list[Any],
-        space_ids: list[str],
-        domains: list[str] | None,
-        filters: list[TopicFilter] | None,
-        top_k: int,
-        per_topic: int,
-    ) -> list[EntryHit]:
-        """Fold candidate rows into their decisions (best score), keep the top_k topics by
-        their best entry and at most per_topic entries each."""
-        joins, where, params = self._entry_scope("e", space_ids, domains, filters)
-        limit = max(_ENTRY_CANDIDATES_MIN, top_k * per_topic * 4)
-        with self._tx() as cur:
-            cur.execute(
-                f"""SELECT COALESCE(e.parent_decision_id, e.id), e.topic_id, {score_sql} AS score
-                    FROM {self.schema}.project_entries e{joins}
-                    WHERE {where} AND {match_sql}
-                      AND (e.entry_type = 'decision' OR e.status = %s)
-                    ORDER BY score DESC, e.id LIMIT %s""",
-                [*score_params, *params, *match_params, int(EntryStatus.ACTIVE), limit],
-            )
-            best: dict[str, tuple[str, float]] = {}
-            for entry_id, topic_id, score in cur.fetchall():
-                if entry_id not in best or score > best[entry_id][1]:
-                    best[entry_id] = (topic_id, float(score))
-            per: dict[str, list[tuple[str, float]]] = {}
-            for entry_id, (topic_id, score) in best.items():
-                per.setdefault(topic_id, []).append((entry_id, score))
-            ranked = sorted(per.items(), key=lambda kv: (-max(s for _, s in kv[1]), kv[0]))
-            chosen = [
-                (entry_id, score)
-                for _, items in ranked[:top_k]
-                for entry_id, score in sorted(items, key=lambda x: (-x[1], x[0]))[:per_topic]
-            ]
-            entries = load_entries_by_id(cur, [entry_id for entry_id, _ in chosen], self.schema)
-        return [EntryHit(entry=entries[i], score=s) for i, s in chosen if i in entries]
+        return self._search_topics(cur, space_ids, text, domains, filters, top_k, conversation_id)
 
     def _search_entries_in_topics(
         self,
+        cur: Any | None,
         query: str | list[float],
         topic_ids: list[str],
         space_ids: list[str],
@@ -844,12 +855,12 @@ class PostgresProjectDB(BaseProjectDB):
               AND {where} AND {condition}"""
         best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
             ORDER BY topic_id, id, measure {order}"""
-        current, current_params = "", []
-        if conversation_id is not None:
-            current = f""" topic_id IN (SELECT id FROM {self.schema}.topics
-                WHERE id = ANY(%s) AND %s = ANY(conversation_ids)) DESC,"""
-            current_params = [list(topic_ids), conversation_id]
-        with self._tx() as cur:
+        # Same tie-break as the topic stage, also without a conversation: NULL = ANY(ids) is
+        # FALSE for a topic without conversations and NULL otherwise, so those topics come first.
+        current = f""" (SELECT %s = ANY(t.conversation_ids) FROM {self.schema}.topics t
+            WHERE t.id = ranked.topic_id) DESC NULLS LAST,"""
+        current_params = [conversation_id]
+        with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT topic_id, id, measure FROM (
                         SELECT scored.*, row_number() OVER (
@@ -867,6 +878,9 @@ class PostgresProjectDB(BaseProjectDB):
                 ],  # fmt: skip
             )
             rows = cur.fetchall()
+            # TODO(perf): each lane loads its entries (with children) in full; an entry hit by
+            # both lanes loads twice, and vector hits under the caller's threshold are loaded
+            # only to be dropped. The SQL store loaded the final hits once.
             entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
         return [
             EntryHit(entry=entries[entry_id], score=1 - measure if semantic else measure)
@@ -876,70 +890,36 @@ class PostgresProjectDB(BaseProjectDB):
 
     def search_entries_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
+        topic_ids: list[str],
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
-        top_k: int = 20,
         per_topic: int = 6,
-        topic_ids: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        if not space_ids or per_topic <= 0:
+        if not space_ids or not topic_ids or per_topic <= 0:
             return []
-        if topic_ids is not None:
-            if not topic_ids:
-                return []
-            return self._search_entries_in_topics(
-                query_vec, topic_ids, space_ids, domains, filters, per_topic, conversation_id
-            )
-        if top_k <= 0:
-            return []
-        return self._search_entries(
-            "1 - (e.embedding <=> %s::vector)",
-            [_vector_text(query_vec)],
-            "e.embedding IS NOT NULL",
-            [],
-            space_ids,
-            domains,
-            filters,
-            top_k,
-            per_topic,
+        return self._search_entries_in_topics(
+            cur, query_vec, topic_ids, space_ids, domains, filters, per_topic, conversation_id
         )
 
     def search_entries_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str],
         query_text: str,
+        topic_ids: list[str],
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
-        top_k: int = 20,
         per_topic: int = 6,
-        topic_ids: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        text = query_text.strip()
-        if not space_ids or not text or per_topic <= 0:
+        if not space_ids or not topic_ids or not query_text.strip() or per_topic <= 0:
             return []
-        if topic_ids is not None:
-            if not topic_ids:
-                return []
-            return self._search_entries_in_topics(
-                query_text, topic_ids, space_ids, domains, filters, per_topic, conversation_id
-            )
-        if top_k <= 0:
-            return []
-        terms = [self._ts_config, text]
-        return self._search_entries(
-            f"ts_rank(e.search_tsv, {_ANY_TERMS})",
-            terms,
-            f"e.search_tsv @@ {_ANY_TERMS}",
-            terms,
-            space_ids,
-            domains,
-            filters,
-            top_k,
-            per_topic,
+        return self._search_entries_in_topics(
+            cur, query_text, topic_ids, space_ids, domains, filters, per_topic, conversation_id
         )
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
@@ -995,6 +975,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def _search_episodes(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query: str | list[float],
         domains: list[str] | None,
@@ -1009,7 +990,7 @@ class PostgresProjectDB(BaseProjectDB):
             terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
             match, order = "e.search_tsv @@ q.value", "DESC"
         visible, params = self._visible(space_ids, domains)
-        with self._tx() as cur:
+        with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_EPISODE_COLS}, {measure} AS measure
                     FROM {self.schema}.episodes e
@@ -1026,6 +1007,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def search_episodes_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
         domains: list[str] | None = None,
@@ -1033,10 +1015,11 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EpisodeHit]:
         if not query_text.strip() or top_k <= 0:
             return []
-        return self._search_episodes(space_ids, query_text, domains, top_k)
+        return self._search_episodes(cur, space_ids, query_text, domains, top_k)
 
     def search_episodes_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_vec: list[float],
         domains: list[str] | None = None,
@@ -1044,10 +1027,11 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EpisodeHit]:
         if top_k <= 0:
             return []
-        return self._search_episodes(space_ids, query_vec, domains, top_k)
+        return self._search_episodes(cur, space_ids, query_vec, domains, top_k)
 
     def search_messages_by_fulltext(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
         domains: list[str] | None = None,
@@ -1056,7 +1040,7 @@ class PostgresProjectDB(BaseProjectDB):
         if not query_text.strip() or top_k <= 0:
             return []
         covering, params = self._covering_episode("m", space_ids, domains)
-        with self._tx() as cur:
+        with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_MESSAGE_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
                     FROM {self.schema}.messages m
@@ -1072,6 +1056,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def search_turns_by_embedding(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         query_vec: list[float],
         domains: list[str] | None = None,
@@ -1080,20 +1065,27 @@ class PostgresProjectDB(BaseProjectDB):
         if top_k <= 0:
             return []
         covering, params = self._covering_episode("u", space_ids, domains)
-        with self._tx() as cur:
+        projects, project_params = "", []
+        if space_ids is not None:
+            # Implied by the covering Episode; it skips the Turns of other projects early.
+            projects = f""" AND u.project_id IN (
+                SELECT project_id FROM {self.schema}.spaces WHERE id = ANY(%s))"""
+            project_params = [list(space_ids)]
+        with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_TURN_COLS}, u.embedding <=> %s::vector AS measure
                     FROM {self.schema}.turns u {self._turn_ends()}
                     {covering}
-                    WHERE u.embedding IS NOT NULL
+                    WHERE u.embedding IS NOT NULL{projects}
                     ORDER BY measure, u.turn_id, e.space_id, u.conversation_key LIMIT %s""",
-                [_vector_text(query_vec), *params, top_k],
+                [_vector_text(query_vec), *params, *project_params, top_k],
             )
             rows = cur.fetchall()
         return [TurnHit(**_turn(row[:-1]), score=1 - row[-1]) for row in rows]
 
     def get_messages_by_ids(
         self,
+        cur: Any | None,
         space_ids: list[str] | None,
         domains: list[str] | None,
         pairs: list[tuple[str, str]],
@@ -1101,7 +1093,7 @@ class PostgresProjectDB(BaseProjectDB):
         if not pairs:
             return []
         visible, params = self._visible(space_ids, domains)
-        with self._tx() as cur:
+        with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_MESSAGE_COLS}
                     FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY

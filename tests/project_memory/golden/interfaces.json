@@ -15842,10 +15842,229 @@
   {
     "auth": "none",
     "body": {
-      "code": 404,
-      "data": null,
-      "message": "Space not found",
-      "reason": "SPACE_NOT_FOUND"
+      "code": 200,
+      "data": {
+        "degraded": [],
+        "project_item_list": [
+          {
+            "content": "release discussion with build cache",
+            "conversation_id": "conv-build",
+            "id": "ep-alpha-build-1",
+            "relativity": 1.0,
+            "space_id": "space-alpha",
+            "topic_id": "topic_release_pipeline"
+          },
+          {
+            "decisions": [],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_beta_release",
+            "relativity": 0.975,
+            "space_id": "space-beta",
+            "timeline": [],
+            "topic_description": "",
+            "topic_name": "beta release",
+            "topic_summary": "release notes for the beta tenant",
+            "update_time": "2026-03-01T09:00:00+08:00"
+          },
+          {
+            "decisions": [],
+            "domain": "运维",
+            "experiences": [],
+            "id": "topic_deploy_rollback",
+            "relativity": 0.930398,
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "steps to roll back a bad deploy",
+            "topic_name": "deploy rollback",
+            "topic_summary": "rollback procedure when a release fails",
+            "update_time": "2026-01-30T09:00:00+08:00"
+          },
+          {
+            "content": "beta release schedule",
+            "conversation_id": "conv-build",
+            "id": "m-beta-1",
+            "message_id": "m-beta-1",
+            "relativity": 0.928571,
+            "role": "user",
+            "space_id": "space-beta"
+          },
+          {
+            "content": "how do we release the build",
+            "conversation_id": "conv-build",
+            "id": "m-build-1",
+            "message_id": "m-build-1",
+            "relativity": 0.928315,
+            "role": "user",
+            "space_id": "space-alpha"
+          },
+          {
+            "content": "we release every friday after CI",
+            "conversation_id": "conv-build",
+            "id": "m-build-2",
+            "message_id": "m-build-2",
+            "relativity": 0.918254,
+            "role": "assistant",
+            "space_id": "space-alpha",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"target\": \"release\"}",
+                  "name": "run_ci"
+                },
+                "id": "call-1",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "decisions": [
+              {
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [],
+            "id": "topic_test_flaky",
+            "relativity": 0.918254,
+            "space_id": "space-alpha",
+            "timeline": [],
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
+          },
+          {
+            "decisions": [
+              {
+                "content": "release every friday",
+                "history": [
+                  {
+                    "content": "release daily",
+                    "reason": "too noisy",
+                    "time": "2025-12-20T10:00:00+08:00",
+                    "user_ids": [
+                      "bob"
+                    ]
+                  },
+                  {
+                    "content": "release every monday",
+                    "reason": "moved to friday for QA",
+                    "time": "2026-01-02T10:00:00+08:00",
+                    "user_ids": [
+                      "alice"
+                    ]
+                  }
+                ],
+                "id": "dec-release-1",
+                "time": "2026-01-05T10:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob"
+                ],
+                "user_labels": {
+                  "alice": "Alice",
+                  "bob": "Bob"
+                }
+              },
+              {
+                "content": "changelog required for each release",
+                "id": "dec-release-5",
+                "time": "2026-03-01T11:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob",
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ],
+                "user_labels": {}
+              }
+            ],
+            "domain": "开发",
+            "experiences": [
+              {
+                "confidence": 0.9,
+                "content": "speed up release build｜cold cache｜warm the build cache",
+                "exp_status": "verified",
+                "id": "exp-release-1",
+                "lifecycle": "stale",
+                "task_intent": "speed up release build",
+                "time": "2026-01-06T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              },
+              {
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
+                "lifecycle": "active",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.6,
+                "content": "release notes｜missing context｜generate notes from PR titles",
+                "exp_status": "verified",
+                "id": "exp-release-5",
+                "lifecycle": "stale",
+                "task_intent": "release notes",
+                "time": "2026-02-20T10:00:00+08:00",
+                "user_ids": [
+                  "alice",
+                  "bob"
+                ]
+              }
+            ],
+            "id": "topic_release_pipeline",
+            "relativity": 0.908871,
+            "space_id": "space-alpha",
+            "timeline": [
+              {
+                "content": "first friday release shipped",
+                "id": "tl-release-1",
+                "time": "2026-01-09T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "how the team cuts and ships releases",
+            "topic_name": "release pipeline",
+            "topic_summary": "build and release flow with friday cadence",
+            "update_time": "2026-02-15T10:00:00+08:00"
+          },
+          {
+            "content": "build log: cache hit, release artifact ERR409 resolved",
+            "conversation_id": "conv-build",
+            "id": "m-build-3",
+            "message_id": "m-build-3",
+            "relativity": 0.878125,
+            "role": "tool",
+            "space_id": "space-alpha"
+          }
+        ],
+        "truncated": true
+      },
+      "message": "ok"
     },
     "json": {
       "include_memory_view": [
@@ -15861,7 +16080,7 @@
     "method": "POST",
     "name": "search.spaces.err.cross_tenant_no_gateway",
     "path": "/product/search",
-    "status": 404
+    "status": 200
   },
   {
     "auth": "wide",

@@ -1,14 +1,17 @@
 """Scoped reads from the same PostgreSQL rows that Add commits."""
 
 from collections import defaultdict
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
 
-from memos.project_dbs.exceptions import AmbiguousConversationError, SpaceNotFoundError
+from memos.project_dbs.base import BaseProjectDB
+from memos.project_dbs.exceptions import (
+    AmbiguousConversationError,
+    DomainNotFoundError,
+    QueryAbortedError,
+    SpaceNotFoundError,
+)
 from memos.project_dbs.item import TimeRange, TopicFilter
-from memos.project_memory.add_layout import entry_item, load_topics
+from memos.project_memory.add_layout import entry_item
 from memos.project_memory.index import Vector
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.views import (
@@ -38,13 +41,6 @@ class Scope:
     spaces: tuple[str, ...] | None
     domains: tuple[str, ...] = ()
 
-    def params(self) -> dict:
-        return {
-            "tenant": self.tenant,
-            "spaces": None if self.spaces is None else list(self.spaces),
-            "domains": list(self.domains),
-        }
-
 
 @dataclass
 class Hit:
@@ -62,100 +58,77 @@ class Hit:
         return key
 
 
-SPACE = """(%(tenant)s::text IS NULL OR s.project_id=%(tenant)s)
-       AND (%(spaces)s::text[] IS NULL OR s.id=ANY(%(spaces)s))"""
-DOMAIN = "(cardinality(%(domains)s::text[])=0 OR d.domain=ANY(%(domains)s))"
-TOPICS = "FROM topics t JOIN spaces s ON s.id=t.space_id JOIN domains d ON d.id=t.domain_id"
-EPISODES = """FROM episodes e JOIN spaces s ON s.id=e.space_id
-              LEFT JOIN topics t ON t.id=e.topic_id AND t.space_id=e.space_id LEFT JOIN domains d ON d.id=t.domain_id"""
-LIVE = "(s.clear_time IS NULL OR e.create_time>s.clear_time)"
-MESSAGES = """ JOIN messages m ON m.project_id=s.project_id AND m.conversation_key=e.conversation_key
-               AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
-TRACE_SCOPE = f"{SPACE} AND {DOMAIN} AND {LIVE}"
-EPISODE_COLS = "e.id, e.space_id, e.conversation_key AS conversation_id, e.topic_id"
-MESSAGE_COLS = """m.message_id AS id, m.message_id, m.conversation_key AS conversation_id,
-                  e.space_id, e.id AS episode_id, e.topic_id, m.content, m.role, m.role_id,
-                  m.role_name, m.agent_id, m.tool_calls, m.tool_call_id, m.chat_time, m.task_id AS source_task_id"""
-TURN_COLS = """u.turn_id AS id, u.turn_id, u.conversation_key AS conversation_id, u.msg_ids AS message_ids,
-               e.space_id, e.id AS episode_id, e.topic_id, u.content"""
-TS_QUERY = "replace(plainto_tsquery(%(config)s::regconfig,%(query)s)::text,' & ',' | ')::tsquery"
+def _ranked(db, cur, kind, params, *, semantic=False):
+    """The ranked rows of one lane: the storage search of `kind` (full text, or vector with
+    semantic), as rows with the fields the ranking reads; measure is the distance for vectors."""
+    spaces, domains, k = params["spaces"], params["domains"], params["k"]
+    query = params["vector"] if semantic else params["query"]
+    if kind == "topic":
+        search = db.search_topics_by_embedding if semantic else db.search_topics_by_fulltext
+        hits = search(cur, spaces, query, domains, top_k=k, conversation_id=params["session"])
+        return [_topic_row(hit, semantic) for hit in hits]
+    if kind == "entry":
+        search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
+        hits = search(
+            cur, spaces, query, params["ids"], domains, per_topic=k,
+            conversation_id=params["session"],
+        )  # fmt: skip
+        return [
+            _entry_row(hit, semantic, params["current_by_topic"][hit.entry.topic_id])
+            for hit in hits
+        ]
+    if kind == "episode":
+        search = db.search_episodes_by_embedding if semantic else db.search_episodes_by_fulltext
+        hits = search(cur, spaces, query, domains, top_k=k)
+        return [
+            {**_episode_row(hit.episode), "measure": 1 - hit.score if semantic else hit.score}
+            for hit in hits
+        ]
+    if kind == "message":  # full text only
+        hits = db.search_messages_by_fulltext(cur, spaces, query, domains, top_k=k)
+        return [{**_message_row(hit), "measure": hit.score} for hit in hits]
+    if kind == "turn":  # vector only
+        hits = db.search_turns_by_embedding(cur, spaces, query, domains, top_k=k)
+        return [{**_turn_row(hit), "measure": 1 - hit.score} for hit in hits]
+    raise ValueError(f"Unknown recall lane {kind}")
 
 
-def _evidence_source(kind: str) -> str:
-    """Choose one visible Episode per source before applying rank and LIMIT. A Turn
-    needs its entire interval; a Message needs only its own sequence number."""
-    if kind == "message":
-        source = "FROM messages m"
-        alias = "m"
-        bounds = "m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"
-    else:
-        source = """FROM turns u
-                    JOIN messages first_msg ON (first_msg.project_id,first_msg.conversation_key,first_msg.message_id)=
-                        (u.project_id,u.conversation_key,u.msg_ids[1])
-                    JOIN messages last_msg ON (last_msg.project_id,last_msg.conversation_key,last_msg.message_id)=
-                        (u.project_id,u.conversation_key,u.msg_ids[cardinality(u.msg_ids)])"""
-        alias = "u"
-        bounds = (
-            "first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"
-        )
-    return f"""{source} JOIN LATERAL (
-               SELECT e.id,e.topic_id,e.space_id {EPISODES}
-               WHERE {TRACE_SCOPE} AND s.project_id={alias}.project_id
-                 AND e.conversation_key={alias}.conversation_key AND {bounds}
-               ORDER BY e.space_id,e.id LIMIT 1) e ON true"""
-
-
-def _ranked(cur, fields, source, where, params, alias, *, semantic=False, per_topic=False):
-    if semantic:
-        # Keep the distance expression indexable by pgvector.
-        measure = f"{alias}.embedding <=> %(vector)s::vector"
-        condition = f"{alias}.embedding IS NOT NULL"
-        order = "ASC"
-    else:
-        measure = f"ts_rank_cd({alias}.search_tsv, q)"
-        source += f" CROSS JOIN (SELECT {TS_QUERY} AS q) query_terms"
-        condition = f"{alias}.search_tsv @@ q"
-        order = "DESC"
-    statement = f"SELECT {fields}, {measure} AS measure {source} WHERE {where} AND {condition}"
-    if per_topic:
-        statement = f"""SELECT DISTINCT ON (topic_id,id) * FROM ({statement}) matches
-                        ORDER BY topic_id,id,measure {order}"""
-        statement = f"""SELECT * FROM (SELECT scored.*, row_number() OVER
-                   (PARTITION BY topic_id ORDER BY measure {order}, id) AS position
-                   FROM ({statement}) scored) ranked WHERE position<=%(k)s"""
-    cur.execute(
-        statement
-        + f" ORDER BY measure {order}"
-        + (", (%(session)s=ANY(conversation_ids)) DESC NULLS LAST" if alias in {"t", "x"} else "")
-        + ", id, space_id"
-        + (", conversation_id" if alias in {"u", "m"} else "")
-        + ("" if per_topic else " LIMIT %(k)s"),
-        params,
-    )
-    return cur.fetchall()
-
-
-def _search_rows(cur, fields, source, where, params, alias, *, lexical=True, per_topic=False):
-    from psycopg2 import DataError, OperationalError
-
-    text = (
-        _ranked(cur, fields, source, where, params, alias, per_topic=per_topic) if lexical else []
-    )
+def _search_rows(db, cur, kind, params, *, lexical=True):
+    text = _ranked(db, cur, kind, params) if lexical else []
     if params["vector"] is None:
         return text, [], True
-    cur.execute("SAVEPOINT semantic_search")
     try:
-        cur.execute(f"SET LOCAL statement_timeout = '{round(budget(75))}ms'")
-        semantic = _ranked(
-            cur, fields, source, where, params, alias, semantic=True, per_topic=per_topic
-        )
-    except (DataError, OperationalError):
-        cur.execute("ROLLBACK TO SAVEPOINT semantic_search")
+        # The vector lane has its own time budget; a failure keeps the text rows.
+        with db.savepoint(cur, budget(75)):
+            semantic = _ranked(db, cur, kind, params, semantic=True)
+    except QueryAbortedError:
         return text, [], True
-    finally:
-        cur.execute("RELEASE SAVEPOINT semantic_search")
-        cur.execute(f"SET LOCAL statement_timeout = '{round(budget(240))}ms'")
     return text, [r for r in semantic if 1 - r["measure"] >= 0.35], False
+
+
+def _topic_row(hit, semantic):
+    """A topic hit as the row ranking reads: measure is the distance for vectors."""
+    return {
+        "id": hit.topic.id,
+        "space_id": hit.topic.space_id,
+        "kind": "topic",
+        "current": hit.in_conversation,
+        "measure": 1 - hit.score if semantic else hit.score,
+        "topic": hit.topic,
+    }
+
+
+def _entry_row(hit, semantic, current):
+    entry = hit.entry
+    return {
+        "id": entry.id,
+        "space_id": entry.space_id,
+        "topic_id": entry.topic_id,
+        "kind": entry.entry_type,
+        "current": current,
+        "measure": 1 - hit.score if semantic else hit.score,
+        "entry": entry,
+    }
 
 
 def _rank_topics(lexical, semantic, session):
@@ -166,18 +139,12 @@ def _rank_topics(lexical, semantic, session):
         for rank, row in enumerate(rows, 1):
             key = row["id"]
             score = 1 - row["measure"] if is_vector else row["measure"] / (row["measure"] + 0.1)
-            current = bool(session and session in row["conversation_ids"])
-            if current and row["kind"] == "topic":
+            if row["current"] and row["kind"] == "topic":
                 score = min(1, score + 0.1)
             strength, rrf, _ = scores.get(key, (0, 0, row))
             scores[key] = max(strength, score), rrf + (0 if key in seen else 1 / (60 + rank)), row
             seen.add(key)
     return sorted(scores.values(), key=lambda item: (-item[0], -item[1], item[2]["id"]))
-
-
-def _snapshots(cur, ids, entry_ids=None):
-    rows = load_topics(cur, "t.id=ANY(%s)", (ids,), entry_ids=entry_ids) if ids else []
-    return {row["id"]: topic_snapshot(row).model_dump(exclude_none=True) for row in rows}
 
 
 def _entries(topic):
@@ -232,49 +199,22 @@ def _topic_preview(snap, space, order):
 
 
 class RetrievalStore:
-    def __init__(self, pool: Any, schema: str = "project_memory", db: Any = None):
-        self.pool = pool
-        self.schema = schema
-        self.db = db  # BaseProjectDB: get, list and message reads
-
-    @contextmanager
-    def cursor(self) -> Iterator[Any]:
-        from psycopg2 import sql
-        from psycopg2.extras import RealDictCursor
-
-        conn = self.pool.getconn()
-        try:
-            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                cur.execute(
-                    sql.SQL("SET LOCAL search_path TO {}, public").format(
-                        sql.Identifier(self.schema)
-                    )
-                )
-                cur.execute(f"SET LOCAL statement_timeout = '{round(budget(240))}ms'")
-                yield cur
-        finally:
-            self.pool.putconn(conn)
+    def __init__(self, db: BaseProjectDB):
+        self.db = db
 
     def validate(self, scope: Scope) -> Scope:
         if not scope.spaces:
             raise MissingSpaceError
-        with self.cursor() as cur:
-            cur.execute(
-                f"""SELECT s.project_id,s.id,d.domain FROM spaces s
-                         LEFT JOIN domains d ON d.space_id=s.id WHERE {SPACE}""",
-                scope.params(),
-            )
-            rows = cur.fetchall()
-        tenants = {r["project_id"] for r in rows}
-        if len(tenants) != 1 or set(scope.spaces) != {r["id"] for r in rows}:
-            raise MissingSpaceError
-        if any(
-            set(scope.domains) - {r["domain"] for r in rows if r["id"] == space}
-            for space in scope.spaces
-        ):
-            raise UnknownDomainError
-        return Scope(tenants.pop(), scope.spaces, scope.domains)
+        # Spaces are not checked to share one project: the cloud gateway owns that check, and
+        # a scope across projects is unsupported (messages of the same conversation and id in
+        # two projects would merge in the trajectory lane).
+        try:
+            self.db.assert_spaces(list(scope.spaces), list(scope.domains))
+        except SpaceNotFoundError as exc:
+            raise MissingSpaceError from exc
+        except DomainNotFoundError as exc:
+            raise UnknownDomainError from exc
+        return scope
 
     def recall(
         self,
@@ -287,14 +227,14 @@ class RetrievalStore:
         threshold: float = 0.45,
     ) -> tuple[list[Hit], bool]:
         params = {
-            **scope.params(),
+            "spaces": None if scope.spaces is None else list(scope.spaces),
+            "domains": list(scope.domains),
             "k": max(10, limit * 2),
             "query": query,
             "session": session,
-            "config": self.schema + ".zh",
-            "vector": vector.sql_value() if vector else None,
+            "vector": vector.values if vector else None,
         }
-        with self.cursor() as cur:
+        with self.db.transaction(budget(240)) as cur:
             if channel == "project":
                 return self._topics(cur, params, session, threshold)
             if channel == "episode":
@@ -304,34 +244,26 @@ class RetrievalStore:
             raise ValueError("Unknown project recall channel")
 
     def _topics(self, cur, params, session, threshold):
-        cols = "t.id,t.space_id,t.conversation_ids,'topic' AS kind"
-        text, vec, partial = _search_rows(cur, cols, TOPICS, f"{SPACE} AND {DOMAIN}", params, "t")
+        text, vec, partial = _search_rows(self.db, cur, "topic", params)
         roots = _rank_topics(text, vec, session)
         ids = [r["id"] for _, _, r in roots][: params["k"]]
         entries = defaultdict(list)
         if ids:
-            cols = """COALESCE(x.parent_decision_id,x.id) AS id,t.space_id,t.id AS topic_id,
-                      t.conversation_ids,x.entry_type AS kind"""
+            current_by_topic = {r["id"]: r["current"] for _, _, r in roots}
             text, vec, missing = _search_rows(
-                cur,
-                cols,
-                TOPICS + " JOIN project_entries x ON x.topic_id=t.id",
-                "t.id=ANY(%(ids)s) AND (x.status=0 OR x.parent_decision_id IS NOT NULL)",
-                {**params, "ids": ids},
-                "x",
-                per_topic=True,
+                self.db, cur, "entry", {**params, "ids": ids, "current_by_topic": current_by_topic}
             )
             partial |= missing
             for score, rank, row in _rank_topics(text, vec, session):
                 entries[row["topic_id"]].append((score, rank, row))
-        entry_ids = [row["id"] for ranked in entries.values() for _, _, row in ranked]
-        snapshots = _snapshots(cur, ids, entry_ids)
         hits = []
         for root_score, root_rank, root in roots[: len(ids)]:
             sid, tid = root["space_id"], root["id"]
-            snap = snapshots[tid]
+            # The hits carry their topic and entries: the snapshot needs no further read.
+            matched = {row["id"]: row["entry"] for _, _, row in entries[tid]}
+            snap = _snapshot(root["topic"], list(matched.values()))
             header = _header(snap)
-            current = bool(session and session in root["conversation_ids"])
+            current = root["current"]
             items = {item["id"]: (kind, item) for kind, item in _items(snap)}
             ranked = [
                 (score, rank, *items[row["id"]])
@@ -348,10 +280,7 @@ class RetrievalStore:
         return hits[: params["k"]], partial
 
     def _episodes(self, cur, params, session):
-        cols = EPISODE_COLS + ", e.episode_summary AS content"
-        text, vec, partial = _search_rows(
-            cur, cols, EPISODES, TRACE_SCOPE + " AND e.episode_summary <> ''", params, "e"
-        )
+        text, vec, partial = _search_rows(self.db, cur, "episode", params)
         hits = {}
         for lane in (text, vec):
             for rank, row in enumerate(lane, 1):
@@ -365,17 +294,8 @@ class RetrievalStore:
         return _ordered_hits(hits.values(), params["k"]), partial
 
     def _trajectory(self, cur, params, session):
-        text = _ranked(
-            cur,
-            MESSAGE_COLS,
-            _evidence_source("message"),
-            "m.role<>'system'",
-            params,
-            "m",
-        )
-        _, turns, partial = _search_rows(
-            cur, TURN_COLS, _evidence_source("turn"), "TRUE", params, "u", lexical=False
-        )
+        text = _ranked(self.db, cur, "message", params)
+        _, turns, partial = _search_rows(self.db, cur, "turn", params, lexical=False)
         if not text:
             hits = [_trace_hit(row, "turn", 1 - row["measure"], session) for row in turns]
             return _ordered_hits(hits, params["k"]), partial
@@ -399,18 +319,10 @@ class RetrievalStore:
         keys = list(scores)
         missing = [key for key in keys if key not in rows]
         if missing:
-            cur.execute(
-                f"""SELECT {MESSAGE_COLS} {EPISODES}{MESSAGES}
-                         JOIN unnest(%(episodes)s::text[],%(ids)s::text[]) AS hit(eid,mid)
-                           ON hit.eid=e.id AND hit.mid=m.message_id
-                         WHERE {TRACE_SCOPE} AND m.role<>'system'""",
-                {
-                    **params,
-                    "episodes": [best_turn[k][1] for k in missing],
-                    "ids": [k[1] for k in missing],
-                },
+            found = self.db.get_messages_by_ids(
+                cur, params["spaces"], params["domains"], [(best_turn[k][1], k[1]) for k in missing]
             )
-            rows.update({(r["conversation_id"], r["id"]): r for r in cur})
+            rows.update({(r["conversation_id"], r["id"]): r for r in map(_message_row, found)})
         return _ordered_hits(
             [_trace_hit(rows[k], "message", scores[k], session) for k in keys if k in rows],
             params["k"],
