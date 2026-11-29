@@ -31,8 +31,10 @@ add_store = test_add_store.add_store
 
 
 @pytest.fixture
-def http(add_store):
-    service = ProjectMemoryService(RelationalProjectView(add_store), ModelHub(llm=None))
+def http(add_store, project_db):
+    service = ProjectMemoryService(
+        RelationalProjectView(add_store), ModelHub(llm=None), project_db=project_db
+    )
     reset_project_hooks()
     register_hook(H.PROJECT_MEMORY_ACCEPT, lambda **kw: None)  # marks the plugin as enabled
     register_hook(H.PROJECT_MEMORY_DELETE, _tagged(lambda request, **kw: service.delete(request)))
@@ -190,6 +192,23 @@ def test_missing_space_is_404_everywhere(http):
         response = post(http, path, space_id="nope", **body)
         assert response.status_code == 404, path
         assert response.json()["reason"] == "SPACE_NOT_FOUND", path
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("update_space", {"space_name": " "}),
+        ("create_domains", {"domains": [{"name": " "}]}),
+        ("create_domains", {"domains": [{"name": "甲"}, {"name": "甲"}]}),
+        ("update_domains", {"domains": [{"domain_id": " "}]}),
+        ("update_domains", {"domains": [{"domain_id": "d"}, {"domain_id": "d"}]}),
+        ("delete_domains", {"domain_ids": ["d", "d"]}),
+    ],
+)
+def test_missing_space_wins_over_invalid_input(http, path, body):
+    response = post(http, path, space_id="nope", **body)
+    assert response.status_code == 404, response.text
+    assert response.json()["message"] == "Space 不存在：nope"
 
 
 def test_domain_create_update_delete_list(http):

@@ -193,7 +193,9 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             )
             self._runtime.start()
             shared["project_add_store"] = postgres
-            return ProjectMemoryService(view, hub, lock=self._lock)
+            return ProjectMemoryService(
+                view, hub, lock=self._lock, project_db=shared.get("project_db")
+            )
         except Exception:
             postgres.close()
             raise

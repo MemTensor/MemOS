@@ -1,7 +1,8 @@
 """Golden outputs of the project memory HTTP interfaces on real PostgreSQL.
 
 `capture()` builds one FastAPI app with both project paths wired as in production (the plugin
-routes over `ProjectMemoryService(RelationalProjectView(PostgresAddStore))`, and
+routes over `ProjectMemoryService(RelationalProjectView(PostgresAddStore), project_db=
+PostgresProjectDB)` on the same schema, and
 `server_router` with `app.state.project_retrieval` over the same store), seeds one random
 schema with fixed rows, runs an ordered battery of requests and returns every response.
 `test_golden_interfaces.py` compares the result with `golden/interfaces.json`, so a storage
@@ -1413,15 +1414,19 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
     from memos.project_memory.routes import create_router
     from memos.project_memory.service import ProjectMemoryService
     from memos.project_memory.store import RetrievalStore
+    from tests.project_memory.helpers import project_db_on
 
     schema = "golden_" + uuid4().hex
     store = PostgresAddStore({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
-    retrieval = None
+    retrieval = project_db = None
     try:
         with store.transaction() as cursor:
             seed(cursor)
         server_router = _server_router()
-        service = ProjectMemoryService(RelationalProjectView(store), ModelHub(llm=None))
+        project_db = project_db_on(dsn, schema)
+        service = ProjectMemoryService(
+            RelationalProjectView(store), ModelHub(llm=None), project_db=project_db
+        )
         retrieval = ProjectRetrieval(RetrievalStore(store.pool, schema), query_vector)
         gateway = {
             AUTH_HEADERS["alpha"]: ProjectAccess(
@@ -1474,6 +1479,8 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
     finally:
         if retrieval is not None:
             retrieval.close()
+        if project_db is not None:
+            project_db.close()
         try:
             with store.transaction() as cursor:
                 cursor.execute(
