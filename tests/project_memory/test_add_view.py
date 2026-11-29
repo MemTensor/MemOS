@@ -28,7 +28,7 @@ def test_preserves_domain_identity_and_topic_reads(add_store):
         domain_id = cursor.fetchone()["id"]
         cursor.execute(
             """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary, topic_description,
-                                   create_time, update_time)
+                                   first_chat_time, last_chat_time)
                VALUES ('topic', 'space', %s, 'Release', 'Choose Python', 'Runtime', now(), now())""",
             (domain_id,),
         )
@@ -58,7 +58,7 @@ def test_delete_topics_by_id_across_spaces(add_store):
         for topic_id, space_id in (("topic_a", "s1"), ("topic_keep", "s1"), ("topic_b", "s2")):
             cursor.execute(
                 """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                       topic_description, create_time, update_time)
+                                       topic_description, first_chat_time, last_chat_time)
                    SELECT %s, %s, id, 'T', '', '', now(), now() FROM domains WHERE space_id = %s""",
                 (topic_id, space_id, space_id),
             )
@@ -93,7 +93,7 @@ def test_service_delete_without_space_uses_relational_delete(add_store):
     with add_store.transaction() as cursor:
         cursor.execute(
             """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                   topic_description, create_time, update_time)
+                                   topic_description, first_chat_time, last_chat_time)
                SELECT 'topic_a', 's1', id, 'T', '', '', now(), now() FROM domains
                WHERE space_id = 's1'"""
         )
@@ -217,7 +217,7 @@ def test_spaces_keep_the_project_they_were_created_in(add_store):
         assert [r["id"] for r in cursor.fetchall()] == [domain["domain_id"]]
 
 
-def test_get_memory_lists_important_topics_before_newer_quiet_ones(add_store):
+def test_get_memory_lists_latest_modified_topics_first(add_store):
     from memos.project_memory.judge import ModelHub
     from memos.project_memory.service import ProjectMemoryService
 
@@ -226,16 +226,15 @@ def test_get_memory_lists_important_topics_before_newer_quiet_ones(add_store):
     with add_store.transaction() as cursor:
         cursor.execute("SELECT id FROM domains WHERE space_id = 'space'")
         domain_id = cursor.fetchone()["id"]
-        # "quiet" is newer, but "busy" carries an importance bonus that outranks it.
-        for tid, hours_ago, rank_hours_ago in (("quiet", 1, 1), ("busy", 6, -66)):
+        # "busy" has the later conversation, but "quiet" was modified more recently.
+        for tid, hours_ago, chat_hours_ago in (("quiet", 1, 6), ("busy", 6, 1)):
             cursor.execute(
                 """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                       topic_description, create_time, update_time, extra)
-                   VALUES (%s, 'space', %s, %s, '', '', now(), now() - %s * interval '1 hour',
-                           jsonb_build_object('rank_time',
-                               to_char((now() - %s * interval '1 hour') AT TIME ZONE 'UTC',
-                                       'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')))""",
-                (tid, domain_id, tid, hours_ago, rank_hours_ago),
+                                       topic_description, first_chat_time, last_chat_time,
+                                       update_time)
+                   VALUES (%s, 'space', %s, %s, '', '', now() - interval '7 hour',
+                           now() - %s * interval '1 hour', now() - %s * interval '1 hour')""",
+                (tid, domain_id, tid, chat_hours_ago, hours_ago),
             )
         cursor.execute(
             """INSERT INTO project_entries (id, topic_id, space_id, entry_type, content,
@@ -249,8 +248,8 @@ def test_get_memory_lists_important_topics_before_newer_quiet_ones(add_store):
         )
     service = ProjectMemoryService(view, ModelHub(llm=None))
     out = service.list_topics(SimpleNamespace(space_id="space", filter=None, size=None, page=1))
-    assert [t["id"] for t in out["topic_detail_list"]] == ["busy", "quiet"]
-    assert [d["id"] for d in out["topic_detail_list"][0]["decisions"]] == ["wide", "new", "old"]
+    assert [t["id"] for t in out["topic_detail_list"]] == ["quiet", "busy"]
+    assert [d["id"] for d in out["topic_detail_list"][1]["decisions"]] == ["wide", "new", "old"]
 
 
 def test_domains_are_addressed_by_id(add_store):
@@ -274,7 +273,7 @@ def test_domains_are_addressed_by_id(add_store):
     with add_store.transaction() as cursor:
         cursor.execute(
             """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary, topic_description,
-                                   create_time, update_time)
+                                   first_chat_time, last_chat_time)
                VALUES ('topic', %s, %s, 'Release', '', '', now(), now())""",
             (a.space_id, ids["development"]),
         )

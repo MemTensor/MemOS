@@ -1,8 +1,11 @@
 """PostgreSQL + pgvector implementation of project memory storage.
 
 Module-level API shared with the Add plugin, which installs and writes the same schema:
-SCHEMA, INIT_SQL, _INIT_LOCK_KEY, render_ddl, required_extensions, install_schema,
-write_change_set (runs in the caller's transaction) and refresh_topic_ranks.
+SCHEMA, INIT_SQL, _INIT_LOCK_KEY, render_ddl, required_extensions, install_schema and
+write_change_set (runs in the caller's transaction).
+
+PostgresProjectDB writes its queries against the default schema project_memory and moves
+them to config.schema_name with postgres_rows.qualify (see _q).
 """
 
 import re
@@ -48,7 +51,7 @@ from memos.project_dbs.postgres_rows import (
     _TOPIC_COLS,
     DISPLAY_ORDER,
     ENTRY_TIME_COLUMNS,
-    PREVIEW_ORDER,
+    RECENT_ORDER,
     SCHEMA,
     TOPIC_ORDER,
     TOPIC_TIME_COLUMNS,
@@ -56,9 +59,10 @@ from memos.project_dbs.postgres_rows import (
     entries_from_rows,
     filters_sql,
     load_entries_by_id,
+    qualify,
     topic_from_row,
 )
-from memos.project_dbs.postgres_writer import refresh_topic_ranks, tuple_cursor, write_change_set
+from memos.project_dbs.postgres_writer import tuple_cursor, write_change_set
 
 
 __all__ = [
@@ -71,7 +75,6 @@ __all__ = [
     "install_schema",
     "is_legacy_layout",
     "migrate_legacy_layout",
-    "refresh_topic_ranks",
     "render_ddl",
     "required_extensions",
     "write_change_set",
@@ -157,8 +160,10 @@ class PostgresProjectDB(BaseProjectDB):
         import psycopg2.pool
 
         self.config = config
+        self.schema = config.schema_name
         logger.info(
             f"Connecting project memory PostgreSQL: {config.host}:{config.port}/{config.db_name}"
+            f" (schema {self.schema})"
         )
         self.pool = psycopg2.pool.ThreadedConnectionPool(
             minconn=config.minconn,
@@ -193,6 +198,10 @@ class PostgresProjectDB(BaseProjectDB):
             # The pool discards connections that were lost, e.g. after a DB restart.
             self.pool.putconn(conn)
 
+    def _q(self, sql: str) -> str:
+        """`sql`, written against project_memory, moved to the configured schema."""
+        return qualify(sql, self.schema)
+
     def _check_extensions(self) -> None:
         required = required_extensions(self.config.text_search_parser)
         with self._tx() as cur:
@@ -207,15 +216,19 @@ class PostgresProjectDB(BaseProjectDB):
 
     def _render_ddl(self) -> str:
         """Fill the placeholders of postgres_init.sql from the config."""
-        return render_ddl(self.config.embedding_dimension, self.config.text_search_parser)
+        return render_ddl(
+            self.config.embedding_dimension,
+            self.config.text_search_parser,
+            schema=self.config.schema_name,
+        )
 
     def _init_schema(self) -> None:
         ddl = self._render_ddl()
         with self._tx() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_INIT_LOCK_KEY,))
-            outcome = install_schema(cur, ddl)
+            outcome = install_schema(cur, ddl, self.schema)
         if outcome != "current":
-            logger.info(f"Project memory schema {outcome}")
+            logger.info(f"Project memory schema {self.schema} {outcome}")
 
     def close(self) -> None:
         self.pool.closeall()
@@ -237,7 +250,9 @@ class PostgresProjectDB(BaseProjectDB):
     def _lock_space(self, cur: Any, space_id: str) -> None:
         """Lock the space row so concurrent create_domains batches run one at a time and
         cannot overshoot the domain cap. FOR NO KEY UPDATE does not block topic inserts."""
-        cur.execute(f"SELECT 1 FROM {SCHEMA}.spaces WHERE id = %s FOR NO KEY UPDATE", (space_id,))
+        cur.execute(
+            self._q(f"SELECT 1 FROM {SCHEMA}.spaces WHERE id = %s FOR NO KEY UPDATE"), (space_id,)
+        )
         if cur.fetchone() is None:
             raise SpaceNotFoundError(f"Space not found: {space_id}")
 
@@ -251,13 +266,17 @@ class PostgresProjectDB(BaseProjectDB):
 
         rows = execute_values(
             cur,
-            f"""INSERT INTO {SCHEMA}.domains (id, space_id, domain, description)
+            self._q(
+                f"""INSERT INTO {SCHEMA}.domains (id, space_id, domain, description)
                 VALUES %s ON CONFLICT (space_id, domain) DO NOTHING
-                RETURNING {self._DOMAIN_COLS}""",
+                RETURNING {self._DOMAIN_COLS}"""
+            ),
             [(str(uuid.uuid4()), space_id, item.domain, item.description) for item in domains],
             fetch=True,
         )
-        cur.execute(f"SELECT count(*) FROM {SCHEMA}.domains WHERE space_id = %s", (space_id,))
+        cur.execute(
+            self._q(f"SELECT count(*) FROM {SCHEMA}.domains WHERE space_id = %s"), (space_id,)
+        )
         if cur.fetchone()[0] > MAX_DOMAINS_PER_SPACE:
             raise DomainLimitExceededError(
                 f"Space {space_id} would exceed {MAX_DOMAINS_PER_SPACE} domains"
@@ -274,46 +293,33 @@ class PostgresProjectDB(BaseProjectDB):
         space_id = str(uuid.uuid4())
         with self._tx() as cur:
             cur.execute(
-                f"""INSERT INTO {SCHEMA}.spaces (id, project_id, space_name, instructions)
-                    VALUES (%s, %s, %s, %s) RETURNING {self._SPACE_COLS}""",
+                self._q(
+                    f"""INSERT INTO {SCHEMA}.spaces (id, project_id, space_name, instructions)
+                    VALUES (%s, %s, %s, %s) RETURNING {self._SPACE_COLS}"""
+                ),
                 (space_id, project_id, space_name, instructions or None),
             )
             space = self._space(cur.fetchone())
             self._insert_domains(cur, space_id, domains or [])
         return space
 
-    def list_spaces(self, project_id: str, space_ids: list[str] | None = None) -> list[Space]:
-        query = f"SELECT {self._SPACE_COLS} FROM {SCHEMA}.spaces WHERE project_id = %s"
-        params: list[Any] = [project_id]
-        if space_ids is not None:
-            query += " AND id = ANY(%s)"
-            params.append(list(space_ids))
-        with self._tx() as cur:
-            cur.execute(query + " ORDER BY create_time DESC, id", params)
-            spaces = [self._space(row) for row in cur.fetchall()]
-        missing = set(space_ids or []) - {space.id for space in spaces}
-        if missing:
-            raise SpaceNotFoundError(f"Space not found: {sorted(missing)}")
-        return spaces
-
-    def assert_spaces(
-        self, project_id: str, space_ids: list[str], domains: list[str] | None = None
-    ) -> list[Space]:
+    def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
         ordered = list(dict.fromkeys(space_ids))
         if not ordered:
             return []
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT {self._SPACE_COLS} FROM {SCHEMA}.spaces
-                    WHERE project_id = %s AND id = ANY(%s)""",
-                (project_id, ordered),
+                self._q(f"SELECT {self._SPACE_COLS} FROM {SCHEMA}.spaces WHERE id = ANY(%s)"),
+                (ordered,),
             )
             found = {row[0]: self._space(row) for row in cur.fetchall()}
             registered: set = set()
             if domains:
                 cur.execute(
-                    f"""SELECT space_id, domain FROM {SCHEMA}.domains
-                        WHERE space_id = ANY(%s) AND domain = ANY(%s)""",
+                    self._q(
+                        f"""SELECT space_id, domain FROM {SCHEMA}.domains
+                        WHERE space_id = ANY(%s) AND domain = ANY(%s)"""
+                    ),
                     (ordered, list(domains)),
                 )
                 registered = set(cur.fetchall())
@@ -339,8 +345,10 @@ class PostgresProjectDB(BaseProjectDB):
             raise ValueError("update_space needs space_name or instructions")
         with self._tx() as cur:
             cur.execute(
-                f"""UPDATE {SCHEMA}.spaces SET {", ".join(sets)}, update_time = now()
-                    WHERE id = %s RETURNING {self._SPACE_COLS}""",
+                self._q(
+                    f"""UPDATE {SCHEMA}.spaces SET {", ".join(sets)}, update_time = now()
+                    WHERE id = %s RETURNING {self._SPACE_COLS}"""
+                ),
                 [*params, space_id],
             )
             row = cur.fetchone()
@@ -351,7 +359,7 @@ class PostgresProjectDB(BaseProjectDB):
     def delete_space(self, space_id: str) -> None:
         # Domains, topics, entries and Episodes go with it through ON DELETE CASCADE.
         with self._tx() as cur:
-            cur.execute(f"DELETE FROM {SCHEMA}.spaces WHERE id = %s", (space_id,))
+            cur.execute(self._q(f"DELETE FROM {SCHEMA}.spaces WHERE id = %s"), (space_id,))
 
     # ---------- domains ----------
     def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
@@ -367,12 +375,14 @@ class PostgresProjectDB(BaseProjectDB):
             for item in updates:
                 try:
                     cur.execute(
-                        f"""UPDATE {SCHEMA}.domains
+                        self._q(
+                            f"""UPDATE {SCHEMA}.domains
                             SET domain = COALESCE(%s, domain),
                                 description = COALESCE(%s, description),
                                 update_time = now()
                             WHERE space_id = %s AND id = %s
-                            RETURNING {self._DOMAIN_COLS}""",
+                            RETURNING {self._DOMAIN_COLS}"""
+                        ),
                         (item.new_domain, item.description, space_id, item.domain_id),
                     )
                 except errors.UniqueViolation as e:
@@ -393,8 +403,10 @@ class PostgresProjectDB(BaseProjectDB):
         try:
             with self._tx() as cur:
                 cur.execute(
-                    f"""DELETE FROM {SCHEMA}.domains WHERE space_id = %s AND id = ANY(%s)
-                        RETURNING {self._DOMAIN_COLS}""",
+                    self._q(
+                        f"""DELETE FROM {SCHEMA}.domains WHERE space_id = %s AND id = ANY(%s)
+                        RETURNING {self._DOMAIN_COLS}"""
+                    ),
                     (space_id, list(domain_ids)),
                 )
                 return [self._domain(row) for row in cur.fetchall()]
@@ -405,8 +417,10 @@ class PostgresProjectDB(BaseProjectDB):
     def list_domains(self, space_id: str) -> list[Domain]:
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT {self._DOMAIN_COLS} FROM {SCHEMA}.domains
-                    WHERE space_id = %s ORDER BY create_time, domain""",
+                self._q(
+                    f"""SELECT {self._DOMAIN_COLS} FROM {SCHEMA}.domains
+                    WHERE space_id = %s ORDER BY create_time, domain"""
+                ),
                 (space_id,),
             )
             return [self._domain(row) for row in cur.fetchall()]
@@ -423,29 +437,36 @@ class PostgresProjectDB(BaseProjectDB):
         params: list[Any] = [space_id]
         where = "t.space_id = %s" + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         with self._tx() as cur:
-            cur.execute(f"SELECT count(*) FROM {SCHEMA}.topics t WHERE {where}", params)
+            cur.execute(self._q(f"SELECT count(*) FROM {SCHEMA}.topics t WHERE {where}"), params)
             total = cur.fetchone()[0]
             cur.execute(
-                f"""SELECT {_TOPIC_COLS} FROM {SCHEMA}.topics t
+                self._q(
+                    f"""SELECT {_TOPIC_COLS} FROM {SCHEMA}.topics t
                     JOIN {SCHEMA}.domains d ON d.id = t.domain_id
-                    WHERE {where} ORDER BY {TOPIC_ORDER} LIMIT %s OFFSET %s""",
+                    WHERE {where} ORDER BY {TOPIC_ORDER} LIMIT %s OFFSET %s"""
+                ),
                 [*params, size, (page - 1) * size],
             )
             topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
             if topics and preview_size > 0:
+                # Pick the latest modified entries per type; timeline is shown oldest first.
                 cur.execute(
-                    f"""SELECT {_ENTRY_COLS} FROM (
+                    self._q(
+                        f"""SELECT {_ENTRY_COLS} FROM (
                             SELECT e.*, row_number() OVER (
-                                PARTITION BY e.topic_id, e.entry_type ORDER BY {PREVIEW_ORDER}
+                                PARTITION BY e.topic_id, e.entry_type ORDER BY {RECENT_ORDER}
                             ) AS rn
                             FROM {SCHEMA}.project_entries e
                             WHERE e.topic_id = ANY(%s) AND e.status = %s) e
                         WHERE e.rn <= %s
                         ORDER BY e.topic_id, e.entry_type,
-                            CASE WHEN e.entry_type = 'timeline' THEN e.chat_time END, e.rn""",
+                            CASE WHEN e.entry_type = 'timeline' THEN e.chat_time END, e.rn"""
+                    ),
                     (list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
-                attach_entries(topics, entries_from_rows(cur, cur.fetchall(), False))
+                attach_entries(
+                    topics, entries_from_rows(cur, cur.fetchall(), False, schema=self.schema)
+                )
         return Page[Topic](items=list(topics.values()), total=total, page=page, size=size)
 
     def list_entries(
@@ -460,30 +481,41 @@ class PostgresProjectDB(BaseProjectDB):
         where = "e.topic_id = %s AND e.entry_type = %s AND e.status = %s"
         where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
         with self._tx() as cur:
-            cur.execute(f"SELECT count(*) FROM {SCHEMA}.project_entries e WHERE {where}", params)
+            cur.execute(
+                self._q(f"SELECT count(*) FROM {SCHEMA}.project_entries e WHERE {where}"), params
+            )
             total = cur.fetchone()[0]
             cur.execute(
-                f"""SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e WHERE {where}
-                    ORDER BY {DISPLAY_ORDER} LIMIT %s OFFSET %s""",
+                self._q(
+                    f"""SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e WHERE {where}
+                    ORDER BY {RECENT_ORDER} LIMIT %s OFFSET %s"""
+                ),
                 [*params, size, (page - 1) * size],
             )
-            items = entries_from_rows(cur, cur.fetchall(), with_children=True)
+            items = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=self.schema)
         return Page[AnyEntry](items=items, total=total, page=page, size=size)
 
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
         cur.execute(
-            f"""SELECT {_TOPIC_COLS} FROM {SCHEMA}.topics t
-                JOIN {SCHEMA}.domains d ON d.id = t.domain_id WHERE t.id = ANY(%s)""",
+            self._q(
+                f"""SELECT {_TOPIC_COLS} FROM {SCHEMA}.topics t
+                JOIN {SCHEMA}.domains d ON d.id = t.domain_id WHERE t.id = ANY(%s)"""
+            ),
             (list(topic_ids),),
         )
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
         if topics and with_entries:
             cur.execute(
-                f"""SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e
-                    WHERE e.topic_id = ANY(%s) AND e.status = %s ORDER BY {DISPLAY_ORDER}""",
+                self._q(
+                    f"""SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e
+                    WHERE e.topic_id = ANY(%s) AND e.status = %s ORDER BY {DISPLAY_ORDER}"""
+                ),
                 (list(topics), int(EntryStatus.ACTIVE)),
             )
-            attach_entries(topics, entries_from_rows(cur, cur.fetchall(), with_children=True))
+            attach_entries(
+                topics,
+                entries_from_rows(cur, cur.fetchall(), with_children=True, schema=self.schema),
+            )
         return topics
 
     def get_topics_detail(self, topic_ids: list[str], with_entries: bool = True) -> list[Topic]:
@@ -496,19 +528,21 @@ class PostgresProjectDB(BaseProjectDB):
     def get_entry(self, entry_id: str) -> AnyEntry | None:
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT COALESCE(parent_decision_id, id) FROM {SCHEMA}.project_entries
-                    WHERE id = %s""",
+                self._q(
+                    f"""SELECT COALESCE(parent_decision_id, id) FROM {SCHEMA}.project_entries
+                    WHERE id = %s"""
+                ),
                 (entry_id,),
             )
             row = cur.fetchone()
             if row is None:
                 return None
-            return load_entries_by_id(cur, [row[0]]).get(row[0])
+            return load_entries_by_id(cur, [row[0]], self.schema).get(row[0])
 
     # ---------- topic writes ----------
     def apply_changes(self, change_set: TopicChangeSet) -> list[TopicChangeResult]:
         with self._tx() as cur:
-            return write_change_set(cur, change_set)
+            return write_change_set(cur, change_set, schema=self.schema)
 
     def update_decision(
         self,
@@ -521,47 +555,53 @@ class PostgresProjectDB(BaseProjectDB):
             raise ValueError("expected_update_time must be timezone-aware")
         with self._tx() as cur:
             cur.execute(
-                f"""UPDATE {SCHEMA}.project_entries SET content = %s, embedding = %s::vector,
-                        version = version + 1, update_time = clock_timestamp()
+                self._q(
+                    f"""UPDATE {SCHEMA}.project_entries SET content = %s,
+                        embedding = %s::vector, version = version + 1,
+                        update_time = clock_timestamp()
                     WHERE id = %s AND entry_type = 'decision' AND status = %s
                       AND update_time = %s
-                    RETURNING topic_id""",
+                    RETURNING topic_id"""
+                ),
                 (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time),
             )
-            row = cur.fetchone()
-            if row is None:
+            if cur.fetchone() is None:
                 raise UpdateConflictError(
                     f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
                 )
             cur.execute(
-                f"DELETE FROM {SCHEMA}.project_entries WHERE parent_decision_id = %s "
-                "AND status = %s",
+                self._q(
+                    f"""DELETE FROM {SCHEMA}.project_entries
+                    WHERE parent_decision_id = %s AND status = %s"""
+                ),
                 (decision_id, int(EntryStatus.CONFLICT)),
             )
-            refresh_topic_ranks(cur, [row[0]])
-            return load_entries_by_id(cur, [decision_id])[decision_id]
+            return load_entries_by_id(cur, [decision_id], self.schema)[decision_id]
 
-    def delete_topics(self, topic_ids: list[str]) -> int:
+    def delete_topics(self, topic_ids: list[str]) -> None:
         if not topic_ids:
-            return 0
+            return
         with self._tx() as cur:
             # Entries cascade; episodes.topic_id is set NULL by its foreign key.
-            cur.execute(f"DELETE FROM {SCHEMA}.topics WHERE id = ANY(%s)", (list(topic_ids),))
-            return cur.rowcount
+            cur.execute(
+                self._q(f"DELETE FROM {SCHEMA}.topics WHERE id = ANY(%s)"), (list(topic_ids),)
+            )
 
     def clear_space(self, space_id: str) -> int:
         with self._tx() as cur:
             # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) on this space.
-            cur.execute(f"SELECT 1 FROM {SCHEMA}.spaces WHERE id = %s FOR UPDATE", (space_id,))
+            cur.execute(
+                self._q(f"SELECT 1 FROM {SCHEMA}.spaces WHERE id = %s FOR UPDATE"), (space_id,)
+            )
             if cur.fetchone() is None:
                 raise SpaceNotFoundError(f"Space not found: {space_id}")
             # clock_timestamp(), not now(): stamp the moment the clear takes effect, after
             # waiting for in-flight write-backs, so tasks accepted meanwhile are rejected.
             cur.execute(
-                f"UPDATE {SCHEMA}.spaces SET clear_time = clock_timestamp() WHERE id = %s",
+                self._q(f"UPDATE {SCHEMA}.spaces SET clear_time = clock_timestamp() WHERE id = %s"),
                 (space_id,),
             )
-            cur.execute(f"DELETE FROM {SCHEMA}.topics WHERE space_id = %s", (space_id,))
+            cur.execute(self._q(f"DELETE FROM {SCHEMA}.topics WHERE space_id = %s"), (space_id,))
             return cur.rowcount
 
     # ---------- search ----------
@@ -593,10 +633,12 @@ class PostgresProjectDB(BaseProjectDB):
         where, params = self._recall_filter(space_ids, domains, filters)
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT {_TOPIC_COLS}, t.embedding <=> %s::vector AS distance
+                self._q(
+                    f"""SELECT {_TOPIC_COLS}, t.embedding <=> %s::vector AS distance
                     FROM {SCHEMA}.topics t JOIN {SCHEMA}.domains d ON d.id = t.domain_id
                     WHERE {where} AND t.embedding IS NOT NULL
-                    ORDER BY distance, t.id COLLATE "C" LIMIT %s""",
+                    ORDER BY distance, t.id COLLATE "C" LIMIT %s"""
+                ),
                 [query_vec, *params, top_k],
             )
             return [
@@ -618,11 +660,13 @@ class PostgresProjectDB(BaseProjectDB):
         where, params = self._recall_filter(space_ids, domains, filters)
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT {_TOPIC_COLS}, ts_rank(t.search_tsv, q.value) AS rank
+                self._q(
+                    f"""SELECT {_TOPIC_COLS}, ts_rank(t.search_tsv, q.value) AS rank
                     FROM {SCHEMA}.topics t JOIN {SCHEMA}.domains d ON d.id = t.domain_id
                     CROSS JOIN (SELECT {self._ANY_TERM_QUERY}) AS q(value)
                     WHERE {where} AND t.search_tsv @@ q.value
-                    ORDER BY rank DESC, t.id COLLATE "C" LIMIT %s""",
+                    ORDER BY rank DESC, t.id COLLATE "C" LIMIT %s"""
+                ),
                 [text, *params, top_k],
             )
             return [
@@ -647,13 +691,16 @@ class PostgresProjectDB(BaseProjectDB):
         limit = max(_ENTRY_CANDIDATES_MIN, top_k * per_topic * 4)
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT COALESCE(e.parent_decision_id, e.id), e.topic_id, {score_sql} AS score
+                self._q(
+                    f"""SELECT COALESCE(e.parent_decision_id, e.id), e.topic_id,
+                        {score_sql} AS score
                     FROM {SCHEMA}.project_entries e
                     JOIN {SCHEMA}.topics t ON t.id = e.topic_id
                     JOIN {SCHEMA}.domains d ON d.id = t.domain_id
                     WHERE {where} AND {match_sql}
                       AND (e.entry_type = 'decision' OR e.status = %s)
-                    ORDER BY score DESC, e.id COLLATE "C" LIMIT %s""",
+                    ORDER BY score DESC, e.id COLLATE "C" LIMIT %s"""
+                ),
                 [*score_params, *params, *match_params, int(EntryStatus.ACTIVE), limit],
             )
             best: dict[str, tuple[str, float]] = {}
@@ -669,8 +716,72 @@ class PostgresProjectDB(BaseProjectDB):
                 for _, items in ranked[:top_k]
                 for entry_id, score in sorted(items, key=lambda x: (-x[1], x[0]))[:per_topic]
             ]
-            entries = load_entries_by_id(cur, [entry_id for entry_id, _ in chosen])
+            entries = load_entries_by_id(cur, [entry_id for entry_id, _ in chosen], self.schema)
         return [EntryHit(entry=entries[i], score=s) for i, s in chosen if i in entries]
+
+    def _search_entries_in_topics(
+        self,
+        semantic: bool,
+        query: Any,
+        topic_ids: list[str],
+        space_ids: list[str],
+        domains: list[str] | None,
+        filters: list[TopicFilter] | None,
+        per_topic: int,
+    ) -> list[EntryHit]:
+        """The entry stage of retrieval (RetrievalStore._topics with per_topic): ACTIVE
+        entries and decision child rows of the given topics, a child folded into its
+        decision, the best measure per (topic, entry), at most per_topic entries per topic.
+        Rows, measures and order are those of that query; scores are ts_rank_cd, or
+        1 - cosine distance for vectors."""
+        if semantic:  # the distance itself keeps the ordering indexable, as in the store
+            measure, order = "x.embedding <=> %(vector)s::vector", "ASC"
+            condition, terms = "x.embedding IS NOT NULL", ""
+        else:
+            measure, condition, order = "ts_rank_cd(x.search_tsv, q)", "x.search_tsv @@ q", "DESC"
+            terms = (
+                " CROSS JOIN (SELECT replace(plainto_tsquery(%(config)s::regconfig, %(query)s)"
+                "::text, ' & ', ' | ')::tsquery AS q) query_terms"
+            )
+        scope, scope_params = self._recall_filter(space_ids, domains, filters)
+        names = [f"scope{i}" for i in range(len(scope_params))]
+        scope = scope.replace("%s", "%({})s").format(*names)
+        params = {
+            **dict(zip(names, scope_params, strict=True)),
+            "ids": list(topic_ids),
+            "k": per_topic,
+            "query": None if semantic else query,
+            "vector": query if semantic else None,
+            "config": f"{self.schema}.zh",
+        }
+        matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, t.space_id,
+                t.id AS topic_id, {measure} AS measure
+            FROM {SCHEMA}.topics t JOIN {SCHEMA}.spaces s ON s.id = t.space_id
+            JOIN {SCHEMA}.domains d ON d.id = t.domain_id
+            JOIN {SCHEMA}.project_entries x ON x.topic_id = t.id{terms}
+            WHERE t.id = ANY(%(ids)s) AND (x.status = 0 OR x.parent_decision_id IS NOT NULL)
+              AND {scope} AND {condition}"""
+        best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
+            ORDER BY topic_id, id, measure {order}"""
+        with self._tx() as cur:
+            cur.execute(
+                self._q(
+                    f"""SELECT topic_id, id, measure FROM (
+                        SELECT scored.*, row_number() OVER (
+                            PARTITION BY topic_id ORDER BY measure {order}, id) AS position
+                        FROM ({best}) scored) ranked
+                    WHERE position <= %(k)s
+                    ORDER BY measure {order}, id, space_id"""
+                ),
+                params,
+            )
+            rows = cur.fetchall()
+            entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
+        return [
+            EntryHit(entry=entries[entry_id], score=1 - measure if semantic else measure)
+            for _, entry_id, measure in rows
+            if entry_id in entries
+        ]
 
     def search_entries_by_embedding(
         self,
@@ -680,8 +791,17 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
     ) -> list[EntryHit]:
-        if not space_ids or top_k <= 0 or per_topic <= 0:
+        if not space_ids or per_topic <= 0:
+            return []
+        if topic_ids is not None:
+            if not topic_ids:
+                return []
+            return self._search_entries_in_topics(
+                True, query_vec, topic_ids, space_ids, domains, filters, per_topic
+            )
+        if top_k <= 0:
             return []
         return self._search_entries(
             "1 - (e.embedding <=> %s::vector)",
@@ -703,9 +823,18 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
     ) -> list[EntryHit]:
         text = query_text.strip()
-        if not space_ids or not text or top_k <= 0 or per_topic <= 0:
+        if not space_ids or not text or per_topic <= 0:
+            return []
+        if topic_ids is not None:
+            if not topic_ids:
+                return []
+            return self._search_entries_in_topics(
+                False, query_text, topic_ids, space_ids, domains, filters, per_topic
+            )
+        if top_k <= 0:
             return []
         query = self._ANY_TERM_QUERY
         return self._search_entries(
