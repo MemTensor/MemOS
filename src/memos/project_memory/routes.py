@@ -1,4 +1,4 @@
-"""项目记忆新增的接口（PRD「接口」一章里关系为「新增」的 9 个）。
+"""项目记忆新增的 Space 与领域接口（PRD「接口」一章里关系为「新增」的 8 个）。
 
 路径沿用 `/product` 的下划线写法，工程封装层（openmem v1）做 `create/space` → `/product/create_space` 的映射：
 
@@ -6,17 +6,15 @@
 | --- | --- |
 | create/space、update/space、get/space、delete/space | /product/create_space、update_space、get_space、delete_space |
 | create/domains、update/domains、delete/domains、list/domains | /product/create_domains、update_domains、delete_domains、list_domains |
-| get/message（会话原文，项目记忆存的那一份） | /product/get_message |
-| （PRD 没有）会话结束，关掉还开着的段并整理 | /product/flush_project_memory |
 
-`flush_project_memory` 不在 PRD 里：段由模型逐轮判关，会话最后一段没有「下一轮」来触发，
-接入方在会话结束时调它；不调的话要等同 Space 下一次写入时按空闲超时关。是否进 PRD 待产品定。
+`PROJECT_MEMORY_ENABLE_FLUSH=true` 时另有 `/product/flush_project_memory`（不在 PRD 里，仅供开发与评测）：
+关掉还开着的 Episode、等在途阶段处理完并强制整理。
 
 领域用 `domain_id` 标识：create_domains、list_domains（以及 Space 对象）返回每个领域的 `domain_id`，
 update_domains、delete_domains 按它定位，改名不改变它。create_domains 只返回这次新登记的领域（按请求里的
 顺序）；update_space、delete_space、update_domains、delete_domains 成功时 data 为空。
 
-错误：参数 / 配置错误（领域未登记、未配置领域、改名冲突、仍被引用）→ 400。Space 不存在：get_space、
+错误：参数 / 配置错误（领域未登记、改名冲突、仍被引用）→ 400。Space 不存在：get_space、
 create_domains → 404；update_space、delete_space、delete_domains 什么也不做，list_domains 返回空清单，
 update_domains 报领域未登记（400）。
 """
@@ -76,16 +74,6 @@ class DeleteDomainsRequest(BaseModel):
     domain_ids: list[str] = Field(..., description="待删除的领域 ID；已不存在的忽略")
 
 
-class FlushRequest(BaseModel):
-    space_id: str
-    conversation_id: str | None = Field(None, description="只关这个会话的段；不传关整个 Space 的")
-    task_id: str | None = Field(
-        None,
-        description="把这个会话最后一次 add 的任务号带上，"
-        "整理出的主题会记到它上面，get/status 才看得到",
-    )
-
-
 class EpisodeFlushRequest(BaseModel):
     space_id: str
     conversation_id: str | None = Field(None, description="只关这个会话的段；不传关整个 Space 的")
@@ -98,7 +86,7 @@ def _ok(data: Any, message: str = "ok") -> dict[str, Any]:
     return {"code": 200, "message": message, "data": data}
 
 
-def create_router(plugin, *, legacy_flush: bool = False) -> APIRouter:
+def create_router(plugin) -> APIRouter:
     router = APIRouter(prefix="/product", tags=["Project Memory"])
 
     def svc():
@@ -163,29 +151,7 @@ def create_router(plugin, *, legacy_flush: bool = False) -> APIRouter:
     def list_domains(req: SpaceIdRequest):
         return _ok({"domains": guarded(svc().list_domains, req.space_id)})
 
-    if legacy_flush:
-
-        @router.post(
-            "/flush_project_memory", summary="Session end: close open episodes and organize"
-        )
-        def flush(req: FlushRequest):
-            out = guarded(svc().flush, req.space_id, req.conversation_id, req.task_id)
-            return _ok(
-                {
-                    "space_id": req.space_id,
-                    "memory_ids": out.topic_ids,
-                    "failed_episodes": out.failed_episodes,
-                    "decision_ops": out.decision_ops,
-                    "experience_ops": out.experience_ops,
-                    **(
-                        {"trace": out.trace}
-                        if os.getenv("PROJECT_MEMORY_DEBUG_TRACE", "false").lower() == "true"
-                        else {}
-                    ),
-                }
-            )
-
-    elif os.getenv("PROJECT_MEMORY_ENABLE_FLUSH", "false").lower() == "true":
+    if os.getenv("PROJECT_MEMORY_ENABLE_FLUSH", "false").lower() == "true":
         # Development and evaluation only: closes every open Episode and forces LLM Formation.
 
         @router.post(

@@ -1,7 +1,7 @@
 """Golden outputs of the project memory HTTP interfaces on real PostgreSQL.
 
 `capture()` builds one FastAPI app with both project paths wired as in production (the plugin
-routes over `ProjectMemoryService(RelationalProjectView(PostgresAddStore), project_db=
+routes over `ProjectMemoryService(RelationalProjectView(PostgresAddStore),
 PostgresProjectDB)` on the same schema, and
 `server_router` with `app.state.project_retrieval` over the same store), seeds one random
 schema with fixed rows, runs an ordered battery of requests and returns every response.
@@ -1408,7 +1408,6 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
     from memos.plugins.result_kinds import register_result_kind
     from memos.project_memory.add_store import PostgresAddStore
     from memos.project_memory.add_view import RelationalProjectView
-    from memos.project_memory.judge import ModelHub
     from memos.project_memory.plugin import PROJECT_RESULT_KIND, _tagged
     from memos.project_memory.retrieval import ProjectRetrieval
     from memos.project_memory.routes import create_router
@@ -1424,9 +1423,7 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
             seed(cursor)
         server_router = _server_router()
         project_db = project_db_on(dsn, schema)
-        service = ProjectMemoryService(
-            RelationalProjectView(store), ModelHub(llm=None), project_db=project_db
-        )
+        service = ProjectMemoryService(RelationalProjectView(store), project_db)
         retrieval = ProjectRetrieval(RetrievalStore(store.pool, schema), query_vector)
         gateway = {
             AUTH_HEADERS["alpha"]: ProjectAccess(
