@@ -271,7 +271,7 @@ class Page(BaseModel, Generic[T]):
     items: list[T]
     total: int
     page: int
-    size: int
+    size: int | None  # None: no page limit
 
 
 # ---------- Add: raw messages and Episodes (messages, episodes tables) ----------
