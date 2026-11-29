@@ -674,7 +674,7 @@ def test_extraction_indexes_turn_members_and_episode_summary(store):
     task = work.pop()
     runtime.handle([task])
     runtime.handle([task])
-    reader = RetrievalStore(store.pool, store.schema_name)
+    reader = RetrievalStore(store.pool, store.schema_name)  # search only: no project_db needed
     scope = Scope("project", ("test",))
     vector = Vector(model="fixture", values=[1, 0, 0])
     hits, partial = reader.recall(scope, "trajectory", "unmatched", vector, None, 9)
