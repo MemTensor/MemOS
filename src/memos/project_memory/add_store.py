@@ -54,6 +54,7 @@ PERSISTENT_KEYS = (
     "receipt",
     "staged",
     "last_error",
+    "attached_plan",
     "warnings",
 )
 # organize_result reduced to its persistent keys; bind list(PERSISTENT_KEYS) as the parameter.
@@ -118,6 +119,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "anchor_keys": extraction.get("anchor_keys") or [],
         "draft_notes": extraction.get("draft_notes") or [],
         "boundary": kept.get("boundary"),
+        "attached_plan": kept.get("attached_plan"),
         "commit_key": receipt.get("commit_key"),
         "result": {**receipt, "topic_ids": list(row["topic_ids"] or [])},
         "created_topic_ids": receipt.get("created_topic_ids") or [],
