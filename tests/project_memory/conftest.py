@@ -1,16 +1,10 @@
-"""项目记忆用例的公共清理：删掉 Postgres 用例建的临时 schema。"""
+"""项目记忆用例的公共夹具。"""
 
 import os
 
 import pytest
 
-from tests.project_memory.helpers import drop_test_dbs, project_db_on
-
-
-@pytest.fixture(autouse=True)
-def _drop_postgres_schemas():
-    yield
-    drop_test_dbs()
+from tests.project_memory.helpers import project_db_on
 
 
 @pytest.fixture
