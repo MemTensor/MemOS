@@ -169,6 +169,12 @@ def _write_topics(
         )
         committed = {row["id"]: row for row in rows}
     creates = [edit for edit in edits if edit["expected_version"] is None]
+    attached = bool(changeset.get("attachment"))
+    # An in-flight legacy merge can target a Topic whose next overview is already
+    # owned by the background worker. Only the worker may publish that Topic's text.
+    background_topics = {
+        tid for tid, row in committed.items() if attached or row["extra"].get("metadata_generation")
+    }
     change_set = TopicChangeSet(
         space_id=space,
         accept_time=aware_time(accept_time),
@@ -181,7 +187,7 @@ def _write_topics(
             for edit in creates
         ],
         updates=[
-            _update(cursor, committed, edit, attached=bool(changeset.get("attachment")))
+            _update(cursor, committed, edit, attached=edit["topic"]["id"] in background_topics)
             for edit in updates
         ],
     )
@@ -204,7 +210,7 @@ def _write_topics(
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
             marks["deliverable"] = edit["topic"].get("deliverable")
-        if changeset.get("attachment"):
+        if edit["topic"]["id"] in background_topics:
             # A metadata worker can finish before or after this transaction. Its pending
             # generation is independent; remove only the Episodes now represented by Entries.
             base = committed[edit["topic"]["id"]]
@@ -213,6 +219,14 @@ def _write_topics(
                 eid for eid in (base["extra"].get("metadata_context") or []) if eid not in merged
             ]
             marks["embedding_model_id"] = _entry_vector_model(cursor, edit, base)
+            if not attached:
+                # This old job never registered its drafts in Stage 3.
+                marks["metadata_generation"] = base["extra"]["metadata_generation"] + 1
+                marks["metadata_pending"] = list(
+                    dict.fromkeys(
+                        [*base["extra"].get("metadata_pending", []), *edit["episode_ids"]]
+                    )
+                )
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return ids, created if created is not None else [ids[edit["topic"]["id"]] for edit in creates]
