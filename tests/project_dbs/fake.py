@@ -10,9 +10,8 @@ import uuid
 
 from datetime import datetime, timedelta, timezone
 
-from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB
+from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB, check_domain_updates
 from memos.project_dbs.exceptions import (
-    DomainAlreadyExistsError,
     DomainInUseError,
     DomainLimitExceededError,
     DomainNotFoundError,
@@ -60,7 +59,8 @@ class FakeProjectDB(BaseProjectDB):
     def __init__(self):
         self._lock = threading.RLock()
         self._spaces: dict[str, Space] = {}
-        self._domains: dict[str, list[Domain]] = {}  # space_id -> domains in registration order
+        # space_id -> domains in list order: registration batches, by name within a batch
+        self._domains: dict[str, list[Domain]] = {}
         self._topics: dict[str, dict] = {}  # topic_id -> topics row
         self._rows: dict[str, dict] = {}  # entry id -> project_entries row
 
@@ -71,16 +71,17 @@ class FakeProjectDB(BaseProjectDB):
         return self._spaces[space_id]
 
     def _add_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
-        merged = list(self._domains[space_id])
+        added: list[Domain] = []
         for item in domains:
-            if all(d.domain != item.domain for d in merged):
+            if all(d.domain != item.domain for d in [*self._domains[space_id], *added]):
                 new = Domain(
                     id=str(uuid.uuid4()),
                     space_id=space_id,
                     domain=item.domain,
                     description=item.description,
                 )
-                merged.append(new)
+                added.append(new)
+        merged = self._domains[space_id] + sorted(added, key=lambda d: d.domain)
         if len(merged) > MAX_DOMAINS_PER_SPACE:
             raise DomainLimitExceededError(
                 f"Space {space_id} would exceed {MAX_DOMAINS_PER_SPACE} domains"
@@ -127,8 +128,6 @@ class FakeProjectDB(BaseProjectDB):
             return [self._spaces[s].model_copy() for s in ordered]
 
     def update_space(self, space_id, space_name=None, instructions=None) -> Space:
-        if space_name is None and instructions is None:
-            raise ValueError("update_space needs space_name or instructions")
         with self._lock:
             space = self._require_space(space_id)
             if space_name is not None:
@@ -138,52 +137,57 @@ class FakeProjectDB(BaseProjectDB):
             space.update_time = _now()
             return space.model_copy()
 
-    def delete_space(self, space_id) -> None:
+    def delete_space(self, space_id) -> bool:
         with self._lock:
-            self._spaces.pop(space_id, None)
+            deleted = self._spaces.pop(space_id, None) is not None
             self._domains.pop(space_id, None)
             self._drop_topics([k for k, v in self._topics.items() if v["space_id"] == space_id])
+            return deleted
 
     # ---------- domains ----------
+    def _touch(self, space_id: str) -> None:
+        """What the space row lock and update_time bump of a domain write do in PostgreSQL;
+        called once the batch is accepted (a rejected batch changes nothing)."""
+        self._spaces[space_id].update_time = _now()
+
     def create_domains(self, space_id, domains) -> list[Domain]:
         with self._lock:
             self._require_space(space_id)
             before = {d.id for d in self._domains[space_id]}
             self._domains[space_id] = self._add_domains(space_id, domains)
+            self._touch(space_id)
             return [d.model_copy() for d in self._domains[space_id] if d.id not in before]
 
     def update_domains(self, space_id, updates: list[DomainUpdate]) -> list[Domain]:
         with self._lock:
-            working = [d.model_copy() for d in self._domains.get(space_id, [])]
+            self._require_space(space_id)
+            domains = self._domains[space_id]
+            check_domain_updates({d.id: d.domain for d in domains}, updates)
+            by_id = {d.id: d for d in domains}
             updated: dict[str, Domain] = {}
             for item in updates:
-                current = next((d for d in working if d.id == item.domain_id), None)
-                if current is None:
-                    raise DomainNotFoundError(
-                        f"Domain not found in space {space_id}: {item.domain_id}"
-                    )
+                current = by_id[item.domain_id]
                 if item.new_domain is not None:
-                    if any(d.domain == item.new_domain and d is not current for d in working):
-                        raise DomainAlreadyExistsError(
-                            f"Domain already exists in space {space_id}: {item.new_domain}"
-                        )
                     current.domain = item.new_domain
                 if item.description is not None:
                     current.description = item.description
                 updated[current.id] = current
-            if space_id in self._domains:
-                self._domains[space_id] = working
+            self._touch(space_id)
             return [d.model_copy() for d in updated.values()]
 
     def delete_domains(self, space_id, domain_ids) -> list[Domain]:
         with self._lock:
-            domains = self._domains.get(space_id, [])
+            self._require_space(space_id)
+            domains = self._domains[space_id]
             deleted = [d for d in domains if d.id in domain_ids]
             used = {t["domain_id"] for t in self._topics.values() if t["space_id"] == space_id}
-            if any(d.id in used for d in deleted):
-                raise DomainInUseError(f"Domain still referenced by topics in space {space_id}")
-            if space_id in self._domains:
-                self._domains[space_id] = [d for d in domains if d not in deleted]
+            busy = [d.domain for d in deleted if d.id in used]
+            if busy:
+                raise DomainInUseError(
+                    f"Domains still referenced by topics in space {space_id}: {busy}", busy
+                )
+            self._domains[space_id] = [d for d in domains if d not in deleted]
+            self._touch(space_id)
             return [d.model_copy() for d in deleted]
 
     def list_domains(self, space_id) -> list[Domain]:
