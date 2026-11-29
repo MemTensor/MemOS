@@ -328,3 +328,21 @@ def test_upgrade_installs_the_event_table_on_an_existing_schema(store):
             assert cur.fetchone()["present"]
     finally:
         upgraded.close()
+
+
+def test_late_metadata_cost_counts_without_extending_entry_latency():
+    timeline = episode_timeline(
+        {"id": "e", "closed_at": T0},
+        [
+            _event("claimed", 0, label="merge", token="m"),
+            _event("stage_done", 1, token="m", run_ms=1000, usage=[_row(calls=1, total_tokens=7)]),
+            _event("finished", 1, outcome="committed"),
+            _event("metadata_done", 4, run_ms=3000, usage=[_row(calls=1, total_tokens=20)]),
+        ],
+    )
+
+    assert timeline["usage"][0]["total_tokens"] == 27
+    assert timeline["usage"][0]["calls"] == 2
+    assert timeline["metadata_run_ms"] == 3000
+    assert timeline["processing_ms"] == timeline["run_ms"] == 1000
+    assert timeline["unfinished_stages"] == 0

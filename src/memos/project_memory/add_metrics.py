@@ -49,7 +49,7 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
     finished = None
     finished_estimated = False
     outcome = episode.get("outcome")
-    queue_ms = run_ms = retry_wait_ms = 0
+    queue_ms = run_ms = retry_wait_ms = metadata_run_ms = 0
     publishes = claims = retries = 0
     published_at = waiting_since = None
     stages: list[dict[str, Any]] = []
@@ -106,6 +106,10 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             if detail.get("next_stage") == "retry_wait" and detail.get("applied"):
                 retries += 1
                 waiting_since = at
+        elif kind == "metadata_done":
+            # Background work can finish on either side of the Entry commit.
+            usage.append(detail.get("usage") or [])
+            metadata_run_ms += int(detail.get("run_ms") or 0)
         elif kind == "finished":
             finished = at
             outcome = detail.get("outcome") or outcome
@@ -129,6 +133,7 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         "processing_ms": processing,
         "queue_ms": queue_ms,
         "run_ms": run_ms,
+        "metadata_run_ms": metadata_run_ms,
         "retry_wait_ms": retry_wait_ms,
         "other_ms": max(0, processing - queue_ms - run_ms - retry_wait_ms)
         if processing is not None
@@ -230,8 +235,10 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
                   (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
                   (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
                       AS accepted_at,
-                  j.organize_result ? 'extraction' AS extracted
+                  j.organize_result ? 'extraction' AS extracted,
+                  COALESCE(t.extra->'metadata_pending' ? e.id, false) AS metadata_pending
            FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+           LEFT JOIN topics t ON t.id = e.topic_id AND t.space_id = e.space_id
            WHERE j.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
              AND j.organize_result->'task_owners'->%s->>'user_id' = %s
            ORDER BY e.create_time, j.episode_id""",
@@ -292,6 +299,7 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
         task_usage.append(attribute(timeline["usage"], episode_weights).get(task_id, []))
         complete = complete and bool(
             timeline["_finished"]
+            and not episode["metadata_pending"]
             and not timeline["unfinished_stages"]
             and not any(
                 row["calls_without_usage"] or row["failed_calls"] for row in timeline["usage"]
