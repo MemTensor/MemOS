@@ -504,7 +504,8 @@ def test_update_decision_replaces_content_and_clears_conflicts(db, space):
         ],
     )
     (old,) = detail(db, topic_id).decisions
-    new = db.update_decision(old.id, old.update_time, "采用方案D", embedding=[0.2] * DIM)
+    assert db.update_decision(old.id, old.update_time, "采用方案D", embedding=[0.2] * DIM) is None
+    new = db.get_entry(old.id)
     assert (new.id, new.content, new.conflicts, new.version) == (old.id, "采用方案D", [], 2)
     assert new.history == old.history and new.update_time > old.update_time
     assert db.get_entry(old.conflicts[0].id) is None

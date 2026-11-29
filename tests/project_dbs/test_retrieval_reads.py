@@ -9,7 +9,7 @@ import uuid
 
 import pytest
 
-from memos.project_dbs.exceptions import AmbiguousConversationError, SpaceNotFoundError
+from memos.project_dbs.exceptions import AmbiguousConversationError
 from tests.project_dbs.conftest import DIM
 
 
@@ -402,7 +402,9 @@ def _store_messages(pg_db, spaces, domains, conversation, limit):
     try:
         return RetrievalStore(pg_db.pool).messages(scope, conversation, limit)
     except MissingSpaceError:
-        return SpaceNotFoundError
+        # The store checked the spaces; storage leaves that to its caller.
+        existing = [s for s in spaces if s != "missing"]
+        return _store_messages(pg_db, existing, domains, conversation, limit)
     except AmbiguousMemoryError:
         return AmbiguousConversationError
 
@@ -431,6 +433,10 @@ def test_conversation_messages_match_the_store(pg_db, world):
                 assert _projected(got) == expected, (spaces, domains, conversation, limit)
 
 
+def page_all(pg_db, space):
+    return pg_db.list_conversation_messages("c1", [space], None)
+
+
 def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     a, b = world["a"], world["b"]
     page = pg_db.list_conversation_messages("c1", [a], 2)
@@ -439,8 +445,8 @@ def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     assert [m.message_id for m in shown] == ["m2", "m3", "m5"]  # system m4 hidden
     with pytest.raises(AmbiguousConversationError):  # c1 exists in both projects
         pg_db.list_conversation_messages("c1", None, None)
-    with pytest.raises(SpaceNotFoundError):
-        pg_db.list_conversation_messages("c1", [a, "missing"], None)
+    # a missing space adds nothing; existence is the caller's check
+    assert pg_db.list_conversation_messages("c1", [a, "missing"], None) == page_all(pg_db, a)
     assert pg_db.list_conversation_messages("c1", [], None) == []
 
 
