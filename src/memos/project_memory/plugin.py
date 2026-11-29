@@ -156,6 +156,12 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             )
         from .add_view import RelationalProjectView
 
+        project_db = shared.get("project_db")
+        if project_db is None:
+            raise RuntimeError(
+                "Project memory on PostgreSQL requires the shared project_db "
+                "(plugin context shared['project_db'])"
+            )
         redis = shared.get("redis_client")
         scheduler = shared.get("mem_scheduler")
         disabled = set(getattr(scheduler, "disabled_handlers", None) or ())
@@ -165,11 +171,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             raise RuntimeError("Project memory Add requires all four configured scheduler stages")
         postgres = shared.get("project_add_store")
         if postgres is None:
-            config = pm_config.postgres_config()
-            project_db = shared.get("project_db")
-            postgres = PostgresAddStore(
-                config, pool=project_db.pool if project_db is not None else None
-            )
+            postgres = PostgresAddStore(pm_config.postgres_config(), pool=project_db.pool)
         try:
             archive = None
             if archive_path := os.getenv("PROJECT_MEMORY_LEGACY_ARCHIVE"):
@@ -193,9 +195,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             )
             self._runtime.start()
             shared["project_add_store"] = postgres
-            return ProjectMemoryService(
-                view, hub, lock=self._lock, project_db=shared.get("project_db")
-            )
+            return ProjectMemoryService(view, hub, lock=self._lock, project_db=project_db)
         except Exception:
             postgres.close()
             raise
