@@ -21,7 +21,7 @@ from memos.configs.project_db import PostgresProjectDBConfig
 from memos.dependency import require_python_package
 from memos.log import get_logger
 from memos.project_dbs import postgres_evidence as evidence
-from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB
+from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB, check_domain_updates
 from memos.project_dbs.exceptions import (
     DomainAlreadyExistsError,
     DomainInUseError,
@@ -255,12 +255,14 @@ class PostgresProjectDB(BaseProjectDB):
     def _domain(row: tuple) -> Domain:
         return Domain(id=row[0], space_id=row[1], domain=row[2], description=row[3])
 
-    def _lock_space(self, cur: Any, space_id: str) -> None:
-        """Lock the space row so concurrent create_domains batches run one at a time and
-        cannot overshoot the domain cap. FOR NO KEY UPDATE does not block topic inserts."""
-        cur.execute(
-            self._q(f"SELECT 1 FROM {SCHEMA}.spaces WHERE id = %s FOR NO KEY UPDATE"), (space_id,)
-        )
+    # Domain writes bump the space's update_time in the statement that locks its row. The
+    # UPDATE takes FOR NO KEY UPDATE: concurrent domain batches run one at a time (the cap
+    # cannot be overshot) while topic inserts (FOR KEY SHARE through the foreign key) go on.
+    _TOUCH_SPACE = f"UPDATE {SCHEMA}.spaces SET update_time = now() WHERE id = %s RETURNING id"
+
+    def _touch_space(self, cur: Any, space_id: str) -> None:
+        """Lock the space row and bump its update_time; SpaceNotFoundError if missing."""
+        cur.execute(self._q(self._TOUCH_SPACE), (space_id,))
         if cur.fetchone() is None:
             raise SpaceNotFoundError(f"Space not found: {space_id}")
 
@@ -342,19 +344,17 @@ class PostgresProjectDB(BaseProjectDB):
     def update_space(
         self, space_id: str, space_name: str | None = None, instructions: str | None = None
     ) -> Space:
-        sets, params = [], []
+        sets, params = ["update_time = now()"], []
         if space_name is not None:
             sets.append("space_name = %s")
             params.append(space_name)
         if instructions is not None:
             sets.append("instructions = %s")
             params.append(instructions or None)
-        if not sets:
-            raise ValueError("update_space needs space_name or instructions")
         with self._tx() as cur:
             cur.execute(
                 self._q(
-                    f"""UPDATE {SCHEMA}.spaces SET {", ".join(sets)}, update_time = now()
+                    f"""UPDATE {SCHEMA}.spaces SET {", ".join(sets)}
                     WHERE id = %s RETURNING {self._SPACE_COLS}"""
                 ),
                 [*params, space_id],
@@ -364,63 +364,107 @@ class PostgresProjectDB(BaseProjectDB):
             raise SpaceNotFoundError(f"Space not found: {space_id}")
         return self._space(row)
 
-    def delete_space(self, space_id: str) -> None:
+    def delete_space(self, space_id: str) -> bool:
         # Domains, topics, entries and Episodes go with it through ON DELETE CASCADE.
         with self._tx() as cur:
             cur.execute(self._q(f"DELETE FROM {SCHEMA}.spaces WHERE id = %s"), (space_id,))
+            return cur.rowcount > 0
 
     # ---------- domains ----------
     def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
         with self._tx() as cur:
-            self._lock_space(cur, space_id)
+            self._touch_space(cur, space_id)
             return self._insert_domains(cur, space_id, domains)
 
     def update_domains(self, space_id: str, updates: list[DomainUpdate]) -> list[Domain]:
         from psycopg2 import errors
+        from psycopg2.extras import execute_values
 
-        updated: dict[str, Domain] = {}
         with self._tx() as cur:
+            # One statement locks the space (and bumps it) and reads its current domains.
+            cur.execute(
+                self._q(
+                    f"""WITH s AS ({self._TOUCH_SPACE})
+                    SELECT d.id, d.domain FROM s LEFT JOIN {SCHEMA}.domains d ON d.space_id = s.id"""
+                ),
+                (space_id,),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                raise SpaceNotFoundError(f"Space not found: {space_id}")
+            check_domain_updates({r[0]: r[1] for r in rows if r[0] is not None}, updates)
+            changes: dict[str, list] = {}  # domain_id -> [new_domain, description], in order
             for item in updates:
-                try:
-                    cur.execute(
-                        self._q(
-                            f"""UPDATE {SCHEMA}.domains
-                            SET domain = COALESCE(%s, domain),
-                                description = COALESCE(%s, description),
-                                update_time = now()
-                            WHERE space_id = %s AND id = %s
-                            RETURNING {self._DOMAIN_COLS}"""
-                        ),
-                        (item.new_domain, item.description, space_id, item.domain_id),
-                    )
-                except errors.UniqueViolation as e:
-                    raise DomainAlreadyExistsError(
-                        f"Domain already exists in space {space_id}: {item.new_domain}"
-                    ) from e
-                row = cur.fetchone()
-                if row is None:
-                    raise DomainNotFoundError(
-                        f"Domain not found in space {space_id}: {item.domain_id}"
-                    )
-                updated[row[0]] = self._domain(row)
-        return list(updated.values())
+                change = changes.setdefault(item.domain_id, [None, None])
+                change[0] = item.new_domain if item.new_domain is not None else change[0]
+                change[1] = item.description if item.description is not None else change[1]
+            if not changes:
+                return []
+            try:
+                # New names never equal a current name (checked above), so no row collides
+                # midway through the statement; the unique constraint stays as a backstop.
+                updated = execute_values(
+                    cur,
+                    self._q(
+                        f"""UPDATE {SCHEMA}.domains d
+                        SET domain = COALESCE(v.domain, d.domain),
+                            description = COALESCE(v.description, d.description),
+                            update_time = now()
+                        FROM (VALUES %s) AS v(id, space_id, domain, description)
+                        WHERE d.space_id = v.space_id AND d.id = v.id
+                        RETURNING d.id, d.space_id, d.domain, d.description"""
+                    ),
+                    [(i, space_id, new, description) for i, (new, description) in changes.items()],
+                    template="(%s, %s, %s::text, %s::text)",
+                    fetch=True,
+                )
+            except errors.UniqueViolation as e:
+                raise DomainAlreadyExistsError(f"Domain already exists in space {space_id}") from e
+        by_id = {row[0]: self._domain(row) for row in updated}
+        return [by_id[i] for i in changes]
 
     def delete_domains(self, space_id: str, domain_ids: list[str]) -> list[Domain]:
         from psycopg2 import errors
 
         try:
             with self._tx() as cur:
+                # One statement bumps the space and deletes; no row at all: no such space.
                 cur.execute(
                     self._q(
-                        f"""DELETE FROM {SCHEMA}.domains WHERE space_id = %s AND id = ANY(%s)
-                        RETURNING {self._DOMAIN_COLS}"""
+                        f"""WITH s AS ({self._TOUCH_SPACE}),
+                        gone AS (
+                            DELETE FROM {SCHEMA}.domains d USING s
+                            WHERE d.space_id = s.id AND d.id = ANY(%s)
+                            RETURNING d.id, d.space_id, d.domain, d.description)
+                        SELECT gone.* FROM s LEFT JOIN gone ON true"""
                     ),
                     (space_id, list(domain_ids)),
                 )
-                return [self._domain(row) for row in cur.fetchall()]
+                rows = cur.fetchall()
         except errors.ForeignKeyViolation as e:
             # topics.domain_id references domains: any referenced domain rejects the batch.
-            raise DomainInUseError(f"Domain still referenced by topics in space {space_id}") from e
+            names = self._domains_in_use(space_id, domain_ids)
+            raise DomainInUseError(
+                f"Domains still referenced by topics in space {space_id}: {names}", names
+            ) from e
+        if not rows:
+            raise SpaceNotFoundError(f"Space not found: {space_id}")
+        return [self._domain(row) for row in rows if row[0] is not None]
+
+    def _domains_in_use(self, space_id: str, domain_ids: list[str]) -> list[str]:
+        """Names of the given domains that a topic references, in list order."""
+        with self._tx() as cur:
+            cur.execute(
+                self._q(
+                    f"""SELECT d.domain FROM {SCHEMA}.domains d
+                    WHERE d.space_id = %s AND d.id = ANY(%s) AND EXISTS (
+                        SELECT 1 FROM {SCHEMA}.topics t
+                        WHERE t.space_id = d.space_id AND t.domain_id = d.id)
+                    ORDER BY d.create_time, d.domain"""
+                ),
+                (space_id, list(domain_ids)),
+            )
+            return [row[0] for row in cur.fetchall()]
 
     def list_domains(self, space_id: str) -> list[Domain]:
         with self._tx() as cur:
