@@ -64,13 +64,12 @@ from memos.project_dbs.postgres_rows import (
     TOPIC_ORDER,
     TOPIC_TIME_COLUMNS,
     attach_entries,
-    display_order,
     entries_from_rows,
     filters_sql,
     load_entries_by_id,
     topic_from_row,
 )
-from memos.project_dbs.postgres_writer import tuple_cursor, write_change_set
+from memos.project_dbs.postgres_writer import refresh_topic_ranks, tuple_cursor, write_change_set
 
 
 __all__ = [
@@ -357,7 +356,7 @@ class PostgresProjectDB(BaseProjectDB):
         space_name: str,
         instructions: str | None = None,
         domains: list[Domain] | None = None,
-    ) -> Space:
+    ) -> tuple[Space, list[Domain]]:
         space_id = str(uuid.uuid4())
         with self._tx() as cur:
             cur.execute(
@@ -367,10 +366,10 @@ class PostgresProjectDB(BaseProjectDB):
             )
             space = self._space(cur.fetchone())
             # The space is not visible to others yet, so the inserted rows are all its domains.
-            space.domains = self._insert_domains(cur, space_id, domains) if domains else []
-            if len(space.domains) > MAX_DOMAINS_PER_SPACE:
+            created = self._insert_domains(cur, space_id, domains) if domains else []
+            if len(created) > MAX_DOMAINS_PER_SPACE:
                 raise self._limit_exceeded(space_id)  # rolls the space back too
-        return space
+        return space, created
 
     def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
         ordered = list(dict.fromkeys(space_ids))
@@ -576,7 +575,7 @@ class PostgresProjectDB(BaseProjectDB):
         if topics and with_entries:
             cur.execute(
                 f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
-                    WHERE e.topic_id = ANY(%s) AND e.status = %s ORDER BY {display_order(self.schema)}""",
+                    WHERE e.topic_id = ANY(%s) AND e.status = %s ORDER BY e.chat_time, e.id""",
                 (list(topics), int(EntryStatus.ACTIVE)),
             )
             attach_entries(
@@ -598,8 +597,10 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(
                 f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
                     WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
-                                  FROM {self.schema}.project_entries c WHERE c.id = %s)""",
-                (entry_id,),
+                                  FROM {self.schema}.project_entries c
+                                  WHERE c.id = %s
+                                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))""",
+                (entry_id, int(EntryStatus.ACTIVE)),
             )
             rows = cur.fetchall()
             if not rows:
@@ -630,18 +631,20 @@ class PostgresProjectDB(BaseProjectDB):
                             update_time = clock_timestamp()
                         WHERE id = %s AND entry_type = 'decision' AND status = %s
                           AND update_time = %s
-                        RETURNING id),
+                        RETURNING id, topic_id),
                     conflicts AS (
                         DELETE FROM {self.schema}.project_entries c USING updated
                         WHERE c.parent_decision_id = updated.id AND c.status = %s)
-                    SELECT count(*) FROM updated""",
+                    SELECT topic_id FROM updated""",
                 (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time,
                  int(EntryStatus.CONFLICT)),
             )  # fmt: skip
-            if cur.fetchone()[0] == 0:
+            row = cur.fetchone()
+            if row is None:
                 raise UpdateConflictError(
                     f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
                 )
+            refresh_topic_ranks(cur, [row[0]], self.schema)  # its open conflicts are gone
 
     def delete_topics(self, topic_ids: list[str]) -> None:
         if not topic_ids:
@@ -789,7 +792,7 @@ class PostgresProjectDB(BaseProjectDB):
                     FROM {self.schema}.project_entries e{joins}
                     WHERE {where} AND {match_sql}
                       AND (e.entry_type = 'decision' OR e.status = %s)
-                    ORDER BY score DESC, e.id COLLATE "C" LIMIT %s""",
+                    ORDER BY score DESC, e.id LIMIT %s""",
                 [*score_params, *params, *match_params, int(EntryStatus.ACTIVE), limit],
             )
             best: dict[str, tuple[str, float]] = {}
@@ -944,7 +947,7 @@ class PostgresProjectDB(BaseProjectDB):
     # any), of a topic in the given domains (None or []: any) and created after its space was
     # last cleared; each one through the first such Episode by space id, then Episode id.
     def _visible(
-        self, space_ids: list[str] | None, domains: list[str] | None
+        self, space_ids: list[str] | None, domains: list[str] | None = None
     ) -> tuple[str, list[Any]]:
         """Conditions on an Episode `e` joined with its space `s`."""
         where = "(s.clear_time IS NULL OR e.create_time > s.clear_time)"
@@ -1123,9 +1126,8 @@ class PostgresProjectDB(BaseProjectDB):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
-        domains: list[str] | None = None,
     ) -> list[Episode]:
-        visible, params = self._visible(space_ids, domains)
+        visible, params = self._visible(space_ids)
         if conversation_key is not None:
             visible += " AND e.conversation_key = %s"
             params.append(conversation_key)
@@ -1143,9 +1145,8 @@ class PostgresProjectDB(BaseProjectDB):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
-        domains: list[str] | None = None,
     ) -> list[EvidenceMessage]:
-        visible, params = self._visible(space_ids, domains)
+        visible, params = self._visible(space_ids)
         if conversation_key is not None:
             visible += " AND m.conversation_key = %s"
             params.append(conversation_key)
@@ -1167,9 +1168,8 @@ class PostgresProjectDB(BaseProjectDB):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
-        domains: list[str] | None = None,
     ) -> list[EvidenceTurn]:
-        visible, params = self._visible(space_ids, domains)
+        visible, params = self._visible(space_ids)
         if conversation_key is not None:
             visible += " AND u.conversation_key = %s"
             params.append(conversation_key)
@@ -1193,9 +1193,8 @@ class PostgresProjectDB(BaseProjectDB):
         conversation_key: str,
         space_ids: list[str] | None,
         limit: int | None,
-        domains: list[str] | None = None,
     ) -> list[ConversationMessage]:
-        visible, params = self._visible(space_ids, domains)
+        visible, params = self._visible(space_ids)
         covered = f"""SELECT 1 FROM {self.schema}.episodes e
             JOIN {self.schema}.spaces s ON s.id = e.space_id
             WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key

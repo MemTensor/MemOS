@@ -38,8 +38,6 @@ class Space(BaseModel):  # one spaces row; Add-only columns (resource_bindings, 
     create_time: datetime
     update_time: datetime
     clear_time: datetime | None = None  # last time the space memory was cleared
-    # Only create_space fills it: the domains registered with the space, as inserted.
-    domains: list[Domain] | None = None
 
 
 class DomainUpdate(BaseModel):  # one item of update/domains

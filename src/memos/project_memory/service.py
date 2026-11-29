@@ -57,7 +57,7 @@ class ProjectMemoryService:
         domains = domains or []
         names = _new_domain_names(domains)
         try:
-            row = self.project_db.create_space(
+            row, created = self.project_db.create_space(
                 project_id.strip(),
                 space_name.strip(),
                 instructions or None,
@@ -68,7 +68,7 @@ class ProjectMemoryService:
             )
         except DomainLimitExceededError as e:
             raise ValueError(f"每个 Space 最多 {MAX_DOMAINS} 个领域") from e
-        return self._space_of(row, _in_request_order(row.domains or [], names))
+        return self._space_of(row, _in_request_order(created, names))
 
     def get_space(self, space_id: str) -> Space:
         try:

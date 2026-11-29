@@ -182,8 +182,10 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
     (created,) = write_change_set(
         cur, TopicChangeSet(space_id="sp", accept_time=at, creates=[create]), schema=S
     )
-    cur.execute(f"SELECT version, extra FROM {S}.topics WHERE id = %s", (created.topic_id,))
-    assert cur.fetchone() == (1, {})
+    cur.execute(
+        f"SELECT version, extra ? 'rank_time' FROM {S}.topics WHERE id = %s", (created.topic_id,)
+    )
+    assert cur.fetchone() == (1, True)
     cur.execute(
         f"SELECT {_ENTRY_COLS} FROM {S}.project_entries e WHERE e.parent_decision_id IS NULL"
     )

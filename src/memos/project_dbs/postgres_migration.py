@@ -35,7 +35,7 @@ from memos.log import get_logger
 from memos.project_dbs.exceptions import ProjectDBError
 from memos.project_dbs.item import ExperienceExtra, ExperienceSource
 from memos.project_dbs.postgres_rows import SCHEMA
-from memos.project_dbs.postgres_writer import tuple_cursor
+from memos.project_dbs.postgres_writer import refresh_topic_ranks, tuple_cursor
 
 
 logger = get_logger(__name__)
@@ -86,6 +86,8 @@ def migrate_legacy_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> dict[s
         if {"episodes", "episode_turns"} <= renamed and "messages" in renamed:
             counts["episodes"] = _migrate_episodes(cur, schema)
         _repoint_foreign_keys(cur, schema, renamed)
+        cur.execute(f"SELECT id FROM {schema}.topics")
+        refresh_topic_ranks(cur, [row[0] for row in cur.fetchall()], schema=schema)
     logger.info(f"Migrated legacy project memory layout in {schema}: {counts}")
     return counts
 

@@ -92,7 +92,7 @@ class FakeProjectDB(BaseProjectDB):
         self._domains[space_id] = merged
         return [d.model_copy() for d in added]
 
-    def create_space(self, project_id, space_name, instructions=None, domains=None) -> Space:
+    def create_space(self, project_id, space_name, instructions=None, domains=None):
         with self._lock:
             now = _now()
             space = Space(
@@ -110,7 +110,7 @@ class FakeProjectDB(BaseProjectDB):
                 del self._domains[space.id]
                 raise
             self._spaces[space.id] = space
-            return space.model_copy(update={"domains": added})
+            return space.model_copy(), added
 
     def assert_spaces(self, space_ids, domains=None) -> list[Space]:
         with self._lock:
@@ -228,17 +228,6 @@ class FakeProjectDB(BaseProjectDB):
             for r in self._rows.values()
         )
 
-    def _display_key(self, row: dict):
-        """display_order() of the PostgreSQL backend (get_topics_detail), before timeline."""
-        if row["entry_type"] == "decision":
-            k1, k2 = int(self._has_conflict(row["id"])), len(row["user_ids"])
-        elif row["entry_type"] == "experience":
-            k1 = int(row["extra"].get("exp_status") == "verified")
-            k2 = row["extra"].get("confidence") or 0
-        else:
-            k1 = k2 = 0
-        return (-k1, -k2, -row["chat_time"].timestamp(), row["id"])
-
     @staticmethod
     def _recent(rows: list[dict]) -> list[dict]:
         """RECENT_ORDER: entry update_time newest first, then id."""
@@ -249,10 +238,7 @@ class FakeProjectDB(BaseProjectDB):
         """Without a limit: get_topics_detail order. With one: the list_topics preview, the
         `limit` latest modified rows, newest first for every type."""
         if limit is None:
-            rows = sorted(rows, key=self._display_key)
-            if entry_type == "timeline":
-                rows.sort(key=lambda r: (r["chat_time"], r["id"]))
-            return rows
+            return sorted(rows, key=lambda r: (r["chat_time"], r["id"]))
         return self._recent(rows)[:limit]
 
     def _active(self, topic_id: str, entry_type: str) -> list[dict]:
@@ -339,7 +325,7 @@ class FakeProjectDB(BaseProjectDB):
     def get_entry(self, entry_id):
         with self._lock:
             row = self._rows.get(entry_id)
-            if row is None:
+            if row is None or (row["status"] != ACTIVE and row["parent_decision_id"] is None):
                 return None
             return self._entry(self._rows[row["parent_decision_id"] or entry_id])
 
@@ -582,14 +568,14 @@ class FakeProjectDB(BaseProjectDB):
     def get_messages_by_ids(self, space_ids, domains, pairs):
         raise NotImplementedError
 
-    def find_episode(self, memory_id, space_ids, conversation_key=None, domains=None):
+    def find_episode(self, memory_id, space_ids, conversation_key=None):
         raise NotImplementedError
 
-    def find_message(self, memory_id, space_ids, conversation_key=None, domains=None):
+    def find_message(self, memory_id, space_ids, conversation_key=None):
         raise NotImplementedError
 
-    def find_turn(self, memory_id, space_ids, conversation_key=None, domains=None):
+    def find_turn(self, memory_id, space_ids, conversation_key=None):
         raise NotImplementedError
 
-    def list_conversation_messages(self, conversation_key, space_ids, limit, domains=None):
+    def list_conversation_messages(self, conversation_key, space_ids, limit):
         raise NotImplementedError

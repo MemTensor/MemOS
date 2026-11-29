@@ -36,7 +36,7 @@ def setup(monkeypatch):
     )
     view = RelationalProjectView(store)
     project_db = project_db_on(dsn, store.schema_name)
-    space = project_db.create_space(tenant, "Ledger", domains=[Domain(domain="开发")]).id
+    space = project_db.create_space(tenant, "Ledger", domains=[Domain(domain="开发")])[0].id
     try:
         yield store, view, RetrievalStore(store.pool, store.schema_name), tenant, space, project_db
     finally:
