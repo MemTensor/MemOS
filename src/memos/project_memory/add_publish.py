@@ -191,7 +191,9 @@ def publish_topics(
         published += 1
         model = row.get("embedding_model_id")
         vectors = []
-        if vector := _vector(row.get("embedding"), model):
+        # Legacy Add used the same model for both the overview and its entries.
+        overview_model = row["extra"].get("topic_embedding_model_id", model)
+        if vector := _vector(row.get("embedding"), overview_model):
             vectors.append((row["id"], vector))
         cursor.execute(
             """SELECT id, embedding::text AS embedding_text FROM project_entries
