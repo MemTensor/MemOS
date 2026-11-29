@@ -33,7 +33,6 @@ from typing import Literal
 from memos.project_dbs.item import (
     AnyEntry,
     ConversationMessage,
-    Decision,
     Domain,
     DomainUpdate,
     EntryHit,
@@ -185,7 +184,7 @@ class BaseProjectDB(ABC):
         expected_update_time: datetime,
         content: str,
         embedding: list[float] | None = None,
-    ) -> Decision:
+    ) -> None:
         """update/memory. Replace content and embedding (None clears it), delete the
         CONFLICT child rows and bump the entry version, in one transaction; the topic
         version and modification times are unchanged. UpdateConflictError if update_time
@@ -363,8 +362,9 @@ class BaseProjectDB(ABC):
     ) -> list[ConversationMessage]:
         """The newest `limit` (None: all) user / assistant / tool messages of the
         conversation covered by a visible Episode, each once, returned oldest first (by
-        msg_seq). SpaceNotFoundError if a given space does not exist;
-        AmbiguousConversationError if the conversation is visible in more than one project."""
+        msg_seq). Whether the given spaces exist is the caller's check (a missing one adds
+        nothing). AmbiguousConversationError if the conversation is visible in more than one
+        project."""
 
     # ---------- lifecycle ----------
     def close(self) -> None:  # noqa: B027 - optional hook

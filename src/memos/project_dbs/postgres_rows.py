@@ -3,8 +3,6 @@
 Shared by PostgresProjectDB and the writer; everything here runs on a plain tuple cursor.
 """
 
-import re
-
 from typing import Any
 
 from memos.project_dbs.item import (
@@ -20,18 +18,7 @@ from memos.project_dbs.item import (
 )
 
 
-SCHEMA = "project_memory"
-_IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
-
-
-def qualify(sql: str, schema: str) -> str:
-    """`sql` with the default schema replaced by `schema`, for callers that install the
-    tables elsewhere (the Add plugin's configurable schema, scratch schemas in tests)."""
-    if schema == SCHEMA:
-        return sql
-    if not _IDENTIFIER.fullmatch(schema):
-        raise ValueError("Project memory schema names must be lowercase identifiers")
-    return sql.replace(f"{SCHEMA}.", f"{schema}.")
+SCHEMA = "project_memory"  # the default schema; queries take the configured one
 
 
 _TOPIC_COLS = (
@@ -83,25 +70,30 @@ TOPIC_ORDER = 't.update_time DESC, t.id COLLATE "C"'
 # modification first, stable for paging.
 RECENT_ORDER = 'e.update_time DESC, e.id COLLATE "C"'
 
-# Per-type entry order. k1/k2 are 0 for timeline, so it falls through to chat_time.
-_HAS_OPEN_CONFLICT = (
-    f"EXISTS (SELECT 1 FROM {SCHEMA}.project_entries c "
-    f"WHERE c.parent_decision_id = e.id AND c.status = {int(EntryStatus.CONFLICT)})"
-)
-_K1 = (  # decisions with open conflicts first; verified experiences first
-    f"CASE e.entry_type WHEN 'decision' THEN ({_HAS_OPEN_CONFLICT})::int "
-    "WHEN 'experience' THEN COALESCE(e.extra->>'exp_status' = 'verified', false)::int ELSE 0 END"
-)
 _K2 = (  # more members first; higher confidence first
     "CASE e.entry_type WHEN 'decision' THEN cardinality(e.user_ids)::float8 "
     "WHEN 'experience' THEN COALESCE((e.extra->>'confidence')::float8, 0) ELSE 0 END"
 )
-# Display order of get_topics_detail; timeline runs oldest first.
-DISPLAY_ORDER = (
-    f"{_K1} DESC, {_K2} DESC, "
-    "CASE WHEN e.entry_type = 'timeline' THEN e.chat_time END ASC, "
-    'e.chat_time DESC, e.id COLLATE "C"'
-)
+
+
+def display_order(schema: str) -> str:
+    """Entry order of get_topics_detail: decisions with open conflicts first, verified
+    experiences first (k1), then more members / higher confidence (k2), then the newest;
+    timeline (k1 = k2 = 0) runs oldest first."""
+    open_conflict = (
+        f"EXISTS (SELECT 1 FROM {schema}.project_entries c "
+        f"WHERE c.parent_decision_id = e.id AND c.status = {int(EntryStatus.CONFLICT)})"
+    )
+    k1 = (
+        f"CASE e.entry_type WHEN 'decision' THEN ({open_conflict})::int "
+        "WHEN 'experience' THEN COALESCE(e.extra->>'exp_status' = 'verified', false)::int "
+        "ELSE 0 END"
+    )
+    return (
+        f"{k1} DESC, {_K2} DESC, "
+        "CASE WHEN e.entry_type = 'timeline' THEN e.chat_time END ASC, "
+        'e.chat_time DESC, e.id COLLATE "C"'
+    )
 
 
 def filters_sql(
@@ -160,12 +152,9 @@ def load_children(
     if not decision_ids:
         return children
     cur.execute(
-        qualify(
-            f"""SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e
+        f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
             WHERE e.parent_decision_id = ANY(%s)
             ORDER BY e.chat_time, e.id COLLATE "C" """,
-            schema,
-        ),
         (list(decision_ids),),
     )
     for row in cur.fetchall():
@@ -207,9 +196,7 @@ def load_entries_by_id(cur: Any, entry_ids: list[str], schema: str = SCHEMA) -> 
     if not entry_ids:
         return {}
     cur.execute(
-        qualify(
-            f"SELECT {_ENTRY_COLS} FROM {SCHEMA}.project_entries e WHERE e.id = ANY(%s)", schema
-        ),
+        f"SELECT {_ENTRY_COLS} FROM {schema}.project_entries e WHERE e.id = ANY(%s)",
         (list(entry_ids),),
     )
     rows = cur.fetchall()
