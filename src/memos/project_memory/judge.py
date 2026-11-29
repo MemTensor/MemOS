@@ -8,7 +8,6 @@
 - `llm`（默认）：MemOS 已配置的大模型（插件上下文里的 `llm`，即 `BaseLLM.generate(messages)`）。
   判别题用 `pm-judge-llm-v0.1` 包装成一次调用，只答 yes / no / unsure，直接对应三档；
 - `jev_api`、`jev_self`：Jev 官方 API / 交付的 Jev，接口已定，还没接；
-- 测试里用同一个 `LLMBackend` 配一个假的 llm，走的是真实的提示词拼装与 JSON 解析。
 
 换后端只改环境变量 `MEMOS_PROJECT_MEMORY_JUDGE_BACKEND`，业务代码不动。
 """
