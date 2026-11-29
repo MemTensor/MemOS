@@ -38,7 +38,14 @@ def setup(monkeypatch):
     project_db = project_db_on(dsn, store.schema_name)
     space = project_db.create_space(tenant, "Ledger", domains=[Domain(domain="开发")])[0].id
     try:
-        yield store, view, RetrievalStore(store.pool, store.schema_name), tenant, space, project_db
+        yield (
+            store,
+            view,
+            RetrievalStore(store.pool, store.schema_name, project_db),
+            tenant,
+            space,
+            project_db,
+        )
     finally:
         project_db.close()
         with store.transaction() as cursor:
