@@ -13,8 +13,6 @@ from typing import Any
 # （message 开头, HTTP 状态, reason）；按顺序匹配，先写更具体的
 REASONS: list[tuple[str, int, str]] = [
     ("Space 不存在", 404, "SPACE_NOT_FOUND"),
-    ("主题不在这个 Space 里", 404, "TOPIC_NOT_FOUND"),
-    ("未配置领域", 400, "SPACE_DOMAIN_NOT_CONFIGURED"),
     ("领域未登记", 400, "DOMAIN_NOT_REGISTERED"),
     ("同一批里领域重名", 400, "DOMAIN_DUPLICATE"),
     ("同一批里 domain_id 重复", 400, "DOMAIN_DUPLICATE"),
@@ -25,7 +23,6 @@ REASONS: list[tuple[str, int, str]] = [
     ("space_name 不能为空", 400, "FIELD_EMPTY"),
     ("领域名称不能为空", 400, "FIELD_EMPTY"),
     ("domain_id 不能为空", 400, "FIELD_EMPTY"),
-    ("filter", 400, "INVALID_FILTER"),
     ("user_id and space_ids are required", 422, "SCOPE_REQUIRED"),
     ("space_ids accepts at most", 422, "TOO_MANY_SPACES"),
     ("space_ids", 422, "INVALID_PARAM"),

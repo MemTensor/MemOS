@@ -1,8 +1,10 @@
-"""Space, Domain and delete/memory over HTTP on the relational store.
+"""Space, Domain, delete/memory and the project routing of add/search over HTTP on the
+relational store.
 
 These pin the behaviour of the interfaces served by project_dbs. Storage does not check that
 a space exists: get_space reads it (404) and create_domains learns it from the insert (404);
 the other writes do nothing on a missing space, and update/delete_space answer data null.
+Add goes through the plugin's acceptance hook; its runtime is replaced by the acceptance alone.
 """
 
 from __future__ import annotations
@@ -17,11 +19,10 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from memos.api.handlers.project_view import ProjectHTTPError
-from memos.plugins.hook_defs import H
-from memos.plugins.hooks import register_hook
+from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_view import RelationalProjectView
-from memos.project_memory.judge import ModelHub
-from memos.project_memory.plugin import _tagged
+from memos.project_memory.errors import REASONS, reason_of
+from memos.project_memory.plugin import CommunityProjectMemoryPlugin
 from memos.project_memory.routes import create_router
 from memos.project_memory.service import ProjectMemoryService
 from tests.project_memory import test_add_store
@@ -33,12 +34,15 @@ add_store = test_add_store.add_store
 
 @pytest.fixture
 def http(add_store, project_db):
-    service = ProjectMemoryService(
-        RelationalProjectView(add_store), ModelHub(llm=None), project_db=project_db
-    )
+    service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
     reset_project_hooks()
-    register_hook(H.PROJECT_MEMORY_ACCEPT, lambda **kw: None)  # marks the plugin as enabled
-    register_hook(H.PROJECT_MEMORY_DELETE, _tagged(lambda request, **kw: service.delete(request)))
+    plugin = CommunityProjectMemoryPlugin()
+    plugin.on_load()  # registers the plugin's hooks: accept, delete, task status, Add stages
+    plugin._service = service
+    acceptance = AddAcceptance(add_store)
+    plugin._runtime = SimpleNamespace(
+        accept=lambda request: {"task_id": acceptance.accept(request).task_id}
+    )
     with patch(
         "memos.api.handlers.init_server",
         return_value={
@@ -68,7 +72,7 @@ def http(add_store, project_db):
             body["reason"] = exc.reason
         return JSONResponse(status_code=exc.status_code, content=body)
 
-    app.include_router(create_router(SimpleNamespace(service=service)))
+    app.include_router(create_router(plugin))
     app.include_router(server_router.router)
     with TestClient(app) as client:
         yield SimpleNamespace(client=client, store=add_store)
@@ -396,3 +400,143 @@ def test_plugin_needs_project_db_on_the_relational_path():
             plugin._build_service(shared)
     finally:
         reset_project_hooks()
+
+
+# ── add / search routing of the project view ────────────────────────────────
+
+
+def add(http, space_ids, **extra):
+    return post(
+        http,
+        "add",
+        user_id="member",
+        conversation_id="chat",
+        allow_memory_view=["project"],
+        messages=[{"role": "user", "content": "Project notes"}],
+        **({"space_ids": space_ids} if space_ids is not None else {}),
+        **extra,
+    )
+
+
+def test_add_errors_carry_reason(http):
+    missing = add(http, "no-such-space")
+    assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
+    empty = create(http, "Empty", domains=())["space_id"]
+    response = add(http, empty)
+    assert response.status_code == 400
+    assert response.json()["reason"] == "SPACE_DOMAIN_NOT_CONFIGURED"
+    space_id = create(http)["space_id"]
+    response = add(http, space_id, domains="没有这个领域")
+    assert response.status_code == 400 and response.json()["reason"] == "DOMAIN_NOT_REGISTERED"
+    response = add(http, None)
+    assert response.status_code == 422 and response.json()["reason"] == "SCOPE_REQUIRED"
+    assert add(http, space_id).status_code == 200
+
+
+def test_project_scope_is_checked_on_add_and_search(http):
+    """With the project view, user_id and space_ids are required, at most 20, none blank: 422."""
+    space_id = create(http)["space_id"]
+    for space_ids in (None, [f"s{i}" for i in range(21)], [space_id, " "]):
+        assert add(http, space_ids).status_code == 422, space_ids
+        body = {"user_id": "member", "query": "x", "include_memory_view": ["project"]}
+        if space_ids is not None:
+            body["space_ids"] = space_ids
+        assert post(http, "search", **body).status_code == 422, space_ids
+
+
+def test_search_rejects_other_project_views(http):
+    space_id = create(http)["space_id"]
+    response = post(
+        http,
+        "search",
+        user_id="member",
+        query="q",
+        space_ids=space_id,
+        include_memory_view=["trajectory"],
+    )
+    assert response.status_code == 400
+
+
+def test_project_view_disabled_returns_400(http):
+    space_id = create(http)["space_id"]
+    reset_project_hooks()
+    response = add(http, space_id)
+    assert response.status_code == 400 and "not enabled" in response.text
+
+
+def test_expected_4xx_are_not_logged_as_hook_failures(http, monkeypatch):
+    """A missing space or a missing field is an expected 4xx, not a hook failure with a trace."""
+    import memos.plugins.hooks as hooks_mod
+
+    logged: list[str] = []
+    monkeypatch.setattr(hooks_mod.logger, "exception", lambda msg, *a, **k: logged.append(msg % a))
+    assert add(http, "no-such-space").status_code == 404
+    search = {"user_id": "member", "query": "x", "include_memory_view": ["project"]}
+    assert post(http, "search", **search).status_code == 422
+    assert post(http, "get_space", space_id="no-such-space").status_code == 404
+    assert logged == []
+
+
+def test_delete_memory_routes_by_space_id_or_topic_ids(http, monkeypatch):
+    import memos.api.routers.server_router as server_router
+
+    personal, project = [], []
+    monkeypatch.setattr(
+        server_router.handlers.memory_handler,
+        "handle_delete_memories",
+        lambda delete_mem_req, naive_mem_cube: personal.append(delete_mem_req.memory_ids)
+        or {"code": 200, "message": "ok", "data": {}},
+    )
+    monkeypatch.setattr(
+        server_router.project_view,
+        "delete_topics",
+        lambda request: project.append((request.space_id, request.memory_ids)) or {},
+    )
+
+    # memory_ids alone that are all Topic IDs: project memory
+    assert post(http, "delete_memory", memory_ids=["topic_a", "topic_b"]).status_code == 200
+    # space_id alone: clear the space
+    assert post(http, "delete_memory", space_id="s1").status_code == 200
+    assert project == [(None, ["topic_a", "topic_b"]), ("s1", None)]
+    assert personal == []
+
+    # space_id is one delete mode: it cannot come with memory_ids or a personal delete condition
+    for other in (
+        {"memory_ids": ["topic_a"]},
+        {"file_ids": ["file-1"]},
+        {"filter": {"user_id": "u1"}},
+        {"user_id": "u1"},
+        {"session_id": "conv-1"},
+        {"conversation_id": "conv-1"},
+    ):
+        response = post(http, "delete_memory", space_id="s1", **other)
+        assert response.status_code == 400 and response.json()["reason"] == "INVALID_PARAM", other
+    assert len(project) == 2
+
+    # Everything else is the existing personal memory delete
+    for ids in (["mem-1", "topic_a"], ["mem-1", "Topic_a", " topic_b"]):
+        assert post(http, "delete_memory", memory_ids=ids).status_code == 200
+    assert personal == [["mem-1", "topic_a"], ["mem-1", "Topic_a", " topic_b"]]
+    assert len(project) == 2
+
+
+def test_every_service_message_has_a_reason():
+    messages = [
+        "Space 不存在：x",
+        "领域未登记：['a']",
+        "同一批里领域重名：['a']",
+        "同一批里 domain_id 重复：['d1']",
+        "domain_id 不能为空",
+        "每个 Space 最多 20 个领域",
+        "领域改名冲突：a → b",
+        "领域仍被主题引用，不能删除：['a']",
+        "project_id 不能为空",
+        "space_name 不能为空",
+        "领域名称不能为空",
+        "user_id and space_ids are required when using project memory",
+        "space_ids accepts at most 20 spaces",
+        "space_ids must not contain null or empty values",
+        "domains must not contain null or empty values",
+    ]
+    assert [m for m in messages if not reason_of(m)] == []
+    assert {reason_of(m) for m in messages} == {r for _, _, r in REASONS}

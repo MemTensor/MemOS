@@ -93,7 +93,6 @@ def test_delete_topics_by_id_across_spaces(add_store, project_db):
 
 def test_service_delete_without_space_uses_relational_delete(add_store, project_db):
     """service.delete with Topic IDs only goes to the relational delete (the production path)."""
-    from memos.project_memory.judge import ModelHub
     from memos.project_memory.service import ProjectMemoryService
 
     view = RelationalProjectView(add_store)
@@ -105,7 +104,7 @@ def test_service_delete_without_space_uses_relational_delete(add_store, project_
                SELECT 'topic_a', 's1', id, 'T', '', '', now(), now() FROM domains
                WHERE space_id = 's1'"""
         )
-    service = ProjectMemoryService(view, ModelHub(llm=None))
+    service = ProjectMemoryService(view, project_db)
 
     out = service.delete(SimpleNamespace(space_id=None, memory_ids=["topic_a", "topic_gone"]))
 
@@ -189,12 +188,9 @@ def test_clear_retires_staged_episodes(add_store):
 
 def test_spaces_keep_the_project_they_were_created_in(add_store, project_db):
     """create_space writes the request's project; later edits keep it, and each Space reads back."""
-    from memos.project_memory.judge import ModelHub
     from memos.project_memory.service import ProjectMemoryService
 
-    service = ProjectMemoryService(
-        RelationalProjectView(add_store), ModelHub(llm=None), project_db=project_db
-    )
+    service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
     a = service.create_space("project-a", "A", "", [{"name": "development"}])
     b = service.create_space("project-b", "B")
     service.update_space(a.space_id, space_name="A2")
@@ -216,12 +212,9 @@ def test_spaces_keep_the_project_they_were_created_in(add_store, project_db):
 
 def test_domains_are_addressed_by_id(add_store, project_db):
     """Updates and deletes locate a domain by its ID; a rename keeps the ID and the Topic link."""
-    from memos.project_memory.judge import ModelHub
     from memos.project_memory.service import ProjectMemoryService
 
-    service = ProjectMemoryService(
-        RelationalProjectView(add_store), ModelHub(llm=None), project_db=project_db
-    )
+    service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
     a = service.create_space("project-a", "A", "", [{"name": "development"}, {"name": "design"}])
     b = service.create_space("project-a", "B", "", [{"name": "development"}])
     ids = {d["name"]: d["domain_id"] for d in service.list_domains(a.space_id)}
