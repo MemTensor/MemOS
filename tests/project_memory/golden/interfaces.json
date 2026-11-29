@@ -1653,21 +1653,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -1729,41 +1729,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -1776,44 +1747,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -1830,13 +1812,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -1846,20 +1840,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -1870,17 +1870,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -1987,41 +1981,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -2034,44 +1999,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -2088,13 +2064,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -2104,20 +2092,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -2128,17 +2122,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -2216,21 +2204,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -2292,41 +2280,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -2339,44 +2298,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -2393,13 +2363,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -2409,20 +2391,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -2433,17 +2421,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -2476,21 +2458,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -2775,41 +2757,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -2822,44 +2775,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -2876,13 +2840,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -2892,20 +2868,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -2916,17 +2898,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -2963,21 +2939,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -3139,21 +3115,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -3215,41 +3191,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -3262,44 +3209,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -3316,13 +3274,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -3332,20 +3302,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -3356,17 +3332,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -3478,41 +3448,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -3525,44 +3466,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -3579,13 +3531,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -3595,20 +3559,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -3619,17 +3589,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -3666,21 +3630,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -3767,21 +3731,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -3843,41 +3807,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -3890,44 +3825,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -3944,13 +3890,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -3960,20 +3918,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -3984,17 +3948,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -4131,41 +4089,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -4178,44 +4107,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -4232,13 +4172,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -4248,20 +4200,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -4272,17 +4230,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -4394,41 +4346,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -4441,44 +4364,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -4495,13 +4429,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -4511,20 +4457,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -4535,17 +4487,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -4582,21 +4528,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -4661,21 +4607,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -4788,21 +4734,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -4870,9 +4816,9 @@
           {
             "decisions": [
               {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
+                "content": "retry flaky release tests twice",
+                "id": "dec-flaky-1",
+                "time": "2026-03-10T17:00:00+08:00",
                 "user_ids": [
                   "alice"
                 ],
@@ -4881,16 +4827,25 @@
             ],
             "domain": "开发",
             "experiences": [],
-            "id": "topic_api_naming",
+            "id": "topic_test_flaky",
             "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-28T09:00:00+08:00"
+            "timeline": [
+              {
+                "content": "quarantine list created",
+                "id": "tl-flaky-1",
+                "time": "2026-01-21T18:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ]
+              }
+            ],
+            "topic_description": "which tests are retried",
+            "topic_name": "flaky tests",
+            "topic_summary": "retry policy for flaky release tests",
+            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
-        "total": 5
+        "total": 2
       },
       "message": "Memories retrieved successfully"
     },
@@ -4920,117 +4875,12 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -5043,44 +4893,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -5097,13 +4958,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -5113,20 +4986,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -5137,17 +5016,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -5155,50 +5028,6 @@
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
             "update_time": "2026-02-15T10:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
@@ -5232,7 +5061,7 @@
             "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
-        "total": 5
+        "total": 2
       },
       "message": "Memories retrieved successfully"
     },
@@ -5257,117 +5086,12 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -5380,44 +5104,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -5434,13 +5169,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -5450,20 +5197,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -5474,17 +5227,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -5536,40 +5283,9 @@
             "topic_name": "deploy rollback",
             "topic_summary": "rollback procedure when a release fails",
             "update_time": "2026-01-30T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
-        "total": 5
+        "total": 2
       },
       "message": "Memories retrieved successfully"
     },
@@ -5596,117 +5312,12 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -5719,44 +5330,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -5773,13 +5395,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -5789,20 +5423,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -5813,17 +5453,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -5831,50 +5465,6 @@
             "topic_name": "release pipeline",
             "topic_summary": "build and release flow with friday cadence",
             "update_time": "2026-02-15T10:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-01-30T09:00:00+08:00"
           },
           {
             "decisions": [
@@ -5908,7 +5498,7 @@
             "update_time": "2026-01-25T09:00:00+08:00"
           }
         ],
-        "total": 5
+        "total": 2
       },
       "message": "Memories retrieved successfully"
     },
@@ -5929,323 +5519,8 @@
       "code": 200,
       "data": {
         "space_id": "space-alpha",
-        "topic_detail_list": [
-          {
-            "decisions": [
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
-                "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_release_pipeline",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-02-15T10:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-01-30T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-01-25T09:00:00+08:00"
-          }
-        ],
-        "total": 5
+        "topic_detail_list": [],
+        "total": 0
       },
       "message": "Memories retrieved successfully"
     },
@@ -6270,21 +5545,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -6346,41 +5621,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -6393,44 +5639,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -6447,13 +5704,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -6463,20 +5732,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -6487,17 +5762,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -6697,328 +5966,10 @@
   {
     "auth": "alpha",
     "body": {
-      "code": 200,
-      "data": {
-        "space_id": "space-alpha",
-        "topic_detail_list": [
-          {
-            "decisions": [
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
-                "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_release_pipeline",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-02-15T10:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-01-30T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-01-25T09:00:00+08:00"
-          }
-        ],
-        "total": 5
-      },
-      "message": "Memories retrieved successfully"
+      "code": 400,
+      "data": null,
+      "message": "related_id must be a member or agent ID",
+      "reason": "INVALID_FILTER"
     },
     "json": {
       "filter": {
@@ -7029,333 +5980,15 @@
     "method": "POST",
     "name": "list.filter.err.related_empty",
     "path": "/product/get_memory",
-    "status": 200
+    "status": 400
   },
   {
     "auth": "alpha",
     "body": {
-      "code": 200,
-      "data": {
-        "space_id": "space-alpha",
-        "topic_detail_list": [
-          {
-            "decisions": [
-              {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "evict with LRU and ttl",
-                "id": "dec-cache-2",
-                "time": "2026-02-18T10:00:00+08:00",
-                "user_ids": [
-                  "carol",
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.8,
-                "content": "cache invalidation｜stale reads｜version the cache keys",
-                "exp_status": "verified",
-                "id": "exp-cache-1",
-                "lifecycle": "active",
-                "task_intent": "cache invalidation",
-                "time": "2026-02-19T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "id": "topic_cache_strategy",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "redis cluster provisioned",
-                "id": "tl-cache-1",
-                "time": "2026-01-12T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              }
-            ],
-            "topic_description": "where caches live and how they expire",
-            "topic_name": "cache strategy",
-            "topic_summary": "redis cache layering and eviction",
-            "update_time": "2026-03-10T18:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "endpoints use snake_case",
-                "id": "dec-api-1",
-                "time": "2026-02-15T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_api_naming",
-            "space_id": "space-alpha",
-            "timeline": [],
-            "topic_description": "",
-            "topic_name": "api naming",
-            "topic_summary": "naming rules for public endpoints",
-            "update_time": "2026-02-28T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
-                "user_labels": {}
-              },
-              {
-                "content": "changelog required for each release",
-                "id": "dec-release-5",
-                "time": "2026-03-01T11:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob",
-                  "carol"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [
-              {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-                "exp_status": "candidate",
-                "id": "exp-release-2",
-                "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "confidence": 0.6,
-                "content": "release notes｜missing context｜generate notes from PR titles",
-                "exp_status": "verified",
-                "id": "exp-release-5",
-                "lifecycle": "stale",
-                "task_intent": "release notes",
-                "time": "2026-02-20T10:00:00+08:00",
-                "user_ids": [
-                  "alice",
-                  "bob"
-                ]
-              },
-              {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
-                "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_release_pipeline",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              },
-              {
-                "content": "CI tagging enabled",
-                "id": "tl-release-3",
-                "time": "2026-02-02T18:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ]
-              },
-              {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "how the team cuts and ships releases",
-            "topic_name": "release pipeline",
-            "topic_summary": "build and release flow with friday cadence",
-            "update_time": "2026-02-15T10:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "rollback to the previous tag",
-                "id": "dec-rollback-1",
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "运维",
-            "experiences": [
-              {
-                "confidence": 0.5,
-                "content": "failed deploy｜bad migration｜make migrations reversible",
-                "exp_status": "candidate",
-                "id": "exp-rollback-1",
-                "lifecycle": "active",
-                "task_intent": "failed deploy",
-                "time": "2026-02-26T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "id": "topic_deploy_rollback",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "rollback drill done",
-                "id": "tl-rollback-1",
-                "time": "2026-03-01T09:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "topic_description": "steps to roll back a bad deploy",
-            "topic_name": "deploy rollback",
-            "topic_summary": "rollback procedure when a release fails",
-            "update_time": "2026-01-30T09:00:00+08:00"
-          },
-          {
-            "decisions": [
-              {
-                "content": "retry flaky release tests twice",
-                "id": "dec-flaky-1",
-                "time": "2026-03-10T17:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              }
-            ],
-            "domain": "开发",
-            "experiences": [],
-            "id": "topic_test_flaky",
-            "space_id": "space-alpha",
-            "timeline": [
-              {
-                "content": "quarantine list created",
-                "id": "tl-flaky-1",
-                "time": "2026-01-21T18:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
-              }
-            ],
-            "topic_description": "which tests are retried",
-            "topic_name": "flaky tests",
-            "topic_summary": "retry policy for flaky release tests",
-            "update_time": "2026-01-25T09:00:00+08:00"
-          }
-        ],
-        "total": 5
-      },
-      "message": "Memories retrieved successfully"
+      "code": 400,
+      "data": null,
+      "message": "related_id must be a member or agent ID",
+      "reason": "INVALID_FILTER"
     },
     "json": {
       "filter": {
@@ -7368,7 +6001,7 @@
     "method": "POST",
     "name": "list.filter.err.related_bad_contains",
     "path": "/product/get_memory",
-    "status": 200
+    "status": 400
   },
   {
     "auth": "alpha",
@@ -7613,6 +6246,71 @@
       "data": {
         "entry_detail_list": [
           {
+            "content": "sign release artifacts",
+            "id": "dec-release-6",
+            "source": {},
+            "time": "2026-03-05T11:00:00+08:00",
+            "user_ids": [
+              "bob"
+            ],
+            "user_labels": {}
+          },
+          {
+            "content": "changelog required for each release",
+            "id": "dec-release-5",
+            "source": {},
+            "time": "2026-03-01T11:00:00+08:00",
+            "user_ids": [
+              "alice",
+              "bob",
+              "carol"
+            ],
+            "user_labels": {}
+          },
+          {
+            "content": "freeze releases before holidays",
+            "id": "dec-release-4",
+            "source": {},
+            "time": "2026-02-10T11:00:00+08:00",
+            "user_ids": [],
+            "user_labels": {}
+          },
+          {
+            "content": "tag every build in CI",
+            "id": "dec-release-3",
+            "source": {},
+            "time": "2026-02-01T11:00:00+08:00",
+            "user_ids": [
+              "carol"
+            ],
+            "user_labels": {}
+          },
+          {
+            "conflicts": [
+              {
+                "content": "use calendar versioning",
+                "source": {
+                  "conversation_id": "conv-build",
+                  "episode_id": null,
+                  "message_id": "m-build-6",
+                  "quote": "calver is simpler"
+                },
+                "time": "2026-02-01T10:00:00+08:00",
+                "user_ids": [
+                  "bob"
+                ]
+              }
+            ],
+            "content": "use semantic versioning",
+            "id": "dec-release-2",
+            "source": {},
+            "time": "2026-01-08T10:00:00+08:00",
+            "user_ids": [
+              "alice"
+            ],
+            "user_labels": {}
+          },
+          {
             "content": "release every friday",
             "history": [
               {
@@ -7662,71 +6360,6 @@
               "alice": "Alice",
               "bob": "Bob"
             }
-          },
-          {
-            "conflicts": [
-              {
-                "content": "use calendar versioning",
-                "source": {
-                  "conversation_id": "conv-build",
-                  "episode_id": null,
-                  "message_id": "m-build-6",
-                  "quote": "calver is simpler"
-                },
-                "time": "2026-02-01T10:00:00+08:00",
-                "user_ids": [
-                  "bob"
-                ]
-              }
-            ],
-            "content": "use semantic versioning",
-            "id": "dec-release-2",
-            "source": {},
-            "time": "2026-01-08T10:00:00+08:00",
-            "user_ids": [
-              "alice"
-            ],
-            "user_labels": {}
-          },
-          {
-            "content": "tag every build in CI",
-            "id": "dec-release-3",
-            "source": {},
-            "time": "2026-02-01T11:00:00+08:00",
-            "user_ids": [
-              "carol"
-            ],
-            "user_labels": {}
-          },
-          {
-            "content": "freeze releases before holidays",
-            "id": "dec-release-4",
-            "source": {},
-            "time": "2026-02-10T11:00:00+08:00",
-            "user_ids": [],
-            "user_labels": {}
-          },
-          {
-            "content": "changelog required for each release",
-            "id": "dec-release-5",
-            "source": {},
-            "time": "2026-03-01T11:00:00+08:00",
-            "user_ids": [
-              "alice",
-              "bob",
-              "carol"
-            ],
-            "user_labels": {}
-          },
-          {
-            "content": "sign release artifacts",
-            "id": "dec-release-6",
-            "source": {},
-            "time": "2026-03-05T11:00:00+08:00",
-            "user_ids": [
-              "bob"
-            ],
-            "user_labels": {}
           }
         ],
         "total": 6
@@ -7749,6 +6382,14 @@
       "data": {
         "entry_detail_list": [
           {
+            "content": "freeze releases before holidays",
+            "id": "dec-release-4",
+            "source": {},
+            "time": "2026-02-10T11:00:00+08:00",
+            "user_ids": [],
+            "user_labels": {}
+          },
+          {
             "content": "tag every build in CI",
             "id": "dec-release-3",
             "source": {},
@@ -7756,14 +6397,6 @@
             "user_ids": [
               "carol"
             ],
-            "user_labels": {}
-          },
-          {
-            "content": "freeze releases before holidays",
-            "id": "dec-release-4",
-            "source": {},
-            "time": "2026-02-10T11:00:00+08:00",
-            "user_ids": [],
             "user_labels": {}
           }
         ],
@@ -7788,6 +6421,142 @@
       "code": 200,
       "data": {
         "entry_detail_list": [
+          {
+            "card": {
+              "anchors": [],
+              "failed_shape": null,
+              "principle": "run monthly drills",
+              "problem": "unpracticed rollback",
+              "task_intent": "rollback drills",
+              "technical_context": null,
+              "validation": null
+            },
+            "confidence": 0.5,
+            "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+            "exp_status": "candidate",
+            "id": "exp-release-7",
+            "lifecycle": "active",
+            "sources": [],
+            "task_intent": "rollback drills",
+            "time": "2026-03-06T10:00:00+08:00",
+            "user_ids": [],
+            "version": 1
+          },
+          {
+            "card": {
+              "anchors": [],
+              "failed_shape": null,
+              "principle": "strip debug symbols",
+              "problem": "large images",
+              "task_intent": "artifact size",
+              "technical_context": null,
+              "validation": null
+            },
+            "confidence": 0.7,
+            "content": "artifact size｜large images｜strip debug symbols",
+            "exp_status": "candidate",
+            "id": "exp-release-6",
+            "lifecycle": "active",
+            "sources": [],
+            "task_intent": "artifact size",
+            "time": "2026-03-02T10:00:00+08:00",
+            "user_ids": [
+              "bob"
+            ],
+            "version": 1
+          },
+          {
+            "card": {
+              "anchors": [],
+              "failed_shape": null,
+              "principle": "generate notes from PR titles",
+              "problem": "missing context",
+              "task_intent": "release notes",
+              "technical_context": null,
+              "validation": null
+            },
+            "confidence": 0.6,
+            "content": "release notes｜missing context｜generate notes from PR titles",
+            "exp_status": "verified",
+            "id": "exp-release-5",
+            "lifecycle": "stale",
+            "sources": [
+              {
+                "action": "confirm",
+                "chat_time": "2026-02-20T10:00:00+08:00",
+                "content": "",
+                "conversation_id": null,
+                "message_id": null,
+                "role_id": "bob",
+                "segment_id": null,
+                "signal": "review"
+              }
+            ],
+            "task_intent": "release notes",
+            "time": "2026-02-20T10:00:00+08:00",
+            "user_ids": [
+              "alice",
+              "bob"
+            ],
+            "version": 1
+          },
+          {
+            "card": {
+              "anchors": [],
+              "failed_shape": "two jobs push the same tag",
+              "principle": "serialize tag pushes",
+              "problem": "race on tags",
+              "task_intent": "parallel release jobs",
+              "technical_context": "GitLab runners",
+              "validation": null
+            },
+            "confidence": 0.3,
+            "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+            "exp_status": "failed_attempt",
+            "id": "exp-release-3",
+            "lifecycle": "active",
+            "sources": [
+              {
+                "action": null,
+                "chat_time": "2026-02-03T10:00:00+08:00",
+                "content": "it raced again",
+                "conversation_id": null,
+                "message_id": null,
+                "role_id": null,
+                "segment_id": null,
+                "signal": "none"
+              }
+            ],
+            "task_intent": "parallel release jobs",
+            "time": "2026-02-03T10:00:00+08:00",
+            "user_ids": [
+              "carol"
+            ],
+            "version": 1
+          },
+          {
+            "card": {
+              "anchors": [],
+              "failed_shape": null,
+              "principle": "pin versions in CI",
+              "problem": "drifting compilers",
+              "task_intent": "pin toolchain",
+              "technical_context": null,
+              "validation": null
+            },
+            "confidence": 0.5,
+            "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+            "exp_status": "candidate",
+            "id": "exp-release-2",
+            "lifecycle": "active",
+            "sources": [],
+            "task_intent": "pin toolchain",
+            "time": "2026-01-12T10:00:00+08:00",
+            "user_ids": [
+              "bob"
+            ],
+            "version": 1
+          },
           {
             "card": {
               "anchors": [],
@@ -7821,142 +6590,6 @@
               "alice"
             ],
             "version": 1
-          },
-          {
-            "card": {
-              "anchors": [],
-              "failed_shape": null,
-              "principle": "pin versions in CI",
-              "problem": "drifting compilers",
-              "task_intent": "pin toolchain",
-              "technical_context": null,
-              "validation": null
-            },
-            "confidence": 0.5,
-            "content": "pin toolchain｜drifting compilers｜pin versions in CI",
-            "exp_status": "candidate",
-            "id": "exp-release-2",
-            "lifecycle": "active",
-            "sources": [],
-            "task_intent": "pin toolchain",
-            "time": "2026-01-12T10:00:00+08:00",
-            "user_ids": [
-              "bob"
-            ],
-            "version": 1
-          },
-          {
-            "card": {
-              "anchors": [],
-              "failed_shape": "two jobs push the same tag",
-              "principle": "serialize tag pushes",
-              "problem": "race on tags",
-              "task_intent": "parallel release jobs",
-              "technical_context": "GitLab runners",
-              "validation": null
-            },
-            "confidence": 0.3,
-            "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-            "exp_status": "failed_attempt",
-            "id": "exp-release-3",
-            "lifecycle": "active",
-            "sources": [
-              {
-                "action": null,
-                "chat_time": "2026-02-03T10:00:00+08:00",
-                "content": "it raced again",
-                "conversation_id": null,
-                "message_id": null,
-                "role_id": null,
-                "segment_id": null,
-                "signal": "none"
-              }
-            ],
-            "task_intent": "parallel release jobs",
-            "time": "2026-02-03T10:00:00+08:00",
-            "user_ids": [
-              "carol"
-            ],
-            "version": 1
-          },
-          {
-            "card": {
-              "anchors": [],
-              "failed_shape": null,
-              "principle": "generate notes from PR titles",
-              "problem": "missing context",
-              "task_intent": "release notes",
-              "technical_context": null,
-              "validation": null
-            },
-            "confidence": 0.6,
-            "content": "release notes｜missing context｜generate notes from PR titles",
-            "exp_status": "verified",
-            "id": "exp-release-5",
-            "lifecycle": "stale",
-            "sources": [
-              {
-                "action": "confirm",
-                "chat_time": "2026-02-20T10:00:00+08:00",
-                "content": "",
-                "conversation_id": null,
-                "message_id": null,
-                "role_id": "bob",
-                "segment_id": null,
-                "signal": "review"
-              }
-            ],
-            "task_intent": "release notes",
-            "time": "2026-02-20T10:00:00+08:00",
-            "user_ids": [
-              "alice",
-              "bob"
-            ],
-            "version": 1
-          },
-          {
-            "card": {
-              "anchors": [],
-              "failed_shape": null,
-              "principle": "strip debug symbols",
-              "problem": "large images",
-              "task_intent": "artifact size",
-              "technical_context": null,
-              "validation": null
-            },
-            "confidence": 0.7,
-            "content": "artifact size｜large images｜strip debug symbols",
-            "exp_status": "candidate",
-            "id": "exp-release-6",
-            "lifecycle": "active",
-            "sources": [],
-            "task_intent": "artifact size",
-            "time": "2026-03-02T10:00:00+08:00",
-            "user_ids": [
-              "bob"
-            ],
-            "version": 1
-          },
-          {
-            "card": {
-              "anchors": [],
-              "failed_shape": null,
-              "principle": "run monthly drills",
-              "problem": "unpracticed rollback",
-              "task_intent": "rollback drills",
-              "technical_context": null,
-              "validation": null
-            },
-            "confidence": 0.5,
-            "content": "rollback drills｜unpracticed rollback｜run monthly drills",
-            "exp_status": "candidate",
-            "id": "exp-release-7",
-            "lifecycle": "active",
-            "sources": [],
-            "task_intent": "rollback drills",
-            "time": "2026-03-06T10:00:00+08:00",
-            "user_ids": [],
-            "version": 1
           }
         ],
         "total": 6
@@ -7981,40 +6614,6 @@
           {
             "card": {
               "anchors": [],
-              "failed_shape": "two jobs push the same tag",
-              "principle": "serialize tag pushes",
-              "problem": "race on tags",
-              "task_intent": "parallel release jobs",
-              "technical_context": "GitLab runners",
-              "validation": null
-            },
-            "confidence": 0.3,
-            "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-            "exp_status": "failed_attempt",
-            "id": "exp-release-3",
-            "lifecycle": "active",
-            "sources": [
-              {
-                "action": null,
-                "chat_time": "2026-02-03T10:00:00+08:00",
-                "content": "it raced again",
-                "conversation_id": null,
-                "message_id": null,
-                "role_id": null,
-                "segment_id": null,
-                "signal": "none"
-              }
-            ],
-            "task_intent": "parallel release jobs",
-            "time": "2026-02-03T10:00:00+08:00",
-            "user_ids": [
-              "carol"
-            ],
-            "version": 1
-          },
-          {
-            "card": {
-              "anchors": [],
               "failed_shape": null,
               "principle": "generate notes from PR titles",
               "problem": "missing context",
@@ -8044,6 +6643,40 @@
             "user_ids": [
               "alice",
               "bob"
+            ],
+            "version": 1
+          },
+          {
+            "card": {
+              "anchors": [],
+              "failed_shape": "two jobs push the same tag",
+              "principle": "serialize tag pushes",
+              "problem": "race on tags",
+              "task_intent": "parallel release jobs",
+              "technical_context": "GitLab runners",
+              "validation": null
+            },
+            "confidence": 0.3,
+            "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+            "exp_status": "failed_attempt",
+            "id": "exp-release-3",
+            "lifecycle": "active",
+            "sources": [
+              {
+                "action": null,
+                "chat_time": "2026-02-03T10:00:00+08:00",
+                "content": "it raced again",
+                "conversation_id": null,
+                "message_id": null,
+                "role_id": null,
+                "segment_id": null,
+                "signal": "none"
+              }
+            ],
+            "task_intent": "parallel release jobs",
+            "time": "2026-02-03T10:00:00+08:00",
+            "user_ids": [
+              "carol"
             ],
             "version": 1
           }
@@ -8070,11 +6703,33 @@
       "data": {
         "entry_detail_list": [
           {
-            "content": "first friday release shipped",
-            "id": "tl-release-1",
-            "time": "2026-01-09T18:00:00+08:00",
+            "content": "artifact signing live",
+            "id": "tl-release-6",
+            "time": "2026-03-08T18:00:00+08:00",
             "user_ids": [
-              "alice"
+              "bob"
+            ]
+          },
+          {
+            "content": "changelog check added",
+            "id": "tl-release-5",
+            "time": "2026-03-02T18:00:00+08:00",
+            "user_ids": [
+              "bob"
+            ]
+          },
+          {
+            "content": "holiday freeze started",
+            "id": "tl-release-4",
+            "time": "2026-02-12T18:00:00+08:00",
+            "user_ids": []
+          },
+          {
+            "content": "CI tagging enabled",
+            "id": "tl-release-3",
+            "time": "2026-02-02T18:00:00+08:00",
+            "user_ids": [
+              "carol"
             ]
           },
           {
@@ -8086,33 +6741,11 @@
             ]
           },
           {
-            "content": "CI tagging enabled",
-            "id": "tl-release-3",
-            "time": "2026-02-02T18:00:00+08:00",
+            "content": "first friday release shipped",
+            "id": "tl-release-1",
+            "time": "2026-01-09T18:00:00+08:00",
             "user_ids": [
-              "carol"
-            ]
-          },
-          {
-            "content": "holiday freeze started",
-            "id": "tl-release-4",
-            "time": "2026-02-12T18:00:00+08:00",
-            "user_ids": []
-          },
-          {
-            "content": "changelog check added",
-            "id": "tl-release-5",
-            "time": "2026-03-02T18:00:00+08:00",
-            "user_ids": [
-              "bob"
-            ]
-          },
-          {
-            "content": "artifact signing live",
-            "id": "tl-release-6",
-            "time": "2026-03-08T18:00:00+08:00",
-            "user_ids": [
-              "bob"
+              "alice"
             ]
           }
         ],
@@ -8136,18 +6769,18 @@
       "data": {
         "entry_detail_list": [
           {
+            "content": "holiday freeze started",
+            "id": "tl-release-4",
+            "time": "2026-02-12T18:00:00+08:00",
+            "user_ids": []
+          },
+          {
             "content": "CI tagging enabled",
             "id": "tl-release-3",
             "time": "2026-02-02T18:00:00+08:00",
             "user_ids": [
               "carol"
             ]
-          },
-          {
-            "content": "holiday freeze started",
-            "id": "tl-release-4",
-            "time": "2026-02-12T18:00:00+08:00",
-            "user_ids": []
           }
         ],
         "total": 6
@@ -18744,21 +17377,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -18798,41 +17431,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -18845,44 +17449,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -18899,13 +17514,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -18915,20 +17542,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -18939,17 +17572,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],
@@ -19246,21 +17873,21 @@
           {
             "decisions": [
               {
-                "content": "use redis for session cache",
-                "id": "dec-cache-1",
-                "time": "2026-01-10T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
                 "content": "evict with LRU and ttl",
                 "id": "dec-cache-2",
                 "time": "2026-02-18T10:00:00+08:00",
                 "user_ids": [
                   "carol",
                   "alice"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use redis for session cache",
+                "id": "dec-cache-1",
+                "time": "2026-01-10T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
                 ],
                 "user_labels": {}
               }
@@ -19300,41 +17927,12 @@
           {
             "decisions": [
               {
-                "content": "release every friday",
-                "id": "dec-release-1",
-                "time": "2026-01-05T10:00:00+08:00",
+                "content": "sign release artifacts",
+                "id": "dec-release-6",
+                "time": "2026-03-05T11:00:00+08:00",
                 "user_ids": [
-                  "alice",
                   "bob"
                 ],
-                "user_labels": {
-                  "alice": "Alice",
-                  "bob": "Bob"
-                }
-              },
-              {
-                "content": "use semantic versioning",
-                "id": "dec-release-2",
-                "time": "2026-01-08T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "tag every build in CI",
-                "id": "dec-release-3",
-                "time": "2026-02-01T11:00:00+08:00",
-                "user_ids": [
-                  "carol"
-                ],
-                "user_labels": {}
-              },
-              {
-                "content": "freeze releases before holidays",
-                "id": "dec-release-4",
-                "time": "2026-02-10T11:00:00+08:00",
-                "user_ids": [],
                 "user_labels": {}
               },
               {
@@ -19347,44 +17945,55 @@
                   "carol"
                 ],
                 "user_labels": {}
+              },
+              {
+                "content": "freeze releases before holidays",
+                "id": "dec-release-4",
+                "time": "2026-02-10T11:00:00+08:00",
+                "user_ids": [],
+                "user_labels": {}
+              },
+              {
+                "content": "tag every build in CI",
+                "id": "dec-release-3",
+                "time": "2026-02-01T11:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ],
+                "user_labels": {}
+              },
+              {
+                "content": "use semantic versioning",
+                "id": "dec-release-2",
+                "time": "2026-01-08T10:00:00+08:00",
+                "user_ids": [
+                  "alice"
+                ],
+                "user_labels": {}
               }
             ],
             "domain": "开发",
             "experiences": [
               {
-                "confidence": 0.9,
-                "content": "speed up release build｜cold cache｜warm the build cache",
-                "exp_status": "verified",
-                "id": "exp-release-1",
-                "lifecycle": "stale",
-                "task_intent": "speed up release build",
-                "time": "2026-01-06T10:00:00+08:00",
-                "user_ids": [
-                  "alice"
-                ]
+                "confidence": 0.5,
+                "content": "rollback drills｜unpracticed rollback｜run monthly drills",
+                "exp_status": "candidate",
+                "id": "exp-release-7",
+                "lifecycle": "active",
+                "task_intent": "rollback drills",
+                "time": "2026-03-06T10:00:00+08:00",
+                "user_ids": []
               },
               {
-                "confidence": 0.5,
-                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "confidence": 0.7,
+                "content": "artifact size｜large images｜strip debug symbols",
                 "exp_status": "candidate",
-                "id": "exp-release-2",
+                "id": "exp-release-6",
                 "lifecycle": "active",
-                "task_intent": "pin toolchain",
-                "time": "2026-01-12T10:00:00+08:00",
+                "task_intent": "artifact size",
+                "time": "2026-03-02T10:00:00+08:00",
                 "user_ids": [
                   "bob"
-                ]
-              },
-              {
-                "confidence": 0.3,
-                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
-                "exp_status": "failed_attempt",
-                "id": "exp-release-3",
-                "lifecycle": "active",
-                "task_intent": "parallel release jobs",
-                "time": "2026-02-03T10:00:00+08:00",
-                "user_ids": [
-                  "carol"
                 ]
               },
               {
@@ -19401,13 +18010,25 @@
                 ]
               },
               {
-                "confidence": 0.7,
-                "content": "artifact size｜large images｜strip debug symbols",
-                "exp_status": "candidate",
-                "id": "exp-release-6",
+                "confidence": 0.3,
+                "content": "parallel release jobs｜race on tags｜serialize tag pushes",
+                "exp_status": "failed_attempt",
+                "id": "exp-release-3",
                 "lifecycle": "active",
-                "task_intent": "artifact size",
-                "time": "2026-03-02T10:00:00+08:00",
+                "task_intent": "parallel release jobs",
+                "time": "2026-02-03T10:00:00+08:00",
+                "user_ids": [
+                  "carol"
+                ]
+              },
+              {
+                "confidence": 0.5,
+                "content": "pin toolchain｜drifting compilers｜pin versions in CI",
+                "exp_status": "candidate",
+                "id": "exp-release-2",
+                "lifecycle": "active",
+                "task_intent": "pin toolchain",
+                "time": "2026-01-12T10:00:00+08:00",
                 "user_ids": [
                   "bob"
                 ]
@@ -19417,20 +18038,26 @@
             "space_id": "space-alpha",
             "timeline": [
               {
-                "content": "first friday release shipped",
-                "id": "tl-release-1",
-                "time": "2026-01-09T18:00:00+08:00",
+                "content": "artifact signing live",
+                "id": "tl-release-6",
+                "time": "2026-03-08T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
               },
               {
-                "content": "semver adopted",
-                "id": "tl-release-2",
-                "time": "2026-01-15T18:00:00+08:00",
+                "content": "changelog check added",
+                "id": "tl-release-5",
+                "time": "2026-03-02T18:00:00+08:00",
                 "user_ids": [
-                  "alice"
+                  "bob"
                 ]
+              },
+              {
+                "content": "holiday freeze started",
+                "id": "tl-release-4",
+                "time": "2026-02-12T18:00:00+08:00",
+                "user_ids": []
               },
               {
                 "content": "CI tagging enabled",
@@ -19441,17 +18068,11 @@
                 ]
               },
               {
-                "content": "holiday freeze started",
-                "id": "tl-release-4",
-                "time": "2026-02-12T18:00:00+08:00",
-                "user_ids": []
-              },
-              {
-                "content": "changelog check added",
-                "id": "tl-release-5",
-                "time": "2026-03-02T18:00:00+08:00",
+                "content": "semver adopted",
+                "id": "tl-release-2",
+                "time": "2026-01-15T18:00:00+08:00",
                 "user_ids": [
-                  "bob"
+                  "alice"
                 ]
               }
             ],

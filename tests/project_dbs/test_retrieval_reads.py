@@ -323,9 +323,64 @@ def test_get_messages_by_ids_matches_the_store_back_fill(pg_db, world):
 
 
 # ---------- get by id ----------
-# RetrievalStore now reads through these methods, so its SQL is no longer an oracle here:
-# equivalence with the pre-migration reads is held by tests/project_memory/
-# test_golden_interfaces.py (get/memory/{id} on episodes, messages and Turns).
+def _store_get(pg_db, spaces, domains, kind, memory_id, conversation):
+    from memos.project_memory.store import AmbiguousMemoryError, RetrievalStore
+
+    params = {**store_params(spaces, domains), "id": memory_id, "kind": kind,
+              "conversation": conversation}  # fmt: skip
+    store = RetrievalStore(pg_db.pool)
+    with store.cursor() as cur:
+        try:
+            return store._get_evidence(cur, params, False)
+        except AmbiguousMemoryError:
+            return "ambiguous"
+
+
+@pytest.mark.parametrize(
+    ("kind", "memory_id"),
+    [("episode", "ea1"), ("episode", "ea3"), ("episode", "ed1"), ("episode", "ed2"),
+     ("message", "m1"), ("message", "m2"), ("message", "m4"), ("message", "n2"),
+     ("turn", "u1"), ("turn", "u2"), ("turn", "v1"), ("turn", "w1"), ("turn", "missing")],
+)  # fmt: skip
+def test_find_matches_the_store_get(pg_db, world, kind, memory_id):
+    h = world["h"]
+    if kind == "episode":
+        memory_id = f"{h}_{memory_id}"
+    finder = {"episode": pg_db.find_episode, "message": pg_db.find_message,
+              "turn": pg_db.find_turn}[kind]  # fmt: skip
+    for spaces, domains in scopes(world):
+        for conversation in (None, "c1", "c2"):
+            expected = _store_get(pg_db, spaces, domains, kind, memory_id, conversation)
+            found = finder(memory_id, spaces, conversation, domains)
+            assert len(found) <= 2
+            if expected is None:
+                assert found == [], (spaces, domains, conversation)
+                continue
+            if expected == "ambiguous":
+                assert len(found) == 2, (spaces, domains, conversation)
+                continue
+            (one,) = found
+            if kind == "episode":
+                got = (
+                    one.id,
+                    one.space_id,
+                    one.conversation_key,
+                    one.topic_id,
+                    one.episode_summary,
+                )
+                want = (expected["id"], expected["space_id"], expected["conversation_id"],
+                        expected["topic_id"], expected["content"])  # fmt: skip
+            elif kind == "message":
+                got, want = message_key(one), message_key(expected)
+            else:
+                got = (one.turn.turn_id, one.turn.conversation_key, one.turn.msg_ids,
+                       one.space_id, one.episode_id, one.topic_id, one.turn.content)  # fmt: skip
+                want = (expected["id"], expected["conversation_id"], expected["message_ids"],
+                        expected["space_id"], expected["episode_id"], expected["topic_id"],
+                        expected["content"])  # fmt: skip
+            assert got == want, (spaces, domains, conversation)
+
+
 def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
     a, b = world["a"], world["b"]
     found = pg_db.find_message("m1", None)
@@ -335,7 +390,47 @@ def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
 
 
 # ---------- conversation messages ----------
-# Equivalence with the pre-migration store: see the note above (get/message in the golden test).
+def _store_messages(pg_db, spaces, domains, conversation, limit):
+    from memos.project_memory.store import (
+        AmbiguousMemoryError,
+        MissingSpaceError,
+        RetrievalStore,
+        Scope,
+    )
+
+    scope = Scope(None, None if spaces is None else tuple(spaces), tuple(domains or ()))
+    try:
+        return RetrievalStore(pg_db.pool).messages(scope, conversation, limit)
+    except MissingSpaceError:
+        return SpaceNotFoundError
+    except AmbiguousMemoryError:
+        return AmbiguousConversationError
+
+
+def _projected(messages) -> list[dict]:
+    """The store's output shape: its columns without msg_seq, None values dropped."""
+    out = []
+    for m in messages:
+        data = m.model_dump(exclude={"msg_seq"})
+        out.append({k: v for k, v in data.items() if v is not None})
+    return out
+
+
+def test_conversation_messages_match_the_store(pg_db, world):
+    w = world
+    extra_scopes = [([w["a"], "missing"], None), ([w["a"], w["c"]], None)]
+    for spaces, domains in [*scopes(w), *extra_scopes]:
+        for conversation in ("c1", "c2", "nope"):
+            for limit in (None, 2, 50):
+                expected = _store_messages(pg_db, spaces, domains, conversation, limit)
+                if isinstance(expected, type):
+                    with pytest.raises(expected):
+                        pg_db.list_conversation_messages(conversation, spaces, limit, domains)
+                    continue
+                got = pg_db.list_conversation_messages(conversation, spaces, limit, domains)
+                assert _projected(got) == expected, (spaces, domains, conversation, limit)
+
+
 def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     a, b = world["a"], world["b"]
     page = pg_db.list_conversation_messages("c1", [a], 2)
