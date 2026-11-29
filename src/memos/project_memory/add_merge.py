@@ -509,13 +509,17 @@ def prepare_merge(hub: ModelHub, plan: dict) -> dict:
         for key in ("episode_id", "space_id", "staging", "staged_updates", "formation", "warnings")
     }
     out.update(topics=[], kind="stage", linked_topic_ids=[], created_topic_ids=[])
+    if attachment := plan.get("attachment"):
+        out["attachment"] = deepcopy(attachment)
+        out["created_topic_ids"] = list(attachment["created_topic_ids"])
     for assignment in plan["assignments"]:
         basis = assignment["topic"]
         proposed = deepcopy(basis)
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
-        # Written in stage3 as the Episodes attached (attach_metadata).
-        proposed.update(assignment.get("metadata") or {})
+        if not attachment:
+            # In-flight plans from before independent attachment carry their prepared metadata.
+            proposed.update(assignment.get("metadata") or {})
         episodes = assignment["episodes"]
         drafts = _apply_drafts(hub, proposed, episodes)
         episode_ids = [ep["id"] for ep in episodes]
