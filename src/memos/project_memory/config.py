@@ -1,7 +1,7 @@
 """项目记忆自己的配置：模型、向量模型、存储。全部走 MemOS 现成的工厂（LLMFactory / EmbedderFactory）。
 
 为什么单独配：核心的 `llm` 温度是 `MOS_CHAT_TEMPERATURE`（默认 0.8），项目记忆的提示词要求温度 0；
-判别题可以用更便宜的模型；项目记忆迁移前用自己的库（11/16 定）。没配的项一律退回核心的配置。
+判别题可以用更便宜的模型。没配的项一律退回核心的配置。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -21,7 +21,7 @@
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
 | PROJECT_MEMORY_POSTGRES_MAX_CONNECTIONS | 10 | 连接池上限；并行整理时每个线程占一个 |
-| PROJECT_MEMORY_NAIVE_TZ | 服务器本地时区 | 没带时区的 chat_time 按这个偏移理解，如 `+08:00`（只认偏移写法） |
+| PROJECT_MEMORY_NAIVE_TZ | 见说明 | 没带时区的时间按这个时区理解：Add 受理的 chat_time 只认偏移写法（如 `+08:00`，默认 `+00:00`）；读取时的日期 filter 按时区名（默认 `Asia/Shanghai`） |
 """
 
 from __future__ import annotations

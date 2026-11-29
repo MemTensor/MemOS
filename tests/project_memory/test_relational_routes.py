@@ -41,7 +41,8 @@ def http(add_store, project_db):
     plugin._service = service
     acceptance = AddAcceptance(add_store)
     plugin._runtime = SimpleNamespace(
-        accept=lambda request: {"task_id": acceptance.accept(request).task_id}
+        accept=lambda request: {"task_id": acceptance.accept(request).task_id},
+        status=acceptance.status,
     )
     with patch(
         "memos.api.handlers.init_server",
@@ -431,6 +432,50 @@ def test_add_errors_carry_reason(http):
     response = add(http, None)
     assert response.status_code == 422 and response.json()["reason"] == "SCOPE_REQUIRED"
     assert add(http, space_id).status_code == 200
+
+
+def test_scheduler_status_reports_project_tasks(http, monkeypatch):
+    """A project task answers from the plugin; a core status of the same task is merged in."""
+    import memos.api.routers.server_router as server_router
+
+    core = {}
+    monkeypatch.setattr(
+        server_router.handlers.scheduler_handler,
+        "handle_scheduler_status",
+        lambda **kw: core.get((kw["task_id"], kw["user_id"]))
+        or {"code": 200, "message": "core", "data": []},
+    )
+
+    def status(task_id, user_id="member"):
+        response = http.client.get(
+            "/product/scheduler/status", params={"user_id": user_id, "task_id": task_id}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    space_id = create(http)["space_id"]
+    task_id = add(http, space_id, task_id="task-1").json()["data"][0]["task_id"]
+    (task,) = status(task_id)["data"]
+    assert task["task_id"] == task_id and task["status"] == "completed"
+    project = task["memory_views"]["project"]
+    assert project["memory_ids"] == [] and project["open_episode_messages"] == 1
+
+    # The same add also wrote personal memory that is still running: the merged task runs.
+    core[task_id, "member"] = SimpleNamespace(
+        data=[{"status": "in_progress", "memory_views": {"added": 2, "updated": 1, "deleted": 0}}]
+    )
+    (merged,) = status(task_id)["data"]
+    assert merged["status"] == "in_progress"
+    assert {k: merged["memory_views"][k] for k in ("added", "updated", "deleted")} == {
+        "added": 2,
+        "updated": 1,
+        "deleted": 0,
+    }
+    assert merged["memory_views"]["project"] == project
+
+    # Another user's task id, or an unknown one, is the core's.
+    assert status(task_id, user_id="other")["message"] == "core"
+    assert status("missing")["message"] == "core"
 
 
 def test_project_scope_is_checked_on_add_and_search(http):
