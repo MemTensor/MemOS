@@ -44,8 +44,8 @@ class ProjectHTTPError(HTTPException):
         self.reason = reason
 
 
-# Set while the retrieval service answers a request's project views, so the plugin's own
-# search hooks treat the request as personal-only. Copied into provider threads with the context.
+# Set while the retrieval service answers a request's project views, so the core search handler
+# treats the request as personal-only. Copied into provider threads with the context.
 _retrieval_serves = ContextVar("project_retrieval_serves", default=False)
 
 

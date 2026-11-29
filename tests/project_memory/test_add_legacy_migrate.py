@@ -94,7 +94,14 @@ def test_migration_preserves_identity_and_archives_exceptions(add_store, project
     assert plan.report()["counts"]["messages"] == 1
     apply_migration(add_store, plan)
     assert [d.domain for d in project_db.list_domains("legacy-space")] == ["development"]
-    assert project_db.get_entry("experience").topic_id == "topic-b"
+    # The experience lives in its last topic and keeps the other legacy topic links.
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            "SELECT topic_id, extra->'legacy_topic_ids' AS legacy FROM project_entries "
+            "WHERE id = 'experience'"
+        )
+        row = cursor.fetchone()
+    assert [*row["legacy"], row["topic_id"]] == ["topic-a", "topic-b"]
     assert plan.archive.get_experience("orphan", "legacy-space").principle == "Keep a backup"
     episode = add_store.load_episode("episode")
     assert episode["outcome"] == "committed"
