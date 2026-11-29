@@ -518,8 +518,8 @@ class RetrievalStore:
         if not scope.spaces:
             raise MissingSpaceError
         self._assert_spaces(scope.spaces)
-        # related_id is ignored for now.
-        _, bounds = parse_topic_filters({k: v for k, v in filters.items() if k != "related_id"})
+        # related_id is still validated but does not filter for now.
+        _, bounds = parse_topic_filters(filters)
         ranges = defaultdict(dict)
         for field, op, bound in bounds:
             ranges[field][op] = bound
