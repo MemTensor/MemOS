@@ -2062,7 +2062,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -2203,7 +2202,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -2512,7 +2510,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -3224,7 +3221,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -3536,7 +3532,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -3917,7 +3912,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -4229,7 +4223,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -4894,7 +4887,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -4964,7 +4956,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -5732,7 +5723,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -6223,7 +6213,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -8020,7 +8009,6 @@
         ],
         "id": "topic_deploy_rollback",
         "kind": "topic",
-        "rank_time": "2026-03-20T08:00:00+08:00",
         "sources": [
           {
             "agent_id": "agent-ops",
@@ -10226,7 +10214,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -10562,7 +10549,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.916667,
             "space_id": "space-alpha",
             "timeline": [
@@ -10724,7 +10710,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.916667,
             "space_id": "space-alpha",
             "timeline": [],
@@ -10920,7 +10905,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -11023,7 +11007,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.921371,
             "space_id": "space-alpha",
             "timeline": [],
@@ -11273,7 +11256,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -11422,7 +11404,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.916667,
             "space_id": "space-alpha",
             "timeline": [],
@@ -11641,7 +11622,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -12019,7 +11999,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -12381,7 +12360,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -12645,7 +12623,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -12909,7 +12886,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -13631,7 +13607,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -13868,7 +13843,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -14298,7 +14272,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -14539,7 +14512,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -14776,7 +14748,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -15057,7 +15028,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.897569,
             "space_id": "space-alpha",
             "timeline": [],
@@ -15278,7 +15248,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -15772,7 +15741,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.961144,
             "space_id": "space-alpha",
             "timeline": [],
@@ -16013,7 +15981,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.961144,
             "space_id": "space-alpha",
             "timeline": [],
@@ -16513,7 +16480,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.947421,
             "space_id": "space-alpha",
             "timeline": [],
@@ -16747,7 +16713,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.947421,
             "space_id": "space-alpha",
             "timeline": [],
@@ -17025,7 +16990,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -17259,7 +17223,6 @@
             "domain": "运维",
             "experiences": [],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "relativity": 0.912698,
             "space_id": "space-alpha",
             "timeline": [],
@@ -18082,7 +18045,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
@@ -18579,7 +18541,6 @@
               }
             ],
             "id": "topic_deploy_rollback",
-            "rank_time": "2026-03-20T08:00:00+08:00",
             "space_id": "space-alpha",
             "timeline": [
               {
