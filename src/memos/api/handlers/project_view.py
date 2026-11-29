@@ -171,8 +171,8 @@ def accept_add(request: Any) -> dict[str, Any]:
     return _call(H.PROJECT_MEMORY_ACCEPT, request=request)
 
 
-def delete_topics(request: Any) -> dict[str, Any]:
-    return _call(H.PROJECT_MEMORY_DELETE, request=request) or {}
+def delete_topics(request: Any) -> dict[str, Any] | None:
+    return _call(H.PROJECT_MEMORY_DELETE, request=request)
 
 
 def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]:

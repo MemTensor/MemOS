@@ -123,6 +123,7 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
                 getattr(project_db, "schema_name", None)
                 or os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA")
                 or "project_memory",
+                components.get("project_db"),
             ),
             _query_embedder(embedder),
         )

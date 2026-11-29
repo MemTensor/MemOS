@@ -108,7 +108,7 @@ def test_service_delete_without_space_uses_relational_delete(add_store, project_
 
     out = service.delete(SimpleNamespace(space_id=None, memory_ids=["topic_a", "topic_gone"]))
 
-    assert out == {"deleted_topic_ids": ["topic_a"]}
+    assert out is None  # delete/memory returns no data
     assert project_db.get_topics_detail(["topic_a"]) == []
 
 
