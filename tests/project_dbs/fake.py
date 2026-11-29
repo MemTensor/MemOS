@@ -530,7 +530,6 @@ class FakeProjectDB(BaseProjectDB):
                 for k, r in self._rows.items()
                 if not (r["parent_decision_id"] == decision_id and r["status"] == CONFLICT)
             }
-            return self._entry(row)
 
     def delete_topics(self, topic_ids):
         with self._lock:
