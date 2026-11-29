@@ -118,8 +118,7 @@ class BaseProjectDB(ABC):
         """get/memory by space_id. Topics by update_time (modification) newest first, then
         id. Each topic carries at most preview_size ACTIVE entries per type, without
         history/conflicts: the entries of the type with the newest entry update_time (then
-        id). Decisions and experiences are returned in that order; timeline entries are
-        returned oldest chat_time first."""
+        id), returned in that order for every type."""
 
     @abstractmethod
     def list_entries(
