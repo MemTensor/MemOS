@@ -317,6 +317,43 @@ class Turn(BaseModel):  # one turns row: the semantic search document of one ord
     embedding: list[float] | None = Field(default=None, exclude=True)  # write-only
 
 
+class AddStage(IntEnum):  # add_jobs.stage: only moves forward
+    EPISODE_OPEN = 0  # accumulating messages
+    SEGMENT = 1  # waiting to be segmented (S1)
+    EXTRACT = 2  # waiting for extraction (S2)
+    ORGANIZE_TOPICS = 3  # waiting for topic processing (S3)
+    ORGANIZE_ENTRIES = 4  # waiting for decision / experience processing (S4)
+    DONE = 5  # finished
+
+
+class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episode, created with it
+    episode_id: str  # primary key, references episodes.id (cascade delete)
+    project_id: str
+    space_id: str
+    conversation_key: str
+    previous_episode_id: str | None = None  # copy of episodes.previous_episode_id: S1/S3/S4
+    # of this Episode start only after the previous one finished that stage (no join to claim)
+    user_id: str  # caller of the first message
+    task_ids: list[str]  # every Task with messages in this Episode; get/status looks up by it
+    domain_ids: list[str]  # candidate domains given on acceptance; ids survive renames
+    stage: AddStage = AddStage.EPISODE_OPEN
+    outcome: Literal["pending", "committed", "staged", "skipped", "failed"] = "pending"
+    attempt: int = 0  # failures in the current stage; reset when the stage advances,
+    # outcome becomes failed at the third
+    lease_token: str | None = None  # worker holding the job; advance / fail check it
+    lease_until: AwareDatetime | None = None  # lease expiry; claimable again afterwards
+    accept_time: AwareDatetime  # acceptance of the first message; TopicChangeSet.accept_time,
+    # claim order
+    close_due_time: AwareDatetime | None = None  # close deadline; set only while EPISODE_OPEN
+    next_retry_time: AwareDatetime | None = None  # re-delivery time after a retryable error
+    drafts: list[JsonPart] = Field(default_factory=list)  # S2 Drafts, not parsed by storage
+    organize_result: JsonPart | None = None  # classification plan, ChangeSet, conflict counts;
+    # maintained by the algorithm, not parsed by storage
+    topic_ids: list[str] = Field(default_factory=list)  # commit receipt; get/status memory_ids
+    error: JsonPart | None = None  # latest error (PipelineError); final when outcome = failed
+    update_time: AwareDatetime  # latest conditional update
+
+
 # ---------- retrieval reads of Add's rows (see BaseProjectDB: episodes, messages, turns) ----------
 # A message or Turn is visible through an Episode of the scope (space, domain of the Episode's
 # topic, Episode created after the space clear_time); space_id / episode_id / topic_id say which.
