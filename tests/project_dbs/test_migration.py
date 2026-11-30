@@ -311,7 +311,7 @@ def test_init_migrates_the_project_memory_schema(pg_db, pg_conn, monkeypatch):
         seed(cur, "project_memory")
     store = PostgresProjectDB(pg_db.config)
     try:
-        (topic,) = store.get_topics_detail(["topic_old1"])
+        (topic,) = store.get_topics_detail(None, ["topic_old1"])
         assert [d.content for d in topic.decisions] == ["Export daily."]
         (d,) = topic.decisions
         assert [h.content for h in d.history] == ["Export weekly.", "Export monthly."]

@@ -56,10 +56,10 @@ def world(pg_db):
                 ],
             )
         )
-        if updated != NOW:  # filters compare the topic modification time
+        if updated != NOW:  # filters compare the topic conversation time
             with pg_db._tx() as cur:
                 cur.execute(
-                    "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
+                    "UPDATE project_memory.topics SET last_chat_time = %s WHERE id = %s",
                     (updated, result.topic_id),
                 )
         return result.topic_id
@@ -131,7 +131,13 @@ RECENT = [TopicFilter(update_time=TimeRange(gte=NOW - timedelta(days=1)))]
 
 def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
     hits = pg_db.search_entries_by_embedding(
-        None, [world["space"].id], Q, world["topics"], domains=["dev"], filters=RECENT, per_topic=2
+        None,
+        [world["space"].id],
+        Q,
+        topic_ids=world["topics"],
+        domains=["dev"],
+        filters=RECENT,
+        per_topic=2,
     )
     got = [(h.entry.topic_id, h.entry.content, round(h.score, 3)) for h in hits]
     assert got == [
@@ -149,20 +155,23 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
 def test_embedding_scope_filters(pg_db, world):
     space_id, topics = world["space"].id, world["topics"]
     found = {
-        h.entry.topic_id for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topics)
+        h.entry.topic_id
+        for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics)
     }
     assert found == {world["a"], world["b"], world["ops"], world["old"]}  # retired skipped
-    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topics, domains=["ops"])
+    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics, domains=["ops"])
     assert [h.entry.content for h in ops] == ["rollback ops"]
-    assert pg_db.search_entries_by_embedding(None, [], Q, topics) == []
-    assert pg_db.search_entries_by_embedding(None, [space_id], Q, []) == []
-    assert pg_db.search_entries_by_embedding(None, [space_id], Q, topics, per_topic=0) == []
+    assert pg_db.search_entries_by_embedding(None, [], Q, topic_ids=topics) == []
+    assert pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[]) == []
+    assert (
+        pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics, per_topic=0) == []
+    )
 
 
 def test_fulltext_matches_any_term_and_folds_children(pg_db, world):
     space_id, topics = world["space"].id, world["topics"]
     hits = pg_db.search_entries_by_fulltext(
-        None, [space_id], "rollback nothing", topics, domains=["dev"], filters=RECENT
+        None, [space_id], "rollback nothing", topic_ids=topics, domains=["dev"], filters=RECENT
     )
     scores = [h.score for h in hits]
     assert scores == sorted(scores, reverse=True) and all(s > 0 for s in scores)
@@ -172,8 +181,8 @@ def test_fulltext_matches_any_term_and_folds_children(pg_db, world):
     assert by_topic[world["a"]] == ["use plan B"]  # history row
     assert set(by_topic[world["b"]]) == {"keep the cache", "rollback drill done"}  # conflict
     assert set(by_topic) == {world["a"], world["b"]}
-    assert pg_db.search_entries_by_fulltext(None, [space_id], "   ", topics) == []
-    assert pg_db.search_entries_by_fulltext(None, [space_id], "nothing", topics) == []
+    assert pg_db.search_entries_by_fulltext(None, [space_id], "   ", topic_ids=topics) == []
+    assert pg_db.search_entries_by_fulltext(None, [space_id], "nothing", topic_ids=topics) == []
 
 
 @pytest.fixture
@@ -304,14 +313,14 @@ def test_entry_search_gives_the_same_rows_inside_a_transaction(pg_db, tied):
     with pg_db.transaction(1000) as cur:
         for session in ("c1", None):
             assert pg_db.search_entries_by_fulltext(
-                cur, [space_id], "rollback", ids, conversation_id=session
+                cur, [space_id], "rollback", topic_ids=ids, conversation_id=session
             ) == pg_db.search_entries_by_fulltext(
-                None, [space_id], "rollback", ids, conversation_id=session
+                None, [space_id], "rollback", topic_ids=ids, conversation_id=session
             )
             assert pg_db.search_entries_by_embedding(
-                cur, [space_id], Q, ids, conversation_id=session
+                cur, [space_id], Q, topic_ids=ids, conversation_id=session
             ) == pg_db.search_entries_by_embedding(
-                None, [space_id], Q, ids, conversation_id=session
+                None, [space_id], Q, topic_ids=ids, conversation_id=session
             )
 
 
@@ -416,3 +425,55 @@ def test_topic_recall_reproduces_the_retrieval_store_topic_query(pg_db, tied_top
             )
             got = [(h.topic.id, h.topic.space_id, h.score, h.in_conversation) for h in hits]
             assert expected and got == expected, (spaces, domains)
+
+
+# ---------- across the scope (no topic_ids), entry types, top_k ----------
+def test_scope_wide_search_without_topic_ids(pg_db, world):
+    space_id = world["space"].id
+    hits = pg_db.search_entries_by_embedding(None, [space_id], Q)
+    # every topic of the space with a match; the retired experience and the foreign space stay out
+    assert {h.entry.topic_id for h in hits} == {world["a"], world["b"], world["ops"], world["old"]}
+    assert all(h.entry.space_id == space_id for h in hits)
+    scores = [h.score for h in hits]
+    assert scores == sorted(scores, reverse=True)
+    # per_topic caps each topic, top_k the whole result (best first)
+    one_each = pg_db.search_entries_by_embedding(None, [space_id], Q, per_topic=1)
+    assert len(one_each) == 4 and len({h.entry.topic_id for h in one_each}) == 4
+    top = pg_db.search_entries_by_embedding(None, [space_id], Q, top_k=3)
+    assert [h.entry.content for h in top] == [h.entry.content for h in hits[:3]]
+    assert {h.entry.content for h in top} == {"use plan B", "rollback ops", "rollback old"}
+    assert pg_db.search_entries_by_embedding(None, [space_id], Q, top_k=0) == []
+    # filters and domains still apply without topic_ids
+    recent = pg_db.search_entries_by_embedding(None, [space_id], Q, filters=RECENT)
+    assert world["old"] not in {h.entry.topic_id for h in recent}
+    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, domains=["ops"])
+    assert [h.entry.content for h in ops] == ["rollback ops"]
+
+
+def test_entry_types_narrow_the_search(pg_db, world):
+    space_id = world["space"].id
+    timeline = pg_db.search_entries_by_embedding(None, [space_id], Q, entry_types=["timeline"])
+    assert [(h.entry.entry_type, h.entry.content) for h in timeline] == [
+        ("timeline", "rollback drill done")
+    ]
+    decisions = pg_db.search_entries_by_fulltext(
+        None, [space_id], "rollback", entry_types=["decision"]
+    )
+    assert decisions and {h.entry.entry_type for h in decisions} == {"decision"}
+    # a decision matched through its conflict row still counts as a decision
+    assert "keep the cache" in {h.entry.content for h in decisions}
+    both = pg_db.search_entries_by_fulltext(
+        None, [space_id], "rollback", entry_types=["decision", "timeline"]
+    )
+    assert {h.entry.entry_type for h in both} == {"decision", "timeline"}
+    assert pg_db.search_entries_by_fulltext(None, [space_id], "rollback", entry_types=[]) == []
+    assert (
+        pg_db.search_entries_by_embedding(None, [space_id], Q, entry_types=["experience"]) == []
+    )  # the only experience is retired
+
+
+def test_options_are_keyword_only(pg_db, world):
+    """topic_ids used to be the fourth positional argument; passing it there now raises
+    instead of being taken for the domains."""
+    with pytest.raises(TypeError):
+        pg_db.search_entries_by_fulltext(None, [world["space"].id], "rollback", [world["a"]])

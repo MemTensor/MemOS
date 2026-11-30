@@ -231,13 +231,13 @@ class FakeProjectDB(BaseProjectDB):
 
     @staticmethod
     def _recent(rows: list[dict]) -> list[dict]:
-        """RECENT_ORDER: entry update_time newest first, then id."""
+        """RECENT_ORDER: chat_time newest first, then id."""
         rows = sorted(rows, key=lambda r: r["id"])
-        return sorted(rows, key=lambda r: r["update_time"], reverse=True)
+        return sorted(rows, key=lambda r: r["chat_time"], reverse=True)
 
     def _ordered(self, rows: list[dict], entry_type: str, limit: int | None = None) -> list[dict]:
         """Without a limit: get_topics_detail order. With one: the list_topics preview, the
-        `limit` latest modified rows, newest first for every type."""
+        `limit` latest rows by chat_time, newest first for every type."""
         if limit is None:
             return sorted(rows, key=lambda r: (r["chat_time"], r["id"]))
         return self._recent(rows)[:limit]
@@ -297,13 +297,18 @@ class FakeProjectDB(BaseProjectDB):
     # ---------- reads ----------
     def list_topics(self, space_id, filters=None, page=1, size=10, preview_size=5):
         with self._lock:
+            # Topic filters and order use the conversation times.
             ids = [
                 k
                 for k, v in self._topics.items()
-                if v["space_id"] == space_id and self._matches(v, filters)
+                if v["space_id"] == space_id
+                and self._matches(
+                    {"create_time": v["first_chat_time"], "update_time": v["last_chat_time"]},
+                    filters,
+                )
             ]
             ids.sort()
-            ids.sort(key=lambda k: self._topics[k]["update_time"], reverse=True)
+            ids.sort(key=lambda k: self._topics[k]["last_chat_time"], reverse=True)
             chosen = ids if size is None else ids[(page - 1) * size : page * size]
             items = [self._topic(k, max(preview_size, 0)) for k in chosen]
             return Page[Topic](items=items, total=len(ids), page=page, size=size)
@@ -315,7 +320,7 @@ class FakeProjectDB(BaseProjectDB):
             chosen = [self._entry(r) for r in rows[(page - 1) * size : page * size]]
             return Page(items=chosen, total=len(rows), page=page, size=size)
 
-    def get_topics_detail(self, topic_ids, with_entries=True):
+    def get_topics_detail(self, cur, topic_ids, with_entries=True):
         with self._lock:
             return [
                 self._topic(k, None, with_entries)
@@ -550,14 +555,14 @@ class FakeProjectDB(BaseProjectDB):
         raise NotImplementedError
 
     def search_entries_by_embedding(
-        self, cur, space_ids, query_vec, topic_ids, domains=None, filters=None, per_topic=6,
-        conversation_id=None,
+        self, cur, space_ids, query_vec, *, domains=None, filters=None, top_k=None, per_topic=6,
+        topic_ids=None, entry_types=None, conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_fulltext(
-        self, cur, space_ids, query_text, topic_ids, domains=None, filters=None, per_topic=6,
-        conversation_id=None,
+        self, cur, space_ids, query_text, *, domains=None, filters=None, top_k=None, per_topic=6,
+        topic_ids=None, entry_types=None, conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 

@@ -151,10 +151,20 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
             migrate_legacy_layout(cur, ddl, schema)
             return "migrated"
         # Tables or indexes added after the first install; the DDL is IF NOT EXISTS throughout.
-        for added in ("turns", "idx_episodes_previous"):
+        for added in (
+            "turns",
+            "idx_episodes_previous",
+            "idx_topics_space_last_chat",
+            "idx_entries_topic_chat",
+        ):
             cur.execute("SELECT to_regclass(%s)", (f"{schema}.{added}",))
             if cur.fetchone()[0] is None:
                 cur.execute(ddl)
+                # Superseded by the conversation-time indexes above.
+                cur.execute(
+                    f"DROP INDEX IF EXISTS {schema}.idx_topics_space_updated, "
+                    f"{schema}.idx_entries_topic"
+                )
                 return "updated"
     return "current"
 
@@ -627,10 +637,12 @@ class PostgresProjectDB(BaseProjectDB):
             )
         return topics
 
-    def get_topics_detail(self, topic_ids: list[str], with_entries: bool = True) -> list[Topic]:
+    def get_topics_detail(
+        self, cur: Any | None, topic_ids: list[str], with_entries: bool = True
+    ) -> list[Topic]:
         if not topic_ids:
             return []
-        with self._tx() as cur:
+        with self._cursor(cur) as cur:
             topics = self._topics_by_id(cur, topic_ids, with_entries)
         return [topics[i] for i in dict.fromkeys(topic_ids) if i in topics]
 
@@ -720,7 +732,9 @@ class PostgresProjectDB(BaseProjectDB):
     # ---------- search ----------
     @staticmethod
     def _topic_scope(
-        space_ids: list[str], domains: list[str] | None, filters: list[TopicFilter] | None
+        space_ids: list[str],
+        domains: list[str] | None,
+        filters: list[TopicFilter] | None,
     ) -> tuple[str, list[Any]]:
         """Conditions on topic `t` (joined with its domain `d`): in the spaces and domains,
         within the topic time filters."""
@@ -829,21 +843,24 @@ class PostgresProjectDB(BaseProjectDB):
             return []
         return self._search_topics(cur, space_ids, text, domains, filters, top_k, conversation_id)
 
-    def _search_entries_in_topics(
+    def _search_entries(
         self,
         cur: Any | None,
         query: str | list[float],
-        topic_ids: list[str],
         space_ids: list[str],
         domains: list[str] | None,
         filters: list[TopicFilter] | None,
+        top_k: int | None,
         per_topic: int,
+        topic_ids: list[str] | None,
+        entry_types: list[str] | None,
         conversation_id: str | None,
     ) -> list[EntryHit]:
-        """The entry stage of retrieval: ACTIVE entries and decision child rows of the given
-        topics, a child folded into its decision, the best measure per (topic, entry), at most
-        per_topic entries per topic; ties put the topics of conversation_id first. Scores are
-        ts_rank_cd, or 1 - cosine distance."""
+        """The entry stage of retrieval: ACTIVE entries and decision child rows in the scope
+        (and topic_ids when given), a child folded into its decision, the best measure per
+        (topic, entry), at most per_topic entries per topic; ties put the topics of
+        conversation_id first; at most top_k (None: all). Scores are ts_rank_cd, or
+        1 - cosine distance."""
         semantic = not isinstance(query, str)
         if semantic:
             measure, measure_params = "x.embedding <=> %s::vector", [_vector_text(query)]
@@ -855,11 +872,16 @@ class PostgresProjectDB(BaseProjectDB):
             terms_params = [self._ts_config, query]
             condition, order = "x.search_tsv @@ q.value", "DESC"
         joins, where, scope_params = self._entry_scope("x", space_ids, domains, filters)
+        if topic_ids is not None:
+            where += " AND x.topic_id = ANY(%s)"
+            scope_params.append(list(topic_ids))
+        if entry_types is not None:
+            where += " AND x.entry_type = ANY(%s)"
+            scope_params.append(list(entry_types))
         matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
                 x.topic_id, {measure} AS measure
             FROM {self.schema}.project_entries x{joins}{terms}
-            WHERE x.topic_id = ANY(%s)
-              AND (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
+            WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
               AND {where} AND {condition}"""
         best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
             ORDER BY topic_id, id, measure {order}"""
@@ -867,7 +889,6 @@ class PostgresProjectDB(BaseProjectDB):
         # FALSE for a topic without conversations and NULL otherwise, so those topics come first.
         current = f""" (SELECT %s = ANY(t.conversation_ids) FROM {self.schema}.topics t
             WHERE t.id = ranked.topic_id) DESC NULLS LAST,"""
-        current_params = [conversation_id]
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT topic_id, id, measure FROM (
@@ -875,14 +896,14 @@ class PostgresProjectDB(BaseProjectDB):
                             PARTITION BY topic_id ORDER BY measure {order}, id) AS position
                         FROM ({best}) scored) ranked
                     WHERE position <= %s
-                    ORDER BY measure {order},{current} id, space_id""",
+                    ORDER BY measure {order},{current} id, space_id LIMIT %s""",
                 [
                     *measure_params,
                     *terms_params,
-                    list(topic_ids),
                     *scope_params,
                     per_topic,
-                    *current_params,
+                    conversation_id,
+                    top_k,
                 ],  # fmt: skip
             )
             rows = cur.fetchall()
@@ -896,39 +917,64 @@ class PostgresProjectDB(BaseProjectDB):
             if entry_id in entries
         ]
 
+    @staticmethod
+    def _no_entries(
+        space_ids: list[str],
+        top_k: int | None,
+        per_topic: int,
+        topic_ids: list[str] | None,
+        entry_types: list[str] | None,
+    ) -> bool:
+        return (
+            not space_ids
+            or per_topic <= 0
+            or (top_k is not None and top_k <= 0)
+            or (topic_ids is not None and not topic_ids)
+            or (entry_types is not None and not entry_types)
+        )
+
     def search_entries_by_embedding(
         self,
         cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
-        topic_ids: list[str],
+        *,
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
+        top_k: int | None = None,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
+        entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        if not space_ids or not topic_ids or per_topic <= 0:
+        if self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
-        return self._search_entries_in_topics(
-            cur, query_vec, topic_ids, space_ids, domains, filters, per_topic, conversation_id
-        )
+        return self._search_entries(
+            cur, query_vec, space_ids, domains, filters, top_k, per_topic, topic_ids,
+            entry_types, conversation_id,
+        )  # fmt: skip
 
     def search_entries_by_fulltext(
         self,
         cur: Any | None,
         space_ids: list[str],
         query_text: str,
-        topic_ids: list[str],
+        *,
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
+        top_k: int | None = None,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
+        entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        if not space_ids or not topic_ids or not query_text.strip() or per_topic <= 0:
+        text = query_text.strip()
+        if not text or self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
-        return self._search_entries_in_topics(
-            cur, query_text, topic_ids, space_ids, domains, filters, per_topic, conversation_id
-        )
+        return self._search_entries(
+            cur, text, space_ids, domains, filters, top_k, per_topic, topic_ids, entry_types,
+            conversation_id,
+        )  # fmt: skip
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
     # A message or Turn is read through an Episode that is visible: in the given spaces (None:

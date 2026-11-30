@@ -64,11 +64,11 @@ ENTRY_TYPES = {"decision": Decision, "experience": Experience, "timeline": Timel
 TOPIC_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
 _RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
 
-# Topic order of get/memory: latest modification first, stable for paging.
-TOPIC_ORDER = "t.update_time DESC, t.id"
+# Topic order of get/memory: latest conversation first, stable for paging.
+TOPIC_ORDER = "t.last_chat_time DESC, t.id"
 # Entry order of get/memory (list_entries, and the list_topics preview pick): latest
-# modification first, stable for paging.
-RECENT_ORDER = "e.update_time DESC, e.id"
+# chat_time first, stable for paging.
+RECENT_ORDER = "e.chat_time DESC, e.id"
 
 
 def filters_sql(
@@ -92,8 +92,9 @@ def filters_sql(
     return " AND (" + " OR ".join(groups) + ")" if groups else ""
 
 
-# Filters compare modification times, never the conversation (chat) times.
-TOPIC_TIME_COLUMNS = {"create_time": "t.create_time", "update_time": "t.update_time"}
+# Topic filters compare the conversation times: create_time is the first and update_time
+# the last chat time of the topic (the modification columns are not exposed).
+TOPIC_TIME_COLUMNS = {"create_time": "t.first_chat_time", "update_time": "t.last_chat_time"}
 ENTRY_TIME_COLUMNS = {"create_time": "e.create_time", "update_time": "e.update_time"}
 
 

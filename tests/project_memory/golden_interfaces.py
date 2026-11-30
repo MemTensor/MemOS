@@ -1990,6 +1990,20 @@ def _list_requests() -> list[Req]:
 def _get_requests() -> list[Req]:
     alpha = {"space_id": "space-alpha"}
     return [
+        # path ID only (#2669 rejects query parameters on get_memory/{id})
+        _get("get.path.topic", "topic_release_pipeline"),
+        _get("get.path.topic_extra_hidden", "topic_deploy_rollback"),
+        _get("get.path.decision", "dec-release-1"),
+        _get("get.path.decision_with_conflict", "dec-release-2"),
+        _get("get.path.history_child", "dec-release-1-h1"),
+        _get("get.path.conflict_child", "dec-rollback-1-c1"),
+        _get("get.path.experience_verified", "exp-release-1"),
+        _get("get.path.experience_failed_attempt", "exp-release-3"),
+        _get("get.path.experience_cache", "exp-cache-1"),
+        _get("get.path.experience_archived", "exp-release-4"),
+        _get("get.path.timeline", "tl-release-1"),
+        _get("get.path.timeline_ops", "tl-oncall-1"),
+        _get("get.path.episode_id", "ep-alpha-build-1"),
         _get("get.topic.content", "topic_release_pipeline", {**alpha, "view": "content"}),
         _get("get.topic.metadata", "topic_release_pipeline", {**alpha, "view": "metadata"}),
         _get("get.topic.extra_hidden", "topic_deploy_rollback", alpha),
