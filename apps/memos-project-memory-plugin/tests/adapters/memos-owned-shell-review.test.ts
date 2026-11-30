@@ -9,6 +9,8 @@ test('heredoc bodies, shell definitions and POSIX type queries do not fabricate 
     `memos-pm search --query x <<'EOF'\ncat ${path}\nEOF`,
     `cat <<'EOF'\ncat ${path}\nEOF`,
     `function helper() {\ncat ${path}\n}\nmemos-pm search --query x`,
+    `helper() {\ncat ${path}\n}\nmemos-pm search --query x`,
+    `function helper {\ncat ${path}\n}\nmemos-pm search --query x`,
     `type '${path}'`,
     `/app/cat '${path}'`,
   ]) {

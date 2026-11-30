@@ -7,12 +7,14 @@ import { filterCopilotSkills } from './copilot-cli/skill-filter.ts';
 import { filterWorkBuddySkills } from './workbuddy/skill-filter.ts';
 import { filterPrimeSkills } from './prime-agent/skill-filter.ts';
 import { filterDshSkills } from './deepseek-harness/skill-filter.ts';
+import { filterOpenCodeSkills } from './opencode-v1/skill-filter.ts';
 
 function skillFilter(agent: string) {
-  return agent === 'claude-code' ? filterClaudeSkills : agent === 'codex-cli' ? filterCodexSkills
+  return ['claude-code', 'doubao-work'].includes(agent) ? filterClaudeSkills : agent === 'codex-cli' ? filterCodexSkills
     : agent === 'cursor-cli' ? filterCursorSkills : agent === 'copilot-cli' ? filterCopilotSkills
     : agent === 'workbuddy' ? filterWorkBuddySkills : agent === 'prime-agent' ? filterPrimeSkills
-    : agent === 'deepseek-harness' ? filterDshSkills : undefined;
+    : agent === 'deepseek-harness' ? filterDshSkills
+    : ['opencode-v1', 'opencode-v2', 'kilo-cli'].includes(agent) ? filterOpenCodeSkills : undefined;
 }
 export function hasSkillFilter(agent: string): boolean { return !!skillFilter(agent); }
 

@@ -1,15 +1,13 @@
 import { messageRequest } from '../cloud/upload.ts';
 import { requestBodyBytes } from '../cloud/protocol.ts';
-import { uploadMessages, uploadValidationError } from '../adapters/_shared/message-content.ts';
+import { uploadMessages } from '../adapters/_shared/message-content.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { object } from '../adapters/_shared/transcript.ts';
 import type { Message } from '../adapters/types.ts';
 import type { Store, Batch } from './store.ts';
-import { hasIncompleteSkill } from '../adapters/_shared/skill-records.ts';
 import { isTraceControl } from '../adapters/_shared/bind-records.ts';
-import { hasSkillFilter } from '../adapters/skill-filters.ts';
 import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 
 type Row = Record<string, any>;
@@ -119,8 +117,7 @@ ORDER BY COALESCE(m.occurredAt,t.createdAt),m.sourceOrdinal,t.id`, batch.session
                 const messages = projected.length && this.matchMessages(projected, frozen).size === frozen.length
                     ? projected.map(row => row.message) : frozen;
                 const payload = JSON.stringify(messages);
-                const error = uploadValidationError(messages) ?? (messages.some(hasIncompleteSkill) ? 'Skill 调用身份或输出边界不完整；正文未采集'
-                    : Buffer.byteLength(payload, 'utf8') > this.store.uploadMaxBytes ? '整轮轨迹超出保守上传容量；完整内容已保留' : !messages.length ? '上传轨迹缺少有效任务消息' : null);
+                const error = (Buffer.byteLength(payload, 'utf8') > this.store.uploadMaxBytes ? '整轮轨迹超出保守上传容量；完整内容已保留' : !messages.length ? '上传轨迹缺少有效任务消息' : null);
                 this.store.db.prepare('UPDATE batches SET messages=?,status=?,error=? WHERE id=?').run(payload, error ? 'blocked' : 'pending', error, batch.id);
                 this.store.db.prepare("UPDATE batch_deliveries SET status=?,error=? WHERE batchId=? AND attempts=0 AND status IN ('pending','blocked')")
                     .run(error ? 'blocked' : 'pending', error, batch.id);
@@ -230,7 +227,7 @@ WHERE t.traceId=? AND d.baseUrl=? AND d.connectionId=(SELECT connectionId FROM b
         const messages = rows.map(row => row.message), payload = JSON.stringify(messages);
         if (!messages.length) return undefined;
         const oversized = !this.fits(sessionId, spaceId, messages);
-        const error = uploadValidationError(messages) ?? (hasSkillFilter(this.store.session(sessionId)?.agentType ?? '') && messages.some(message => hasIncompleteSkill(message as import('../adapters/types.ts').Message)) ? 'Skill 调用身份或输出边界不完整；正文未采集' : oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null);
+        const error = oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null;
         const batchId = original?.id ?? randomUUID();
         if (!original) this.store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,status,error,createdAt) VALUES(?,?,?,?,?,?,?)')
             .run(batchId, sessionId, scopeId, payload, error ? 'blocked' : 'pending', error, new Date().toISOString());
@@ -310,8 +307,8 @@ LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE s.objectId=? ORDER BY COALE
     }
     private queueHistoryPart(scopeId: string, sessionId: string, baseUrl: string, spaceId: string, rows: Row[], skipped = false) {
         const messages = rows.map(row => row.message);
-        const error = skipped ? null : uploadValidationError(messages) ?? (messages.some(message => hasIncompleteSkill(message as Message)) ? 'Skill 调用身份或输出边界不完整；正文未采集' : null);
-        const id = randomUUID(), status = skipped ? 'skipped' : error ? 'blocked' : 'pending';
+        const error = null;
+        const id = randomUUID(), status = skipped ? 'skipped' : 'pending';
         this.store.db.exec('BEGIN');
         try {
             this.store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,status,error,createdAt) VALUES(?,?,?,?,?,?,?)').run(id,sessionId,scopeId,JSON.stringify(messages),status,error,this.time(rows[0]!));

@@ -200,6 +200,35 @@ main {
   font-size:12px;
   color:#6f7e93;
   margin:0}
+.metric-label {
+  display:flex;
+  align-items:center;
+  gap:4px}
+.metric-help-toggle {
+  position:relative;
+  display:inline-grid;
+  place-items:center;
+  flex:none;
+  width:24px;
+  height:24px;
+  margin-block:-3px;
+  padding:0;
+  border:0;
+  background:transparent;
+  color:inherit;
+  font-size:11px;
+  line-height:1}
+.metric-help-toggle::before {
+  content:'';
+  position:absolute;
+  width:15px;
+  height:15px;
+  border:1px solid currentColor;
+  border-radius:50%}
+.metric-help-toggle:hover,.metric-help-toggle[aria-expanded="true"] {
+  color:var(--accent)}
+.metric .metric-help-text {
+  margin-top:6px}
 .card {
   background:white;
   border:1px solid var(--line);
