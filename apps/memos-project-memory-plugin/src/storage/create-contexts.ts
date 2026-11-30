@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
             } finally { rmSync(temporary, { force: true }); }
         }
         const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-        return `\n\nMemOS 当前轮绑定入口（仅在用户明确要求绑定已有 Space 时使用；只替换 Space ID，不传身份参数）：\n${quote(process.execPath)} ${quote(path)} --space-id '<用户提供的 Space ID>'\n入口已固定当前 Agent、项目和轮次；不要复用历史入口。\n\nMemOS 当前轮空间查询入口（查看本地绑定名称和 ID；无需参数）：\n${quote(process.execPath)} ${quote(path)} spaces\n\nMemOS 当前轮解绑入口（仅在用户明确要求解除指定空间关联时使用；只替换 Space ID）：\n${quote(process.execPath)} ${quote(path)} unbind --space-id '<用户提供的 Space ID>'`;
+        return `\n\nMemOS 当前轮绑定入口（仅在用户明确要求绑定已有 Space 时使用；只替换 Space ID，不传身份参数）：\n${quote(process.execPath)} ${quote(path)} --space-id '<用户提供的 Space ID>'\n入口已固定当前 Agent、项目和轮次；不要复用历史入口。\n\nMemOS 当前轮空间查询入口（查看本地绑定名称和 ID；无需参数）：\n${quote(process.execPath)} ${quote(path)} spaces\n\nMemOS 当前轮解绑入口（仅在用户明确要求解绑时使用；Space ID 由用户指定或按解绑 skill 的查询与选择规则确定；每次一个 ID，多个目标逐个调用）：\n${quote(process.execPath)} ${quote(path)} unbind --space-id '<按解绑规则确定的 Space ID>'`;
 
     }
     get(token: string): CreationContext | undefined {

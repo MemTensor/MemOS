@@ -33,7 +33,11 @@ test('adapters supporting Space management deploy all five Skills with its nativ
         assert.match(text, /memos-pm spaces/);
         for (const term of [/project/i, /space/i, /organization/i]) assert.match(text, term);
       }
-      if (skill === 'unbind-project-space') assert.match(text, /memos-pm unbind --space-id/);
+      if (skill === 'unbind-project-space') {
+        assert.equal(text, await readFile(join(root, 'skills', skill, 'SKILL.md'), 'utf8'), `${profile.id}: unbind skill`);
+        assert.match(text, /memos-pm spaces/);
+        assert.match(text, /memos-pm unbind --space-id/);
+      }
     }
     const create = contents.get(paths.find(path => path.endsWith('/memos-create-project-space/SKILL.md'))!)!;
     for (const requirement of [/data\.spaceId/, /error\.spaceId/, /same execution/i, /separate (?:user )?turn/i, /ask only/i]) assert.match(create, requirement);
