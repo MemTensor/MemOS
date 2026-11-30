@@ -16,9 +16,7 @@ import { CreateContexts } from './create-contexts.ts';
 import { filterUploadTraces } from './upload-filter.ts';
 import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 import { object } from '../adapters/_shared/transcript.ts';
-import { hasSkillFilter } from '../adapters/skill-filters.ts';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
-import { installedSkills } from '../adapters/installer.ts';
 import type { CodexSnapshot } from '../adapters/codex-cli/types.ts';
 export interface Session {
     id: string;
@@ -486,7 +484,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             throw new Error('会话不存在');
         const scope = this.memory.get(session.objectId);
         if (scope && !scope.spaceIds.length) return 0;
-        let added = 0;
+        let added = 0, restored = false;
         const own = !this.db.isTransaction;
         if (own) this.db.exec('BEGIN');
         try {
@@ -506,7 +504,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                 const message = record.message;
                 const existing = this.row('SELECT id FROM traces WHERE sessionId=? AND sourceId=?', sessionId, record.sourceId);
                 if (existing) {
-                    if (this.restoreSkillTrace(Number(existing.id), record)) continue;
+                    if (this.restoreSkillTrace(Number(existing.id), record)) { restored = true; continue; }
                     if (session.agentType === 'cursor-cli' && replaceCursorHooks?.has(record.sourceId)) {
                         const changed = this.db.prepare(`UPDATE traces SET message=?,raw=? WHERE sessionId=? AND sourceId=? AND batchId IS NULL
                             AND conversationId=(SELECT id FROM turns WHERE sessionId=? AND nativeKey=? AND completedAt IS NULL)
@@ -520,7 +518,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                 const result = this.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)').run(sessionId, turn ? String(turn) : null, record.sourceId, JSON.stringify(record.raw), JSON.stringify(message), now());
                 added += Number(result.changes);
             }
-            if (hasSkillFilter(session.agentType) || records.some(record => isTraceControl(record) || Array.isArray(object(record.raw).bindCallIds))) this.refreshUnsentBatches(session.id);
+            if (added || restored || records.some(record => isTraceControl(record) || Array.isArray(object(record.raw).bindCallIds))) this.refreshUnsentBatches(session.id);
             if (own) this.db.exec('COMMIT');
         }
         catch (error) {
@@ -563,7 +561,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     /** Project a copy for upload; captured messages and Viewer details stay complete. */
     uploadTraces<T extends { message?: unknown }>(sessionId: string, records: T[]): T[] {
         const agent = this.session(sessionId)?.agentType ?? '';
-        return filterUploadTraces(records, agent, installedSkills(agent, this.home));
+        return filterUploadTraces(records, agent);
     }
     /** Recover only legacy Skill projections from a verified native source.
      * Frozen upload requests and receipts remain separate and unchanged. */

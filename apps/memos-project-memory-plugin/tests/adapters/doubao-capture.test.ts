@@ -141,13 +141,19 @@ test('conflicting native and cache finals remain pending even with a successful 
   assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
 });
 
-test('MemOS Skill calls stay in Doubao storage and are removed only from upload', async t => {
+test('MemOS Skill calls and results stay complete in Doubao storage and upload', async t => {
   const { home, store, first, save } = await fixture(t);
   const ownCall = structuredClone(call);
   ownCall.tool_calls[0]!.function.arguments.file_path = '/fixture/skills/memos-doubao-project-memory/SKILL.md';
   await save([ownCall, result, answer('done')]);
   assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
-  assert.deepEqual(store.batches()[0]!.messages.map(m => m.content), ['first request', 'done']);
+  const uploaded = store.batches()[0]!.messages;
+  assert.equal(uploaded.length, 4);
+  assert.equal(uploaded[0]!.content, 'first request');
+  assert.equal(uploaded[1]!.tool_calls?.[0] && (uploaded[1]!.tool_calls[0] as { id: string }).id, 'shared');
+  assert.equal(uploaded[2]!.tool_call_id, 'shared');
+  assert.equal(uploaded[2]!.content, 'private skill body');
+  assert.equal(uploaded[3]!.content, 'done');
   const traces = store.rows('SELECT message FROM traces').map(r => JSON.parse(String(r.message)));
   assert.ok(traces.some(m => m.tool_call_id === 'shared' && m.content === 'private skill body'));
   assert.ok(traces.some(m => m.tool_calls?.some((c: { id: string }) => c.id === 'shared')));

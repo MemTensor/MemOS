@@ -4,7 +4,6 @@ import { uploadMessages } from '../adapters/_shared/message-content.ts';
 import type { Message } from '../adapters/types.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
-import { filterAdapterSkills } from '../adapters/skill-filters.ts';
 
 type Trace = { sourceId?: unknown; message?: unknown; raw?: unknown; originSessionId?: unknown; nativeSessionId?: unknown; sessionId?: unknown; nativeTurnId?: unknown; conversationId?: unknown };
 type Call = { id: string; name: string; args: unknown };
@@ -43,7 +42,7 @@ function executionCommands(code: string): string[] {
     return [...code.matchAll(/(?:\b(?:cmd|command)|"(?:cmd|command)"|'(?:cmd|command)')\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g)].map(match => unquote(match[1]!));
 }
 /** Upload-only projection. Original rows, visible thinking and business bodies are never modified. */
-export function filterUploadTraces<T extends Trace>(rows: T[], agentType = '', skills?: ReadonlySet<string>): T[] {
+export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): T[] {
     const omitted = new Set<string>(), results = new Map<string, number>();
     const messages = rows.map(row => normalizeTaskTrace('', { sourceId: '', raw: parse(row.raw), message: object(row.message) as Message })?.message ?? { role: '', content: '' });
     for (let index = 0; index < rows.length; index++) {
@@ -86,12 +85,15 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = '', s
         if (!remaining.length) omitted.add(key(rows[index]!, call.id));
         else if (remaining.length !== content.length) replacements.set(end, { ...messages[end]!, content: JSON.stringify(remaining) });
     }
-    const filtered = filterAdapterSkills(agentType, filterBindRecords(rows.map((row, index) => ({
+    const filtered = filterBindRecords(rows.map((row, index) => ({
         ...row, raw: parse(row.raw), sourceId: typeof row.sourceId === 'string' ? row.sourceId : '',
         nativeSessionId: typeof (row.nativeSessionId ?? row.sessionId) === 'string' ? String(row.nativeSessionId ?? row.sessionId) : undefined,
         nativeTurnId: typeof (row.nativeTurnId ?? row.conversationId) === 'string' ? String(row.nativeTurnId ?? row.conversationId) : undefined,
         message: replacements.get(index) ?? messages[index]!,
-    }))), skills);
+    }))).map(record => {
+        const normalized = normalizeTaskTrace(agentType, record);
+        return normalized ? { ...record, ...normalized, raw: record.raw } : record;
+    });
     return rows.flatMap((row, index) => {
         const message = filtered[index]!.message!;
         if (!['user', 'assistant', 'tool'].includes(message.role)) return [];
