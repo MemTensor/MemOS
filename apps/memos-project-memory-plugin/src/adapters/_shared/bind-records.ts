@@ -96,8 +96,6 @@ export function filterToolRecords<T extends TraceInput>(records: T[], identify: 
   const key = (record: TraceInput, id: string) => scope(record) + '\0' + id;
   const remember = (record: TraceInput, id: string, excluded: boolean) => {
     const idKey = key(record, id);
-    if (kind === 'memos-skill-read' && decisions.has(idKey) && decisions.get(idKey) !== excluded)
-      throw new Error(`Conflicting tool call identity: ${id}`);
     decisions.set(idKey, decisions.has(idKey) ? decisions.get(idKey)! && excluded : excluded);
   };
   for (const record of records) {

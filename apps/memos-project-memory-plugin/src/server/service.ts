@@ -1,5 +1,4 @@
 import { object } from '../adapters/_shared/transcript.ts';
-import { uploadValidationError } from '../adapters/_shared/message-content.ts';
 import { ClaudeCapture } from '../adapters/claude-code/capture.ts';
 import { CursorCapture } from '../adapters/cursor-cli/capture.ts';
 import { CopilotCapture } from '../adapters/copilot-cli/capture.ts';
@@ -697,11 +696,6 @@ export class PluginService {
                     const scope = this.store.memory.get(String(delivery.objectId));
                     if (this.config.value.paused || !scope?.spaceIds.includes(String(delivery.spaceId)) || scope.connectionId !== delivery.connectionId || scope.connectionId !== connectionIdentity(this.config.value)) break;
                     const messages = JSON.parse(String(delivery.messages));
-                    const validation = uploadValidationError(messages);
-                    if (validation) {
-                        this.deliveries.update(delivery, { status: 'blocked', error: validation });
-                        break;
-                    }
                     delivery.attempts++;
                     this.deliveries.update(delivery, { attempts: delivery.attempts, userId: delivery.userId ?? this.config.value.userId });
                     try {

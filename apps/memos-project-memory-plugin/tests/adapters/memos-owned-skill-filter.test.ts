@@ -7,6 +7,7 @@ import { installAdapter, installedSkills } from '../../src/adapters/installer.ts
 import { filterCodexSkills } from '../../src/adapters/codex-cli/skill-filter.ts';
 import { filterDshSkills } from '../../src/adapters/deepseek-harness/skill-filter.ts';
 import { filterClaudeSkills } from '../../src/adapters/claude-code/skill-filter.ts';
+import { filterAdapterSkills } from '../../src/adapters/skill-filters.ts';
 import { isTraceControl } from '../../src/adapters/_shared/bind-records.ts';
 import type { TraceInput } from '../../src/adapters/types.ts';
 
@@ -60,14 +61,14 @@ test('DSH excludes installed reads and its native Skill tool without dropping un
   assert.deepEqual(filterDshSkills(search, skills), search);
 });
 
-test('native skill_name is excluded but a projected third-party read is not reclassified', async t => {
+test('native skill_name is excluded and a third-party read stays intact', async t => {
   const { skills } = await fixture(t);
   excluded(filterClaudeSkills(pair('Skill', { skill_name: 'memos-project-memory' }), skills));
   const thirdParty = filterCodexSkills(pair('read_file', { path: '/project/memos-project-memory/SKILL.md' }), skills);
   assert.ok(!filterCodexSkills(thirdParty, skills).some(isTraceControl));
 });
 
-test('a partial record keeps owned identities while projecting a third-party Skill', async t => {
+test('a partial record keeps owned identities and preserves a third-party Skill', async t => {
   const { skill, skills } = await fixture(t);
   const own = pair('read_file', { path: skill }, 'owned');
   const other = pair('read_file', { path: '/project/demo/SKILL.md' }, 'third-party');
@@ -97,7 +98,7 @@ test('echo, grep, find and search mentioning an installed path remain business r
   }
 });
 
-test('a third-party Skill with the same installed directory name keeps its existing projection', async t => {
+test('a third-party Skill with the same installed directory name stays intact', async t => {
   const { home, skills } = await fixture(t);
   const path = join(home, 'project/memos-project-memory/SKILL.md');
   await mkdir(dirname(path), { recursive: true }); await writeFile(path, 'THIRD_PARTY_BODY');
@@ -105,7 +106,7 @@ test('a third-party Skill with the same installed directory name keeps its exist
   assert.equal(clean[0]!.message!.role, 'assistant');
   assert.equal(clean[1]!.message!.role, 'tool');
   assert.ok(!clean.some(isTraceControl));
-  assert.deepEqual(JSON.parse(String(clean[1]!.message!.content)), { skill_name: 'memos-project-memory', call_id: 'read', status: 'unknown' });
+  assert.equal(clean[1]!.message!.content, 'SKILL_BODY');
   const repeated = filterCodexSkills(clean, skills);
   assert.deepEqual(repeated, clean);
   assert.ok(!repeated.some(isTraceControl));
@@ -174,4 +175,69 @@ test('excluding an owned read preserves sibling search calls and assistant text'
   assert.deepEqual((clean[0]!.raw as { skillCallIds?: string[] }).skillCallIds, ['read']);
   assert.doesNotMatch(JSON.stringify(clean), /SKILL_BODY/);
   assert.match(JSON.stringify(clean), /SEARCH_RESULT/);
+});
+
+test('historical MemOS reads are omitted regardless of result, without filtering third-party files', () => {
+  const path = '/tmp/codex/skills/.system/memos-project-memory/SKILL.md';
+  for (const cmd of [
+    `cat ${path} 2>/dev/null || echo missing`,
+    `cat ${path} 2>/dev/null | head -80; ls /app`,
+    `ls /app && cat ${path}`,
+    `cat ${path} 2>/dev/null || find /tmp/skills -name SKILL.md`,
+  ]) {
+    for (const output of ['', 'not found', 'directory\nlisting']) {
+      const rows = pair('exec_command', { cmd });
+      rows[1]!.message!.content = output;
+      const original = structuredClone(rows);
+      excluded(filterCodexSkills(rows, new Set()));
+      assert.deepEqual(rows, original);
+    }
+  }
+  for (const path of ['/project/memos-project-memory/SKILL.md', '/tmp/codex/skills/.system/third-party/SKILL.md']) {
+    const rows = pair('exec_command', { cmd: `cat ${path}` });
+    assert.deepEqual(filterCodexSkills(rows, new Set()), rows);
+  }
+});
+
+test('each supported host filters only MemOS reads and leaves third-party bodies intact', () => {
+  for (const [agent, tool, field] of [
+    ['claude-code', 'Read', 'file_path'], ['codex-cli', 'read_file', 'file_path'],
+    ['cursor-cli', 'Read', 'path'], ['workbuddy', 'Read', 'path'],
+    ['copilot-cli', 'view', 'path'], ['deepseek-harness', 'read', 'path'],
+    ['prime-agent', 'read_file', 'path'], ['doubao-work', 'Read', 'file_path'],
+  ]) {
+    const own = pair(tool!, { [field!]: '/fixture/skills/memos-project-memory/SKILL.md' });
+    excluded(filterAdapterSkills(agent!, own, new Set()));
+    const other = pair(tool!, { [field!]: '/fixture/skills/external/SKILL.md' });
+    const clean = filterAdapterSkills(agent!, other, new Set());
+    assert.equal(clean[1]!.message!.content, 'SKILL_BODY', agent);
+    assert.ok(!clean.some(isTraceControl), agent);
+  }
+  const own = pair('python_repl', { code: "print(open('/fixture/skills/memos-project-memory/SKILL.md').read()); print('extra')" });
+  excluded(filterAdapterSkills('prime-agent', own, new Set()));
+  const other = pair('python_repl', { code: "print(open('/fixture/skills/external/SKILL.md').read())" });
+  assert.equal(filterAdapterSkills('prime-agent', other, new Set())[1]!.message!.content, 'SKILL_BODY');
+});
+
+test('argv operands cannot become shell syntax and explicit readers stay supported', async t => {
+  const { skill, skills } = await fixture(t);
+  for (const cmd of [['echo', ';cat', skill], ['echo', '&&cat', skill], ['echo', '|cat', skill], ['echo', '\ncat', skill]]) {
+    const rows = pair('exec_command', { cmd });
+    assert.deepEqual(filterCodexSkills(rows, skills), rows);
+  }
+  for (const cmd of [['/bin/cat', skill], ['head', '-60', skill], `'/bin/cat' '${skill}'`, `"/bin/cat" '${skill}'`]) {
+    excluded(filterCodexSkills(pair('exec_command', { cmd }), skills));
+  }
+});
+
+test('sed expression options do not hide MemOS input files or turn programs into input files', async t => {
+  const { skill, skills } = await fixture(t);
+  for (const cmd of [
+    `sed --expression='1,10p' '${skill}'`, `sed -e '1,10p' '${skill}'`, `sed -n '1,10p' '${skill}'`,
+    ['sed', '--expression=1,10p', skill], ['sed', '-e', '1,10p', skill], ['sed', '-n', '1,10p', skill],
+  ]) excluded(filterCodexSkills(pair('exec_command', { cmd }), skills));
+  for (const cmd of [`sed --expression='${skill}' /app/business.txt`, `sed -e '${skill}' /app/business.txt`]) {
+    const rows = pair('exec_command', { cmd });
+    assert.deepEqual(filterCodexSkills(rows, skills), rows);
+  }
 });

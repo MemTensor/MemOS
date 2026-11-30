@@ -28,7 +28,7 @@ const result = { role: 'tool', content: 'private skill body', tool_call_id: 'sha
 const boundary = { role: 'user', content: '\n\nsecond request' };
 const answer = (content: string) => ({ role: 'assistant', content });
 
-test('late completion seals its own turn once and removes the skill body from storage', async t => {
+test('late completion seals its own turn once and preserves third-party Skill records', async t => {
   const { home, store, first, second, save } = await fixture(t);
   await save([call, result, answer('first answer'), boundary, answer('second answer')]);
   assert.equal(await captureDoubaoTurn(store, second, home), 'complete');
@@ -43,8 +43,8 @@ test('late completion seals its own turn once and removes the skill body from st
   assert.equal(rows[0]!.content, 'first request');
   assert.deepEqual(rows.map(m => m.chat_time), [new Date(first.startedAt).toISOString(), undefined, undefined, new Date(endedAt).toISOString()]);
   assert.equal(rows.at(-1)!.content, 'first answer');
-  assert.equal(JSON.parse(String(rows[2]!.content)).skill_name, 'example');
-  assert.ok(!JSON.stringify(store.rows('SELECT * FROM traces')).includes('private skill body'));
+  assert.equal(rows[2]!.content, 'private skill body');
+  assert.ok(JSON.stringify(store.rows('SELECT * FROM traces')).includes('private skill body'));
 });
 
 function wal(messages: object[]) {
@@ -139,4 +139,16 @@ test('conflicting native and cache finals remain pending even with a successful 
   assert.equal(await captureDoubaoTurn(store, first, home), 'pending');
   await writeFile(path, wal([cached('native final')]));
   assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
+});
+
+test('MemOS Skill calls stay in Doubao storage and are removed only from upload', async t => {
+  const { home, store, first, save } = await fixture(t);
+  const ownCall = structuredClone(call);
+  ownCall.tool_calls[0]!.function.arguments.file_path = '/fixture/skills/memos-doubao-project-memory/SKILL.md';
+  await save([ownCall, result, answer('done')]);
+  assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
+  assert.deepEqual(store.batches()[0]!.messages.map(m => m.content), ['first request', 'done']);
+  const traces = store.rows('SELECT message FROM traces').map(r => JSON.parse(String(r.message)));
+  assert.ok(traces.some(m => m.tool_call_id === 'shared' && m.content === 'private skill body'));
+  assert.ok(traces.some(m => m.tool_calls?.some((c: { id: string }) => c.id === 'shared')));
 });

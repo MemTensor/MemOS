@@ -55,7 +55,21 @@ test('native replay restores legacy nested Skill receipts without changing accep
   await service.sync();
   const frozen = service.store.rows('SELECT * FROM batches');
   const receipts = service.store.rows('SELECT * FROM batch_deliveries');
-  const legacy = filterClaudeSkills(source);
+  // Fixed historical payload: the current filter must never recreate old summaries.
+  const legacy = structuredClone(source);
+  for (const row of legacy) {
+    row.message.content = row.message.content.map((block: Record<string, unknown>) => {
+      if (block.type === 'tool_use' && block.id === 'skill') return {
+        type: 'tool_use', id: 'skill', name: 'skill', input: { skill_name: 'memos-project-memory' }, status: 'started',
+      };
+      if (block.type === 'tool_result' && block.tool_use_id === 'skill') return {
+        type: 'tool_result', tool_use_id: 'skill', name: 'skill',
+        content: JSON.stringify({ skill_name: 'memos-project-memory', call_id: 'skill', status: 'unknown' }),
+      };
+      return block;
+    });
+    row.raw = { message: row.message };
+  }
   assert.doesNotMatch(JSON.stringify(legacy), /PRIVATE_SKILL_BODY/);
   for (const row of legacy) service.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(JSON.stringify(row.raw), JSON.stringify(row.message), Number(row.id));
   service.store.capture(context.sessionId, source);
