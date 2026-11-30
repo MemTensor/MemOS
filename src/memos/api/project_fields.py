@@ -64,10 +64,11 @@ class ProjectSearchFields(BaseModel):
     # the enterprise declaration takes precedence (MRO).
     include_memory_view: list[str] | None = Field(
         None,
-        description=(
-            "The project view searches topics and entries, messages or turn skeletons, and episode summaries. "
-            "'project' is never included by default."
-        ),
+        description="Explicitly include project to search authorized project spaces.",
+    )
+    project_result_format: str = Field("topic", description="Group by topic, or return flat items.")
+    project_item_types: list[str] | None = Field(
+        None, description="Restrict results to topic, decision, experience, or timeline."
     )
     space_ids: str | list[str] | None = Field(
         None,
@@ -84,8 +85,8 @@ class ProjectSearchFields(BaseModel):
     memory_limit_number: int | None = Field(
         None,
         description=(
-            "Maximum results across the requested project and personal views. "
-            "Default 9; silently capped at 25. "
+            "Maximum project topics, or components in item mode. "
+            "Defaults to 9, including when set to zero. Capped at 25."
         ),
     )
     # Internal flags computed from the view list by the before-validator (client input is
@@ -113,7 +114,7 @@ class ProjectSearchFields(BaseModel):
         data = dict(data)
         data["project_view_flag"] = requested  # always recomputed from the views
         data["project_view_only_flag"] = only
-        if requested and not data.get("readable_cube_ids"):
+        if only and not data.get("readable_cube_ids"):
             spaces = data.get("space_ids")
             if isinstance(spaces, str):
                 spaces = [spaces]
@@ -181,30 +182,4 @@ class ProjectAddFields(BaseModel):
                 data["session_id"] = data["conversation_id"]
             elif data.get("session_id") and not data.get("conversation_id"):
                 data["conversation_id"] = data["session_id"]
-        return data
-
-
-class ProjectScopeFields(BaseModel):
-    """Fields added to GetMemoryRequest and DeleteMemoryRequest."""
-
-    space_id: str | None = Field(
-        None,
-        description=(
-            "Project memory: read or delete topics of this space. "
-            "Mutually exclusive with mem_cube_id when used for project topics."
-        ),
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _fill_cube_id_from_space(cls, data: Any) -> Any:
-        """GetMemoryRequest declares mem_cube_id as required.  When a project
-        request addresses a space instead, fill mem_cube_id from space_id so the
-        required-field check passes; the route branches to project memory before
-        mem_cube_id is used."""
-        if not isinstance(data, dict):
-            return data
-        if data.get("space_id") and not data.get("mem_cube_id"):
-            data = dict(data)
-            data["mem_cube_id"] = data["space_id"]
         return data

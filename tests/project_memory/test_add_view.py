@@ -149,7 +149,7 @@ def test_spaces_keep_the_project_they_were_created_in(add_store):
     assert service.list_domains(a.space_id) == [{"name": "development", "description": ""}]
 
 
-def test_get_memory_lists_important_topics_before_newer_quiet_ones(add_store):
+def test_get_memory_lists_topics_and_previews_in_time_order(add_store):
     from memos.project_memory.judge import ModelHub
     from memos.project_memory.service import ProjectMemoryService
 
@@ -158,7 +158,7 @@ def test_get_memory_lists_important_topics_before_newer_quiet_ones(add_store):
     with add_store.transaction() as cursor:
         cursor.execute("SELECT id FROM domains WHERE space_id = 'space'")
         domain_id = cursor.fetchone()["id"]
-        # "quiet" is newer, but "busy" carries an importance bonus that outranks it.
+        # The older topic has a stronger internal rank, which does not drive pagination.
         for tid, hours_ago, rank_hours_ago in (("quiet", 1, 1), ("busy", 6, -66)):
             cursor.execute(
                 """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
@@ -181,5 +181,5 @@ def test_get_memory_lists_important_topics_before_newer_quiet_ones(add_store):
         )
     service = ProjectMemoryService(view, ModelHub(llm=None))
     out = service.list_topics(SimpleNamespace(space_id="space", filter=None, size=None, page=1))
-    assert [t["id"] for t in out["topic_detail_list"]] == ["busy", "quiet"]
-    assert [d["id"] for d in out["topic_detail_list"][0]["decisions"]] == ["wide", "new", "old"]
+    assert [t["id"] for t in out["topic_detail_list"]] == ["quiet", "busy"]
+    assert [d["id"] for d in out["topic_detail_list"][1]["decisions"]] == ["new", "old", "wide"]
