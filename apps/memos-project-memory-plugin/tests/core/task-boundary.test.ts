@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Message } from '../../src/adapters/types.ts';
 
-test('historical materialization keeps Skill bodies locally and filters them only from upload', async t => {
+test('historical materialization preserves third-party Skill reads locally and in uploads', async t => {
   const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
   const { PluginService } = await import('../../src/server/service.ts');
   const home = await mkdtemp(join(tmpdir(), 'pm-task-history-'));
@@ -33,13 +33,15 @@ test('historical materialization keeps Skill bodies locally and filters them onl
   const rows = service.store.rows('SELECT raw,message FROM traces ORDER BY id');
   assert.equal(rows.length, 4);
   assert.doesNotMatch(JSON.stringify(rows), /HOST_/);
-  assert.doesNotMatch(JSON.stringify(sent), /Actual skill contents/);
-  assert.match(JSON.stringify(sent), /skill_name/);
+  assert.equal(sent.length, 1);
+  assert.match(JSON.stringify(sent), /Actual skill contents/);
+  assert.doesNotMatch(JSON.stringify(sent), /skill_name/);
   assert.match(JSON.stringify(service.store.rows('SELECT raw,message FROM traces')), /Actual skill contents/);
-  assert.equal(sent[0].messages[1].tool_calls[0].function.name, 'skill');
+  assert.equal(sent[0].messages[1].tool_calls[0].function.name, 'Read');
   assert.equal(sent[0].messages[1].tool_calls[0].id, 'read');
-  assert.deepEqual(JSON.parse(sent[0].messages[1].tool_calls[0].function.arguments), { skill_name: 'demo' });
+  assert.deepEqual(JSON.parse(sent[0].messages[1].tool_calls[0].function.arguments), { file_path: '/skills/demo/SKILL.md' });
   assert.equal(sent[0].messages[2].tool_call_id, 'read');
+  assert.equal(sent[0].messages[2].content, 'Actual skill contents');
   assert.ok(sent[0].messages.every((message: Message) => message.chat_time === '2020-01-01T00:00:00.000Z'));
   assert.equal(service.deliveries.historyPending(project.scopeId, service.history.catalog(project.scopeId)), 0);
 });

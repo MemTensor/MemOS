@@ -115,10 +115,18 @@ test('Cursor joins anonymous skill reads and restores a hookless discovery resul
   assert.deepEqual(batch.messages.flatMap(m => m.tool_calls ?? []).map(c => (c as {id: string}).id), ['read1', 'read2', 'dynamic']);
   assert.deepEqual(batch.messages.filter(m => m.role === 'tool').map(m => m.tool_call_id).sort(), ['dynamic', 'read1', 'read2']);
   assert.equal(batch.messages.find(m => m.tool_call_id === 'dynamic')?.content, 'native discovery result');
-  assert.doesNotMatch(JSON.stringify(batch.messages), /private skill body|wrong turn|SKILL\.md/);
+  assert.doesNotMatch(JSON.stringify(batch.messages), /wrong turn/);
+  for (const [index, input] of reads.entries()) {
+    const id = 'read' + (index + 1);
+    const call = batch.messages.flatMap(m => m.tool_calls ?? []).find(value => (value as { id: string }).id === id) as { function: { name: string; arguments: string } };
+    assert.equal(call.function.name, 'Read');
+    assert.deepEqual(JSON.parse(call.function.arguments), input);
+    assert.equal(batch.messages.find(m => m.tool_call_id === id)?.content, 'private skill body');
+  }
+  assert.deepEqual(f.uploads[0]!.messages, batch.messages);
 });
 
-test('Cursor reconciles a unique Skill read without a chat store and leaves repeated reads blocked', async t => {
+test('Cursor preserves third-party Skill reads and uploads unresolved calls without inventing IDs', async t => {
   for (const [count, limit] of [[1, 7], [2, 7], [1, 9]]) {
     const f = await fixture(t);
     const input = { path: '/same/SKILL.md', limit: 7 };
@@ -130,10 +138,17 @@ test('Cursor reconciles a unique Skill read without a chat store and leaves repe
     await f.hook('stop'); await f.service.sync();
     const batch = f.service.store.batches()[0]!;
     const matched = count === 1 && limit === input.limit;
-    assert.equal(batch.status, matched ? 'completed' : 'blocked');
-    assert.equal(f.uploads.length, matched ? 1 : 0);
-    if (!matched) assert.match(batch.error ?? '', /工具调用缺少可靠 id.*skill/);
-    assert.doesNotMatch(JSON.stringify(batch.messages), /private|SKILL\.md/);
+    assert.equal(batch.status, 'completed');
+    assert.equal(batch.error, null);
+    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['completed']);
+    assert.equal(f.uploads.length, 1);
+    const uploadedCalls = batch.messages.flatMap(m => m.tool_calls ?? []) as { id?: string; function: { name: string; arguments: string } }[];
+    assert.ok(uploadedCalls.every(call => call.function.name === 'Read'));
+    assert.equal(uploadedCalls.filter(call => call.id === undefined).length, matched ? 0 : count);
+    assert.ok(uploadedCalls.every(call => call.id === undefined || call.id === 'known'));
+    assert.ok(uploadedCalls.some(call => call.id === 'known' && JSON.stringify(JSON.parse(call.function.arguments)) === JSON.stringify(input)));
+    assert.equal(batch.messages.find(m => m.tool_call_id === 'known')?.content, 'private');
+    assert.deepEqual(f.uploads[0]!.messages, batch.messages);
     const stored = f.service.store.rows('SELECT sourceId,message FROM traces').map(row => ({ sourceId: String(row.sourceId), message: JSON.parse(String(row.message)) }));
     const hookCall = stored.find(row => row.sourceId === 'hook:cursor-session:tool-call:known')?.message.tool_calls?.[0];
     assert.equal(hookCall?.function.name, 'Read');
@@ -205,7 +220,7 @@ test('Cursor joins Glob reported as Grep and three separate Grep calls by native
     calls.map(c => [c.toolCallId, 'result-' + c.toolCallId]));
 });
 
-test('Cursor keeps ambiguous native calls and calls found only in other turns blocked', async t => {
+test('Cursor uploads ambiguous calls without borrowing tool IDs from another call or turn', async t => {
   for (const repeated of [true, false]) {
     const f = await fixture(t), args = { pattern: 'same' };
     const user = (requestId: string) => ({ role: 'user', providerOptions: { cursor: { requestId } } });
@@ -218,8 +233,18 @@ test('Cursor keeps ambiguous native calls and calls found only in other turns bl
       Array.from({ length: repeated ? 2 : 1 }, () => ({ type: 'tool_use', name: 'Grep', input: args })) } },
       native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
     await f.hook('stop'); await f.service.sync();
-    assert.match(f.service.store.batches()[0]!.error ?? '', /工具调用缺少可靠 id.*Grep/);
-    assert.equal(f.uploads.length, 0);
+    const batch = f.service.store.batches()[0]!;
+    assert.equal(batch.status, 'completed');
+    assert.equal(batch.error, null);
+    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['completed']);
+    assert.equal(f.uploads.length, 1);
+    const calls = batch.messages.flatMap(m => m.tool_calls ?? []) as { id?: string; function: { name: string; arguments: string } }[];
+    assert.ok(calls.every(call => call.function.name === 'Grep'));
+    assert.ok(calls.every(call => JSON.stringify(JSON.parse(call.function.arguments)) === JSON.stringify(args)));
+    assert.equal(calls.filter(call => call.id === undefined).length, repeated ? 2 : 1);
+    assert.ok(!calls.some(call => call.id === 'previous-id'));
+    assert.deepEqual(calls.flatMap(call => call.id ? [call.id] : []).sort(), repeated ? ['a', 'b'] : []);
+    assert.deepEqual(f.uploads[0]!.messages, batch.messages);
   }
 });
 

@@ -127,8 +127,31 @@ function renderOverview() {
   const sessions = projectSessionGroups(state).flatMap(group => group.sessions);
   const pending = state.batches.filter(batch => !batch.uploaded && batch.status === 'pending');
   const failed = state.batches.filter(batch => ['failed', 'blocked', 'processing-failed'].includes(batch.status) || batch.processingStatus === 'failed');
-  for (const [title, value] of [[t("已启用绑定"), (state.bindings ?? []).filter(scope => scope.active === true).length], [t("采集会话"), sessions.length], [t("待上传批次"), pending.length], [t("需关注批次"), failed.length]]) {
-    const card = el('section', '', 'metric'); card.append(el('p', title), el('div', String(value), 'number')); metrics.append(card);
+  for (const [title, value, helpId, helpText] of [
+    [t("已启用绑定"), (state.bindings ?? []).filter(scope => scope.active === true).length],
+    [t("采集会话"), sessions.length],
+    [t("待上传批次"), pending.length, 'pending-batches-help', t("会话消息按批上传。这里是正在排队的批次数，通常无需操作。")],
+    [t("需关注批次"), failed.length, 'attention-batches-help', t("上传受阻、上传失败或云端处理失败的批次数。可在「需处理事项」或「诊断记录」查看详情。")],
+  ]) {
+    const card = el('section', '', 'metric'), label = el('p', '', 'metric-label');
+    label.append(el('span', title));
+    card.append(label, el('div', String(value), 'number'));
+    if (helpId) {
+      const button = el('button', '?', 'metric-help-toggle'), help = el('p', helpText, 'metric-help-text');
+      button.type = 'button';
+      attr(button, 'aria-label', t("{0}说明", title));
+      attr(button, 'aria-controls', helpId);
+      attr(button, 'aria-expanded', 'false');
+      help.id = helpId;
+      help.hidden = true;
+      button.addEventListener('click', () => {
+        help.hidden = !help.hidden;
+        attr(button, 'aria-expanded', String(!help.hidden));
+      });
+      label.append(button);
+      card.append(help);
+    }
+    metrics.append(card);
   }
   setText($('#local-status'), t("运行正常"));
   const processingLabels = [];

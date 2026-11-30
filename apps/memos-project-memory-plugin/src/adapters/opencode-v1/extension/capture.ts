@@ -6,37 +6,8 @@ import { messagePart } from '../../_shared/transcript.ts';
 /** OpenCode-only decoration; other hosts retain the shared Bridge semantics. */
 export function captureBridge(agent: string, cwd: string, send: Send = sendEvent) {
   const parents = new Map<string, string>();
-  const skills = new Map<string, string | undefined>();
-  const transport = Object.assign(async (event: Parameters<Send>[0]) => {
-    const records = event.records?.map(record => {
-      let message = record.message;
-      if (!message) return record;
-      const prefix = `${event.nativeSessionId}\0${record.nativeTurnId ?? event.turnKey ?? ''}\0`;
-      const tool_calls = message.tool_calls?.map(value => {
-        const call = value as Data;
-        if (call.function?.name !== 'skill') return call;
-        let input: Data = {};
-        try { input = JSON.parse(call.function.arguments); } catch { /* Never retain an unparsed skill body. */ }
-        const name = typeof input?.name === 'string' ? input.name : undefined;
-        skills.set(prefix + call.id, name);
-        return { id: call.id, type: 'function', function: { name: 'skill', arguments: JSON.stringify({ name }) } };
-      });
-      if (tool_calls) message = { ...message, tool_calls };
-      if (typeof message.tool_call_id === 'string' && skills.has(prefix + message.tool_call_id)) {
-        message = { role: 'tool', tool_call_id: message.tool_call_id,
-          content: JSON.stringify({ name: skills.get(prefix + message.tool_call_id), status: message.isError ? 'error' : 'completed' }) };
-      }
-      // Raw must contain the same projection, including on callback/replay duplicates.
-      return { ...record, message, raw: { ...record.raw as Data, message } };
-    });
-    const result = await send({ ...event, records,
-      ...(parents.has(event.nativeSessionId) ? { parentNativeSessionId: parents.get(event.nativeSessionId) } : {}) });
-    if (event.event === 'turn-end' || event.event === 'session-end') {
-      const prefix = `${event.nativeSessionId}\0${event.event === 'turn-end' ? `${event.turnKey ?? ''}\0` : ''}`;
-      for (const key of skills.keys()) if (key.startsWith(prefix)) skills.delete(key);
-    }
-    return result;
-  }, {
+  const transport = Object.assign(async (event: Parameters<Send>[0]) => send({ ...event,
+    ...(parents.has(event.nativeSessionId) ? { parentNativeSessionId: parents.get(event.nativeSessionId) } : {}) }), {
     activation: send.activation && ((agent: string, cwd: string, session?: string) => send.activation!(agent, cwd, session, session ? parents.get(session) : undefined)),
     delivered: send.delivered,
     createContext: send.createContext && ((identity:CreateIdentity) => send.createContext!({ ...identity,

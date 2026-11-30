@@ -56,16 +56,13 @@ test('reused call IDs remain isolated by local session and turn even without nat
   assert.deepEqual(projected.filter(item => item.message.role === 'tool').map(item => item.message.content), ['/other-session', 'clean']);
 });
 
-test('third-party Skill summarization remains upload-only and uses parsed raw execution evidence', () => {
+test('third-party Skill records remain intact in upload and local storage', () => {
   const rows = pair('external', 'cat /external/third-party/SKILL.md', 'THIRD_PARTY_BODY');
-  rows[1]!.raw = JSON.stringify({ type: 'function_call_output', exit_code: 0 });
   const original = structuredClone(rows);
   const projected = filterUploadTraces(rows, 'codex-cli', skills);
   assert.deepEqual(rows, original);
-  assert.equal(projected.length, 2);
-  assert.deepEqual(projected[0]!.message.tool_calls, [{ id: 'external', type: 'function', function: { name: 'skill', arguments: '{"skill_name":"third-party"}' } }]);
-  assert.deepEqual(JSON.parse(String(projected[1]!.message.content)), { skill_name: 'third-party', call_id: 'external', status: 'completed' });
-  assert.doesNotMatch(JSON.stringify(projected.map(item => item.message)), /THIRD_PARTY_BODY/);
+  assert.deepEqual(projected[0]!.message.tool_calls, rows[0]!.message.tool_calls);
+  assert.equal(projected[1]!.message.content, 'THIRD_PARTY_BODY');
 });
 
 test('native execution evidence deduplicates wrappers before owned Skill filtering removes their nested pair', () => {

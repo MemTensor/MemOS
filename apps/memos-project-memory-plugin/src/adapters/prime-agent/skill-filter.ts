@@ -1,7 +1,7 @@
 import type { TraceInput } from '../types.ts';
-import { filterSkillRecords, parseSkillArgs, skillCommand, skillFileName, type SkillRead } from '../_shared/skill-records.ts';
+import { filterSkillRecords, parseSkillArgs, skillCommand, memosSkillPath, type SkillRead } from '../_shared/skill-records.ts';
 
-function pythonRead(code: string): SkillRead | undefined {
+function pythonRead(code: string, skills?: ReadonlySet<string>): SkillRead | undefined {
   // Only starts in executable text count. Quoted examples (including triple
   // quotes) and comments are not file reads; no Python code is evaluated here.
   const executable = new Uint8Array(code.length);
@@ -20,31 +20,24 @@ function pythonRead(code: string): SkillRead | undefined {
   }
   const reads = [...code.matchAll(/(?<![\w.])(?:open|(?:pathlib\.)?Path)\(\s*(["'])([^"'\n]+)\1\s*\)\.(?:read|read_text)\([^)]*\)/g)]
     .filter(match => executable[match.index] === 1);
-  const skills = reads.flatMap(match => { const name = skillFileName(match[2]); return name ? [{ name, text: match[0] }] : []; });
-  if (!skills.length) return undefined;
-  // A simple displayed file read has no business output to lose. Other Python
-  // statements need explicit reconciliation instead of guessing output spans.
-  const expression = code.replace(/^\s*(?:from pathlib import Path|import pathlib)\s*\n/gm, '').trim();
-  const read = skills[0]!;
-  const simple = skills.length === 1 && [read.text, `print(${read.text})`].includes(expression.replace(/;$/, ''));
-  return { name: read.name, ...(!simple ? { mixed: true } : {}) };
+  const read = reads.find(match => memosSkillPath(match[2], skills));
+  return read?.[2] ? { path: read[2] } : undefined;
 }
 
-function identify(tool: string, value: unknown): SkillRead | undefined {
+function identify(tool: string, value: unknown, skills?: ReadonlySet<string>): SkillRead | undefined {
   const args = parseSkillArgs(value);
-  if (['skill', 'get_skill'].includes(tool)) return { name: typeof args.name === 'string' ? args.name : typeof args.skill === 'string' ? args.skill : 'unknown' };
   if (['read', 'read_file'].includes(tool)) {
-    const name = skillFileName(args.path ?? args.file_path);
-    return name ? { name } : undefined;
+    const path = args.path ?? args.file_path;
+    return typeof path === 'string' ? { path } : undefined;
   }
   if (['shell', 'bash', 'exec_command'].includes(tool)) {
     const command = args.command ?? args.cmd;
-    if (typeof command === 'string' || Array.isArray(command) && command.every(part => typeof part === 'string')) return skillCommand(command as string | string[]);
+    if (typeof command === 'string' || Array.isArray(command) && command.every(part => typeof part === 'string')) return skillCommand(command as string | string[], skills);
   }
-  if (tool === 'python_repl' && typeof args.code === 'string') return pythonRead(args.code);
+  if (tool === 'python_repl' && typeof args.code === 'string') return pythonRead(args.code, skills);
   return undefined;
 }
 
 export function filterPrimeSkills<T extends TraceInput>(records: T[], skills?: ReadonlySet<string>): T[] {
-  return filterSkillRecords(records, identify, skills);
+  return filterSkillRecords(records, (tool, args) => identify(tool, args, skills), skills);
 }

@@ -9,8 +9,6 @@ import type { Message } from '../adapters/types.ts';
 import type { Store, Session } from './store.ts';
 import { hasCodexActivity } from '../adapters/codex-cli/rollout.ts';
 import { orderTraceRecords } from './trace-order.ts';
-import { uploadValidationError } from '../adapters/_shared/message-content.ts';
-import { hasIncompleteSkill } from '../adapters/_shared/skill-records.ts';
 
 type Row = Record<string, unknown>;
 interface Source { sourcePath: string; nativeSessionId: string; cwd: string; parentNativeSessionId?: string; agentPath?: string; sourceKind: CodexSourceKind; startedAt?: string; gaps: string[] }
@@ -352,7 +350,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                 const messages = this.store.uploadTraces(String(round.ownerSessionId), this.orderedRoundRecords(id)).map(row => row.message), payload = JSON.stringify(messages);
                 if (!messages.length) continue;
                 const oversized = Buffer.byteLength(payload, 'utf8') > this.store.uploadMaxBytes;
-                const error = uploadValidationError(messages as import('../adapters/types.ts').Message[]) ?? (messages.some(message => hasIncompleteSkill(message as import('../adapters/types.ts').Message)) ? 'Skill 与业务输出无法可靠拆分；正文未采集，轨迹不完整' : oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null);
+                const error = oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null;
                 const status = error ? 'blocked' : 'pending';
                 const batchId = existing?.id ?? randomUUID(), session = this.store.session(String(round.ownerSessionId))!;
                 if (existing) this.store.db.prepare('UPDATE batches SET messages=?,status=?,error=? WHERE id=? AND attempts=0 AND uploaded=0').run(payload, status, error, batchId);

@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeTaskTrace } from '../../src/adapters/_shared/task-trace.ts';
 import { messageMetadata } from '../../src/adapters/_shared/transcript.ts';
-import { uploadValidationError } from '../../src/adapters/_shared/message-content.ts';
 import { parseCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
 import { captureRecords } from '../../src/adapters/opencode-v1/extension/capture.ts';
 import { filterUploadTraces } from '../../src/storage/upload-filter.ts';
@@ -15,7 +14,6 @@ const project = (agent: string, records: TraceInput[]) => filterUploadTraces(rec
 function unique(messages: Message[]) {
   assert.ok(messages.every(message => typeof message.id === 'string' && message.id.length));
   assert.equal(new Set(messages.map(message => message.id)).size, messages.length);
-  assert.equal(uploadValidationError(messages), null);
 }
 
 test('Codex completed execution becomes two stable messages with one shared call identity', () => {
@@ -59,14 +57,6 @@ for (const agent of ['opencode-v1', 'opencode-v2', 'kilo-cli']) test(`${agent} t
   assert.equal(project(agent, captureRecords(info, parts.slice(0, 1), 'turn'))[0]!.id, messages[0]!.id);
 });
 
-test('upload validation rejects duplicate message ids but permits shared tool associations', () => {
-  const messages: Message[] = [
-    { id: 'call-message', role: 'assistant', content: '', tool_calls: [{ id: 'execution', type: 'function', function: { name: 'bash', arguments: '{}' } }] },
-    { id: 'result-message', role: 'tool', content: 'ok', tool_call_id: 'execution' },
-  ];
-  unique(messages);
-  assert.match(uploadValidationError([messages[0]!, { ...messages[1]!, id: 'call-message' }]) ?? '', /重复|duplicate/i);
-});
 
 test('the remaining adapter message and execution formats preserve unique ids and tool association', () => {
   const normal: TraceInput[] = [

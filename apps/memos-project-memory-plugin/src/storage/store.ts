@@ -1,5 +1,5 @@
 import { connectionIdentity, defaultUploadMaxBytes, type Configuration } from '../config/config.ts';
-import { hasTaskContent, compactUploadMessage, uploadValidationError } from '../adapters/_shared/message-content.ts';
+import { hasTaskContent, compactUploadMessage } from '../adapters/_shared/message-content.ts';
 import { topicContent } from '../recall/format.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, createHash } from 'node:crypto';
@@ -18,7 +18,6 @@ import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { hasSkillFilter } from '../adapters/skill-filters.ts';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
-import { hasIncompleteSkill } from '../adapters/_shared/skill-records.ts';
 import { installedSkills } from '../adapters/installer.ts';
 import type { CodexSnapshot } from '../adapters/codex-cli/types.ts';
 export interface Session {
@@ -574,7 +573,10 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         const raw = object(JSON.parse(String(stored.raw))), message = object(JSON.parse(String(stored.message)));
         const projectedCall = (value: unknown) => {
             const call = object(value), fn = object(call.function);
-            return (fn.name ?? call.name) === 'skill' && ['started', 'incomplete'].includes(String(call.status));
+            if ((fn.name ?? call.name) !== 'skill') return false;
+            const args = fn.arguments ?? call.input ?? call.arguments;
+            try { return typeof object(typeof args === 'string' ? JSON.parse(args) : args).skill_name === 'string'; }
+            catch { return false; }
         };
         const projectedResult = (value: unknown) => {
             const result = object(value);
@@ -641,7 +643,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
         const messages = this.uploadTraces(String(batch.sessionId), traces).map(row => row.message);
         const payload = JSON.stringify(messages);
         const oversized = Buffer.byteLength(payload, 'utf8') > this.uploadMaxBytes;
-        const error = uploadValidationError(messages) ?? (hasSkillFilter(this.session(String(batch.sessionId))?.agentType ?? '') && messages.some(hasIncompleteSkill) ? 'Skill 调用身份或输出边界不完整；正文未采集' : oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null);
+        const error = oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null;
         this.db.prepare('UPDATE batches SET messages=?,status=?,error=? WHERE id=? AND attempts=0 AND uploaded=0').run(payload, error ? 'blocked' : 'pending', error, String(batch.id));
         if (this.row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_deliveries'"))
             this.db.prepare("UPDATE batch_deliveries SET status=?,error=? WHERE batchId=? AND attempts=0 AND status IN ('pending','blocked')").run(error ? 'blocked' : 'pending', error, String(batch.id));
@@ -668,7 +670,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
                 // Assemble once at completion; the upload worker reuses this exact snapshot.
                 const messages = traces.map(trace => trace.message);
                 const payload = JSON.stringify(messages), oversized = Buffer.byteLength(payload, 'utf8') > this.uploadMaxBytes;
-                const error = uploadValidationError(messages) ?? (hasSkillFilter(session.agentType) && messages.some(hasIncompleteSkill) ? 'Skill 调用身份或输出边界不完整；正文未采集' : oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null);
+                const error = oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null;
                 const id = randomUUID();
                 this.db.prepare('INSERT INTO batches(id,sessionId,objectId,conversationId,messages,status,error,createdAt) VALUES(?,?,?,?,?,?,?,?)').run(id, sessionId, session.objectId, String(turn.id), payload, error ? 'blocked' : 'pending', error, now());
                 this.db.prepare('UPDATE traces SET batchId=? WHERE sessionId=? AND conversationId=?').run(id, sessionId, String(turn.id));

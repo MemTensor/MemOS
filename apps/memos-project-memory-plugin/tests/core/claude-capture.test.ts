@@ -27,7 +27,7 @@ async function setup(t: import('node:test').TestContext) {
   return { path, uploads, hook, get service() { return service; }, restart() { service.close(); service = new PluginService(dir, { home: dir, codexRoots: [] }); service.cloud.call = call; } };
 }
 
-test('Claude captures each native message once, waits for Stop flush and retains task Skill and search operations in the upload', async t => {
+test('Claude captures each native message once, waits for Stop flush and excludes MemOS Skill pairs while retaining reasoning and search in the upload', async t => {
   const s = await setup(t);
   await s.hook('UserPromptSubmit', { prompt: 'same question' });
   await writeFile(s.path, line(user('u1', 'p1')));
@@ -55,10 +55,11 @@ test('Claude captures each native message once, waits for Stop flush and retains
   const raw = s.service.store.rows('SELECT id,sourceId,raw,message FROM traces ORDER BY id');
   assert.equal(raw.length, 8); assert.equal(new Set(raw.map(r => r.sourceId)).size, 8);
   assert.equal(batch.messages.filter(m => m.role === 'user').length, 1);
-  assert.deepEqual(batch.messages.map(m => m.role), ['user','assistant','assistant','tool','assistant','tool','assistant','tool','assistant']);
-  for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','memos-project-memory','MEMORY_RESULT','memos-pm search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
+  assert.deepEqual(batch.messages.map(m => m.role), ['user','assistant','assistant','tool','assistant','tool','assistant']);
+  for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','MEMORY_RESULT','memos-pm search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
   assert.match(JSON.stringify(raw), /SKILL_BODY/);
-  assert.doesNotMatch(JSON.stringify(batch.messages), /SKILL_BODY/);
+  assert.doesNotMatch(JSON.stringify(batch.messages), /SKILL_BODY|memos-project-memory/);
+  assert.ok(!batch.messages.some(m => m.tool_call_id === 'skill' || m.tool_calls?.some(c => (c as { id?: string }).id === 'skill')));
   await s.hook('Stop', { last_assistant_message: 'finished' }); await s.service.sync();
   assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 0);
   assert.equal(s.service.store.batches().length, 1); assert.equal(s.uploads.length, 1);

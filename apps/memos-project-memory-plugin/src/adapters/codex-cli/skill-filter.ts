@@ -1,7 +1,6 @@
 import type { TraceInput } from '../types.ts';
 import { object } from '../_shared/transcript.ts';
-import { filterSkillRecords, parseSkillArgs, skillCommand, skillFileName, type SkillRead } from '../_shared/skill-records.ts';
-import { codexRecordRaw } from './content-normalizer.ts';
+import { filterSkillRecords, parseSkillArgs, skillCommand, type SkillRead } from '../_shared/skill-records.ts';
 
 function wrapperCommand(code: string): unknown {
   // Admit only complete, single-call wrappers with JSON-literal arguments.
@@ -21,13 +20,9 @@ function wrapperCommand(code: string): unknown {
 /** Only Codex's known tools select a Skill read; business tool arguments stay opaque. */
 function identify(tool: string, value: unknown, skills?: ReadonlySet<string>): SkillRead | undefined {
   const name = tool.split(/[.:/]/).at(-1)!.toLowerCase(), args = parseSkillArgs(value);
-  if (['skill', 'get_skill', 'use_skill'].includes(name)) {
-    const skill = args.skill_name ?? args.skill ?? args.name;
-    return { name: typeof skill === 'string' ? skill : 'unknown' };
-  }
   if (['read', 'read_file'].includes(name)) {
-    const skill = skillFileName(args.file_path ?? args.filePath ?? args.path);
-    return skill ? { name: skill } : undefined;
+    const path = args.file_path ?? args.filePath ?? args.path;
+    return typeof path === 'string' ? { path } : undefined;
   }
   if (['exec_command', 'shell', 'local_shell'].includes(name)) {
     const command = args.cmd ?? args.command ?? (typeof value === 'string' ? value : undefined);
@@ -38,12 +33,7 @@ function identify(tool: string, value: unknown, skills?: ReadonlySet<string>): S
   return skillCommand(wrapperCommand(code), skills);
 }
 
-/** Filtering also rebuilds Codex raw payloads so neither source mirrors nor reader caches retain the body. */
+/** Upload-only filtering preserves the original captured records. */
 export function filterCodexSkills<T extends TraceInput>(records: T[], skills?: ReadonlySet<string>): T[] {
-  return filterSkillRecords(records, (tool, args) => identify(tool, args, skills), skills).map((record, index) => {
-    if (record === records[index] || !record.message || record.message.role === 'system') return record;
-    const raw = codexRecordRaw(record.raw, record.message), source = parseSkillArgs(record.raw);
-    for (const field of ['bindCallIds', 'skillCallIds']) if (Array.isArray(source[field])) raw[field] = source[field];
-    return { ...record, raw };
-  });
+  return filterSkillRecords(records, (tool, args) => identify(tool, args, skills), skills);
 }
