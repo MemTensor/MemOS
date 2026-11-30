@@ -694,20 +694,26 @@ class PostgresProjectDB(BaseProjectDB):
             # Entries cascade; episodes.topic_id is set NULL by its foreign key.
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE id = ANY(%s)", (list(topic_ids),))
 
-    def clear_space(self, space_id: str) -> int:
+    def clear_space(self, space_id: str) -> None:
         with self._tx() as cur:
-            # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) on this space.
+            # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) and Add
+            # acceptance (FOR SHARE) on this space; the row also tells a missing space.
             cur.execute(f"SELECT 1 FROM {self.schema}.spaces WHERE id = %s FOR UPDATE", (space_id,))
             if cur.fetchone() is None:
                 raise SpaceNotFoundError(f"Space not found: {space_id}")
             # clock_timestamp(), not now(): stamp the moment the clear takes effect, after
-            # waiting for in-flight write-backs, so tasks accepted meanwhile are rejected.
+            # waiting for in-flight write-backs, so tasks accepted before it are rejected.
+            # A new Formation round starts from scratch.
             cur.execute(
-                f"UPDATE {self.schema}.spaces SET clear_time = clock_timestamp() WHERE id = %s",
+                f"""UPDATE {self.schema}.spaces SET clear_time = clock_timestamp(),
+                        last_formation_time = NULL, formation_version = formation_version + 1
+                    WHERE id = %s""",
                 (space_id,),
             )
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
-            return cur.rowcount
+            # add_jobs and add_episode_events cascade with the Episodes; messages and Turns
+            # belong to the project and may be shared with other spaces, so they stay.
+            cur.execute(f"DELETE FROM {self.schema}.episodes WHERE space_id = %s", (space_id,))
 
     # ---------- search ----------
     @staticmethod

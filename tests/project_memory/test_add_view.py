@@ -112,8 +112,7 @@ def test_service_delete_without_space_uses_relational_delete(add_store, project_
     assert project_db.get_topics_detail(["topic_a"]) == []
 
 
-def test_clear_fences_open_episodes(add_store):
-    view = RelationalProjectView(add_store)
+def test_clear_deletes_open_episodes_and_their_jobs(add_store, project_db):
     seed_space(add_store, "space", "project-a", "A", "development")
     accept = AddAcceptance(add_store)
     accept.accept(
@@ -133,15 +132,17 @@ def test_clear_fences_open_episodes(add_store):
         cursor.execute(
             "UPDATE spaces SET formation_version = 4, last_formation_time = now() WHERE id = 'space'"
         )
-    view.clear_space_topics("space")
-    episode = add_store.load_episode(episode_id)
-    assert episode["cleared_at"] >= episode["opened_at"]
-    assert episode["closed_at"] == episode["cleared_at"]
-    assert episode["close_reason"] == "space_cleared"
-    assert episode["outcome"] == "failed" and episode["stage"] == "done"
-    assert episode["error"]["reason"] == "SPACE_CLEARED"
+    project_db.clear_space("space")
+    assert add_store.load_episode(episode_id) is None
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT count(*) AS n FROM add_jobs")
+        assert cursor.fetchone()["n"] == 0
+        cursor.execute("SELECT count(*) AS n FROM messages")
+        assert cursor.fetchone()["n"] == 1  # messages belong to the project and stay
+    assert accept.status("task", "member") is None  # the cleared Add is gone with its jobs
     space = add_store.read_space("space")
     assert space["formation_version"] == 5 and space["last_formation_time"] is None
+    assert space["cleared_at"] is not None
     # A new message after the clear opens an Episode without a predecessor from before it.
     accept.accept(
         SimpleNamespace(
@@ -154,12 +155,11 @@ def test_clear_fences_open_episodes(add_store):
         )
     )
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT previous_episode_id FROM episodes WHERE id <> %s", (episode_id,))
-        assert cursor.fetchone()["previous_episode_id"] is None
+        cursor.execute("SELECT previous_episode_id FROM episodes")
+        assert [row["previous_episode_id"] for row in cursor.fetchall()] == [None]
 
 
-def test_clear_retires_staged_episodes(add_store):
-    view = RelationalProjectView(add_store)
+def test_clear_deletes_staged_episodes(add_store, project_db):
     seed_space(add_store, "space", "project-a", "A", "dev")
     accept = AddAcceptance(add_store)
     (closed,) = accept.accept(
@@ -181,9 +181,9 @@ def test_clear_retires_staged_episodes(add_store):
         )
     (staged,) = add_store.read_staged("space")
     assert staged["staged_domain"] == "dev"
-    view.clear_space_topics("space")
+    project_db.clear_space("space")
     assert add_store.read_staged("space") == []
-    assert add_store.load_episode(closed)["staged_status"] == "archived"
+    assert add_store.load_episode(closed) is None
 
 
 def test_spaces_keep_the_project_they_were_created_in(add_store, project_db):

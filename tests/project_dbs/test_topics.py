@@ -458,7 +458,7 @@ def test_experiences_can_be_retired_and_reactivated(db, space):
 # ---------- clear and delete ----------
 def test_clear_space_rejects_older_tasks(db, space):
     create(db, space)
-    assert db.clear_space(space.id) == 1
+    assert db.clear_space(space.id) is None
     assert db.list_topics(space.id).total == 0
     cleared = db.assert_spaces([space.id])[0].clear_time
     assert cleared is not None
