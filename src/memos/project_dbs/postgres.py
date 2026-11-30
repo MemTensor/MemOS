@@ -930,13 +930,14 @@ class PostgresProjectDB(BaseProjectDB):
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
     # A message or Turn is read through an Episode that is visible: in the given spaces (None:
-    # any), of a topic in the given domains (None or []: any) and created after its space was
-    # last cleared; each one through the first such Episode by space id, then Episode id.
+    # any) and of a topic in the given domains (None or []: any); each one through the first
+    # such Episode by space id, then Episode id. clear_space deletes a space's Episodes, so no
+    # Episode from before a clear is left to hide.
     def _visible(
         self, space_ids: list[str] | None, domains: list[str] | None = None
     ) -> tuple[str, list[Any]]:
         """Conditions on an Episode `e` joined with its space `s`."""
-        where = "(s.clear_time IS NULL OR e.create_time > s.clear_time)"
+        where = "TRUE"
         params: list[Any] = []
         if space_ids is not None:
             where += " AND e.space_id = ANY(%s)"
