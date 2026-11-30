@@ -185,6 +185,8 @@ CREATE TABLE IF NOT EXISTS project_memory.episodes (
 CREATE INDEX IF NOT EXISTS idx_episodes_conversation ON project_memory.episodes (space_id, conversation_key, create_time DESC);
 -- 按主题列出归入的 Episode
 CREATE INDEX IF NOT EXISTS idx_episodes_topic        ON project_memory.episodes (topic_id);
+-- 删除 Episode 时外键 previous_episode_id（ON DELETE SET NULL）查找引用它的行；没有它清空、删除空间要逐行全表扫描
+CREATE INDEX IF NOT EXISTS idx_episodes_previous     ON project_memory.episodes (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
 -- 摘要全文检索
 CREATE INDEX IF NOT EXISTS idx_episodes_search_tsv   ON project_memory.episodes USING gin (search_tsv);
 -- 摘要向量检索
