@@ -45,7 +45,7 @@ python3 docker/project-memory/smoke.py \
 - 一个 Episode 可能合并多次 Add 的 Turn，用量按各 Add 的 Turn 输入字符数分摊（`attribution: turn_characters`）。字符数在受理时写入 `turn` 事件，查询状态时不再扫描原文。升级前受理的 Turn 没有该事件，所在 Episode 按 Turn 数平分（`turn_count`）。各计数按最大余数取整，各 Add 份额之和等于 Episode 总量。一次 Add 写入多个 Space 时，各 Space 的 Episode 用量相加。
 - `usage.complete` 为 `false` 表示账单还不完整，包括这几种情况：处理未完成；有调用未返回 usage（例如不上报的本地模型）；有调用失败（供应商可能已计费但没有返回数量）；某个阶段领取后 worker 中断，没有写入结束事件。
 - Formation 会顺带重判其他暂存 Episode，这部分用量计入触发它的 Episode。embedding 缓存命中不调用供应商，记为 0 token 的调用。除 `universal_api` 外的 embedding 后端和聊天后端不上报用量，这些调用记入 `calls_without_usage`。
-- 清空 Space 会把未完成的 Episode 记为失败并写入完成事件。升级前已完成的 Episode 没有事件，完成时间取该行的 `updated_at`，并标记 `finished_estimated: true`。
+- 清空 Space（`delete_memory` 传 `space_id`）会删除该 Space 的 Episode，其处理状态和事件随之删除，清空前受理的 Add 不再有项目记忆的状态和计量。升级前已完成的 Episode 没有事件，完成时间取该行的 `updated_at`，并标记 `finished_estimated: true`。
 - 事件时间取 API worker 时钟，只有提交完成的事件取数据库时钟。各分量最小取 0，避免两边时钟偏差产生负值。
 - `add_episode_events` 每个 Episode 约 6 到 12 行，随 Episode 级联删除，没有单独的保留期。
 

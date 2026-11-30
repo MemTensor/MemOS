@@ -19124,15 +19124,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "deleted_topic_ids": [
-          "topic_cache_strategy",
-          "topic_deploy_rollback",
-          "topic_release_pipeline",
-          "topic_test_flaky"
-        ],
-        "space_id": "space-alpha"
-      },
+      "data": null,
       "message": "Memories deleted successfully"
     },
     "json": {
@@ -19147,10 +19139,7 @@
     "auth": "alpha",
     "body": {
       "code": 200,
-      "data": {
-        "deleted_topic_ids": [],
-        "space_id": "space-alpha"
-      },
+      "data": null,
       "message": "Memories deleted successfully"
     },
     "json": {

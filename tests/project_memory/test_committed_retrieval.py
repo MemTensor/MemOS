@@ -192,7 +192,7 @@ def test_clear_rename_delete_follow_the_add_space(setup):
 
     _commit(store, space, "a2", "月报保留十二个月", {**basis, "id": "topic-b", "domain": "研发"})
     assert _recall(retrieval, tenant, space, "月报保留十二个月")
-    view.clear_space_topics(space)
+    project_db.clear_space(space)
     assert not _recall(retrieval, tenant, space, "月报保留十二个月")
     project_db.delete_space(space)
     with pytest.raises(LookupError):

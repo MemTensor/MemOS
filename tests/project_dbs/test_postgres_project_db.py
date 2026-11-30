@@ -2,6 +2,7 @@
 
 import pytest
 
+from memos.project_dbs.exceptions import SpaceNotFoundError
 from tests.project_dbs.conftest import DIM
 
 
@@ -426,7 +427,7 @@ def test_real_write_back_blocks_clear_space(pg_db, monkeypatch):
     writer.start()
     assert started.wait(5)
     began = _time.monotonic()
-    assert pg_db.clear_space(space.id) == 1  # waits for the write-back, then clears it
+    pg_db.clear_space(space.id)  # waits for the write-back, then clears it
     assert _time.monotonic() - began > 0.2
     writer.join(5)
     pg_db.delete_space(space.id)
@@ -710,7 +711,7 @@ def test_reads_expose_active_entries_only(pg_db):
     pg_db.delete_space(space.id)
 
 
-def test_deleting_or_clearing_topics_unfiles_episodes(pg_db):
+def test_deleting_topics_unfiles_episodes(pg_db):
     from memos.project_dbs.item import Domain
     from tests.project_dbs.conftest import add_topic
 
@@ -720,9 +721,50 @@ def test_deleting_or_clearing_topics_unfiles_episodes(pg_db):
     sql = "SELECT topic_id FROM project_memory.episodes WHERE id = %s"
     assert pg_db.delete_topics([a]) is None
     assert _row(pg_db, sql, (ea,)) == (None,) and _row(pg_db, sql, (eb,)) == (b,)
-    assert pg_db.clear_space(space.id) == 1
-    assert _row(pg_db, sql, (eb,)) == (None,)  # Episodes stay, unfiled
     pg_db.delete_space(space.id)
+
+
+def test_clear_space_deletes_topics_and_episodes_and_resets_formation(pg_db):
+    from memos.project_dbs.item import Domain
+    from tests.project_dbs.conftest import add_topic
+
+    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    other, _ = pg_db.create_space("p", "o", domains=[Domain(domain="开发")])
+    topic = add_topic(pg_db, space.id, "开发")
+    filed, unfiled = _episode(pg_db, space.id, topic, 1, 2), _episode(pg_db, space.id, None, 3, 4)
+    kept = _episode(pg_db, other.id, None, 1, 4)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.spaces SET last_formation_time = now(),
+                   formation_version = 3 WHERE id = %s""",
+            (space.id,),
+        )
+        cur.execute(
+            """INSERT INTO project_memory.messages (project_id, conversation_key, message_id,
+                   msg_seq, role, content, chat_time, accept_time, task_id, content_sha256)
+               VALUES ('p', 'c1', 'm1', 1, 'user', 'x', now(), now(), 't', 'h')"""
+        )
+    assert pg_db.clear_space(space.id) is None
+    sql = "SELECT count(*) FROM project_memory.episodes WHERE id = ANY(%s)"
+    assert _row(pg_db, sql, ([filed, unfiled],)) == (0,)
+    assert _row(pg_db, sql, ([kept],)) == (1,)  # other spaces are untouched
+    assert pg_db.list_topics(space.id).total == 0 and pg_db.list_domains(space.id)
+    assert _row(
+        pg_db,
+        """SELECT clear_time IS NOT NULL, last_formation_time, formation_version
+           FROM project_memory.spaces WHERE id = %s""",
+        (space.id,),
+    ) == (True, None, 4)
+    # messages belong to the project and may be shared with other spaces
+    assert _row(
+        pg_db, "SELECT count(*) FROM project_memory.messages WHERE project_id = 'p'", ()
+    ) == (1,)
+    with pytest.raises(SpaceNotFoundError):
+        pg_db.clear_space("missing")
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.messages WHERE project_id = 'p'")
+    pg_db.delete_space(space.id)
+    pg_db.delete_space(other.id)
 
 
 def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
@@ -763,7 +805,7 @@ def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
         assert store.search_topics_by_embedding(None, [space.id], vector)[0].topic.id == topic_id
         store.update_decision(decision.id, decision.update_time, "rollback second")
         store.delete_topics([topic_id])
-        assert store.clear_space(space.id) == 0
+        store.clear_space(space.id)
         with store._tx() as cur:
             cur.execute("SELECT count(*) FROM pm_custom_schema_test.spaces WHERE id = %s",
                         (space.id,))  # fmt: skip
