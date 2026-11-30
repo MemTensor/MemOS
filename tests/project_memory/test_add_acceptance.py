@@ -56,8 +56,8 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store):
         assert cursor.fetchone()["count"] == 1
         cursor.execute("SELECT COUNT(*) AS count FROM episodes")
         assert cursor.fetchone()["count"] == 2
-        cursor.execute("SELECT msg_seq FROM messages")
-        assert cursor.fetchone()["msg_seq"] == 1
+        cursor.execute("SELECT message_seq FROM messages")
+        assert cursor.fetchone()["message_seq"] == 1
 
     clock[0] += timedelta(minutes=15)
     due = accept.close_due()
@@ -336,8 +336,10 @@ def test_replayed_message_keeps_its_seq_and_agent_is_text(add_store):
     replay.agent_id = ["codex", "helper"]
     assert accept.accept(replay).duplicate
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT message_id, msg_seq, agent_id FROM messages ORDER BY msg_seq")
+        cursor.execute(
+            "SELECT message_id, message_seq, agent_id FROM messages ORDER BY message_seq"
+        )
         assert cursor.fetchall() == [
-            {"message_id": "m1", "msg_seq": 1, "agent_id": "codex"},
-            {"message_id": "m2", "msg_seq": 2, "agent_id": None},
+            {"message_id": "m1", "message_seq": 1, "agent_id": "codex"},
+            {"message_id": "m2", "message_seq": 2, "agent_id": None},
         ]

@@ -61,10 +61,10 @@ def _quote_matches(row: dict, ref: dict, quote: str) -> bool:
 
 
 def _assistant_precedes(proposal: dict, authorization: dict) -> bool:
-    # msg_seq orders the whole conversation, across Episodes.
+    # message_seq orders the whole conversation, across Episodes.
     return (
         proposal["role"] == "assistant"
-        and proposal["msg_seq"] < authorization["msg_seq"]
+        and proposal["message_seq"] < authorization["message_seq"]
         and proposal["chat_time"] <= authorization["chat_time"]
         and proposal["accept_time"] <= authorization["accept_time"]
     )

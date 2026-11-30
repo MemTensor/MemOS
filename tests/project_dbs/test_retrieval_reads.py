@@ -70,7 +70,7 @@ def world(pg_db):
         for project, conv, mid, seq, role, content, tool_calls, call_id in messages:
             cur.execute(
                 """INSERT INTO project_memory.messages (project_id, conversation_key,
-                       message_id, msg_seq, role, role_id, role_name, agent_id, content,
+                       message_id, message_seq, role, role_id, role_name, agent_id, content,
                        tool_calls, tool_call_id, chat_time, accept_time, task_id, content_sha256)
                    VALUES (%s, %s, %s, %s, %s, 'alice', 'Alice', 'codex', %s, %s::jsonb, %s,
                            now() + %s * interval '1 minute', now(), 'task1', 'sha')""",
@@ -371,7 +371,7 @@ def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
 def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     a, b = world["a"], world["b"]
     page = pg_db.list_conversation_messages("c1", [a], 2)
-    assert [(m.message_id, m.msg_seq) for m in page] == [("m5", 5), ("m6", 6)]
+    assert [(m.message_id, m.message_seq) for m in page] == [("m5", 5), ("m6", 6)]
     shown = pg_db.list_conversation_messages("c1", [b], None)
     assert [m.message_id for m in shown] == ["m2", "m3", "m5"]  # system m4 hidden
     with pytest.raises(AmbiguousConversationError):  # c1 exists in both projects
@@ -395,7 +395,7 @@ def test_reads_follow_a_custom_schema(pg_db, scratch_schema):
             cur.execute(
                 f"""INSERT INTO {schema}.spaces (id, project_id, space_name) VALUES ('s', 'p', 'n');
                     INSERT INTO {schema}.messages (project_id, conversation_key, message_id,
-                        msg_seq, role, content, chat_time, accept_time, task_id, content_sha256)
+                        message_seq, role, content, chat_time, accept_time, task_id, content_sha256)
                     VALUES ('p', 'c', 'm1', 1, 'user', 'rollback', now(), now(), 't', 'h'),
                            ('p', 'c', 'm2', 2, 'assistant', 'done', now(), now(), 't', 'h');
                     INSERT INTO {schema}.episodes (id, space_id, conversation_key,

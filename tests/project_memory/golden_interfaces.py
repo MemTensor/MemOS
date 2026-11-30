@@ -1239,7 +1239,7 @@ def seed(cursor: Any) -> None:
             (*row[:9], Json(row[9]), row[10], _entry_modified(row[7]), _entry_modified(row[7])),
         )
     cursor.executemany(
-        """INSERT INTO messages (project_id, conversation_key, message_id, msg_seq, role,
+        """INSERT INTO messages (project_id, conversation_key, message_id, message_seq, role,
                role_id, role_name, agent_id, content, tool_calls, tool_call_id, chat_time,
                accept_time, task_id, content_sha256)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,

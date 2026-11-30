@@ -479,7 +479,7 @@ class RetrievalStore:
         except AmbiguousConversationError as exc:
             raise AmbiguousMemoryError from exc
         return [
-            {k: v for k, v in row.model_dump(exclude={"msg_seq"}).items() if v is not None}
+            {k: v for k, v in row.model_dump(exclude={"message_seq"}).items() if v is not None}
             for row in rows
         ]
 
