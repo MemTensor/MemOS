@@ -56,14 +56,14 @@ test('partial bind and Skill exclusion metadata survives either filter order', (
   }
 });
 
-test('conflicting owned and unrelated invocations with the same scoped call ID are rejected', () => {
+test('conflicting owned and unrelated invocations remain intact without blocking upload', () => {
   const rows = [
     record('one', { role: 'assistant', content: '', tool_calls: [call('same')] }),
     record('two', { role: 'assistant', content: '', tool_calls: [call('same', '/project/file')] }),
   ];
-  assert.throws(() => filter(rows), /conflict/i);
+  assert.deepEqual(filter(rows), rows);
   const prior = filter([rows[0]!]);
-  assert.throws(() => filter([...prior, rows[1]!]), /conflict/i);
+  assert.deepEqual(filter([...prior, rows[1]!]), [...prior, rows[1]!]);
 });
 
 test('tool blocks are removed individually without deleting text or unrelated results', () => {

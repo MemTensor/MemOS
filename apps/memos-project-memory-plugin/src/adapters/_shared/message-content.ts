@@ -42,17 +42,19 @@ function resultBlock(value: unknown): boolean {
 function uploadCall(value: unknown): Record<string, unknown> {
   const call = object(value), fn = object(call.function);
   const args = Object.hasOwn(fn, 'arguments') ? fn.arguments : Object.hasOwn(call, 'arguments') ? call.arguments : Object.hasOwn(call, 'input') ? call.input : call.args;
-  return { id: call.id ?? call.call_id ?? call.toolCallId,
+  const id = call.id ?? call.call_id ?? call.toolCallId;
+  const name = fn.name ?? call.name ?? call.toolName;
+  return { ...(id === undefined ? {} : { id }),
     type: callBlock(call) || call.type === undefined ? 'function' : call.type,
-    function: { name: fn.name ?? call.name ?? call.toolName, arguments: typeof args === 'string' ? args : JSON.stringify(args) },
-    ...(call.status === 'incomplete' && (fn.name ?? call.name ?? call.toolName) === 'skill' ? { status: 'incomplete' } : {}) };
+    function: { ...(name === undefined ? {} : { name }), ...(args === undefined ? {} : { arguments: typeof args === 'string' ? args : JSON.stringify(args) }) } };
 }
 function uploadResult(value: Record<string, unknown>, fallbackId?: unknown): Message {
   const body = Object.hasOwn(value, 'content') ? value.content : Object.hasOwn(value, 'output') ? value.output : Object.hasOwn(value, 'result') ? value.result : '';
   const failed = value.isError === true || value.is_error === true || ['failed', 'error', 'cancelled', 'canceled', 'interrupted', 'aborted'].includes(String(value.status));
   const content = failed ? JSON.stringify({ ...(value.isError === true || value.is_error === true ? { is_error: true } : { status: value.status }), content: body })
     : typeof body === 'string' ? body : JSON.stringify(body);
-  return { role: 'tool', content, tool_call_id: value.tool_call_id ?? value.tool_use_id ?? value.toolCallId ?? value.call_id ?? fallbackId,
+  const id = value.tool_call_id ?? value.tool_use_id ?? value.toolCallId ?? value.call_id ?? fallbackId;
+  return { role: 'tool', content, ...(id === undefined ? {} : { tool_call_id: id }),
     ...(value.name === 'skill' ? { name: 'skill' } : {}) };
 }
 
@@ -96,37 +98,4 @@ export function uploadMessages(message: Message): Message[] {
   }
   return messages.map((value, index) => ({ ...value, ...metadata,
     ...(messages.length > 1 && typeof metadata.id === 'string' ? { id: `${metadata.id}:part:${index}` } : {}) }));
-}
-
-/** Report a batch blocker rather than throwing away invalid task evidence. */
-export function uploadValidationError(messages: Message[]): string | null {
-  const ids = new Map<string, number>();
-  for (const [index, message] of messages.entries()) {
-    if (!['user', 'assistant', 'tool'].includes(message.role)) return '上传消息 role 无效';
-    if (typeof message.content !== 'string' && !Array.isArray(message.content)) return '上传消息 content 必须为文本或消息块数组';
-    if (message.id !== undefined && (typeof message.id !== 'string' || !message.id.trim())) return '上传消息 id 无效';
-    if (typeof message.id === 'string') {
-      const previous = ids.get(message.id);
-      if (previous !== undefined) return `上传消息 id 重复：${message.id}（第 ${previous + 1}、${index + 1} 条）`;
-      ids.set(message.id, index);
-    }
-    if (message.chat_time !== undefined && (typeof message.chat_time !== 'string' || !Number.isFinite(Date.parse(message.chat_time)))) return '上传消息 chat_time 无效';
-    if (message.role_id !== undefined && (typeof message.role_id !== 'string' || !message.role_id.trim())) return '上传消息 role_id 无效';
-    if (message.role_name !== undefined && (typeof message.role_name !== 'string' || !message.role_id)) return '上传消息 role_name 需要有效 role_id';
-    if (message.role === 'tool' && (typeof message.tool_call_id !== 'string' || !message.tool_call_id.trim())) return '工具结果缺少可靠 tool_call_id';
-    if (message.tool_calls !== undefined) {
-      if (!Array.isArray(message.tool_calls)) return '工具调用 tool_calls 必须为数组';
-      for (const value of message.tool_calls) {
-        const call = object(value), fn = object(call.function);
-        if (typeof call.id !== 'string' || !call.id.trim()) {
-          const tool = typeof fn.name === 'string' && fn.name.trim() ? `，${fn.name}` : '';
-          return `工具调用缺少可靠 id（第 ${index + 1} 条消息${tool}）`;
-        }
-        if (call.type !== 'function') return '工具调用 type 必须为 function';
-        if (typeof fn.name !== 'string' || !fn.name.trim()) return '工具调用缺少 function.name';
-        if (typeof fn.arguments !== 'string') return '工具调用缺少字符串 function.arguments';
-      }
-    }
-  }
-  return null;
 }

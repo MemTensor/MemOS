@@ -2,7 +2,6 @@ import { readFile, readdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Store } from '../../storage/store.ts';
-import { filterSkillRecords, hasIncompleteSkill, parseSkillArgs, skillCommand, skillFileName } from '../_shared/skill-records.ts';
 import { object } from '../_shared/transcript.ts';
 import type { Message, TraceInput } from '../types.ts';
 import { cachedDoubaoReply, doubaoChatCachePath } from './cache.ts';
@@ -113,14 +112,7 @@ export async function readDoubaoTurn(turn: DoubaoTurn & { endedAt?: number }, ho
       sourceId: 'doubao:' + turn.questionId + ':' + i, nativeTurnId: turn.questionId,
       raw: { type: 'doubao-work.trajectory', occurredAt: new Date(turn.startedAt).toISOString() }, message,
     }));
-    const filtered = filterSkillRecords(records, (tool, raw) => {
-      const args = parseSkillArgs(raw);
-      if (tool === 'Bash') return skillCommand(args.command);
-      if (tool === 'Read') { const name = skillFileName(args.file_path); if (name) return { name }; }
-      if (tool === 'Skill') return { name: typeof args.skill === 'string' ? args.skill : 'unknown' };
-    });
-    if (filtered.some(record => hasIncompleteSkill(record.message))) return;
-    return filtered;
+    return records;
   } catch (error) {
     if (error instanceof SyntaxError || ['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
     throw error;
