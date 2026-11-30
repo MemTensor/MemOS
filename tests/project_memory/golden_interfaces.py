@@ -1378,6 +1378,15 @@ def _personal_stubs(server_router) -> list:
     ]
 
 
+@dataclass(frozen=True)
+class ProjectAccess:
+    """What a trusted gateway would put on request.state.project_access. The retrieval
+    handlers no longer read it (upstream #2669); kept so the requests stay the same."""
+
+    tenant_id: str
+    readable_space_ids: frozenset[str]
+
+
 @contextmanager
 def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
     """The app on a fresh seeded schema `golden_<hex>`; the schema is dropped afterwards."""
@@ -1388,7 +1397,6 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
     from psycopg2 import sql
 
     from memos.api.exceptions import APIExceptionHandler
-    from memos.api.handlers.project_retrieval import ProjectAccess
     from memos.api.handlers.project_view import ProjectHTTPError
     from memos.plugins.hook_defs import H
     from memos.plugins.hooks import register_hook
@@ -2154,6 +2162,34 @@ def _search_requests() -> list[Req]:
         _search("search.project.err.views_as_string", views=None, include_memory_view="project"),
         _search("search.project.duplicate_views", views=("project", "project")),
         _search("search.limit.three", memory_limit_number=3),
+        # result formats and item types (upstream #2669)
+        _search("search.format.item", project_result_format="item"),
+        _search("search.format.item_cache", "cache", project_result_format="item"),
+        _search(
+            "search.format.item_vector", "how to rollback a deploy", project_result_format="item"
+        ),
+        _search(
+            "search.format.item_decisions",
+            project_result_format="item",
+            project_item_types=["decision"],
+        ),  # fmt: skip
+        _search(
+            "search.format.item_topics_only",
+            project_result_format="item",
+            project_item_types=["topic"],
+        ),  # fmt: skip
+        _search("search.format.item_low_threshold", project_result_format="item", relativity=0),
+        _search("search.format.topic_entries_only", project_item_types=["decision", "timeline"]),
+        _search("search.format.topic_experiences", "cache", project_item_types=["experience"]),
+        _search(
+            "search.format.topic_two_spaces",
+            "release",
+            spaces=["space-alpha", "space-ops"],
+            project_item_types=["timeline"],
+        ),  # fmt: skip
+        _search("search.format.err.bad_format", project_result_format="list"),
+        _search("search.format.err.bad_type", project_item_types=["episode"]),
+        _search("search.format.err.empty_types", project_item_types=[]),
         _search("search.domains.single", domains="运维"),
         _search("search.domains.list", domains=["开发", "运维"]),
         _search("search.domains.unused_domain", domains="设计"),

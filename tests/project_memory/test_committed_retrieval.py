@@ -137,9 +137,7 @@ def _commit(store, space, eid, text, basis):
 
 
 def _recall(retrieval, tenant, space, query, vector=None):
-    hits, _ = retrieval.recall(
-        Scope(tenant, (space,)), "project", query, vector, None, 9, threshold=0
-    )
+    hits, _ = retrieval.recall(Scope(tenant, (space,)), query, vector, None, 9, threshold=0)
     return hits
 
 
