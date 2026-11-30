@@ -2,9 +2,9 @@
 
 Acceptance is synchronous and model-free. Each message is stored once per conversation
 (`messages`, keyed by project, conversation key and message id) with a conversation-wide
-`msg_seq` assigned in arrival order; a replay with the same id and content keeps its seq and a
+`message_seq` assigned in arrival order; a replay with the same id and content keeps its seq and a
 different content is MESSAGE_ID_CONFLICT. A Turn is a user message plus the non-user messages
-after it. In each Space the Turns join the conversation's open Episode, a contiguous msg_seq
+after it. In each Space the Turns join the conversation's open Episode, a contiguous message_seq
 range (`episodes`) with its `add_jobs` row; the Task that sent them is recorded in
 `add_jobs.task_ids` and its range in `organize_result.task_ranges`.
 
@@ -88,11 +88,11 @@ class _Turn:
 
     @property
     def start(self) -> int:
-        return self.messages[0]["msg_seq"]
+        return self.messages[0]["message_seq"]
 
     @property
     def end(self) -> int:
-        return self.messages[-1]["msg_seq"]
+        return self.messages[-1]["message_seq"]
 
     @property
     def chars(self) -> int:
@@ -243,7 +243,7 @@ class AddAcceptance:
         """Messages of this request already stored, checked against their content: a Turn is
         stored whole, with its messages in consecutive seqs, or not at all."""
         cursor.execute(
-            """SELECT message_id, msg_seq, content_sha256 FROM messages
+            """SELECT message_id, message_seq, content_sha256 FROM messages
                WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s::text[])""",
             (
                 ctx.project_id,
@@ -263,7 +263,7 @@ class AddAcceptance:
                     )
             if not found:
                 continue
-            seqs = [stored.get(message["message_id"], {}).get("msg_seq") for message in turn]
+            seqs = [stored.get(message["message_id"], {}).get("message_seq") for message in turn]
             first = seqs[0]
             if first is None or seqs != list(range(first, first + len(turn))):
                 raise AddRequestError(
@@ -283,7 +283,7 @@ class AddAcceptance:
     ) -> dict[tuple[str, int], dict[str, Any]]:
         """(space, first seq of a stored Turn) -> the Task that put it in that Space's Episode."""
         starts = [
-            stored[turn[0]["message_id"]]["msg_seq"]
+            stored[turn[0]["message_id"]]["message_seq"]
             for turn in turns
             if turn[0]["message_id"] in stored
         ]
@@ -340,7 +340,7 @@ class AddAcceptance:
         matched_tasks = {row["task_id"] for row in owners.values()}
         if previous:
             # A caller-supplied Task ID cannot authorize writes to a second request.
-            request_seqs = {row["msg_seq"] for row in stored.values()}
+            request_seqs = {row["message_seq"] for row in stored.values()}
             own_spaces = {
                 space for (space, _), row in owners.items() if row["task_id"] == ctx.task_id
             }
@@ -379,7 +379,7 @@ class AddAcceptance:
         """Insert the new messages with the next seqs of the conversation, in arrival order;
         stored ones keep theirs. Returns the request's Turns with seqs."""
         cursor.execute(
-            """SELECT COALESCE(MAX(msg_seq), 0) AS last_seq FROM messages
+            """SELECT COALESCE(MAX(message_seq), 0) AS last_seq FROM messages
                WHERE project_id = %s AND conversation_key = %s""",
             (ctx.project_id, ctx.conversation_key),
         )
@@ -391,13 +391,13 @@ class AddAcceptance:
                 row = dict(message)
                 rows.append(row)
                 if message["message_id"] in stored:
-                    row["msg_seq"] = stored[message["message_id"]]["msg_seq"]
+                    row["message_seq"] = stored[message["message_id"]]["message_seq"]
                     continue
                 seq += 1
-                row["msg_seq"] = seq
+                row["message_seq"] = seq
                 cursor.execute(
                     """INSERT INTO messages (
-                        project_id, conversation_key, message_id, msg_seq, role, role_id,
+                        project_id, conversation_key, message_id, message_seq, role, role_id,
                         role_name, agent_id, content, tool_calls, tool_call_id, chat_time,
                         accept_time, task_id, experience_notes, content_sha256
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
@@ -482,7 +482,7 @@ class AddAcceptance:
                                    + COALESCE(char_length(tool_calls::text), 0)), 0) AS size
                FROM messages
                WHERE project_id = %s AND conversation_key = %s AND role <> 'system'
-                 AND msg_seq BETWEEN %s AND %s""",
+                 AND message_seq BETWEEN %s AND %s""",
             (
                 ctx.project_id,
                 ctx.conversation_key,
