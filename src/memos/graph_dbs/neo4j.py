@@ -425,6 +425,8 @@ class Neo4jGraphDB(BaseGraphDB):
                     for entry in history
                 ]
             fields["history"] = _sanitize_neo4j_value(history)
+        if isinstance(fields.get("sources"), list):
+            fields["sources"] = _sanitize_neo4j_value(fields["sources"])
         set_clauses = []
         params = {"id": id, "fields": fields}
 

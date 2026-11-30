@@ -10,8 +10,9 @@ from memos.plugins.hook_defs import H
 
 @pytest.mark.parametrize("provider_fails", [False, True])
 @pytest.mark.parametrize("has_history", [False, True])
+@pytest.mark.parametrize("created_at", [None, "2026-01-01T12:00:00"])
 def test_version_fallback_preserves_history_across_updates(
-    monkeypatch, provider_fails, has_history
+    monkeypatch, provider_fails, has_history, created_at
 ):
     monkeypatch.setitem(hooks._hooks, H.MEMORY_VERSION_APPLY_FEEDBACK_UPDATE, [])
     if provider_fails:
@@ -30,6 +31,7 @@ def test_version_fallback_preserves_history_across_updates(
         metadata={
             "memory_type": "WorkingMemory",
             "version": 2,
+            "created_at": created_at,
             "history_quarantine": ["legacy broken entry"],
             "history": [{"version": 1, "memory": "Earlier memory"}] if has_history else [],
         },
@@ -62,6 +64,7 @@ def test_version_fallback_preserves_history_across_updates(
         assert history[-1].memory == old.memory
         assert history[-1].version == version - 1
         assert history[-1].update_type == "feedback"
+        assert history[-1].created_at == created_at
         assert old.model_dump() == before
         old = old.model_copy(deep=True)
         old.memory = text

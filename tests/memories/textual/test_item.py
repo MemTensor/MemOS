@@ -39,6 +39,30 @@ def test_history_quarantines_invalid_entries_without_losing_memory(entry, caplog
     assert restored.metadata.history[0].created_at is None
 
 
+@pytest.mark.parametrize("entry", [b"legacy bytes", {"version": b"invalid"}])
+def test_quarantine_serialization_handles_non_json_values(entry):
+    item = TextualMemoryItem(memory="readable", metadata={"history": [entry]})
+    assert item.memory == "readable"
+    assert len(item.metadata.history_quarantine) == 1
+    assert isinstance(item.metadata.history_quarantine[0], str)
+
+
+@pytest.mark.parametrize("history", [[], [{"memory": "valid"}]])
+@pytest.mark.parametrize("quarantine", [None, "legacy entry", '["first", "second"]'])
+def test_quarantine_normalizes_backend_values(history, quarantine):
+    item = TextualMemoryItem(
+        memory="readable", metadata={"history": history, "history_quarantine": quarantine}
+    )
+    expected = (
+        []
+        if quarantine is None
+        else ["first", "second"]
+        if quarantine.startswith("[")
+        else [quarantine]
+    )
+    assert item.metadata.history_quarantine == expected
+
+
 @pytest.mark.parametrize(
     "metadata_cls",
     [

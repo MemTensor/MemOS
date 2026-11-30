@@ -373,6 +373,7 @@ class MemFeedback(BaseMemFeedback):
                 ArchivedTextualMemory(
                     version=old_memory_item.metadata.version,
                     memory=old_memory_item.memory,
+                    created_at=getattr(old_memory_item.metadata, "created_at", None),
                     is_fast=bool(old_memory_item.metadata.is_fast),
                     update_type="feedback",
                 )
