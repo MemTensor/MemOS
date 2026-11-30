@@ -2,7 +2,7 @@
 
 Add reads and writes the shared tables of `memos.project_dbs` (spaces, domains, topics,
 project_entries, messages, episodes) plus its own `add_jobs` and `add_episode_events`. An Episode
-is a `messages.message_seq` range of one conversation in one Space (`episodes`); its progress
+is a `messages.msg_seq` range of one conversation in one Space (`episodes`); its progress
 through the stages is its `add_jobs` row. `load_episode` / `read_staged` return one dict per
 Episode joining both rows, with Add's state from `add_jobs.organize_result` lifted to
 top-level keys (see `episode_view`).
@@ -154,7 +154,7 @@ def turn_starts(messages: list[dict[str, Any]]) -> list[int]:
 
 
 def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict]:
-    """Messages in message_seq order with their Turn, owning Task and the Task's caller."""
+    """Messages in msg_seq order with their Turn, owning Task and the Task's caller."""
     out = [dict(message) for message in messages]
     bounds = [*turn_starts(out), len(out)]
     ranges = episode.get("task_ranges") or {}
@@ -164,7 +164,7 @@ def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -
         group = out[begin:end]
         source = next((m for m in group if m["role"] != "system"), group[0])
         for message in group:
-            task = task_at(ranges, message["message_seq"]) or fallback
+            task = task_at(ranges, message["msg_seq"]) or fallback
             owner = owners.get(task) or {}
             message.update(
                 turn_id=source["message_id"],
@@ -189,11 +189,11 @@ def episode_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "agent_id": message.get("agent_id"),
                 "chat_time": message["chat_time"],
                 "accepted_at": message["accept_time"],
-                "seq_start": message["message_seq"],
+                "seq_start": message["msg_seq"],
                 "message_count": 0,
             }
         turn["message_count"] += 1
-        turn["seq_end"] = message["message_seq"]
+        turn["seq_end"] = message["msg_seq"]
         if message["message_id"] == message["turn_id"]:
             turn.update(task_id=message["origin_task_id"], chat_time=message["chat_time"])
     return list(turns.values())
@@ -457,18 +457,18 @@ class PostgresAddStore:
                            (SELECT COUNT(*) FROM messages m
                              WHERE m.project_id = j.project_id
                                AND m.conversation_key = e.conversation_key
-                               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                               AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
                                AND m.role = 'user') AS turn_count,
                            ARRAY(SELECT DISTINCT m.role_id FROM messages m
                              WHERE m.project_id = j.project_id
                                AND m.conversation_key = e.conversation_key
-                               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                               AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
                                AND m.role = 'user' AND m.role_id IS NOT NULL) AS speaker_ids,
                            (SELECT m.agent_id FROM messages m
                              WHERE m.project_id = j.project_id
                                AND m.conversation_key = e.conversation_key
-                               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                               AND m.agent_id IS NOT NULL ORDER BY m.message_seq LIMIT 1) AS agent_id,
+                               AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                               AND m.agent_id IS NOT NULL ORDER BY m.msg_seq LIMIT 1) AS agent_id,
                            p.topic_id AS previous_topic_id, pj.topic_ids AS previous_topic_ids,
                            pj.organize_result->'staged' AS previous_staged
                     FROM {EPISODE_FROM}
@@ -500,7 +500,7 @@ class PostgresAddStore:
 
 
 def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[str, Any] | None:
-    """One Episode view with its messages (annotated, message_seq order) and Turns; `lock` takes the
+    """One Episode view with its messages (annotated, msg_seq order) and Turns; `lock` takes the
     add_jobs row FOR UPDATE."""
     cursor.execute(
         f"""SELECT {EPISODE_COLUMNS}, s.instructions, s.resource_bindings,
@@ -516,8 +516,8 @@ def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[st
     episode = episode_view(row)
     cursor.execute(
         """SELECT * FROM messages
-           WHERE project_id = %s AND conversation_key = %s AND message_seq BETWEEN %s AND %s
-           ORDER BY message_seq""",
+           WHERE project_id = %s AND conversation_key = %s AND msg_seq BETWEEN %s AND %s
+           ORDER BY msg_seq""",
         (
             episode["project_id"],
             episode["conversation_key"],

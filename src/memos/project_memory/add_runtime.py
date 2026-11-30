@@ -869,7 +869,7 @@ def boundary_turns(episode: dict) -> list[dict]:
 
 
 def _segments(turns: list[dict], starts: list[int]) -> list[tuple[int, int]]:
-    """message_seq ranges of the segments that begin at the given Turn indexes."""
+    """msg_seq ranges of the segments that begin at the given Turn indexes."""
     bounds = [*starts, len(turns)]
     return [
         (turns[begin]["seq_start"], turns[end - 1]["seq_end"])

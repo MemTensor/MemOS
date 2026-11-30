@@ -32,7 +32,7 @@ EPISODES = """FROM episodes e JOIN spaces s ON s.id=e.space_id
               LEFT JOIN topics t ON t.id=e.topic_id AND t.space_id=e.space_id LEFT JOIN domains d ON d.id=t.domain_id"""
 LIVE = "(s.clear_time IS NULL OR e.create_time>s.clear_time)"
 MESSAGES = """ JOIN messages m ON m.project_id=s.project_id AND m.conversation_key=e.conversation_key
-               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
+               AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
 TRACE_SCOPE = f"{SPACE} AND {DOMAIN} AND {LIVE}"
 EPISODE_COLS = "e.id, e.space_id, e.conversation_key AS conversation_id, e.topic_id"
 MESSAGE_COLS = """m.message_id AS id, m.message_id, m.conversation_key AS conversation_id,
@@ -49,7 +49,7 @@ def _evidence_source(kind: str) -> str:
     if kind == "message":
         source = "FROM messages m"
         alias = "m"
-        bounds = "m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"
+        bounds = "m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"
     else:
         source = """FROM turns u
                     JOIN messages first_msg ON (first_msg.project_id,first_msg.conversation_key,first_msg.message_id)=
@@ -57,7 +57,9 @@ def _evidence_source(kind: str) -> str:
                     JOIN messages last_msg ON (last_msg.project_id,last_msg.conversation_key,last_msg.message_id)=
                         (u.project_id,u.conversation_key,u.msg_ids[cardinality(u.msg_ids)])"""
         alias = "u"
-        bounds = "first_msg.message_seq >= e.message_seq_start AND last_msg.message_seq <= e.message_seq_end"
+        bounds = (
+            "first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"
+        )
     return f"""{source} JOIN LATERAL (
                SELECT e.id,e.topic_id,e.space_id {EPISODES}
                WHERE {TRACE_SCOPE} AND s.project_id={alias}.project_id
