@@ -299,7 +299,7 @@ class Episode(BaseModel):  # one episodes row: consecutive messages of one conve
     conversation_key: str
     message_seq_start: int  # msg_seq of the first message (closed range)
     message_seq_end: int  # msg_seq of the last message (closed range), advanced while open
-    previous_episode_id: str | None = None  # reopen plan B: previous Episode after clear_time
+    previous_episode_id: str | None = None  # reopen plan B: previous closed Episode
     topic_id: str | None = None  # topic it went to; None when not filed
     episode_summary: str | None = None  # M02 trajectory summary
     first_chat_time: AwareDatetime
@@ -356,7 +356,7 @@ class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episod
 
 # ---------- retrieval reads of Add's rows (see BaseProjectDB: episodes, messages, turns) ----------
 # A message or Turn is visible through an Episode of the scope (space, domain of the Episode's
-# topic, Episode created after the space clear_time); space_id / episode_id / topic_id say which.
+# topic); space_id / episode_id / topic_id say which.
 class EpisodeHit(BaseModel):  # candidate from search_episodes_by_*
     episode: Episode
     score: float  # raw: ts_rank_cd, or 1 - cosine distance (no threshold)

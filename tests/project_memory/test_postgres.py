@@ -234,9 +234,7 @@ def test_domain_tenant_clear_and_partial_scope(client, service):
     assert search(client, space_ids=["A", "missing"]).status_code == 404
     assert search(client, space_ids=["A", "B"], domains="运维").status_code == 400
     assert not project_hits(search(client, domains="运维").json()["data"], "message", "turn")
-    with sql(service.store) as cur:
-        cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='A'")
-        cur.execute("DELETE FROM topics WHERE space_id='A'")
+    service.store.db.clear_space("A")
     data = search(client).json()["data"]
     assert not (
         project_hits(data, "topic")
