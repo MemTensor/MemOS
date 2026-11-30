@@ -51,10 +51,10 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
                 ],
             )
         )
-        if name.endswith("older"):  # filters compare the modification time
+        if name.endswith("older"):  # filters compare the conversation time
             with pg_db._tx() as cur:
                 cur.execute(
-                    "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
+                    "UPDATE project_memory.topics SET last_chat_time = %s WHERE id = %s",
                     (old, result.topic_id),
                 )
         return result.topic_id
@@ -360,7 +360,7 @@ def test_embeddings_are_written_kept_and_replaced(pg_db):
         )
     )  # fmt: skip
     topic_id = created.topic_id
-    (d,) = pg_db.get_topics_detail([topic_id])[0].decisions
+    (d,) = pg_db.get_topics_detail(None, [topic_id])[0].decisions
     assert _embedding(pg_db, "topics", topic_id) and _embedding(pg_db, "project_entries", d.id)
     assert _embedding(pg_db, "project_entries", d.history[0].id)
     assert _embedding(pg_db, "project_entries", d.conflicts[0].id)
@@ -386,7 +386,7 @@ def test_embeddings_are_written_kept_and_replaced(pg_db):
     assert not _embedding(pg_db, "project_entries", d.id)  # whole-entry replace clears it
     assert not _embedding(pg_db, "project_entries", kept.id)  # so does a kept conflict
     assert _embedding(pg_db, "project_entries", d.history[0].id)  # history is untouched
-    (d,) = pg_db.get_topics_detail([topic_id])[0].decisions
+    (d,) = pg_db.get_topics_detail(None, [topic_id])[0].decisions
     pg_db.update_decision(d.id, d.update_time, "c3", embedding=vec)
     assert _embedding(pg_db, "project_entries", d.id)
     pg_db.delete_space(space.id)
@@ -635,7 +635,7 @@ def test_derived_columns_and_topic_times_are_written(pg_db):
     assert (first3, last3) == (chat, chat + timedelta(days=1))
     assert create_time3 == create_time and update_time3 == commit_time3 > update_time2
     # update/memory resolves the conflict: the key is recomputed without its 12h
-    (decision,) = pg_db.get_topics_detail([topic_id])[0].decisions
+    (decision,) = pg_db.get_topics_detail(None, [topic_id])[0].decisions
     pg_db.update_decision(decision.id, decision.update_time, "resolved")
     extra = _row(pg_db, "SELECT extra FROM project_memory.topics WHERE id = %s", (topic_id,))[0]
     assert extra["rank"]["total"] == 19
@@ -701,10 +701,10 @@ def test_reads_expose_active_entries_only(pg_db):
             ],
         )
     )  # fmt: skip
-    (exp,) = pg_db.get_topics_detail([created.topic_id])[0].experiences
+    (exp,) = pg_db.get_topics_detail(None, [created.topic_id])[0].experiences
     with pg_db._tx() as cur:  # retire it the way the migration does
         cur.execute("UPDATE project_memory.project_entries SET status = 1 WHERE id = %s", (exp.id,))
-    assert pg_db.get_topics_detail([created.topic_id])[0].experiences == []
+    assert pg_db.get_topics_detail(None, [created.topic_id])[0].experiences == []
     assert pg_db.list_topics(space.id).items[0].experiences == []
     assert pg_db.list_entries(created.topic_id, "experience").total == 0
     assert pg_db.get_entry(exp.id) is None  # nor read by id
@@ -798,7 +798,7 @@ def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
         assert store.get_entry(decision.id).content == "rollback first"
         assert store.assert_spaces([space.id], ["dev"])[0].id == space.id
         assert store.search_topics_by_fulltext(None, [space.id], "rollback")[0].topic.id == topic_id
-        assert store.search_entries_by_fulltext(None, [space.id], "rollback", [topic_id])[
+        assert store.search_entries_by_fulltext(None, [space.id], "rollback", topic_ids=[topic_id])[
             0
         ].entry.id == (decision.id)
         vector = [1.0] + [0.0] * (DIM - 1)

@@ -197,7 +197,7 @@ def test_clear_rename_delete_follow_the_add_space(setup):
         retrieval.validate(Scope(tenant, (space,)))
 
 
-def test_list_orders_topics_by_update_time_and_entries_by_page_order(setup):
+def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup):
     from memos.project_memory.topic_projection import topic_snapshot
 
     store, _, retrieval, tenant, space, _ = setup
@@ -232,7 +232,7 @@ def test_list_orders_topics_by_update_time_and_entries_by_page_order(setup):
         },
     )
     with store.transaction() as cursor:
-        # The older Topic has the later conversation; the list follows modification time.
+        # The older Topic has the later conversation; the list follows conversation time.
         cursor.execute(
             """UPDATE topics SET update_time = update_time - interval '1 hour',
                       last_chat_time = now() + interval '3 days'
@@ -240,7 +240,7 @@ def test_list_orders_topics_by_update_time_and_entries_by_page_order(setup):
             (older,),
         )
     listed = retrieval.list_topics(Scope(tenant, (space,)), 1, 10, {})
-    assert [topic["id"] for topic in listed["topic_detail_list"]] == [newer, older]
+    assert [topic["id"] for topic in listed["topic_detail_list"]] == [older, newer]
 
     topic = {
         "id": "t",

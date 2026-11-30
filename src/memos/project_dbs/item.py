@@ -203,8 +203,9 @@ class TopicFilter(StrictModel):
     Storage takes list[TopicFilter]; groups are ORed. The handler expands the external
     and/or expression into that list, e.g. {"and": [A, {"or": [B, C]}]} -> [A and B, A and C].
     Only create_time and update_time exist this phase; other fields are rejected by the handler.
-    Both compare modification times: topics.create_time / update_time for topics, the entry's
-    create_time / update_time in list_entries; never the conversation (chat) times.
+    For topics they compare the conversation times: create_time the first_chat_time and
+    update_time the last_chat_time. In list_entries they compare the entry's create_time /
+    update_time.
     """
 
     create_time: TimeRange | None = None

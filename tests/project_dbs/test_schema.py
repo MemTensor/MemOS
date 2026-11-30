@@ -208,3 +208,21 @@ def test_existing_install_gets_the_previous_episode_index(cur):
     cur.execute("SELECT to_regclass(%s)", (f"{S}.idx_episodes_previous",))
     assert cur.fetchone()[0] is not None
     assert install_schema(cur, ddl, schema=S) == "current"
+
+
+def test_existing_install_moves_to_the_conversation_time_indexes(cur):
+    """Installs from before the switch to conversation-time ordering get the new list
+    indexes and lose the modification-time ones they replace."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    cur.execute(f"DROP INDEX {S}.idx_topics_space_last_chat, {S}.idx_entries_topic_chat")
+    cur.execute(
+        f"""CREATE INDEX idx_topics_space_updated ON {S}.topics (space_id, update_time DESC, id);
+            CREATE INDEX idx_entries_topic ON {S}.project_entries
+                (topic_id, entry_type, status, update_time DESC, id)"""
+    )
+    assert install_schema(cur, render_ddl(DIM, "simple", schema=S), schema=S) == "updated"
+    for name, present in (("idx_topics_space_last_chat", True), ("idx_entries_topic_chat", True),
+                          ("idx_topics_space_updated", False), ("idx_entries_topic", False)):  # fmt: skip
+        cur.execute("SELECT to_regclass(%s)", (f"{S}.{name}",))
+        assert (cur.fetchone()[0] is not None) == present, name
