@@ -34,11 +34,12 @@ def sql(store):
 
 @pytest.fixture
 def service():
-    from psycopg2 import sql as pg_sql
-
     dsn = os.getenv("PG_TEST_DSN") or os.getenv("MEMOS_TEST_PROJECT_DSN")
     if not dsn:
         pytest.skip("Set PG_TEST_DSN to a PostgreSQL database with vector and btree_gist")
+    # Imported after the skip: CI installs the main dependencies only, without psycopg2.
+    from psycopg2 import sql as pg_sql
+
     db = PostgresAddStore(
         {"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3}
     )
