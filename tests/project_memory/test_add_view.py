@@ -52,7 +52,7 @@ def test_preserves_domain_identity_and_topic_reads(add_store, project_db):
         )
     project_db.update_domains("space", [DomainUpdate(domain_id=domain_id, new_domain="deployment")])
     assert domain_names(project_db, "space") == ["deployment"]
-    (topic,) = project_db.get_topics_detail(["topic"], with_entries=False)
+    (topic,) = project_db.get_topics_detail(None, ["topic"], with_entries=False)
     assert topic.domain == "deployment"
     assert project_db.get_entry("decision").content == "Choose Python"
 
@@ -109,7 +109,7 @@ def test_service_delete_without_space_uses_relational_delete(add_store, project_
     out = service.delete(SimpleNamespace(space_id=None, memory_ids=["topic_a", "topic_gone"]))
 
     assert out is None  # delete/memory returns no data
-    assert project_db.get_topics_detail(["topic_a"]) == []
+    assert project_db.get_topics_detail(None, ["topic_a"]) == []
 
 
 def test_clear_deletes_open_episodes_and_their_jobs(add_store, project_db):
@@ -240,7 +240,9 @@ def test_domains_are_addressed_by_id(add_store, project_db):
     )
     after = {d["domain_id"]: d["name"] for d in service.list_domains(a.space_id)}
     assert after[ids["development"]] == "engineering"
-    assert project_db.get_topics_detail(["topic"], with_entries=False)[0].domain == "engineering"
+    assert (
+        project_db.get_topics_detail(None, ["topic"], with_entries=False)[0].domain == "engineering"
+    )
 
     # A domain of another Space cannot be changed or removed through this one.
     other_id = service.list_domains(b.space_id)[0]["domain_id"]
