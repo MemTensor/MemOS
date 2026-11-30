@@ -195,3 +195,16 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
     write_change_set(cur, TopicChangeSet(space_id="sp", accept_time=at, updates=[update]), schema=S)
     cur.execute(f"SELECT topic_summary FROM {S}.topics WHERE id = %s", (created.topic_id,))
     assert cur.fetchone() == ("s2",)
+
+
+def test_existing_install_gets_the_previous_episode_index(cur):
+    """An install from before idx_episodes_previous gets it on the next start; deleting an
+    Episode then finds the rows that point to it (ON DELETE SET NULL) through the index."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    cur.execute(f"DROP INDEX {S}.idx_episodes_previous")
+    ddl = render_ddl(DIM, "simple", schema=S)
+    assert install_schema(cur, ddl, schema=S) == "updated"
+    cur.execute("SELECT to_regclass(%s)", (f"{S}.idx_episodes_previous",))
+    assert cur.fetchone()[0] is not None
+    assert install_schema(cur, ddl, schema=S) == "current"
