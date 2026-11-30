@@ -21,7 +21,7 @@ the retrieval reads below only read them.
 
 Retrieval reads of messages, Episodes and Turns share one scope: space_ids (None: any space;
 []: none), domains (None or []: any; else the domain of the Episode's topic, so unfiled
-Episodes drop out) and only Episodes created after their space's clear_time. A message or
+Episodes drop out); clear_space deletes a space's Episodes. A message or
 Turn is visible only through such an Episode (a Turn needs both ends inside it). Scores are
 raw: ts_rank_cd for full text, 1 - cosine distance for vectors; thresholds are the caller's.
 """

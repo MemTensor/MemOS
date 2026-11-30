@@ -24,7 +24,8 @@ Q2 = vec(0.0, 1.0)
 @pytest.fixture
 def world(pg_db):
     """Two projects sharing conversation keys; one message visible through several Episodes
-    and spaces; a cleared space with an Episode before and one after the clear."""
+    and spaces; a cleared space with an Episode created after the clear (clear_space deletes
+    the ones before it)."""
     h = uuid.uuid4().hex[:8]
     p1, p2 = f"p1_{h}", f"p2_{h}"
     a, b, c, d = (f"{h}_{x}" for x in "abcd")
@@ -82,7 +83,6 @@ def world(pg_db):
             ("eb1", b, "c1", 2, 5, "tb", "rollback plan", Q, None),
             ("eb2", b, "c2", 1, 1, None, "plan", None, None),
             ("ec1", c, "c1", 1, 2, "tc", "rollback", vec(0.8, 0.6), None),
-            ("ed1", d, "c1", 1, 6, "td", "rollback plan", Q, "2025-12-01T00:00:00+00:00"),
             ("ed2", d, "c2", 1, 2, "td", "rollback", Q, None),
         ]
         for eid, space, conv, start, end, topic, summary, embedding, created in episodes:
@@ -220,7 +220,7 @@ def test_episode_visibility(pg_db, world):
         x.episode.id
         for x in pg_db.search_episodes_by_fulltext(None, None, "rollback plan", None, 20)
     }
-    assert f"{h}_ed1" not in found and f"{h}_ed2" in found  # created before / after the clear
+    assert f"{h}_ed2" in found  # in a cleared space, created after the clear
     assert f"{h}_ea3" not in found  # empty summary
     ops = pg_db.search_episodes_by_fulltext(None, None, "rollback", ["ops"], 20)
     assert [x.episode.id for x in ops] == [f"{h}_ea2"]  # domain of the Episode's topic
