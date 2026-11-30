@@ -5,7 +5,9 @@ response with `golden/interfaces.json`, request by request.
 
 - Enable: `PG_TEST_DSN="host=localhost port=55432 user=postgres dbname=pm_test"` (a database
   with the vector and btree_gist extensions); skipped without it.
-- Regenerate the golden file (only on code whose behaviour is the reference):
+- The golden file is local (`*.json` is ignored and it is not committed); without it the
+  test is skipped.
+- Record or regenerate it (only on code whose behaviour is the reference):
   `GOLDEN_UPDATE=1 PG_TEST_DSN=... pytest tests/project_memory/test_golden_interfaces.py`
 """
 
@@ -28,8 +30,14 @@ def test_interfaces_match_golden_outputs():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("Set PG_TEST_DSN to a PostgreSQL database with vector and btree_gist")
+    update = os.getenv("GOLDEN_UPDATE") == "1"
+    if not update and not os.path.exists(GOLDEN_FILE):
+        pytest.skip(
+            "No golden file (it is not committed): record one on the reference code with "
+            "GOLDEN_UPDATE=1, then compare later changes against it"
+        )
     actual = capture(dsn)
-    if os.getenv("GOLDEN_UPDATE") == "1":
+    if update:
         os.makedirs(os.path.dirname(GOLDEN_FILE), exist_ok=True)
         with open(GOLDEN_FILE, "w", encoding="utf-8") as f:
             f.write(dumps(actual))
