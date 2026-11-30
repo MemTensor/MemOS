@@ -157,11 +157,12 @@ class ProjectMemoryService:
             # Topic IDs only: the topics may be in different spaces; unknown IDs are ignored.
             self.project_db.delete_topics(list(getattr(req, "memory_ids", None) or []))
             return None
-        # space_id: clear all topics of the space; the space and its domains stay.
-        return {
-            "space_id": req.space_id,
-            "deleted_topic_ids": self.store.clear_space_topics(req.space_id),
-        }
+        # space_id: clear the space's memory (topics and Episodes); the space and its domains stay.
+        try:
+            self.project_db.clear_space(req.space_id)
+        except SpaceNotFoundError as e:
+            raise LookupError("Space 不存在") from e
+        return None
 
 
 # ═════════════════════════════════ 参数整理 ══════════════════════════════════

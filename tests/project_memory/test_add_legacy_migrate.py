@@ -123,7 +123,7 @@ def test_migration_requires_a_trusted_scope_mapping():
         plan_migration(_legacy_snapshot(), {}, "project-a")
 
 
-def test_partial_legacy_episode_is_readable_without_being_resubmitted(add_store):
+def test_partial_legacy_episode_is_readable_without_being_resubmitted(add_store, project_db):
     source = _legacy_snapshot()
     next(node for node in source if node["id"] == "episode")["metadata"]["episode_state"] = (
         "pending"
@@ -138,7 +138,7 @@ def test_partial_legacy_episode_is_readable_without_being_resubmitted(add_store)
     assert [m.id for m in plan.archive.list_messages("legacy-space", "chat")] == ["message"]
     assert view.legacy_task_status("task", "other") is None
     assert view.legacy_task_status("task", "owner")["status"] == "failed"
-    view.clear_space_topics("legacy-space")
+    project_db.clear_space("legacy-space")
     assert view.legacy_task_status("task", "owner") is None
 
 

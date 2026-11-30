@@ -372,7 +372,7 @@ def test_delete_memory_by_topic_ids_and_by_space(http):
 
     cleared = post(http, "delete_memory", space_id=first)
     assert cleared.status_code == 200
-    assert cleared.json()["data"] == {"space_id": first, "deleted_topic_ids": ["topic_keep"]}
+    assert cleared.json()["data"] is None
     assert topic_ids(http) == []
     # Clearing keeps the space and its domains.
     assert [
