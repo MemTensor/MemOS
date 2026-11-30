@@ -392,7 +392,7 @@ class BaseProjectDB(ABC):
     ) -> list[ConversationMessage]:
         """The newest `limit` (None: all) user / assistant / tool messages of the
         conversation covered by a visible Episode, each once, returned oldest first (by
-        message_seq). Whether the given spaces exist is the caller's check (a missing one adds
+        msg_seq). Whether the given spaces exist is the caller's check (a missing one adds
         nothing). AmbiguousConversationError if the conversation is visible in more than one
         project."""
 

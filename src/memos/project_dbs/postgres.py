@@ -184,7 +184,7 @@ _MESSAGE_FIELDS = ("message_id", "conversation_key", "space_id", "episode_id", "
                    "content", "role", "role_id", "role_name", "agent_id", "tool_calls",
                    "tool_call_id", "chat_time", "task_id")  # fmt: skip
 _CONVERSATION_FIELDS = ("message_id", "role", "content", "chat_time", "role_id", "role_name",
-                        "tool_calls", "tool_call_id", "message_seq")  # fmt: skip
+                        "tool_calls", "tool_call_id", "msg_seq")  # fmt: skip
 _EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
 # The Episode columns come from the Episode the message or Turn is read through.
 _MESSAGE_COLS = (
@@ -955,11 +955,13 @@ class PostgresProjectDB(BaseProjectDB):
         self, alias: str, space_ids: list[str] | None, domains: list[str] | None
     ) -> tuple[str, list[Any]]:
         """LATERAL join on `e`: the first visible Episode of the same project and conversation
-        that covers message `m` (its message_seq) or Turn `u` (both of its ends)."""
+        that covers message `m` (its msg_seq) or Turn `u` (both of its ends)."""
         if alias == "m":
-            covers = "m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"
+            covers = "m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"
         else:
-            covers = "first_msg.message_seq >= e.message_seq_start AND last_msg.message_seq <= e.message_seq_end"
+            covers = (
+                "first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"
+            )
         visible, params = self._visible(space_ids, domains)
         return (
             f"""JOIN LATERAL (
@@ -1110,7 +1112,7 @@ class PostgresProjectDB(BaseProjectDB):
                     JOIN {self.schema}.messages m ON m.project_id = s.project_id
                         AND m.conversation_key = e.conversation_key
                         AND m.message_id = hit.message_id
-                        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                        AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
                     WHERE m.role <> 'system' AND {visible}
                     ORDER BY hit.n""",
                 [[p[0] for p in pairs], [p[1] for p in pairs], *params],
@@ -1153,7 +1155,7 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(
                 f"""SELECT {_MESSAGE_COLS} FROM {self.schema}.messages m
                     JOIN {self.schema}.episodes e ON e.conversation_key = m.conversation_key
-                        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                        AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
                     JOIN {self.schema}.spaces s
                         ON s.id = e.space_id AND s.project_id = m.project_id
                     WHERE m.message_id = %s AND m.role <> 'system' AND {visible}
@@ -1177,8 +1179,8 @@ class PostgresProjectDB(BaseProjectDB):
                 f"""SELECT DISTINCT ON (e.space_id, u.conversation_key) {_TURN_COLS}
                     FROM {self.schema}.turns u {self._turn_ends()}
                     JOIN {self.schema}.episodes e ON e.conversation_key = u.conversation_key
-                        AND first_msg.message_seq >= e.message_seq_start
-                        AND last_msg.message_seq <= e.message_seq_end
+                        AND first_msg.msg_seq >= e.message_seq_start
+                        AND last_msg.msg_seq <= e.message_seq_end
                     JOIN {self.schema}.spaces s
                         ON s.id = e.space_id AND s.project_id = u.project_id
                     WHERE u.turn_id = %s AND {visible}
@@ -1197,7 +1199,7 @@ class PostgresProjectDB(BaseProjectDB):
         covered = f"""SELECT 1 FROM {self.schema}.episodes e
             JOIN {self.schema}.spaces s ON s.id = e.space_id
             WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
-              AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
+              AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
         fields = ", ".join(f"page.{name}" for name in _CONVERSATION_FIELDS)
         with self._tx() as cur:
             # One statement: the number of projects the visible messages (any role) belong
@@ -1208,11 +1210,11 @@ class PostgresProjectDB(BaseProjectDB):
                         WHERE m.conversation_key = %s AND EXISTS ({covered})),
                     page AS (
                         SELECT * FROM visible WHERE role IN ('user', 'assistant', 'tool')
-                        ORDER BY message_seq DESC LIMIT %s)
+                        ORDER BY msg_seq DESC LIMIT %s)
                     SELECT n.projects, {fields}
                     FROM (SELECT count(DISTINCT project_id) AS projects FROM visible) n
                     LEFT JOIN page ON true
-                    ORDER BY page.message_seq""",
+                    ORDER BY page.msg_seq""",
                 [conversation_key, *params, limit],
             )
             rows = cur.fetchall()
