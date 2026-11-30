@@ -421,5 +421,10 @@ def test_project_reads_without_database_do_not_return_sample_data(mock_init_serv
     monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
     with TestClient(mock_init_server) as http:
         response = http.post("/product/get_memory", json={"space_id": "unconfigured"})
-        assert response.status_code == 503
+        assert response.status_code == 500
+        assert response.json() == {
+            "code": 500,
+            "message": "Project retrieval is not configured",
+            "data": None,
+        }
         assert not hasattr(mock_init_server.state, "project_retrieval")

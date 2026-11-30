@@ -15,7 +15,7 @@ import os
 import random as _random
 import socket
 
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import Discriminator, Tag
@@ -29,6 +29,7 @@ from memos.api.handlers.chat_handler import ChatHandler
 from memos.api.handlers.cube_handler import CubeHandler
 from memos.api.handlers.feedback_handler import FeedbackHandler
 from memos.api.handlers.project_retrieval import (
+    ProjectReadError,
     get_project,
     list_project,
     list_project_entries,
@@ -141,7 +142,7 @@ def _plugin_serves(request: Request) -> bool:
     responses={200: {"model": BaseResponse[ProjectSearchData] | SearchResponse}},
 )
 async def search_memories(search_req: APISearchRequest, request: Request) -> SearchResponse | dict:
-    """Search all three project indexes under a single project view and result budget."""
+    """Search project topics or components and return authorized window evidence."""
     views = set(search_req.include_memory_view or [])
     if views & {"trajectory", "episode"}:
         raise HTTPException(400, "Project retrieval uses the project view")
@@ -470,20 +471,13 @@ async def get_memories(memory_req: Annotated[ProjectOrPersonalList, Body()], req
 async def get_memory_by_id(
     memory_id: str,
     request: Request,
-    space_id: str | None = None,
-    view: Literal["metadata", "content"] | None = None,
-    kind: Literal["message", "turn", "episode"] | None = None,
-    conversation_id: str | None = None,
 ) -> GetMemoryResponse | dict:
-    """Read a topic, entry, original message, Turn skeleton, or Episode summary by ID.
-
-    Supply space_id or use the verified project scope from the gateway. Use
-    view=metadata for an online cache check and view=content to read the object.
-    For a message or Turn, kind and conversation_id distinguish caller-supplied IDs.
-    """
+    """Read a project topic or component, or an existing personal memory."""
+    if request.query_params:
+        raise ProjectReadError(400, "INVALID_PARAM", "Memory detail accepts only its path ID")
     retrieval = getattr(request.app.state, "project_retrieval", None)
-    if space_id is not None or view is not None or kind is not None or retrieval is not None:
-        result = await get_project(request, memory_id, space_id, view, kind, conversation_id)
+    if retrieval is not None:
+        result = await get_project(request, memory_id)
         if result is not None:
             return result
     elif project_view.project_enabled():
