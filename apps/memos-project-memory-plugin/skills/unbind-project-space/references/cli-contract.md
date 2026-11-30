@@ -1,10 +1,14 @@
 # Project Unbinding CLI Contract
 
 ```sh
-memos-pm unbind --space-id '<user-specified Space ID>'
+memos-pm unbind --space-id '<Space ID determined by the Skill>'
 ```
 
-Accept exactly one nonblank Space ID. Do not accept context, directory, Agent, session, or turn parameters. The host's native environment, execution-time bridge, or current-turn launcher supplies the current identity automatically. A dedicated launcher uses `'<node>' '<existing current-turn launcher>' unbind --space-id '<user-specified ID>'`. Reject missing, conflicting, or expired identity; do not guess the project from the most recent session or a tool's working directory.
+Accept exactly one nonblank Space ID. The user may supply the ID explicitly, or the Skill may determine it from the current local bindings according to its sole-space or selection rules. A missing ID remains invalid at the CLI level; the Skill first uses the existing zero-argument `memos-pm spaces` command under the existing listing contract.
+
+Do not accept context, directory, Agent, session, or turn parameters. The host's native environment, execution-time bridge, or current-turn launcher supplies the current identity automatically. A dedicated launcher uses `'<node>' '<existing current-turn launcher>' unbind --space-id '<selected Space ID>'`. Reject missing, conflicting, or expired identity; do not guess the project from the most recent session or a tool's working directory. A selection made in a later turn uses that turn's identity and a fresh query to check the original Agent, project and selected IDs; displayed numbers retain their original ID mapping.
+
+For multiple targets, the Skill makes sequential, separate single-ID calls using the existing endpoint. There is no batch argument, new status, or transaction spanning the calls. Continue after UNBOUND or NOT_BOUND; stop on other statuses and report completed, already absent, failed or unconfirmed, and unattempted targets separately. Do not automatically include newly bound spaces in an earlier selection or retry an uncertain call.
 
 stdout contains one JSON object. UNBOUND and NOT_BOUND have `ok:true` and exit 0; all other states have `ok:false` and exit 1.
 

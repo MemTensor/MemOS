@@ -5,6 +5,7 @@ initTranslations();
 let state = { bindings: [], projects: [], tasks: [], sessions: [], batches: [], recalls: [], diagnostics: [] };
 let config = {}, adapters = [], selectedSession = null, tracePage = 1;
 let reloadRequest = 0;
+let memories, memoryPage = 1, selectedMemory, memoryTrigger;
 let projectOptions = [], projectLoad = 0, projectPoll;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
@@ -19,6 +20,7 @@ let selectedDiagnostic, diagnosticTrigger, settingsTrigger;
 const pageInfo = {
   overview: t("运行概览"),
   projects: t("项目与空间"),
+  memories: t("记忆列表"),
   sessions: t("会话轨迹"),
   agents: t("Agent 接入"),
 };
@@ -85,6 +87,7 @@ function showPage(name) {
 function renderPage() {
   if (pageName() === 'overview') return renderOverview();
   if (pageName() === 'projects') return renderProjects();
+  if (pageName() === 'memories') return renderMemories();
   if (pageName() === 'sessions') {
     if (selectedSession && $('#session-detail').dataset.loading === 'true') void openSession(selectedSession, tracePage);
     else renderSessions();
@@ -95,11 +98,19 @@ async function reload() {
   const name = pageName(), request = ++reloadRequest;
   if (noticePage !== name) clearNotices();
   if (name !== 'sessions') sessionRequest++;
+  if (name !== 'memories' && $('#memory-dialog').open) $('#memory-dialog').close();
   if (projectPoll) { clearTimeout(projectPoll); projectPoll = undefined; }
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
   setText($('#page-title'), pageInfo[name]);
   diagnosticListRequest++;
+  if (name === 'memories') {
+    const next = memories ?? await loadMemories();
+    if (request !== reloadRequest || name !== pageName()) return;
+    memories = next;
+    setText($('#updated-at'), t("示例数据 · 未连接云端"));
+    return renderPage();
+  }
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
@@ -122,6 +133,76 @@ async function reload() {
     if (request === reloadRequest && name === pageName()) throw error;
   }
 }
+// Temporary display fixtures only; never enter the plugin's persistent memory store.
+async function loadMemories() {
+  const projects=[
+  {id:'8f2c6a10-4e7b-49d3-9a65-2c1b7e903d84',name:'MemOS 项目记忆插件'},
+  {id:'b73e9d25-6a40-4f18-8c02-d5e7a1963b40',name:'工程协作规范'},
+  {id:'c41a8f63-2d95-47e0-b618-9a3f5d72e046',name:'Viewer 工作台'}
+  ];
+  return [
+  [0,'项目空间的绑定范围','项目空间的绑定单位为 Agent 与项目目录。同一目录下的不同 Agent 独立维护各自的关联，查询和解绑均根据当前会话提供的身份定位项目。\n\n当会话位于项目子目录时，沿用现有的目录匹配规则。不能根据工具的临时工作目录或最近使用过的会话推测目标项目。'],
+  [0,'对话解绑：唯一空间直解绑，多空间按选择执行','用户明确要求解绑当前项目，但没有提供 Space ID 时，先查询当前项目的本地绑定。没有绑定时告知无需操作；只有一个绑定时直接解绑；存在多个绑定时展示列表，等待用户选择。\n\n用户可以回复编号、多个 ID 或“全部”。跨轮选择保留原列表中的 ID 映射，并使用当前轮入口重新核对项目范围。后续新增的空间不会自动加入此前的选择。\n\n多个目标复用现有单 ID 解绑接口，按顺序独立执行。已解绑和已无关联分别报告；遇到身份失效或结果未确认时，停止剩余操作并核对实际状态。'],
+  [1,'功能开发优先复用现有实现','新增功能前先阅读现有调用链，确认已有函数是否能满足需求。可以复用的查询、身份解析和事务逻辑应直接沿用。\n\n只有在已有实现无法表达新行为时才增加必要代码。避免重复复制工具，或引入没有实际用途的变量、常量和配置项。'],
+  [0,'跨轮选择保持原始 ID 映射','用户在下一轮回复编号时，编号对应的是之前展示的列表，而不是重新查询后的排序。\n\n执行前使用当前轮入口检查 Agent、项目和目标绑定。范围发生变化时重新展示列表；已消失的目标报告已无关联，不声称由本次请求删除。'],
+  [2,'记忆列表采用项目与话题的只读视图','记忆列表展示项目名称、项目 ID 和 Topic，支持按项目筛选，以及搜索项目名称、项目 ID 或话题。\n\n点击话题后展示完整记忆内容、创建时间和记忆 ID。详情保持只读，不提供编辑、删除或轨迹关联入口。'],
+  [1,'交付前执行测试与构建检查','开发完成后先运行相关测试，再执行项目已有的 lint、类型检查、完整测试和构建。\n\n汇报应说明修改文件、实际验证结果与剩余风险。自动测试未覆盖的真实宿主交互，需要单独列为验收边界。'],
+  [0,'解绑保留云端空间和已有记忆','解绑只移除当前 Agent 与项目的本地关联，并取消该目标尚未完成的投递。云端 Space、已有轨迹和发送回执继续保留。\n\n最后一个空间解绑后停止该范围的采集和记忆操作。重新绑定从新的采集边界恢复，不自动恢复已取消的队列。'],
+  [2,'相同项目下的 Agent 独立关联','相同项目目录可以分别被多个 Agent 使用。各 Agent 的绑定集合独立，操作其中一个 Agent 不应改变其他 Agent 的空间关联。\n\n界面展示和后台查询应遵循同一项目定位规则，避免将不同范围的数据合并为一次操作。'],
+  [1,'先阅读调用链再设计修改','实现前梳理入口、服务和存储层的调用关系，明确现有行为与新需求的差异。\n\n修改围绕具体差异展开，保留已验证的能力，避免为了单次需求扩展不必要的抽象层。'],
+  [0,'批量解绑准确报告部分完成','多个解绑请求是独立操作，不构成一个整批事务。前面的目标成功后，后续请求仍可能因为身份失效或本地服务异常而停止。\n\n结果汇总分别列出已解绑、已无关联、失败或未确认、未执行目标。响应丢失后查询不到绑定，仅能说明当前已无关联，不能证明本次调用成功。'],
+  [2,'项目身份在列表和详情中保持一致','列表同时展示项目名称和完整项目 ID，便于区分同名项目。进入记忆详情后，顶部继续保留同一项目上下文。\n\n话题标题用于快速浏览，详细记忆内容在独立阅读区域中展示，避免把全部正文堆在列表内。'],
+  [1,'先以独立 HTML 草图确认交互','界面设计阶段使用独立 HTML 和示例数据，先确认信息层级、列表字段和详情布局。\n\n草图不连接真实数据，也不触发任何业务写入。用户确认设计后，再单独实施正式 Viewer 功能。'],
+  [0,'保留工作区已有改动','实施需求前检查工作区状态，识别已有修改。在当前实现上追加任务所需差异，不回退其他工作。\n\n完成后核对改动范围，只提交与已授权需求有关的文件和行为。'],
+  [2,'长话题在详情中完整阅读','列表中的 Topic 使用单行省略，保持每一行的扫描效率。点击后在详情中展示完整标题和记忆正文。\n\n正文采用正常段落与留白，项目和记忆标识允许换行，避免长 ID 挤压阅读区域。']
+  ].map(([project,topic,content],index)=>({projectId:projects[project].id,projectName:projects[project].name,topic,content,createdAt:'2026-11-30T'+String(10+Math.floor(index/6)).padStart(2,'0')+':'+String((index*7)%60).padStart(2,'0')+':00+08:00',memoryId:projects[project].id+'::memory_'+String(index+1).padStart(6,'0')}));
+}
+function renderMemories() {
+  const project = $('#memory-project').value, select = clear('#memory-project');
+  const all = el('option', t("全部项目")); all.value = ''; select.append(all);
+  for (const [id, name] of new Map(memories.map(record => [record.projectId, record.projectName]))) {
+    const option = el('option', name); option.value = id; select.append(option);
+  }
+  select.value = memories.some(record => record.projectId === project) ? project : '';
+  const query = $('#memory-search').value.trim().toLocaleLowerCase();
+  const items = memories.filter(record => (!select.value || record.projectId === select.value)
+    && (!query || [record.projectName, record.projectId, record.topic].some(value => value.toLocaleLowerCase().includes(query))));
+  const pages = Math.max(1, Math.ceil(items.length / 8)); memoryPage = Math.min(memoryPage, pages);
+  const list = clear('#memory-list');
+  for (const record of items.slice((memoryPage - 1) * 8, memoryPage * 8)) {
+    const row = el('tr'), projectId = el('td'), topic = el('td');
+    projectId.append(el('span', record.projectId, 'mono memory-project-id'));
+    const open = button(record.topic, () => openMemoryDetail(record.memoryId), 'text-button memory-topic');
+    open.dataset.memoryId = record.memoryId;
+    attr(open, 'title', record.topic); attr(open, 'aria-label', t("查看记忆详情：{0}", record.topic));
+    topic.append(open); row.append(el('td', record.projectName, 'memory-project-name'), projectId, topic); list.append(row);
+  }
+  if (!items.length) { const row = el('tr'), cell = el('td', t("没有匹配的记忆，请调整搜索条件或项目筛选。"), 'empty'); attr(cell, 'colspan', '3'); row.append(cell); list.append(row); }
+  setText($('#memory-total'), t("共 {0} 条 Topic", items.length));
+  const pagination = clear('#memory-pagination');
+  if (pages > 1) {
+    const bar = el('div', '', 'pagination');
+    const prev = button(t("← 上一页"), () => { memoryPage--; renderMemories(); });
+    const next = button(t("下一页 →"), () => { memoryPage++; renderMemories(); });
+    prev.disabled = memoryPage <= 1; next.disabled = memoryPage >= pages;
+    bar.append(prev, el('span', t("第 {0} / {1} 页", memoryPage, pages)), next); pagination.append(bar);
+  }
+  if (selectedMemory) openMemoryDetail(selectedMemory);
+}
+function openMemoryDetail(id) {
+  const record = memories.find(item => item.memoryId === id), dialog = $('#memory-dialog');
+  if (!record) { dialog.close(); notify(t("该记忆已不在当前列表中。")); return; }
+  if (!dialog.open) memoryTrigger = document.activeElement;
+  selectedMemory = id;
+  const target = clear('#memory-detail'), project = el('div', '', 'memory-project-context');
+  info(project, [[t("项目名称"), record.projectName], [t("项目 ID"), record.projectId]]);
+  target.append(project, el('p', t("Topic · 记忆主题"), 'memory-topic-label'), el('h3', record.topic, 'memory-detail-topic'),
+    el('h3', t("记忆内容")), el('div', record.content, 'memory-content'), el('h3', t("记忆信息")));
+  info(target, [[t("创建时间"), formatDate(record.createdAt)], [t("记忆 ID"), record.memoryId]]);
+  target.append(el('p', t("示例记忆 · 仅用于界面预览"), 'hint'));
+  if (!dialog.open) { dialog.showModal(); $('#close-memory').focus(); }
+}
+
 function renderOverview() {
   const metrics = clear('#metrics');
   const sessions = projectSessionGroups(state).flatMap(group => group.sessions);
@@ -735,7 +816,34 @@ window.addEventListener('hashchange', () => {
   window.scrollTo({ top: 0 }); return reload().catch(error => report(errorText(error.message), true));
 });
 document.querySelectorAll('[data-page]').forEach((node) => node.addEventListener('click', () => showPage(node.dataset.page)));
-$('#refresh').addEventListener('click', (event) => action(event.currentTarget, async () => { if (pageName() === 'projects') await loadProjectOptions(true); await reload(); if (pageName() === 'sessions' && selectedSession) await openSession(selectedSession, tracePage); }));
+$('#refresh').addEventListener('click', (event) => {
+  if (event.currentTarget.disabled) return;
+  return action(event.currentTarget, async () => {
+    if (pageName() === 'memories') {
+      const report = pageNotifier(), request = ++reloadRequest;
+      setText($('#refresh-label'), t("刷新中…"));
+      try {
+        const next = await loadMemories();
+        if (request !== reloadRequest || pageName() !== 'memories') return;
+        memories = next; report(t("示例数据已刷新。")); renderMemories();
+      } finally { setText($('#refresh-label'), t("刷新")); }
+      return;
+    }
+    if (pageName() === 'projects') await loadProjectOptions(true);
+    await reload();
+    if (pageName() === 'sessions' && selectedSession) await openSession(selectedSession, tracePage);
+  });
+});
+for (const [selector, event] of [['#memory-search', 'input'], ['#memory-project', 'change']]) {
+  $(selector).addEventListener(event, () => { memoryPage = 1; renderMemories(); });
+}
+$('#close-memory').addEventListener('click', () => $('#memory-dialog').close());
+$('#memory-dialog').addEventListener('close', () => {
+  const trigger = [...document.querySelectorAll('.memory-topic')].find(node => node.dataset.memoryId === selectedMemory);
+  selectedMemory = undefined;
+  if (pageName() === 'memories') (trigger ?? (memoryTrigger?.isConnected ? memoryTrigger : $('#memory-search'))).focus();
+  memoryTrigger = undefined;
+});
 $('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
 $('#project-form select[name="agentType"]').addEventListener('change', () => { const report = pageNotifier(); void loadProjectOptions().catch(error => report(errorText(error.message), true)); });
 $('#project-form select[name="root"]').addEventListener('change', () => {

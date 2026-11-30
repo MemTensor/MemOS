@@ -8,13 +8,14 @@
     <nav aria-label="工作台导航">
       <button type="button" class="nav active" data-page="overview"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>运行概览</button>
       <button type="button" class="nav" data-page="projects"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>项目与空间</button>
+      <button type="button" class="nav" data-page="memories"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5c-3-2-6-2-9-1v15c3-1 6-1 9 1 3-2 6-2 9-1V4c-3-1-6-1-9 1Zm0 0v15"/></svg>记忆列表</button>
       <button type="button" class="nav" data-page="sessions"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4h12M8 12h12M8 20h12M3 4h.01M3 12h.01M3 20h.01"/></svg>会话轨迹</button>
       <button type="button" class="nav" data-page="agents"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 3 6 3v6l-6 3-6-3V6l6-3Zm6 9 6 3v6l-6 3-6-3v-6" transform="translate(0 -1) scale(.92)"/><path d="m9 5 0 8m-5-6 5 3 5-3m1 7v7m-5-5 5 3 5-3"/></svg>Agent 接入</button>
     </nav>
     <button id="open-settings" type="button" class="settings-entry secondary">⚙ 设置</button>
   </aside>
   <main>
-    <header class="topbar"><div><h1 id="page-title">运行概览</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg>刷新</button></div></header>
+    <header class="topbar"><div><h1 id="page-title">运行概览</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span id="refresh-label">刷新</span></button></div></header>
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
     <section id="overview" class="page">
       <section class="card runtime-status" aria-label="运行状态">
@@ -87,6 +88,13 @@
         <div class="space-create-actions"><button id="domain-custom-cancel" class="secondary" type="button">取消</button><button id="domain-custom-confirm" type="submit" disabled>确认选择</button></div>
       </form>
     </dialog>
+    <section id="memories" class="page" hidden>
+      <div class="memory-intro"><p>按项目浏览话题与完整记忆内容</p><span class="badge">只读</span></div>
+      <p class="hint memory-demo">当前为示例数据，云端记忆同步尚未接入。</p>
+      <div class="memory-toolbar"><strong id="memory-total" aria-live="polite"></strong><div class="memory-filters"><input id="memory-search" type="search" placeholder="搜索项目名称、项目 ID 或 Topic" aria-label="搜索项目名称、项目 ID 或 Topic"><select id="memory-project" aria-label="筛选项目"><option value="">全部项目</option></select></div></div>
+      <div class="memory-table-wrap"><table class="memory-table"><thead><tr><th scope="col">项目名称</th><th scope="col">项目 ID</th><th scope="col">Topic <span>记忆主题</span></th></tr></thead><tbody id="memory-list"></tbody></table></div>
+      <div id="memory-pagination"></div><p class="hint">点击 Topic 查看记忆详情</p>
+    </section>
     <section id="sessions" class="page" hidden>
       <form id="session-filters" class="trace-scopebar" aria-label="会话范围筛选">
         <label class="trace-scope-field">Agent<select name="agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select></label>
@@ -102,6 +110,10 @@
     <section id="agents" class="page" hidden><div id="agent-notice" class="notice" role="status" aria-live="polite" hidden></div><div id="agent-list" class="card-grid"></div></section>
     <footer><span id="updated-at"></span></footer>
   </main>
+  <dialog id="memory-dialog" class="viewer-drawer memory-drawer" aria-labelledby="memory-title">
+    <div class="viewer-drawer-header"><div class="memory-detail-heading"><h2 id="memory-title">记忆详情</h2><span class="badge">只读</span></div><button id="close-memory" class="text-button" type="button" aria-label="关闭记忆详情">关闭 ×</button></div>
+    <div id="memory-detail" class="viewer-drawer-body"></div>
+  </dialog>
   <dialog id="settings-dialog" class="viewer-drawer" aria-labelledby="settings-title">
     <div class="viewer-drawer-header"><h2 id="settings-title">设置</h2><button id="close-settings" class="text-button" type="button" aria-label="关闭设置">关闭 ×</button></div>
     <div class="viewer-drawer-body"><h3>云连接</h3>

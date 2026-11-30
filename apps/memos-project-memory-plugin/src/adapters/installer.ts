@@ -1,21 +1,20 @@
-import { access, mkdir, readFile, writeFile, rm, realpath } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile, rm, realpath, open } from 'node:fs/promises';
 import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createHash } from 'node:crypto';
 import { profiles, getProfile } from './registry.ts';
 import { hookEvents } from './_shared/hooks.ts';
 import { object } from './_shared/transcript.ts';
 import type { AdapterProfile } from './types.ts';
+import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, type InstallPlan } from './_shared/install-files.ts';
 const run=promisify(execFile);
 const marker='memos-project-memory';
 interface Options { home?:string; cwd?:string; dshHome?:string }
 interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string }
 export interface InstallResult { installed:boolean; files:string[]; instructions:string[] }
-const digest=(value:string):string=>createHash('sha256').update(value).digest('hex');
 const quote=(value:string):string=>`'${value.replace(/'/g,"'\\''")}'`;
 async function exists(path:string):Promise<boolean>{try{await access(path);return true;}catch{return false;}}
 async function json(path:string):Promise<Record<string,unknown>>{try{return object(JSON.parse(await readFile(path,'utf8')));}catch(error){if(object(error).code==='ENOENT')return {};throw error;}}
@@ -93,14 +92,12 @@ function kimiBlock(entries:Record<string,unknown>):string{
  }).join('\n')+`# ${marker}:end\n`;
 }
 function stripKimi(text:string):string{return text.replace(new RegExp(`(?:\\n)?# ${marker}:start\\n[\\s\\S]*?# ${marker}:end\\n?`,'g'),'');}
-async function installSkills(profile:AdapterProfile,options:Options):Promise<Array<{path:string;hash:string}>>{
- const previous=await json(manifestPath(profile,options.home??homedir()));
- const owned=Array.isArray(previous.skillFiles)?previous.skillFiles.map(object):[];
- if(typeof previous.skillFile==='string')owned.push({path:previous.skillFile,hash:previous.skillHash});
+async function prepareSkills(profile:AdapterProfile,options:Options,previous:Record<string,unknown>):Promise<Array<{path:string;text:string}>>{
+ const root=skillRoot(previous,targetPath(profile,profile.skillPath,options));
  const writes:Array<{path:string;text:string}>=[];
  for(const [sourceName,installedName] of [['project-memory',marker],['create-project-space','memos-create-project-space'],['bind-project-space','memos-bind-project-space'],['list-project-spaces','memos-list-project-spaces'],['unbind-project-space','memos-unbind-project-space']]){
   const source=fileURLToPath(new URL(`../../skills/${sourceName}/`,import.meta.url));
-  const directory=targetPath(profile,join(profile.skillPath,installedName!),options);
+  const directory=join(root,installedName!);
   for(const relative of ['SKILL.md','references/cli-contract.md']){
    let text=await readFile(join(source,relative),'utf8');
    if(relative==='SKILL.md'&&['project-memory','create-project-space'].includes(sourceName!)&&['cursor-cli','grok-build'].includes(profile.id)){
@@ -111,46 +108,115 @@ async function installSkills(profile:AdapterProfile,options:Options):Promise<Arr
    writes.push({path:join(directory,relative),text});
   }
  }
- // Check every file before writing any Skill, so a user edit cannot leave a partial update.
- for(const item of writes){
-  if(!await exists(item.path))continue;
-  const current=await readFile(item.path,'utf8');
-  if(current!==item.text&&!owned.some(file=>file.path===item.path&&file.hash===digest(current)))throw new Error(`Skill already exists and is not owned by this installer: ${item.path}`);
+ return writes;
+}
+
+async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
+ const profile=getProfile(id);const home=options.home??homedir();const cwd=options.cwd??process.cwd();
+ if(id==='prime-agent')return (await import('./prime-agent/install.ts')).preparePrime(options);
+ if(profile.kind!=='hook'){
+  const {prepareNative}=await import('./_shared/native-install.ts');return prepareNative(profile,{home,cwd,dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});
  }
- for(const item of writes){await mkdir(dirname(item.path),{recursive:true});await writeFile(item.path,item.text);}
- return writes.map(item=>({path:item.path,hash:digest(item.text)}));
+ const path=manifestPath(profile,home),previous=await json(path);
+ const writes=await prepareSkills(profile,options,previous),entries=await handlers(profile);
+ const skills=writes.map(file=>({path:file.path,hash:digest(file.text)})),skill=skills[0]!;
+ const manifest:Manifest={skillFile:skill.path,skillHash:skill.hash,skillFiles:skills,installedAt:typeof previous.installedAt==='string'?previous.installedAt:new Date().toISOString()};
+ const configs:InstallPlan['configs']=[];
+ if(profile.configPath){
+  const path=typeof previous.configPath==='string'?previous.configPath:targetPath(profile,profile.configPath,options);
+  manifest.configPath=path;
+  const before=await readText(path);
+  let text:string;
+  if(id==='kimi-code'){
+   if(before&&previous.entries&&before.includes(`# ${marker}:start`)&&!before.includes(kimiBlock(object(previous.entries))))throw new Error(`MemOS hook configuration was modified: ${path}`);
+   text=stripKimi(before??'')+'\n'+kimiBlock(entries);
+  }else{
+   const config=before===null?{}:JSON.parse(before);
+   if(config===null||typeof config!=='object'||Array.isArray(config))throw new Error(`Invalid configuration object in ${path}`);
+   for(const value of id==='factory-droid'?[]:id==='antigravity-cli'?[config[marker]]:id==='zcode'?[config.hooks,object(config.hooks).events]:[config.hooks]){
+    if(value!==undefined&&(value===null||typeof value!=='object'||Array.isArray(value)))throw new Error(`Invalid hook configuration object in ${path}`);
+   }
+   const map=eventMap(config,id,true);
+   for(const event of new Set([...Object.keys(object(previous.entries)),...Object.keys(entries)])){
+    const existing=map[event];if(existing!==undefined&&!Array.isArray(existing))throw new Error(`Invalid ${event} hook list in ${path}`);
+    const previousEntry=object(previous.entries)[event],entry=entries[event];
+    const retained=(Array.isArray(existing)?existing:[]).filter(value=>JSON.stringify(value)!==JSON.stringify(previousEntry)&&JSON.stringify(value)!==JSON.stringify(entry));
+    if(entry!==undefined)retained.push(entry);
+    if(retained.length)map[event]=retained;else delete map[event];
+   }
+   if(['cursor-cli','copilot-cli','trae'].includes(id))config.version??=1;
+   if(id==='zcode'){const hooks=object(config.hooks);manifest.previousEnabled=Object.keys(previous).length?previous.previousEnabled:hooks.enabled;hooks.enabled=true;}
+   text=JSON.stringify(config,null,2)+'\n';
+  }
+  manifest.entries=entries;configs.push({path,text,before});
+ }
+ return {id,path,previous,manifest:{...manifest},writes,configs,instructions:[...(profile.limitations??[]),'请新建 Agent 会话或重新加载接入配置。如果宿主提示权限确认，请核对 MemOS 接入项并按提示授权。']};
+}
+
+/** Serialize deployment and Viewer installation, including their read/prepare phase. */
+async function withInstallLock<T>(home:string,action:()=>Promise<T>):Promise<T>{
+ const path=join(home,'.memos-project-memory/adapters/install.lock');
+ await mkdir(dirname(path),{recursive:true});
+ let lock;
+ try{lock=await open(path,'wx',0o600);}catch(error){
+  if(object(error).code!=='EEXIST')throw error;
+  throw new Error(`Another MemOS installation is running or left a lock: ${path} (PID ${(await readText(path))?.trim()||'unknown'}). If it exited unexpectedly, inspect and remove the stale lock before retrying.`);
+ }
+ try{await lock.writeFile(String(process.pid));return await action();}
+ finally{await lock.close();await rm(path,{force:true});}
 }
 
 export async function installAdapter(id:string,options:Options={}):Promise<InstallResult>{
- const profile=getProfile(id);const home=options.home??homedir();const cwd=options.cwd??process.cwd();
- if(id==='prime-agent')return (await import('./prime-agent/install.ts')).installPrime(options);
- if(profile.kind!=='hook'){
-  const {installNative}=await import('./_shared/native-install.ts');return installNative(profile,{home,cwd,dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});
- }
- const skills=await installSkills(profile,options);const skill=skills[0]!;const entries=await handlers(profile);const files=skills.map(file=>file.path);
- const manifest:Manifest={skillFile:skill.path,skillHash:skill.hash,skillFiles:skills,installedAt:new Date().toISOString()};
- if(profile.configPath){
-  const path=targetPath(profile,profile.configPath,options);manifest.configPath=path;files.push(path);
-  if(id==='kimi-code'){
-   let text='';try{text=await readFile(path,'utf8');}catch(error){if(object(error).code!=='ENOENT')throw error;}
-   await mkdir(dirname(path),{recursive:true});await writeFile(path,stripKimi(text)+'\n'+kimiBlock(entries));
-  }else{
-   const config=await json(path);const map=eventMap(config,id,true);
-   const previous=await json(manifestPath(profile,home));
-   for(const [event,entry]of Object.entries(entries)){
-    const existing=map[event];if(existing!==undefined&&!Array.isArray(existing))throw new Error(`Invalid ${event} hook list in ${path}`);
-    const previousEntry=object(previous.entries)[event];
-    map[event]=[...(Array.isArray(existing)?existing:[]).filter(value=>JSON.stringify(value)!==JSON.stringify(previousEntry)&&JSON.stringify(value)!==JSON.stringify(entry)),entry];
-   }
-   if(['cursor-cli','copilot-cli','trae'].includes(id))config.version??=1;
-   if(id==='zcode'){const hooks=object(config.hooks);manifest.previousEnabled=Object.hasOwn(previous,'previousEnabled')?previous.previousEnabled:hooks.enabled;hooks.enabled=true;}
-   manifest.entries=entries;await save(path,config);
+ const home=options.home??homedir();
+ return withInstallLock(home,async()=>{
+  const plan=await prepareAdapter(id,options);
+  const others=await Promise.all(profiles.filter(profile=>profile.id!==id).map(profile=>json(manifestPath(profile,home))));
+  await commitInstallPlans([plan],others);
+  return {installed:true,files:[...plan.writes,...plan.configs].map(file=>file.path),instructions:plan.instructions};
+ });
+}
+
+/** Recorded installations include damaged Skills that health checks intentionally exclude. */
+export async function updateInstalledAdapters(options:Options={}):Promise<Array<{id:string;status:'updated'|'unchanged'|'failed';error?:string;instructions?:string[]}>>{
+ const home=options.home??homedir();
+ return withInstallLock(home,async()=>{
+  const updates:Array<{id:string;previous:Record<string,unknown>;paths:Set<string>;plan?:InstallPlan;error?:string}>=[];
+  for(const profile of profiles){
+   let previous:Record<string,unknown>={};
+   try{
+    previous=await json(manifestPath(profile,home));
+    if(!Object.keys(previous).length||previous.installed===false)continue;
+    const paths=new Set(await Promise.all(recordedPaths(previous).map(installPath)));
+    const update={id:profile.id,previous,paths} as typeof updates[number];
+    updates.push(update);
+    try{
+     update.plan=await prepareAdapter(profile.id,options);
+     for(const file of [...update.plan.writes,...update.plan.configs])paths.add(await installPath(file.path));
+    }catch(error){update.error=String(error);}
+   }catch(error){updates.push({id:profile.id,previous,paths:new Set(),error:String(error)});}
   }
- }
- await save(manifestPath(profile,home),manifest);
- return {installed:true,files,instructions:[...(profile.limitations??[]),'请新建 Agent 会话或重新加载接入配置。如果宿主提示权限确认，请核对 MemOS 接入项并按提示授权。']};
+  const results:Array<{id:string;status:'updated'|'unchanged'|'failed';error?:string;instructions?:string[]}>=[];
+  const pending=new Set(updates);
+  while(pending.size){
+   const group=[pending.values().next().value!];pending.delete(group[0]!);
+   // Transitive closure: one Agent can connect several otherwise distinct file sets.
+   for(let i=0;i<group.length;i++)for(const update of pending){
+    if([...update.paths].some(path=>group[i]!.paths.has(path))){group.push(update);pending.delete(update);}
+   }
+   try{
+    const failed=group.find(update=>update.error);
+    if(failed)throw new Error(`${failed.id}: ${failed.error}`);
+    const changed=await commitInstallPlans(group.map(update=>update.plan!),updates.filter(update=>!group.includes(update)).map(update=>update.previous));
+    for(const update of group)results.push({id:update.id,status:changed.has(update.id)?'updated':'unchanged',instructions:update.plan!.instructions});
+   }catch(error){for(const update of group)results.push({id:update.id,status:'failed',error:String(error)});}
+  }
+  return results;
+ });
 }
 export async function uninstallAdapter(id:string,options:Options={}):Promise<InstallResult>{
+ return withInstallLock(options.home??homedir(),()=>removeAdapter(id,options));
+}
+async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
  const profile=getProfile(id);const home=options.home??homedir();const cwd=options.cwd??process.cwd();
  if(profile.kind!=='hook'){const {uninstallNative}=await import('./_shared/native-install.ts');return uninstallNative(profile,{home,cwd,dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});}
  const path=manifestPath(profile,home);const manifest=await json(path);const files:string[]=[];
