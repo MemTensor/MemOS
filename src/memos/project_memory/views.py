@@ -80,14 +80,15 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                 fields = {"content", "time", "user_ids"}
                 if full:
                     fields.add("source")
-                if key == "history":
-                    fields.add("reason")
-                    if full:
-                        fields.add("change_source")
-                data[key] = [
-                    {k: v for k, v in version.items() if k in fields}
-                    for version in sorted(versions, key=time_key)
-                ]
+                if key == "history" and full:
+                    fields.add("change_source")
+                rendered = []
+                for version in sorted(versions, key=time_key):
+                    item = {k: v for k, v in version.items() if k in fields}
+                    if key == "history":
+                        item["reason"] = version.get("reason") or None
+                    rendered.append(item)
+                data[key] = rendered
     elif kind == "experience":
         data.update(
             {
