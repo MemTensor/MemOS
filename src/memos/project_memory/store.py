@@ -14,7 +14,6 @@ from memos.project_memory.views import (
     budget,
     entry_view,
     parse_topic_filters,
-    time_key,
     topic_detail,
 )
 
@@ -194,10 +193,10 @@ def _items(snapshot):
     return [(kind, item) for kind, field in ENTRY_FIELDS.items() for item in snapshot[field]]
 
 
-def _topic_preview(snap, space):
+def _topic_preview(snap, space, order):
     data = topic_detail(_header(snap), space, [], False)
     for kind, field in ENTRY_FIELDS.items():
-        recent = sorted(snap[field], key=time_key, reverse=True)[:5]
+        recent = sorted(snap[field], key=lambda item: order[item["id"]])
         data[field] = [
             {
                 k: v
@@ -342,16 +341,23 @@ class RetrievalStore:
         return _ordered_hits(hits.values(), params["k"]), partial
 
     def _trajectory(self, cur, params, session):
+        message_cols = f"{MESSAGE_COLS}, m.project_id"
         text = _ranked(
             cur,
-            MESSAGE_COLS,
+            message_cols,
             _evidence_source("message"),
             "m.role<>'system'",
             params,
             "m",
         )
         _, turns, partial = _search_rows(
-            cur, TURN_COLS, _evidence_source("turn"), "TRUE", params, "u", lexical=False
+            cur,
+            f"{TURN_COLS}, u.project_id",
+            _evidence_source("turn"),
+            "TRUE",
+            params,
+            "u",
+            lexical=False,
         )
         if not text:
             hits = [_trace_hit(row, "turn", 1 - row["measure"], session) for row in turns]
@@ -362,14 +368,15 @@ class RetrievalStore:
         scores = defaultdict(float)
         rows = {}
         for rank, row in enumerate(text, 1):
-            key = row["conversation_id"], row["id"]
+            key = row["project_id"], row["conversation_id"], row["id"]
             scores[key] = 0.6 / (60 + rank)
             rows[key] = row
         best_turn = {}
         for rank, turn in enumerate(turns, 1):
             for mid in turn["message_ids"]:
                 best_turn.setdefault(
-                    (turn["conversation_id"], mid), (0.4 / (60 + rank), turn["episode_id"])
+                    (turn["project_id"], turn["conversation_id"], mid),
+                    (0.4 / (60 + rank), turn["episode_id"]),
                 )
         for key, (score, _episode_id) in best_turn.items():
             scores[key] += score
@@ -377,17 +384,17 @@ class RetrievalStore:
         missing = [key for key in keys if key not in rows]
         if missing:
             cur.execute(
-                f"""SELECT {MESSAGE_COLS} {EPISODES}{MESSAGES}
+                f"""SELECT {message_cols} {EPISODES}{MESSAGES}
                          JOIN unnest(%(episodes)s::text[],%(ids)s::text[]) AS hit(eid,mid)
                            ON hit.eid=e.id AND hit.mid=m.message_id
                          WHERE {TRACE_SCOPE} AND m.role<>'system'""",
                 {
                     **params,
                     "episodes": [best_turn[k][1] for k in missing],
-                    "ids": [k[1] for k in missing],
+                    "ids": [k[2] for k in missing],
                 },
             )
-            rows.update({(r["conversation_id"], r["id"]): r for r in cur})
+            rows.update({(r["project_id"], r["conversation_id"], r["id"]): r for r in cur})
         return _ordered_hits(
             [_trace_hit(rows[k], "message", scores[k], session) for k in keys if k in rows],
             params["k"],
@@ -432,7 +439,13 @@ class RetrievalStore:
                 snap = _snapshots(cur, [row["topic_id"]])[row["topic_id"]]
                 header = _header(snap)
                 if row["kind"] == "topic":
-                    return {**topic_detail(header, row["space_id"], _items(snap), True), **data}
+                    return {
+                        **topic_detail(header, row["space_id"], _items(snap), True),
+                        **data,
+                        "content": header["topic_description"]
+                        or header["topic_summary"]
+                        or header["topic_name"],
+                    }
                 kind, item = next((k, i) for k, i in _items(snap) if i["id"] == row["id"])
                 return {
                     **entry_view(kind, item, True),
@@ -502,15 +515,17 @@ class RetrievalStore:
                 """SELECT id FROM (
                 SELECT id, row_number() OVER (PARTITION BY topic_id,entry_type ORDER BY chat_time DESC,id) n
                 FROM project_entries WHERE topic_id=ANY(%s) AND status=0
-            ) preview WHERE n<=5""",
+            ) preview WHERE n<=5 ORDER BY n,id""",
                 (ids,),
             )
-            snaps = _snapshots(cur, ids, [row["id"] for row in cur])
+            entry_ids = [row["id"] for row in cur]
+            order = {entry_id: position for position, entry_id in enumerate(entry_ids)}
+            snaps = _snapshots(cur, ids, entry_ids)
             (space,) = scope.spaces
             return {
                 "space_id": space,
                 "total": total,
-                "topic_detail_list": [_topic_preview(snaps[i], space) for i in ids],
+                "topic_detail_list": [_topic_preview(snaps[i], space, order) for i in ids],
             }
 
     def list_entries(
