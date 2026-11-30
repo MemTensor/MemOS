@@ -90,9 +90,9 @@ export function filterBindRecords<T extends TraceInput>(records: T[]): T[] {
 
 /** A control row occupies the original record's position, so incremental readers
  * can correlate late results without retaining excluded commands or bodies. */
-export function filterToolRecords<T extends TraceInput>(records: T[], identify: (tool: string, args: unknown, value?: unknown) => boolean, kind: 'memos-bind-operation' | 'memos-skill-read'): T[] {
+export function filterToolRecords<T extends TraceInput>(records: T[], identify: (tool: string, args: unknown, value?: unknown) => boolean, kind: 'memos-bind-operation'): T[] {
   const decisions = new Map<string, boolean>();
-  const field = kind === 'memos-bind-operation' ? 'bindCallIds' : 'skillCallIds';
+  const field = 'bindCallIds';
   const key = (record: TraceInput, id: string) => scope(record) + '\0' + id;
   const remember = (record: TraceInput, id: string, excluded: boolean) => {
     const idKey = key(record, id);
@@ -134,6 +134,6 @@ function metadata(raw: unknown): Record<string, unknown> {
     ...Object.fromEntries(['bindCallIds', 'skillCallIds'].filter(key => Array.isArray(row[key])).map(key => [key, ids(row[key])])),
   };
 }
-function control<T extends TraceInput>(record: T, callIds: string[], kind: 'memos-bind-operation' | 'memos-skill-read'): T {
+function control<T extends TraceInput>(record: T, callIds: string[], kind: 'memos-bind-operation'): T {
   return { ...record, raw: { ...metadata(record.raw), type: kind, callIds: [...new Set(callIds)] }, message: { role: 'system', content: '' } };
 }
