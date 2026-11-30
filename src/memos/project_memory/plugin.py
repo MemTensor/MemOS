@@ -254,13 +254,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         self._require_runtime().handle(batch)
 
     def _search_intercept(self, request: Any) -> Any | None:
-        """Called by hookable('search').intercept before handle_search_memories runs.
-
-        只要项目记忆：插件直接回答（同样按请求的 `relativity` 过门槛）。同时要个人记忆：这里只做
-        校验（报错要在这里抛，钩子里的异常会被吞掉），检索交给核心链路：`search.memory_results`
-        把项目记忆的候选作为 `project_mem` 一类加进结果，核心照常过门槛，`after_rerank` 再组成
-        `project_item_list`。
-        """
+        """Answer project-only graph reads and validate mixed queries before core recall."""
         from memos.api.handlers.project_view import (
             _fill_readable_cube_ids,
             has_project_view,
@@ -270,7 +264,8 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         if not has_project_view(request):
             return None
         _require_scope(request)
-        _fill_readable_cube_ids(request)
+        if only_project(request):
+            _fill_readable_cube_ids(request)
         try:
             if not only_project(request):
                 self.service.check_search(request)
@@ -280,7 +275,8 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             raise from_service(e) from e
         rel = float(getattr(request, "relativity", 0) or 0)
         found = {k: [x for x in v if x.get("relativity", 1.0) >= rel] for k, v in found.items()}
-        found.update(degraded=["trajectory", "episode"], truncated=False)
+        if "topic_detail_list" in found:
+            found["project_evidence_list"] = []
         return {"code": 200, "message": "Search completed successfully", "data": found}
 
     def _search_add_bucket(
@@ -328,6 +324,8 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         results[key] = [
             m["payload"] for b in buckets for m in b.get("memories") or [] if m.get("payload")
         ]
+        if key == "topic_detail_list":
+            results["project_evidence_list"] = []
         return results
 
     def _lock(self, key: str):

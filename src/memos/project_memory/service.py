@@ -57,6 +57,7 @@ from .types import (
     now_iso,
     time_key,
 )
+from .views import ENTRY_FIELDS, project_selection
 
 
 if TYPE_CHECKING:
@@ -810,26 +811,65 @@ class ProjectMemoryService:
     # ═════════════════════════════════ 读取 ══════════════════════════════════
 
     def search(self, req: Any) -> list[dict[str, Any]]:
-        return self.search_result(req)["project_item_list"]
+        return next(iter(self.search_result(req).values()))
 
     def search_result(self, req: Any) -> dict[str, Any]:
-        """Graph-backed project searches can provide only the topic lane."""
-        # 没显式传就用项目记忆自己的默认值：企业版请求模型里这个字段默认 10、上限 30，
-        # 是给个人记忆用的，不能直接拿来当主题条数
+        """Render the structured search for deployments using the graph-backed store."""
+        result_format, kinds = project_selection(
+            getattr(req, "project_result_format", "topic"), getattr(req, "project_item_types", None)
+        )
         explicit = "memory_limit_number" in (getattr(req, "model_fields_set", None) or set())
         given = getattr(req, "memory_limit_number", None) if explicit else None
         limit = max(1, min(int(given or DEFAULT_LIMIT), MAX_LIMIT))
         query = req.query
         conv = getattr(req, "conversation_id", None) or getattr(req, "session_id", None)
         scored = self._scored_topics(req, query, conv, limit)
-        return {
-            "project_item_list": [
-                self.topic_detail(t, query=query, relativity=min(1.0, s)) for s, t in scored[:limit]
-            ]
-        }
+        results = []
+        for score, topic in scored:
+            summary = self.topic_detail(topic, query=query, relativity=min(1.0, score))
+            for kind, field in ENTRY_FIELDS.items():
+                if kind not in kinds:
+                    summary[field] = []
+            if result_format == "topic":
+                if "topic" in kinds or any(summary[field] for field in ENTRY_FIELDS.values()):
+                    results.append(summary)
+                continue
+            if "topic" in kinds:
+                results.append(
+                    self._item(
+                        topic,
+                        {
+                            "id": topic.id,
+                            "content": topic.summary,
+                            "time": topic.update_time,
+                            "topic_description": topic.description,
+                            "user_ids": sorted(
+                                {
+                                    uid
+                                    for src in topic.sources
+                                    for uid in as_list(src.get("user_id"))
+                                }
+                            ),
+                        },
+                        min(1.0, score),
+                    )
+                )
+            for field in ENTRY_FIELDS.values():
+                results.extend(
+                    self._item(topic, entry, lexical_sim(query, entry["content"]))
+                    for entry in summary[field]
+                    if entry.get("id")
+                )
+        if result_format == "item":
+            results.sort(key=lambda row: (-row["relativity"], row["id"]))
+            return {"project_item_list": results[:limit]}
+        return {"topic_detail_list": results[:limit]}
 
     def check_search(self, req: Any) -> None:
-        """只做校验（Space 存在、领域已登记、组件参数合法），混合检索在核心链路里真正检索前调。"""
+        """Validate the project request before the mixed core search runs."""
+        project_selection(
+            getattr(req, "project_result_format", "topic"), getattr(req, "project_item_types", None)
+        )
         domains = as_list(getattr(req, "domains", None))
         for space_id in as_list(req.space_ids):
             space = self.get_space(space_id)
@@ -853,9 +893,8 @@ class ProjectMemoryService:
         return scored
 
     # —— 组件（主题、决策、经验、进展各自平铺成一项）——
-    def _item(self, kind: str, t: Topic, base: dict[str, Any], rel: float | None) -> dict[str, Any]:
+    def _item(self, t: Topic, base: dict[str, Any], rel: float | None) -> dict[str, Any]:
         out = {
-            "item_type": kind,
             **base,
             "topic_id": t.id,
             "space_id": t.space_id,
@@ -887,7 +926,7 @@ class ProjectMemoryService:
             x = next((x for x in (t.timeline if t else []) if x.get("id") == memory_id), None)
             if t is None or x is None:
                 return None
-            return {"project_item_list": [self._item("timeline", t, self._timeline_base(x), None)]}
+            return {"project_item_list": [self._item(t, self._timeline_base(x), None)]}
         node = self.store.find_node(memory_id)
         if node is None:
             return None
@@ -898,9 +937,7 @@ class ProjectMemoryService:
             t = self.store.get_topic(d.topic_id, space_id) if d else None
             if d is None or t is None:
                 return None
-            return {
-                "project_item_list": [self._item("decision", t, self._decision_out(d, True), None)]
-            }
+            return {"project_item_list": [self._item(t, self._decision_out(d, True), None)]}
         if mt == PROJECT_EXPERIENCE:
             e = self.store.get_experience(memory_id, space_id)
             if e is None or exp.lifecycle(e) == "archived":
@@ -913,12 +950,9 @@ class ProjectMemoryService:
                 ),
                 None,
             )
-            base = self._experience_out(e, True)
-            if t is None:  # 关联的主题都删了：只返回经验本身
-                return {
-                    "project_item_list": [{"item_type": "experience", **base, "space_id": space_id}]
-                }
-            return {"project_item_list": [self._item("experience", t, base, None)]}
+            if t is None:
+                return None
+            return {"project_item_list": [self._item(t, self._experience_out(e, True), None)]}
         return None
 
     def topic_detail(
@@ -1067,16 +1101,34 @@ class ProjectMemoryService:
     def list_topics(self, req: Any) -> dict[str, Any]:
         space = self.get_space(req.space_id)
         topics = self.store.list_topics(space.space_id)
-        topics = [t for t in topics if _match_filter(t, getattr(req, "filter", None) or {})]
+        topics = sorted(
+            (t for t in topics if _match_filter(t, getattr(req, "filter", None) or {})),
+            key=lambda t: (-time_key(t.update_time), t.id),
+        )
         size = getattr(req, "size", None) or getattr(req, "page_size", None)
         page = getattr(req, "page", None) or 1
         total = len(topics)
         if size:
             topics = topics[(page - 1) * size : page * size]
+        previews = []
+        for topic in topics:
+            detail = self.topic_detail(topic)
+            for field in ENTRY_FIELDS.values():
+                detail[field] = [
+                    {
+                        key: value
+                        for key, value in item.items()
+                        if key not in {"history", "conflicts"}
+                    }
+                    for item in sorted(
+                        detail[field], key=lambda item: time_key(item["time"]), reverse=True
+                    )[:5]
+                ]
+            previews.append(detail)
         return {
             "space_id": space.space_id,
             "total": total,
-            "topic_detail_list": [self.topic_detail(t) for t in topics],
+            "topic_detail_list": previews,
         }
 
     def get_topic(self, memory_id: str) -> dict[str, Any] | None:

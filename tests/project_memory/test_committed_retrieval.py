@@ -34,6 +34,11 @@ def setup(monkeypatch):
         },
     )
     view = RelationalProjectView(store)
+    with store.transaction() as cursor:
+        cursor.execute("""
+            ALTER TABLE topics ADD COLUMN first_chat_time timestamptz NOT NULL DEFAULT now(),
+                ADD COLUMN last_chat_time timestamptz NOT NULL DEFAULT now()
+        """)
     view.put_space(
         Space(space_id=space, project_id=tenant, space_name="Ledger", domains=[Domain("开发")])
     )
@@ -129,9 +134,7 @@ def _commit(store, space, eid, text, basis):
 
 
 def _recall(retrieval, tenant, space, query, vector=None):
-    hits, _ = retrieval.recall(
-        Scope(tenant, (space,)), "project", query, vector, None, 9, threshold=0
-    )
+    hits, _ = retrieval.recall(Scope(tenant, (space,)), query, vector, None, 9, threshold=0)
     return hits
 
 
@@ -149,7 +152,7 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
     topic_id = _commit(store, space, "e1", "连接池大小改为 16", basis)
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为")
     assert hit.data["id"] == topic_id and hit.data["domain"] == "开发"
-    assert hit.data["rank_time"]
+    assert "rank_time" not in hit.data
     assert [row["content"] for row in hit.data["timeline"]] == ["连接池大小改为 16"]
     vector = Vector(model="fixture", values=[0.1, 0.2, 0.3])
     assert _recall(retrieval, tenant, space, "完全不相关的词", vector)

@@ -3,6 +3,7 @@
 import os
 import time
 
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -12,12 +13,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from memos.api.handlers.project_retrieval import ProjectAccess
-from memos.api.product_models import SearchResponse
+from memos.api.product_models import GetMemoryResponse, SearchResponse
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
-from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.store import EvidenceUnavailableError, RetrievalStore, Scope
 
 
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
@@ -36,21 +36,26 @@ def service():
     store = RetrievalStore(db.pool, db.schema_name)
     with store.cursor() as cur:
         cur.execute("""
+          ALTER TABLE topics ADD COLUMN first_chat_time timestamptz NOT NULL DEFAULT now(),
+              ADD COLUMN last_chat_time timestamptz NOT NULL DEFAULT now();
           INSERT INTO spaces(id,project_id,space_name)
           VALUES ('A','tenant','A'),('B','tenant','B'),('C','other','C'),('empty','tenant','Empty');
           INSERT INTO domains(id,space_id,domain) VALUES ('dev','A','开发'),('ops','A','运维'),('b','B','开发');
           INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
                              sources,conversation_ids,create_time,update_time)
           VALUES ('topic-db','A','dev','release','build summary','release notes',
-            '[{"user_id":["author"],"conversation_id":"builder"}]','{builder}',now(),now());
+            '[{"user_id":["author"],"conversation_id":"builder","internal":true}]','{builder}',now(),now());
+          UPDATE topics SET first_chat_time='2020-01-01T01:00:00Z', last_chat_time='2020-01-02T01:00:00Z',
+                            extra='{"rank_time":"2030-01-01T00:00:00Z"}';
           UPDATE topics SET embedding='[0,1,0]';
           INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
           VALUES ('decision-1','topic-db','A','decision','release now',now(),'{}'),
-                 ('exp-1','topic-db','A','experience','test build',now(),
+                 ('exp-1','topic-db','A','experience','test｜build｜cache',now(),
                    '{"card":{"task_intent":"test","problem":"build","principle":"cache"},"exp_status":"verified","confidence":0.8}'),
                  ('event-1','topic-db','A','timeline','release complete',now(),'{}');
           INSERT INTO project_entries(id,topic_id,space_id,entry_type,status,parent_decision_id,content,chat_time)
           VALUES ('old','topic-db','A','decision',1,'decision-1','release later',now());
+          UPDATE project_entries SET version=4 WHERE id='exp-1';
           INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,chat_time,accept_time,task_id,content_sha256)
           VALUES ('tenant','builder','u',1,'user','release plan',now(),now(),'job','fixture'),
                  ('tenant','builder','t',2,'tool','verbose output ERR409',now(),now(),'job','fixture'),
@@ -109,16 +114,14 @@ def client(service):
     app.add_exception_handler(HTTPException, APIExceptionHandler.http_error_handler)
     app.state.project_retrieval = service
 
-    @app.middleware("http")
-    async def fake_gateway(req, call_next):
-        if req.headers.get("Authorization") == "Token test-member":
-            req.state.project_access = ProjectAccess(
-                "tenant", frozenset(("A", "B", "empty", "missing"))
-            )
-        return await call_next(req)
-
     app.include_router(server_router.router)
-    with TestClient(app, headers={"Authorization": "Token test-member"}) as http:
+    with (
+        patch(
+            "memos.api.handlers.memory_handler.handle_get_memory",
+            return_value=GetMemoryResponse(message="Personal lookup", data={}),
+        ),
+        TestClient(app) as http,
+    ):
         yield http
 
 
@@ -136,120 +139,283 @@ def search(client, query="release", views=("project",), **options):
     )
 
 
-def get(client, id_, space="A", view="content"):
-    return client.get("/product/get_memory/" + id_, params={"space_id": space, "view": view})
+def get(client, id_):
+    return client.get("/product/get_memory/" + id_)
 
 
-def hit_kind(row):
-    if "topic_name" in row:
-        return "topic"
-    if "message_ids" in row:
-        return "turn"
-    return "message" if "role" in row else "episode"
+def test_source_operations_are_internal(client):
+    paths = client.get("/openapi.json").json()["paths"]
+    for endpoint in ("read_message", "grep_messages"):
+        path = f"/product/{endpoint}"
+        assert path not in paths
+        assert client.post(path).status_code == 404
 
 
-def project_hits(data, *kinds):
-    return [row for row in data["project_item_list"] if hit_kind(row) in kinds]
+def test_space_date_filter_accepts_the_docker_timezone(client, monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_NAIVE_TZ", "+08:00")
+    response = client.post(
+        "/product/get_memory",
+        json={
+            "space_id": "A",
+            "filter": {"update_time": {"gte": "2020-01-02", "lt": "2020-01-03"}},
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["total"] == 1
 
 
-def test_three_paths_fuse_highest_messages_and_return_summaries(client, service):
-    data = search(client).json()["data"]
-    assert not data["degraded"]
-    (topic,) = project_hits(data, "topic")
-    assert topic["id"] == "topic-db"
-    assert topic["decisions"][0]["history"][0]["content"] == "release later"
-    assert [entry["id"] for entry in topic["timeline"]] == ["event-1"]
-    hits = project_hits(data, "message", "turn")
-    assert [(r["conversation_id"], r["message_id"]) for r in hits[:2]] == [
-        ("builder", "u"),
-        ("second", "u"),
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"view": "metadata"},
+        {"view": "content"},
+        {"space_id": "A"},
+        {"kind": "window"},
+        {"conversation_id": "builder"},
+    ],
+)
+def test_get_memory_by_id_rejects_undocumented_query_parameters(client, params):
+    response = client.get("/product/get_memory/topic-db", params=params)
+    assert response.status_code == 400
+    assert response.json() == {
+        "code": 400,
+        "message": "Memory detail accepts only its path ID",
+        "data": None,
+        "reason": "INVALID_PARAM",
+    }
+
+
+def test_final_search_modes_and_component_only_match(client, service):
+    with service.store.cursor() as cur:
+        cur.execute("UPDATE project_entries SET content='xyzzy' WHERE id='old'")
+    topics = search(client, "xyzzy", relativity=0).json()["data"]
+    assert [row["id"] for row in topics["topic_detail_list"]] == ["topic-db"]
+    assert topics["project_evidence_list"] == []
+    assert set(topics) == {"topic_detail_list", "project_evidence_list"}
+    assert set(topics["topic_detail_list"][0]) == {
+        "id",
+        "space_id",
+        "domain",
+        "topic_name",
+        "topic_summary",
+        "topic_description",
+        "decisions",
+        "experiences",
+        "timeline",
+        "relativity",
+        "update_time",
+    }
+    result = search(
+        client, "xyzzy", relativity=0, project_result_format="item", project_item_types=["decision"]
+    )
+    assert result.status_code == 200
+    data = result.json()["data"]
+    assert set(data) == {"project_item_list"}
+    (item,) = data["project_item_list"]
+    assert (item["id"], item["topic_id"], item["content"]) == (
+        "decision-1",
+        "topic-db",
+        "release now",
+    )
+    invalid = search(client, project_result_format="unknown")
+    assert (invalid.status_code, invalid.json()["reason"]) == (400, "INVALID_PARAM")
+
+
+def test_final_detail_envelopes_and_space_pagination(client, service):
+    schema = client.get("/openapi.json").json()
+    paths = schema["paths"]
+    assert [p["name"] for p in paths["/product/get_memory/{memory_id}"]["get"]["parameters"]] == [
+        "memory_id"
     ]
-    assert {r["message_id"] for r in hits} == {"u", "a", "t"}
-    assert all("message_id" in r for r in hits)
-    assert hits[0]["relativity"] > hits[1]["relativity"]
-    assert [(r["id"], r["content"]) for r in project_hits(data, "episode")] == [
-        ("ep", "release summary")
+    models = schema["components"]["schemas"]
+    assert "space_id" not in models["GetMemoryRequest"]["properties"]
+    assert set(models["ProjectListRequest"]["properties"]) == {
+        "space_id",
+        "page",
+        "size",
+        "page_size",
+        "filter",
+    }
+    assert set(models["ProjectEntryListRequest"]["properties"]) == {
+        "topic_id",
+        "type",
+        "page",
+        "size",
+    }
+    assert set(models["ProjectMessagesRequest"]["properties"]) == {
+        "conversation_id",
+        "space_id",
+        "message_limit_number",
+        "user_id",
+    }
+    topic = client.get("/product/get_memory/topic-db").json()["data"]["topic_detail_list"][0]
+    assert topic["id"] == "topic-db" and topic["sources"] == [
+        {"user_id": ["author"], "conversation_id": "builder", "agent_id": None}
     ]
-    assert (
-        len(project_hits(search(client, memory_limit_number=1).json()["data"], "message", "turn"))
-        <= 1
+    assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
+        "2020-01-01T01:00:00+00:00"
     )
-    assert (
-        sum(
-            len(v)
-            for k, v in search(client, memory_limit_number=2).json()["data"].items()
-            if k.endswith("_list")
-        )
-        == 2
+    assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
+        "2020-01-02T01:00:00+00:00"
     )
+    assert "rank_time" not in topic and "relativity" not in topic
+    (experience,) = topic["experiences"]
+    assert experience["content"] == "test｜build｜cache" and experience["version"] == 4
+    assert set(experience["card"]) == {
+        "task_intent",
+        "problem",
+        "technical_context",
+        "failed_shape",
+        "principle",
+        "validation",
+        "anchors",
+    }
+    item = client.get("/product/get_memory/old").json()["data"]["project_item_list"][0]
+    assert item["id"] == "decision-1" and item["history"]
+    assert set(item["source"]) == {"conversation_id", "message_id", "quote"}
+    assert "item_type" not in item
+    filtered = client.post(
+        "/product/get_memory",
+        json={"space_id": "A", "filter": {"update_time": {"lt": "2020-01-03T00:00:00Z"}}},
+    ).json()["data"]
+    assert filtered["total"] == 1
+    with service.store.cursor() as cur:
+        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,create_time,update_time)
+          SELECT 'page-'||n,'A','dev','topic','','',now(),now() FROM generate_series(1,51) n""")
+    all_topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
+    assert len(all_topics["topic_detail_list"]) == all_topics["total"] == 52
+    mixed = client.post("/product/get_memory", json={"space_id": "A", "user_id": "u"})
+    assert mixed.status_code == 400
 
 
-def test_no_lexical_message_returns_only_turn_skeleton(client):
-    data = search(client, "unmatched").json()["data"]
-    (turn,) = project_hits(data, "message", "turn")
-    assert "role" not in turn and turn["message_ids"] == ["u", "t", "a"]
-    assert turn["content"] == "release plan — build — done"
-    assert project_hits(data, "episode")[0]["content"] == "release summary"
-    # A tool result may be read in B, but the Turn contains a user question outside B.
-    assert not project_hits(
-        search(client, "unmatched", space_ids="B").json()["data"], "message", "turn"
+@pytest.fixture
+def published_windows(service):
+    """Use the final Add layout while exercising the independent read side."""
+    with service.store.cursor() as cur:
+        cur.execute("""
+          ALTER TABLE messages RENAME COLUMN msg_seq TO message_seq;
+          ALTER TABLE messages ADD COLUMN turn_id text, ADD COLUMN chunk_map jsonb DEFAULT '{}';
+          DROP TABLE add_jobs;
+          CREATE TABLE add_jobs (
+             job_kind text, project_id text, conversation_key text, accept_time timestamptz,
+             scope_ranges jsonb, index_progress jsonb, window_key text, window_data jsonb, embedding vector(3)
+          );
+          INSERT INTO add_jobs(job_kind,project_id,conversation_key,accept_time,scope_ranges,index_progress)
+          VALUES ('accept','tenant','builder',now(),
+             '[{"space_id":"A","domain_id":"dev","first_seq":1,"last_seq":2},
+               {"space_id":"A","domain_id":"ops","first_seq":3,"last_seq":3},
+               {"space_id":"B","domain_id":"b","first_seq":2,"last_seq":4}]',
+             '{"window_keys":["all","first-two","other-model","no-vector"]}');
+          UPDATE messages SET turn_id='u' WHERE conversation_key='builder';
+          UPDATE messages SET chunk_map='{"/content":[
+              {"chunk_index":0,"start_offset":0,"end_offset":18,"content":"verbose output ERR"},
+              {"chunk_index":1,"start_offset":16,"end_offset":21,"content":"RR409"}
+          ]}' WHERE message_id='t';
+          UPDATE messages SET tool_calls='[{"id":"call","function":{"name":"build","arguments":"𠮷路径-ERR409"}}]'
+            WHERE message_id='t';
+          INSERT INTO add_jobs(job_kind,project_id,conversation_key,window_key,window_data,embedding)
+          SELECT 'window','tenant','builder',key,
+            jsonb_build_object('content',key,'model_id',model_id,'source_refs',refs::jsonb,
+                               'first_seq',1,'last_seq',3),vec::vector
+          FROM (VALUES
+             ('all','fixture','[{"message_id":"u","source_path":"/content","start":0,"end":3},
+                                {"message_id":"a","source_path":"/content","start":0,"end":4}]','[1,0,0]'),
+             ('first-two','fixture','[{"message_id":"u","source_path":"/content","start":0,"end":3},
+                     {"message_id":"t","source_path":"/tool_calls/0/function/arguments","start":0,"end":3}]','[1,0,0]'),
+             ('other-model','other','[{"message_id":"t","source_path":"/content","start":0,"end":3}]','[1,0,0]'),
+             ('unlinked','fixture','[{"message_id":"t","source_path":"/content","start":0,"end":3}]','[1,0,0]'),
+             ('no-vector','fixture','[{"message_id":"t","source_path":"/content","start":0,"end":3}]',NULL)
+          ) rows(key,model_id,refs,vec);
+        """)
+    return service
+
+
+def test_published_windows_require_all_sources_in_one_authorized_space_and_domain(
+    client, published_windows
+):
+    data = search(client, space_ids=["A", "B"]).json()["data"]
+    (hit,) = data["project_evidence_list"]
+    assert set(hit) == {"window_key", "conversation_key", "content", "source_refs", "score"}
+    assert (hit["window_key"], hit["conversation_key"], hit["score"]) == (
+        "first-two",
+        "builder",
+        1,
     )
-    (tool,) = project_hits(
-        search(client, "ERR409", space_ids="B").json()["data"], "message", "turn"
+    assert len(hit["source_refs"]) == 2
+    assert not search(client, space_ids="B").json()["data"]["project_evidence_list"]
+    assert not search(client, domains="运维").json()["data"]["project_evidence_list"]
+    scope = Scope("tenant", ("A",))
+    detail = published_windows.store.get(scope, "first-two", "window", "builder")
+    assert detail["source_refs"] == hit["source_refs"]
+    with published_windows.store.cursor() as cur:
+        cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='A'")
+    assert published_windows.store.get(scope, "first-two", "window", "builder") is None
+
+
+def test_grep_and_read_source_authorization_pagination_and_unicode(published_windows):
+    store = published_windows.store
+    scope = Scope("tenant", ("A",), domain_ids=frozenset({"dev"}))
+    with store.cursor() as cur:
+        cur.execute("UPDATE messages SET content=repeat('ERR409 ', 20) WHERE message_id='u'")
+    assert store.grep_messages(scope, "err409") == {"matches": [], "next_cursor": None}
+    body = {"conversation_id": "builder", "pattern": "err409", "ignore_case": True}
+    result = store.grep_messages(scope, **body)
+    assert len(result["matches"]) == 20
+    assert result["matches"][0]["source_ref"]["source_path"] == "/content"
+    result = store.grep_messages(scope, **body, cursor=result["next_cursor"])
+    assert result["next_cursor"] is None
+    ref = result["matches"][1]["source_ref"]
+    assert (ref["source_path"], ref["start"], ref["end"]) == (
+        "/tool_calls/0/function/arguments",
+        4,
+        10,
     )
-    assert tool["message_id"] == "t"
-    assert tool["tool_calls"][0]["function"] == {"name": "build", "arguments": "{}"}
-    assert "ERR409" in tool["content"]
+    page = store.read_message(
+        scope,
+        conversation_key="builder",
+        message_id="t",
+        source_path=ref["source_path"],
+        start=1,
+        limit=2,
+    )
+    assert page["content"] == "路径" and page["next_start"] == 3
+    assert store.read_message(scope, "builder", "a", "/content") is None
+    assert store.read_message(Scope("other", ("C",)), "builder", "t", "/content") is None
 
 
 @pytest.mark.parametrize("embedding", [None, lambda _: Vector(model="fixture", values=[1, 0])])
 def test_lexical_survives_unavailable_or_wrong_dimension_embedding(client, service, embedding):
     service.embed = embedding
     data = search(client).json()["data"]
-    assert (
-        project_hits(data, "message", "turn")
-        and project_hits(data, "topic")
-        and project_hits(data, "episode")
-    )
-    assert {"trajectory.vector", "episode.vector", "project.vector"} <= set(data["degraded"])
-    assert all("message_id" in r for r in project_hits(data, "message", "turn"))
-    assert not project_hits(search(client, "unknown").json()["data"], "message", "turn")
+    assert data["topic_detail_list"]
+    assert not data["project_evidence_list"]
 
 
 def test_domain_tenant_clear_and_partial_scope(client, service):
-    assert search(client, space_ids=["A", "C"]).status_code == 404
+    assert search(client, space_ids=["A", "C"]).status_code == 200
     assert search(client, space_ids=["A", "missing"]).status_code == 404
     assert search(client, space_ids=["A", "B"], domains="运维").status_code == 400
-    assert not project_hits(search(client, domains="运维").json()["data"], "message", "turn")
+    assert not search(client, domains="运维").json()["data"]["topic_detail_list"]
     with service.store.cursor() as cur:
         cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='A'")
         cur.execute("DELETE FROM topics WHERE space_id='A'")
     data = search(client).json()["data"]
-    assert not (
-        project_hits(data, "topic")
-        or project_hits(data, "message", "turn")
-        or project_hits(data, "episode")
-    )
-    assert get(client, "ep").status_code == 404
-    assert get(client, "other-ep", "C").status_code == 404
+    assert data["topic_detail_list"] == []
+    assert data["project_evidence_list"] == []
+    assert "topic_detail_list" not in (get(client, "topic-db").json().get("data") or {})
 
 
 def test_read_and_list_contract(client):
-    topic = next(
-        row for row in search(client).json()["data"]["project_item_list"] if "topic_name" in row
-    )
+    (topic,) = search(client).json()["data"]["topic_detail_list"]
     assert (topic["decisions"][0]["id"], topic["domain"]) == ("decision-1", "开发")
     assert topic["decisions"][0]["history"][0]["reason"] is None
-    assert get(client, "old").json()["data"]["id"] == "decision-1"
-    detail = get(client, "topic-db").json()["data"]
-    assert detail["content"] == "release notes"
-    assert "content" not in get(client, "topic-db", view="metadata").json()["data"]
+    detail = get(client, "topic-db").json()["data"]["topic_detail_list"][0]
     assert detail["experiences"][0]["card"]["principle"] == "cache"
-    assert "content" not in get(client, "decision-1", view="metadata").json()["data"]
     listing = client.post(
         "/product/get_memory", json={"space_id": "A", "filter": {"related_id": "author"}}
     ).json()["data"]
     assert listing["total"] == 1 and listing["topic_detail_list"][0]["id"] == "topic-db"
+    assert listing["topic_detail_list"][0]["sources"]
     assert (
         client.post(
             "/product/get_memory", json={"space_id": "A", "filter": {"bogus": 1}}
@@ -264,26 +430,37 @@ def test_read_and_list_contract(client):
     assert search(client, views=["trajectory"]).status_code == 400
 
 
-def test_evidence_ids_and_message_read_are_scoped(client):
-    assert get(client, "u").status_code == 409
-    for kind, content in (("turn", "release plan — build — done"), ("message", "release plan")):
-        response = client.get(
-            "/product/get_memory/u",
-            params={"space_id": "A", "conversation_id": "builder", "kind": kind},
-        )
-        assert response.json()["data"]["content"] == content
-    assert get(client, "ep").json()["data"]["content"] == "release summary"
+def test_conversation_message_read_is_scoped(client, published_windows):
     msgs = client.post(
         "/product/get_message",
         json={"conversation_id": "builder", "space_id": "A", "message_limit_number": 2},
     ).json()["data"]
-    assert [m["message_id"] for m in msgs["message_detail_list"]] == ["t", "a"]
+    tool, reply = msgs["message_detail_list"]
+    assert [tool["message_id"], reply["message_id"]] == ["t", "a"]
+    assert (tool["tool_name"], tool["tool_args"]) == ("build", "𠮷路径-ERR409")
     assert (
         client.post(
-            "/product/get_message", json={"space_id": "C", "conversation_id": "builder"}
+            "/product/get_message", json={"space_id": "missing", "conversation_id": "builder"}
         ).status_code
         == 404
     )
+
+
+def test_conversation_reads_require_published_source_grants(client, service):
+    response = client.post(
+        "/product/get_message", json={"space_id": "A", "conversation_id": "builder"}
+    )
+    assert response.status_code == 500
+    assert response.json() == {
+        "code": 500,
+        "message": "Project source data is unavailable",
+        "data": None,
+    }
+    scope = Scope("tenant", ("A",))
+    with pytest.raises(EvidenceUnavailableError):
+        service.store.read_message(scope, "builder", "u", "/content")
+    with pytest.raises(EvidenceUnavailableError):
+        service.store.grep_messages(scope, "release")
 
 
 def test_timeout_in_personal_recall_keeps_project_results(client):
@@ -297,7 +474,7 @@ def test_timeout_in_personal_recall_keeps_project_results(client):
         server_router.search_handler, "handle_search_memories", side_effect=slow_personal
     ):
         data = search(client, views=["project", "detail_factual"]).json()["data"]
-        assert "personal" in data["degraded"] and project_hits(data, "topic")
+        assert data["text_mem"] == [] and data["topic_detail_list"]
 
 
 def test_lifespan_reuses_the_shared_database(service, monkeypatch):
@@ -310,45 +487,7 @@ def test_lifespan_reuses_the_shared_database(service, monkeypatch):
         assert app.state.project_retrieval.store.schema == service.store.schema
 
 
-def test_same_messages_shared_to_two_spaces_only_score_once(client, service):
-    with service.store.cursor() as cur:
-        cur.execute("UPDATE episodes SET message_seq_start=1 WHERE id='partial'")
-    hits = project_hits(search(client, space_ids=["A", "B"]).json()["data"], "message", "turn")
-    keys = [(row["conversation_id"], row["message_id"]) for row in hits]
-    assert len(keys) == len(set(keys)) and keys[0] == ("builder", "u")
-    turns = project_hits(
-        search(client, "unmatched", space_ids=["A", "B"]).json()["data"], "message", "turn"
-    )
-    assert [row["id"] for row in turns] == ["u"]
-
-
-def test_trajectory_keeps_identical_message_ids_from_different_projects(service):
-    with service.store.cursor() as cur:
-        cur.execute("""
-            INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,
-                                 chat_time,accept_time,task_id,content_sha256)
-            VALUES ('other','builder','t',2,'assistant','foreign result',now(),now(),'job','fixture');
-            UPDATE episodes SET message_seq_end=2 WHERE id='other-ep';
-            INSERT INTO turns(project_id,conversation_key,turn_id,msg_ids,content,embedding)
-            VALUES ('other','builder','u','{u,t}','foreign turn','[1,0,0]');
-        """)
-    hits, _ = service.store.recall(
-        Scope(None, ("A", "C")), "trajectory", "release", VECTOR, None, 25
-    )
-    assert {
-        (row["space_id"], row["message_id"], row["content"])
-        for hit in hits
-        if (row := hit.data)["conversation_id"] == "builder"
-    } == {
-        ("A", "u", "release plan"),
-        ("A", "t", "verbose output ERR409"),
-        ("A", "a", "done"),
-        ("C", "u", "foreign release"),
-        ("C", "t", "foreign result"),
-    }
-
-
-def test_three_channel_search_latency(client, service):
+def test_project_search_latency(client, service):
     """In-process HTTP p95 for 10,000 topic headers with a deterministic query vector."""
     with service.store.cursor() as cur:
         # The request's SQL timeout does not apply to building the benchmark fixture.
@@ -364,18 +503,14 @@ def test_three_channel_search_latency(client, service):
         start = time.perf_counter()
         data = search(client).json()["data"]
         samples.append((time.perf_counter() - start) * 1000)
-        assert not data["degraded"]
-        assert {hit_kind(row) for row in data["project_item_list"]} == {
-            "topic",
-            "episode",
-            "message",
-        }
+        assert data["project_evidence_list"] == []
+        assert data["topic_detail_list"][0]["id"] == "topic-db"
     p95 = sorted(samples[1:])[47]
-    print(f"Three-channel HTTP search (10,000 topics): p95 {p95:.1f} ms")
+    print(f"Project HTTP search (10,000 topics): p95 {p95:.1f} ms")
     assert p95 <= 500
 
 
-def test_mixed_request_uses_core_threshold_and_personal_id_fallback(client):
+def test_mixed_request_preserves_core_result_buckets_and_personal_id_fallback(client):
     from memos.api.routers import server_router
 
     handler = server_router.search_handler
@@ -392,7 +527,15 @@ def test_mixed_request_uses_core_threshold_and_personal_id_fallback(client):
                     }
                 ],
             }
-        ]
+        ],
+        "pref_mem": [
+            {
+                "cube_id": "me",
+                "memories": [
+                    {"id": "pref", "memory": "short reports", "metadata": {"relativity": 1}}
+                ],
+            }
+        ],
     }
     with (
         patch.object(handler, "_build_cube_view", return_value=cube),
@@ -402,15 +545,17 @@ def test_mixed_request_uses_core_threshold_and_personal_id_fallback(client):
     ):
         data = search(
             client,
-            views=["project", "detail_factual"],
+            views=["project", "detail_factual", "preference"],
             dedup="no",
             relativity=0,
         ).json()["data"]
     assert [m["id"] for m in threshold.call_args.args[0]["project_mem"][0]["memories"]] == [
         "topic-db"
     ]
-    assert [m["id"] for m in data["memory_detail_list"]] == ["personal"]
-    assert any(row["id"] == "topic-db" for row in data["project_item_list"])
+    assert data["text_mem"] == cube.search_memories.return_value["text_mem"]
+    assert data["pref_mem"] == cube.search_memories.return_value["pref_mem"]
+    assert set(data) == {"text_mem", "pref_mem", "topic_detail_list", "project_evidence_list"}
+    assert any(row["id"] == "topic-db" for row in data["topic_detail_list"])
     with patch.object(
         server_router.handlers.memory_handler,
         "handle_get_memory",
@@ -430,7 +575,7 @@ def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
                               now(), now() FROM generate_series(1,29) n""")
 
     def items(**kwargs):
-        return search(client, "repair", **kwargs).json()["data"]["project_item_list"]
+        return search(client, "repair", **kwargs).json()["data"]["topic_detail_list"]
 
     hits = items(memory_limit_number=99)
     assert len(hits) == 25 and hits[0]["id"] == "t-29"
@@ -440,14 +585,6 @@ def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
         "data"
     ]
     assert page["total"] == 30 and page["topic_detail_list"] == []
-
-
-def test_project_view_returns_one_ranked_list(client):
-    data = search(client).json()["data"]
-    items = data["project_item_list"]
-    assert not {"trajectory_detail_list", "episode_detail_list", "topic_detail_list"} & data.keys()
-    assert {hit_kind(row) for row in items} == {"topic", "message", "episode"}
-    assert all("id" in row and "relativity" in row for row in items)
 
 
 def test_project_tool_input_survives_api_validation():
@@ -507,7 +644,7 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
 @pytest.mark.parametrize(
     "params",
     [
-        {"space_id": "A", "size": 51},
+        {"space_id": "A", "size": 0},
         {"space_id": "A", "topic_id": "topic-db", "type": "decision"},
         {"topic_id": "topic-db"},
     ],
