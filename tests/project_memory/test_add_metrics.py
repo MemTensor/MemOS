@@ -275,8 +275,8 @@ def test_episode_finished_before_event_recording_uses_its_update_time():
     assert timeline["processing_ms"] == 8000
 
 
-def test_space_clear_finishes_the_adds_it_failed(store):
-    from memos.project_memory.add_view import RelationalProjectView
+def test_space_clear_removes_the_adds_it_cleared(store):
+    from tests.project_memory.helpers import project_db_on
 
     runtime = EpisodeAddRuntime(store, Mock(), Mock(), Mock(), RuntimeSettings())
     task = runtime.accept(
@@ -287,11 +287,17 @@ def test_space_clear_finishes_the_adds_it_failed(store):
             messages=[{"role": "user", "content": "We decided to keep weekly reviews."}],
         )
     )["task_id"]
-    RelationalProjectView(store).clear_space_topics("test")
-    metrics = runtime.status(task, "member")["memory_views"]["project"]["metrics"]
-    (episode,) = metrics["episodes"]
-    assert episode["outcome"] == "failed" and not episode["finished_estimated"]
-    assert metrics["closed_at"] is not None and metrics["completed_at"] is not None
+    assert runtime.status(task, "member") is not None
+    project_db = project_db_on(os.environ["PG_TEST_DSN"], store.schema_name)
+    try:
+        project_db.clear_space("test")
+    finally:
+        project_db.close()
+    # The Episode, its job and its events are deleted with the space's memory.
+    assert runtime.status(task, "member") is None
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT count(*) AS n FROM add_episode_events")
+        assert cursor.fetchone()["n"] == 0
 
 
 def test_embedding_backends_without_usage_make_the_bill_incomplete(store):

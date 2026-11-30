@@ -526,9 +526,8 @@ class FakeProjectDB(BaseProjectDB):
         with self._lock:
             space = self._require_space(space_id)
             space.clear_time = _now()
-            return self._drop_topics(
-                [k for k, v in self._topics.items() if v["space_id"] == space_id]
-            )
+            # The fake keeps no Episodes.
+            self._drop_topics([k for k, v in self._topics.items() if v["space_id"] == space_id])
 
     # ---------- search: not implemented ----------
     # ---------- transactions: the fake has no transactions; cur is ignored ----------

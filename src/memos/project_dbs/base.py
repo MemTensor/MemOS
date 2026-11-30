@@ -199,9 +199,12 @@ class BaseProjectDB(ABC):
         Unknown ids are ignored."""
 
     @abstractmethod
-    def clear_space(self, space_id: str) -> int:
-        """Delete topics and entries and record clear_time; keep space and domains.
-        Returns the number of deleted topics."""
+    def clear_space(self, space_id: str) -> None:
+        """delete/memory by space_id: delete the space's topics (entries cascade) and its
+        Episodes (Add's add_jobs and add_episode_events cascade), record clear_time and reset
+        the Formation state; keep the space, its domains, and the messages and Turns (they
+        belong to the project). Write-backs of tasks accepted before clear_time are rejected.
+        SpaceNotFoundError if the space does not exist."""
 
     # ---------- transactions ----------
     # The search methods (search_* and get_messages_by_ids) take cur first: the cursor of a
