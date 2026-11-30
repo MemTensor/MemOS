@@ -1,8 +1,8 @@
 """Recover historical Turn provenance from the legacy message and Task links.
 
-Legacy Episodes become spec rows: each message once per conversation with a `message_seq`
+Legacy Episodes become spec rows: each message once per conversation with a `msg_seq`
 assigned Episode by Episode in acceptance order (so an Episode's new messages are
-contiguous), each Episode a message_seq range of its Space and conversation, and its `add_jobs`
+contiguous), each Episode a msg_seq range of its Space and conversation, and its `add_jobs`
 row with the Tasks that sent its messages (`task_ids`, `organize_result.task_ranges` /
 `task_owners`) and its outcome.
 """
@@ -232,7 +232,7 @@ def rebuild_legacy_trajectories(
             seqs, assigned = [], next_seq[episode["conversation_key"]]
             for key in keys:
                 if key in messages:
-                    seqs.append(messages[key]["message_seq"])
+                    seqs.append(messages[key]["msg_seq"])
                 else:
                     assigned += 1
                     seqs.append(assigned)
@@ -244,7 +244,7 @@ def rebuild_legacy_trajectories(
             continue
         next_seq[episode["conversation_key"]] = assigned
         for key, message, seq in zip(keys, batch, seqs, strict=True):
-            messages.setdefault(key, {**message, "message_seq": seq})
+            messages.setdefault(key, {**message, "msg_seq": seq})
         ranges[scope].append((start, end))
         if episode["open"]:
             open_conversations.add(scope)
@@ -297,5 +297,5 @@ def rebuild_legacy_trajectories(
                 "topic_ids": [episode["topic_id"]] if episode["topic_id"] else [],
             }
         )
-    ordered = sorted(messages.values(), key=lambda m: (m["conversation_key"], m["message_seq"]))
+    ordered = sorted(messages.values(), key=lambda m: (m["conversation_key"], m["msg_seq"]))
     return episodes, ordered, jobs

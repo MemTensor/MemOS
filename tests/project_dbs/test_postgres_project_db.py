@@ -741,7 +741,7 @@ def test_clear_space_deletes_topics_and_episodes_and_resets_formation(pg_db):
         )
         cur.execute(
             """INSERT INTO project_memory.messages (project_id, conversation_key, message_id,
-                   message_seq, role, content, chat_time, accept_time, task_id, content_sha256)
+                   msg_seq, role, content, chat_time, accept_time, task_id, content_sha256)
                VALUES ('p', 'c1', 'm1', 1, 'user', 'x', now(), now(), 't', 'h')"""
         )
     assert pg_db.clear_space(space.id) is None

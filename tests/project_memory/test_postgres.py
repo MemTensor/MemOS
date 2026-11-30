@@ -61,7 +61,7 @@ def service():
                  ('event-1','topic_db','A','timeline','release complete',now(),'{}');
           INSERT INTO project_entries(id,topic_id,space_id,entry_type,status,parent_decision_id,content,chat_time)
           VALUES ('old','topic_db','A','decision',1,'decision-1','release later',now());
-          INSERT INTO messages(project_id,conversation_key,message_id,message_seq,role,content,chat_time,accept_time,task_id,content_sha256)
+          INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,chat_time,accept_time,task_id,content_sha256)
           VALUES ('tenant','builder','u',1,'user','release plan',now(),now(),'job','fixture'),
                  ('tenant','builder','t',2,'tool','verbose output ERR409',now(),now(),'job','fixture'),
                  ('tenant','builder','a',3,'assistant','done',now(),now(),'job','fixture'),
@@ -567,7 +567,7 @@ def test_read_entries_metadata_and_scope_by_id(client):
 
 def test_messages_follow_space_scope_and_hide_system(client, service):
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO messages(project_id,conversation_key,message_id,message_seq,role,content,
+        cur.execute("""INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,
                           chat_time,accept_time,task_id,content_sha256)
                        VALUES ('tenant','builder','s',5,'system','policy',now(),now(),'job','fixture')""")
         cur.execute("UPDATE episodes SET message_seq_end=5 WHERE id='partial'")

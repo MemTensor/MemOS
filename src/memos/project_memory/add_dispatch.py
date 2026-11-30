@@ -338,8 +338,8 @@ class EpisodeDispatch:
             )  # fmt: skip
             if len(segments) == 1:
                 return []
-            times = {m["message_seq"]: m["chat_time"] for m in episode["messages"]}
-            turn_ids = {m["message_seq"]: m["turn_id"] for m in episode["messages"]}
+            times = {m["msg_seq"]: m["chat_time"] for m in episode["messages"]}
+            turn_ids = {m["msg_seq"]: m["turn_id"] for m in episode["messages"]}
 
             def chat_times(start: int, end: int) -> tuple[Any, Any]:
                 values = [times[seq] for seq in range(start, end + 1) if seq in times]
