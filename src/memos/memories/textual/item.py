@@ -7,10 +7,33 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
+
+from memos.log import get_logger
+
+
+logger = get_logger(__name__)
 
 
 ALLOWED_ROLES = {"user", "assistant", "system"}
+
+
+def _serialize_quarantine_entry(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry
+    try:
+        return json.dumps(entry, default=str)
+    except (TypeError, ValueError):
+        # Non-JSON keys or circular containers must not prevent reading the memory.
+        return repr(entry)
 
 
 class SourceMessage(BaseModel):
@@ -158,6 +181,49 @@ class TextualMemoryMetadata(BaseModel):
         default=None,
         description="Internal algorithm metadata reserved for system use.",
     )
+
+    history_quarantine: list[str] = Field(
+        default_factory=list, description="Unusable history entries retained for inspection."
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _decode_history(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        metadata = value.copy()
+        quarantine = metadata.get("history_quarantine")
+        if isinstance(quarantine, str):
+            try:
+                decoded_quarantine = json.loads(quarantine)
+            except json.JSONDecodeError:
+                decoded_quarantine = quarantine
+            quarantine = (
+                decoded_quarantine if isinstance(decoded_quarantine, list) else [quarantine]
+            )
+        elif quarantine is None:
+            quarantine = []
+        elif not isinstance(quarantine, list):
+            quarantine = [quarantine]
+        quarantine = [_serialize_quarantine_entry(entry) for entry in quarantine]
+        metadata["history_quarantine"] = quarantine
+        if not isinstance(value.get("history"), list):
+            return metadata
+        history = []
+        for entry in value["history"]:
+            try:
+                decoded = json.loads(entry) if isinstance(entry, str) else entry
+                if isinstance(decoded, dict):
+                    # Missing legacy timestamps are unknown, not the time of this read.
+                    decoded = {"created_at": None, **decoded}
+                history.append(ArchivedTextualMemory.model_validate(decoded))
+            except (json.JSONDecodeError, ValidationError):
+                quarantine.append(_serialize_quarantine_entry(entry))
+                logger.warning("Quarantined invalid history entry while reading memory metadata")
+        metadata["history"] = history
+        if quarantine:
+            metadata["history_quarantine"] = quarantine
+        return metadata
 
     @field_validator("internal_info", "info", mode="before")
     @classmethod
