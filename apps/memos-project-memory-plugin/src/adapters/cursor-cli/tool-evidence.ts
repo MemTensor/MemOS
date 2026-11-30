@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { object } from '../_shared/transcript.ts';
-import { parseSkillArgs } from '../_shared/skill-records.ts';
 
 export function readKey(tool: unknown, input: unknown): string | undefined {
   if (tool !== 'Read' && tool !== 'read_file') return;
-  const args = parseSkillArgs(input);
+  let args: Record<string, unknown>;
+  try { args = object(typeof input === 'string' ? JSON.parse(input) : input); }
+  catch { return; }
   const paths = ['path', 'file_path', 'filePath'].filter(key => Object.hasOwn(args, key));
   if (paths.length !== 1 || typeof args[paths[0]!] !== 'string' || !args[paths[0]!]
     || Object.keys(args).some(key => ![...paths, 'offset', 'limit'].includes(key))

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { lstat, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { installAdapter, installedSkills, updateInstalledAdapters } from '../../src/adapters/installer.ts';
+import { installAdapter, updateInstalledAdapters } from '../../src/adapters/installer.ts';
 
 interface InstalledFile { path: string; hash: string }
 interface Manifest {
@@ -144,7 +144,7 @@ test('shared Codex and dcode skills update both ownership records and remain rec
   for (const id of ['codex-cli', 'deepagents-dcode']) {
     const manifest = await readManifest(options.home, id);
     assert.equal(manifest.skillFiles!.find(file => file.path === old.path)?.hash, hash(old.expected));
-    assert.ok(installedSkills(id, options.home).has(old.path));
+    assert.equal(hash(await readFile(old.path, 'utf8')), manifest.skillFiles!.find(file => file.path === old.path)!.hash);
   }
   assert.ok((await updateInstalledAdapters(options)).every(item => item.status === 'unchanged'));
 });

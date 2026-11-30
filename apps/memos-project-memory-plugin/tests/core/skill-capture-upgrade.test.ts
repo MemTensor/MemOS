@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { installAdapter, installedSkills } from '../../src/adapters/installer.ts';
-import { filterClaudeSkills } from '../../src/adapters/claude-code/skill-filter.ts';
+import { installAdapter } from '../../src/adapters/installer.ts';
 import { PluginService } from '../../src/server/service.ts';
 import type { TraceInput } from '../../src/adapters/types.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
@@ -44,10 +43,10 @@ test('history projects full context before selecting a result-only source', asyn
   const historical = service.store.rows("SELECT b.messages FROM batches b JOIN batch_deliveries d ON d.batchId=b.id WHERE d.kind='history'");
   assert.equal(historical.length, 1);
   const messages = JSON.parse(String(historical[0]!.messages));
-  assert.deepEqual(messages.map((message: { tool_call_id: string }) => message.tool_call_id), ['business']);
-  assert.doesNotMatch(JSON.stringify(messages), /PRIVATE_SKILL_BODY/);
+  assert.deepEqual(messages.map((message: { tool_call_id: string }) => message.tool_call_id), ['skill', 'business']);
+  assert.equal(messages[0].content, 'PRIVATE_SKILL_BODY');
   await service.sync();
-  assert.doesNotMatch(JSON.stringify(service.store.batches()), /PRIVATE_SKILL_BODY/);
+  assert.match(JSON.stringify(service.store.batches()), /PRIVATE_SKILL_BODY/);
 });
 
 test('native replay restores legacy nested Skill receipts without changing accepted requests', async t => {
@@ -81,8 +80,13 @@ test('native replay restores legacy nested Skill receipts without changing accep
 });
 
 test('native replay restores partial owned controls before legacy metadata is discarded', async t => {
-  const { home, service, context, source } = await fixture(t);
-  const legacy = filterClaudeSkills(source, installedSkills('claude-code', home));
+  const { service, context, source } = await fixture(t);
+  // Fixed pre-upgrade data: never use the current implementation to manufacture legacy records.
+  const legacy = structuredClone(source);
+  for (const row of legacy) {
+    row.message.content = row.message.content.filter((block: Record<string, unknown>) => block.id !== 'skill' && block.tool_use_id !== 'skill');
+    row.raw = { ...row.raw, skillCallIds: ['skill'], message: row.message };
+  }
   assert.ok(legacy.some(row => Array.isArray(row.raw.skillCallIds)));
   for (const row of legacy) service.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(JSON.stringify(row.raw), JSON.stringify(row.message), Number(row.id));
   service.store.capture(context.sessionId, source);
