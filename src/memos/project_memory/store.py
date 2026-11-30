@@ -58,7 +58,7 @@ class Hit:
         return key
 
 
-def _ranked(db, cur, kind, params, *, semantic=False):
+def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
     """The ranked rows of one lane: the storage search of `kind` (full text, or vector with
     semantic), as rows with the fields the ranking reads; measure is the distance for vectors."""
     spaces, domains, k = params["spaces"], params["domains"], params["k"]
@@ -93,7 +93,7 @@ def _ranked(db, cur, kind, params, *, semantic=False):
     raise ValueError(f"Unknown recall lane {kind}")
 
 
-def _search_rows(db, cur, kind, params, *, lexical=True):
+def _search_rows(db: BaseProjectDB, cur, kind, params, *, lexical=True):
     text = _ranked(db, cur, kind, params) if lexical else []
     if params["vector"] is None:
         return text, [], True
