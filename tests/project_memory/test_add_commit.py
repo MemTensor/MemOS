@@ -44,10 +44,10 @@ def store():
 
 
 def episode(store, eid, draft, *, start=1):
-    """A committing Episode over one member message at msg_seq `start` of conversation eid."""
+    """A committing Episode over one member message at message_seq `start` of conversation eid."""
     with store.transaction() as cursor:
         cursor.execute(
-            """INSERT INTO messages(project_id, conversation_key, message_id, msg_seq, role,
+            """INSERT INTO messages(project_id, conversation_key, message_id, message_seq, role,
                           content, chat_time, accept_time, task_id, content_sha256)
                VALUES ('project',%s,%s,%s,'user','池大小设为 16',now(),now(),'task','fixture')""",
             (eid, eid, start),
@@ -316,7 +316,7 @@ def test_commit_checks_the_original_assistant_proposal(store, role, same_convers
     with store.transaction() as cursor:
         conversation = "adopted" if same_conversation else "other"
         cursor.execute(
-            """INSERT INTO messages(project_id, conversation_key, message_id, msg_seq, role,
+            """INSERT INTO messages(project_id, conversation_key, message_id, message_seq, role,
                           content, chat_time, accept_time, task_id, content_sha256)
                VALUES ('project',%s,'proposal',%s,%s,'Propose 16',
                        now() - interval '5 minutes', now() - interval '5 minutes', 'earlier',
@@ -393,7 +393,7 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
     assert previous["id"] == earlier_id
     proposal_row = previous["messages"][1]
     authorization_row = current["messages"][0]
-    assert (proposal_row["msg_seq"], authorization_row["msg_seq"]) == (2, 3)
+    assert (proposal_row["message_seq"], authorization_row["message_seq"]) == (2, 3)
     writer = SimpleNamespace(
         write=lambda *_args: {
             "episode_summary": "选择池大小",
