@@ -16,7 +16,7 @@ function transport() {
 }
 
 for (const agent of ['opencode-v1', 'opencode-v2', 'kilo-cli']) {
-  test(`${agent} preserves Skill bodies locally and excludes only MemOS reads from upload`, async () => {
+  test(`${agent} preserves all Skill arguments and results in storage and upload`, async () => {
     const store = new Store(':memory:');
     try {
       const session = store.registerSession({ agentType: agent, nativeSessionId: 's', cwd: '/test' });
@@ -53,8 +53,8 @@ for (const agent of ['opencode-v1', 'opencode-v2', 'kilo-cli']) {
       }
       assert.match(JSON.stringify(rows), /MEMOS_NATIVE_BODY/);
       const uploaded = store.batches().flatMap(batch => batch.messages);
-      assert.deepEqual(uploaded.flatMap(message => message.tool_calls?.map((call: any) => call.id) ?? []), ['external', 'external-read', 'business']);
-      assert.deepEqual(uploaded.filter(message => message.role === 'tool').map(message => message.content), ['THIRD_PARTY_BODY', 'EXTERNAL_FILE_BODY', '/project']);
+      assert.deepEqual(uploaded.flatMap(message => message.tool_calls?.map((call: any) => call.id) ?? []), cases.map(item => item.id));
+      assert.deepEqual(uploaded.filter(message => message.role === 'tool').map(message => message.content), cases.map(item => item.error ? JSON.stringify({ is_error: true, content: item.error }) : item.output));
       assert.deepEqual(store.rows('SELECT raw,message FROM traces ORDER BY id'), rows);
     } finally { store.close(); }
   });

@@ -32,7 +32,7 @@ test('the five recorded Skill outputs retain their original byte lengths and has
   }
 });
 
-for (const sample of suite.cases) test(`${sample.id}: retain the complete Skill read locally and exclude it only from upload`, async t => {
+for (const sample of suite.cases) test(`${sample.id}: retain and upload the complete Skill read with its original mixed output`, async t => {
   const home = await mkdtemp(join(tmpdir(), 'pm-owned-skill-case-'));
   const sources = join(home, '.codex', 'sessions'), project = join(home, 'project');
   await mkdir(sources, { recursive: true });
@@ -78,13 +78,14 @@ for (const sample of suite.cases) test(`${sample.id}: retain the complete Skill 
   assert.equal(batches[0]!.status, 'completed', batches[0]!.error ?? sample.id);
   assert.equal(uploads.length, 1);
   const uploaded = uploads[0]!.messages;
-  assert.equal(uploaded.length, 4, 'keep the user, search call/result and final answer');
-  assert.doesNotMatch(JSON.stringify(uploaded), new RegExp(sample.call_id));
-  assert.doesNotMatch(JSON.stringify(uploaded), /# Search Project Memory|migration_tool\.py|cli-contract\.md/);
+  assert.equal(uploaded.length, 6, 'keep user, Skill and search call/result pairs, and final answer');
+  assert.deepEqual(uploaded[1]!.tool_calls, [{ id: sample.call_id, type: 'function', function: { name: 'exec_command', arguments: JSON.stringify({ cmd: command }) } }]);
+  assert.equal(uploaded[2]!.tool_call_id, sample.call_id);
+  assert.equal(uploaded[2]!.content, output);
   assert.match(JSON.stringify(uploaded), /PROJECT_CHANGE_FINISHED/);
-  assert.deepEqual(uploaded[1]!.tool_calls, [{ id: searchId, type: 'function', function: { name: 'exec_command', arguments: JSON.stringify({ cmd: searchCommand }) } }]);
-  assert.equal(uploaded[2]!.tool_call_id, searchId);
-  assert.equal(uploaded[2]!.content, searchResult);
+  assert.deepEqual(uploaded[3]!.tool_calls, [{ id: searchId, type: 'function', function: { name: 'exec_command', arguments: JSON.stringify({ cmd: searchCommand }) } }]);
+  assert.equal(uploaded[4]!.tool_call_id, searchId);
+  assert.equal(uploaded[4]!.content, searchResult);
   const storedRows = service.store.rows('SELECT raw,message FROM traces');
   const stored = storedRows.map(row => JSON.parse(String(row.message)));
   assert.equal(stored.length, 6);
@@ -100,7 +101,7 @@ for (const sample of suite.cases) test(`${sample.id}: retain the complete Skill 
   assert.match(cached, /# Search Project Memory/);
 });
 
-test('a complete installed Skill call survives restart and its delayed result is filtered only on upload', async t => {
+test('a complete installed Skill call and delayed result survive restart and upload', async t => {
   const home = await mkdtemp(join(tmpdir(), 'pm-owned-skill-late-'));
   const sources = join(home, '.codex', 'sessions'), project = join(home, 'project'), data = join(home, 'data');
   await mkdir(sources, { recursive: true });
@@ -145,8 +146,11 @@ test('a complete installed Skill call survives restart and its delayed result is
   assert.equal(service.store.batches().length, 1);
   assert.equal(service.store.batches()[0]!.status, 'completed');
   assert.equal(uploads.length, 1);
-  assert.deepEqual(uploads[0]!.messages.map(message => message.content), ['Keep the project task.', 'LATE_RESULT_PROJECT_FINISHED']);
-  assert.doesNotMatch(JSON.stringify(uploads), new RegExp(sample.call_id));
+  assert.equal(uploads[0]!.messages.length, 4);
+  assert.equal(uploads[0]!.messages[0]!.content, 'Keep the project task.');
+  assert.equal(uploads[0]!.messages[2]!.tool_call_id, sample.call_id);
+  assert.equal(uploads[0]!.messages[2]!.content, sample.output_prefix + suite.skill.text + sample.output_suffix);
+  assert.equal(uploads[0]!.messages[3]!.content, 'LATE_RESULT_PROJECT_FINISHED');
   assert.match(JSON.stringify(service.store.rows('SELECT raw,message FROM traces')), /# Search Project Memory/);
   assert.match(JSON.stringify(service.store.rows('SELECT state FROM codex_sources')), /# Search Project Memory/);
   await service.captureCodex(true);
