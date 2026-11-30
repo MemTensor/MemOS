@@ -17,7 +17,7 @@ from memos.api.product_models import SearchResponse
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
-from memos.project_memory.store import RetrievalStore
+from memos.project_memory.store import RetrievalStore, Scope
 
 
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
@@ -239,8 +239,11 @@ def test_read_and_list_contract(client):
         row for row in search(client).json()["data"]["project_item_list"] if "topic_name" in row
     )
     assert (topic["decisions"][0]["id"], topic["domain"]) == ("decision-1", "开发")
+    assert topic["decisions"][0]["history"][0]["reason"] is None
     assert get(client, "old").json()["data"]["id"] == "decision-1"
     detail = get(client, "topic-db").json()["data"]
+    assert detail["content"] == "release notes"
+    assert "content" not in get(client, "topic-db", view="metadata").json()["data"]
     assert detail["experiences"][0]["card"]["principle"] == "cache"
     assert "content" not in get(client, "decision-1", view="metadata").json()["data"]
     listing = client.post(
@@ -317,6 +320,32 @@ def test_same_messages_shared_to_two_spaces_only_score_once(client, service):
         search(client, "unmatched", space_ids=["A", "B"]).json()["data"], "message", "turn"
     )
     assert [row["id"] for row in turns] == ["u"]
+
+
+def test_trajectory_keeps_identical_message_ids_from_different_projects(service):
+    with service.store.cursor() as cur:
+        cur.execute("""
+            INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,
+                                 chat_time,accept_time,task_id,content_sha256)
+            VALUES ('other','builder','t',2,'assistant','foreign result',now(),now(),'job','fixture');
+            UPDATE episodes SET message_seq_end=2 WHERE id='other-ep';
+            INSERT INTO turns(project_id,conversation_key,turn_id,msg_ids,content,embedding)
+            VALUES ('other','builder','u','{u,t}','foreign turn','[1,0,0]');
+        """)
+    hits, _ = service.store.recall(
+        Scope(None, ("A", "C")), "trajectory", "release", VECTOR, None, 25
+    )
+    assert {
+        (row["space_id"], row["message_id"], row["content"])
+        for hit in hits
+        if (row := hit.data)["conversation_id"] == "builder"
+    } == {
+        ("A", "u", "release plan"),
+        ("A", "t", "verbose output ERR409"),
+        ("A", "a", "done"),
+        ("C", "u", "foreign release"),
+        ("C", "t", "foreign result"),
+    }
 
 
 def test_three_channel_search_latency(client, service):
@@ -444,10 +473,14 @@ def test_project_tool_input_survives_api_validation():
 
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     with service.store.cursor() as cur:
-        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
+        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,update_time,extra)
                        SELECT kind||n, 'topic-db', 'A', kind, 'entry '||n, now()+n*interval '1 day',
+                              now()+(8-n)*interval '1 day',
                               CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END
-                       FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n""")
+                       FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n;
+                       UPDATE project_entries SET chat_time = now() + interval '7 days',
+                           user_ids = CASE WHEN id='decision7' THEN ARRAY['a','b'] ELSE ARRAY['a'] END
+                       WHERE id IN ('decision6', 'decision7');""")
     topic = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
         "topic_detail_list"
     ][0]
@@ -456,7 +489,8 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
         ("experience", "experiences"),
         ("timeline", "timeline"),
     ):
-        assert [r["id"] for r in topic[field]] == [f"{kind}{n}" for n in (7, 6, 5, 4, 3)]
+        expected = (6, 7, 5, 4, 3) if kind == "decision" else (7, 6, 5, 4, 3)
+        assert [r["id"] for r in topic[field]] == [f"{kind}{n}" for n in expected]
         page = client.post(
             "/product/get_memory", json={"topic_id": "topic-db", "type": kind, "page": 2, "size": 3}
         ).json()["data"]
