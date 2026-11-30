@@ -73,8 +73,8 @@ CREATE TABLE IF NOT EXISTS project_memory.topics (
     FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,  -- 删除空间时级联删除主题
     FOREIGN KEY (space_id, domain_id) REFERENCES project_memory.domains (space_id, id)  -- 领域被引用时禁止删除
 );
--- 空间内按修改时间分页
-CREATE INDEX IF NOT EXISTS idx_topics_space_updated     ON project_memory.topics (space_id, update_time DESC, id);
+-- 空间内按会话时间（last_chat_time）分页
+CREATE INDEX IF NOT EXISTS idx_topics_space_last_chat   ON project_memory.topics (space_id, last_chat_time DESC, id);
 -- 空间内按领域筛选、检查领域引用
 CREATE INDEX IF NOT EXISTS idx_topics_space_domain      ON project_memory.topics (space_id, domain_id);
 -- 同会话召回、search 的 conversation_id 优先（conversation_ids @> ARRAY[:conversation_id]）
@@ -114,8 +114,8 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     CHECK (status <> 2 OR entry_type = 'decision'),                                 -- 只有决策有冲突项
     CHECK ((entry_type = 'decision' AND status <> 0) = (parent_decision_id IS NOT NULL))  -- 决策的旧结论、冲突项必须挂到所属决策
 );
--- 按主题读取当前条目，并按修改时间排序
-CREATE INDEX IF NOT EXISTS idx_entries_topic      ON project_memory.project_entries (topic_id, entry_type, status, update_time DESC, id);
+-- 按主题读取当前条目，并按 chat_time 排序
+CREATE INDEX IF NOT EXISTS idx_entries_topic_chat ON project_memory.project_entries (topic_id, entry_type, status, chat_time DESC, id);
 -- 读取一条决策的旧结论与冲突项
 CREATE INDEX IF NOT EXISTS idx_entries_parent     ON project_memory.project_entries (parent_decision_id, status, chat_time) WHERE parent_decision_id IS NOT NULL;
 -- 空间内按类型、状态筛选

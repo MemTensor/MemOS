@@ -13,8 +13,8 @@ chat_time plus their own create_time / update_time.
 
 Filter parameters mean the same everywhere:
   filters  list[TopicFilter]; groups are ORed, conditions inside a group ANDed; None or []
-           means no filter. Only create_time and update_time exist this phase, and they
-           compare modification times.
+           means no filter. Only create_time and update_time exist this phase; on topics
+           they compare the conversation times (first_chat_time / last_chat_time).
   domains  domain names; None means no filter.
 messages, episodes, turns and add_jobs are written by the Add plugin's storage, not here;
 the retrieval reads below only read them.
@@ -133,10 +133,10 @@ class BaseProjectDB(ABC):
         size: int | None = 10,
         preview_size: int = 5,
     ) -> Page[Topic]:
-        """get/memory by space_id. Topics by update_time (modification) newest first, then
-        id; size None returns every topic (page is then ignored). Each topic carries at most preview_size ACTIVE entries per type, without
-        history/conflicts: the entries of the type with the newest entry update_time (then
-        id), returned in that order for every type."""
+        """get/memory by space_id. Topics by last_chat_time (latest conversation) first, then
+        id; size None returns every topic (page is then ignored). Each topic carries at most
+        preview_size ACTIVE entries per type, without history/conflicts: the latest by
+        chat_time (then id), returned in that order for every type."""
 
     @abstractmethod
     def list_entries(
@@ -147,13 +147,15 @@ class BaseProjectDB(ABC):
         page: int = 1,
         size: int = 10,
     ) -> Page[AnyEntry]:
-        """get/memory by topic_id. ACTIVE entries of one type by entry update_time newest
-        first, then id (timeline too), paginated; decisions carry their full history and
-        conflicts. Filter ranges compare the entry create_time / update_time."""
+        """get/memory by topic_id. ACTIVE entries of one type by chat_time newest first, then
+        id (timeline too), paginated; decisions carry their full history and conflicts.
+        Filter ranges compare the entry create_time / update_time."""
 
     @abstractmethod
-    def get_topics_detail(self, topic_ids: list[str], with_entries: bool = True) -> list[Topic]:
-        """Full topics with all ACTIVE entries (decisions with history/conflicts; entries by
+    def get_topics_detail(
+        self, cur: Any | None, topic_ids: list[str], with_entries: bool = True
+    ) -> list[Topic]:
+        """cur: as for the search methods. Full topics with all ACTIVE entries (decisions with history/conflicts; entries by
         chat_time, then id), in the given order of topics. Unknown ids are skipped.
         with_entries=False returns the topic headers only. Display order is the caller's."""
 
@@ -236,7 +238,8 @@ class BaseProjectDB(ABC):
         conversation_id: str | None = None,
     ) -> list[SearchHit]:
         """The topic stage of retrieval: the top_k topics with a vector, by cosine distance,
-        ties: topics of conversation_id first, then topic id, then space id. Score is
+        ties: topics of conversation_id first, then topic id, then space id. Within space_ids,
+        domains and filters. Score is
         1 - cosine distance (raw, no threshold); in_conversation tells whether the topic
         comes from conversation_id."""
 
@@ -260,20 +263,24 @@ class BaseProjectDB(ABC):
         cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
-        topic_ids: list[str],
+        *,
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
+        top_k: int | None = None,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
+        entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        """The entry stage of retrieval: entries of the given topics only (still within
-        space_ids, domains and filters; [] gives []). Decision child rows count for their
-        decision (best score kept); retired experiences are skipped; filters apply to the
-        topic modification times. Per topic the per_topic best entries (score, then entry id),
-        all of them ordered by score (raw: 1 - cosine distance, no threshold), then entries of
-        topics from conversation_id (as the topic stage: conversation_id = ANY(conversation_ids)
-        DESC NULLS LAST, so with no conversation_id topics without conversations come first),
-        then entry id, then space id."""
+        """The entry stage of retrieval: entries in space_ids, domains and filters
+        (filters apply to the topic conversation times), of topic_ids and entry_types when
+        given (None: any; [] gives []). Decision child rows count for their decision (best
+        score kept); retired experiences are skipped. Per topic the per_topic best entries
+        (score, then entry id), all of them ordered by score (raw: 1 - cosine distance, no
+        threshold), then entries of topics from conversation_id (as the topic stage:
+        conversation_id = ANY(conversation_ids) DESC NULLS LAST, so with no conversation_id
+        topics without conversations come first), then entry id, then space id; at most top_k
+        (None: all)."""
 
     @abstractmethod
     def search_entries_by_fulltext(
@@ -281,16 +288,22 @@ class BaseProjectDB(ABC):
         cur: Any | None,
         space_ids: list[str],
         query_text: str,
-        topic_ids: list[str],
+        *,
         domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
+        top_k: int | None = None,
         per_topic: int = 6,
+        topic_ids: list[str] | None = None,
+        entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
         """Same as search_entries_by_embedding, matching any query term; score is
         ts_rank_cd. Blank text gives []."""
 
     # ---------- retrieval reads: Episodes, messages, Turns (see the module docstring) ----------
+    # TODO(cleanup): unused since #2669 (search has no episode / trajectory lane; get_memory/{id}
+    # and get_message read through project_memory.evidence_reads on Add's coming layout).
+    # Remove with the final cleanup, or rework when evidence_reads moves here.
     @abstractmethod
     def search_episodes_by_fulltext(
         self,
