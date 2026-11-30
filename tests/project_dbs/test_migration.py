@@ -259,18 +259,18 @@ def check_migrated(cur, s: str) -> None:
          "quality_score": 0.7}
     ]  # fmt: skip
     assert entries["tl1"]["status"] == 0
-    # messages: msg_seq per conversation, role_id / agent_id filled
+    # messages: message_seq per conversation, role_id / agent_id filled
     assert fetch(
         cur,
-        f"""SELECT conversation_key, message_id, msg_seq, role_id, agent_id, accept_time
-            FROM {s}.messages ORDER BY conversation_key, msg_seq""",
+        f"""SELECT conversation_key, message_id, message_seq, role_id, agent_id, accept_time
+            FROM {s}.messages ORDER BY conversation_key, message_seq""",
     ) == [
         ("c1", "m1", 1, "alice", "codex", T),
         ("c1", "m2", 2, None, "codex", T),
         ("c1", "m3", 3, "carol", None, T + timedelta(minutes=5)),
         ("task:t9", "m9", 1, "alice", None, T),
     ]
-    # episodes: msg_seq ranges, topic from result / moved_to_topic_id, chat times
+    # episodes: message_seq ranges, topic from result / moved_to_topic_id, chat times
     assert fetch(
         cur,
         f"""SELECT id, message_seq_start, message_seq_end, previous_episode_id, topic_id,

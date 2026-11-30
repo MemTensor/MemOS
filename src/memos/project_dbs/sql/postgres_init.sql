@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
     project_id          TEXT NOT NULL,                          -- 租户
     conversation_key    TEXT NOT NULL,                          -- 会话 ID；没传时为 task:{task_id}
     message_id          TEXT NOT NULL,                          -- 调用方消息 ID，缺省由受理生成
-    msg_seq             BIGINT NOT NULL,                        -- 会话内序号，从 1 开始，受理时分配
+    message_seq             BIGINT NOT NULL,                        -- 会话内序号，从 1 开始，受理时分配
     role                TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
     role_id             TEXT,                                   -- 发言成员外部 ID；user 消息没传时填调用方 user_id
     role_name           TEXT,                                   -- 发言成员显示名
@@ -148,18 +148,18 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
     ) STORED,
 
     PRIMARY KEY (project_id, conversation_key, message_id),
-    UNIQUE (project_id, conversation_key, msg_seq)              -- 也用于按会话顺序读回、按 Episode 区间取消息
+    UNIQUE (project_id, conversation_key, message_seq)              -- 也用于按会话顺序读回、按 Episode 区间取消息
 );
 -- 原文全文检索
 CREATE INDEX IF NOT EXISTS idx_messages_search_tsv ON project_memory.messages USING gin (search_tsv);
 
--- Episode：一个 Space 内同一会话一段连续消息，messages.msg_seq 的闭区间；由 Add 插件的存储读写
+-- Episode：一个 Space 内同一会话一段连续消息，messages.message_seq 的闭区间；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.episodes (
     id                  TEXT PRIMARY KEY,                       -- Episode ID
     space_id            TEXT NOT NULL,                          -- 所属空间
     conversation_key    TEXT NOT NULL,                          -- 同 messages
-    message_seq_start   BIGINT NOT NULL,                        -- 第一条消息的 msg_seq
-    message_seq_end     BIGINT NOT NULL,                        -- 最后一条消息的 msg_seq
+    message_seq_start   BIGINT NOT NULL,                        -- 第一条消息的 message_seq
+    message_seq_end     BIGINT NOT NULL,                        -- 最后一条消息的 message_seq
     previous_episode_id TEXT,                                   -- reopen 方案 B：同 Space、同会话的前一个 Episode
     topic_id            TEXT,                                   -- 归入的主题；为空表示未归入
     episode_summary     TEXT,                                   -- M02 轨迹摘要
