@@ -327,22 +327,6 @@ class AddStage(IntEnum):  # add_jobs.stage: only moves forward
 
 
 class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episode, created with it
-    """Target layout (the Add migration moves the DDL in add_layout.ADD_TABLES to it).
-
-    Constraint: CHECK ((stage = 0) = (close_due_time IS NOT NULL)).
-    Indexes:
-      uq_add_jobs_open        UNIQUE (space_id, conversation_key) WHERE stage = 0
-                              one accumulating Episode per space and conversation
-      idx_add_jobs_tasks      GIN (task_ids)                               get/status
-      idx_add_jobs_close_due  (close_due_time) WHERE stage = 0             close when due
-      idx_add_jobs_retry      (next_retry_time) WHERE next_retry_time IS NOT NULL
-      idx_add_jobs_stalled    (update_time) WHERE stage BETWEEN 1 AND 4    stalled jobs
-      idx_add_jobs_staged     (space_id, update_time) WHERE outcome = 'staged'  Formation
-      idx_add_jobs_ready      (stage, accept_time) WHERE stage BETWEEN 1 AND 4  worker claim;
-                              the claim SQL writes stage as a constant (one per worker pool),
-                              a bound parameter would keep the generic plan off this index
-    """
-
     episode_id: str  # primary key, references episodes.id (cascade delete)
     project_id: str
     space_id: str
