@@ -41,8 +41,7 @@ def _experience_order(item: dict) -> tuple:
 
 
 def topic_snapshot(row: dict) -> Topic:
-    """The public Topic view of one committed Topic (an add_layout Topic dict); entries are
-    in Topic-page order. create_time / update_time are the storage modification times."""
+    """The public Topic view of a committed topic, with entries in detail order."""
     from .add_index import topic_item_content
 
     decisions = [
@@ -66,7 +65,7 @@ def topic_snapshot(row: dict) -> Topic:
         experiences.append(
             {
                 "id": item["id"],
-                "content": topic_item_content("experience", item) or item.get("content") or "",
+                "content": item.get("content") or topic_item_content("experience", item) or "",
                 "time": _iso(item.get("time")),
                 "user_ids": list(item.get("user_ids") or []),
                 "task_intent": card.get("task_intent"),
