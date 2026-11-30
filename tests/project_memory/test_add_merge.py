@@ -513,7 +513,7 @@ def test_relational_search_and_get_keep_member_stance_times_private(add_store):
         space_ids=["space"],
         query="Export daily",
     )
-    (search_topic,) = service.search_result(request)["project_item_list"]
+    (search_topic,) = service.search_result(request)["topic_detail_list"]
     (get_topic,) = service.get_by_id("topic")["topic_detail_list"]
     (get_item,) = service.get_by_id(decision_id)["project_item_list"]
     for row in (search_topic["decisions"][0], get_topic["decisions"][0], get_item):

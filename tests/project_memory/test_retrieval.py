@@ -11,7 +11,14 @@ def test_mixed_ranks_favor_current_session_then_distinct_content():
     from memos.project_memory.store import Hit
 
     lanes = [
-        [Hit("topic_detail_list", {"id": "a", "topic_summary": "SQLite migration"}, 1, True)],
+        [
+            Hit(
+                "topic_detail_list",
+                {"id": "a", "topic_summary": "SQLite migration", "relativity": 0.7},
+                1,
+                True,
+            )
+        ],
         [
             Hit("memory_detail_list", {"id": "b", "memory": "SQLite migration"}, 1),
             Hit("memory_detail_list", {"id": "c", "memory": "rollback procedure"}, 0.8),
@@ -19,7 +26,8 @@ def test_mixed_ranks_favor_current_session_then_distinct_content():
     ]
     selected, truncated = mix(lanes, 2)
     assert [hit.data["id"] for hit in selected] == ["a", "c"] and truncated
-    assert selected[0].data["relativity"] >= selected[1].data["relativity"]
+    assert selected[0].data["relativity"] == 0.7
+    assert "relativity" not in selected[1].data
 
 
 def test_time_budgets_scale_from_the_environment(monkeypatch):
