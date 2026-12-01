@@ -77,3 +77,8 @@ def test_savepoint_turns_rejected_input_into_query_aborted(pg_db, space):
         (hit,) = pg_db.search_topics_by_embedding(cur, [space_id], [1.0] * DIM)
         assert hit.topic.id == topic_id  # the insert before the savepoint survived
         cur.connection.rollback()
+
+
+def test_a_write_transaction_reads_committed(pg_db):
+    with pg_db.transaction(snapshot=False) as tx:
+        assert _show(tx, "transaction_isolation") == "read committed"
