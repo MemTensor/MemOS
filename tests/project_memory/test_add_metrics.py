@@ -15,6 +15,7 @@ from memos.project_memory.add_metrics import allocate, attribute, episode_timeli
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
+from tests.project_memory.helpers import add_store_on
 
 
 T0 = datetime(2026, 11, 23, 8, 0, tzinfo=timezone.utc)
@@ -95,7 +96,7 @@ def store():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("PG_TEST_DSN is required")
-    db = PostgresAddStore(
+    db = add_store_on(
         {"dsn": dsn, "schema_name": f"add_metrics_{uuid4().hex}", "embedding_dimension": 3},
     )
     with db.transaction() as cur:

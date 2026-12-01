@@ -5,7 +5,7 @@ keys kept as is); write and filter parameters are StrictModel (unknown keys reje
 """
 
 from datetime import datetime
-from enum import IntEnum
+from enum import Enum, IntEnum
 from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -30,7 +30,7 @@ class Domain(BaseModel):  # one domains row
     description: str = ""
 
 
-class Space(BaseModel):  # one spaces row; Add-only columns (resource_bindings, Formation) excluded
+class Space(BaseModel):  # one spaces row
     id: str
     project_id: str
     space_name: str
@@ -38,6 +38,10 @@ class Space(BaseModel):  # one spaces row; Add-only columns (resource_bindings, 
     create_time: datetime
     update_time: datetime
     clear_time: datetime | None = None  # last time the space memory was cleared
+    # Add-only columns, written by the Add pipeline
+    resource_bindings: list[JsonPart] = Field(default_factory=list)  # registered repos, docs
+    last_formation_time: datetime | None = None  # last Formation run
+    formation_version: int = 0  # Formation concurrency version, +1 per run
 
 
 class DomainUpdate(BaseModel):  # one item of update/domains
@@ -327,6 +331,16 @@ class AddStage(IntEnum):  # add_jobs.stage: only moves forward
     DONE = 5  # finished
 
 
+class AddOutcome(str, Enum):  # add_jobs.outcome (TEXT)
+    PENDING = "pending"  # in progress
+    COMMITTED = "committed"  # filed into topics (new ones included)
+    STAGED = "staged"  # stored in the Default Topic
+    SKIPPED = "skipped"  # nothing to write
+    FAILED = "failed"  # failed for good (third failure of a stage)
+    # FAILED also appears as a literal in the partial indexes of postgres_init.sql
+    # (idx_add_jobs_stalled, idx_add_jobs_ready): change both together.
+
+
 class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episode, created with it
     episode_id: str  # primary key, references episodes.id (cascade delete)
     project_id: str
@@ -338,7 +352,7 @@ class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episod
     task_ids: list[str]  # every Task with messages in this Episode; get/status looks up by it
     domain_ids: list[str]  # candidate domains given on acceptance; ids survive renames
     stage: AddStage = AddStage.EPISODE_OPEN
-    outcome: Literal["pending", "committed", "staged", "skipped", "failed"] = "pending"
+    outcome: AddOutcome = AddOutcome.PENDING
     attempt: int = 0  # failures in the current stage; reset when the stage advances,
     # outcome becomes failed at the third
     lease_token: str | None = None  # worker holding the job; advance / fail check it

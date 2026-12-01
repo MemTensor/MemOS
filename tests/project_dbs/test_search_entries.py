@@ -40,6 +40,7 @@ def world(pg_db):
 
     def create(space_id, name, entries, domain="dev", updated=NOW):
         (result,) = pg_db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space_id,
                 accept_time=NOW,
@@ -54,7 +55,7 @@ def world(pg_db):
                         entries=entries,
                     )
                 ],
-            )
+            ),
         )
         if updated != NOW:  # filters compare the topic conversation time
             with pg_db._tx() as cur:
@@ -222,6 +223,7 @@ def tied(pg_db):
             Experience(content="", chat_time=NOW, user_ids=[], extra={"card": CARD}, embedding=Q),
         ]
         (result,) = pg_db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=NOW,
@@ -365,6 +367,7 @@ def tied_topics(pg_db):
     ]  # fmt: skip
     for space, domain, name, embedding, conversation in creates:
         pg_db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=spaces[space].id,
                 accept_time=NOW,
