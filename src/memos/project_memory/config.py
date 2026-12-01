@@ -1,7 +1,7 @@
-"""项目记忆自己的配置：模型、向量模型、存储。全部走 MemOS 现成的工厂（LLMFactory / EmbedderFactory / GraphStoreFactory）。
+"""项目记忆自己的配置：模型、向量模型、存储。全部走 MemOS 现成的工厂（LLMFactory / EmbedderFactory）。
 
 为什么单独配：核心的 `llm` 温度是 `MOS_CHAT_TEMPERATURE`（默认 0.8），项目记忆的提示词要求温度 0；
-判别题可以用更便宜的模型；项目记忆迁移前用自己的库（11/16 定）。没配的项一律退回核心的配置。
+判别题可以用更便宜的模型。没配的项一律退回核心的配置。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -15,16 +15,13 @@
 | PROJECT_MEMORY_JUDGE_LLM_THINKING_MODE | 提供方默认 | 判别模型单独设置 thinking.type |
 | PROJECT_MEMORY_JUDGE_LLM_* | 同上一组 | 判别题（段关系）用的模型，可换小模型；同名后缀 |
 | PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION |
-| PROJECT_MEMORY_GRAPH_DB | sqlite | sqlite：自己的 SQLite 文件（单进程、本机试用）；postgres：项目记忆自己的 Postgres 表（pg_backend.py，多副本共享，带 rev 条件写与中文全文）；shared：直接用核心的 graph_db（须支持 search_by_fulltext 与 rev 条件写，neo4j 两种后端都不支持） |
-| PROJECT_MEMORY_SQLITE_PATH | $MEMOS_BASE_PATH/.memos/project_memory.db | |
 | PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME | 退回 PROJECT_MEMORY_POSTGRES_*，再退回 POSTGRES_* | 与存储层 memos.project_dbs 共用；也可用 PROJECT_MEMORY_POSTGRES_DSN 一次给全 |
 | PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
 | PROJECT_MEMORY_LIMITS_FILE | 无 | 长度上限的 YAML/JSON 文件，只写要改的键；默认值见 memos/configs/project_memory_limits.yaml |
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
 | PROJECT_MEMORY_POSTGRES_MAX_CONNECTIONS | 10 | 连接池上限；并行整理时每个线程占一个 |
-| PROJECT_MEMORY_PARALLEL_EPISODE | true | 一段之内决策与经验两条线并行 |
-| PROJECT_MEMORY_NAIVE_TZ | 服务器本地时区 | 没带时区的 chat_time 按这个偏移理解，如 `+08:00`（只认偏移写法） |
+| PROJECT_MEMORY_NAIVE_TZ | 见说明 | 没带时区的时间按这个时区理解：Add 受理的 chat_time 只认偏移写法（如 `+08:00`，默认 `+00:00`）；读取时的日期 filter 按时区名（默认 `Asia/Shanghai`） |
 """
 
 from __future__ import annotations
@@ -32,7 +29,6 @@ from __future__ import annotations
 import logging
 import os
 
-from pathlib import Path
 from typing import Any
 
 
@@ -126,15 +122,6 @@ def build_embedder() -> Any | None:
     return EmbedderFactory.from_config(EmbedderConfigFactory.model_validate(cfg))
 
 
-def sqlite_path() -> str:
-    explicit = os.getenv("PROJECT_MEMORY_SQLITE_PATH")
-    if explicit:
-        return explicit
-    from memos import settings
-
-    return str(Path(settings.MEMOS_DIR) / "project_memory.db")
-
-
 def embedding_dims() -> int:
     p = "PROJECT_MEMORY_EMBEDDER"
     return int(_env(f"{p}_DIMENSION", "EMBEDDING_DIMENSION", default="1024"))
@@ -157,7 +144,7 @@ def postgres_config(embedding_dimension: int | None = None) -> dict[str, Any]:
         "user": pick("USER", "USER", "POSTGRES_USER", "postgres"),
         "password": pick("PASSWORD", "PASSWORD", "POSTGRES_PASSWORD", ""),
         "db_name": pick("NAME", "DB", "POSTGRES_DB", "postgres"),
-        # The shared storage layer uses the fixed schema project_memory.
+        # The shared storage layer (memos.project_dbs, schema_name) reads the same variable.
         "schema_name": os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA", "project_memory"),
         "dsn": os.getenv("PROJECT_MEMORY_POSTGRES_DSN") or None,
         "max_connections": int(
@@ -172,40 +159,3 @@ def postgres_config(embedding_dimension: int | None = None) -> dict[str, Any]:
         .strip()
         .lower(),
     }
-
-
-def build_graph_db(
-    shared_graph_db: Any | None = None, embedding_dimension: int | None = None
-) -> Any:
-    """按 PROJECT_MEMORY_GRAPH_DB 选存储：sqlite（默认）/ postgres / shared（用核心的 graph_db）。
-
-    默认 sqlite：核心常用的 neo4j-community 没有全文检索（search_by_fulltext 返回空）、也没有
-    rev 条件写，项目记忆放进去会少一路召回、并发写会丢更新。
-    """
-    kind = os.getenv("PROJECT_MEMORY_GRAPH_DB", "sqlite")
-    if kind == "shared":
-        if shared_graph_db is None:
-            raise RuntimeError("PROJECT_MEMORY_GRAPH_DB=shared，但插件上下文里没有 graph_db")
-        return shared_graph_db
-    from memos.configs.graph_db import GraphDBConfigFactory
-    from memos.graph_dbs.factory import GraphStoreFactory
-
-    dims = embedding_dimension or embedding_dims()
-    if kind == "sqlite":
-        logger.warning(
-            "项目记忆存在 SQLite 文件 %s：只适合单进程。多 worker / 多副本部署请设 "
-            "PROJECT_MEMORY_GRAPH_DB=postgres，否则并行整理会丢更新、重复建主题",
-            sqlite_path(),
-        )
-        cfg = {
-            "backend": "sqlite",
-            "config": {"db_path": sqlite_path(), "embedding_dimension": dims},
-        }
-    elif kind == "postgres":
-        # 项目记忆自己的 Postgres 存储（插件目录里的新文件，不经核心的 postgres 后端）
-        from .pg_backend import ProjectPostgresStore
-
-        return ProjectPostgresStore(postgres_config(dims))
-    else:
-        raise ValueError(f"PROJECT_MEMORY_GRAPH_DB 只支持 shared / sqlite / postgres，收到 {kind}")
-    return GraphStoreFactory.from_config(GraphDBConfigFactory.model_validate(cfg))

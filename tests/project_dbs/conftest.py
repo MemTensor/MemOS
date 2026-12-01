@@ -103,8 +103,8 @@ def add_topic(db, space_id: str, domain: str) -> str:
                     topic_name="n",
                     topic_summary="s",
                     topic_description="d",
-                    create_time=now,
-                    update_time=now,
+                    first_chat_time=now,
+                    last_chat_time=now,
                     entries=[Decision(content="c", chat_time=now, user_ids=[])],
                 )
             ],

@@ -127,14 +127,6 @@ graph_db = components["graph_db"]
 # =============================================================================
 
 
-def _plugin_serves(request: Request) -> bool:
-    """Without a retrieval service, the project memory plugin answers project reads itself."""
-    return (
-        getattr(request.app.state, "project_retrieval", None) is None
-        and project_view.project_enabled()
-    )
-
-
 @router.post(
     "/search",
     summary="Search memories",
@@ -146,11 +138,10 @@ async def search_memories(search_req: APISearchRequest, request: Request) -> Sea
     views = set(search_req.include_memory_view or [])
     if views & {"trajectory", "episode"}:
         raise HTTPException(400, "Project retrieval uses the project view")
-    if "project" in views and not _plugin_serves(request):
+    if "project" in views:
         # The relational reader supplies project results to the personal search hook.
         with project_view.retrieval_serves_project():
             return await search_project(request, search_req, search_handler.handle_search_memories)
-    # Without the relational reader the project plugin answers project views through its hooks.
     return await run_in_threadpool(search_handler.handle_search_memories, search_req)
 
 
@@ -453,13 +444,7 @@ async def get_memories(memory_req: Annotated[ProjectOrPersonalList, Body()], req
     if isinstance(memory_req, ProjectEntryListRequest):
         return await list_project_entries(request, memory_req)
     if isinstance(memory_req, ProjectListRequest):
-        if not _plugin_serves(request):
-            return await list_project(request, memory_req)
-        # Without the relational reader the project plugin serves the authoritative topics.
-        return GetMemoryResponse(
-            message="Memories retrieved successfully",
-            data=await run_in_threadpool(project_view.list_topics, memory_req),
-        )
+        return await list_project(request, memory_req)
     return await run_in_threadpool(
         handlers.memory_handler.handle_get_memories,
         get_mem_req=memory_req,
@@ -480,11 +465,6 @@ async def get_memory_by_id(
         result = await get_project(request, memory_id)
         if result is not None:
             return result
-    elif project_view.project_enabled():
-        # Without the relational reader the project plugin resolves topic and entry IDs.
-        found = await run_in_threadpool(project_view.get_by_id, memory_id)
-        if found is not None:
-            return GetMemoryResponse(message="Memory retrieved successfully", data=found)
     return await run_in_threadpool(
         handlers.memory_handler.handle_get_memory,
         memory_id=memory_id,
@@ -496,10 +476,6 @@ async def get_memory_by_id(
     "/get_message", summary="Read project conversation messages", response_model=GetMemoryResponse
 )
 async def get_project_messages(req: ProjectMessagesRequest, request: Request) -> dict:
-    if _plugin_serves(request):
-        # Without the retrieval service the project plugin reads its own message store.
-        data = await run_in_threadpool(project_view.get_messages, req)
-        return {"code": 200, "message": "ok", "data": data}
     return await project_messages(request, req)
 
 
@@ -515,8 +491,8 @@ def get_memory_by_ids(memory_ids: list[str]):
     "/delete_memory", summary="Delete memories for user", response_model=DeleteMemoryResponse
 )
 def delete_memories(memory_req: DeleteMemoryRequest):
-    if memory_req.space_id:
-        # memory view `project`: delete topics, keep the space, instructions and domains
+    if project_view.deletes_project_memory(memory_req):
+        # memory view `project`: clear a space or delete topics by ID; spaces and domains stay
         return DeleteMemoryResponse(
             message="Memories deleted successfully",
             data=project_view.delete_topics(memory_req),

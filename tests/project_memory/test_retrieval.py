@@ -58,3 +58,27 @@ def test_skeleton_keeps_message_ids_and_omits_tool_output():
     assert turn.msg_ids == ["u", "a", "t", "r"]
     assert all(s in turn.content for s in ("inspect build", "build", "all tests passed"))
     assert "verbose" not in turn.content and "checking" not in turn.content
+
+
+def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
+    """The reads go through project_db: a pool alone (add store or DSN) cannot serve them."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pytest
+
+    from fastapi import FastAPI
+
+    from memos.api.handlers.project_retrieval import project_retrieval_lifespan
+    from memos.exceptions import ConfigurationError
+
+    monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
+    app = FastAPI()
+    with (
+        pytest.raises(ConfigurationError, match="project_db"),
+        project_retrieval_lifespan(app, {"project_add_store": SimpleNamespace(pool=Mock())}),
+    ):
+        pass
+    assert getattr(app.state, "project_retrieval", None) is None
+    with project_retrieval_lifespan(app, {}):  # no database at all: retrieval stays off
+        assert getattr(app.state, "project_retrieval", None) is None

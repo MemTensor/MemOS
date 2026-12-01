@@ -18,6 +18,7 @@ from memos.api.product_models import (
     ProjectListRequest,
     ProjectMessagesRequest,
 )
+from memos.exceptions import ConfigurationError
 from memos.log import get_logger
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval
@@ -78,31 +79,17 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
         yield
         return
 
-    project_db = components.get("project_db") or components.get("project_add_store")
+    project_db = components.get("project_db")
+    if project_db is None:
+        if components.get("project_add_store") is not None or os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
+            # Retrieval reads through project_db; a pool alone cannot serve it. Fail at startup.
+            raise ConfigurationError("Project retrieval requires project_db")
+        yield
+        return
     with ExitStack() as cleanup:
-        if project_db is not None:
-            pool = project_db.pool
-        elif dsn := os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
-            # Standalone read services may supply a DSN without initializing server components.
-            try:
-                from psycopg2.pool import ThreadedConnectionPool
-            except ImportError as exc:
-                raise ImportError("Project retrieval requires psycopg2-binary") from exc
-
-            pool = ThreadedConnectionPool(1, 16, dsn, connect_timeout=3)
-            cleanup.callback(pool.closeall)
-        else:
-            yield
-            return
-
         embedder = components.get("project_embedder") or components.get("embedder")
         service = ProjectRetrieval(
-            RetrievalStore(
-                pool,
-                getattr(project_db, "schema_name", None)
-                or os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA")
-                or "project_memory",
-            ),
+            RetrievalStore(project_db),
             _query_embedder(embedder),
         )
         cleanup.callback(service.close)

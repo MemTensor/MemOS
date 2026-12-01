@@ -1,6 +1,6 @@
-"""Importance key for get/memory: a topic ranks as if it were updated a little later.
+"""Importance key of a topic: it ranks as if its conversation had gone on a little later.
 
-rank_time = update_time + bonus, where the bonus (hours, capped at RANK_CAP_HOURS) rewards
+rank_time = last_chat_time + bonus, where the bonus (hours, capped at RANK_CAP_HOURS) rewards
 topics that need attention or matter to more people:
 
     12h x open conflicts (CONFLICT child rows)
@@ -12,6 +12,7 @@ topics that need attention or matter to more people:
 Members are the union of user_ids over ACTIVE entries plus sources[].user_id; conversations
 are topics.conversation_ids. Storage recomputes the key after every write that touches a
 topic and stores it in topics.extra.rank_time, with the breakdown in topics.extra.rank.
+Reads do not order by it (get/memory lists topics by update_time).
 """
 
 from dataclasses import dataclass, fields
@@ -55,7 +56,7 @@ def rank_bonus(signals: RankSignals) -> dict[str, int]:
     return bonus
 
 
-def rank_time(update_time: datetime, signals: RankSignals) -> tuple[datetime, dict[str, int]]:
+def rank_time(last_chat_time: datetime, signals: RankSignals) -> tuple[datetime, dict[str, int]]:
     """The ranking key and its breakdown."""
     bonus = rank_bonus(signals)
-    return update_time + timedelta(hours=bonus["total"]), bonus
+    return last_chat_time + timedelta(hours=bonus["total"]), bonus

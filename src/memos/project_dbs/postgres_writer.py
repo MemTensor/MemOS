@@ -1,4 +1,4 @@
-"""Write side of the PostgreSQL backend: the transactional change-set writer and rank refresh.
+"""Write side of the PostgreSQL backend: the transactional change-set writer.
 
 write_change_set runs inside the caller's transaction, so Add can commit topics together with
 its own tables; PostgresProjectDB.apply_changes opens a transaction and calls it.
@@ -33,14 +33,14 @@ from memos.project_dbs.item import (
     TopicCreate,
     TopicUpdate,
 )
-from memos.project_dbs.postgres_rows import SCHEMA, qualify
+from memos.project_dbs.postgres_rows import SCHEMA
 from memos.project_dbs.ranking import RankSignals, rank_time
 
 
 EXPERIENCE_SEPARATOR = "｜"
 _CARD_COLUMNS = {"id", "content", "chat_time", "user_ids", "embedding"}
 
-_INSERT_ENTRY = f"""INSERT INTO {SCHEMA}.project_entries (id, topic_id, space_id, entry_type,
+_INSERT_ENTRY = """INSERT INTO {schema}.project_entries (id, topic_id, space_id, entry_type,
         status, parent_decision_id, content, chat_time, user_ids, extra, embedding,
         create_time, update_time) VALUES %s"""
 _ENTRY_TEMPLATE = "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s)"
@@ -159,7 +159,7 @@ def _insert_rows(cur: Any, rows: list[tuple], schema: str = SCHEMA) -> None:
         from psycopg2.extras import execute_values
 
         # Parents precede their children, and each page finishes before the next starts.
-        execute_values(cur, qualify(_INSERT_ENTRY, schema), rows, template=_ENTRY_TEMPLATE)
+        execute_values(cur, _INSERT_ENTRY.format(schema=schema), rows, template=_ENTRY_TEMPLATE)
 
 
 def _new_rows(
@@ -205,10 +205,7 @@ def _replace_children(
     """history: append-only (items with an id must exist and stay untouched);
     conflicts: replace wholesale, items with an existing id keep it."""
     cur.execute(
-        qualify(
-            f"SELECT id, status FROM {SCHEMA}.project_entries WHERE parent_decision_id = %s",
-            schema,
-        ),
+        f"SELECT id, status FROM {schema}.project_entries WHERE parent_decision_id = %s",
         (decision.id,),
     )
     existing = dict(cur.fetchall())
@@ -225,22 +222,16 @@ def _replace_children(
         if existing.get(card.id) != EntryStatus.CONFLICT:
             raise EntryNotFoundError(f"Conflict row not found in decision {decision.id}: {card.id}")
     cur.execute(
-        qualify(
-            f"""DELETE FROM {SCHEMA}.project_entries
+        f"""DELETE FROM {schema}.project_entries
             WHERE parent_decision_id = %s AND status = %s AND NOT (id = ANY(%s))""",
-            schema,
-        ),
         (decision.id, int(EntryStatus.CONFLICT), [c.id for c in kept]),
     )
     for card in kept:
         cur.execute(
-            qualify(
-                f"""UPDATE {SCHEMA}.project_entries SET content = %s, chat_time = %s,
+            f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s,
                     user_ids = %s, extra = %s::jsonb, embedding = %s::vector,
                     version = version + 1, update_time = %s
                 WHERE id = %s""",
-                schema,
-            ),
             (*_card_values(card), stamp, card.id),
         )
     for card in decision.conflicts:
@@ -258,14 +249,11 @@ def _overwrite_entry(
     change. Experiences may be retired or re-activated through status."""
     entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
     cur.execute(
-        qualify(
-            f"""UPDATE {SCHEMA}.project_entries SET content = %s, chat_time = %s, user_ids = %s,
+        f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s, user_ids = %s,
                 extra = %s::jsonb, embedding = %s::vector, status = %s, version = version + 1,
                 update_time = %s
             WHERE id = %s AND topic_id = %s AND status = ANY(%s) AND entry_type = %s
               AND parent_decision_id IS NULL""",
-            schema,
-        ),
         (content, chat_time, user_ids, extra, embedding, entry_status(entry), stamp, entry.id,
          topic_id, _overwritable(entry), entry_type),
     )  # fmt: skip
@@ -282,14 +270,11 @@ def _create_topic(
     topic_id = f"topic_{uuid.uuid4().hex}"
     sources = merge_sources([], item.sources)
     cur.execute(
-        qualify(
-            f"""INSERT INTO {SCHEMA}.topics (id, space_id, domain_id, topic_name, topic_summary,
+        f"""INSERT INTO {schema}.topics (id, space_id, domain_id, topic_name, topic_summary,
                 topic_description, sources, conversation_ids, embedding, anchors, anchor_keys,
-                create_time, update_time, commit_time)
+                first_chat_time, last_chat_time, create_time, update_time, commit_time)
             VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::vector, %s::jsonb,
-                    %s::text[], %s, %s, %s)""",
-            schema,
-        ),
+                    %s::text[], %s, %s, %s, %s, %s)""",
         (
             topic_id,
             space_id,
@@ -302,8 +287,10 @@ def _create_topic(
             item.embedding,
             json.dumps([a.model_dump(mode="json") for a in item.anchors]),
             anchor_keys(item.anchors),
-            item.create_time,
-            item.update_time,
+            item.first_chat_time,
+            item.last_chat_time,
+            stamp,
+            stamp,
             stamp,
         ),
     )
@@ -324,8 +311,7 @@ def _update_topic(
     sources = merge_sources(current_sources, item.add_sources)
     anchors = None if item.anchors is None else [a.model_dump(mode="json") for a in item.anchors]
     cur.execute(
-        qualify(
-            f"""UPDATE {SCHEMA}.topics SET
+        f"""UPDATE {schema}.topics SET
                 domain_id = COALESCE(%s, domain_id),
                 topic_summary = COALESCE(%s, topic_summary),
                 topic_description = COALESCE(%s, topic_description),
@@ -334,12 +320,11 @@ def _update_topic(
                 anchor_keys = COALESCE(%s::text[], anchor_keys),
                 sources = %s::jsonb,
                 conversation_ids = %s::text[],
-                update_time = COALESCE(%s, update_time),
+                last_chat_time = COALESCE(%s, last_chat_time),
+                update_time = %s,
                 commit_time = %s,
                 version = version + 1
             WHERE id = %s AND space_id = %s AND version = %s""",
-            schema,
-        ),
         (
             domain_id,
             item.topic_summary,
@@ -350,7 +335,8 @@ def _update_topic(
             None if anchors is None else anchor_keys(anchors),
             json.dumps(sources),
             conversation_ids(sources),
-            item.update_time,
+            item.last_chat_time,
+            stamp,
             stamp,
             item.topic_id,
             space_id,
@@ -363,11 +349,8 @@ def _update_topic(
         )
     if item.delete_entry_ids:  # ACTIVE rows only; child rows cascade
         cur.execute(
-            qualify(
-                f"""DELETE FROM {SCHEMA}.project_entries
+            f"""DELETE FROM {schema}.project_entries
                 WHERE topic_id = %s AND id = ANY(%s) AND status = %s""",
-                schema,
-            ),
             (item.topic_id, list(item.delete_entry_ids), int(EntryStatus.ACTIVE)),
         )
     new = [e for e in item.upsert_entries if e.id is None]
@@ -383,15 +366,18 @@ def write_change_set(
 ) -> list[TopicChangeResult]:
     """Write one change set inside the caller's transaction; raising leaves the rollback to
     the caller. Locks the space row (FOR KEY SHARE: waits for clear_space, not for domain
-    writers) and the updated topics in id order. `now` stamps commit_time and entry
-    create/update_time; default clock_timestamp() after the locks. Results list creates (ADD)
+    writers) and the updated topics in id order. `now` stamps the server-written times:
+    commit_time, the topic create_time (creates) / update_time (creates and updates) and the
+    entry create/update_time; default clock_timestamp() after the locks. first_chat_time /
+    last_chat_time come from the change set (TopicUpdate.last_chat_time moves last_chat_time
+    only when given). Results list creates (ADD)
     then updates (UPDATE). Errors: SpaceNotFoundError, SpaceClearedError, DomainNotFoundError,
-    TopicNotFoundError, VersionConflictError, EntryNotFoundError. `schema` replaces project_memory
-    for callers that install the tables elsewhere (Add's configurable schema)."""
+    TopicNotFoundError, VersionConflictError, EntryNotFoundError. `schema` is where the
+    tables are (Add's configurable schema)."""
     space_id = change_set.space_id
     with tuple_cursor(cursor) as cur:
         cur.execute(
-            qualify(f"SELECT clear_time FROM {SCHEMA}.spaces WHERE id = %s FOR KEY SHARE", schema),
+            f"SELECT clear_time FROM {schema}.spaces WHERE id = %s FOR KEY SHARE",
             (space_id,),
         )
         row = cur.fetchone()
@@ -402,7 +388,7 @@ def write_change_set(
                 f"Space {space_id} was cleared at {row[0]}, after the task was accepted"
             )
         cur.execute(
-            qualify(f"SELECT domain, id FROM {SCHEMA}.domains WHERE space_id = %s", schema),
+            f"SELECT domain, id FROM {schema}.domains WHERE space_id = %s",
             (space_id,),
         )
         domain_ids = dict(cur.fetchall())
@@ -410,11 +396,8 @@ def write_change_set(
         if change_set.updates:
             # Lock in id order so concurrent change sets cannot deadlock on each other.
             cur.execute(
-                qualify(
-                    f"""SELECT id, sources FROM {SCHEMA}.topics WHERE id = ANY(%s)
+                f"""SELECT id, sources FROM {schema}.topics WHERE id = ANY(%s)
                     AND space_id = %s ORDER BY id FOR NO KEY UPDATE""",
-                    schema,
-                ),
                 (sorted({u.topic_id for u in change_set.updates}), space_id),
             )
             current_sources = dict(cur.fetchall())
@@ -443,18 +426,17 @@ def write_change_set(
     return results
 
 
-# ---------- ranking ----------
-_RANK_SIGNALS = f"""
-SELECT t.id, t.update_time,
-    (SELECT count(*) FROM {SCHEMA}.project_entries e
+_RANK_SIGNALS = """
+SELECT t.id, t.last_chat_time,
+    (SELECT count(*) FROM {schema}.project_entries e
         WHERE e.topic_id = t.id AND e.status = 2),
-    (SELECT count(*) FROM {SCHEMA}.project_entries e
+    (SELECT count(*) FROM {schema}.project_entries e
         WHERE e.topic_id = t.id AND e.entry_type = 'decision' AND e.status = 0),
-    (SELECT count(*) FROM {SCHEMA}.project_entries e
+    (SELECT count(*) FROM {schema}.project_entries e
         WHERE e.topic_id = t.id AND e.entry_type = 'experience' AND e.status = 0
           AND e.extra->>'exp_status' = 'verified'),
     (SELECT count(DISTINCT m.u) FROM (
-        SELECT unnest(e.user_ids) AS u FROM {SCHEMA}.project_entries e
+        SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
             WHERE e.topic_id = t.id AND e.status = 0
         UNION ALL
         SELECT jsonb_array_elements_text(CASE jsonb_typeof(s->'user_id')
@@ -464,20 +446,21 @@ SELECT t.id, t.update_time,
             FROM jsonb_array_elements(t.sources) s) m
         WHERE m.u <> ''),
     cardinality(t.conversation_ids)
-FROM {SCHEMA}.topics t WHERE t.id = ANY(%s)"""
+FROM {schema}.topics t WHERE t.id = ANY(%s)"""
 
 
 def refresh_topic_ranks(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> None:
-    """Recompute topics.extra.rank_time / extra.rank (see ranking.py) for the given topics."""
+    """Recompute topics.extra.rank_time / extra.rank (see ranking.py) for the given topics,
+    in the caller's transaction."""
     if not topic_ids:
         return
     from psycopg2.extras import execute_values
 
     with tuple_cursor(cursor) as cur:
-        cur.execute(qualify(_RANK_SIGNALS, schema), (list(set(topic_ids)),))
+        cur.execute(_RANK_SIGNALS.format(schema=schema), (list(set(topic_ids)),))
         values = []
-        for topic_id, update_time, *counts in cur.fetchall():
-            key, bonus = rank_time(update_time, RankSignals(*counts))
+        for topic_id, last_chat_time, *counts in cur.fetchall():
+            key, bonus = rank_time(last_chat_time, RankSignals(*counts))
             values.append((topic_id, key.astimezone(timezone.utc).isoformat(), json.dumps(bonus)))
         execute_values(
             cur,
