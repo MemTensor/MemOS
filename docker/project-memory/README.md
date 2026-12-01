@@ -2,6 +2,12 @@
 
 部署包含 MemOS、项目记忆 PostgreSQL（pgvector）、Redis Streams、Neo4j 社区版和 Qdrant。PostgreSQL 保存原文、Turn 归属、Episode 状态与 Topic。Redis 负责 Add 阶段调度。Neo4j 和 Qdrant 服务于原有记忆视图。Compose 将本机访问端口绑定到 `127.0.0.1`。
 
+## 项目记忆层级
+
+产品层级为 `Space → Project → Memory Collection → Topic`（空间 → 项目 → 记忆集合 → 主题）。一个项目可以拥有多个记忆集合。每个记忆集合独立配置整理指令和领域清单，并作为 Topic 写入、整理和检索的隔离范围。领域用于给集合内的 Topic 分类。
+
+在当前部署的 API 中，`/product/create_space` 创建记忆集合，`space_name` 是集合名称，`space_id` 是集合 ID，`space_ids` 指定目标集合。所属项目由 `project_id` 标识。
+
 ## 启动
 
 从仓库根目录运行。准备一份含模型设置的本地配置，`make_env.py` 会按模板生成 `.env`。项目记忆和调度使用 Compose 中的专用服务。
@@ -24,7 +30,7 @@ python3 docker/project-memory/smoke.py \
   --base http://127.0.0.1:8000 --peer http://127.0.0.1:8001
 ```
 
-单实例冒烟可省略 `--peer`。脚本使用自带的合成轮次和请求内稳定的消息 ID，检查同一次 Add 写两个 Space、去重后的原文和开放消息计数、重复请求与冲突、归属校验、明确边界关段及同会话续写。每次运行创建独立的临时 Space，默认通过 API 删除，`--keep` 可保留供检查。`--scenario decision` 或 `--scenario experience` 可指定独立批次的样例类型。
+单实例冒烟可省略 `--peer`。脚本使用自带的合成轮次和请求内稳定的消息 ID，检查同一次 Add 写两个记忆集合、去重后的原文和开放消息计数、重复请求与冲突、归属校验、明确边界关段及同会话续写。每次运行创建独立的临时记忆集合，默认通过 API 删除，`--keep` 可保留供检查。`--scenario decision` 或 `--scenario experience` 可指定独立批次的样例类型。
 
 若要在少量样例中验证 Topic 正式提交，可在专用测试环境的 `.env` 设置 `PROJECT_MEMORY_FORMATION_COUNT=1` 并重新启动，随后冒烟时加 `--require-topic`。默认 Formation 在条件满足前允许返回暂存的成功回执。
 
@@ -42,20 +48,20 @@ python3 docker/project-memory/smoke.py \
 计量规则：
 
 - 每个阶段运行时，OpenAI 兼容聊天适配器和 `universal_api` embedding 适配器记录供应商返回的 `usage`。阶段结束后，运行时把运行时长和用量写入 `add_episode_events` 的 `stage_done` 事件。领取、投递、关段和完成事件与对应的状态变化在同一事务中写入。
-- 一个 Episode 可能合并多次 Add 的 Turn，用量按各 Add 的 Turn 输入字符数分摊（`attribution: turn_characters`）。字符数在受理时写入 `turn` 事件，查询状态时不再扫描原文。升级前受理的 Turn 没有该事件，所在 Episode 按 Turn 数平分（`turn_count`）。各计数按最大余数取整，各 Add 份额之和等于 Episode 总量。一次 Add 写入多个 Space 时，各 Space 的 Episode 用量相加。
+- 一个 Episode 可能合并多次 Add 的 Turn，用量按各 Add 的 Turn 输入字符数分摊（`attribution: turn_characters`）。字符数在受理时写入 `turn` 事件，查询状态时不再扫描原文。升级前受理的 Turn 没有该事件，所在 Episode 按 Turn 数平分（`turn_count`）。各计数按最大余数取整，各 Add 份额之和等于 Episode 总量。一次 Add 写入多个记忆集合时，各集合的 Episode 用量相加。
 - `usage.complete` 为 `false` 表示账单还不完整，包括这几种情况：处理未完成；有调用未返回 usage（例如不上报的本地模型）；有调用失败（供应商可能已计费但没有返回数量）；某个阶段领取后 worker 中断，没有写入结束事件。
 - Formation 会顺带重判其他暂存 Episode，这部分用量计入触发它的 Episode。embedding 缓存命中不调用供应商，记为 0 token 的调用。除 `universal_api` 外的 embedding 后端和聊天后端不上报用量，这些调用记入 `calls_without_usage`。
-- 清空 Space 会把未完成的 Episode 记为失败并写入完成事件。升级前已完成的 Episode 没有事件，完成时间取该行的 `updated_at`，并标记 `finished_estimated: true`。
+- 清空记忆集合会把未完成的 Episode 记为失败并写入完成事件。升级前已完成的 Episode 没有事件，完成时间取该行的 `updated_at`，并标记 `finished_estimated: true`。
 - 事件时间取 API worker 时钟，只有提交完成的事件取数据库时钟。各分量最小取 0，避免两边时钟偏差产生负值。
 - `add_episode_events` 每个 Episode 约 6 到 12 行，随 Episode 级联删除，没有单独的保留期。
 
-冒烟脚本以 `metrics.completed_at` 判断完成，每次 Add 完成后打印一行 `METRIC`。其中 `sum_*` 是各 Episode 分量之和，多个 Space 的 Episode 并行处理，所以可能大于 `latency_ms`。加 `--metrics-out metrics.jsonl` 会把完整指标逐行写出。已有部署首次启动新版本时，会创建 Add 自有表 `add_episode_events`，需要对项目记忆 schema 的 CREATE 权限。服务账号没有该权限时，先用有权限的账号启动一次，或由管理员执行 `add_layout.ADD_TABLES` 中的建表语句。
+冒烟脚本以 `metrics.completed_at` 判断完成，每次 Add 完成后打印一行 `METRIC`。其中 `sum_*` 是各 Episode 分量之和，多个记忆集合的 Episode 并行处理，所以可能大于 `latency_ms`。加 `--metrics-out metrics.jsonl` 会把完整指标逐行写出。已有部署首次启动新版本时，会创建 Add 自有表 `add_episode_events`，需要对项目记忆 schema 的 CREATE 权限。服务账号没有该权限时，先用有权限的账号启动一次，或由管理员执行 `add_layout.ADD_TABLES` 中的建表语句。
 
 ## 配置与数据
 
 | 用途 | 关键配置与默认值 |
 | --- | --- |
-| 项目身份 | 不通过环境变量配置：`create_space` 必须带 `project_id`（云端由网关鉴权后填入）；项目记忆的 `add` 可不带，按所写空间归属的项目写入，带了则须与空间一致。 |
+| 项目身份 | 不通过环境变量配置：`create_space` 必须带 `project_id`（云端由网关鉴权后填入）；项目记忆的 `add` 可不带，按目标记忆集合所属的项目写入，带了则须与集合的项目一致。 |
 | 项目数据库 | `PROJECT_MEMORY_GRAPH_DB=postgres`，`PROJECT_MEMORY_POSTGRES_SCHEMA=project_memory`。连接使用存储层的 `PROJECT_DB_HOST`、`PROJECT_DB_PORT`、`PROJECT_DB_USER`、`PROJECT_DB_PASSWORD`、`PROJECT_DB_NAME`，缺少 `PROJECT_DB_HOST` 时服务无法启动。pgvector 镜像没有 zhparser，`PROJECT_DB_TEXT_SEARCH_PARSER=simple`。数据库通过 `127.0.0.1:5433` 从本机访问。 |
 | 长度上限 | 默认值在 `src/memos/configs/project_memory_limits.yaml`（主题名 30、摘要 160、描述 800 起每条当前条目加 80 至多 3000、决策与进展 200、经验 400 字）。部署时用 `PROJECT_MEMORY_LIMITS_FILE` 指向自己的 YAML/JSON，或用 `PROJECT_MEMORY_LIMIT_<KEY>` 逐项覆盖；不从请求读取。 |
 | Redis Streams | `MEMSCHEDULER_USE_REDIS_QUEUE=true`。`REDIS_*` 和 `MEMSCHEDULER_REDIS_*` 都指向 `redis:6379`。可通过 `docker compose -f docker/project-memory/docker-compose.yml exec redis redis-cli` 从容器内查看。 |
@@ -75,7 +81,7 @@ docker compose --profile replica -f docker/project-memory/docker-compose.yml dow
 
 ### 导入历史项目记忆
 
-停止旧写入，排空已受理的旧任务并备份源库。为旧 Space 准备一份 JSON 对照表，键为旧 Space ID，值为可信项目 ID。先在隔离的目标 schema 验证报告。
+停止旧写入，排空已受理的旧任务并备份源库。为历史记忆集合准备一份 JSON 对照表，键为旧集合 ID，值为可信项目 ID。先在隔离的目标 schema 验证报告。
 
 ```bash
 python -m memos.project_memory.add_legacy_migrate \
@@ -85,4 +91,4 @@ python -m memos.project_memory.add_legacy_migrate \
 
 PostgreSQL 源库使用 `--legacy-postgres-env LEGACY_DATABASE_DSN --source-schema project_memory`。运行前通过环境变量配置目标库和隔离 schema。确认预检后，在同一命令追加 `--apply --archive /path/to/history.json`。服务通过 `PROJECT_MEMORY_LEGACY_ARCHIVE=/path/to/history.json` 加载对应项目的只读历史。归档包含会话内容和回执，仅保存在具备访问控制的本机路径。
 
-对账报告包含迁入对象、归档例外与源数据摘要。保留旧库备份用于回查。清空新 Space 后，它的历史例外也受清空围栏约束。
+对账报告包含迁入对象、归档例外与源数据摘要。保留旧库备份用于回查。清空迁入的记忆集合后，它的历史例外也受清空围栏约束。
