@@ -1,7 +1,7 @@
 """Shared PostgreSQL storage for project memory and its Add stages.
 
 Add reads and writes the shared tables of `memos.project_dbs` (spaces, domains, topics,
-project_entries, messages, episodes) plus its own `add_jobs` and `add_episode_events`. An Episode
+project_entries, messages, episodes, add_jobs) plus its own `add_episode_events`. An Episode
 is a `messages.msg_seq` range of one conversation in one Space (`episodes`); its progress
 through the stages is its `add_jobs` row. `load_episode` / `read_staged` return one dict per
 Episode joining both rows, with Add's state from `add_jobs.organize_result` lifted to
@@ -34,7 +34,6 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
-from memos.project_dbs.postgres import install_schema, render_ddl
 
 from .add_layout import ADD_TABLES, aware_time, load_topics
 
@@ -296,10 +295,9 @@ class PostgresAddStore:
             raise
 
     def _install(self, cursor: Any, sql: Any) -> None:
-        """Create what is missing. A shared deployment installs the schema with a privileged
-        account; later starts need no DDL privileges unless an upgrade added an Add-owned table,
-        which the first start after the upgrade creates. A pre-spec layout is migrated in place
-        by `memos.project_dbs.postgres.install_schema`."""
+        """Create the Add-owned tables that are missing. The shared tables (spaces ... turns,
+        add_jobs) are not created here: the database is built beforehand, or by
+        memos.project_dbs with PROJECT_DB_AUTO_INIT=true."""
         cursor.execute(
             """SELECT 1 FROM pg_ts_config c JOIN pg_namespace n ON n.oid = c.cfgnamespace
                WHERE c.cfgname = 'zh' AND n.nspname = %s""",
@@ -326,12 +324,6 @@ class PostgresAddStore:
         cursor.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self.schema_name,))
         if cursor.fetchone() is None:
             cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema_name)))
-        # Same DDL, guard and migration as memos.project_dbs, so either side may install it.
-        install_schema(
-            cursor,
-            render_ddl(self.dim, self.text_search_parser, schema=self.schema_name),
-            self.schema_name,
-        )
         cursor.execute(
             """SELECT atttypmod FROM pg_attribute
                WHERE attrelid = to_regclass(%s) AND attname = 'embedding'""",

@@ -78,41 +78,7 @@ TOPIC_EXTRA_FIELDS = (
 ITEM_VERSION = "item_version"
 
 ADD_TABLES = """
--- One row per Episode on its way through the Add stages (the spec's add_jobs proposal).
-CREATE TABLE IF NOT EXISTS add_jobs (
-  episode_id        text PRIMARY KEY REFERENCES episodes (id) ON DELETE CASCADE,
-  project_id        text NOT NULL,
-  space_id          text NOT NULL,
-  conversation_key  text NOT NULL,
-  user_id           text NOT NULL,
-  task_ids          text[] NOT NULL,
-  domains           text[] NOT NULL,
-  stage             text NOT NULL CHECK (stage IN ('episode_open', 'extracting', 'organizing',
-                                                   'awaiting_merge', 'committing', 'done')),
-  outcome           text NOT NULL DEFAULT 'pending'
-                    CHECK (outcome IN ('pending', 'committed', 'staged', 'skipped', 'failed')),
-  attempt           int NOT NULL DEFAULT 0,
-  accept_time       timestamptz NOT NULL,
-  close_due_time    timestamptz,
-  next_retry_time   timestamptz,
-  drafts            jsonb NOT NULL DEFAULT '[]'::jsonb,
-  organize_result   jsonb,
-  topic_ids         text[] NOT NULL DEFAULT '{}',
-  error             jsonb,
-  update_time       timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  CHECK ((stage = 'episode_open') = (close_due_time IS NOT NULL))
-);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_add_jobs_open ON add_jobs (space_id, conversation_key)
-  WHERE stage = 'episode_open';
-CREATE INDEX IF NOT EXISTS idx_add_jobs_tasks ON add_jobs USING gin (task_ids);
-CREATE INDEX IF NOT EXISTS idx_add_jobs_close_due ON add_jobs (close_due_time)
-  WHERE stage = 'episode_open';
-CREATE INDEX IF NOT EXISTS idx_add_jobs_retry ON add_jobs (next_retry_time)
-  WHERE next_retry_time IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_add_jobs_stalled ON add_jobs (update_time)
-  WHERE stage NOT IN ('episode_open', 'done');
-CREATE INDEX IF NOT EXISTS idx_add_jobs_staged ON add_jobs (space_id, update_time)
-  WHERE outcome = 'staged';
+-- add_jobs is created by memos.project_dbs (postgres_init.sql) in the reviewed layout.
 -- One row per Episode lifecycle step: opened, turn, closed, published, claimed, stage_done,
 -- finished. stage_done carries the stage's run time and provider-reported usage, so Add timing
 -- and token cost can be derived per Episode and attributed to the Turns of each Add request.

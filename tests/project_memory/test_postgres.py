@@ -14,11 +14,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from memos.api.product_models import GetMemoryResponse, SearchResponse
-from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import EvidenceUnavailableError, RetrievalStore, Scope
-from tests.project_memory.helpers import project_db_on
+from tests.project_memory.helpers import add_store_on, project_db_on
 
 
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
@@ -40,9 +39,7 @@ def service():
     # Imported after the skip: CI installs the main dependencies only, without psycopg2.
     from psycopg2 import sql as pg_sql
 
-    db = PostgresAddStore(
-        {"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3}
-    )
+    db = add_store_on({"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3})
     project_db = project_db_on(dsn, db.schema_name)
     store = RetrievalStore(project_db)
     with sql(store) as cur:
