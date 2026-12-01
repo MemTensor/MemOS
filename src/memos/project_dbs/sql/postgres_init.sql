@@ -54,14 +54,16 @@ CREATE TABLE IF NOT EXISTS project_memory.topics (
     sources             JSONB NOT NULL DEFAULT '[]'::JSONB,     -- 来源会话数组：{conversation_id, user_id, agent_id}，只用于展示
     conversation_ids    TEXT[] NOT NULL DEFAULT '{}',           -- 由 sources 派生：非空 conversation_id，与 sources 同次写入
 
-    extra               JSONB NOT NULL DEFAULT '{}'::JSONB,     -- 预留字段；存储层写 rank_time / rank（见 ranking.py）
+    extra               JSONB NOT NULL DEFAULT '{}'::JSONB,     -- 预留字段；Add 写入自己的字段（committed_at 等）
     embedding           vector({embedding_dimension}),          -- 主题检索向量
     version             BIGINT NOT NULL DEFAULT 1,              -- 乐观锁：主题或其条目每次变更加 1（update_decision 只加条目版本，见 base.py）
     search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- 名称 + 摘要 + 描述的全文索引，数据库自动维护
         to_tsvector('project_memory.zh', topic_name || ' ' || topic_summary || ' ' || topic_description)
     ) STORED,
-    create_time         TIMESTAMPTZ NOT NULL,                   -- 第一个 Episode 第一条消息的 chat_time（会话时间）
-    update_time         TIMESTAMPTZ NOT NULL,                   -- 最近一个 Episode 最后一条消息的 chat_time（会话时间）
+    first_chat_time     TIMESTAMPTZ NOT NULL,                   -- 第一个 Episode 第一条消息的 chat_time（会话时间）
+    last_chat_time      TIMESTAMPTZ NOT NULL,                   -- 最近一个 Episode 最后一条消息的 chat_time（会话时间）
+    create_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 建行的服务器时间
+    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次写主题的服务器时间，每次写入刷新
     commit_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次提交的服务器时间
 
     anchors             JSONB NOT NULL DEFAULT '[]'::JSONB,     -- 关联的锚点，结构待算法确定【尚未对齐】
@@ -71,8 +73,8 @@ CREATE TABLE IF NOT EXISTS project_memory.topics (
     FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,  -- 删除空间时级联删除主题
     FOREIGN KEY (space_id, domain_id) REFERENCES project_memory.domains (space_id, id)  -- 领域被引用时禁止删除
 );
--- 空间内按更新时间分页
-CREATE INDEX IF NOT EXISTS idx_topics_space_updated     ON project_memory.topics (space_id, update_time DESC, id);
+-- 空间内按会话时间（last_chat_time）分页
+CREATE INDEX IF NOT EXISTS idx_topics_space_last_chat   ON project_memory.topics (space_id, last_chat_time DESC, id);
 -- 空间内按领域筛选、检查领域引用
 CREATE INDEX IF NOT EXISTS idx_topics_space_domain      ON project_memory.topics (space_id, domain_id);
 -- 同会话召回、search 的 conversation_id 优先（conversation_ids @> ARRAY[:conversation_id]）
@@ -112,8 +114,8 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     CHECK (status <> 2 OR entry_type = 'decision'),                                 -- 只有决策有冲突项
     CHECK ((entry_type = 'decision' AND status <> 0) = (parent_decision_id IS NOT NULL))  -- 决策的旧结论、冲突项必须挂到所属决策
 );
--- 按主题读取当前条目，并按发生时间排序
-CREATE INDEX IF NOT EXISTS idx_entries_topic      ON project_memory.project_entries (topic_id, entry_type, status, chat_time);
+-- 按主题读取当前条目，并按 chat_time 排序
+CREATE INDEX IF NOT EXISTS idx_entries_topic_chat ON project_memory.project_entries (topic_id, entry_type, status, chat_time DESC, id);
 -- 读取一条决策的旧结论与冲突项
 CREATE INDEX IF NOT EXISTS idx_entries_parent     ON project_memory.project_entries (parent_decision_id, status, chat_time) WHERE parent_decision_id IS NOT NULL;
 -- 空间内按类型、状态筛选
@@ -183,6 +185,8 @@ CREATE TABLE IF NOT EXISTS project_memory.episodes (
 CREATE INDEX IF NOT EXISTS idx_episodes_conversation ON project_memory.episodes (space_id, conversation_key, create_time DESC);
 -- 按主题列出归入的 Episode
 CREATE INDEX IF NOT EXISTS idx_episodes_topic        ON project_memory.episodes (topic_id);
+-- 删除 Episode 时外键 previous_episode_id（ON DELETE SET NULL）查找引用它的行；没有它清空、删除空间要逐行全表扫描
+CREATE INDEX IF NOT EXISTS idx_episodes_previous     ON project_memory.episodes (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
 -- 摘要全文检索
 CREATE INDEX IF NOT EXISTS idx_episodes_search_tsv   ON project_memory.episodes USING gin (search_tsv);
 -- 摘要向量检索

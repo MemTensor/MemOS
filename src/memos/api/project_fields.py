@@ -102,7 +102,7 @@ class ProjectSearchFields(BaseModel):
 
         Also fills readable_cube_ids from space_ids: the enterprise version's
         validator requires readable_cube_ids, but a project-only search is served
-        by the plugin and never touches those cubes.  A Space is a cube
+        by the project retrieval service and never touches those cubes.  A Space is a cube
         (user_name = space_id), so the value is semantically correct.
         """
         if not isinstance(data, dict):
