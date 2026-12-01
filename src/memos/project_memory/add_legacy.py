@@ -11,15 +11,19 @@ from collections import defaultdict
 from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
-from .graph_store import ProjectStore
-from .types import PROJECT_EXPERIENCE, PROJECT_MESSAGE, PROJECT_TASK, ExperienceCard, TaskRecord
+from .types import (
+    PROJECT_EXPERIENCE,
+    PROJECT_MESSAGE,
+    PROJECT_TASK,
+    ExperienceCard,
+    Msg,
+    TaskRecord,
+)
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
-
-    from .types import Msg
 
 
 def _legacy_row(node_id: str, properties: str | dict[str, Any]) -> dict[str, Any]:
@@ -154,9 +158,7 @@ class LegacyArchive:
         return None
 
     def list_messages(self, space_id: str, conversation_id: str) -> list[Msg]:
-        messages = [
-            ProjectStore._to_msg(node) for node in self._messages[(space_id, conversation_id)]
-        ]
+        messages = [_message(node) for node in self._messages[(space_id, conversation_id)]]
         return sorted(messages, key=lambda message: (message.seq, message.chat_time, message.id))
 
     def task_status(
@@ -181,3 +183,22 @@ class LegacyArchive:
             task.status = "failed"
             task.error = "Legacy task was archived before processing finished"
         return task.to_api()
+
+
+def _message(node: dict[str, Any]) -> Msg:
+    """A legacy message node as a Msg."""
+    p = node.get("metadata") or {}
+    return Msg(
+        id=p.get("message_id", ""),
+        role=p.get("role", ""),
+        text=node.get("memory", ""),
+        chat_time=p.get("chat_time", ""),
+        user_id=p.get("role_id", ""),
+        name=p.get("role_name", ""),
+        tool_name=p.get("tool_name", ""),
+        tool_args=p.get("tool_args", ""),
+        tool_call_id=p.get("tool_call_id", ""),
+        notes=list(p.get("experience_notes") or []),
+        seq=int(p.get("seq", 0) or 0),
+        node_id=node["id"],
+    )
