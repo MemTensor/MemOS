@@ -34,7 +34,9 @@ class PostgresProjectDBConfig(BaseConfig):
         description="Parser behind <schema_name>.zh; simple is for local tests without zhparser",
     )
     auto_init: bool = Field(
-        default=True, description="Create schema and tables on startup if missing"
+        default=False,
+        description="Create schema and tables on startup if missing (off: the database is built "
+        "beforehand)",
     )
 
     @field_validator("schema_name")

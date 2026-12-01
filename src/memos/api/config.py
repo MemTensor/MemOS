@@ -946,7 +946,7 @@ class APIConfig:
             "text_search_parser": (os.getenv("PROJECT_DB_TEXT_SEARCH_PARSER") or "zhparser")
             .strip()
             .lower(),
-            "auto_init": os.getenv("PROJECT_DB_AUTO_INIT", "true").lower() == "true",
+            "auto_init": os.getenv("PROJECT_DB_AUTO_INIT", "false").lower() == "true",
         }
 
     @staticmethod

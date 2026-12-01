@@ -18,9 +18,9 @@ from memos.project_memory.add_layout import (
     topic_create,
     topic_update,
 )
-from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.decision import OP_JOIN, Plan, apply
 from memos.project_memory.types import Decision, DecisionDraft
+from tests.project_memory.helpers import add_store_on
 
 
 AT = datetime(2026, 11, 19, 1, tzinfo=timezone.utc)
@@ -101,7 +101,7 @@ def store():
         pytest.skip("PG_TEST_DSN is required for the shared schema layout")
     from psycopg2 import sql
 
-    db = PostgresAddStore(
+    db = add_store_on(
         {"dsn": dsn, "schema_name": f"test_layout_{uuid.uuid4().hex}", "embedding_dimension": 3},
     )
     with db.transaction() as cursor:

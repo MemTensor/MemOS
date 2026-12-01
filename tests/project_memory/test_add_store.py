@@ -12,6 +12,7 @@ import pytest
 from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_store import PostgresAddStore, json_value
+from tests.project_memory.helpers import add_store_on
 
 
 @pytest.fixture
@@ -20,7 +21,7 @@ def add_store():
     if not dsn:
         pytest.skip("PG_TEST_DSN is required for the relational project memory tests")
     schema = f"test_add_{uuid.uuid4().hex}"
-    store = PostgresAddStore({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
+    store = add_store_on({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
     try:
         yield store
     finally:
@@ -214,7 +215,7 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
     config = {"dsn": dsn, "schema_name": schema, "embedding_dimension": 3}
     with pytest.raises(RuntimeError, match="zhparser"):
         PostgresAddStore({**config, "text_search_parser": "zhparser"})
-    PostgresAddStore({**config, "text_search_parser": "simple"}).close()
+    add_store_on({**config, "text_search_parser": "simple"}).close()
     store = PostgresAddStore({**config, "text_search_parser": "zhparser"})
     try:
         with store.transaction(readonly=True) as cursor:

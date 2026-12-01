@@ -11,7 +11,8 @@ from memos.project_memory.add_commit import DraftWitnessError, commit_changeset
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.add_index import index_changeset, ranked_topics
 from memos.project_memory.add_merge import VersionConflictError, prepare_merge
-from memos.project_memory.add_store import PostgresAddStore, json_value
+from memos.project_memory.add_store import json_value
+from tests.project_memory.helpers import add_store_on
 
 
 @pytest.fixture
@@ -21,7 +22,7 @@ def store():
         pytest.skip("PG_TEST_DSN is required for atomic Add verification")
     from psycopg2 import sql
 
-    db = PostgresAddStore(
+    db = add_store_on(
         {
             "dsn": dsn,
             "schema_name": f"test_add_commit_{uuid.uuid4().hex}",

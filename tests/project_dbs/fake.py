@@ -148,6 +148,11 @@ class FakeProjectDB(BaseProjectDB):
             self._domains.pop(space_id, None)
             self._drop_topics([k for k, v in self._topics.items() if v["space_id"] == space_id])
 
+    def get_space(self, space_id) -> Space | None:
+        with self._lock:
+            space = self._spaces.get(space_id)
+            return space.model_copy() if space else None
+
     # ---------- domains ----------
     def create_domains(self, space_id, domains) -> list[Domain]:
         with self._lock:
@@ -428,7 +433,7 @@ class FakeProjectDB(BaseProjectDB):
             if child["status"] == CONFLICT and child_id not in kept:
                 del rows[child_id]
 
-    def apply_changes(self, change_set):
+    def apply_changes(self, cur, change_set):
         with self._lock:
             space = self._require_space(change_set.space_id)
             if space.clear_time is not None and change_set.accept_time <= space.clear_time:
@@ -537,7 +542,7 @@ class FakeProjectDB(BaseProjectDB):
     # ---------- search: not implemented ----------
     # ---------- transactions: the fake has no transactions; cur is ignored ----------
     @contextmanager
-    def transaction(self, timeout_ms=None):
+    def transaction(self, timeout_ms=None, *, snapshot=True):
         yield None
 
     @contextmanager
@@ -592,4 +597,39 @@ class FakeProjectDB(BaseProjectDB):
         raise NotImplementedError
 
     def list_conversation_messages(self, conversation_key, space_ids, limit):
+        raise NotImplementedError
+
+    # ---------- Add: not implemented (the fake keeps no Episodes, messages or Turns) ----------
+    def get_episodes(self, episode_ids):
+        raise NotImplementedError
+
+    def list_episode_messages(self, episode_id):
+        raise NotImplementedError
+
+    def update_episode(self, cur, episode_id, summary, embedding):
+        raise NotImplementedError
+
+    def upsert_turns(self, cur, turns):
+        raise NotImplementedError
+
+    # ---------- Add jobs: not implemented (the fake keeps no Episodes) ----------
+    def get_task_jobs(self, task_id):
+        raise NotImplementedError
+
+    def claim_job(self, stage, lease):
+        raise NotImplementedError
+
+    def advance_job(self, cur, job, target_stage):
+        raise NotImplementedError
+
+    def fail_job(self, job, error):
+        raise NotImplementedError
+
+    def close_due_episodes(self, limit=100):
+        raise NotImplementedError
+
+    def close_open_episodes(self, space_id, conversation_key=None):
+        raise NotImplementedError
+
+    def split_episode(self, cur, current_episode, new_episodes, new_jobs):
         raise NotImplementedError
