@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from memos.project_dbs.item import AddJob, AddOutcome, AddStage, JsonPart
+from memos.project_memory.add_attachments import ensure_attachments
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import extract_episode, jsonable
 from memos.project_memory.add_index import summary_vector
@@ -34,6 +35,7 @@ class ExtractStep(AddStep):
     stage = AddStage.EXTRACT
 
     def work(self, job: AddJob) -> AddResult:
+        ensure_attachments(self.ctx.attachments, job.episode_id)
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")

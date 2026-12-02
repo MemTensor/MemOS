@@ -32,7 +32,7 @@ def _accept(acceptance, task, *texts, conversation="chat"):
             task_id=task,
             user_id=f"user-{task}",
             space_ids=["s"],
-            conversation_id=conversation,
+            session_id=conversation,
             messages=[
                 message
                 for i, text in enumerate(texts)

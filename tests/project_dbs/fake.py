@@ -612,6 +612,25 @@ class FakeProjectDB(BaseProjectDB):
     def upsert_turns(self, cur, turns):
         raise NotImplementedError
 
+    # ---------- Add: message chunks, not implemented (the fake keeps no messages) ----------
+    def insert_chunks(self, cur, chunks):
+        raise NotImplementedError
+
+    def list_pending_chunks(self, limit=100, max_attempts=3):
+        raise NotImplementedError
+
+    def set_chunk_embeddings(self, cur, results):
+        raise NotImplementedError
+
+    def search_chunks_by_embedding(self, cur, space_ids, query_vec, top_k=20):
+        raise NotImplementedError
+
+    def search_chunks_by_fulltext(self, cur, space_ids, query_text, top_k=20):
+        raise NotImplementedError
+
+    def delete_messages(self, cur, project_id, conversation_key, message_ids):
+        raise NotImplementedError
+
     # ---------- Add jobs: not implemented (the fake keeps no Episodes) ----------
     def get_task_jobs(self, task_id):
         raise NotImplementedError

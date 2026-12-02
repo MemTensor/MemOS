@@ -131,17 +131,18 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
     message_id          TEXT NOT NULL,                          -- 调用方消息 ID，缺省由受理生成
     message_seq         BIGINT NOT NULL,                        -- 会话内序号，从 1 开始，受理时分配
     role                TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
-    role_id             TEXT,                                   -- 发言成员外部 ID；user 消息没传时填调用方 user_id
-    role_name           TEXT,                                   -- 发言成员显示名
-    agent_id            TEXT,                                   -- 调用方 agent_id；没传为空
-    content             TEXT NOT NULL,                          -- 清洗后的正文，完整保存，不截断
+    role_id             TEXT,                                   -- 旧的多成员设计，Add 不再写入（NULL）
+    role_name           TEXT,                                   -- 旧的多成员设计，Add 不再写入（NULL）
+    agent_id            TEXT,                                   -- 请求的 info.related_id；没传为空
+    content             TEXT NOT NULL,                          -- text 块拼接的正文，完整保存，不截断；图片、文件不进正文
     tool_calls          JSONB,                                  -- 工具调用原样
     tool_call_id        TEXT,                                   -- tool 消息对应的调用 ID
-    chat_time           TIMESTAMPTZ NOT NULL,                   -- 消息发生时间
+    attachments         JSONB NOT NULL DEFAULT '[]'::JSONB CHECK (jsonb_typeof(attachments) = 'array'),  -- 图片和文件内容块及解析结果（item.py MessageAttachment）
+    chat_time           TIMESTAMPTZ NOT NULL,                   -- 消息发生时间，ISO 8601 标准时间，存为 UTC
     accept_time         TIMESTAMPTZ NOT NULL,                   -- 首次受理时间
     task_id             TEXT NOT NULL,                          -- 首次受理它的 Task
-    experience_notes    JSONB,                                  -- Agent 当场写的经验稿，原样保存
-    content_sha256      TEXT NOT NULL,                          -- 同 ID 不同内容判 MESSAGE_ID_CONFLICT
+    experience_notes    JSONB,                                  -- 旧字段，Add 不再写入（NULL）；经验写在 content 的 <experience_note> 里
+    content_sha256      TEXT NOT NULL,                          -- 原文 hash，含附件引用、不含附件解析结果；同 ID 不同内容判 MESSAGE_ID_CONFLICT
     search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- content 的全文索引，数据库自动维护
         to_tsvector('project_memory.zh', content)
     ) STORED,
@@ -151,6 +152,41 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
 );
 -- 原文全文检索
 CREATE INDEX IF NOT EXISTS idx_messages_search_tsv ON project_memory.messages USING gin (search_tsv);
+
+-- 原文块：按片段类型切分的原文块，带模板前缀和检索向量；块不跨 turn 和会话，不对 messages 建外键
+-- （一个块可覆盖同一 turn 的多条消息），删除消息时由存储层在同一事务删除覆盖它的块
+CREATE TABLE IF NOT EXISTS project_memory.message_chunks (
+    id                  TEXT PRIMARY KEY,                       -- 块 ID
+    project_id          TEXT NOT NULL,                          -- 租户
+    conversation_key    TEXT NOT NULL,                          -- 同 messages
+    chunk_seq           INT NOT NULL,                           -- 会话内块序号，从 1 开始，按写入顺序分配
+    chunk_kind          TEXT NOT NULL CHECK (chunk_kind IN ('dialog', 'tool', 'code', 'attachment')),
+    prefix              TEXT NOT NULL DEFAULT '',               -- 模板前缀：时间、role、工具名或路径、标题路径
+    message_seq_start   BIGINT NOT NULL,                        -- 来源消息序号区间（闭区间）
+    message_seq_end     BIGINT NOT NULL,
+    source_refs         JSONB NOT NULL CHECK (jsonb_typeof(source_refs) = 'array'),  -- [{message_id, source_path, start, end}]
+    content             TEXT NOT NULL,                          -- 块正文，已跳过注入块
+    token_count         INT NOT NULL,                           -- count_tokens_text 计的块正文长度
+    embedding           vector({embedding_dimension}),          -- 块向量
+    embed_status        TEXT NOT NULL DEFAULT 'pending' CHECK (embed_status IN ('pending', 'done', 'failed', 'skipped')),  -- skipped：只建全文索引
+    embed_attempt       INT NOT NULL DEFAULT 0,                 -- 向量生成尝试次数
+    search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- 前缀加正文的全文索引，数据库自动维护
+        to_tsvector('project_memory.zh', prefix || ' ' || content)
+    ) STORED,
+    create_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 补写向量时刷新
+
+    UNIQUE (project_id, conversation_key, chunk_seq),
+    CHECK (message_seq_start <= message_seq_end)
+);
+-- 按会话和消息序号区间判断 space 是否可读、按 Episode 区间取块
+CREATE INDEX IF NOT EXISTS idx_chunks_range      ON project_memory.message_chunks (project_id, conversation_key, message_seq_start, message_seq_end);
+-- 块向量召回
+CREATE INDEX IF NOT EXISTS idx_chunks_embedding  ON project_memory.message_chunks USING hnsw (embedding vector_cosine_ops);
+-- 块全文召回
+CREATE INDEX IF NOT EXISTS idx_chunks_search_tsv ON project_memory.message_chunks USING gin (search_tsv);
+-- 后台补齐向量
+CREATE INDEX IF NOT EXISTS idx_chunks_pending    ON project_memory.message_chunks (update_time) WHERE embed_status IN ('pending', 'failed');
 
 -- 轮次：从一条成员原话到下一条成员原话之前的一轮，存问答骨架供按问题检索；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.turns (
