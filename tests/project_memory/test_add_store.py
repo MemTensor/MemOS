@@ -76,15 +76,15 @@ def test_reads_follow_the_space_across_projects(add_store):
     assert add_store.read_space("space-a")["project_id"] == "project-a"
     assert add_store.read_space("space-b")["project_id"] == "project-b"
     assert add_store.read_space("missing") is None
-    assert [topic["id"] for topic in add_store.read_topics("space-a", ["development"])] == [
-        "space-a-topic"
-    ]
+    assert [topic["id"] for topic in add_store.read_topics("space-a")] == ["space-a-topic"]
     assert add_store.read_topics("space-a", topic_ids=[]) == []
     assert [topic["id"] for topic in add_store.read_topics("space-b")] == ["space-b-topic"]
 
 
 @pytest.mark.parametrize("moved", [False, True], ids=["committed", "moved"])
-def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(add_store, moved):
+def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
+    add_store, project_db, moved
+):
     with add_store.transaction() as cursor:
         cursor.execute(
             "INSERT INTO spaces (id, project_id, space_name) VALUES ('space-a', 'project-a', 'A')"
@@ -99,7 +99,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
                       ('older-topic', 'space-a', 'dev', 'Database logging', '', '', now(), now())"""
         )
 
-    acceptance = AddAcceptance(add_store, AcceptanceSettings(max_turns=1))
+    acceptance = AddAcceptance(add_store, AcceptanceSettings(max_turns=1), db=project_db)
 
     def accept(task_id):
         (eid,) = acceptance.accept(
@@ -125,7 +125,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
             if staged:
                 result["staged"] = {"status": staged, "at": "2026-11-19T00:00:00+00:00"}
             cursor.execute(
-                """UPDATE add_jobs SET stage = 'done', outcome = %s, topic_ids = %s,
+                """UPDATE add_jobs SET stage = 5, outcome = %s, topic_ids = %s,
                           organize_result = organize_result || %s WHERE episode_id = %s""",
                 (outcome, topic_ids, json_value(result), episode_id),
             )

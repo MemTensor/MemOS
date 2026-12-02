@@ -127,11 +127,10 @@ def test_judge_outage_falls_back_to_one_episode_that_keeps_the_previous_topic():
 # ── closure rules, all owned by M02 ───────────────────────────────────────
 
 
-def test_before_turn_reasons_in_order():
+def test_before_turn_closes_only_on_a_gap():
+    """A work switch is S1's (it splits the closed Episode); domains play no part in Add."""
     rules = CloseRules()
     assert rules.before_turn(contiguous=False) == "interleaved"
-    assert rules.before_turn(domains_changed=True) == "domain_change"
-    assert rules.before_turn(switched=True) == "work_switch"
     assert rules.before_turn() is None
 
 
