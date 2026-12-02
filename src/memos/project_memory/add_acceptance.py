@@ -372,9 +372,9 @@ class AddAcceptance:
                 cursor.execute(
                     """INSERT INTO messages (
                         project_id, conversation_key, message_id, message_seq, role, agent_id,
-                        content, tool_calls, tool_call_id, chat_time, accept_time, task_id,
-                        content_sha256
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        content, tool_calls, tool_call_id, attachments, chat_time, accept_time,
+                        task_id, content_sha256
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         ctx.project_id,
                         ctx.conversation_key,
@@ -385,6 +385,7 @@ class AddAcceptance:
                         message["content"],
                         json_value(message["tool_calls"]),
                         message["tool_call_id"],
+                        json_value(message["attachments"]),
                         message["chat_time"],
                         ctx.now,
                         ctx.task_id,

@@ -2,7 +2,11 @@ from datetime import datetime, timezone
 
 import pytest
 
-from memos.project_memory.add_ingestion import AddRequestError, normalize_turns
+from memos.project_memory.add_ingestion import (
+    AddRequestError,
+    message_fingerprint,
+    normalize_turns,
+)
 
 
 def _normalize(messages):
@@ -179,3 +183,58 @@ def test_request_messages_are_ordered_by_chat_time_then_input_position():
     # The call-only assistant message folds into the tool result that answers it.
     assert [m["message_id"] for m in turn] == ["u", "r", "a"]
     assert turn[1]["tool_calls"] == [call]
+
+
+def _parts(*parts, role="user"):
+    (turn,) = _normalize([{"role": role, "message_id": "m", "content": list(parts)}])
+    return turn[0]
+
+
+def test_image_and_file_parts_are_registered_as_attachments_not_content():
+    pixel = "data:image/png;base64,iVBORw0KGgo="
+    message = _parts(
+        {"type": "text", "text": "See the screenshot"},
+        {"type": "image_url", "image_url": {"url": "https://cdn.example/a.png"}},
+        {"type": "image_url", "image_url": {"url": pixel, "detail": "low"}},
+        {"type": "image_url", "image_url": {"url": "images/local.jpg"}},
+        {"type": "file", "file": {"file_data": "# Design\nUse the queue.", "filename": "d.md"}},
+        {"type": "file", "file": {"file_data": "https://files.example/spec.pdf"}},
+        {"type": "file", "file": {"file_id": "file-123", "filename": "upload.pdf"}},
+        {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+        {"type": "text", "text": "and the spec"},
+    )
+    assert message["content"] == "See the screenshot\nand the spec"
+    got = [
+        (a["part_index"], a["type"], a["status"], a.get("url"), a.get("text"))
+        for a in message["attachments"]
+    ]
+    assert got == [
+        (1, "image", "pending", "https://cdn.example/a.png", None),
+        (2, "image", "pending", pixel, None),
+        (3, "image", "unsupported", "images/local.jpg", None),
+        (4, "file", "done", None, "# Design\nUse the queue."),
+        (5, "file", "pending", "https://files.example/spec.pdf", None),
+        (6, "file", "unsupported", None, None),
+        (7, "file", "unsupported", None, None),
+    ]
+    file_done, upload = message["attachments"][3], message["attachments"][5]
+    assert (file_done["inline_text"], file_done["filename"]) == ("# Design\nUse the queue.", "d.md")
+    assert (upload["file_id"], upload["filename"]) == ("file-123", "upload.pdf")
+    assert message["attachments"][6]["error"] == "input_audio is not supported"
+
+
+def test_a_message_of_attachments_only_is_valid_and_hashes_its_references():
+    image = {"type": "image_url", "image_url": {"url": "https://cdn.example/a.png"}}
+    message = _parts(image)
+    assert (message["content"], message["attachments"][0]["status"]) == ("", "pending")
+    # A single part as content is one attachment too.
+    (turn,) = _normalize([{"role": "user", "message_id": "m", "content": image}])
+    assert turn[0]["content_sha256"] == message["content_sha256"]
+    other = _parts({"type": "image_url", "image_url": {"url": "https://cdn.example/b.png"}})
+    assert other["content_sha256"] != message["content_sha256"]
+    # Parse results written back later do not change the fingerprint.
+    parsed = {**message, "attachments": [{**message["attachments"][0], "status": "done",
+                                          "text": "A chart", "attempt": 1}]}  # fmt: skip
+    assert message_fingerprint(parsed) == message["content_sha256"]
+    text_only = _parts({"type": "text", "text": "hi"})
+    assert message_fingerprint({**text_only, "attachments": []}) == text_only["content_sha256"]
