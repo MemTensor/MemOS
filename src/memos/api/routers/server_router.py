@@ -241,13 +241,6 @@ def scheduler_status(
     task_id: str | None = Query(
         None, description="Task ID; required without user_id, optional with it"
     ),
-    project_id: str | None = Query(
-        None,
-        description=(
-            "Project of the project-memory task: when given, the task must belong to it; "
-            "otherwise it is not found in project memory"
-        ),
-    ),
 ):
     """Get scheduler running status."""
     from fastapi.responses import JSONResponse
@@ -265,12 +258,8 @@ def scheduler_status(
 
     if not task_id and not user_id:
         raise HTTPException(422, "user_id or task_id is required")
-    # Project memory first: looked up by task_id; project_id, when given, must own every Episode.
-    project_task = (
-        project_view.task_status(task_id=task_id, project_id=project_id or None)
-        if task_id
-        else None
-    )
+    # Project memory first: looked up by task_id; its project is checked by the gateway.
+    project_task = project_view.task_status(task_id=task_id) if task_id else None
     if not user_id:
         # Project memory only: an unknown task is a 404.
         if project_task is None:

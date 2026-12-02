@@ -28,9 +28,7 @@ Use this endpoint to track the current execution stage of a specific asynchronou
 | :--- | :--- | :--- | :--- |
 | `user_id` | `str` | No | Unique identifier of the user, used for personal-memory tasks. Without it only the project-memory task is read. |
 | `task_id` | `str` | No | If provided, only this task is queried. Required without `user_id`. |
-| `project_id` | `str` | No | Project of the project-memory task: when given, every Episode of the task must belong to it, otherwise project memory does not know the task; when omitted, the project is not checked. |
-
-> With `task_id` the project-memory task is read first (looked up by `task_id`, no owner check):
+> With `task_id` the project-memory task is read first (looked up by `task_id`; its project is checked by the gateway):
 > * Found, with `user_id`: the personal-memory status of the same task is merged in. The task is `in_progress` while either part is `waiting` / `in_progress`, otherwise `failed` if either part is `failed` / `cancelled`, otherwise `completed`; the result carries `memory_views.project`. Without a personal part only the project part is returned.
 > * Found, without `user_id`: only the project part.
 > * Not found: with `user_id` personal memory is queried as before; without it, 404.

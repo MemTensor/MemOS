@@ -173,15 +173,12 @@ class ProjectMemoryService:
 
     # ═════════════════════════════════ 任务状态 ════════════════════════════════
 
-    def task_status(self, task_id: str, project_id: str | None = None) -> dict[str, Any] | None:
+    def task_status(self, task_id: str) -> dict[str, Any] | None:
         """get/status: the project-memory status of a Task; None when it is unknown.
 
-        With project_id every Episode holding the Task's messages must belong to that project,
-        otherwise the Task is unknown here. Without it the project is not checked."""
+        The task is looked up by task_id only; the gateway checks which project it belongs to."""
         jobs = self.project_db.get_task_jobs(task_id)
-        if not jobs or (
-            project_id is not None and any(job.project_id != project_id for job in jobs)
-        ):
+        if not jobs:
             return None
         status = min((_job_status(job) for job in jobs), key=_STATUS_PRIORITY.index)
         memory_ids = sorted({topic for job in jobs for topic in job.topic_ids or []})

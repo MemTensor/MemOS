@@ -588,9 +588,8 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
     # The project part is not filtered by user: another user sees it merged with their own.
     assert status("task-1", user_id="other")["data"][0]["memory_views"]["project"] == project
 
-    # Unknown to project memory, or another project's: the core answers alone, as before.
+    # Unknown to project memory: the core answers alone, as before.
     assert status("missing")["message"] == "core"
-    assert status("task-1", project_id="project-b")["message"] == "core"
     assert "prefer_running" not in seen[-1]
     # Without task_id: the user's personal tasks.
     assert status()["message"] == "core"
@@ -599,7 +598,7 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
 
 def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypatch):
     """No user_id: the project-memory task, found by task_id alone (no owner check, no
-    metrics, nothing personal). project_id, when given, must own every Episode of the task."""
+    metrics, nothing personal). An unknown task is a 404; no task_id is a 422."""
     import memos.api.routers.server_router as server_router
 
     def no_core(**_kw):
@@ -614,7 +613,7 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
 
     space_id = create(http)["space_id"]
     open_task(http, space_id, task_id="pm_task-1", project_id="project-a", user_id="member")
-    for params in ({}, {"project_id": "project-a"}, {"project_id": ""}, {"user_id": ""}):
+    for params in ({}, {"user_id": ""}):
         response = status(task_id="pm_task-1", **params)
         assert response.status_code == 200, (params, response.text)
         (task,) = response.json()["data"]
@@ -626,29 +625,17 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
             "project": {"memory_ids": [], "open_episode_messages": 1},  # no metrics
         }
 
-    # Another project or an unknown task: 404. No task_id: 422.
-    assert status(task_id="pm_task-1", project_id="project-c").status_code == 404
+    # An unknown task: 404. No task_id: 422.
     assert status(task_id="missing").status_code == 404
-    assert status(task_id="missing", project_id="project-a").status_code == 404
-    assert status(project_id="project-a").status_code == 422
     assert status().status_code == 422
-
-    # With project_id every Episode of the task must belong to it; without, it is not checked.
-    open_task(http, space_id, task_id="pm_task-2", project_id="project-b", conversation="chat-b")
-    open_task(http, space_id, task_id="pm_task-2", project_id="project-a", conversation="chat-a2")
-    assert status(task_id="pm_task-2", project_id="project-a").status_code == 404
-    assert status(task_id="pm_task-2", project_id="project-b").status_code == 404
-    assert status(task_id="pm_task-2").status_code == 200
 
 
 def test_scheduler_status_aggregates_the_task_episodes(http):
     """A Task spread over Episodes: any Episode still running makes the Task run; otherwise a
     failed one makes it fail and its error is returned; memory_ids are unioned."""
 
-    def status(task_id, project_id="project-a"):
-        response = http.client.get(
-            "/product/scheduler/status", params={"task_id": task_id, "project_id": project_id}
-        )
+    def status(task_id):
+        response = http.client.get("/product/scheduler/status", params={"task_id": task_id})
         assert response.status_code == 200, response.text
         return response.json()["data"][0]
 

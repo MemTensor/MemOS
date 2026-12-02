@@ -249,24 +249,6 @@
               "title": "Task Id"
             },
             "description": "Task ID; required without user_id, optional with it"
-          },
-          {
-            "name": "project_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Project of the project-memory task: when given, the task must belong to it; otherwise it is not found in project memory",
-              "title": "Project Id"
-            },
-            "description": "Project of the project-memory task: when given, the task must belong to it; otherwise it is not found in project memory"
           }
         ],
         "responses": {

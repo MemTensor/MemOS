@@ -69,10 +69,10 @@ def add_store_on(config: dict):
     return PostgresAddStore(config, pool=pool)
 
 
-def task_status(add_store, project_db, task_id, project_id=None):
-    """一个任务的状态，和服务的读法一样：按项目读 project_dbs 里的 jobs。"""
+def task_status(add_store, project_db, task_id):
+    """一个任务的状态，和服务的读法一样：按 task_id 读 project_dbs 里的 jobs。"""
     from memos.project_memory.add_view import RelationalProjectView
     from memos.project_memory.service import ProjectMemoryService
 
     service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
-    return service.task_status(task_id, project_id)
+    return service.task_status(task_id)

@@ -204,7 +204,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             raise ProjectHTTPError(503, "Project memory Add is not enabled", "STORE_UNAVAILABLE")
         return self._runtime
 
-    def _task_status(self, task_id: str, project_id: str | None = None) -> dict[str, Any] | None:
+    def _task_status(self, task_id: str) -> dict[str, Any] | None:
         from memos.api.handlers.project_view import ProjectHTTPError
 
         try:
@@ -214,7 +214,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             raise ProjectHTTPError(
                 503, "Project memory temporarily unavailable", "STORE_UNAVAILABLE"
             ) from exc
-        return service.task_status(task_id, project_id)
+        return service.task_status(task_id)
 
     def _run_stage(self, space_id: str, batch: list, **kwargs: Any) -> None:
         self._require_runtime().handle(batch)
