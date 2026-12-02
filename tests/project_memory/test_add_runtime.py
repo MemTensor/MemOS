@@ -10,7 +10,52 @@ import pytest
 from memos.project_memory.add_dispatch import label_for
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import Answer, ModelError
-from tests.project_memory.helpers import add_store_on
+from tests.project_memory.helpers import add_store_on, task_status
+
+
+@pytest.fixture
+def add_store(store):
+    return store
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [
+        ({"status": "in_progress", "memory_views": {"project": {}}}, ("running", None)),
+        (
+            {"status": "failed", "memory_views": {"project": {"error": {"code": "X"}}}},
+            ("failed", {"code": "X"}),
+        ),
+        (None, ("completed", None)),
+    ],
+    ids=["running", "failed", "unknown"],
+)
+def test_sync_replay_answers_with_the_original_task_status(existing, expected):
+    """A synchronous replay of an accepted Add reports the original Task's status, read through
+    the status callback the plugin injects."""
+    from memos.project_memory.add_acceptance import AcceptedAdd
+
+    asked = []
+
+    def status(task_id):
+        asked.append(task_id)
+        return existing
+
+    runtime = EpisodeAddRuntime(
+        Mock(), Mock(), Mock(), Mock(), RuntimeSettings(), task_status=status
+    )
+    runtime.acceptance = Mock(accept=Mock(return_value=AcceptedAdd("task-a", [], duplicate=True)))
+    result = runtime.accept(SimpleNamespace(user_id="member", async_mode="sync"))
+    assert (result["status"], result.get("error")) == expected
+    assert result["success"] is (expected[0] != "failed")
+    assert asked == ["task-a"]
+
+    # Without a callback the replay is reported as completed.
+    runtime = EpisodeAddRuntime(Mock(), Mock(), Mock(), Mock(), RuntimeSettings())
+    runtime.acceptance = Mock(accept=Mock(return_value=AcceptedAdd("task-a", [], duplicate=True)))
+    assert runtime.accept(SimpleNamespace(user_id="member", async_mode="sync"))["status"] == (
+        "completed"
+    )
 
 
 @pytest.fixture
@@ -34,7 +79,7 @@ def store():
     db.pool.closeall()
 
 
-def test_raw_messages_are_durable_if_queue_submission_fails(store):
+def test_raw_messages_are_durable_if_queue_submission_fails(store, project_db):
     queue = Mock(side_effect=ConnectionError("unavailable"))
     runtime = EpisodeAddRuntime(store, Mock(), queue, Mock(), RuntimeSettings())
     request = SimpleNamespace(
@@ -47,14 +92,14 @@ def test_raw_messages_are_durable_if_queue_submission_fails(store):
     accepted = runtime.accept(request)
 
     assert accepted["status"] == "running"
-    assert runtime.status(accepted["task_id"], "other") is None
-    assert runtime.status(accepted["task_id"], "member")["status"] == "in_progress"
+    assert task_status(store, project_db, "unknown-task") is None
+    assert task_status(store, project_db, accepted["task_id"])["status"] == "in_progress"
     due = runtime.dispatch.due(runtime.now(), stale_seconds=60)
     assert len(due) == 1 and label_for(due[0]) == "project_add_process"
     assert store.load_episode(due[0]["id"])["messages"][0]["content"] == "We use the new API."
 
 
-def test_recover_merge_handoff_and_lost_commit_reply(store, monkeypatch):
+def test_recover_merge_handoff_and_lost_commit_reply(store, project_db, monkeypatch):
     from redis import Redis
 
     from memos.project_memory import add_runtime
@@ -130,7 +175,7 @@ def test_recover_merge_handoff_and_lost_commit_reply(store, monkeypatch):
         "project_add_space",
         "project_add_merge",
     ]
-    assert runtime.status(task["task_id"], "member")["status"] == "in_progress"
+    assert task_status(store, project_db, task["task_id"])["status"] == "in_progress"
 
     # A different worker can publish and apply the same durable prepared ChangeSet.
     worker = EpisodeAddRuntime(store, hub, submit, client)
@@ -138,7 +183,7 @@ def test_recover_merge_handoff_and_lost_commit_reply(store, monkeypatch):
     assert len(work) == 1
     worker.handle(work + seen)
     assert not lost
-    status = worker.status(task["task_id"], "member")
+    status = task_status(store, project_db, task["task_id"])
     assert status["status"] == "completed"
     topics = store.read_topics("test")
     assert len(topics) == 1
@@ -146,7 +191,7 @@ def test_recover_merge_handoff_and_lost_commit_reply(store, monkeypatch):
     assert len(topics[0]["decisions"]) == 1
 
 
-def test_formation_reuses_committed_topic_for_another_staged_domain(store, monkeypatch):
+def test_formation_reuses_committed_topic_for_another_staged_domain(store, project_db, monkeypatch):
     from redis import Redis
 
     redis_url = os.getenv("REDIS_TEST_URL")
@@ -239,7 +284,7 @@ def test_formation_reuses_committed_topic_for_another_staged_domain(store, monke
         )
         while work:
             worker.handle([work.pop(0)])
-        assert worker.status(task["task_id"], user)["status"] == "completed"
+        assert task_status(store, project_db, task["task_id"])["status"] == "completed"
 
     with client:
         add(seed, "owner", "reliability", original)
@@ -530,7 +575,7 @@ def _close_and_publish(runtime):
     return closed
 
 
-def test_boundary_split_creates_sibling_episodes_before_extraction(store):
+def test_boundary_split_creates_sibling_episodes_before_extraction(store, project_db):
     calls = []
 
     def judge(scope, state, questions):
@@ -567,7 +612,7 @@ def test_boundary_split_creates_sibling_episodes_before_extraction(store):
     assert sibling["close_reason"] == "split"
     assert sibling["accept_time"] == first["accept_time"]
     assert {first["outcome"], sibling["outcome"]} == {"skipped"}
-    assert runtime.status(task, "member")["status"] == "completed"
+    assert task_status(store, project_db, task)["status"] == "completed"
 
 
 def test_boundary_model_outage_falls_back_after_the_retries(store):
