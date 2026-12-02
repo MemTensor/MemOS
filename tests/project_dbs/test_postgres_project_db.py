@@ -103,6 +103,7 @@ def test_init_creates_tables_and_is_idempotent(pg_db):
             "add_jobs",
             "domains",
             "episodes",
+            "message_chunks",
             "messages",
             "project_entries",
             "spaces",
