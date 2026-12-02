@@ -296,6 +296,30 @@ class MessageAttachment(BaseModel):  # one messages.attachments item: an image o
     update_time: AwareDatetime | None = None
 
 
+class SourceRef(BaseModel):  # a source position: a code-point half-open range of a message field
+    message_id: str
+    source_path: str  # /content, /tool_calls/<i>/function/arguments or /attachments/<i>/text
+    start: int
+    end: int
+
+
+class MessageChunk(BaseModel):  # one message_chunks row: a chunk of source text
+    id: str
+    project_id: str
+    conversation_key: str
+    chunk_seq: int = 0  # order within the conversation, from 1, assigned by insert_chunks
+    chunk_kind: Literal["dialog", "tool", "code", "attachment"]
+    prefix: str = ""  # template prefix: time, role, tool name or path, heading path
+    message_seq_start: int  # closed range of the source messages
+    message_seq_end: int
+    source_refs: list[SourceRef]
+    content: str  # the source slices in source_refs order
+    token_count: int
+    embed_status: Literal["pending", "done", "failed", "skipped"] = "pending"  # skipped: no vector
+    embed_attempt: int = 0
+    embedding: list[float] | None = Field(default=None, exclude=True)
+
+
 class Message(BaseModel):  # one messages row: a raw message shared by all spaces
     project_id: str
     conversation_key: str  # the conversation id, or task:{task_id} without one
@@ -427,6 +451,13 @@ class EvidenceTurn(BaseModel):  # a Turn as retrieval reads it, through one Epis
 
 class TurnHit(EvidenceTurn):  # candidate from search_turns_by_embedding
     score: float  # raw 1 - cosine distance (no threshold)
+
+
+class ChunkHit(BaseModel):  # candidate from search_chunks_by_*: a chunk read through one Episode
+    chunk: MessageChunk
+    space_id: str
+    episode_id: str
+    score: float  # raw: ts_rank_cd, or 1 - cosine distance (no threshold)
 
 
 class ConversationMessage(BaseModel):  # one message of list_conversation_messages
