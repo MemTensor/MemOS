@@ -1,21 +1,79 @@
-"""S2 extract: to be ported from the old runtime in the following commit."""
+"""S2 extract: Drafts, the trajectory summary and its vector of a segmented Episode.
+
+`extract_episode` reads the Episode's messages (and the previous Episode's, for drafts the
+member adopted from an earlier Agent proposal) and returns verified Drafts, the summary, the
+resource anchors and notes on dropped drafts. S2 is not gated on the previous Episode: its
+summary is passed to the model when it is already extracted.
+
+A summary-vector failure is retried by the stage; on the last try the summary is kept without
+a vector and EVIDENCE_EMBEDDING_UNAVAILABLE is noted.
+"""
 
 from __future__ import annotations
 
-from memos.project_dbs.item import AddJob, AddStage
+from typing import Any
 
-from .common import AddResult, AddStep
+from memos.project_dbs.item import AddJob, AddOutcome, AddStage, JsonPart
+from memos.project_memory.add_commit import EpisodeFenceError
+from memos.project_memory.add_extraction import extract_episode, jsonable
+from memos.project_memory.add_index import summary_vector
+from memos.project_memory.add_layout import vector_values
+from memos.project_memory.judge import ModelError
+
+from .common import AddResult, AddStep, last_attempt, organize_result, set_organize_result
 
 
 class ExtractStep(AddStep):
-    """Extract Drafts, the trajectory summary and the Turn vectors of the Episode.
+    """Extract the Drafts and the trajectory summary of the Episode.
 
-    run: put the Drafts on job.drafts; the target is ORGANIZE_TOPICS (stage 3).
-    save: db.update_episode(tx, ...) for the summary and its vector, and
-    db.upsert_turns(tx, ...) for the Turns.
+    work: the Drafts go to job.drafts and the extraction notes to organize_result; the target
+    is ORGANIZE_TOPICS (stage 3), or DONE with outcome skipped when nothing was drafted.
+    write: update_episode with the summary and its vector.
     """
 
     stage = AddStage.EXTRACT
 
     def work(self, job: AddJob) -> AddResult:
-        raise NotImplementedError
+        episode = self.store.load_episode(job.episode_id)
+        if episode is None:
+            raise EpisodeFenceError("The Episode no longer exists")
+        previous = episode.get("previous") or {}
+        result = extract_episode(
+            self.ctx.hub,
+            episode,
+            episode["messages"],
+            previous.get("messages"),
+            input_budget=self.ctx.input_budget,
+        )
+        data = organize_result(job)
+        warnings = list(data.get("warnings") or [])
+        summary = result["episode_summary"] or None
+        try:
+            vector = summary_vector(self.ctx.embedder, summary, self.ctx.dim)
+        except ModelError:
+            if not last_attempt(job):
+                raise
+            # On the last try the Episode keeps its summary without a vector.
+            warnings.append("EVIDENCE_EMBEDDING_UNAVAILABLE")
+            vector = None
+        notes = result.get("draft_notes") or []
+        data["extraction"] = {
+            "at": self.ctx.clock().isoformat(),
+            "status": result["extract_status"],
+            "anchors": result["anchors"],
+            "anchor_keys": result["anchor_keys"],
+            # Dropped or rewritten drafts and why, so a review can see what extraction lost.
+            "draft_notes": notes,
+        }
+        data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
+        set_organize_result(job, jsonable(data))
+        job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
+        target = AddStage.ORGANIZE_TOPICS
+        if not job.drafts:
+            target, job.outcome = AddStage.DONE, AddOutcome.SKIPPED
+        return AddResult(target=target, data={"summary": summary, "embedding": vector})
+
+    def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
+        self.db.update_episode(
+            tx, job.episode_id, result.data["summary"], vector_values(result.data["embedding"])
+        )
