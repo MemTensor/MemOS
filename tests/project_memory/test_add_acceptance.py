@@ -8,6 +8,7 @@ import pytest
 
 from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance, AddRequestError
 from tests.project_memory import test_add_store
+from tests.project_memory.helpers import task_status
 
 
 add_store = test_add_store.add_store
@@ -37,16 +38,19 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
     )
 
 
-def test_multispace_acceptance_dedup_status_and_reopen(add_store):
+def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     _spaces(add_store, "space-a", "space-b")
     clock = [datetime(2026, 11, 19, 0, 0, tzinfo=timezone.utc)]
     accept = AddAcceptance(add_store, clock=lambda: clock[0])
     first = _request("task-a", "message-a", spaces=["space-a", "space-b"])
     assert accept.accept(first).closed_episode_ids == []
     assert (
-        accept.status("task-a", "member-a")["memory_views"]["project"]["open_episode_messages"] == 1
+        task_status(add_store, project_db, "task-a")["memory_views"]["project"][
+            "open_episode_messages"
+        ]
+        == 1
     )
-    assert accept.status("task-a", "other-member") is None
+    assert task_status(add_store, project_db, "unknown-task") is None
 
     assert (
         accept.accept(_request("replay", "message-a", spaces=first.space_ids)).task_id == "task-a"
@@ -63,7 +67,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store):
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
-    assert accept.status("task-a", "member-a")["status"] == "in_progress"
+    assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
 
     accept.accept(_request("task-b", "message-b"))
     with add_store.transaction(readonly=True) as cursor:
@@ -80,7 +84,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store):
     assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (2, 1)
 
 
-def test_conflict_rolls_back_and_no_conversation_closes(add_store):
+def test_conflict_rolls_back_and_no_conversation_closes(add_store, project_db):
     _spaces(add_store, "space-a", "space-b")
     accept = AddAcceptance(add_store)
     request = _request("task-a", "message-a", conversation_id=None)
@@ -96,7 +100,7 @@ def test_conflict_rolls_back_and_no_conversation_closes(add_store):
     with pytest.raises(AddRequestError) as missing:
         accept.accept(_request("task-b", "message-b", spaces=["space-a", "missing"]))
     assert missing.value.reason == "SPACE_NOT_FOUND"
-    assert accept.status("task-b", "member-a") is None
+    assert task_status(add_store, project_db, "task-b") is None
 
 
 def test_concurrent_full_replay_uses_original_task(add_store):

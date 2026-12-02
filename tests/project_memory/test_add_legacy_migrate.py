@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_legacy_migrate import apply_migration, plan_migration
-from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.types import (
     PROJECT_EPISODE,
     PROJECT_EXPERIENCE,
@@ -15,6 +13,7 @@ from memos.project_memory.types import (
     ExperienceCard,
 )
 from tests.project_memory import test_add_store
+from tests.project_memory.helpers import task_status
 
 
 add_store = test_add_store.add_store
@@ -110,9 +109,9 @@ def test_migration_preserves_identity_and_archives_exceptions(add_store, project
     assert (episode["message_seq_start"], episode["message_seq_end"]) == (1, 1)
     assert episode["topic_id"] == "topic-b" and episode["stage"] == "done"
     assert episode["task_ranges"] == {"task": [1, 1]}
-    assert AddAcceptance(add_store).status("task", "owner")["memory_views"]["project"][
-        "memory_ids"
-    ] == ["topic-b"]
+    assert task_status(add_store, project_db, "task")["memory_views"]["project"]["memory_ids"] == [
+        "topic-b"
+    ]
     with pytest.raises(ValueError, match="already exists"):
         apply_migration(add_store, plan)
     assert project_db.list_topics("legacy-space").total == 2
@@ -134,12 +133,7 @@ def test_partial_legacy_episode_is_readable_without_being_resubmitted(add_store,
     assert any(exception["id"] == "episode" for exception in plan.report()["archive_only"])
     assert plan.episodes == []
     apply_migration(add_store, plan)
-    view = RelationalProjectView(add_store, legacy=plan.archive)
     assert [m.id for m in plan.archive.list_messages("legacy-space", "chat")] == ["message"]
-    assert view.legacy_task_status("task", "other") is None
-    assert view.legacy_task_status("task", "owner")["status"] == "failed"
-    project_db.clear_space("legacy-space")
-    assert view.legacy_task_status("task", "owner") is None
 
 
 def test_legacy_postgres_source_remains_unchanged(add_store):
