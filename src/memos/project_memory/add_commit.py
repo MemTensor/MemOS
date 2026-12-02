@@ -31,7 +31,14 @@ from .add_layout import aware_time, current_schema, load_topics, mark_topics, ve
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
 from .add_merge import VersionConflictError
-from .add_store import KEEP_PERSISTENT, PERSISTENT_KEYS, json_value, load_episode, read_space
+from .add_store import (
+    KEEP_PERSISTENT,
+    PERSISTENT_KEYS,
+    default_domain,
+    json_value,
+    load_episode,
+    read_space,
+)
 from .add_store import record_event as add_event
 from .types import time_key
 
@@ -132,21 +139,16 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                 )
 
 
-def _domain_ids(cursor: Any, space: str) -> dict[str, str]:
-    cursor.execute("SELECT domain, id FROM domains WHERE space_id = %s", (space,))
-    return {row["domain"]: row["id"] for row in cursor.fetchall()}
-
-
-def _check_scope(edit: dict, space: str, domains: dict[str, str], scoped: dict[str, dict]) -> None:
-    topic = edit["topic"]
-    domain = topic.get("domain")
-    if topic["space_id"] != space or not edit["episode_ids"]:
+def _check_scope(edit: dict, space: str) -> None:
+    """A Topic edit stays in the Episodes' Space; Add does not scope Topics by domain."""
+    if edit["topic"]["space_id"] != space or not edit["episode_ids"]:
         raise EpisodeFenceError("ChangeSet Topic is outside the Episode Space")
-    if not domain or any(domain not in scoped[eid]["domains"] for eid in edit["episode_ids"]):
-        raise EpisodeFenceError("ChangeSet Topic is outside an Episode's domain scope")
-    domain_id = domains.get(domain)
-    if domain_id is None or topic.get("domain_id", domain_id) != domain_id:
-        raise VersionConflictError("Prepared Topic Domain is no longer available")
+
+
+def new_topic(cursor: Any, space: str, topic: dict) -> dict:
+    """A proposed new Topic filed under the Space's default domain (topics.domain_id is
+    required, but Add does not classify by domain)."""
+    return {**topic, "domain": default_domain(cursor, space)}
 
 
 def _write_topics(
@@ -154,10 +156,9 @@ def _write_topics(
 ) -> tuple[dict[str, str], list[str]]:
     """Write the changeset's Topics; returns placeholder -> stored id and the created ids."""
     space = changeset["space_id"]
-    domains = _domain_ids(cursor, space)
     edits = sorted(changeset["topics"], key=lambda value: value["topic"]["id"])
     for edit in edits:
-        _check_scope(edit, space, domains, scoped)
+        _check_scope(edit, space)
     updates = [edit for edit in edits if edit["expected_version"] is not None]
     committed = {}
     if updates:
@@ -179,7 +180,7 @@ def _write_topics(
         accept_time=aware_time(accept_time),
         creates=[
             build_create(
-                edit["topic"],
+                new_topic(cursor, space, edit["topic"]),
                 vectors=edit.get("item_embeddings"),
                 embedding=edit.get("embedding"),
             )
@@ -324,36 +325,27 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
     if not plan or plan["attachment"] != changes["attachment"]:
         raise VersionConflictError("Entry work does not own these Stage 3 assignments")
     targets = {
-        a["topic"]["id"]: (a["topic"]["domain_id"], sorted(ep["id"] for ep in a["episodes"]))
-        for a in plan["assignments"]
+        a["topic"]["id"]: sorted(ep["id"] for ep in a["episodes"]) for a in plan["assignments"]
     }
     edits = {edit["topic"]["id"]: edit for edit in changes["topics"]}
-    if targets != {
-        tid: (e["topic"].get("domain_id"), sorted(e["episode_ids"])) for tid, e in edits.items()
-    }:
+    if targets != {tid: sorted(e["episode_ids"]) for tid, e in edits.items()}:
         raise EpisodeFenceError("Entry work differs from the stored Topic assignments")
 
-    # Stage 3 authorized a Domain ID. Its display name can change before the entries commit.
     cursor.execute(
-        """SELECT t.id, t.domain_id, d.domain FROM topics t
-           JOIN domains d ON d.space_id=t.space_id AND d.id=t.domain_id
-           WHERE t.space_id=%s AND t.id=ANY(%s) ORDER BY t.id FOR UPDATE OF t""",
+        """SELECT t.id FROM topics t WHERE t.space_id=%s AND t.id=ANY(%s)
+           ORDER BY t.id FOR UPDATE OF t""",
         (changes["space_id"], list(targets)),
     )
-    domains = {row["id"]: row for row in cursor.fetchall()}
+    present = {row["id"] for row in cursor.fetchall()}
     scoped = {}
-    for tid, (domain_id, eids) in targets.items():
-        domain = domains.get(tid)
-        if domain is None or domain["domain_id"] != domain_id:
-            raise EpisodeFenceError("An attached Topic no longer belongs to its authorized Domain")
-        if domain["domain"] != edits[tid]["topic"]["domain"]:
-            raise VersionConflictError("An assigned Domain was renamed during Entry preparation")
+    for tid, eids in targets.items():
+        if tid not in present:
+            raise EpisodeFenceError("An attached Topic no longer exists in this Space")
         for eid in eids:
             ep = load_episode(cursor, eid, lock=True)
             if ep is None or ep["space_id"] != changes["space_id"] or ep["topic_id"] != tid:
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
-            # Only the current transaction uses the refreshed name. Keep historical jobs intact.
-            scoped[eid] = {**ep, "domains": [domain["domain"]]}
+            scoped[eid] = ep
     return scoped
 
 
@@ -406,7 +398,6 @@ def _write_staged_updates(
         target = ids.get(update.get("topic_id")) if update.get("topic_id") else None
         staged = {
             "status": update["status"],
-            "domain": episode.get("staged_domain"),
             "reason": update.get("reason") or episode.get("staged_reason"),
             "at": (episode.get("staged_at") or now).isoformat(),
             "attempts": update["attempts"],
@@ -434,7 +425,6 @@ def _finalize_episode(
     if stage and not linked:
         persist["staged"] = {
             "status": update.get("status", "active"),
-            "domain": stage.get("domain"),
             "reason": stage["reason"],
             "at": now.isoformat(),
             "attempts": update.get("attempts", 0),
