@@ -455,3 +455,19 @@ def test_relative_chat_time_is_rejected_before_anything_is_stored(add_store):
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT COUNT(*) AS n FROM messages")
         assert cursor.fetchone()["n"] == 0
+
+
+def test_attachments_are_stored_and_loaded_with_the_episode(add_store):
+    _spaces(add_store, "space-a")
+    request = _request("t1", "m1", conversation_id=None)
+    request.messages[0]["content"] = [
+        {"type": "image_url", "image_url": {"url": "https://cdn.example/chart.png"}},
+        {"type": "file", "file": {"file_data": "# Notes", "filename": "notes.md"}},
+    ]
+    (closed,) = AddAcceptance(add_store).accept(request).closed_episode_ids
+    (message,) = add_store.load_episode(closed)["messages"]
+    assert message["content"] == ""
+    assert [(a["type"], a["status"]) for a in message["attachments"]] == [
+        ("image", "pending"),
+        ("file", "done"),
+    ]
