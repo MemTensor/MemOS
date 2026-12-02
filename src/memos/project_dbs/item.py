@@ -281,23 +281,39 @@ class Page(BaseModel, Generic[T]):
 
 
 # ---------- Add: raw messages, Turns and Episodes (messages, turns, episodes tables) ----------
+class MessageAttachment(BaseModel):  # one messages.attachments item: an image or file part
+    part_index: int  # index of the part in the original content array
+    type: Literal["image", "file"]
+    url: str | None = None  # http(s) address or data:image base64 address
+    file_id: str | None = None
+    filename: str | None = None
+    inline_text: str | None = None  # the text of a file submitted inline (parsed by the gateway)
+    status: Literal["pending", "done", "failed", "unsupported"] = "pending"
+    text: str | None = None  # parsed text: the vision description of an image, a file's Markdown
+    locations: list[JsonPart] = Field(default_factory=list)  # page, section or region per part
+    attempt: int = 0
+    error: str | None = None
+    update_time: AwareDatetime | None = None
+
+
 class Message(BaseModel):  # one messages row: a raw message shared by all spaces
     project_id: str
     conversation_key: str  # the conversation id, or task:{task_id} without one
     message_id: str  # caller message id, generated on acceptance when missing
     message_seq: int  # order within the conversation, from 1, assigned on acceptance
     role: Literal["user", "assistant", "tool", "system"]
-    role_id: str | None = None  # speaking member; user messages default to the caller user_id
-    role_name: str | None = None
-    agent_id: str | None = None
-    content: str  # cleaned text, stored in full
+    role_id: str | None = None  # retired multi-member field; Add leaves it NULL
+    role_name: str | None = None  # retired multi-member field; Add leaves it NULL
+    agent_id: str | None = None  # the request's info.related_id
+    content: str  # text parts joined, stored in full; images and files are attachments
     tool_calls: list[JsonPart] | None = None
     tool_call_id: str | None = None
     experience_notes: list[JsonPart] | None = None
+    attachments: list[MessageAttachment] = Field(default_factory=list)  # image and file parts
     chat_time: AwareDatetime
     accept_time: AwareDatetime  # first acceptance time
     task_id: str  # task that first accepted it
-    content_sha256: str  # same id, different content -> MESSAGE_ID_CONFLICT
+    content_sha256: str  # source hash with attachment references, without their parse results
 
 
 class Turn(BaseModel):  # one turns row: a question-and-answer skeleton for retrieval
