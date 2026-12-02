@@ -64,10 +64,11 @@ class ProjectSearchFields(BaseModel):
     # the enterprise declaration takes precedence (MRO).
     include_memory_view: list[str] | None = Field(
         None,
-        description=(
-            "Memory views to search. Include 'project' to search project memory; "
-            "'project' is never included by default."
-        ),
+        description="Explicitly include project to search authorized project spaces.",
+    )
+    project_result_format: str = Field("topic", description="Group by topic, or return flat items.")
+    project_item_types: list[str] | None = Field(
+        None, description="Restrict results to topic, decision, experience, or timeline."
     )
     space_ids: str | list[str] | None = Field(
         None,
@@ -84,26 +85,10 @@ class ProjectSearchFields(BaseModel):
     memory_limit_number: int | None = Field(
         None,
         description=(
-            "Max topics returned (project memory). "
-            "Default 9; silently capped at 25. "
-            "Does not affect other memory view quotas."
+            "Maximum project topics, or components in item mode. "
+            "Defaults to 9, including when set to zero. Capped at 25."
         ),
     )
-    project_item_types: list[str] | None = Field(
-        None,
-        description=(
-            "Project memory components to return: topic / decision / experience / timeline. "
-            "Default all."
-        ),
-    )
-    project_result_format: str = Field(
-        "topic",
-        description=(
-            "'topic' (default): topic_detail_list; "
-            "'item': flat project_item_list, one entry per component."
-        ),
-    )
-
     # Internal flags computed from the view list by the before-validator (client input is
     # overwritten); hidden from the OpenAPI schema and excluded from serialization.
     project_view_flag: SkipJsonSchema[bool] = Field(default=False, exclude=True)
@@ -117,7 +102,7 @@ class ProjectSearchFields(BaseModel):
 
         Also fills readable_cube_ids from space_ids: the enterprise version's
         validator requires readable_cube_ids, but a project-only search is served
-        by the plugin and never touches those cubes.  A Space is a cube
+        by the project retrieval service and never touches those cubes.  A Space is a cube
         (user_name = space_id), so the value is semantically correct.
         """
         if not isinstance(data, dict):
@@ -129,7 +114,7 @@ class ProjectSearchFields(BaseModel):
         data = dict(data)
         data["project_view_flag"] = requested  # always recomputed from the views
         data["project_view_only_flag"] = only
-        if requested and not data.get("readable_cube_ids"):
+        if only and not data.get("readable_cube_ids"):
             spaces = data.get("space_ids")
             if isinstance(spaces, str):
                 spaces = [spaces]
@@ -197,30 +182,4 @@ class ProjectAddFields(BaseModel):
                 data["session_id"] = data["conversation_id"]
             elif data.get("session_id") and not data.get("conversation_id"):
                 data["conversation_id"] = data["session_id"]
-        return data
-
-
-class ProjectScopeFields(BaseModel):
-    """Fields added to GetMemoryRequest and DeleteMemoryRequest."""
-
-    space_id: str | None = Field(
-        None,
-        description=(
-            "Project memory: read or delete topics of this space. "
-            "Mutually exclusive with mem_cube_id when used for project topics."
-        ),
-    )
-
-    @model_validator(mode="before")
-    @classmethod
-    def _fill_cube_id_from_space(cls, data: Any) -> Any:
-        """GetMemoryRequest declares mem_cube_id as required.  When a project
-        request addresses a space instead, fill mem_cube_id from space_id so the
-        required-field check passes; the route branches to project memory before
-        mem_cube_id is used."""
-        if not isinstance(data, dict):
-            return data
-        if data.get("space_id") and not data.get("mem_cube_id"):
-            data = dict(data)
-            data["mem_cube_id"] = data["space_id"]
         return data

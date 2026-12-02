@@ -22,7 +22,6 @@ from .add_commit import (
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
-from .add_publish import publish_topics, sync_space
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
 from .types import time_key
 
@@ -268,7 +267,4 @@ def attach_plan(
                WHERE episode_id = %s""",
             (json_value({field: out}), owner),
         )
-        if created and store.retrieval_index:
-            sync_space(cur, scope["project_id"], space)
-            publish_topics(cur, scope["project_id"], space, created, now)
     return out

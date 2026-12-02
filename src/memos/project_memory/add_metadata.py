@@ -16,7 +16,6 @@ from .add_index import _vectors
 from .add_layout import load_topics
 from .add_merge import topic_metadata
 from .add_metrics import allocate
-from .add_publish import publish_topics
 from .add_store import json_value, record_event
 
 
@@ -278,17 +277,9 @@ class MetadataWorker:
                     ),
                 )
                 applied = cur.rowcount == 1
-                if applied and self.store.retrieval_index:
-                    publish_topics(
-                        cur,
-                        space["project_id"],
-                        topic["space_id"],
-                        [topic["id"]],
-                        claim.accepted_at,
-                    )
             if not applied:
                 # Renamed or superseded while the model ran: leave its new work available.
-                # With no eligible source after a clear there is nothing left to publish.
+                # With no eligible source after a clear there is nothing left to write.
                 cur.execute(
                     """UPDATE topics SET extra=(extra - 'metadata_lease') || %s::jsonb
                        WHERE id=%s AND extra->'metadata_lease'->>'token'=%s
