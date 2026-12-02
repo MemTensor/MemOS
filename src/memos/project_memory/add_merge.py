@@ -20,6 +20,7 @@ from .add_entry_fields import (
 )
 from .add_evidence import anchor_keys
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
+from .config import enabled_entry_types
 from .judge import ModelError, fill
 from .types import (
     CARD_FIELDS,
@@ -41,6 +42,8 @@ from .types import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from .judge import ModelHub
     from .types import ConflictItem
 
@@ -191,7 +194,9 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
     return getattr((answers or {}).get("same"), "value", None) != "no"
 
 
-def _prepare_decision(hub: ModelHub, snapshot: dict, episode: dict, item: dict) -> None:
+def _prepare_decision(
+    hub: ModelHub, snapshot: dict, episode: dict, item: dict, *, timeline: bool = True
+) -> None:
     topic_id = snapshot["id"]
     draft = _decision_draft(item)
     candidates = {
@@ -260,7 +265,7 @@ def _prepare_decision(hub: ModelHub, snapshot: dict, episode: dict, item: dict) 
         history.reason = reason
     if memory.content != target.content:
         memory.reason = reason
-    if revised := _own_revision(target, memory, draft.user_id):
+    if timeline and (revised := _own_revision(target, memory, draft.user_id)):
         # A member changing their own position (current or conflicting) is progress too.
         record = {
             "id": stable_uuid(f"timeline:{topic_id}:{item['draft_id']}:rewrite"),
@@ -479,14 +484,23 @@ def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
     return list(out.values())
 
 
-def _apply_drafts(hub: ModelHub, topic: dict, episodes: list[dict]) -> list[dict]:
+def _apply_drafts(
+    hub: ModelHub, topic: dict, episodes: list[dict], enabled: frozenset[str]
+) -> list[dict]:
+    """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts."""
     ordered = sorted(
-        ((ep, draft) for ep in episodes for draft in ep["drafts"]),
+        (
+            (ep, draft)
+            for ep in episodes
+            for draft in ep["drafts"]
+            # A type switched off is not merged, so nothing of it is committed either.
+            if draft["kind"] in enabled
+        ),
         key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
     )
     for episode, draft in ordered:
         if draft["kind"] == "decision":
-            _prepare_decision(hub, topic, episode, draft)
+            _prepare_decision(hub, topic, episode, draft, timeline="timeline" in enabled)
         elif draft["kind"] == "experience":
             _prepare_experience(hub, topic, episode, draft)
         elif draft["kind"] == "timeline":
@@ -502,8 +516,10 @@ def _apply_drafts(hub: ModelHub, topic: dict, episodes: list[dict]) -> list[dict
     return [draft for _, draft in ordered]
 
 
-def prepare_merge(hub: ModelHub, plan: dict) -> dict:
-    """Reuse verified Drafts to prepare a detached ChangeSet."""
+def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | None = None) -> dict:
+    """Reuse verified Drafts to prepare a detached ChangeSet; drafts of entry types that are
+    not enabled (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given) are skipped."""
+    enabled = enabled_entry_types(entry_types)
     out = {
         key: deepcopy(plan[key])
         for key in ("episode_id", "space_id", "staging", "staged_updates", "formation", "warnings")
@@ -521,7 +537,7 @@ def prepare_merge(hub: ModelHub, plan: dict) -> dict:
             # In-flight plans from before independent attachment carry their prepared metadata.
             proposed.update(assignment.get("metadata") or {})
         episodes = assignment["episodes"]
-        drafts = _apply_drafts(hub, proposed, episodes)
+        drafts = _apply_drafts(hub, proposed, episodes, enabled)
         episode_ids = [ep["id"] for ep in episodes]
         for episode in episodes:
             # A source is the conversation, the members who spoke in the Episode and its agent.
@@ -640,17 +656,26 @@ def _within(lines: list[str], limit: int) -> list[str]:
     return kept
 
 
-def _metadata_text(topic: dict, limit: int) -> list[str]:
-    """Published facts for the metadata prompt, newest decisions first, within `limit` 字."""
+def _entries(topic: dict, kind: str, field: str, enabled: frozenset[str]) -> list[dict]:
+    return list(topic.get(field) or []) if kind in enabled else []
+
+
+def _metadata_text(topic: dict, limit: int, enabled: frozenset[str]) -> list[str]:
+    """Published facts of the enabled types for the metadata prompt, newest decisions first,
+    within `limit` 字."""
     decisions = sorted(
-        topic.get("decisions") or [], key=lambda row: time_key(row.get("time")), reverse=True
+        _entries(topic, "decision", "decisions", enabled),
+        key=lambda row: time_key(row.get("time")),
+        reverse=True,
     )
     experiences = [
         str((item.get("card") or {}).get("principle") or "")
-        for item in topic.get("experiences") or []
+        for item in _entries(topic, "experience", "experiences", enabled)
         if not experience_retired(item)
     ]
-    updates = sorted(topic.get("timeline") or [], key=lambda row: time_key(row.get("time")))
+    updates = sorted(
+        _entries(topic, "timeline", "timeline", enabled), key=lambda row: time_key(row.get("time"))
+    )
     return _within(
         [
             *(_decision_fact(item) for item in decisions),
@@ -661,18 +686,24 @@ def _metadata_text(topic: dict, limit: int) -> list[str]:
     )
 
 
-def _episode_facts(episodes: list[dict], limit: int) -> list[str]:
-    """What the attached Episodes bring: each summary, then its drafts, within `limit` 字."""
+def _episode_facts(episodes: list[dict], limit: int, enabled: frozenset[str]) -> list[str]:
+    """What the attached Episodes bring: each summary, then its drafts of the enabled types,
+    within `limit` 字."""
     lines = []
     for episode in episodes:
         lines.append(str(episode.get("episode_summary") or ""))
-        lines.extend(str(draft.get("content") or "") for draft in episode.get("drafts") or [])
+        lines.extend(
+            str(draft.get("content") or "")
+            for draft in episode.get("drafts") or []
+            if draft.get("kind") in enabled
+        )
     return _within(lines, limit)
 
 
-def _active_entries(topic: dict) -> int:
-    return len(topic.get("decisions") or []) + sum(
-        not experience_retired(item) for item in topic.get("experiences") or []
+def _active_entries(topic: dict, enabled: frozenset[str]) -> int:
+    return len(_entries(topic, "decision", "decisions", enabled)) + sum(
+        not experience_retired(item)
+        for item in _entries(topic, "experience", "experiences", enabled)
     )
 
 
@@ -690,29 +721,36 @@ def _well_formed(out: Any, facts: list[str], sources: list[str]) -> bool:
 
 
 def topic_metadata(
-    hub: ModelHub, topic: dict, episodes: list[dict], limits: LengthSettings = LIMITS
+    hub: ModelHub,
+    topic: dict,
+    episodes: list[dict],
+    limits: LengthSettings = LIMITS,
+    *,
+    entry_types: Iterable[str] | None = None,
 ) -> tuple[dict[str, str], str | None]:
     """Summary and description of `topic` once `episodes` are attached, before their drafts
     are merged; returns them with a METADATA_* warning when a fallback was used.
 
-    The input is the Topic as published plus the Episodes' summaries and drafts. A well-formed
+    The input is the Topic as published plus the Episodes' summaries and drafts, both limited
+    to the enabled entry types (PROJECT_MEMORY_ENTRY_TYPES). A well-formed
     answer that is too long is sent back once to be compressed; if it is still too long it is
     cut at a sentence end. Only when the model gives nothing usable is the text built from the
     facts.
     """
+    enabled = enabled_entry_types(entry_types)
     name = topic["topic_name"]
     deliverable = str(topic.get("deliverable") or "")
-    new = _episode_facts(episodes, limits.metadata_input // 2)
-    current = _metadata_text(topic, limits.metadata_input - sum(map(count_units, new)))
+    new = _episode_facts(episodes, limits.metadata_input // 2, enabled)
+    current = _metadata_text(topic, limits.metadata_input - sum(map(count_units, new)), enabled)
     facts = [*current, *new]
     drafted = sum(
-        draft.get("kind") in {"decision", "experience"}
+        draft.get("kind") in {"decision", "experience"} & enabled
         for episode in episodes
         for draft in episode.get("drafts") or []
     )
     room = {
         "summary": limits.topic_summary,
-        "description": limits.description(_active_entries(topic) + drafted),
+        "description": limits.description(_active_entries(topic, enabled) + drafted),
     }
     prompt = fill(
         _METADATA,
