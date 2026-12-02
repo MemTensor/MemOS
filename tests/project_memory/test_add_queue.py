@@ -149,7 +149,9 @@ def test_worker_threads_drain_the_stage_and_stop_promptly(pg_db, space):  # noqa
 
 
 def test_settings_from_env(monkeypatch):
-    assert QueueSettings.from_env().worker is False  # off unless switched on
+    assert QueueSettings.from_env().worker is True  # on unless switched off
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", "false")
+    assert QueueSettings.from_env().worker is False
     monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", "true")
     monkeypatch.setenv("PROJECT_MEMORY_ADD_S3_THREADS", "5")
     monkeypatch.setenv("PROJECT_MEMORY_ADD_LEASE_SECONDS", "30")
@@ -178,9 +180,9 @@ def test_queue_needs_one_step_per_stage_and_honours_the_switch(pg_db):  # noqa: 
     with pytest.raises(ValueError, match="One step per stage"):
         AddQueue(pg_db, [*steps[:3], SegmentStep(pg_db, ctx)], QueueSettings())
 
-    queue = AddQueue(pg_db, steps[::-1], QueueSettings(s2_threads=3))
+    queue = AddQueue(pg_db, steps[::-1], QueueSettings(worker=False, s2_threads=3))
     assert [(w.step.stage, w.threads) for w in queue.workers] == [(1, 2), (2, 3), (3, 2), (4, 2)]
-    queue.start()  # the switch is off by default: no threads
+    queue.start()  # the switch is off: no threads
     assert all(w._executor is None for w in queue.workers)
     queue.stop()
 
@@ -249,18 +251,31 @@ def test_bad_queue_settings_fail_the_plugin_before_anything_starts(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_ADD_S1_THREADS", "abc")
     plugin = CommunityProjectMemoryPlugin()
     plugin.on_load()
-    shared = {
-        "project_db": Mock(),
-        "redis_client": Mock(),
-        "mem_scheduler": SimpleNamespace(use_redis_queue=True, disabled_handlers=()),
-        "submit_scheduler_messages": Mock(),
-        "project_add_store": Mock(),
-    }
+    shared = {"project_db": Mock(), "project_add_store": Mock()}  # no Redis or scheduler needed
     try:
         with patch("memos.project_memory.plugin.EpisodeAddRuntime") as runtime:
             with pytest.raises(ValueError, match="PROJECT_MEMORY_ADD_S1_THREADS"):
                 plugin._build_service(shared)
             runtime.assert_not_called()
-        assert plugin._add_queue is None
+        assert plugin._runtime is None
+    finally:
+        reset_project_hooks()
+
+
+def test_the_plugin_runs_add_on_the_queue_without_redis(monkeypatch):
+    from memos.project_memory.plugin import CommunityProjectMemoryPlugin
+
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", "false")
+    plugin = CommunityProjectMemoryPlugin()
+    plugin.on_load()
+    shared = {"project_db": Mock(), "project_add_store": Mock(dim=3, schema_name="s")}
+    try:
+        plugin._build_service(shared)
+        runtime = plugin._runtime
+        assert [int(step.stage) for step in runtime.steps] == [1, 2, 3, 4]
+        assert runtime.queue.settings.worker is False
+        assert all(w._executor is None for w in runtime.queue.workers)  # switched off
+        plugin.on_shutdown()
+        assert plugin._runtime is None
     finally:
         reset_project_hooks()
