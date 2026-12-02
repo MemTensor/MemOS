@@ -1,7 +1,8 @@
 """Shared PostgreSQL storage for project memory and its Add stages.
 
 Add reads and writes the shared tables of `memos.project_dbs` (spaces, domains, topics,
-project_entries, messages, episodes, add_jobs) plus its own `add_episode_events`. An Episode
+project_entries, messages, message_chunks, episodes, add_jobs) plus its own
+`add_episode_events`; message_chunks goes through the project_dbs storage methods. An Episode
 is a `messages.message_seq` range of one conversation in one Space (`episodes`); its progress
 through the stages (0 open, 1 segment, 2 extract, 3 topics, 4 entries, 5 done) is its
 `add_jobs` row, claimed and advanced by the Add queue (`add_queue`). `load_episode` /
@@ -505,8 +506,8 @@ class PostgresAddStore:
 
 
 def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[str, Any] | None:
-    """One Episode view with its messages (annotated, message_seq order) and Turns; `lock` takes the
-    add_jobs row FOR UPDATE."""
+    """One Episode view with its messages (annotated, message_seq order, each with its
+    `attachments` and their parse state) and Turns; `lock` takes the add_jobs row FOR UPDATE."""
     cursor.execute(
         f"""SELECT {EPISODE_COLUMNS}, s.instructions, s.resource_bindings,
                    s.clear_time AS cleared_at, tp.topic_name
