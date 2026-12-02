@@ -40,7 +40,7 @@ def test_time_budgets_scale_from_the_environment(monkeypatch):
 
 
 def test_skeleton_keeps_message_ids_and_omits_tool_output():
-    from memos.project_memory.add_turns import group_turns, turn_skeleton
+    from memos.project_memory.add_turns import request_turns, turn_skeleton
 
     messages = [
         {"message_id": "u", "role": "user", "content": "inspect build"},
@@ -53,7 +53,9 @@ def test_skeleton_keeps_message_ids_and_omits_tool_output():
         {"message_id": "t", "role": "tool", "content": "verbose output"},
         {"message_id": "r", "role": "assistant", "content": "all tests passed"},
     ]
-    (turn,) = group_turns(messages)
+    for message in messages:
+        message["task_id"] = "task"
+    (turn,) = request_turns(messages)
     assert [m["message_id"] for m in turn] == ["u", "a", "t", "r"]
     content = turn_skeleton(turn)
     assert all(s in content for s in ("inspect build", "build", "all tests passed"))
