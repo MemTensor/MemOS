@@ -39,6 +39,7 @@ episode_summary 开头先写成员本段要交付的具体对象（功能、接�
 不要补“仅为规则说明”“未见后续进展”这类对状态的套话，摘要只陈述这一段实际出现的内容。
 闲聊或没可保留的事实输出空数组。prior 只帮助理解，不能为新结论授权。
 drafts 每项给出 kind、content、message_id、quote、origin，可附 source_path（默认 /content）。
+消息的 attachments 是图片描述或文件解析文本：引用其中内容时 source_path 写该项给出的 /attachments/<i>/text，quote 取自该文本。
 """
 _CITING = frozenset({"decision", "experience"})  # the entry types that carry citations
 _LIMIT_ORDER = ("decision", "timeline", "experience")
@@ -258,8 +259,24 @@ def _input_rows(
         if names:
             out["tools"] = list(dict.fromkeys(names))[:24]
             out["paths"] = list(dict.fromkeys(paths.get(mid, [])))[:24]
+        if attached := _attachment_inputs(row):
+            out["attachments"] = attached
         result.append(out)
     return result
+
+
+def _attachment_inputs(row: dict) -> list[dict]:
+    """The parsed text of the message's images and files (Add 05, status done), each with the
+    source_path a draft cites it by; pending, failed and unsupported ones are not sent."""
+    items = []
+    for index, item in enumerate(row.get("attachments") or []):
+        if not isinstance(item, dict) or item.get("status") != "done":
+            continue
+        text = item.get("text")
+        if isinstance(text, str) and text.strip():
+            name = item.get("filename") or item.get("type") or ""
+            items.append({"source_path": f"/attachments/{index}/text", "name": name, "text": text})
+    return items
 
 
 def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
@@ -272,28 +289,41 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
 
     if size() <= limit:
         return removed
+
+    def attached(rows: list[dict]) -> list[tuple[dict, dict, str]]:
+        return [(row, item, "text") for row in rows for item in row.get("attachments", [])]
+
+    def bodies(rows: list[dict]) -> list[tuple[dict, dict, str]]:
+        return [(row, row, "content") for row in rows]
+
+    # Shortened first: the previous Episode, tool results, attachment text, then the Agent's
+    # and last the member's own words.
     by_priority = (
-        prior
-        + [row for row in current if row["role"] == "tool"]
-        + [row for row in current if row["role"] in _ROLE_AGENT]
-        + [row for row in current if row["role"] in _ROLE_MEMBER]
+        bodies(prior)
+        + attached(prior)
+        + bodies([row for row in current if row["role"] == "tool"])
+        + attached(current)
+        + bodies([row for row in current if row["role"] in _ROLE_AGENT])
+        + bodies([row for row in current if row["role"] in _ROLE_MEMBER])
     )
-    for row in by_priority:
+    for row, holder, key in by_priority:
         excess = size() - limit
         if excess <= 0:
             break
-        body = row["content"]
-        keep = 48 if row["role"] in _ROLE_MEMBER else 96
+        body = holder[key]
+        keep = 48 if holder is row and row["role"] in _ROLE_MEMBER else 96
         truncated = _shorten(body, max(keep, len(body) - excess))
         if truncated != body:
-            row["content"] = truncated
-            removed.append(row["id"])
+            holder[key] = truncated
+            if row["id"] not in removed:
+                removed.append(row["id"])
     while size() > limit and (prior or len(current) > 1):
         removed.append((prior if prior else current).pop(0)["id"])
     if current and size() > limit:
         row = current[0]
         row.pop("paths", None)
         row.pop("tools", None)
+        row.pop("attachments", None)
         if size() > limit:
             row["content"] = ""
         if row["id"] not in removed:
@@ -665,7 +695,11 @@ def extract_episode(
             "{experience_limit}": str(LIMITS.experience),
         },
     )
-    corpus = "\n".join(row.get("content") or "" for row in messages + previous_messages)
+    sources = messages + previous_messages
+    corpus = "\n".join(
+        [row.get("content") or "" for row in sources]
+        + [item["text"] for row in sources for item in _attachment_inputs(row)]
+    )
     drafts: list[dict] = []
     notes: list[dict] = []
     dropped = 0
