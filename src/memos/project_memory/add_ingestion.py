@@ -22,6 +22,12 @@ _INJECTION_TAG = re.compile(
     r"<(memos_context|project_index)\b[^>]*>|</(memos_context|project_index)>", re.IGNORECASE
 )
 _TIMEZONE_OFFSET = re.compile(r"([+-])(\d{2}):(\d{2})")
+# RFC 3339 date-time (ISO 8601 profile): date, `T` / `t` / space, time with seconds, optional
+# fraction, `Z` or ±hh:mm; without an offset the time is naive (PROJECT_MEMORY_NAIVE_TZ).
+_DATE_TIME = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
+    r"(?:([Zz])|([+-])(\d{2}):(\d{2}))?"
+)
 
 
 class AddRequestError(MemOSError):
@@ -68,22 +74,48 @@ def _message_text(value: Any) -> str:
     return ""
 
 
-def _timestamp(value: Any, now: datetime) -> datetime:
+def _naive_zone() -> timezone:
+    offset = os.getenv("PROJECT_MEMORY_NAIVE_TZ", "+00:00").strip()
+    match = _TIMEZONE_OFFSET.fullmatch(offset)
+    if match is None or int(match[3]) >= 60:
+        raise ValueError("invalid configured UTC offset")
+    sign = -1 if match[1] == "-" else 1
+    return timezone(sign * timedelta(hours=int(match[2]), minutes=int(match[3])))
+
+
+def parse_chat_time(value: Any, now: datetime) -> datetime:
+    """chat_time as a UTC datetime: an RFC 3339 date-time, naive ones in
+    PROJECT_MEMORY_NAIVE_TZ; missing means the acceptance time. Anything else (a date, a
+    relative phrase such as "昨天", a number) is 422 INVALID_PARAM."""
     if value is None or value == "":
         return now
     try:
-        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            match = _DATE_TIME.fullmatch(value) if isinstance(value, str) else None
+            if match is None:
+                raise ValueError("not an RFC 3339 date-time")
+            year, month, day, hour, minute, second = (int(match[i]) for i in range(1, 7))
+            micro = int((match[7] or "0")[:6].ljust(6, "0"))
+            if match[8]:
+                zone = timezone.utc
+            elif match[9]:
+                if int(match[11]) >= 60:
+                    raise ValueError("invalid UTC offset")
+                sign = -1 if match[9] == "-" else 1
+                zone = timezone(sign * timedelta(hours=int(match[10]), minutes=int(match[11])))
+            else:
+                zone = None
+            parsed = datetime(year, month, day, hour, minute, second, micro, tzinfo=zone)
         if parsed.tzinfo is None:
-            offset = os.getenv("PROJECT_MEMORY_NAIVE_TZ", "+00:00").strip()
-            match = _TIMEZONE_OFFSET.fullmatch(offset)
-            if match is None or int(match[3]) >= 60:
-                raise ValueError("invalid configured UTC offset")
-            sign = -1 if match[1] == "-" else 1
-            tz = timezone(sign * timedelta(hours=int(match[2]), minutes=int(match[3])))
-            parsed = parsed.replace(tzinfo=tz)
+            parsed = parsed.replace(tzinfo=_naive_zone())
         return parsed.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise AddRequestError("INVALID_PARAM", "chat_time must be an ISO 8601 timestamp") from exc
+        raise AddRequestError(
+            "INVALID_PARAM",
+            "chat_time must be an ISO 8601 (RFC 3339) date-time such as 2026-11-19T10:00:00Z",
+        ) from exc
 
 
 def message_fingerprint(message: dict[str, Any]) -> str:
@@ -208,15 +240,17 @@ def _project_messages(raw_messages: list[Any]) -> Iterator[tuple[int, str, Any]]
 
 
 def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list[dict[str, Any]]]:
-    """Preserve submitted message ordering, grouping around user message boundaries.
+    """The request's messages in chat_time order, grouped around user message boundaries.
 
-    The speaker fields of the multi-member design (role_id, role_name, experience_notes) are
-    not read: the caller is the request's user and an Agent writes its notes into content.
+    Tool results are paired with their calls on the input order; the messages are then
+    stable-sorted by chat_time, so equal times keep the caller's order and message_seq does
+    not depend on the upload order. The speaker fields of the multi-member design (role_id,
+    role_name, experience_notes) are not read: the caller is the request's user and an Agent
+    writes its notes into content.
     """
     if not isinstance(raw_messages, list):
         raise AddRequestError("INVALID_PARAM", "messages must be a list")
-    turns: list[list[dict[str, Any]]] = []
-    leading_system: list[dict[str, Any]] = []
+    messages: list[dict[str, Any]] = []
     message_ids: set[str] = set()
     for position, id_suffix, raw in _project_messages(raw_messages):
         if not isinstance(raw, dict):
@@ -240,7 +274,7 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
             "content": _message_text(raw.get("content")),
             "tool_calls": raw.get("tool_calls"),
             "tool_call_id": raw.get("tool_call_id"),
-            "chat_time": _timestamp(raw.get("chat_time"), now),
+            "chat_time": parse_chat_time(raw.get("chat_time"), now),
         }
         if role == "tool" and not message["tool_call_id"]:
             raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
@@ -257,12 +291,21 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
             # PostgreSQL text cannot hold NUL. Escape backslashes to preserve literal escapes
             # in this body, and retain the source fingerprint for replay and conflict checks.
             message["content"] = message["content"].replace("\\", r"\\").replace("\x00", r"\x00")
-        if role == "system" and not turns:
+        messages.append(message)
+    return _group_turns(sorted(messages, key=lambda message: message["chat_time"]))
+
+
+def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Leading system messages join the first Turn; every later user message starts one."""
+    turns: list[list[dict[str, Any]]] = []
+    leading_system: list[dict[str, Any]] = []
+    for message in messages:
+        if message["role"] == "system" and not turns:
             leading_system.append(message)
             continue
         if not turns:
             turns.append(leading_system)
-        elif role == "user":
+        elif message["role"] == "user":
             turns.append([])
         turns[-1].append(message)
     if not turns:
