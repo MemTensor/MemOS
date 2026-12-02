@@ -9,18 +9,6 @@ from zoneinfo import ZoneInfo
 ENTRY_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
 
 
-PROJECT_ITEM_TYPES = frozenset((*ENTRY_FIELDS, "topic"))
-
-
-def project_selection(
-    result_format: str, item_types: list[str] | None
-) -> tuple[str, frozenset[str]]:
-    kinds = PROJECT_ITEM_TYPES if item_types is None else frozenset(item_types)
-    if result_format not in {"topic", "item"} or not kinds or kinds - PROJECT_ITEM_TYPES:
-        raise ValueError("Invalid project result format or item types")
-    return result_format, kinds
-
-
 def budget(seconds: float) -> float:
     """Scale a retrieval time budget. MEMOS_PROJECT_RETRIEVAL_TIME_SCALE defaults to 1 (production
     budgets); a remote database or embedding service in tests and evaluations may need more."""

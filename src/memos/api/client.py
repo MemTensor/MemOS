@@ -3,7 +3,7 @@ import mimetypes
 import os
 
 from collections.abc import Iterator
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import quote
 
 import requests
@@ -209,10 +209,6 @@ class MemOSClient:
         include_memory_view: list[str] | None = None,
         context_format: str = "memory",
         space_ids: str | list[str] | None = None,
-        domains: str | list[str] | None = None,
-        project_item_types: list[Literal["topic", "decision", "experience", "timeline"]]
-        | None = None,
-        project_result_format: Literal["topic", "item"] | None = None,
     ) -> MemOSSearchResponse | None:
         """Search memories"""
         self._validate_required_params(query=query)
@@ -221,7 +217,7 @@ class MemOSClient:
             self._validate_required_params(user_id=user_id, space_ids=space_ids)
             if memory_limit_number is not None and memory_limit_number < 1:
                 raise ValueError("memory_limit_number must be at least 1 for project search")
-            memory_limit_number = min(25, memory_limit_number or 9)
+            memory_limit_number = min(30, memory_limit_number or 10)
         else:
             self._validate_profile_subject(user_id, agent_id)
             if memory_limit_number is None:
@@ -248,25 +244,16 @@ class MemOSClient:
         }
 
         if space_ids is not None:
-            payload["space_ids"] = space_ids
-        if domains is not None:
-            payload["domains"] = domains
-        if project_item_types is not None:
-            payload["project_item_types"] = project_item_types
-        if project_result_format is not None:
-            payload["project_result_format"] = project_result_format
+            payload["space_ids"] = [space_ids] if isinstance(space_ids, str) else space_ids
         if views == {"project"}:
             fields = (
                 "query",
                 "user_id",
                 "conversation_id",
                 "space_ids",
-                "domains",
                 "include_memory_view",
                 "memory_limit_number",
                 "relativity",
-                "project_item_types",
-                "project_result_format",
                 "agent_id",
                 "filter",
             )
@@ -309,8 +296,6 @@ class MemOSClient:
                 or any((space_id, user_id, agent_id))
             ):
                 raise ValueError("Supply topic_id and entry type for a topic entry page")
-            if filter is not None:
-                raise ValueError("filter is available only for space or personal memory pages")
         elif space_id is None:
             self._validate_profile_subject(user_id, agent_id)
         elif not space_id.strip() or user_id or agent_id:
@@ -330,10 +315,9 @@ class MemOSClient:
             "size": size,
         }
 
-        if topic_id is not None:
-            payload = {"topic_id": topic_id, "type": type, "page": page, "size": size}
-        elif space_id is not None:
-            payload = {"space_id": space_id, "page": page, "size": size}
+        if topic_id is not None or space_id is not None:
+            selector = {"topic_id": topic_id, "type": type} if topic_id else {"space_id": space_id}
+            payload = {**selector, "page": page, "size": size}
             if filter is not None:
                 payload["filter"] = filter
 
