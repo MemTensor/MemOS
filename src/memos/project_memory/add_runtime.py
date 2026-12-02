@@ -44,7 +44,7 @@ from .add_commit import (
 )
 from .add_dispatch import EpisodeDispatch, StageLease, label_for
 from .add_extraction import extract_episode, jsonable
-from .add_index import index_changeset, ranked_topics
+from .add_index import index_changeset, ranked_topics, summary_vector
 from .add_merge import (
     VersionConflictError,
     prepare_merge,
@@ -583,6 +583,17 @@ class EpisodeAddRuntime:
             (previous or {}).get("messages"),
             input_budget=self.settings.input_budget,
         )
+        summary = {"episode_summary": result["episode_summary"] or None}
+        try:
+            summary["embedding"] = summary_vector(
+                self.embedder, summary["episode_summary"], self.store.dim
+            )
+        except ModelError:
+            if lease.data.get("retries", 0) < 3:
+                raise
+            # On the last try the Episode keeps its summary without a vector.
+            warnings.append("EVIDENCE_EMBEDDING_UNAVAILABLE")
+            summary["embedding"] = None
         persist = {
             "extraction": {
                 "at": self.now().isoformat(),
@@ -598,7 +609,6 @@ class EpisodeAddRuntime:
             ],
             "boundary": boundary,
         }
-        summary = {"episode_summary": result["episode_summary"] or None}
         if result["drafts"]:
             self._advance(
                 lease,

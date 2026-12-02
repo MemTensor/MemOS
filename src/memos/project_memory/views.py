@@ -2,14 +2,23 @@
 
 import os
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
-
-from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
 
 
 ENTRY_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
-ITEM_TYPES = ("topic", *ENTRY_FIELDS)
+
+
+PROJECT_ITEM_TYPES = frozenset((*ENTRY_FIELDS, "topic"))
+
+
+def project_selection(
+    result_format: str, item_types: list[str] | None
+) -> tuple[str, frozenset[str]]:
+    kinds = PROJECT_ITEM_TYPES if item_types is None else frozenset(item_types)
+    if result_format not in {"topic", "item"} or not kinds or kinds - PROJECT_ITEM_TYPES:
+        raise ValueError("Invalid project result format or item types")
+    return result_format, kinds
 
 
 def budget(seconds: float) -> float:
@@ -18,8 +27,14 @@ def budget(seconds: float) -> float:
     return seconds * float(os.getenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE") or 1)
 
 
-def default_timezone() -> ZoneInfo:
-    return ZoneInfo(os.getenv("PROJECT_MEMORY_NAIVE_TZ", "Asia/Shanghai"))
+def default_timezone() -> tzinfo:
+    configured = (os.getenv("PROJECT_MEMORY_NAIVE_TZ") or "UTC").strip() or "UTC"
+    if configured.startswith(("+", "-")):
+        offset = time.fromisoformat("00:00:00" + configured).tzinfo
+        if offset is not None:
+            return offset
+        raise ValueError("Invalid project memory timezone offset")
+    return ZoneInfo(configured)
 
 
 def timestamp(value: str) -> datetime:
@@ -61,34 +76,62 @@ def time_key(row: dict) -> tuple:
         return 0, value
 
 
-def experience_content(content: str, card: dict | None) -> str:
-    parts = ("task_intent", "problem", "principle")
-    if card and all(card.get(k) for k in parts):
-        content = "｜".join(card[k] for k in parts)
-    return cut_at_sentence(content, LIMITS.experience)[0]
+def decision_source(source: dict) -> dict:
+    return {field: source.get(field) for field in ("conversation_id", "message_id", "quote")}
+
+
+def topic_sources(sources: list[dict]) -> list[dict]:
+    return [
+        {
+            "conversation_id": source.get("conversation_id"),
+            "user_id": source["user_id"],
+            "agent_id": source.get("agent_id"),
+        }
+        for source in sources
+    ]
+
+
+def experience_sources(sources: list[dict]) -> list[dict]:
+    fields = (
+        "message_id",
+        "conversation_id",
+        "role_id",
+        "chat_time",
+        "content",
+        "segment_id",
+        "signal",
+        "action",
+        "quality_score",
+        "type",
+        "role",
+        "injected",
+    )
+    return [{field: source[field] for field in fields if field in source} for source in sources]
 
 
 def entry_view(kind: str, payload: dict, full: bool) -> dict:
     common = ("id", "content", "time", "user_ids")
     data = {k: payload[k] for k in common if k in payload}
     if kind == "decision":
-        for k in ("user_labels", "source") if full else ("user_labels",):
-            if k in payload:
-                data[k] = payload[k]
+        data["user_labels"] = payload.get("user_labels", {})
+        if full:
+            data["source"] = decision_source(payload.get("source") or {})
         for key in ("history", "conflicts"):
             versions = payload.get(key, [])
             if versions:
-                fields = {"content", "time", "user_ids"}
-                if full:
-                    fields.add("source")
-                if key == "history":
-                    fields.add("reason")
+                rendered = []
+                for version in sorted(versions, key=time_key):
+                    item = {k: version[k] for k in ("content", "time", "user_ids")}
                     if full:
-                        fields.add("change_source")
-                data[key] = [
-                    {k: v for k, v in version.items() if k in fields}
-                    for version in sorted(versions, key=time_key)
-                ]
+                        item["source"] = decision_source(version.get("source") or {})
+                    if key == "history":
+                        item["reason"] = version.get("reason") or None
+                        if full:
+                            item["change_source"] = decision_source(
+                                version.get("change_source") or {}
+                            )
+                    rendered.append(item)
+                data[key] = rendered
     elif kind == "experience":
         data.update(
             {
@@ -105,7 +148,6 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                 if k in payload
             }
         )
-        data["content"] = experience_content(data["content"], data.get("card"))
         evidence = [
             s
             for s in data.get("sources", [])
@@ -117,38 +159,32 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                 days=90
             )
             data["lifecycle"] = "stale" if stale else "active"
-        if not full:
+        if full:
+            card = data["card"]
+            data["card"] = {
+                field: card.get(field)
+                for field in (
+                    "task_intent",
+                    "problem",
+                    "technical_context",
+                    "failed_shape",
+                    "principle",
+                    "validation",
+                )
+            }
+            data["card"]["anchors"] = card.get("anchors") or []
+            data["sources"] = experience_sources(data.get("sources", []))
+        else:
             for field in ("card", "sources", "version"):
                 data.pop(field, None)
     return data
 
 
-def component(kind: str, payload: dict, header: dict, space: str, full: bool) -> dict:
-    if kind == "topic":
-        members = {u for source in header.get("sources", []) for u in source.get("user_id", [])}
-        data = {
-            "id": header["id"],
-            "content": header["topic_summary"],
-            "time": header["update_time"],
-            "topic_description": header["topic_description"],
-            "user_ids": sorted(members),
-        }
-        if full:
-            data.update(sources=header["sources"], create_time=header["create_time"])
-    else:
-        data = entry_view(kind, payload, full)
-    return {
-        **data,
-        "topic_id": header["id"],
-        "space_id": space,
-        "domain": header["domain"],
-        "topic_name": header["topic_name"],
-    }
-
-
 def topic_detail(header: dict, space: str, entries: list[tuple], full: bool) -> dict:
     data = {k: v for k, v in header.items() if full or k not in ("sources", "create_time")}
     data.update(space_id=space)
+    if full:
+        data["sources"] = topic_sources(data["sources"])
     for kind, field in ENTRY_FIELDS.items():
         values = [entry_view(k, v, full) for k, v in entries if k == kind]
         data[field] = sorted(values, key=time_key) if kind == "timeline" else values

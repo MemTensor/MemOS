@@ -625,7 +625,8 @@ class AddAcceptance:
     ) -> dict[str, Any]:
         episode_id = str(uuid4())
         times = [message["chat_time"] for message in turn.messages]
-        # reopen: the latest closed Episode of this Space and conversation since the last clear.
+        # reopen: the latest closed Episode of this Space and conversation (a clear deletes the
+        # Episodes from before it).
         cursor.execute(
             """INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
                                      message_seq_end, previous_episode_id, first_chat_time,
@@ -633,10 +634,8 @@ class AddAcceptance:
                VALUES (%s, %s, %s, %s, %s, (
                     SELECT e.id FROM episodes e
                       JOIN add_jobs j ON j.episode_id = e.id
-                      JOIN spaces s ON s.id = e.space_id
                     WHERE e.space_id = %s AND e.conversation_key = %s
                       AND j.stage <> 'episode_open'
-                      AND (s.clear_time IS NULL OR e.create_time > s.clear_time)
                       AND e.message_seq_end < %s AND %s
                     ORDER BY e.message_seq_end DESC LIMIT 1
                ), %s, %s, %s)""",

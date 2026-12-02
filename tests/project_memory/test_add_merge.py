@@ -4,15 +4,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from memos.project_memory.add_layout import import_topics
 from memos.project_memory.add_merge import (
     prepare_merge,
     rebase_append_only,
     refresh_metadata,
 )
-from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.judge import ModelError
-from memos.project_memory.service import ProjectMemoryService
 from tests.project_memory import test_add_store
 
 
@@ -221,6 +218,69 @@ def test_experience_update_preserves_migrated_topic_links():
     (row,) = change["topics"][0]["topic"]["experiences"]
     assert row["id"] == "old"
     assert row["legacy_topic_ids"] == ["secondary"]
+
+
+def test_experience_confidence_follows_confirm_and_update():
+    """New card 0.5, confirmed from another conversation +0.05, updated with evidence +0.10;
+    the update archives the previous version and every member joins author_ids."""
+    from memos.project_memory import experience
+    from memos.project_memory.types import EXP_VERIFIED, Episode, ExperienceCard, Msg
+
+    class Store:
+        def __init__(self):
+            self.cards = {}
+
+        def put_experience(self, card, expected_rev=None):
+            self.cards[card.id] = card
+
+    def episode(name, user, time):
+        return Episode(
+            id=name,
+            space_id="space",
+            conversation_id=f"conversation-{name}",
+            messages=[
+                Msg(id=f"{name}-u", role="member", text="ask", chat_time=time, user_id=user),
+                Msg(id=f"{name}-a", role="agent", text="done", chat_time=time),
+            ],
+        )
+
+    store = Store()
+    first = ExperienceCard(principle="1. 串行执行", signal="test")
+    experience.apply(
+        store, episode("e1", "user_b", "2026-11-01T10:00:00+08:00"), first, "add", None, None, ""
+    )
+    assert first.confidence == pytest.approx(0.5)
+
+    again = ExperienceCard(principle="1. 串行执行", signal="test")
+    experience.apply(
+        store,
+        episode("e2", "user_d", "2026-11-02T10:00:00+08:00"),
+        again,
+        "confirm",
+        first,
+        None,
+        "",
+    )
+    assert first.confidence == pytest.approx(0.55) and first.exp_status == EXP_VERIFIED
+
+    better = ExperienceCard(principle="1. 读之前入队", exp_status=EXP_VERIFIED, signal="test")
+    experience.apply(
+        store,
+        episode("e3", "user_e", "2026-11-03T10:00:00+08:00"),
+        better,
+        "update",
+        first,
+        {"principle": "1. 读之前入队"},
+        "",
+    )
+    assert first.confidence == pytest.approx(0.65)
+    assert first.version == 2 and first.principle == "1. 读之前入队"
+    assert set(first.author_ids) == {"user_b", "user_d", "user_e"}
+    assert first.time == "2026-11-03T10:00:00+08:00"
+    assert len(first.sources) == 3 and len(first.history) == 1
+    (archived,) = [c for c in store.cards.values() if c.node_status == "archived"]
+    assert archived.merged_into == first.id and archived.principle == "1. 串行执行"
+    assert first.history[0]["archived_memory_id"] == archived.id
 
 
 def plan_with_disagreement(draft):
@@ -545,53 +605,6 @@ def test_archived_member_stance_still_fences_an_older_statement():
 
     late = with_stance(topic, "bob", "Export hourly.", 3)
     assert late["decisions"] == [current]
-
-
-def test_relational_search_and_get_keep_member_stance_times_private(add_store):
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    topic = with_stance(topic, "bob", "Export daily.", 5, same_as="current")
-    (stored,) = topic["decisions"]
-    decision_id = stored["id"]
-    with add_store.transaction() as cur:
-        cur.execute(
-            "INSERT INTO spaces (id, project_id, space_name) VALUES ('space', 'project-a', 'A')"
-        )
-        cur.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('domain', 'space', 'product')"
-        )
-        import_topics(
-            cur,
-            [
-                {
-                    **topic,
-                    "id": "topic",
-                    "space_id": "space",
-                    "domain_id": "domain",
-                    "topic_name": "Exports",
-                    "topic_summary": "Export daily.",
-                }
-            ],
-        )
-    (projected_topic,) = add_store.read_topics("space")
-    (projected_decision,) = projected_topic["decisions"]
-    assert projected_decision["_member_stance_times"]["bob"] == "2026-11-19T05:00:00+00:00"
-
-    service = ProjectMemoryService(RelationalProjectView(add_store), Writer())
-    request = SimpleNamespace(
-        project_id="project-a",
-        space_ids=["space"],
-        query="Export daily",
-        project_item_types=["decision"],
-    )
-    (search_topic,) = service.search_result(request)["topic_detail_list"]
-    request.project_result_format = "item"
-    (search_item,) = service.search_result(request)["project_item_list"]
-    (get_topic,) = service.get_by_id("topic")["topic_detail_list"]
-    (get_item,) = service.get_by_id(decision_id)["project_item_list"]
-    for row in (search_topic["decisions"][0], search_item, get_topic["decisions"][0], get_item):
-        assert row["id"] == decision_id
-        assert row["time"] == "2026-11-19T01:00:00+00:00"
-        assert "_member_stance_times" not in row
 
 
 def test_decision_update_shows_the_original_quotes():

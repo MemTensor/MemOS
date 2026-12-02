@@ -36,11 +36,11 @@ def test_schema_and_rollback(add_store):
             "spaces",
             "domains",
             "topics",
+            "turns",
             "project_entries",
             "add_jobs",
             "add_episode_events",
             "messages",
-            "turns",
             "episodes",
         }
 
@@ -67,7 +67,7 @@ def test_reads_follow_the_space_across_projects(add_store):
             )
             cursor.execute(
                 """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                       topic_description, create_time, update_time)
+                                       topic_description, first_chat_time, last_chat_time)
                    VALUES (%s, %s, %s, 'Release', '', '', now(), now())""",
                 (f"{space}-topic", space, f"{space}-domain"),
             )
@@ -93,7 +93,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
         )
         cursor.execute(
             """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                   topic_description, create_time, update_time)
+                                   topic_description, first_chat_time, last_chat_time)
                VALUES ('prior-topic', 'space-a', 'dev', 'Database caching', '', '', now(), now()),
                       ('older-topic', 'space-a', 'dev', 'Database logging', '', '', now(), now())"""
         )
