@@ -19,6 +19,8 @@ from memos.plugins.result_kinds import register_result_kind
 
 from . import config as pm_config
 from .add_acceptance import AddRequestError
+from .add_queue import AddQueue
+from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, TopicStep
 from .add_runtime import EpisodeAddRuntime
 from .add_store import PostgresAddStore
 from .add_view import RelationalProjectView
@@ -48,6 +50,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         self.context: dict[str, Any] = {"shared": {}, "configs": {}}
         self._service: ProjectMemoryService | None = None
         self._runtime: EpisodeAddRuntime | None = None
+        self._add_queue: AddQueue | None = None
         self._init_lock = threading.RLock()
         self.register_hook(H.PROJECT_MEMORY_ACCEPT, _tagged(self._accept))
         self.register_hook(
@@ -99,6 +102,9 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             return self._service
 
     def _build_service(self, shared: dict[str, Any]) -> ProjectMemoryService:
+        if self._add_queue is not None:  # rebuilt, e.g. after init_components
+            self._add_queue.stop()
+            self._add_queue = None
         embedder = shared.get("project_embedder")
         project_embed = embedder.embed if embedder is not None else None
         llm = shared.get("project_llm") or pm_config.build_llm() or shared.get("llm")
@@ -111,6 +117,11 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 "Project memory on PostgreSQL requires the shared project_db "
                 "(plugin context shared['project_db'])"
             )
+        # The new Add queue, built before anything starts: bad PROJECT_MEMORY_ADD_* settings
+        # fail here. Its workers start only with PROJECT_MEMORY_ADD_WORKER=true.
+        steps = [SegmentStep(project_db), ExtractStep(project_db), TopicStep(project_db),
+                 EntryStep(project_db)]  # fmt: skip
+        add_queue = AddQueue(project_db, steps)
         redis = shared.get("redis_client")
         scheduler = shared.get("mem_scheduler")
         disabled = set(getattr(scheduler, "disabled_handlers", None) or ())
@@ -143,10 +154,15 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 legacy_status=view.legacy_task_status if archive else None,
             )
             self._runtime.start()
+            service = ProjectMemoryService(view, project_db)
+            add_queue.start()  # last: nothing after it can fail and leave it running
+            self._add_queue = add_queue
             shared["project_add_store"] = postgres
-            return ProjectMemoryService(view, project_db)
+            return service
         except Exception:
-            postgres.close()
+            if self._runtime is not None:
+                self._runtime.stop()
+                self._runtime = None
             raise
 
     def _accept(self, request: Any) -> dict[str, Any]:
@@ -204,9 +220,11 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         self.context["shared"]["submit_scheduler_messages"](items)
 
     def on_shutdown(self) -> None:
+        if self._add_queue is not None:
+            self._add_queue.stop()  # waits for the jobs in hand; worker threads are not daemons
+            self._add_queue = None
         if self._runtime is not None:
-            self._runtime.stop()
-            self._runtime.store.close()
+            self._runtime.stop()  # the pool belongs to project_db, closed by the server
             self._runtime = None
         self._service = None
         logger.info("[ProjectMemory] plugin stopped")

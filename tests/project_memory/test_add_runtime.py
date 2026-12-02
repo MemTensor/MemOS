@@ -9,8 +9,8 @@ import pytest
 
 from memos.project_memory.add_dispatch import label_for
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
-from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
+from tests.project_memory.helpers import add_store_on
 
 
 @pytest.fixture
@@ -18,7 +18,7 @@ def store():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("PG_TEST_DSN is required")
-    db = PostgresAddStore(
+    db = add_store_on(
         {"dsn": dsn, "schema_name": f"add_pipeline_{uuid4().hex}", "embedding_dimension": 3},
     )
     with db.transaction() as cur:
@@ -31,7 +31,7 @@ def store():
         from psycopg2 import sql
 
         cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
-    db.close()
+    db.pool.closeall()
 
 
 def test_raw_messages_are_durable_if_queue_submission_fails(store):

@@ -12,6 +12,7 @@ import pytest
 from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_store import PostgresAddStore, json_value
+from tests.project_memory.helpers import add_store_on, project_db_on
 
 
 @pytest.fixture
@@ -20,13 +21,13 @@ def add_store():
     if not dsn:
         pytest.skip("PG_TEST_DSN is required for the relational project memory tests")
     schema = f"test_add_{uuid.uuid4().hex}"
-    store = PostgresAddStore({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
+    store = add_store_on({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
     try:
         yield store
     finally:
         with store.transaction() as cursor:
             cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
-        store.close()
+        store.pool.closeall()
 
 
 def test_schema_and_rollback(add_store):
@@ -212,10 +213,11 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
         pytest.skip("PG_TEST_DSN is required for the relational project memory tests")
     schema = f"test_add_{uuid.uuid4().hex}"
     config = {"dsn": dsn, "schema_name": schema, "embedding_dimension": 3}
+    pool = project_db_on(dsn, schema).pool
     with pytest.raises(RuntimeError, match="zhparser"):
-        PostgresAddStore({**config, "text_search_parser": "zhparser"})
-    PostgresAddStore({**config, "text_search_parser": "simple"}).close()
-    store = PostgresAddStore({**config, "text_search_parser": "zhparser"})
+        PostgresAddStore({**config, "text_search_parser": "zhparser"}, pool=pool)
+    add_store_on({**config, "text_search_parser": "simple"}).pool.closeall()
+    store = PostgresAddStore({**config, "text_search_parser": "zhparser"}, pool=pool)
     try:
         with store.transaction(readonly=True) as cursor:
             cursor.execute("SELECT to_regclass(%s) AS present", (f"{schema}.project_entries",))
@@ -223,4 +225,4 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
     finally:
         with store.transaction() as cursor:
             cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
-        store.close()
+        store.pool.closeall()

@@ -1,4 +1,4 @@
-"""项目记忆用例的公共工具：清掉插件钩子、连到 Add 存储已装好的 schema。"""
+"""项目记忆用例的公共工具：清掉插件钩子、建表、连到已装好的 schema。"""
 
 from __future__ import annotations
 
@@ -35,3 +35,35 @@ def project_db_on(dsn: str, schema: str):
             maxconn=4,
         )
     )
+
+
+def install_project_schema(config: dict) -> None:
+    """按 PostgresAddStore 的配置建好 project_dbs 的表（Add 存储自己不再建这些表）。"""
+    import psycopg2
+
+    from psycopg2 import sql
+
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    schema = config["schema_name"]
+    ddl = render_ddl(
+        int(config.get("embedding_dimension", 1024)),
+        config.get("text_search_parser") or "simple",
+        schema=schema,
+    )
+    conn = psycopg2.connect(config["dsn"])
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+            install_schema(cur, ddl, schema)
+    finally:
+        conn.close()
+
+
+def add_store_on(config: dict):
+    """建好表后返回 PostgresAddStore，连接池与生产一样取自 PostgresProjectDB（用完 store.pool.closeall()）。"""
+    from memos.project_memory.add_store import PostgresAddStore
+
+    install_project_schema(config)
+    pool = project_db_on(config["dsn"], config["schema_name"]).pool
+    return PostgresAddStore(config, pool=pool)
