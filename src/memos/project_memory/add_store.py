@@ -1,7 +1,7 @@
 """Shared PostgreSQL storage for project memory and its Add stages.
 
 Add reads and writes the shared tables of `memos.project_dbs` (spaces, domains, topics,
-project_entries, messages, episodes) plus its own `add_jobs` and `add_episode_events`. An Episode
+project_entries, messages, episodes, add_jobs) plus its own `add_episode_events`. An Episode
 is a `messages.message_seq` range of one conversation in one Space (`episodes`); its progress
 through the stages is its `add_jobs` row. `load_episode` / `read_staged` return one dict per
 Episode joining both rows, with Add's state from `add_jobs.organize_result` lifted to
@@ -34,7 +34,6 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
-from memos.project_dbs.postgres import install_schema, render_ddl
 
 from .add_layout import ADD_TABLES, aware_time, load_topics
 from .add_turns import backfill_turns
@@ -246,16 +245,16 @@ def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, A
 
 
 class PostgresAddStore:
-    """A connection pool over the shared project memory schema.
+    """Add's storage over the shared project memory schema, on the connection pool of
+    memos.project_dbs (which owns and closes it).
 
     The store serves every project: a row's project comes from the request or from the Space
     that owns it, never from the process environment."""
 
-    def __init__(self, config: dict[str, Any], *, pool: Any | None = None) -> None:
+    def __init__(self, config: dict[str, Any], *, pool: Any) -> None:
         try:
             from psycopg2 import sql
             from psycopg2.extras import RealDictCursor
-            from psycopg2.pool import ThreadedConnectionPool
         except ImportError as exc:
             raise ImportError("Project memory Add requires the psycopg2 PostgreSQL driver") from exc
 
@@ -272,38 +271,16 @@ class PostgresAddStore:
             sql.Identifier(self.schema_name)
         )
         self._cursor_factory = RealDictCursor
-        dsn = config.get("dsn")
-        parameters = (
-            {"dsn": dsn}
-            if dsn
-            else {
-                "host": config.get("host", "localhost"),
-                "port": int(config.get("port", 5432)),
-                "user": config.get("user", "postgres"),
-                "password": config.get("password", ""),
-                "dbname": config.get("db_name", "postgres"),
-            }
-        )
-        self._owns_pool = pool is None
-        self.pool = (
-            pool
-            if pool is not None
-            else ThreadedConnectionPool(1, int(config.get("max_connections", 10)), **parameters)
-        )
-        try:
-            with self.transaction() as cursor:
-                # Same lock as memos.project_dbs, so the two installers never race.
-                cursor.execute("SELECT pg_advisory_xact_lock(%s)", (INIT_LOCK_KEY,))
-                self._install(cursor, sql)
-        except Exception:
-            self.close()
-            raise
+        self.pool = pool
+        with self.transaction() as cursor:
+            # Same lock as memos.project_dbs, so the two installers never race.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (INIT_LOCK_KEY,))
+            self._install(cursor, sql)
 
     def _install(self, cursor: Any, sql: Any) -> None:
-        """Create what is missing. A shared deployment installs the schema with a privileged
-        account; later starts need no DDL privileges unless an upgrade added an Add-owned table,
-        which the first start after the upgrade creates. A pre-spec layout is migrated in place
-        by `memos.project_dbs.postgres.install_schema`."""
+        """Create the Add-owned tables that are missing. The shared tables (spaces ... turns,
+        add_jobs) are not created here: the database is built beforehand, or by
+        memos.project_dbs with PROJECT_DB_AUTO_INIT=true."""
         cursor.execute(
             """SELECT 1 FROM pg_ts_config c JOIN pg_namespace n ON n.oid = c.cfgnamespace
                WHERE c.cfgname = 'zh' AND n.nspname = %s""",
@@ -330,12 +307,6 @@ class PostgresAddStore:
         cursor.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self.schema_name,))
         if cursor.fetchone() is None:
             cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema_name)))
-        # Same DDL, guard and migration as memos.project_dbs, so either side may install it.
-        install_schema(
-            cursor,
-            render_ddl(self.dim, self.text_search_parser, schema=self.schema_name),
-            self.schema_name,
-        )
         cursor.execute(
             """SELECT atttypmod FROM pg_attribute
                WHERE attrelid = to_regclass(%s) AND attname = 'embedding'""",
@@ -379,10 +350,6 @@ class PostgresAddStore:
                 yield cursor
         finally:
             self.pool.putconn(connection)
-
-    def close(self) -> None:
-        if self._owns_pool:
-            self.pool.closeall()
 
     # ---------- spaces ----------
     def read_space(self, space_id: str) -> dict[str, Any] | None:

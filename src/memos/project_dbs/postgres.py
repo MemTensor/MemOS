@@ -13,7 +13,7 @@ import uuid
 
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,12 +28,16 @@ from memos.project_dbs.exceptions import (
     DomainLimitExceededError,
     DomainNotFoundError,
     DomainRenameConflictError,
+    LeaseLostError,
     ProjectDBError,
     QueryAbortedError,
     SpaceNotFoundError,
     UpdateConflictError,
 )
 from memos.project_dbs.item import (
+    AddJob,
+    AddOutcome,
+    AddStage,
     AnyEntry,
     ConversationMessage,
     Domain,
@@ -44,6 +48,7 @@ from memos.project_dbs.item import (
     EpisodeHit,
     EvidenceMessage,
     EvidenceTurn,
+    Message,
     MessageHit,
     Page,
     SearchHit,
@@ -163,6 +168,7 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
             "idx_episodes_previous",
             "idx_topics_space_last_chat",
             "idx_entries_topic_chat",
+            "add_jobs",
         ):
             cur.execute("SELECT to_regclass(%s)", (f"{schema}.{added}",))
             if cur.fetchone()[0] is None:
@@ -244,6 +250,33 @@ def _turn(row: tuple) -> dict:
     }  # fmt: skip
 
 
+# A job fails for good at its third failure in one stage.
+MAX_JOB_ATTEMPTS = 3
+_JOB_FIELDS = tuple(AddJob.model_fields)
+_MESSAGE_MODEL_FIELDS = tuple(Message.model_fields)
+
+
+def _job_values(job: AddJob) -> tuple:
+    """user_id, task_ids, outcome, drafts, organize_result, topic_ids of a job, as written."""
+    return (
+        job.user_id,
+        list(job.task_ids),
+        # Attribute assignment is not validated: an unknown value fails here, before writing.
+        AddOutcome(job.outcome).value,
+        _json([d.model_dump(mode="json") for d in job.drafts]),
+        _json(job.organize_result.model_dump(mode="json"))
+        if job.organize_result is not None
+        else None,
+        list(job.topic_ids),
+    )
+
+
+def _json(value: Any) -> Any:
+    from psycopg2.extras import Json
+
+    return Json(value)
+
+
 class PostgresProjectDB(BaseProjectDB):
     @require_python_package(
         import_name="psycopg2",
@@ -295,7 +328,8 @@ class PostgresProjectDB(BaseProjectDB):
 
     @contextmanager
     def _cursor(self, cur: Any) -> Generator[Any, None, None]:
-        """The caller's transaction `cur` when given, else a transaction of its own."""
+        """The caller's transaction `cur` when given, else a transaction of its own.
+        Statements run on the caller's connection: rows of cur not yet fetched are lost."""
         if cur is None:
             with self._tx() as cur:
                 yield cur
@@ -304,12 +338,14 @@ class PostgresProjectDB(BaseProjectDB):
                 yield cur
 
     @contextmanager
-    def transaction(self, timeout_ms: float | None = None) -> Generator[Any, None, None]:
+    def transaction(
+        self, timeout_ms: float | None = None, *, snapshot: bool = True
+    ) -> Generator[Any, None, None]:
         conn = self.pool.getconn()
         try:
             with conn, conn.cursor() as cur:
-                # One snapshot for every statement of the block.
-                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                if snapshot:  # one snapshot for every statement of the block
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 if timeout_ms is not None:
                     cur.execute("SET LOCAL statement_timeout = %s", (f"{round(timeout_ms)}ms",))
                 yield cur
@@ -368,13 +404,16 @@ class PostgresProjectDB(BaseProjectDB):
 
     # ---------- spaces ----------
     _SPACE_COLS = "id, project_id, space_name, instructions, create_time, update_time, clear_time"
+    # Add-only columns: read by get_space alone, so the hot paths never parse them.
+    _SPACE_ADD_COLS = "resource_bindings, last_formation_time, formation_version"
     _DOMAIN_COLS = "id, space_id, domain, description"
 
     @staticmethod
     def _space(row: tuple) -> Space:
         names = ("id", "project_id", "space_name", "instructions", "create_time", "update_time",
-                 "clear_time")  # fmt: skip
-        return Space.model_validate(dict(zip(names, row, strict=True)))
+                 "clear_time", "resource_bindings", "last_formation_time",
+                 "formation_version")  # fmt: skip
+        return Space.model_validate(dict(zip(names, row, strict=False)))
 
     @staticmethod
     def _domain(row: tuple) -> Domain:
@@ -477,8 +516,20 @@ class PostgresProjectDB(BaseProjectDB):
 
     def delete_space(self, space_id: str) -> None:
         # Domains, topics, entries and Episodes go with it through ON DELETE CASCADE.
+        # TODO(add-migration): Episodes go before their add_jobs rows, the reverse of the Add
+        # writes (add_jobs first), so this can deadlock with them; lock add_jobs first.
         with self._tx() as cur:
             cur.execute(f"DELETE FROM {self.schema}.spaces WHERE id = %s", (space_id,))
+
+    def get_space(self, space_id: str) -> Space | None:
+        with self._tx() as cur:
+            cur.execute(
+                f"SELECT {self._SPACE_COLS}, {self._SPACE_ADD_COLS} FROM {self.schema}.spaces "
+                "WHERE id = %s",
+                (space_id,),
+            )
+            row = cur.fetchone()
+        return self._space(row) if row else None
 
     # ---------- domains ----------
     def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
@@ -501,6 +552,8 @@ class PostgresProjectDB(BaseProjectDB):
 
         if not updates:
             return
+        # Renames apply row by row, so a chained rename (a -> c with b -> a) may pass or fail
+        # depending on row order; swaps and two items with the same new name always fail.
         rows = ", ".join(["(%s, %s::text, %s::text)"] * len(updates))
         params = [v for u in updates for v in (u.domain_id, u.new_domain, u.description)]
         try:
@@ -674,8 +727,8 @@ class PostgresProjectDB(BaseProjectDB):
         return entry
 
     # ---------- topic writes ----------
-    def apply_changes(self, change_set: TopicChangeSet) -> list[TopicChangeResult]:
-        with self._tx() as cur:
+    def apply_changes(self, cur: Any | None, change_set: TopicChangeSet) -> list[TopicChangeResult]:
+        with self._cursor(cur) as cur:
             return write_change_set(cur, change_set, schema=self.schema)
 
     def update_decision(
@@ -737,6 +790,7 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
             # add_jobs and add_episode_events cascade with the Episodes; messages and Turns
             # belong to the project and may be shared with other spaces, so they stay.
+            # TODO(add-migration): lock order as in delete_space (add_jobs before Episodes).
             cur.execute(f"DELETE FROM {self.schema}.episodes WHERE space_id = %s", (space_id,))
 
     # ---------- search ----------
@@ -1286,3 +1340,302 @@ class PostgresProjectDB(BaseProjectDB):
             for row in rows
             if row[1] is not None
         ]
+
+    # ---------- Add: Episodes, messages, Turns ----------
+    def get_episodes(self, episode_ids: list[str]) -> list[Episode]:
+        if not episode_ids:
+            return []
+        with self._tx() as cur:
+            cur.execute(
+                f"SELECT {_EPISODE_COLS} FROM {self.schema}.episodes e WHERE e.id = ANY(%s)",
+                (list(episode_ids),),
+            )
+            found = {row[0]: _episode(row) for row in cur.fetchall()}
+        return [found[i] for i in dict.fromkeys(episode_ids) if i in found]
+
+    def list_episode_messages(self, episode_id: str) -> list[Message]:
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {", ".join(f"m.{name}" for name in _MESSAGE_MODEL_FIELDS)}
+                    FROM {self.schema}.episodes e
+                    JOIN {self.schema}.spaces s ON s.id = e.space_id
+                    JOIN {self.schema}.messages m ON m.project_id = s.project_id
+                        AND m.conversation_key = e.conversation_key
+                        AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                    WHERE e.id = %s ORDER BY m.msg_seq""",
+                (episode_id,),
+            )
+            rows = cur.fetchall()
+        return [
+            Message.model_validate(dict(zip(_MESSAGE_MODEL_FIELDS, r, strict=True))) for r in rows
+        ]
+
+    def update_episode(
+        self,
+        cur: Any | None,
+        episode_id: str,
+        summary: str | None,
+        embedding: list[float] | None,
+    ) -> None:
+        with self._cursor(cur) as cur:
+            cur.execute(
+                f"""UPDATE {self.schema}.episodes SET episode_summary = %s, embedding = %s::vector
+                    WHERE id = %s""",
+                (summary, _vector_text(embedding) if embedding is not None else None, episode_id),
+            )
+
+    def upsert_turns(self, cur: Any | None, turns: list[Turn]) -> None:
+        if not turns:
+            return
+        keys = [(t.project_id, t.conversation_key, t.turn_id) for t in turns]
+        if len(set(keys)) != len(keys):
+            raise ValueError("upsert_turns takes each Turn once")
+        if any(not t.message_ids for t in turns):
+            raise ValueError("A Turn needs at least one message id")
+        from psycopg2.extras import execute_values
+
+        with self._cursor(cur) as cur:
+            # A Turn read before is replaced only by a longer one that still covers it.
+            execute_values(
+                # One page: the whole batch in one statement.
+                cur,
+                f"""INSERT INTO {self.schema}.turns AS t
+                        (project_id, conversation_key, turn_id, message_ids, content, embedding)
+                    VALUES %s
+                    ON CONFLICT (project_id, conversation_key, turn_id) DO UPDATE
+                    SET message_ids = EXCLUDED.message_ids, content = EXCLUDED.content,
+                        embedding = EXCLUDED.embedding
+                    WHERE t.message_ids <@ EXCLUDED.message_ids""",
+                [
+                    (
+                        t.project_id,
+                        t.conversation_key,
+                        t.turn_id,
+                        list(t.message_ids),
+                        t.content,
+                        _vector_text(t.embedding) if t.embedding is not None else None,
+                    )
+                    for t in turns
+                ],  # fmt: skip
+                template="(%s, %s, %s, %s, %s, %s::vector)",
+                page_size=len(turns),
+            )
+
+    # ---------- Add jobs ----------
+    def _job(self, row: tuple) -> AddJob:
+        return AddJob.model_validate(dict(zip(_JOB_FIELDS, row, strict=True)))
+
+    def get_task_jobs(self, task_id: str) -> list[AddJob]:
+        # Who owns the Task is in organize_result (written by Add); the caller checks it.
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {", ".join(_JOB_FIELDS)} FROM {self.schema}.add_jobs
+                    WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id""",
+                (task_id,),
+            )
+            return [self._job(row) for row in cur.fetchall()]
+
+    def claim_job(self, stage: AddStage, lease: timedelta) -> AddJob | None:
+        stage = AddStage(stage)
+        if not AddStage.SEGMENT <= stage <= AddStage.ORGANIZE_ENTRIES:
+            raise ValueError(f"Jobs are claimed in stages 1-4, not {stage}")
+        # The stage is a literal, not a parameter, so the plan uses the partial claim index.
+        # A previous Episode that failed stays in its stage, so later Episodes of its
+        # conversation wait on it for good. An expired lease is claimed again without
+        # counting as a failure; SKIP LOCKED keeps concurrent claims on different jobs.
+        gate = ""
+        failed = f"'{AddOutcome.FAILED.value}'"  # a literal too: it matches the index predicate
+        if stage != AddStage.EXTRACT:
+            gate = f"""LEFT JOIN {self.schema}.add_jobs p ON p.episode_id = j.previous_episode_id
+                WHERE (p.episode_id IS NULL OR p.stage > {int(stage)}) AND"""
+        with self._tx() as cur:
+            cur.execute(
+                f"""WITH claimable AS (
+                        SELECT j.episode_id FROM {self.schema}.add_jobs j
+                        {gate or "WHERE"} j.stage = {int(stage)} AND j.outcome <> {failed}
+                          AND (j.lease_until IS NULL OR j.lease_until < now())
+                        ORDER BY j.accept_time, j.episode_id
+                        LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
+                    UPDATE {self.schema}.add_jobs j
+                    SET lease_token = %s, lease_until = now() + %s, update_time = now()
+                    FROM claimable WHERE j.episode_id = claimable.episode_id
+                    RETURNING {", ".join(f"j.{name}" for name in _JOB_FIELDS)}""",
+                # A fresh token per claim: an expired holder can never match a later claim.
+                (uuid.uuid4().hex, lease),
+            )
+            row = cur.fetchone()
+        return self._job(row) if row else None
+
+    def advance_job(self, cur: Any | None, job: AddJob, target_stage: AddStage) -> None:
+        if AddStage(target_stage) <= job.stage:
+            raise ValueError(f"A job moves forward: {job.stage} -> {target_stage}")
+        values = _job_values(job)
+        # Called first in a stage transaction: the lease is checked before any business write,
+        # and the job row is locked before Episode rows (the storage lock order).
+        with self._cursor(cur) as cur:
+            cur.execute(
+                f"""UPDATE {self.schema}.add_jobs
+                    SET stage = %s, user_id = %s, task_ids = %s, outcome = %s, drafts = %s,
+                        organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
+                        lease_token = NULL, lease_until = NULL, update_time = now()
+                    WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
+                (int(target_stage), *values, job.episode_id, int(job.stage), job.lease_token),
+            )
+            if cur.rowcount == 0:
+                raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
+
+    def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
+        with self._tx() as cur:
+            cur.execute(
+                f"""UPDATE {self.schema}.add_jobs
+                    SET attempt = attempt + 1,
+                        outcome = CASE WHEN attempt + 1 >= %s THEN %s ELSE outcome END,
+                        error = %s, lease_token = NULL, lease_until = NULL, update_time = now()
+                    WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
+                (
+                    MAX_JOB_ATTEMPTS,
+                    AddOutcome.FAILED.value,
+                    _json(error),
+                    job.episode_id,
+                    int(job.stage),
+                    job.lease_token,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
+
+    def _close_jobs(self, cur: Any, chosen: str, params: list[Any]) -> list[str]:
+        # SKIP LOCKED: an Episode that acceptance is appending to is closed on a later call.
+        cur.execute(
+            f"""WITH due AS ({chosen} FOR UPDATE SKIP LOCKED)
+                UPDATE {self.schema}.add_jobs j
+                SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL, update_time = now()
+                FROM due WHERE j.episode_id = due.episode_id RETURNING j.episode_id""",
+            params,
+        )
+        return [row[0] for row in cur.fetchall()]
+
+    def close_due_episodes(self, limit: int = 100) -> list[str]:
+        with self._tx() as cur:
+            return self._close_jobs(
+                cur,
+                f"""SELECT episode_id FROM {self.schema}.add_jobs
+                    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND close_due_time <= now()
+                    ORDER BY close_due_time, episode_id LIMIT %s""",
+                [limit],
+            )
+
+    def close_open_episodes(self, space_id: str, conversation_key: str | None = None) -> list[str]:
+        where, params = "space_id = %s", [space_id]
+        if conversation_key is not None:
+            where += " AND conversation_key = %s"
+            params.append(conversation_key)
+        with self._tx() as cur:
+            return self._close_jobs(
+                cur,
+                f"""SELECT episode_id FROM {self.schema}.add_jobs
+                    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND {where}
+                    ORDER BY accept_time, episode_id""",
+                params,
+            )
+
+    def split_episode(
+        self,
+        cur: Any | None,
+        current_episode: Episode,
+        new_episodes: list[Episode],
+        new_jobs: list[AddJob],
+    ) -> None:
+        # Checks first, so bad input writes nothing: one job per new Episode, in the same
+        # order, and every outcome a known AddOutcome (_job_values raises ValueError).
+        if not new_episodes or [e.id for e in new_episodes] != [j.episode_id for j in new_jobs]:
+            raise ValueError("new_episodes and new_jobs must name the same Episodes, in order")
+        rows = [(*_job_values(j), j) for j in new_jobs]
+        from psycopg2.errors import CheckViolation, ExclusionViolation
+        from psycopg2.extras import execute_values
+
+        new_ids = [e.id for e in new_episodes]
+        # TODO(add-migration): an Episode that acceptance opens during the split still points
+        # at the current Episode and is not relinked; opening and splitting need a shared lock.
+        with self._cursor(cur) as cur:
+            try:
+                # 1. Shrink the current Episode (same id) to the first segment. This comes
+                # before the inserts: the new ranges overlap its old one, and the exclusion
+                # constraint would reject them.
+                cur.execute(
+                    f"""UPDATE {self.schema}.episodes
+                            SET message_seq_start = %s, message_seq_end = %s, first_chat_time = %s,
+                                last_chat_time = %s
+                            WHERE id = %s""",
+                    (
+                        current_episode.message_seq_start,
+                        current_episode.message_seq_end,
+                        current_episode.first_chat_time,
+                        current_episode.last_chat_time,
+                        current_episode.id,
+                    ),  # fmt: skip
+                )
+                if cur.rowcount == 0:
+                    raise ValueError(f"Episode {current_episode.id} not found")
+                # 2. Insert the new Episodes; the caller chains previous_episode_id, the first
+                # one pointing at the current Episode.
+                execute_values(
+                    cur,
+                    f"""INSERT INTO {self.schema}.episodes (id, space_id, conversation_key,
+                                message_seq_start, message_seq_end, previous_episode_id,
+                                first_chat_time, last_chat_time) VALUES %s""",
+                    [
+                        (
+                            e.id,
+                            e.space_id,
+                            e.conversation_key,
+                            e.message_seq_start,
+                            e.message_seq_end,
+                            e.previous_episode_id,
+                            e.first_chat_time,
+                            e.last_chat_time,
+                        )
+                        for e in new_episodes
+                    ],  # fmt: skip
+                    page_size=len(new_episodes),
+                )
+                # 3. Insert their jobs at stage 2: they are already segmented, so they skip S1.
+                # The current job is not touched; the worker advances it with advance_job.
+                execute_values(
+                    cur,
+                    f"""INSERT INTO {self.schema}.add_jobs (stage, user_id, task_ids, outcome,
+                                drafts, organize_result, topic_ids, episode_id, project_id, space_id,
+                                conversation_key, previous_episode_id, domain_ids, accept_time)
+                            VALUES %s""",
+                    [
+                        (
+                            int(AddStage.EXTRACT),
+                            *values,
+                            j.episode_id,
+                            j.project_id,
+                            j.space_id,
+                            j.conversation_key,
+                            j.previous_episode_id,
+                            list(j.domain_ids),
+                            j.accept_time,
+                        )
+                        for *values, j in rows
+                    ],  # fmt: skip
+                    page_size=len(rows),
+                )
+                # 4. Jobs and Episodes that followed the current one now follow the last new
+                # Episode. Job rows before Episode rows, the order every job write uses. The new
+                # Episodes are excluded: the first one points at the current Episode on purpose.
+                for table, key in (("add_jobs", "episode_id"), ("episodes", "id")):
+                    touch = ", update_time = now()" if table == "add_jobs" else ""
+                    cur.execute(
+                        f"""UPDATE {self.schema}.{table} SET previous_episode_id = %s{touch}
+                                WHERE previous_episode_id = %s AND NOT ({key} = ANY(%s))""",
+                        (new_ids[-1], current_episode.id, new_ids),
+                    )
+            except (ExclusionViolation, CheckViolation) as e:
+                # A range overlaps another Episode, or ends before it starts. The transaction
+                # is aborted; the caller's `with transaction()` rolls the whole stage back.
+                raise ValueError(
+                    f"Episode ranges of the split are invalid: {e.diag.message_primary}"
+                ) from e

@@ -718,9 +718,7 @@ def test_project_sdk_parameters(client, posted_requests, fetched_requests):
         user_id="member",
         include_memory_view=["project"],
         space_ids=["A", "B"],
-        domains="ops",
-        project_result_format="item",
-        project_item_types=["decision"],
+        conversation_id="codex:release",
     )
     body = _json_payload(posted_requests[-1])
     assert body == {
@@ -728,10 +726,8 @@ def test_project_sdk_parameters(client, posted_requests, fetched_requests):
         "user_id": "member",
         "include_memory_view": ["project"],
         "space_ids": ["A", "B"],
-        "domains": "ops",
-        "memory_limit_number": 9,
-        "project_result_format": "item",
-        "project_item_types": ["decision"],
+        "conversation_id": "codex:release",
+        "memory_limit_number": 10,
     }
     client.get_memory_by_id(memory_id="decision-1")
     assert "params" not in fetched_requests[-1]
@@ -761,7 +757,7 @@ def test_project_review_sdk_views_and_scope(client, posted_requests):
         include_memory_view=["project"],
     )
     req = _json_payload(posted_requests[-1])
-    assert req["space_ids"] == "space-a" and req["include_memory_view"] == ["project"]
+    assert req["space_ids"] == ["space-a"] and req["include_memory_view"] == ["project"]
     client.get_memory(space_id="space-a", page=2, size=3, filter={"related_id": "agent"})
     assert _json_payload(posted_requests[-1]) == {
         "space_id": "space-a",

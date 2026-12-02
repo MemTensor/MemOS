@@ -90,11 +90,12 @@ def topic_create(entries=(), sources=(), domain="开发", name="存储选型", u
 
 def create(db, space, entries=(), sources=(), **kw):
     (result,) = db.apply_changes(
+        None,
         TopicChangeSet(
             space_id=space.id,
             accept_time=now(),
             creates=[topic_create(entries, sources, **kw)],
-        )
+        ),
     )
     assert result.operation == "ADD"
     return result.topic_id
@@ -102,7 +103,7 @@ def create(db, space, entries=(), sources=(), **kw):
 
 def update(db, space, **kw):
     return db.apply_changes(
-        TopicChangeSet(space_id=space.id, accept_time=now(), updates=[TopicUpdate(**kw)])
+        None, TopicChangeSet(space_id=space.id, accept_time=now(), updates=[TopicUpdate(**kw)])
     )
 
 
@@ -178,11 +179,12 @@ def test_get_topics_detail_keeps_order_and_skips_unknown(db, space):
 def test_create_with_unknown_domain_rolls_back(db, space):
     with pytest.raises(DomainNotFoundError):
         db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=now(),
                 creates=[topic_create(name="ok"), topic_create(name="x", domain="不存在")],
-            )
+            ),
         )
     assert db.list_topics(space.id).total == 0
 
@@ -206,6 +208,29 @@ def test_get_entry_returns_decision_for_child_ids(db, space):
         assert got == d and (got.topic_id, got.space_id) == (topic_id, space.id)
     assert db.get_entry(t.id) == t
     assert db.get_entry("missing") is None
+
+
+def test_entry_ids_carry_their_type(db, space):
+    topic_id = create(
+        db,
+        space,
+        entries=[
+            decision(
+                history=[DecisionCard(content="A", chat_time=at(1), user_ids=[])],
+                conflicts=[ConflictCard(content="C", chat_time=at(2), user_ids=[])],
+            ),
+            experience(),
+            timeline(),
+        ],
+    )
+    topic = detail(db, topic_id)
+    (d,), (e,), (t,) = topic.decisions, topic.experiences, topic.timeline
+    ids = {"decision": [d.id, d.history[0].id, d.conflicts[0].id], "experience": [e.id],
+           "timeline": [t.id]}  # fmt: skip
+    for entry_type, entry_ids in ids.items():
+        for entry_id in entry_ids:
+            prefix, _, rest = entry_id.partition("_")
+            assert (prefix, len(rest)) == (entry_type, 32), entry_id
 
 
 # ---------- update ----------
@@ -253,12 +278,13 @@ def test_update_fields_entries_and_sources(db, space):
 def test_results_list_creates_then_updates(db, space):
     old = create(db, space)
     results = db.apply_changes(
+        None,
         TopicChangeSet(
             space_id=space.id,
             accept_time=now(),
             updates=[TopicUpdate(topic_id=old, expected_version=1, topic_summary="x")],
             creates=[topic_create(name="new")],
-        )
+        ),
     )
     assert [r.operation for r in results] == ["ADD", "UPDATE"] and results[1].topic_id == old
 
@@ -269,6 +295,7 @@ def test_version_conflict_rolls_back_whole_batch(db, space):
     update(db, space, topic_id=b, expected_version=1, topic_summary="v2")
     with pytest.raises(VersionConflictError):
         db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=now(),
@@ -282,7 +309,7 @@ def test_version_conflict_rolls_back_whole_batch(db, space):
                     ),
                     TopicUpdate(topic_id=b, expected_version=1, topic_summary="stale"),
                 ],
-            )
+            ),
         )
     assert db.list_topics(space.id).total == 2
     topic_a = detail(db, a)
@@ -467,15 +494,19 @@ def test_clear_space_rejects_older_tasks(db, space):
     for accept_time in (cleared - timedelta(seconds=1), cleared):
         with pytest.raises(SpaceClearedError):
             db.apply_changes(
-                TopicChangeSet(space_id=space.id, accept_time=accept_time, creates=[topic_create()])
+                None,
+                TopicChangeSet(
+                    space_id=space.id, accept_time=accept_time, creates=[topic_create()]
+                ),
             )
     assert db.list_topics(space.id).total == 0
     db.apply_changes(
+        None,
         TopicChangeSet(
             space_id=space.id,
             accept_time=cleared + timedelta(seconds=1),
             creates=[topic_create(name="fresh")],
-        )
+        ),
     )
     assert db.list_topics(space.id).total == 1
 
@@ -643,7 +674,7 @@ def test_list_entries_filters_compare_entry_modification_times(db, space):
 
 def test_missing_space_and_unknown_ids(db):
     with pytest.raises(SpaceNotFoundError):
-        db.apply_changes(TopicChangeSet(space_id="missing", accept_time=now()))
+        db.apply_changes(None, TopicChangeSet(space_id="missing", accept_time=now()))
     with pytest.raises(SpaceNotFoundError):
         db.clear_space("missing")
     assert db.get_topics_detail(None, ["topic_missing"]) == []

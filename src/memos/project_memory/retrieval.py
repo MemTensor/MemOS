@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from memos.log import get_logger
 from memos.project_memory.index import Vector, terms
 from memos.project_memory.store import Hit, Scope
-from memos.project_memory.views import PROJECT_ITEM_TYPES, budget
+from memos.project_memory.views import budget
 
 
 if TYPE_CHECKING:
@@ -108,8 +108,6 @@ class ProjectRetrieval:
         personal: Callable | None = None,
         *,
         threshold: float = 0.45,
-        result_format: str = "topic",
-        item_types: frozenset[str] = PROJECT_ITEM_TYPES,
     ) -> dict:
         deadline = asyncio.get_running_loop().time() + budget(0.46)
         # Scope errors fail the entire request, including mixed searches.
@@ -140,8 +138,6 @@ class ProjectRetrieval:
                 session,
                 limit,
                 threshold,
-                result_format,
-                item_types,
             )
             lanes["project"] = hits
             project_ready.set_result(hits)
@@ -152,9 +148,9 @@ class ProjectRetrieval:
             vector = await shared_vector
             if vector is None:
                 return
-            published = await asyncio.to_thread(self.store.search_windows, scope, vector, limit)
-            if published is not None:
-                evidence.extend(published)
+            evidence.extend(
+                await asyncio.to_thread(self.store.search_messages, scope, vector, limit, threshold)
+            )
 
         async def recall_personal() -> None:
             if personal is None:
@@ -181,8 +177,7 @@ class ProjectRetrieval:
         calls = []
         if "project" in views:
             calls.append(run("project", recall_project))
-            if result_format == "topic":
-                calls.append(run("evidence", recall_evidence))
+            calls.append(run("evidence", recall_evidence))
         if any(v in PERSONAL_GROUPS for v in views):
             calls.append(run("personal", recall_personal))
         await asyncio.gather(*calls)
@@ -193,14 +188,24 @@ class ProjectRetrieval:
         else:
             selected = next(iter(lanes.values()), [])[:limit]
         data = {PERSONAL_GROUPS[v]: [] for v in views if v in PERSONAL_GROUPS}
+        project = {
+            "topics": [],
+            "decisions": [],
+            "experiences": [],
+            "timelines": [],
+            # Storage currently publishes per-conversation segments; this bucket
+            # is for episodes that aggregate multiple conversations.
+            "episodes": [],
+            "messages": evidence,
+        }
         if "project" in views:
-            data["project_item_list" if result_format == "item" else "topic_detail_list"] = []
-            if result_format == "topic":
-                data["project_evidence_list"] = evidence
+            data["project_mem"] = project
         personal_buckets = {}
         for hit in selected:
             if hit.bucket is None:
-                data[hit.group].append(hit.data)
+                project[hit.group].append(hit.data)
+                for entry in hit.entries:
+                    project[entry.group].append(entry.data)
                 continue
             bucket_key = (hit.group, hit.bucket["cube_id"])
             if bucket_key not in personal_buckets:
@@ -211,7 +216,6 @@ class ProjectRetrieval:
             bucket["memories"].append(hit.data)
             if "total_nodes" in bucket:
                 bucket["total_nodes"] = len(bucket["memories"])
-        for group in ("topic_detail_list", "project_item_list"):
-            if group in data:
-                data[group].sort(key=lambda row: -row["relativity"])
+        for rows in project.values():
+            rows.sort(key=lambda row: -row["relativity"])
         return data
