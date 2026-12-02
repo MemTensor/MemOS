@@ -26,6 +26,7 @@ from memos.memories.textual.tree_text_memory.retrieve.internet_retriever_factory
 from memos.memories.textual.tree_text_memory.retrieve.retrieve_utils import FastTokenizer
 from memos.plugins.component_bootstrap import build_plugin_context
 from memos.plugins.manager import plugin_manager
+from memos.project_dbs.factory import ProjectDBFactory
 
 
 if TYPE_CHECKING:
@@ -63,6 +64,14 @@ def build_graph_db_config(user_id: str = "default") -> dict[str, Any]:
             "config": graph_db_backend_map[graph_db_backend],
         }
     )
+
+
+def build_project_db_config():
+    """The project DB config of the API server (memos.api.handlers.config_builders), imported
+    when called: memos.api.handlers imports the scheduler."""
+    from memos.api.handlers.config_builders import build_project_db_config as build
+
+    return build()
 
 
 def build_vec_db_config() -> dict[str, Any]:
@@ -261,6 +270,7 @@ def init_components() -> dict[str, Any]:
 
     # Build component configurations
     graph_db_config = build_graph_db_config()
+    project_db_config = build_project_db_config()
     llm_config = build_llm_config()
     feedback_llm_config = build_feedback_llm_config()
     embedder_config = build_embedder_config()
@@ -274,6 +284,7 @@ def init_components() -> dict[str, Any]:
 
     # Create component instances
     graph_db = GraphStoreFactory.from_config(graph_db_config)
+    project_db = ProjectDBFactory.from_config(project_db_config)
     llm = LLMFactory.from_config(llm_config)
     feedback_llm = LLMFactory.from_config(feedback_llm_config)
     embedder = EmbedderFactory.from_config(embedder_config)
@@ -289,6 +300,8 @@ def init_components() -> dict[str, Any]:
         feedback_reranker_config=feedback_reranker_config,
         internet_retriever_config=internet_retriever_config,
     )
+    # Same shared project_db as the API server (component_init), so plugins always have one.
+    plugin_context["shared"]["project_db"] = project_db
     plugin_manager.init_components(plugin_context)
 
     # Pass graph_db to mem_reader for recall operations (deduplication, conflict detection)

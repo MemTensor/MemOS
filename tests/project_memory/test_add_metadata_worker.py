@@ -4,11 +4,11 @@ from memos.llms.usage import CHAT, record_usage
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_metadata import MetadataWorker
 from memos.project_memory.add_store import json_value
-from tests.project_memory import test_add_publish
-from tests.project_memory.test_add_publish import _commit, _episode, _recall
+from tests.project_memory import test_committed_retrieval
+from tests.project_memory.test_committed_retrieval import _commit, _episode, _recall
 
 
-metadata_db = test_add_publish.setup
+metadata_db = test_committed_retrieval.setup
 
 
 def test_attachment_indexes_entries_without_touching_the_topic_vector():
@@ -84,7 +84,7 @@ def _hub(summary):
 
 
 def test_worker_recovers_publishes_and_retains_unmerged_context(metadata_db):
-    store, _, _, _, space = metadata_db
+    store, _, _, _, space, _ = metadata_db
     topic = _seed(store, space)
     _attach(store, space, topic, "pending", "Rehearsal", 1, ["pending"])
     hub = _hub("Rehearsal")
@@ -95,15 +95,10 @@ def test_worker_recovers_publishes_and_retains_unmerged_context(metadata_db):
     assert row["topic_summary"] == "Rehearsal"
     assert row["metadata_writes"] == 1
     assert row["extra"]["metadata_pending"] == []
+    # The overview vector records its own model; the Entries keep theirs.
+    assert row["extra"]["topic_embedding_model_id"] == "overview"
+    assert row["embedding_model_id"] == "fixture"
     with store.transaction(readonly=True) as cur:
-        cur.execute(
-            "SELECT kind, embedding_model FROM memos_project.pm_retrieval_items WHERE root_id=%s",
-            (topic,),
-        )
-        assert {r["kind"]: r["embedding_model"] for r in cur} == {
-            "topic": "overview",
-            "timeline": "fixture",
-        }
         cur.execute("SELECT detail FROM add_episode_events WHERE event='metadata_done'")
         detail = cur.fetchone()["detail"]
         assert detail["applied"] and detail["usage"][0]["total_tokens"] == 5
@@ -117,7 +112,7 @@ def test_worker_recovers_publishes_and_retains_unmerged_context(metadata_db):
 
 
 def test_new_generation_wins_even_if_old_worker_finishes_last(metadata_db):
-    store, _, _, _, space = metadata_db
+    store, _, _, _, space, _ = metadata_db
     topic = _seed(store, space)
     _attach(store, space, topic, "a", "Earlier update", 1, ["a"])
     old = Mock()
@@ -140,7 +135,7 @@ def test_new_generation_wins_even_if_old_worker_finishes_last(metadata_db):
 
 
 def test_clearing_space_during_model_call_never_revives_topic(metadata_db):
-    store, view, retrieval, tenant, space = metadata_db
+    store, view, retrieval, tenant, space, _ = metadata_db
     topic = _seed(store, space)
     _attach(store, space, topic, "a", "Milestone reached", 1, ["a"])
     hub = Mock()
@@ -159,7 +154,7 @@ def test_clearing_space_during_model_call_never_revives_topic(metadata_db):
 def test_start_recovers_expired_lease_without_new_add_request(metadata_db):
     from threading import Event
 
-    store, _, _, _, space = metadata_db
+    store, _, _, _, space, _ = metadata_db
     topic = _seed(store, space)
     _attach(store, space, topic, "a", "Rehearsal", 1, ["a"])
     with store.transaction() as cur:
@@ -201,20 +196,29 @@ def test_start_recovers_expired_lease_without_new_add_request(metadata_db):
     assert result["topic_summary"] == "Rehearsal" and hub.write.call_count == 1
 
 
-def test_failed_publication_rolls_back_and_recovery_retries_only_the_side_task(
+def test_failed_metadata_write_rolls_back_and_recovery_retries_only_the_side_task(
     metadata_db, monkeypatch
 ):
     import pytest
 
     from memos.project_memory import add_metadata
 
-    store, _, _, _, space = metadata_db
+    store, _, _, _, space, _ = metadata_db
     topic = _seed(store, space)
     _attach(store, space, topic, "a", "Rehearsal", 1, ["a"])
     hub = _hub("Rehearsal")
     worker = MetadataWorker(store, hub, None, None)
+    record, calls = add_metadata._record, []
+
+    def offline_once(*args, **kwargs):
+        # The first record is written in the metadata transaction, after the Topic update.
+        calls.append(args)
+        if len(calls) == 1:
+            raise ConnectionError("offline")
+        return record(*args, **kwargs)
+
     with monkeypatch.context() as scoped:
-        scoped.setattr(add_metadata, "publish_topics", Mock(side_effect=ConnectionError("offline")))
+        scoped.setattr(add_metadata, "_record", offline_once)
         with pytest.raises(ConnectionError):
             worker.process_one()
     (previous,) = store.read_topics(space)

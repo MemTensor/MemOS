@@ -53,7 +53,7 @@ def now() -> datetime:
 def space(db):
     return db.create_space(
         f"project_{uuid.uuid4().hex}", "s", domains=[Domain(domain="开发"), Domain(domain="运维")]
-    )
+    )[0]
 
 
 def decision(content="采用方案B", minute=10, users=("user_a",), **kw):
@@ -81,8 +81,8 @@ def topic_create(entries=(), sources=(), domain="开发", name="存储选型", u
         topic_description="描述",
         entries=list(entries),
         sources=list(sources),
-        create_time=at(0),
-        update_time=at(updated),
+        first_chat_time=at(0),
+        last_chat_time=at(updated),
         embedding=[0.1] * DIM,
         **kw,
     )
@@ -107,7 +107,7 @@ def update(db, space, **kw):
 
 
 def detail(db, topic_id):
-    (topic,) = db.get_topics_detail([topic_id])
+    (topic,) = db.get_topics_detail(None, [topic_id])
     return topic
 
 
@@ -145,7 +145,10 @@ def test_create_then_get_full_topic(db, space):
         "存储选型",
         1,
     )
-    assert (topic.create_time, topic.update_time) == (at(0), at(60))  # chat times as given
+    assert (topic.first_chat_time, topic.last_chat_time) == (at(0), at(60))  # as given
+    # create_time / update_time are written by storage, with the stamp of the write
+    assert topic.create_time == topic.update_time == topic.decisions[0].create_time
+    assert topic.create_time.tzinfo is not None
     assert topic.sources == [
         Source(user_id=["u1", "u2"], conversation_id="c1"),
         Source(user_id=["u1"], agent_id="codex"),
@@ -166,9 +169,9 @@ def test_create_then_get_full_topic(db, space):
 def test_get_topics_detail_keeps_order_and_skips_unknown(db, space):
     a = create(db, space, name="a", entries=[decision()])
     b = create(db, space, name="b")
-    assert [t.id for t in db.get_topics_detail([b, "topic_missing", a, b])] == [b, a]
-    assert db.get_topics_detail([]) == []
-    (header,) = db.get_topics_detail([a], with_entries=False)
+    assert [t.id for t in db.get_topics_detail(None, [b, "topic_missing", a, b])] == [b, a]
+    assert db.get_topics_detail(None, []) == []
+    (header,) = db.get_topics_detail(None, [a], with_entries=False)
     assert header.topic_name == "a" and header.decisions == []
 
 
@@ -218,7 +221,7 @@ def test_update_fields_entries_and_sources(db, space):
         expected_version=1,
         domain="运维",
         topic_summary="新摘要",
-        update_time=at(90),
+        last_chat_time=at(90),
         upsert_entries=[
             decision("新结论", 4, id=by_content["旧结论"].id),
             timeline("新进展", 40),
@@ -234,12 +237,17 @@ def test_update_fields_entries_and_sources(db, space):
         "描述",
         2,
     )
-    assert (topic.create_time, topic.update_time) == (at(0), at(90))
+    assert (topic.first_chat_time, topic.last_chat_time) == (at(0), at(90))
+    created = topic.create_time
+    assert topic.update_time > created
     assert {d.content: d.version for d in topic.decisions} == {"保留": 1, "新结论": 2}
     assert [t.content for t in topic.timeline] == ["新进展"]
     assert topic.sources == [Source(user_id=["u1"]), Source(user_id=["u2"], agent_id="codex")]
+    before = topic.update_time
     update(db, space, topic_id=topic_id, expected_version=2, topic_summary="x")
-    assert detail(db, topic_id).update_time == at(90)  # omitted: kept
+    after = detail(db, topic_id)
+    assert after.last_chat_time == at(90)  # omitted: kept
+    assert after.create_time == created and after.update_time > before  # every write
 
 
 def test_results_list_creates_then_updates(db, space):
@@ -298,7 +306,7 @@ def test_update_errors(db, space, kwargs, error):
 
 
 def test_update_cannot_touch_topic_of_another_space(db, space):
-    other = db.create_space("p", "other", domains=[Domain(domain="开发")])
+    other, _ = db.create_space("p", "other", domains=[Domain(domain="开发")])
     foreign = create(db, other)
     with pytest.raises(TopicNotFoundError):
         update(db, space, topic_id=foreign, expected_version=1, topic_summary="x")
@@ -413,13 +421,10 @@ def test_delete_entry_ids_take_active_rows_and_cascade(db, space):
 
 
 def test_experiences_can_be_retired_and_reactivated(db, space):
-    plain = create(db, space, name="plain", updated=600)
-    # 5h older, but one verified experience (+6h): ranks first while it is active
     topic_id = create(
         db,
         space,
         name="exp",
-        updated=600 - 5 * 60,
         entries=[
             experience(status="verified", task_intent="kept"),
             experience(task_intent="born retired").model_copy(
@@ -434,32 +439,28 @@ def test_experiences_can_be_retired_and_reactivated(db, space):
     assert x.extra.card.task_intent == "kept"
     assert [len(topic.decisions), len(topic.timeline)] == [1, 1]
     assert topic.decisions[0].status == topic.timeline[0].status == EntryStatus.ACTIVE
-    assert [t.id for t in db.list_topics(space.id).items] == [topic_id, plain]
 
     retired = x.model_copy(update={"status": EntryStatus.ARCHIVED})
     update(db, space, topic_id=topic_id, expected_version=1, upsert_entries=[retired])
     assert detail(db, topic_id).experiences == []
     assert db.list_entries(topic_id, "experience").total == 0
-    assert db.list_topics(space.id).items[1].experiences == []
-    got = db.get_entry(x.id)
-    assert (got.status, got.version) == (EntryStatus.ARCHIVED, 2)
-    assert [t.id for t in db.list_topics(space.id).items] == [plain, topic_id]  # no bonus
+    assert db.list_topics(space.id).items[0].experiences == []
+    assert db.get_entry(x.id) is None  # a retired experience is not read by id
 
+    # delete_entry_ids takes ACTIVE rows only: the retired row stays and can come back
     update(db, space, topic_id=topic_id, expected_version=2, delete_entry_ids=[x.id])
-    assert db.get_entry(x.id) is not None  # delete_entry_ids takes ACTIVE rows only
-
     active = x.model_copy(update={"status": EntryStatus.ACTIVE})
     update(db, space, topic_id=topic_id, expected_version=3, upsert_entries=[active])
-    assert [e.id for e in detail(db, topic_id).experiences] == [x.id]
-    assert [t.id for t in db.list_topics(space.id).items] == [topic_id, plain]
+    assert [(e.id, e.version) for e in detail(db, topic_id).experiences] == [(x.id, 3)]
+    assert db.get_entry(x.id).status == EntryStatus.ACTIVE
 
 
 # ---------- clear and delete ----------
 def test_clear_space_rejects_older_tasks(db, space):
     create(db, space)
-    assert db.clear_space(space.id) == 1
+    assert db.clear_space(space.id) is None
     assert db.list_topics(space.id).total == 0
-    cleared = db.list_spaces(space.project_id, [space.id])[0].clear_time
+    cleared = db.assert_spaces([space.id])[0].clear_time
     assert cleared is not None
     assert [d.domain for d in db.list_domains(space.id)]  # domains kept
     # before and equal are both rejected (stamps derive from the DB clock, not the host's)
@@ -483,8 +484,8 @@ def test_delete_topics_cascades_entries(db, space):
     a = create(db, space, entries=[decision()])
     b = create(db, space)
     (d,) = detail(db, a).decisions
-    assert db.delete_topics([a, "topic_missing"]) == 1
-    assert db.delete_topics([]) == 0
+    assert db.delete_topics([a, "topic_missing"]) is None
+    assert db.delete_topics([]) is None
     assert [t.id for t in db.list_topics(space.id).items] == [b]
     assert db.list_entries(a, "decision").total == 0 and db.get_entry(d.id) is None
 
@@ -502,7 +503,8 @@ def test_update_decision_replaces_content_and_clears_conflicts(db, space):
         ],
     )
     (old,) = detail(db, topic_id).decisions
-    new = db.update_decision(old.id, old.update_time, "采用方案D", embedding=[0.2] * DIM)
+    assert db.update_decision(old.id, old.update_time, "采用方案D", embedding=[0.2] * DIM) is None
+    new = db.get_entry(old.id)
     assert (new.id, new.content, new.conflicts, new.version) == (old.id, "采用方案D", [], 2)
     assert new.history == old.history and new.update_time > old.update_time
     assert db.get_entry(old.conflicts[0].id) is None
@@ -521,20 +523,15 @@ def test_update_decision_rejects_non_decision(db, space):
 
 
 # ---------- list_topics ----------
-def test_list_topics_ranks_by_importance(db, space):
-    plain = create(db, space, name="plain", updated=600)
-    # 11h older, but one open conflict (+12h) and one active decision (+4h): ranks first
-    hot = create(
-        db,
-        space,
-        name="hot",
-        updated=600 - 11 * 60,
-        entries=[decision(conflicts=[ConflictCard(content="c", chat_time=at(1), user_ids=[])])],
-    )
-    assert [t.id for t in db.list_topics(space.id).items] == [hot, plain]
-    (d,) = detail(db, hot).decisions
-    db.update_decision(d.id, d.update_time, "resolved")  # conflict gone: +4h only
-    assert [t.id for t in db.list_topics(space.id).items] == [plain, hot]
+def test_list_topics_orders_by_conversation_time(db, space):
+    # last_chat_time orders the page; writes to the topic row do not
+    a = create(db, space, name="a", updated=600)
+    b = create(db, space, name="b", updated=10)
+    assert [t.id for t in db.list_topics(space.id).items] == [a, b]
+    update(db, space, topic_id=b, expected_version=1, topic_summary="x")
+    assert [t.id for t in db.list_topics(space.id).items] == [a, b]
+    update(db, space, topic_id=b, expected_version=2, last_chat_time=at(700))
+    assert [t.id for t in db.list_topics(space.id).items] == [b, a]
 
 
 def test_list_topics_pages_are_stable_on_ties(db, space):
@@ -546,85 +543,102 @@ def test_list_topics_pages_are_stable_on_ties(db, space):
     assert db.list_topics(space.id, page=4, size=2).items == []
 
 
-def test_list_topics_previews_per_type_order(db, space):
-    conflict = [ConflictCard(content="c", chat_time=at(1), user_ids=[])]
+def test_list_topics_without_size_returns_every_topic(db, space):
+    ids = [create(db, space, name=f"t{i}") for i in range(12)]
+    page = db.list_topics(space.id, page=3, size=None)
+    assert sorted(t.id for t in page.items) == sorted(ids)
+    assert (page.total, page.size) == (12, None)
+
+
+def test_list_topics_previews_latest_chat_time_entries_per_type(db, space):
     topic_id = create(
         db,
         space,
-        entries=[
-            decision("new", 9),
-            decision("many users", 5, users=("a", "b")),
-            decision("conflicted", 1, conflicts=conflict),
-            decision("old", 0),
-            experience(1, confidence=0.9, task_intent="sure"),
-            experience(2, status="verified", confidence=0.3, task_intent="verified"),
-            experience(3, confidence=0.5, task_intent="newer"),
-            experience(0, confidence=0.5, task_intent="older"),
-            *[timeline(f"t{i}", 30 + i) for i in range(5)],
-        ],
-    )
-    (topic,) = db.list_topics(space.id, preview_size=3).items
+        entries=[decision("d_old1", 9), decision("d_old2", 1), timeline("t0", 35),
+                 experience(1, status="verified", task_intent="x_old")],
+    )  # fmt: skip
+    old = {d.content: d for d in detail(db, topic_id).decisions}
+    update(db, space, topic_id=topic_id, expected_version=1,
+           upsert_entries=[decision("d_new", 0), timeline("t1", 30),
+                           experience(2, task_intent="x_new")])  # fmt: skip
+    update(db, space, topic_id=topic_id, expected_version=2,
+           upsert_entries=[decision("d_old1", 9, id=old["d_old1"].id), timeline("t2", 31)])  # fmt: skip
+    (topic,) = db.list_topics(space.id, preview_size=2).items
     assert topic.id == topic_id
-    assert [d.content for d in topic.decisions] == ["conflicted", "many users", "new"]
+    # latest chat_time first, whenever the entry was written
+    assert [d.content for d in topic.decisions] == ["d_old1", "d_old2"]
     assert all(d.history == [] and d.conflicts == [] for d in topic.decisions)
-    assert [e.extra.card.task_intent for e in topic.experiences] == ["verified", "sure", "newer"]
-    assert [t.content for t in topic.timeline] == ["t2", "t3", "t4"]  # newest 3, oldest first
+    # verified status and confidence do not order the preview
+    assert [e.extra.card.task_intent for e in topic.experiences] == ["x_new", "x_old"]
+    assert [t.content for t in topic.timeline] == ["t0", "t2"]
     (empty,) = db.list_topics(space.id, preview_size=0).items
     assert empty.decisions == [] and empty.timeline == []
 
 
-def test_list_topics_filters_are_or_of_and_groups(db, space):
-    a = create(db, space, name="a", updated=10)
-    b = create(db, space, name="b", updated=20)
-    ta, tb = at(10), at(20)
+def test_list_topics_filters_compare_conversation_times(db, space):
+    a = create(db, space, name="a", updated=600)  # modification times play no part
+    b = create(db, space, name="b", updated=10)
+    ta, tb, start = at(600), at(10), at(0)  # last_chat_time of a, b; first_chat_time of both
 
     def ids(filters):
         return {t.id for t in db.list_topics(space.id, filters=filters).items}
 
     assert ids(None) == ids([]) == {a, b}
-    assert ids([TopicFilter(update_time=TimeRange(gt=ta))]) == {b}
-    both = TopicFilter(create_time=TimeRange(lte=at(0)), update_time=TimeRange(lte=ta))
-    assert ids([both]) == {a}
+    assert ids([TopicFilter(update_time=TimeRange(gt=tb))]) == {a}
+    both = TopicFilter(create_time=TimeRange(lte=start), update_time=TimeRange(lte=tb))
+    assert ids([both]) == {b}
     assert ids(
-        [TopicFilter(update_time=TimeRange(lt=ta)), TopicFilter(update_time=TimeRange(gte=tb))]
-    ) == {b}
+        [TopicFilter(update_time=TimeRange(lt=tb)), TopicFilter(update_time=TimeRange(gte=ta))]
+    ) == {a}
+    assert ids([TopicFilter(update_time=TimeRange(eq=ta))]) == {a}
+    assert ids([TopicFilter(create_time=TimeRange(gt=start))]) == set()
     assert ids([TopicFilter()]) == {a, b}
-    assert ids([TopicFilter(update_time=TimeRange(gt=tb))]) == set()
-    assert db.list_topics(space.id, filters=[TopicFilter(update_time=TimeRange(gt=ta))]).total == 1
+    assert ids([TopicFilter(update_time=TimeRange(gt=ta))]) == set()
+    assert db.list_topics(space.id, filters=[TopicFilter(update_time=TimeRange(gt=tb))]).total == 1
 
 
 # ---------- list_entries ----------
-def test_list_entries_by_type_with_paging(db, space):
+def add_entries(db, space, topic_id, version, *entries):
+    """One update per entry, so each gets its own update_time."""
+    for entry in entries:
+        update(db, space, topic_id=topic_id, expected_version=version, upsert_entries=[entry])
+        version += 1
+    return version
+
+
+def test_list_entries_latest_chat_time_first_with_paging(db, space):
     history = [DecisionCard(content="h", chat_time=at(0), user_ids=[])]
-    topic_id = create(
-        db,
-        space,
-        entries=[
-            *[decision(f"d{i}", i, history=history) for i in range(3)],
-            *[timeline(f"t{i}", 50 - i) for i in range(3)],
-        ],
-    )
+    topic_id = create(db, space, entries=[decision("d0", 9, history=history), timeline("t0", 30)])
+    version = add_entries(db, space, topic_id, 1, decision("d1", 5, history=history),
+                          decision("d2", 1, history=history))  # fmt: skip
+    add_entries(db, space, topic_id, version, timeline("t1", 31), timeline("t2", 29))
     page = db.list_entries(topic_id, "decision", page=1, size=2)
-    assert page.total == 3 and [d.content for d in page.items] == ["d2", "d1"]
+    assert page.total == 3 and [d.content for d in page.items] == ["d0", "d1"]
     assert page.items[0].history[0].content == "h"
     assert [d.content for d in db.list_entries(topic_id, "decision", page=2, size=2).items] == [
-        "d0"
+        "d2"
     ]
-    assert [t.content for t in db.list_entries(topic_id, "timeline").items] == ["t2", "t1", "t0"]
+    # timeline too: latest chat_time first, whenever written
+    assert [t.content for t in db.list_entries(topic_id, "timeline").items] == ["t1", "t0", "t2"]
     assert db.list_entries(topic_id, "experience").total == 0
 
 
-def test_list_entries_filters_compare_chat_time(db, space):
-    topic_id = create(db, space, entries=[decision(f"d{i}", i) for i in range(4)])
+def test_list_entries_filters_compare_entry_modification_times(db, space):
+    topic_id = create(db, space, entries=[decision("d0", 9)])
+    add_entries(db, space, topic_id, 1, *[decision(f"d{i}", 9 - i) for i in (1, 2, 3)])
+    by_content = {d.content: d for d in db.list_entries(topic_id, "decision").items}
+    t0, t2 = by_content["d0"].update_time, by_content["d2"].create_time
     page = db.list_entries(
         topic_id,
         "decision",
         filters=[
-            TopicFilter(update_time=TimeRange(lte=at(0))),
-            TopicFilter(create_time=TimeRange(gte=at(2))),
+            TopicFilter(update_time=TimeRange(lte=t0)),
+            TopicFilter(create_time=TimeRange(gte=t2)),
         ],
     )
     assert page.total == 3 and {d.content for d in page.items} == {"d0", "d2", "d3"}
+    eq = db.list_entries(topic_id, "decision", filters=[TopicFilter(create_time=TimeRange(eq=t2))])
+    assert [d.content for d in eq.items] == ["d2"]
 
 
 def test_missing_space_and_unknown_ids(db):
@@ -632,7 +646,7 @@ def test_missing_space_and_unknown_ids(db):
         db.apply_changes(TopicChangeSet(space_id="missing", accept_time=now()))
     with pytest.raises(SpaceNotFoundError):
         db.clear_space("missing")
-    assert db.get_topics_detail(["topic_missing"]) == []
+    assert db.get_topics_detail(None, ["topic_missing"]) == []
     assert db.list_topics("missing").total == 0
 
 

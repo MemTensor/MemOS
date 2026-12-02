@@ -156,7 +156,7 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
     assert committed["commit_key"] == "one:1" and committed["topic_id"] == topic["id"]
     assert committed["outcome"] == "committed" and committed["stage"] == "done"
     assert topic["version"] == 1
-    assert topic["create_time"].isoformat() == "2026-11-19T03:00:00+00:00"
+    assert topic["first_chat_time"].isoformat() == "2026-11-19T03:00:00+00:00"
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT entry_type, content, version FROM project_entries")
         assert cursor.fetchone() == {

@@ -556,8 +556,9 @@ def prepare_merge(hub: ModelHub, plan: dict) -> dict:
         times = [draft["chat_time"] for draft in drafts if draft.get("chat_time")]
         times.extend(ep["last_chat_time"] for ep in episodes if ep.get("last_chat_time"))
         firsts = times + [ep["first_chat_time"] for ep in episodes if ep.get("first_chat_time")]
-        proposed["create_time"] = proposed.get("create_time") or min(firsts, key=time_key)
-        proposed["update_time"] = max([proposed.get("update_time"), *times], key=time_key)
+        # Conversation times; create_time / update_time are storage's modification times.
+        proposed["first_chat_time"] = proposed.get("first_chat_time") or min(firsts, key=time_key)
+        proposed["last_chat_time"] = max([proposed.get("last_chat_time"), *times], key=time_key)
         append = {}
         modifies_entries = any(draft["kind"] == "decision" for draft in drafts)
         for field in _TOPIC_LISTS:
@@ -604,8 +605,8 @@ def rebase_append_only(changeset: dict, topics: list[dict]) -> dict:
         current["anchor_keys"] = sorted(
             set(current.get("anchor_keys") or []) | set(anchor_keys(current["anchors"]))
         )
-        current["update_time"] = max(
-            [current.get("update_time"), edit["topic"].get("update_time")], key=time_key
+        current["last_chat_time"] = max(
+            [current.get("last_chat_time"), edit["topic"].get("last_chat_time")], key=time_key
         )
         edit.update(topic=current, expected_version=current["version"])
     return result

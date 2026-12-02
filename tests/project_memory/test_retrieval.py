@@ -1,11 +1,4 @@
-from memos.project_memory.index import split_turn, terms
-
-
-def test_long_turn_round_trips_without_changing_the_shared_text():
-    original = ("共享原文\n" * 550) + "结尾"
-    chunks = list(split_turn(original))
-    assert "".join(chunks) == original
-    assert all(0 < len(chunk) <= 2000 for chunk in chunks)
+from memos.project_memory.index import terms
 
 
 def test_chinese_and_error_codes_are_searchable():
@@ -18,7 +11,14 @@ def test_mixed_ranks_favor_current_session_then_distinct_content():
     from memos.project_memory.store import Hit
 
     lanes = [
-        [Hit("topic_detail_list", {"id": "a", "topic_summary": "SQLite migration"}, 1, True)],
+        [
+            Hit(
+                "topic_detail_list",
+                {"id": "a", "topic_summary": "SQLite migration", "relativity": 0.7},
+                1,
+                True,
+            )
+        ],
         [
             Hit("memory_detail_list", {"id": "b", "memory": "SQLite migration"}, 1),
             Hit("memory_detail_list", {"id": "c", "memory": "rollback procedure"}, 0.8),
@@ -26,13 +26,8 @@ def test_mixed_ranks_favor_current_session_then_distinct_content():
     ]
     selected, truncated = mix(lanes, 2)
     assert [hit.data["id"] for hit in selected] == ["a", "c"] and truncated
-    assert selected[0].data["relativity"] >= selected[1].data["relativity"]
-
-
-def test_cacheable_turn_requires_explicit_confirmation():
-    from memos.project_memory.index import Turn
-
-    assert Turn.model_fields["cache_policy"].default == "live"
+    assert selected[0].data["relativity"] == 0.7
+    assert "relativity" not in selected[1].data
 
 
 def test_time_budgets_scale_from_the_environment(monkeypatch):
@@ -42,3 +37,48 @@ def test_time_budgets_scale_from_the_environment(monkeypatch):
     assert budget(0.46) == 0.46
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "4")
     assert budget(0.10) == 0.4
+
+
+def test_skeleton_keeps_message_ids_and_omits_tool_output():
+    from memos.project_memory.add_turns import group_turns, turn_skeleton
+
+    messages = [
+        {"message_id": "u", "role": "user", "content": "inspect build"},
+        {
+            "message_id": "a",
+            "role": "assistant",
+            "content": "checking",
+            "tool_calls": [{"function": {"name": "build", "arguments": "verbose args"}}],
+        },
+        {"message_id": "t", "role": "tool", "content": "verbose output"},
+        {"message_id": "r", "role": "assistant", "content": "all tests passed"},
+    ]
+    (turn,) = group_turns(messages)
+    assert [m["message_id"] for m in turn] == ["u", "a", "t", "r"]
+    content = turn_skeleton(turn)
+    assert all(s in content for s in ("inspect build", "build", "all tests passed"))
+    assert "verbose" not in content and "checking" not in content
+
+
+def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
+    """The reads go through project_db: a pool alone (add store or DSN) cannot serve them."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pytest
+
+    from fastapi import FastAPI
+
+    from memos.api.handlers.project_retrieval import project_retrieval_lifespan
+    from memos.exceptions import ConfigurationError
+
+    monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
+    app = FastAPI()
+    with (
+        pytest.raises(ConfigurationError, match="project_db"),
+        project_retrieval_lifespan(app, {"project_add_store": SimpleNamespace(pool=Mock())}),
+    ):
+        pass
+    assert getattr(app.state, "project_retrieval", None) is None
+    with project_retrieval_lifespan(app, {}):  # no database at all: retrieval stays off
+        assert getattr(app.state, "project_retrieval", None) is None

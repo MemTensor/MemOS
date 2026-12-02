@@ -16,10 +16,10 @@ from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
 from memos.project_memory.store import Scope
-from tests.project_memory import test_add_publish
+from tests.project_memory import test_committed_retrieval
 
 
-retrieval_setup = test_add_publish.setup
+retrieval_setup = test_committed_retrieval.setup
 
 
 @pytest.fixture
@@ -712,7 +712,7 @@ def test_stage3_metadata_and_stage4_entries_publish_independently(
     redis_url = os.getenv("REDIS_TEST_URL")
     if not redis_url:
         pytest.skip("REDIS_TEST_URL is required")
-    store, _, retrieval, tenant, space = retrieval_setup
+    store, _, retrieval, tenant, space, _ = retrieval_setup
     scope = Scope(tenant, (space,), ("开发",))
     entry_text = "Limit perworker connections to eight."
     summary = "Connection pool allocation"
@@ -913,3 +913,101 @@ def test_attached_episode_retries_on_its_original_topic(store, monkeypatch, fail
         assert [call.args[0] for call in hub.write.call_args_list].count("episode.formation") == 1
     finally:
         runtime.stop()
+
+
+def _draft_writer(summary, message_id, quote):
+    """An extraction that keeps one decision, so the Episode keeps its summary."""
+    hub = Mock()
+    hub.write.return_value = {
+        "episode_summary": summary,
+        "drafts": [
+            {"kind": "decision", "message_id": message_id, "quote": quote, "content": quote}
+        ],
+    }
+    return hub
+
+
+def test_extraction_embeds_the_accepted_turn_and_the_episode_summary(store):
+    """Acceptance stores the Turn skeleton without a vector; extraction fills it and the
+    Episode summary's vector."""
+    work = []
+    hub = _draft_writer("run checks, all green", "q", "run checks")
+    runtime = EpisodeAddRuntime(
+        store, hub, work.extend, Mock(), embedder=lambda texts: [[1, 0, 0] for _ in texts]
+    )
+    runtime.accept(
+        SimpleNamespace(
+            user_id="member",
+            space_ids=["test"],
+            messages=[
+                {"role": "user", "message_id": "q", "content": "run checks"},
+                {
+                    "role": "assistant",
+                    "message_id": "c",
+                    "content": "checking",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "id": "call",
+                            "function": {"name": "check", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "message_id": "t", "tool_call_id": "call", "content": "verbose"},
+                {"role": "assistant", "message_id": "a", "content": "all green"},
+            ],
+        )
+    )
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT embedding FROM turns")
+        assert cur.fetchall() == [{"embedding": None}]
+    runtime.handle([work.pop()])
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT turn_id, message_ids, content, embedding::text FROM turns")
+        (turn,) = cur.fetchall()
+        assert turn["turn_id"] == "q" and turn["message_ids"] == ["q", "c", "t", "a"]
+        assert turn["content"] == "成员：run checks\nAgent：all green\n工具：check"
+        assert turn["embedding"] == "[1,0,0]"
+        cur.execute("SELECT episode_summary, embedding::text FROM episodes")
+        assert cur.fetchall() == [
+            {"episode_summary": "run checks, all green", "embedding": "[1,0,0]"}
+        ]
+
+
+def test_transient_embedding_failure_retries_the_summary_vector(store):
+    """A provider failure leaves the Turn without a vector and retries the extraction; the
+    retry fills both vectors and writes the summary once."""
+    work = []
+    hub = _draft_writer("verify release", "v", "verify release")
+    down = ConnectionError("provider unavailable")
+    embed = Mock(side_effect=[down, down, [[1, 0, 0]], [[0, 1, 0]]])
+    clock = [datetime.now(timezone.utc)]
+    runtime = EpisodeAddRuntime(
+        store, hub, work.extend, Mock(), clock=lambda: clock[0], embedder=embed
+    )
+    runtime.accept(
+        SimpleNamespace(
+            user_id="member",
+            space_ids=["test"],
+            messages=[
+                {"role": "user", "message_id": "v", "content": "verify release"},
+                {"role": "assistant", "message_id": "r", "content": "release verified"},
+            ],
+        )
+    )
+    runtime.handle([work.pop()])
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT content, embedding FROM turns")
+        assert cur.fetchall() == [
+            {"content": "成员：verify release\nAgent：release verified", "embedding": None}
+        ]
+        cur.execute("SELECT episode_summary,embedding FROM episodes")
+        assert cur.fetchone() == {"episode_summary": None, "embedding": None}
+    clock[0] += timedelta(seconds=5)
+    runtime.recover()
+    runtime.handle([work.pop()])
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT embedding::text FROM turns")
+        assert [row["embedding"] for row in cur] == ["[1,0,0]"]
+        cur.execute("SELECT episode_summary,embedding::text FROM episodes")
+        assert cur.fetchone() == {"episode_summary": "verify release", "embedding": "[0,1,0]"}

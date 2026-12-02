@@ -52,7 +52,7 @@ def test_total_is_capped_at_72_hours():
     assert rank_time(T0, signals)[0] == T0 + timedelta(hours=72)
 
 
-def test_rank_time_adds_bonus_to_update_time():
+def test_rank_time_adds_bonus_to_last_chat_time():
     when, bonus = rank_time(T0, RankSignals(open_conflicts=1, conversations=3))
     assert bonus["total"] == 18
     assert when == T0 + timedelta(hours=18)

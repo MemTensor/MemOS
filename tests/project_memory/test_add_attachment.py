@@ -5,11 +5,11 @@ import pytest
 from memos.project_memory.add_attachment import attach_plan, pending_formation_plans
 from memos.project_memory.add_extraction import jsonable
 from memos.project_memory.add_merge import VersionConflictError
-from tests.project_memory import test_add_commit, test_add_publish
+from tests.project_memory import test_add_commit, test_committed_retrieval
 
 
 store = test_add_commit.store
-setup = test_add_publish.setup
+setup = test_committed_retrieval.setup
 
 
 def make_plan(store, eid, *, standalone=False):
@@ -169,9 +169,9 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
     from memos.project_memory.add_commit import commit_changeset
     from memos.project_memory.add_index import index_changeset
     from memos.project_memory.add_merge import prepare_merge
-    from tests.project_memory.test_add_publish import _episode
+    from tests.project_memory.test_committed_retrieval import _episode
 
-    store, _, _, tenant, space = setup
+    store, _, _, tenant, space, _ = setup
     eid, text = "first", "池大小设为 16"
     _episode(store, space, eid, text, "开发")
     initial = {
@@ -255,12 +255,16 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
     commit_changeset(store, eid, 1, index_changeset(edit, embed, 3, model_id="next"))
     with store.transaction(readonly=True) as cur:
         cur.execute(
-            """SELECT id, embedding_model, embedding::text AS vector
-                       FROM memos_project.pm_retrieval_items WHERE tenant_id=%s""",
-            (tenant,),
+            "SELECT id, embedding::text AS vector FROM project_entries WHERE topic_id=%s",
+            (old["id"],),
         )
-        vectors = {row["id"]: (row["embedding_model"], row["vector"]) for row in cur.fetchall()}
-    assert vectors[old["id"]] == ("legacy", "[1,0,0]")
+        entries = {row["id"]: row["vector"] for row in cur.fetchall()}
+        cur.execute("SELECT embedding::text AS vector, extra FROM topics WHERE id=%s", (old["id"],))
+        topic = cur.fetchone()
+    # The overview keeps the legacy model; Entries switch model only with their vectors.
+    entry_model = topic["extra"]["embedding_model_id"]
+    overview_model = topic["extra"].get("topic_embedding_model_id", entry_model)
+    assert (overview_model, topic["vector"]) == ("legacy", "[1,0,0]")
     expected = ("next", "[0,1,0]") if mode == "new_model" else ("legacy", "[1,0,0]")
-    assert vectors[did] == expected
-    assert vectors[old["timeline"][0]["id"]] == expected
+    assert (entry_model, entries[did]) == expected
+    assert (entry_model, entries[old["timeline"][0]["id"]]) == expected

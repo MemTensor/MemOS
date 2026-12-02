@@ -1,3 +1,5 @@
+import re
+
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -8,7 +10,9 @@ from memos.configs.base import BaseConfig
 class PostgresProjectDBConfig(BaseConfig):
     """PostgreSQL + pgvector configuration for project memory storage.
 
-    Tables live in the fixed schema ``project_memory`` (see sql/postgres_init.sql).
+    Tables live in the schema ``schema_name`` (default ``project_memory``, see
+    sql/postgres_init.sql); the Add plugin installs and writes the same tables, so both must
+    name the same schema (the API reads PROJECT_MEMORY_POSTGRES_SCHEMA for both).
     """
 
     host: str = Field(..., description="Database host")
@@ -16,6 +20,10 @@ class PostgresProjectDBConfig(BaseConfig):
     user: str = Field(..., description="Database user")
     password: str = Field(..., description="Database password")
     db_name: str = Field(..., description="Database name")
+    schema_name: str = Field(
+        default="project_memory",
+        description="Schema holding the project memory tables; a lowercase SQL identifier",
+    )
     minconn: int = Field(default=1, ge=1, description="Minimum pooled connections")
     maxconn: int = Field(default=10, ge=1, description="Maximum pooled connections")
     embedding_dimension: int = Field(
@@ -23,11 +31,18 @@ class PostgresProjectDBConfig(BaseConfig):
     )
     text_search_parser: Literal["zhparser", "simple"] = Field(
         default="zhparser",
-        description="Parser behind project_memory.zh; simple is for local tests without zhparser",
+        description="Parser behind <schema_name>.zh; simple is for local tests without zhparser",
     )
     auto_init: bool = Field(
         default=True, description="Create schema and tables on startup if missing"
     )
+
+    @field_validator("schema_name")
+    @classmethod
+    def validate_schema_name(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", value):
+            raise ValueError("schema_name must be a lowercase SQL identifier")
+        return value
 
     @model_validator(mode="after")
     def validate_pool(self):

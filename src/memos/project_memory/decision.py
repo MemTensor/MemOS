@@ -1,8 +1,6 @@
-"""决策模块：两次模型调用（《决策抽取 · 维护 · 冲突处理 模块方案评审》§5）。
+"""决策模块的更新与落库（《决策抽取 · 维护 · 冲突处理 模块方案评审》§5）：Add 的 merge 阶段调用。
+抽取与核对在 add_extraction。
 
-    𝒰 = 𝒲 ∘ 𝒢 ∘ ℳ ∘ 𝒱 ∘ 𝒳
-    𝒳  第一次调用：判定 + 抽取（9 个字段）             → extract()
-    𝒱  代码核对：成员消息、原话、sure、content、listed  → verify()
     ℳ  第二次调用：更新 + 冲突识别与解决（8 个字段）    → update()
     𝒢  代码护栏：动作由代码按模型给的指向和条件重算      → decide()
     𝒲  落库：五种动作的状态转移 + 三条不变式            → apply()
@@ -12,15 +10,12 @@
 
 from __future__ import annotations
 
-import re
-import unicodedata
-
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .add_limits import LIMITS, cut_at_sentence
 from .judge import ModelError
-from .prompts import DECISION_EXTRACT, DECISION_UPDATE
+from .prompts import DECISION_UPDATE
 from .types import (
     OP_ADD,
     OP_CONFLICT,
@@ -33,7 +28,6 @@ from .types import (
     Episode,
     HistoryItem,
     InvariantError,
-    Msg,
     Source,
 )
 
@@ -42,125 +36,7 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 
-MAX_TOPIC_DECISIONS = 50
 CATEGORIES = ("范围", "对外约定", "共同约定")
-
-
-# ── 归一与逐字核对 ──────────────────────────────────────────────────────────
-
-
-def norm(s: str) -> str:
-    """全半角归一（NFKC）+ 空白压成一个空格，再逐字比。"""
-    s = unicodedata.normalize("NFKC", s or "")
-    return re.sub(r"\s+", " ", s).strip()
-
-
-def contains(haystack: str, needle: str) -> bool:
-    return bool(needle) and norm(needle) in norm(haystack)
-
-
-# ── 𝒳 第一次调用：判定 + 抽取 ───────────────────────────────────────────────
-
-
-def _row(m: Msg) -> dict[str, Any]:
-    out: dict[str, Any] = {"id": m.id, "role": m.role, "text": m.text}
-    if m.is_member:
-        out["name"] = m.speaker
-    return out
-
-
-def extract_inputs(ep: Episode, members: list[str]) -> dict[str, Any]:
-    """决策不读工具返回：只给成员的话和 Agent 的回复。"""
-
-    def keep(ms: list[Msg]) -> list[dict[str, Any]]:
-        return [_row(m) for m in ms if m.role in ("member", "agent")]
-
-    return {"prev": keep(ep.prev), "episode": keep(ep.messages), "members": members}
-
-
-def extract(hub: ModelHub, ep: Episode, members: list[str]) -> tuple[bool, list[DecisionDraft]]:
-    if not ep.members:
-        return False, []  # 没有成员消息：不调模型
-    out = hub.write("dec.extract", DECISION_EXTRACT, extract_inputs(ep, members))
-    has = bool(out.get("has_decision"))
-    drafts: list[DecisionDraft] = []
-    for row in out.get("decisions") or []:
-        if not isinstance(row, dict):
-            continue
-        drafts.append(
-            DecisionDraft(
-                message_id=str(row.get("message_id") or ""),
-                quote=str(row.get("quote") or ""),
-                content=row.get("content"),
-                category=str(row.get("category") or ""),
-                change_reason=row.get("change_reason"),
-                sure=bool(row.get("sure", False)),
-                final=bool(row.get("final", False)),
-                approved_by=[str(x) for x in row.get("approved_by") or []],
-                listed=[str(x) for x in row.get("listed") or []],
-            )
-        )
-    return has and bool(drafts), drafts
-
-
-# ── 𝒱 代码核对 ─────────────────────────────────────────────────────────────
-
-
-def verify(
-    ep: Episode, drafts: list[DecisionDraft], members: list[str]
-) -> tuple[list[DecisionDraft], list[dict[str, Any]]]:
-    by_id = {m.id: m for m in ep.messages}
-    ordered = list(ep.prev) + list(ep.messages)
-    kept: list[DecisionDraft] = []
-    dropped: list[dict[str, Any]] = []
-
-    def drop(d: DecisionDraft, reason: str) -> None:
-        dropped.append(
-            {
-                "kind": "decision",
-                "reason": reason,
-                "message_id": d.message_id,
-                "quote": d.quote,
-                "content": d.content,
-            }
-        )
-
-    for d in drafts:
-        m = by_id.get(d.message_id)
-        if m is None or not m.is_member:
-            drop(d, "message_id 不是这一段里成员的消息")
-            continue
-        if not contains(m.text, d.quote):
-            drop(d, "source_mismatch：原话在那条成员消息里找不到")
-            continue
-        if not d.sure:
-            drop(d, "sure=false：看不出要不要团队照做，不写入")
-            continue
-        if not d.content:
-            drop(d, "content 为空：找不到所指的内容，暂缓")
-            continue
-        d.content = cut_at_sentence(d.content, LIMITS.decision)[0]
-        if d.category not in CATEGORIES:
-            d.category = "共同约定"
-        # 代码从消息元数据补说话人与时间：说话人就是这项结论的负责人
-        d.user_id, d.name, d.time = m.user_id or m.name, m.speaker, m.chat_time
-        # 「已和谁确认」要能在原话里落到人身上：照原方案（T1 §2.3），名字须在成员名单里、
-        # 不是说话人本人，并且在那条消息里出现过。项目记忆实测里大模型常把「已和 X 确认」编出来。
-        d.approved_by = [n for n in d.approved_by if n in members and n != d.name and n in m.text]
-        before = _agent_text_before(ordered, d.message_id)
-        d.listed = [x for x in d.listed if contains(before, x)]
-        kept.append(d)
-    return kept, dropped
-
-
-def _agent_text_before(ordered: list[Msg], message_id: str) -> str:
-    buf: list[str] = []
-    for m in ordered:
-        if m.id == message_id:
-            break
-        if m.role == "agent":
-            buf.append(m.text)
-    return "\n".join(buf)
 
 
 # ── ℳ 第二次调用：更新 + 冲突识别与解决 ───────────────────────────────────────

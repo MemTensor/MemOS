@@ -3,9 +3,10 @@ import uuid
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 # Import message types from core types module
-from memos.api.project_fields import ProjectAddFields, ProjectScopeFields, ProjectSearchFields
+from memos.api.project_fields import ProjectAddFields, ProjectSearchFields
 from memos.log import get_logger
 from memos.types import MessageList, MessagesType, PermissionDict, SearchMode
 
@@ -375,7 +376,7 @@ class APISearchRequest(BaseRequest, ProjectSearchFields):
     user_id: str = Field(..., description="User ID")
 
     # Project fields (include_memory_view, space_ids, domains, conversation_id,
-    # memory_limit_number, project_item_types, project_result_format) come from ProjectSearchFields.
+    # memory_limit_number) come from ProjectSearchFields.
 
     # ==== Cube scoping ====
     readable_cube_ids: list[str] | None = Field(
@@ -946,21 +947,38 @@ class AddStatusRequest(BaseRequest):
 
 class ProjectListRequest(BaseRequest):
     space_id: str
-    mem_cube_id: str | None = None
+    # Recognize conflicting scopes for the existing INVALID_PARAM response.
+    mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
     size: int | None = Field(None, ge=1)
     page_size: int | None = Field(None, ge=1)
     filter: dict[str, Any] | None = None
 
 
+class ProjectEntryListRequest(BaseRequest):
+    model_config = {"extra": "forbid"}
+
+    topic_id: str = Field(min_length=1)
+    type: Literal["decision", "experience", "timeline"]
+    mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    page: int = Field(1, ge=1)
+    size: int = Field(10, ge=1, le=50)
+
+
 class ProjectMessagesRequest(BaseRequest):
+    model_config = {"extra": "forbid"}
+
     conversation_id: str = Field(min_length=1)
     space_id: str | None = None
     message_limit_number: int | None = Field(None, ge=1)
     user_id: str | None = None
 
 
-class GetMemoryRequest(BaseRequest, ProjectScopeFields):
+class GetMemoryRequest(BaseRequest):
     """Request model for getting memories."""
 
     mem_cube_id: str = Field(..., description="Cube ID")
@@ -991,7 +1009,13 @@ class DeleteMemoryRequest(BaseRequest):
     """Request model for deleting memories."""
 
     writable_cube_ids: list[str] | None = Field(None, description="Writable cube IDs")
-    memory_ids: list[str] | None = Field(None, description="Memory IDs")
+    memory_ids: list[str] | None = Field(
+        None,
+        description=(
+            "Memory IDs. When all of them start with `topic_`, those project memory topics "
+            "are deleted. Cannot be used together with space_id."
+        ),
+    )
     file_ids: list[str] | None = Field(None, description="File IDs")
     filter: dict[str, Any] | None = Field(
         None,
@@ -1018,7 +1042,10 @@ class DeleteMemoryRequest(BaseRequest):
     )
     space_id: str | None = Field(
         None,
-        description="Project memory: delete topics of this space (keeps the space itself).",
+        description=(
+            "Project memory: clear all topics of this space (keeps the space and its domains). "
+            "Cannot be used together with memory_ids, file_ids, filter, user_id or session_id."
+        ),
     )
 
     @model_validator(mode="after")
@@ -1075,15 +1102,114 @@ class GetCreateKnowledgebaseData(BaseModel):
     id: str = Field(..., description="Knowledgebase id")
 
 
+class ProjectHit(BaseModel):
+    """A ranked result in one authorized project space."""
+
+    id: str
+    space_id: str
+    relativity: float
+
+
+class ProjectStatement(BaseModel):
+    content: str
+    time: str
+    user_ids: list[str]
+
+
+class ProjectHistoryStatement(ProjectStatement):
+    reason: str | None
+
+
+class ProjectTimelineItem(ProjectStatement):
+    id: str
+
+
+class ProjectDecisionFields(BaseModel):
+    user_labels: dict[str, str]
+    history: list[ProjectHistoryStatement] | None = None
+    conflicts: list[ProjectStatement] | None = None
+
+
+class ProjectExperienceFields(BaseModel):
+    task_intent: str
+    exp_status: Literal["verified", "candidate", "failed_attempt"]
+    confidence: float
+    lifecycle: Literal["active", "stale"]
+
+
+class ProjectDecisionItem(ProjectTimelineItem, ProjectDecisionFields):
+    pass
+
+
+class ProjectExperienceItem(ProjectTimelineItem, ProjectExperienceFields):
+    pass
+
+
+class ProjectTopicHit(ProjectHit):
+    domain: str
+    topic_name: str
+    topic_summary: str
+    topic_description: str
+    update_time: str
+    decisions: list[ProjectDecisionItem]
+    experiences: list[ProjectExperienceItem]
+    timeline: list[ProjectTimelineItem]
+
+
+class ProjectComponentHit(ProjectHit, ProjectStatement):
+    model_config = {"extra": "forbid"}
+    topic_id: str
+    domain: str
+    topic_name: str
+
+
+class ProjectTopicComponentHit(ProjectComponentHit):
+    topic_description: str
+
+
+class ProjectDecisionComponentHit(ProjectComponentHit, ProjectDecisionFields):
+    pass
+
+
+class ProjectExperienceComponentHit(ProjectComponentHit, ProjectExperienceFields):
+    pass
+
+
+class ProjectSourceRef(BaseModel):
+    message_id: str
+    source_path: str
+    start: int
+    end: int
+
+
+class ProjectEvidenceHit(BaseModel):
+    conversation_key: str
+    window_key: str
+    content: str
+    source_refs: list[ProjectSourceRef]
+    score: float
+
+
+class ProjectSearchData(BaseModel):
+    topic_detail_list: list[ProjectTopicHit] | None = None
+    project_item_list: (
+        list[
+            ProjectTopicComponentHit
+            | ProjectDecisionComponentHit
+            | ProjectExperienceComponentHit
+            | ProjectComponentHit
+        ]
+        | None
+    ) = None
+    project_evidence_list: list[ProjectEvidenceHit] | None = None
+
+
 class SearchMemoryData(BaseModel):
     """Data model for search memory response based on actual API."""
 
-    topic_detail_list: list[MemoryDetail] = Field(default_factory=list)
-    project_item_list: list[MemoryDetail] = Field(default_factory=list)
-    trajectory_detail_list: list[MemoryDetail] = Field(default_factory=list)
-    channels: list[str] = Field(default_factory=list)
-    degraded: list[str] = Field(default_factory=list)
-    truncated: bool = False
+    topic_detail_list: list[ProjectTopicHit] | None = None
+    project_item_list: list[MemoryDetail] | None = None
+    project_evidence_list: list[ProjectEvidenceHit] | None = None
 
     memory_detail_list: list[MemoryDetail] = Field(
         default_factory=list, alias="memory_detail_list", description="List of memory details"
@@ -1130,6 +1256,9 @@ class GetMemoryData(BaseModel):
     """Data model for search memory response based on actual API."""
 
     topic_detail_list: list[MemoryDetail] = Field(default_factory=list)
+    project_item_list: list[MemoryDetail] = Field(default_factory=list)
+    entry_detail_list: list[MemoryDetail] = Field(default_factory=list)
+    space_id: str | None = None
     memory_detail_list: list[MemoryDetail] = Field(
         default_factory=list, alias="memory_detail_list", description="List of memory details"
     )

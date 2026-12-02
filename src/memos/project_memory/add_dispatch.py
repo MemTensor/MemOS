@@ -64,7 +64,7 @@ TERMINAL_OUTCOMES = ("committed", "staged", "skipped", "failed")
 # add_jobs columns `advance` may set; `persist` and `episode` are handled apart.
 _JOB_FIELDS = {"stage", "outcome", "attempt", "drafts", "error", "next_retry_time", "topic_ids"}
 _JSON_FIELDS = {"drafts", "error"}
-_EPISODE_FIELDS = {"episode_summary", "topic_id"}
+_EPISODE_FIELDS = {"episode_summary", "topic_id", "embedding"}
 
 
 def label_for(episode: dict[str, Any]) -> str | None:
@@ -185,7 +185,7 @@ class EpisodeDispatch:
         `fields` are add_jobs columns (stage, outcome, attempt, drafts, error, next_retry_time,
         topic_ids) plus `organize_result`, the new transient hand-off (default: the lease's,
         without the work lease). `persist` sets persistent organize_result keys; `episode` sets
-        episodes columns (episode_summary, topic_id)."""
+        episodes columns (episode_summary, topic_id, embedding)."""
         from psycopg2 import sql
 
         unknown = set(fields) - _JOB_FIELDS - {"organize_result"}
