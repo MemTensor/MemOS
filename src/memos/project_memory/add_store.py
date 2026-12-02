@@ -21,9 +21,11 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 ("switch": true on an Episode split off at a work switch);
 - receipt       {"commit_key", "outcome", "topic_ids", "created_topic_ids", "warnings"}: the
                 commit receipt; add_jobs.topic_ids holds the same topic ids;
-- staged        {"status", "domain", "reason", "at", "attempts", "moved_to"}: Default Topic
+- staged        {"status", "reason", "at", "attempts", "moved_to"}: Default Topic
                 state; status active (outcome staged), moved (outcome committed,
-                episodes.topic_id set), archived / long_unassigned (outcome skipped);
+                episodes.topic_id set, add_jobs.topic_ids once its entries are committed),
+                archived / long_unassigned (outcome skipped);
+- attached_plan S3's Topic assignments (with the attachment key) that S4 merges into;
 - last_error    the last retryable error (PipelineError shape); add_jobs.error is the final one;
 - warnings      warnings raised before the commit (e.g. BOUNDARY_MODEL_UNAVAILABLE).
 """
@@ -164,7 +166,6 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "warnings": kept.get("warnings") or [],
         "last_error": kept.get("last_error"),
         "staged_status": staged.get("status"),
-        "staged_domain": staged.get("domain"),
         "staged_reason": staged.get("reason"),
         "staged_at": _parsed(staged.get("at")),
         "staged_attempts": int(staged.get("attempts") or 0),
