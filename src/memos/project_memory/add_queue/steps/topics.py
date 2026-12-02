@@ -1,22 +1,86 @@
-"""S3 topics: to be ported from the old runtime in a following commit."""
+"""S3 topics: decide the Topics an Episode advances, or stage it in the Default Topic.
+
+Recall reads every Topic of the Space (text, vector, anchors, the previous Episode's Topic, the
+conversation); the previous Episode is no basis when S1 found the member switched work.
+`organize_episode` asks the assignment model and, when enough Episodes are staged or the
+interval passed, runs Formation inline with this Episode as its carrier.
+
+- Assigned (the plan has assignments, this Episode's or Formation's): the Topic ownership,
+  new Topics and the metadata work are written by `attach_plan` in the stage transaction and
+  the job goes to ORGANIZE_ENTRIES (stage 4) with the plan in organize_result.attached_plan.
+- Staged: the plan is committed at once (`commit_changeset`: the staging receipt, other
+  staged Episodes' Formation updates) and the job ends DONE with outcome staged.
+"""
 
 from __future__ import annotations
 
-from memos.project_dbs.item import AddJob, AddStage
+from typing import Any
+
+from memos.project_dbs.item import AddJob, AddOutcome, AddStage
+from memos.project_memory.add_algorithm import organize_episode, recall_candidates
+from memos.project_memory.add_attachment import attach_plan
+from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
+from memos.project_memory.add_index import ranked_topics
+from memos.project_memory.add_merge import prepare_merge
 
 from .common import AddResult, AddStep
+
+
+def commit_key(job: AddJob) -> str:
+    """The receipt key of a commit made under this claim."""
+    return f"{job.episode_id}:{job.lease_token}"
 
 
 class TopicStep(AddStep):
     """Decide the topics of the Episode, update them and attach the timeline.
 
-    run: recall candidates (search_topics_by_*, get_topics_detail, get_space), set
-    job.topic_ids, job.organize_result and job.outcome; the target is ORGANIZE_ENTRIES
-    (stage 4), or DONE with outcome SKIPPED when there is nothing to file.
-    save: db.apply_changes(tx, change_set) with the topic creates and updates.
+    work: recall and organize; the target is ORGANIZE_ENTRIES (stage 4) with the plan, or DONE
+    with outcome staged and the prepared staging change set.
+    write: attach_plan, or commit_changeset for a staged Episode.
     """
 
     stage = AddStage.ORGANIZE_TOPICS
 
     def work(self, job: AddJob) -> AddResult:
-        raise NotImplementedError
+        episode = self.store.load_episode(job.episode_id)
+        if episode is None:
+            raise EpisodeFenceError("The Episode no longer exists")
+        if episode["attached_plan"]:
+            # Attached already (a job left by the previous runtime): go on to the entries.
+            return AddResult(target=AddStage.ORGANIZE_ENTRIES)
+        space = self.store.read_space(job.space_id)
+        if space is None:
+            raise EpisodeFenceError("The Space was removed")
+        topics = self.store.read_topics(job.space_id)
+        boundary = episode.get("boundary") or {}
+        if boundary and not boundary.get("continues_previous"):
+            # The member moved to other work: the previous Topic is no must-consider candidate
+            # and no previous-Episode basis for attaching.
+            episode = {**episode, "previous": None}
+        ranked, degraded = ranked_topics(self.store, episode, self.ctx.embedder)
+        plan = organize_episode(
+            self.ctx.hub,
+            episode,
+            recall_candidates(episode, topics, ranked, degraded=degraded),
+            self.store.read_staged(job.space_id),
+            space,
+            now=self.ctx.clock(),
+            formation_count=self.ctx.formation_count,
+            formation_interval=self.ctx.formation_interval,
+            all_topics=topics,
+        )
+        if plan["assignments"]:
+            return AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
+        job.outcome = AddOutcome.STAGED
+        return AddResult(
+            target=AddStage.DONE, data={"changeset": prepare_merge(self.ctx.hub, plan)}
+        )
+
+    def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
+        if plan := result.data.get("plan"):
+            attach_plan(cur, plan, carrier_id=job.episode_id)
+            self.ctx.wake_metadata()
+        elif changeset := result.data.get("changeset"):
+            receipt = commit_changeset(cur, job.episode_id, changeset, key=commit_key(job))
+            job.outcome = AddOutcome(receipt["outcome"])
+            job.topic_ids = list(receipt["topic_ids"])
