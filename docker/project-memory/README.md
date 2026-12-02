@@ -30,7 +30,9 @@ python3 docker/project-memory/smoke.py \
 
 ## Add 耗时与 token 计量
 
-`/product/add` 异步返回只代表已受理。Episode 仍在积攒 Turn 时，任务状态也会是 `completed`，所以 Add 是否处理完以 `GET /product/scheduler/status` 里的 `memory_views.project.metrics` 为准。
+`/product/add` 异步返回只代表已受理。Episode 仍在积攒 Turn 时，任务状态也会是 `completed`，所以 Add 是否处理完要看 `GET /product/scheduler/status`（不带 `user_id`，带 `task_id` 和可选的 `project_id`）里 `status` 为 `completed` 且 `memory_views.project.open_episode_messages` 为 0。
+
+耗时与用量不随状态返回，仅供开发与评测：由 `memos.project_memory.add_metrics.task_metrics` 从 `add_episode_events` 读出，字段如下。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -49,7 +51,7 @@ python3 docker/project-memory/smoke.py \
 - 事件时间取 API worker 时钟，只有提交完成的事件取数据库时钟。各分量最小取 0，避免两边时钟偏差产生负值。
 - `add_episode_events` 每个 Episode 约 6 到 12 行，随 Episode 级联删除，没有单独的保留期。
 
-冒烟脚本以 `metrics.completed_at` 判断完成，每次 Add 完成后打印一行 `METRIC`。其中 `sum_*` 是各 Episode 分量之和，多个 Space 的 Episode 并行处理，所以可能大于 `latency_ms`。加 `--metrics-out metrics.jsonl` 会把完整指标逐行写出。已有部署首次启动新版本时，会创建 Add 自有表 `add_episode_events`，需要对项目记忆 schema 的 CREATE 权限。服务账号没有该权限时，先用有权限的账号启动一次，或由管理员执行 `add_layout.ADD_TABLES` 中的建表语句。
+冒烟脚本按上面的状态规则判断完成，不打印计量。已有部署首次启动新版本时，会创建 Add 自有表 `add_episode_events`，需要对项目记忆 schema 的 CREATE 权限。服务账号没有该权限时，先用有权限的账号启动一次，或由管理员执行 `add_layout.ADD_TABLES` 中的建表语句。
 
 ## 配置与数据
 
@@ -83,6 +85,6 @@ python -m memos.project_memory.add_legacy_migrate \
   --mapping /path/to/spaces.json --project-id local-project
 ```
 
-PostgreSQL 源库使用 `--legacy-postgres-env LEGACY_DATABASE_DSN --source-schema project_memory`。运行前通过环境变量配置目标库和隔离 schema。确认预检后，在同一命令追加 `--apply --archive /path/to/history.json`。服务通过 `PROJECT_MEMORY_LEGACY_ARCHIVE=/path/to/history.json` 加载对应项目的只读历史。归档包含会话内容和回执，仅保存在具备访问控制的本机路径。
+PostgreSQL 源库使用 `--legacy-postgres-env LEGACY_DATABASE_DSN --source-schema project_memory`。运行前通过环境变量配置目标库和隔离 schema。确认预检后，在同一命令追加 `--apply --archive /path/to/history.json`。归档包含会话内容和回执，仅保存在具备访问控制的本机路径；服务不加载它，旧任务的状态不再通过 get/status 提供。
 
 对账报告包含迁入对象、归档例外与源数据摘要。保留旧库备份用于回查。清空新 Space 后，它的历史例外也受清空围栏约束。

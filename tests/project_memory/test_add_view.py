@@ -10,6 +10,7 @@ from memos.project_dbs.item import DomainUpdate
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_view import RelationalProjectView
 from tests.project_memory import test_add_store
+from tests.project_memory.helpers import task_status
 
 
 add_store = test_add_store.add_store
@@ -139,7 +140,7 @@ def test_clear_deletes_open_episodes_and_their_jobs(add_store, project_db):
         assert cursor.fetchone()["n"] == 0
         cursor.execute("SELECT count(*) AS n FROM messages")
         assert cursor.fetchone()["n"] == 1  # messages belong to the project and stay
-    assert accept.status("task", "member") is None  # the cleared Add is gone with its jobs
+    assert task_status(add_store, project_db, "task") is None  # cleared with its jobs
     space = add_store.read_space("space")
     assert space["formation_version"] == 5 and space["last_formation_time"] is None
     assert space["cleared_at"] is not None

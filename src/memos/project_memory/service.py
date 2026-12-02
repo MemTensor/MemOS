@@ -15,14 +15,21 @@ from memos.project_dbs.exceptions import (
     DomainRenameConflictError,
     SpaceNotFoundError,
 )
+from memos.project_dbs.item import AddOutcome, AddStage, DomainUpdate
 from memos.project_dbs.item import Domain as DomainRow
-from memos.project_dbs.item import DomainUpdate
 
-from .types import Domain, Space
+from .types import (
+    Domain,
+    ProjectMemoryViews,
+    ProjectTaskStatus,
+    ProjectTaskView,
+    Space,
+)
 
 
 if TYPE_CHECKING:
     from memos.project_dbs.base import BaseProjectDB
+    from memos.project_dbs.item import AddJob
     from memos.project_dbs.item import Space as SpaceRow
 
     from .add_view import RelationalProjectView
@@ -164,6 +171,49 @@ class ProjectMemoryService:
             raise LookupError("Space 不存在") from e
         return None
 
+    # ═════════════════════════════════ 任务状态 ════════════════════════════════
+
+    def task_status(self, task_id: str) -> dict[str, Any] | None:
+        """get/status: the project-memory status of a Task; None when it is unknown.
+
+        The task is looked up by task_id only; the gateway checks which project it belongs to."""
+        jobs = self.project_db.get_task_jobs(task_id)
+        if not jobs:
+            return None
+        status = min((_job_status(job) for job in jobs), key=_STATUS_PRIORITY.index)
+        memory_ids = sorted({topic for job in jobs for topic in job.topic_ids or []})
+        # A message accepted into several Spaces counts once.
+        open_messages: set[tuple[str, int]] = set()
+        for job in jobs:
+            task_range = _task_range(job, task_id)
+            if job.stage == AddStage.EPISODE_OPEN and task_range:
+                open_messages.update(
+                    (job.conversation_key, seq) for seq in range(task_range[0], task_range[1] + 1)
+                )
+        error = None
+        if status == "failed":
+            # The first non-empty error, as before.
+            error = next(
+                (
+                    dumped
+                    for job in jobs
+                    if job.error and (dumped := job.error.model_dump(mode="json"))
+                ),
+                None,
+            )
+        return ProjectTaskStatus(
+            task_id=task_id,
+            status=status,
+            memory_views=ProjectMemoryViews(
+                updated=len(memory_ids),
+                project=ProjectTaskView(
+                    memory_ids=memory_ids,
+                    open_episode_messages=len(open_messages),
+                    error=error,
+                ),
+            ),
+        ).model_dump(exclude_none=True)
+
 
 # ═════════════════════════════════ 参数整理 ══════════════════════════════════
 
@@ -236,3 +286,35 @@ def _in_request_order(rows: list[DomainRow], names: list[str]) -> list[DomainRow
 
 def _api_domain(row: DomainRow) -> Domain:
     return Domain(name=row.domain, description=row.description, domain_id=row.id or "")
+
+
+# ═════════════════════════════════ 任务状态读取 ══════════════════════════════
+
+# 一个 Episode 自己的状态；还在积累（EPISODE_OPEN）的算完成，其中未处理的消息另计。
+_OUTCOME_STATUS = {
+    AddOutcome.PENDING: "in_progress",
+    AddOutcome.COMMITTED: "completed",
+    AddOutcome.STAGED: "completed",
+    AddOutcome.SKIPPED: "completed",
+    AddOutcome.FAILED: "failed",
+}
+# 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
+_STATUS_PRIORITY = ("in_progress", "failed", "completed")
+
+
+def _job_status(job: AddJob) -> str:
+    # failed 先判：任何阶段的失败都算失败。
+    if job.outcome == AddOutcome.FAILED:
+        return "failed"
+    if job.stage == AddStage.EPISODE_OPEN:
+        return "completed"
+    return _OUTCOME_STATUS[job.outcome]  # AddJob 已校验 outcome，不在表里的值进不来
+
+
+def _organize(job: AddJob) -> dict[str, Any]:
+    """The Add-maintained organize_result keys (task_ranges, task_owners, ...)."""
+    return (job.organize_result.model_extra or {}) if job.organize_result is not None else {}
+
+
+def _task_range(job: AddJob, task_id: str) -> list[int] | None:
+    return (_organize(job).get("task_ranges") or {}).get(task_id)

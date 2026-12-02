@@ -220,5 +220,5 @@ define_hook(
 define_hook(
     H.PROJECT_MEMORY_TASK_STATUS,
     description="Status and memory_views of a project-memory task; None when unknown",
-    params=["task_id", "user_id"],
+    params=["task_id"],
 )
