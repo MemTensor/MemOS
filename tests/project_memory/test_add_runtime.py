@@ -31,7 +31,7 @@ def store():
         from psycopg2 import sql
 
         cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
-    db.close()
+    db.pool.closeall()
 
 
 def test_raw_messages_are_durable_if_queue_submission_fails(store):

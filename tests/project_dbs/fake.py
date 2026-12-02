@@ -344,7 +344,7 @@ class FakeProjectDB(BaseProjectDB):
     @staticmethod
     def _row(space_id, topic_id, entry_type, status, parent, card, extra, now) -> dict:
         return {
-            "id": str(uuid.uuid4()),
+            "id": f"{entry_type}_{uuid.uuid4().hex}",
             "topic_id": topic_id,
             "space_id": space_id,
             "entry_type": entry_type,

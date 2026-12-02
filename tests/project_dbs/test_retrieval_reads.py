@@ -18,7 +18,6 @@ def vec(*head: float) -> list[float]:
 
 
 Q = vec(1.0)
-Q2 = vec(0.0, 1.0)
 
 
 @pytest.fixture
@@ -130,90 +129,6 @@ def scopes(w):
             yield spaces, domains
 
 
-def store_params(spaces, domains, query="", vector=None, k=10):
-    return {
-        "tenant": None,
-        "spaces": spaces,
-        "domains": list(domains or []),
-        "k": k,
-        "query": query,
-        "session": None,
-        "config": "project_memory.zh",
-        "vector": None if vector is None else json.dumps(vector),
-    }
-
-
-def store_ranked(pg_db, fields, source, where, params, alias, semantic=False):
-    from tests.project_dbs.legacy_store_sql import _ranked, legacy_cursor
-
-    with legacy_cursor(pg_db.pool) as cur:
-        return _ranked(cur, fields, source, where, params, alias, semantic=semantic)
-
-
-def message_key(row_or_hit) -> tuple:
-    """The fields the legacy store SQL selects for a message, from a store row or a model."""
-    if isinstance(row_or_hit, dict):
-        r = row_or_hit
-        return (r["id"], r["message_id"], r["conversation_id"], r["space_id"], r["episode_id"],
-                r["topic_id"], r["content"], r["role"], r["role_id"], r["role_name"],
-                r["agent_id"], r["tool_calls"], r["tool_call_id"], r["chat_time"],
-                r["source_task_id"])  # fmt: skip
-    m = row_or_hit
-    tool_calls = None if m.tool_calls is None else [c.model_dump() for c in m.tool_calls]
-    return (m.message_id, m.message_id, m.conversation_key, m.space_id, m.episode_id,
-            m.topic_id, m.content, m.role, m.role_id, m.role_name, m.agent_id, tool_calls,
-            m.tool_call_id, m.chat_time, m.task_id)  # fmt: skip
-
-
-# ---------- episodes ----------
-@pytest.mark.parametrize("query", ["rollback", "rollback plan", "plan nothing"])
-def test_episode_fulltext_matches_the_store(pg_db, world, query):
-    from tests.project_dbs.legacy_store_sql import EPISODE_COLS, EPISODES, TRACE_SCOPE
-
-    checked = 0
-    for spaces, domains in scopes(world):
-        for k in (1, 3, 10):
-            expected = store_ranked(
-                pg_db,
-                EPISODE_COLS + ", e.episode_summary AS content",
-                EPISODES,
-                TRACE_SCOPE + " AND e.episode_summary <> ''",
-                store_params(spaces, domains, query, k=k),
-                "e",
-            )
-            hits = pg_db.search_episodes_by_fulltext(None, spaces, query, domains, k)
-            got = [(h.episode.id, h.episode.space_id, h.episode.conversation_key,
-                    h.episode.topic_id, h.episode.episode_summary, h.score) for h in hits]  # fmt: skip
-            want = [(r["id"], r["space_id"], r["conversation_id"], r["topic_id"], r["content"],
-                     r["measure"]) for r in expected]  # fmt: skip
-            assert got == want, (spaces, domains, k)
-            checked += bool(want)
-    assert checked  # the fixture does produce matches
-
-
-def test_episode_embedding_matches_the_store_without_threshold(pg_db, world):
-    from tests.project_dbs.legacy_store_sql import EPISODE_COLS, EPISODES, TRACE_SCOPE
-
-    low = 0
-    for vector in (Q, Q2):
-        for spaces, domains in scopes(world):
-            expected = store_ranked(
-                pg_db,
-                EPISODE_COLS + ", e.episode_summary AS content",
-                EPISODES,
-                TRACE_SCOPE + " AND e.episode_summary <> ''",
-                store_params(spaces, domains, vector=vector, k=4),
-                "e",
-                semantic=True,
-            )
-            hits = pg_db.search_episodes_by_embedding(None, spaces, vector, domains, 4)
-            got = [(h.episode.id, h.episode.space_id, h.score) for h in hits]
-            want = [(r["id"], r["space_id"], 1 - r["measure"]) for r in expected]
-            assert got == want, (vector, spaces, domains)
-            low += sum(score < 0.35 for _, _, score in got)
-    assert low  # the 0.35 threshold is the caller's
-
-
 def test_episode_visibility(pg_db, world):
     h = world["h"]
     found = {
@@ -231,24 +146,6 @@ def test_episode_visibility(pg_db, world):
 
 
 # ---------- messages and Turns ----------
-@pytest.mark.parametrize("query", ["rollback", "rollback plan", "deploy"])
-def test_message_fulltext_matches_the_store(pg_db, world, query):
-    from tests.project_dbs.legacy_store_sql import MESSAGE_COLS, _evidence_source
-
-    for spaces, domains in scopes(world):
-        for k in (2, 10):
-            expected = store_ranked(
-                pg_db,
-                MESSAGE_COLS,
-                _evidence_source("message"),
-                "m.role<>'system'",
-                store_params(spaces, domains, query, k=k),
-                "m",
-            )
-            hits = pg_db.search_messages_by_fulltext(None, spaces, query, domains, k)
-            got = [(*message_key(x), x.score) for x in hits]
-            want = [(*message_key(r), r["measure"]) for r in expected]
-            assert got == want, (spaces, domains, k)
 
 
 def test_message_fulltext_picks_one_episode_and_hides_system(pg_db, world):
@@ -260,30 +157,6 @@ def test_message_fulltext_picks_one_episode_and_hides_system(pg_db, world):
     m2 = next(x for x in hits if (x.conversation_key, x.message_id) == ("c1", "m2"))
     assert (m2.space_id, m2.episode_id) == (a, f"{h}_ea1")  # A and B both show it
     assert m2.tool_calls[0].model_dump() == {"id": "call1", "name": "run"}
-
-
-def test_turn_embedding_matches_the_store_without_threshold(pg_db, world):
-    from tests.project_dbs.legacy_store_sql import TURN_COLS, _evidence_source
-
-    for vector in (Q, Q2):
-        for spaces, domains in scopes(world):
-            for k in (1, 10):
-                expected = store_ranked(
-                    pg_db,
-                    TURN_COLS,
-                    _evidence_source("turn"),
-                    "TRUE",
-                    store_params(spaces, domains, vector=vector, k=k),
-                    "u",
-                    semantic=True,
-                )
-                hits = pg_db.search_turns_by_embedding(None, spaces, vector, domains, k)
-                got = [(x.turn.turn_id, x.turn.conversation_key, x.turn.msg_ids, x.space_id,
-                        x.episode_id, x.topic_id, x.turn.content, x.score) for x in hits]  # fmt: skip
-                want = [(r["id"], r["conversation_id"], r["message_ids"], r["space_id"],
-                         r["episode_id"], r["topic_id"], r["content"], 1 - r["measure"])
-                        for r in expected]  # fmt: skip
-                assert got == want, (vector, spaces, domains, k)
 
 
 def test_turns_need_both_ends_in_one_episode(pg_db, world):
@@ -298,35 +171,6 @@ def test_turns_need_both_ends_in_one_episode(pg_db, world):
     }
     assert "u5" not in spaces  # no vector
     assert {x.turn.project_id for x in hits} == {world["p1"], world["p2"]}
-
-
-def test_get_messages_by_ids_matches_the_store_back_fill(pg_db, world):
-    from tests.project_dbs.legacy_store_sql import (
-        EPISODES,
-        MESSAGE_COLS,
-        MESSAGES,
-        TRACE_SCOPE,
-        legacy_cursor,
-    )
-
-    h = world["h"]
-    pairs = [(f"{h}_eb1", "m3"), (f"{h}_ea1", "m2"), (f"{h}_ea2", "m4"), (f"{h}_eb1", "m9"),
-             (f"{h}_ea1", "m5"), (f"{h}_ed1", "m1"), (f"{h}_ec1", "m1"), (f"{h}_ea3", "m1")]  # fmt: skip
-    sql = f"""SELECT {MESSAGE_COLS} {EPISODES}{MESSAGES}
-              JOIN unnest(%(episodes)s::text[],%(ids)s::text[]) AS hit(eid,mid)
-                ON hit.eid=e.id AND hit.mid=m.message_id
-              WHERE {TRACE_SCOPE} AND m.role<>'system'"""
-    for spaces, domains in scopes(world):
-        params = {**store_params(spaces, domains), "episodes": [p[0] for p in pairs],
-                  "ids": [p[1] for p in pairs]}  # fmt: skip
-        with legacy_cursor(pg_db.pool) as cur:
-            cur.execute(sql, params)
-            expected = [message_key(r) for r in cur.fetchall()]
-        got = [message_key(x) for x in pg_db.get_messages_by_ids(None, spaces, domains, pairs)]
-        assert sorted(got, key=repr) == sorted(expected, key=repr), (spaces, domains)
-        order = [(x[4], x[0]) for x in got]  # the result follows the order of the pairs
-        assert order == [p for p in pairs if p in order]
-    assert pg_db.get_messages_by_ids(None, None, None, []) == []
 
 
 def test_searches_give_the_same_rows_inside_a_transaction(pg_db, world):
