@@ -121,7 +121,7 @@ def _add(runtime, user, content, *, run=True):
     task = runtime.accept(
         SimpleNamespace(
             user_id=user,
-            conversation_id=f"conv-{user}",
+            session_id=f"conv-{user}",
             space_ids=["test"],
             messages=[{"message_id": user, "role": "user", "content": content}],
         )
@@ -142,6 +142,8 @@ def test_accepted_messages_wait_in_add_jobs_for_a_worker(store, project_db):
         )
     )
     assert accepted["status"] == "running" and accepted["_duplicate"] is False
+    # The project item of the Add response: no memory_view key (the caller asked for it).
+    assert set(accepted) == {"success", "task_id", "status", "_duplicate"}
     assert runtime.status(accepted["task_id"], "other") is None
     assert runtime.status(accepted["task_id"], "member")["status"] == "in_progress"
     (job,) = project_db.get_task_jobs(accepted["task_id"])
@@ -387,3 +389,60 @@ def test_stage3_metadata_and_stage4_entries_publish_independently(
     (topic,) = store.read_topics("test")
     assert topic["topic_summary"] == "Connection pool" and len(topic["decisions"]) == 1
     assert not runtime.metadata.process_one()
+
+
+def _image_request(user="member"):
+    return SimpleNamespace(
+        user_id=user,
+        space_ids=["test"],
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Is this latency fine?"},
+                    {"type": "image_url", "image_url": {"url": "https://cdn.example/p95.png"}},
+                ],
+            }
+        ],
+    )
+
+
+def _image_status(store):
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT attachments->0->>'status' AS status FROM messages")
+        return cur.fetchone()["status"]
+
+
+def test_attachments_parse_in_the_background_after_acceptance(store, project_db):
+    seen = []
+    runtime = EpisodeAddRuntime(
+        store, Mock(), project_db, RuntimeSettings(),
+        queue_settings=QueueSettings(worker=False),
+        image_parser=lambda url, context: seen.append((url, context)) or "A latency chart",
+    )  # fmt: skip
+    accepted = runtime.accept(_image_request())
+    runtime.attachments.close(wait=True)
+    assert accepted["status"] == "running"
+    assert seen == [("https://cdn.example/p95.png", "Is this latency fine?")]
+    assert _image_status(store) == "done"
+
+
+def test_extraction_first_parses_attachments_still_pending(store, project_db):
+    hub = Mock()
+    episodes = []
+
+    def write(scope, _prompt, inputs):
+        episodes.append(inputs)
+        return {"episode_summary": "", "drafts": []}
+
+    hub.write.side_effect = write
+    runtime = EpisodeAddRuntime(
+        store, hub, project_db, RuntimeSettings(),
+        queue_settings=QueueSettings(worker=False),
+        image_parser=lambda url, context: "A latency chart",
+    )  # fmt: skip
+    runtime.attachments.submit = lambda *args: None  # the background parse never ran
+    runtime.accept(_image_request())
+    assert _image_status(store) == "pending"
+    _drain(runtime)
+    assert _image_status(store) == "done"

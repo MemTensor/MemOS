@@ -120,7 +120,7 @@ def test_clear_deletes_open_episodes_and_their_jobs(add_store, project_db):
             project_id="project-a",
             user_id="member",
             space_ids=["space"],
-            conversation_id="chat",
+            session_id="chat",
             task_id="task",
             messages=[{"role": "user", "content": "Project notes"}],
         )
@@ -149,7 +149,7 @@ def test_clear_deletes_open_episodes_and_their_jobs(add_store, project_db):
             project_id="project-a",
             user_id="member",
             space_ids=["space"],
-            conversation_id="chat",
+            session_id="chat",
             task_id="later",
             messages=[{"role": "user", "content": "More notes"}],
         )

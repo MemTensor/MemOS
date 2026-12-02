@@ -117,19 +117,24 @@ def has_project_view(request: Any) -> bool:
     )
 
 
+DISABLED_REASON = "PROJECT_MEMORY_DISABLED"
+
+
+def disabled_error() -> ProjectHTTPError:
+    """The 400 for a request that asks for the project view on a server without it."""
+    return ProjectHTTPError(
+        400,
+        "memory view `project` is not enabled on this server; "
+        "set MEMOS_ENABLED_PLUGINS=project_memory",
+        DISABLED_REASON,
+    )
+
+
 def require_plugin_or_400(request: Any) -> None:
     """When the request asks for project memory but the plugin is not loaded,
-    raise 400.  Called by the hookable intercept guard."""
+    raise 400 (reason PROJECT_MEMORY_DISABLED). Called by the hookable intercept guard."""
     if has_project_view(request) and not project_enabled():
-        from fastapi import HTTPException
-
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "memory view `project` is not enabled on this server; "
-                "set MEMOS_ENABLED_PLUGINS=project_memory"
-            ),
-        )
+        raise disabled_error()
 
 
 def _single(hook: str, **kwargs: Any) -> Any:
@@ -147,13 +152,7 @@ def _single(hook: str, **kwargs: Any) -> Any:
 
 def _require_plugin() -> None:
     if not project_enabled():
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "memory view `project` is not enabled on this server; "
-                "set MEMOS_ENABLED_PLUGINS=project_memory"
-            ),
-        )
+        raise disabled_error()
 
 
 def _call(hook: str, **kwargs: Any) -> Any:

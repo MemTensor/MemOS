@@ -176,7 +176,8 @@ def check_migrated(cur, s: str) -> None:
         (s,),
     )
     assert {r[0] for r in tables} == {
-        "spaces", "domains", "topics", "project_entries", "messages", "turns", "episodes",
+        "spaces", "domains", "topics", "project_entries", "messages", "message_chunks", "turns",
+        "episodes",
         "add_jobs", "add_space_state", "add_episode_events",
         "legacy_messages_v1", "legacy_episodes_v1", "legacy_episode_turns_v1",
     }  # fmt: skip
@@ -349,4 +350,39 @@ def test_earlier_spec_install_is_upgraded(pg_conn, scratch_schema):
         )
         assert [row[0] for row in cur.fetchall()] == ["message_seq"]
         cur.execute("SELECT to_regclass(%s)", (f"{s}.turns",))
+        assert cur.fetchone()[0] is not None
+
+
+def test_install_without_message_attachments_gets_the_column(pg_conn, scratch_schema):
+    """messages.attachments (images and files of a message) is added to an existing install,
+    existing rows reading []."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    s = scratch_schema("pm_attachments_test")
+    ddl = render_ddl(DIM, "simple", schema=s)
+    with pg_conn.cursor() as cur:
+        cur.execute(ddl)
+        cur.execute(f"ALTER TABLE {s}.messages DROP COLUMN attachments")
+        cur.execute(
+            f"""INSERT INTO {s}.messages (project_id, conversation_key, message_id, message_seq,
+                    role, content, chat_time, accept_time, task_id, content_sha256)
+                VALUES ('p', 'c', 'm', 1, 'user', 'hi', now(), now(), 't', 'h')"""
+        )
+        assert install_schema(cur, ddl, schema=s) == "upgraded"
+        assert install_schema(cur, ddl, schema=s) == "current"
+        cur.execute(f"SELECT attachments FROM {s}.messages")
+        assert cur.fetchall() == [([],)]
+
+
+def test_install_without_message_chunks_gets_the_table(pg_conn, scratch_schema):
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    s = scratch_schema("pm_chunks_test")
+    ddl = render_ddl(DIM, "simple", schema=s)
+    with pg_conn.cursor() as cur:
+        cur.execute(ddl)
+        cur.execute(f"DROP TABLE {s}.message_chunks")
+        assert install_schema(cur, ddl, schema=s) == "upgraded"
+        assert install_schema(cur, ddl, schema=s) == "current"
+        cur.execute("SELECT to_regclass(%s)", (f"{s}.idx_chunks_pending",))
         assert cur.fetchone()[0] is not None

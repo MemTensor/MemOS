@@ -22,6 +22,12 @@ _INJECTION_TAG = re.compile(
     r"<(memos_context|project_index)\b[^>]*>|</(memos_context|project_index)>", re.IGNORECASE
 )
 _TIMEZONE_OFFSET = re.compile(r"([+-])(\d{2}):(\d{2})")
+# RFC 3339 date-time (ISO 8601 profile): date, `T` / `t` / space, time with seconds, optional
+# fraction, `Z` or ±hh:mm; without an offset the time is naive (PROJECT_MEMORY_NAIVE_TZ).
+_DATE_TIME = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
+    r"(?:([Zz])|([+-])(\d{2}):(\d{2}))?"
+)
 
 
 class AddRequestError(MemOSError):
@@ -54,53 +60,128 @@ def strip_injection(text: str) -> str:
     return "".join(pieces)
 
 
-def _message_text(value: Any) -> str:
+_BASE64_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+
+def _encoded(data: str) -> bool:
+    """FileContentParser's base64 heuristic: a data URL, or a long run of base64 characters."""
+    return data.startswith("data:") or (len(data) > 100 and set(data[:100]) <= _BASE64_ALPHABET)
+
+
+def _attachment(index: int, part: dict[str, Any]) -> dict[str, Any] | None:
+    """The messages.attachments item of an image or file part; None for any other part.
+
+    Pending items are parsed in the background (add_attachments): an http(s) or
+    data:image;base64 image, a file URL. A file whose text the gateway already parsed is done
+    on arrival. Other image addresses, an uploaded file id, encoded file data and audio are
+    kept as unsupported references.
+    """
+    from memos.mem_reader.read_multi_modal.image_parser import is_sendable_image_url
+
+    kind = part.get("type")
+    if kind == "image_url":
+        image = part.get("image_url")
+        url = image.get("url") if isinstance(image, dict) else image
+        url = url if isinstance(url, str) else ""
+        status = "pending" if url and is_sendable_image_url(url) else "unsupported"
+        return {"part_index": index, "type": "image", "url": url or None, "status": status}
+    if kind == "file":
+        file = part.get("file") if isinstance(part.get("file"), dict) else {}
+        data = file.get("file_data") if isinstance(file.get("file_data"), str) else ""
+        item = {
+            "part_index": index,
+            "type": "file",
+            "file_id": file.get("file_id") or None,
+            "filename": file.get("filename") or None,
+        }
+        location = data[1:] if data.startswith("@") else data
+        if location.startswith(("http://", "https://")):
+            return {**item, "url": location, "status": "pending"}
+        if data and not _encoded(data):
+            return {**item, "inline_text": data, "status": "done", "text": data}
+        return {**item, "status": "unsupported"}
+    if kind == "input_audio":
+        audio = part.get("input_audio") if isinstance(part.get("input_audio"), dict) else {}
+        name = f"audio.{audio['format']}" if isinstance(audio.get("format"), str) else None
+        return {"part_index": index, "type": "file", "filename": name, "status": "unsupported",
+                "error": "input_audio is not supported"}  # fmt: skip
+    return None
+
+
+def _message_parts(value: Any) -> tuple[str, list[dict[str, Any]]]:
+    """The text parts joined with newlines, and the image and file parts as attachments."""
     if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return "\n".join(
-            part["text"]
-            for part in value
-            if isinstance(part, dict)
-            and part.get("type") == "text"
-            and isinstance(part.get("text"), str)
-        )
-    return ""
+        return value, []
+    parts = [value] if isinstance(value, dict) else value if isinstance(value, list) else []
+    texts, attachments = [], []
+    for index, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        elif (item := _attachment(index, part)) is not None:
+            attachments.append(item)
+    return "\n".join(texts), attachments
 
 
-def _timestamp(value: Any, now: datetime) -> datetime:
+def attachment_refs(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the source fingerprint covers of each attachment: its reference (type, address,
+    file id, name or inline text), never its parse result."""
+    keys = ("type", "url", "file_id", "filename", "inline_text")
+    return [{key: item.get(key) for key in keys} for item in attachments]
+
+
+def _naive_zone() -> timezone:
+    offset = os.getenv("PROJECT_MEMORY_NAIVE_TZ", "+00:00").strip()
+    match = _TIMEZONE_OFFSET.fullmatch(offset)
+    if match is None or int(match[3]) >= 60:
+        raise ValueError("invalid configured UTC offset")
+    sign = -1 if match[1] == "-" else 1
+    return timezone(sign * timedelta(hours=int(match[2]), minutes=int(match[3])))
+
+
+def parse_chat_time(value: Any, now: datetime) -> datetime:
+    """chat_time as a UTC datetime: an RFC 3339 date-time, naive ones in
+    PROJECT_MEMORY_NAIVE_TZ; missing means the acceptance time. Anything else (a date, a
+    relative phrase such as "昨天", a number) is 422 INVALID_PARAM."""
     if value is None or value == "":
         return now
     try:
-        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            match = _DATE_TIME.fullmatch(value) if isinstance(value, str) else None
+            if match is None:
+                raise ValueError("not an RFC 3339 date-time")
+            year, month, day, hour, minute, second = (int(match[i]) for i in range(1, 7))
+            micro = int((match[7] or "0")[:6].ljust(6, "0"))
+            if match[8]:
+                zone = timezone.utc
+            elif match[9]:
+                if int(match[11]) >= 60:
+                    raise ValueError("invalid UTC offset")
+                sign = -1 if match[9] == "-" else 1
+                zone = timezone(sign * timedelta(hours=int(match[10]), minutes=int(match[11])))
+            else:
+                zone = None
+            parsed = datetime(year, month, day, hour, minute, second, micro, tzinfo=zone)
         if parsed.tzinfo is None:
-            offset = os.getenv("PROJECT_MEMORY_NAIVE_TZ", "+00:00").strip()
-            match = _TIMEZONE_OFFSET.fullmatch(offset)
-            if match is None or int(match[3]) >= 60:
-                raise ValueError("invalid configured UTC offset")
-            sign = -1 if match[1] == "-" else 1
-            tz = timezone(sign * timedelta(hours=int(match[2]), minutes=int(match[3])))
-            parsed = parsed.replace(tzinfo=tz)
+            parsed = parsed.replace(tzinfo=_naive_zone())
         return parsed.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise AddRequestError("INVALID_PARAMS", "chat_time must be an ISO 8601 timestamp") from exc
+        raise AddRequestError(
+            "INVALID_PARAM",
+            "chat_time must be an ISO 8601 (RFC 3339) date-time such as 2026-11-19T10:00:00Z",
+        ) from exc
 
 
-def message_fingerprint(message: dict[str, Any], *, explicit_time: bool = True) -> str:
-    content = {
-        key: message.get(key)
-        for key in (
-            "role",
-            "role_id",
-            "role_name",
-            "content",
-            "tool_calls",
-            "tool_call_id",
-            "experience_notes",
-        )
-    }
-    if explicit_time:
-        content["chat_time"] = message["chat_time"].isoformat()
+def message_fingerprint(message: dict[str, Any]) -> str:
+    """content_sha256: role, content, tool_calls, tool_call_id and the attachment references;
+    a replay with the same message id must carry the same source. Parse results written back
+    to the attachments do not change it."""
+    content = {key: message.get(key) for key in ("role", "content", "tool_calls", "tool_call_id")}
+    if message.get("attachments"):
+        content["attachments"] = attachment_refs(message["attachments"])
     return hashlib.sha256(
         json.dumps(content, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
@@ -118,14 +199,14 @@ def _contains_nul(value: Any) -> bool:
 
 def _reject_nul(value: Any, field: str, position: int) -> None:
     if _contains_nul(value):
-        raise AddRequestError("INVALID_PARAMS", f"message {position + 1} {field} contains a NUL")
+        raise AddRequestError("INVALID_PARAM", f"message {position + 1} {field} contains a NUL")
 
 
 def _tool_calls(value: Any, position: int) -> list[dict[str, Any]] | None:
     if value is None:
         return None
     if not isinstance(value, list):
-        raise AddRequestError("INVALID_PARAMS", "tool_calls must be a list")
+        raise AddRequestError("INVALID_PARAM", "tool_calls must be a list")
     calls = []
     for call in value:
         function = call.get("function") if isinstance(call, dict) else None
@@ -139,7 +220,7 @@ def _tool_calls(value: Any, position: int) -> list[dict[str, Any]] | None:
             or not isinstance(function.get("arguments"), str)
         ):
             raise AddRequestError(
-                "INVALID_PARAMS", "tool call requires id, name and string arguments"
+                "INVALID_PARAM", "tool call requires id, name and string arguments"
             )
         calls.append(
             {**call, "function": {**function, "arguments": strip_injection(function["arguments"])}}
@@ -148,13 +229,19 @@ def _tool_calls(value: Any, position: int) -> list[dict[str, Any]] | None:
     return calls
 
 
+def _raw_part(value: Any) -> bool:
+    """A role-less content part (`memory_content` / `doc_path` and pure input items): personal
+    memory reads it, project acceptance ignores it."""
+    return isinstance(value, dict) and "role" not in value and isinstance(value.get("type"), str)
+
+
 def _project_messages(raw_messages: list[Any]) -> Iterator[tuple[int, str, Any]]:
     """A tool result owns its invocation. Preserve the caller's result ID and input order."""
     pending = {}
     matched = set()
     inputs = {}
     for pos, msg in enumerate(raw_messages):
-        if not isinstance(msg, dict):
+        if not isinstance(msg, dict) or _raw_part(msg):
             continue
         if msg.get("role") == "user":
             pending.clear()
@@ -171,18 +258,16 @@ def _project_messages(raw_messages: list[Any]) -> Iterator[tuple[int, str, Any]]
             matched.add((owner, cid))
 
     for position, raw in enumerate(raw_messages):
+        if _raw_part(raw):
+            continue
         if isinstance(raw, dict) and raw.get("role") == "assistant" and raw.get("tool_calls"):
-            if raw.get("content") or raw.get("experience_notes"):
+            if raw.get("content"):
                 yield position, "", {**raw, "tool_calls": None}
             for index, call in enumerate(raw["tool_calls"]):
                 if (position, call["id"]) in matched:
                     continue
                 # Calls without an output still constitute a tool message with empty content.
-                single = (
-                    len(raw["tool_calls"]) == 1
-                    and not raw.get("content")
-                    and not raw.get("experience_notes")
-                )
+                single = len(raw["tool_calls"]) == 1 and not raw.get("content")
                 yield (
                     position,
                     f":tool:{index}",
@@ -204,31 +289,35 @@ def _project_messages(raw_messages: list[Any]) -> Iterator[tuple[int, str, Any]]
                 raw = {**raw, "tool_calls": [inputs[position]]}
             if not raw.get("tool_calls"):
                 raise AddRequestError(
-                    "INVALID_PARAMS", "tool message requires the invocation name and arguments"
+                    "INVALID_PARAM", "tool message requires the invocation name and arguments"
                 )
             own = _tool_calls(raw["tool_calls"], position)
             if len(own) != 1 or own[0]["id"] != cid:
                 raise AddRequestError(
-                    "INVALID_PARAMS", "tool message must contain its own single invocation"
+                    "INVALID_PARAM", "tool message must contain its own single invocation"
                 )
         yield position, "", raw
 
 
-def normalize_turns(
-    raw_messages: Any, task_id: str, user_id: str, member_map: dict[str, str], now: datetime
-) -> list[list[dict[str, Any]]]:
-    """Preserve submitted message ordering, grouping around user message boundaries."""
+def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list[dict[str, Any]]]:
+    """The request's messages in chat_time order, grouped around user message boundaries.
+
+    Tool results are paired with their calls on the input order; the messages are then
+    stable-sorted by chat_time, so equal times keep the caller's order and message_seq does
+    not depend on the upload order. The speaker fields of the multi-member design (role_id,
+    role_name, experience_notes) are not read: the caller is the request's user and an Agent
+    writes its notes into content.
+    """
     if not isinstance(raw_messages, list):
-        raise AddRequestError("INVALID_PARAMS", "messages must be a list")
-    turns: list[list[dict[str, Any]]] = []
-    leading_system: list[dict[str, Any]] = []
+        raise AddRequestError("INVALID_PARAM", "messages must be a list")
+    messages: list[dict[str, Any]] = []
     message_ids: set[str] = set()
     for position, id_suffix, raw in _project_messages(raw_messages):
         if not isinstance(raw, dict):
-            raise AddRequestError("INVALID_PARAMS", "message must be an object")
+            raise AddRequestError("INVALID_PARAM", "message must be an object")
         role = raw.get("role")
         if not isinstance(role, str) or role not in {"user", "assistant", "tool", "system"}:
-            raise AddRequestError("INVALID_PARAMS", "unsupported message role")
+            raise AddRequestError("INVALID_PARAM", "unsupported message role")
         message_id = (
             raw.get("message_id")
             or raw.get("id")
@@ -239,50 +328,50 @@ def normalize_turns(
                 "MESSAGE_ID_CONFLICT", "message IDs must be unique in a request", 409
             )
         message_ids.add(message_id)
-        role_id = raw.get("role_id") or (user_id if role == "user" else None)
-        role_name = raw.get("role_name")
-        mapped_id = member_map.get(role_id, role_id) if isinstance(role_id, str) else role_id
+        text, attachments = _message_parts(raw.get("content"))
         message = {
             "message_id": message_id,
             "role": role,
-            "role_id": mapped_id,
-            "role_name": role_name,
-            "content": _message_text(raw.get("content")),
+            "content": text,
             "tool_calls": raw.get("tool_calls"),
             "tool_call_id": raw.get("tool_call_id"),
-            "experience_notes": raw.get("experience_notes"),
-            "chat_time": _timestamp(raw.get("chat_time"), now),
+            "attachments": attachments,
+            "chat_time": parse_chat_time(raw.get("chat_time"), now),
         }
         if role == "tool" and not message["tool_call_id"]:
-            raise AddRequestError("INVALID_PARAMS", "tool message requires tool_call_id")
-        if not message["content"] and not message["tool_calls"] and not message["experience_notes"]:
-            raise AddRequestError("INVALID_PARAMS", "message content cannot be empty")
-        message["raw_sha256"] = message_fingerprint(
-            message, explicit_time=bool(raw.get("chat_time"))
-        )
+            raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
+        if not message["content"] and not message["tool_calls"] and not attachments:
+            raise AddRequestError("INVALID_PARAM", "message content cannot be empty")
         message["tool_calls"] = _tool_calls(message["tool_calls"], position)
         message["content"] = strip_injection(message["content"])
-        for field in ("message_id", "role_id", "role_name", "tool_call_id", "experience_notes"):
+        for field in ("message_id", "tool_call_id", "attachments"):
             _reject_nul(message[field], field, position)
         if role != "tool":
             _reject_nul(message["content"], "content", position)
-        message["content_sha256"] = message_fingerprint(
-            message, explicit_time=bool(raw.get("chat_time"))
-        )
+        message["content_sha256"] = message_fingerprint(message)
         if role == "tool" and "\x00" in message["content"]:
             # PostgreSQL text cannot hold NUL. Escape backslashes to preserve literal escapes
             # in this body, and retain the source fingerprint for replay and conflict checks.
             message["content"] = message["content"].replace("\\", r"\\").replace("\x00", r"\x00")
-        if role == "system" and not turns:
+        messages.append(message)
+    return _group_turns(sorted(messages, key=lambda message: message["chat_time"]))
+
+
+def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Leading system messages join the first Turn; every later user message starts one."""
+    turns: list[list[dict[str, Any]]] = []
+    leading_system: list[dict[str, Any]] = []
+    for message in messages:
+        if message["role"] == "system" and not turns:
             leading_system.append(message)
             continue
         if not turns:
             turns.append(leading_system)
-        elif role == "user":
+        elif message["role"] == "user":
             turns.append([])
         turns[-1].append(message)
     if not turns:
-        raise AddRequestError("INVALID_PARAMS", "messages must include project trajectory content")
+        raise AddRequestError("INVALID_PARAM", "messages must include project trajectory content")
     return turns
 
 
