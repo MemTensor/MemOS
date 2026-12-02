@@ -6,8 +6,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from memos.project_dbs.item import AddStage
+
 from .add_attachment import reconcile_formation_plans
-from .add_store import json_value, record_event
+from .add_store import json_value, record_event, stage_name
+
+
+OPEN = int(AddStage.EPISODE_OPEN)
+DONE = int(AddStage.DONE)
 
 
 if TYPE_CHECKING:
@@ -35,24 +41,26 @@ class RelationalProjectView:
             (now, space_id),
         )
         error = {"reason": "SPACE_CLEARED", "message": "Space was cleared"}
+        # A worker holding one of these jobs loses its lease: its advance finds the stage moved.
         cursor.execute(
-            """WITH pending AS (
-                   SELECT episode_id, stage FROM add_jobs
-                   WHERE space_id = %s AND outcome = 'pending' FOR UPDATE
-               )
-               UPDATE add_jobs j SET stage = 'done', outcome = 'failed', close_due_time = NULL,
-                      next_retry_time = NULL, update_time = %s, error = %s,
-                      organize_result = CASE WHEN pending.stage = 'episode_open'
-                          THEN COALESCE(j.organize_result, '{}'::jsonb) || jsonb_build_object(
-                              'close', jsonb_build_object('reason', 'space_cleared',
-                                                          'at', %s::text))
-                          ELSE j.organize_result END
-               FROM pending WHERE j.episode_id = pending.episode_id
-               RETURNING j.episode_id AS id, j.attempt, pending.stage AS previous_stage""",
+            f"""WITH pending AS (
+                    SELECT episode_id, stage FROM add_jobs
+                    WHERE space_id = %s AND outcome = 'pending' FOR UPDATE
+                )
+                UPDATE add_jobs j SET stage = {DONE}, outcome = 'failed', close_due_time = NULL,
+                       next_retry_time = NULL, lease_token = NULL, lease_until = NULL,
+                       update_time = %s, error = %s,
+                       organize_result = CASE WHEN pending.stage = {OPEN}
+                           THEN COALESCE(j.organize_result, '{{}}'::jsonb) || jsonb_build_object(
+                               'close', jsonb_build_object('reason', 'space_cleared',
+                                                           'at', %s::text))
+                           ELSE j.organize_result END
+                FROM pending WHERE j.episode_id = pending.episode_id
+                RETURNING j.episode_id AS id, j.attempt, pending.stage AS previous_stage""",
             (space_id, now, json_value(error), now.isoformat()),
         )
         for row in cursor.fetchall():
-            if row["previous_stage"] == "episode_open":
+            if row["previous_stage"] == OPEN:
                 record_event(
                     cursor,
                     None,
@@ -67,7 +75,7 @@ class RelationalProjectView:
                 row["id"],
                 "finished",
                 now,
-                stage="done",
+                stage=stage_name(DONE),
                 attempt=row["attempt"],
                 detail={"outcome": "failed", "reason": "SPACE_CLEARED"},
             )

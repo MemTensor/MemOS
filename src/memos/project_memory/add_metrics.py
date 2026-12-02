@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from memos.llms.usage import COUNTERS, merge_usage
+from memos.project_dbs.item import AddStage
 
 
 if TYPE_CHECKING:
@@ -248,7 +249,11 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
     for episode in episodes:
         stage = episode["stage"]
         episode["state"] = (
-            "open" if stage == "episode_open" else "extracted" if episode["extracted"] else "closed"
+            "open"
+            if stage == AddStage.EPISODE_OPEN
+            else "extracted"
+            if episode["extracted"]
+            else "closed"
         )
     episode_ids = [episode["id"] for episode in episodes]
     cursor.execute(

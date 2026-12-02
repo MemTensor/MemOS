@@ -13,6 +13,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from memos.project_dbs.item import AddStage
+
 from .add_ingestion import message_fingerprint
 from .types import PROJECT_EPISODE, PROJECT_MESSAGE, PROJECT_TASK
 
@@ -130,11 +132,8 @@ def _episode_rows(
         "conversation_id": conversation,
         "conversation_key": conversation or f"task:{owners[ids[0]]['task_id']}",
         "user_id": owners[ids[0]]["user_id"],
-        "domains": meta.get("domains") or list(space["domain_names"]),
         "previous_episode_id": None,
     }
-    if set(episode["domains"]) - set(space["domain_names"]):
-        raise ValueError("Episode references an unavailable domain")
     messages, message_owner = [], []
     for group in _turns(raw):
         owner = owners[group[0]["id"]]
@@ -286,10 +285,12 @@ def rebuild_legacy_trajectories(
                 "project_id": episode["project_id"],
                 "space_id": episode["space_id"],
                 "conversation_key": episode["conversation_key"],
+                "previous_episode_id": prior,
                 "user_id": episode["user_id"],
                 "task_ids": list(task_ranges),
-                "domains": episode["domains"],
-                "stage": "episode_open" if episode["open"] else "done",
+                # Domains play no part in Add.
+                "domain_ids": [],
+                "stage": int(AddStage.EPISODE_OPEN if episode["open"] else AddStage.DONE),
                 "outcome": episode["outcome"],
                 "accept_time": episode["accept_time"],
                 "close_due_time": episode["close_due_time"],
