@@ -1,9 +1,18 @@
-"""The four Add steps; each module is filled in by the algorithm team."""
+"""The four Add steps (S1-S4) over the shared project memory storage; see common.AddStep."""
 
+from .common import AddResult, AddStep, StepContext
 from .entries import EntryStep
 from .extract import ExtractStep
 from .segment import SegmentStep
 from .topics import TopicStep
 
 
-__all__ = ["EntryStep", "ExtractStep", "SegmentStep", "TopicStep"]
+__all__ = [
+    "AddResult",
+    "AddStep",
+    "EntryStep",
+    "ExtractStep",
+    "SegmentStep",
+    "StepContext",
+    "TopicStep",
+]
