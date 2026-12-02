@@ -1,0 +1,303 @@
+"""PostgreSQL-only: claiming, advancing and failing Add jobs, and closing open Episodes."""
+
+import threading
+import time
+import uuid
+
+from datetime import timedelta
+
+import pytest
+
+from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.item import AddOutcome, AddStage, JsonPart
+
+
+LEASE = timedelta(minutes=5)
+
+
+@pytest.fixture(autouse=True)
+def no_other_jobs(pg_db):
+    """Claims are schema-wide: start every test without jobs left by others."""
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.add_jobs")
+
+
+@pytest.fixture
+def space(pg_db):
+    space, _ = pg_db.create_space(f"jobs-{uuid.uuid4().hex}", "s")
+    yield space.id
+    pg_db.delete_space(space.id)
+
+
+def add_job(pg_db, space_id, stage, *, previous=None, conversation="c", accept="now()",
+            close_due=None, start=None):  # fmt: skip
+    """An Episode with its job; returns its id. Episodes of one conversation get distinct
+    message ranges."""
+    episode_id = f"ep_{uuid.uuid4().hex}"
+    seq = start if start is not None else int(uuid.uuid4().int % 1_000_000) * 10
+    with pg_db._tx() as cur:
+        cur.execute(
+            """INSERT INTO project_memory.episodes (id, space_id, conversation_key,
+                   message_seq_start, message_seq_end, previous_episode_id, first_chat_time,
+                   last_chat_time) VALUES (%s, %s, %s, %s, %s, %s, now(), now())""",
+            (episode_id, space_id, conversation, seq, seq, previous),
+        )
+        cur.execute(
+            f"""INSERT INTO project_memory.add_jobs (episode_id, project_id, space_id,
+                   conversation_key, previous_episode_id, user_id, task_ids, domain_ids, stage,
+                   accept_time, close_due_time)
+                VALUES (%s, 'p', %s, %s, %s, 'u', '{{t}}', '{{d}}', %s, {accept}, %s)""",
+            (episode_id, space_id, conversation, previous, int(stage), close_due),
+        )
+    return episode_id
+
+
+def job_row(pg_db, episode_id):
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT stage, outcome, attempt, lease_token, lease_until IS NOT NULL, error,
+                      drafts, organize_result, topic_ids, close_due_time IS NOT NULL
+               FROM project_memory.add_jobs WHERE episode_id = %s""",
+            (episode_id,),
+        )
+        return cur.fetchone()
+
+
+def claim(pg_db, stage, lease=LEASE):
+    return pg_db.claim_job(stage, lease)
+
+
+def test_claim_takes_the_oldest_and_sets_a_lease(pg_db, space):
+    newer = add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '1 minute'")
+    older = add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '2 minutes'")
+    add_job(pg_db, space, AddStage.SEGMENT)  # another stage
+    job = claim(pg_db, AddStage.EXTRACT)
+    assert (job.episode_id, job.stage) == (older, AddStage.EXTRACT)
+    assert job.lease_token and job.lease_until is not None
+    assert claim(pg_db, AddStage.EXTRACT).episode_id == newer  # older is leased
+    assert claim(pg_db, AddStage.EXTRACT) is None
+    with pytest.raises(ValueError):
+        claim(pg_db, AddStage.DONE)
+
+
+def test_an_expired_lease_can_be_claimed_again(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    first = claim(pg_db, AddStage.EXTRACT, timedelta(seconds=-1))  # already expired
+    second = claim(pg_db, AddStage.EXTRACT)
+    assert first.episode_id == second.episode_id == episode
+    assert first.lease_token != second.lease_token
+    with pytest.raises(LeaseLostError):  # the first worker lost it
+        pg_db.advance_job(None, first, AddStage.ORGANIZE_TOPICS)
+    pg_db.advance_job(None, second, AddStage.ORGANIZE_TOPICS)
+
+
+@pytest.mark.parametrize("stage", [AddStage.SEGMENT, AddStage.ORGANIZE_TOPICS,
+                                   AddStage.ORGANIZE_ENTRIES])  # fmt: skip
+def test_gated_stages_wait_for_the_previous_episode(pg_db, space, stage):
+    first = add_job(pg_db, space, stage, accept="now() - interval '1 minute'")
+    second = add_job(pg_db, space, stage, previous=first)
+    job = claim(pg_db, stage)
+    assert job.episode_id == first
+    assert claim(pg_db, stage) is None  # second waits: its previous Episode is in this stage
+    pg_db.advance_job(None, job, AddStage(stage + 1))
+    assert claim(pg_db, stage).episode_id == second
+
+
+def test_extraction_does_not_wait_for_the_previous_episode(pg_db, space):
+    first = add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '1 minute'")
+    second = add_job(pg_db, space, AddStage.EXTRACT, previous=first)
+    claimed = {claim(pg_db, AddStage.EXTRACT).episode_id for _ in range(2)}
+    assert claimed == {first, second}
+
+
+def test_a_deleted_previous_episode_opens_the_gate(pg_db, space):
+    first = add_job(pg_db, space, AddStage.EPISODE_OPEN, close_due="2099-01-01T00:00:00Z")
+    second = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, previous=first)
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS) is None
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.episodes WHERE id = %s", (first,))
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS).episode_id == second
+
+
+def test_concurrent_claims_never_share_a_job(pg_db, space):
+    episodes = {add_job(pg_db, space, AddStage.EXTRACT) for _ in range(12)}
+    claimed, lock = [], threading.Lock()
+
+    def worker():
+        for _ in range(4):
+            job = claim(pg_db, AddStage.EXTRACT)
+            if job is not None:
+                with lock:
+                    claimed.append(job.episode_id)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(claimed) == sorted(episodes)
+
+
+def test_advance_writes_the_job_fields_and_clears_attempt_and_lease(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS)
+    job = claim(pg_db, AddStage.ORGANIZE_TOPICS)
+    pg_db.fail_job(job, {"reason": "MODEL_UNAVAILABLE"})
+    job = claim(pg_db, AddStage.ORGANIZE_TOPICS)
+    job.organize_result = JsonPart.model_validate({"plan": {"topic": "t1"}})
+    job.topic_ids = ["t1"]
+    job.drafts = [JsonPart.model_validate({"kind": "decision"})]
+    with pytest.raises(ValueError):
+        pg_db.advance_job(None, job, AddStage.EXTRACT)  # stages only move forward
+    pg_db.advance_job(None, job, AddStage.ORGANIZE_ENTRIES)
+    assert job_row(pg_db, episode) == (
+        4, "pending", 0, None, False, None, [{"kind": "decision"}], {"plan": {"topic": "t1"}},
+        ["t1"], False,
+    )  # fmt: skip
+    with pytest.raises(LeaseLostError):  # advanced already
+        pg_db.advance_job(None, job, AddStage.DONE)
+    job = claim(pg_db, AddStage.ORGANIZE_ENTRIES)
+    job.outcome = AddOutcome.COMMITTED
+    pg_db.advance_job(None, job, AddStage.DONE)
+    assert job_row(pg_db, episode)[:3] == (5, "committed", 0)
+
+
+def test_the_third_failure_fails_the_job(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    for attempt in (1, 2, 3):
+        job = claim(pg_db, AddStage.EXTRACT)
+        pg_db.fail_job(job, {"reason": "STORE_UNAVAILABLE", "n": attempt})
+        stage, outcome, count, token, leased, error, *_ = job_row(pg_db, episode)
+        assert (stage, count, token, leased, error["n"]) == (2, attempt, None, False, attempt)
+        assert outcome == ("failed" if attempt == 3 else "pending")
+    assert claim(pg_db, AddStage.EXTRACT) is None  # failed jobs are not claimed
+    with pytest.raises(LeaseLostError):
+        pg_db.fail_job(job, {"reason": "again"})
+
+
+def test_close_due_episodes_moves_only_due_ones_to_segmenting(pg_db, space):
+    due = add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation="a",
+                  close_due="2000-01-01T00:00:00Z")  # fmt: skip
+    later = add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation="b",
+                    close_due="2099-01-01T00:00:00Z")  # fmt: skip
+    assert due in pg_db.close_due_episodes()
+    assert job_row(pg_db, due)[0] == 1 and job_row(pg_db, due)[-1] is False
+    assert job_row(pg_db, later)[0] == 0 and job_row(pg_db, later)[-1] is True
+    assert due not in pg_db.close_due_episodes()
+
+
+def test_close_open_episodes_closes_a_space_or_one_conversation(pg_db, space):
+    a = add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation="a",
+                close_due="2099-01-01T00:00:00Z")  # fmt: skip
+    b = add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation="b",
+                close_due="2099-01-01T00:00:00Z")  # fmt: skip
+    assert pg_db.close_open_episodes(space, "a") == [a]
+    assert job_row(pg_db, b)[0] == 0
+    assert pg_db.close_open_episodes(space) == [b]
+    assert pg_db.close_open_episodes(space) == []
+
+
+def test_a_failed_previous_episode_blocks_its_successors(pg_db, space):
+    first = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, accept="now() - interval '1 minute'")
+    second = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, previous=first)
+    for _ in range(3):
+        pg_db.fail_job(claim(pg_db, AddStage.ORGANIZE_TOPICS), {"reason": "MODEL_UNAVAILABLE"})
+    assert job_row(pg_db, first)[:2] == (3, "failed")
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS) is None  # second waits for good (documented)
+    assert job_row(pg_db, second)[0] == 3
+
+
+def test_concurrent_claims_of_a_gated_stage_follow_the_chains(pg_db, space):
+    """Four conversations, three Episodes each: every stage-3 claim takes an Episode whose
+    previous one is already past stage 3, and each job is claimed once."""
+    chains = []
+    for conversation in "abcd":
+        previous = None
+        for _ in range(3):
+            previous = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, previous=previous,
+                               conversation=conversation)  # fmt: skip
+            chains.append(previous)
+    done, errors, lock = [], [], threading.Lock()
+
+    deadline = time.monotonic() + 20
+
+    def worker():
+        while time.monotonic() < deadline:
+            job = claim(pg_db, AddStage.ORGANIZE_TOPICS)
+            if job is None:
+                with lock:
+                    if len(done) == len(chains):
+                        return
+                continue
+            with lock:
+                if job.previous_episode_id and job.previous_episode_id not in done:
+                    errors.append(job.episode_id)
+                done.append(job.episode_id)
+            pg_db.advance_job(None, job, AddStage.ORGANIZE_ENTRIES)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errors and sorted(done) == sorted(chains)
+
+
+def test_a_deleted_job_cannot_be_advanced_or_failed(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    job = claim(pg_db, AddStage.EXTRACT)
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.episodes WHERE id = %s", (episode,))
+    with pytest.raises(LeaseLostError):
+        pg_db.advance_job(None, job, AddStage.ORGANIZE_TOPICS)
+    with pytest.raises(LeaseLostError):
+        pg_db.fail_job(job, {"reason": "x"})
+
+
+def test_close_due_episodes_honours_the_limit(pg_db, space):
+    for conversation in "abc":
+        add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation=conversation,
+                close_due="2000-01-01T00:00:00Z")  # fmt: skip
+    assert len(pg_db.close_due_episodes(limit=2)) == 2
+    assert len(pg_db.close_due_episodes(limit=2)) == 1
+
+
+def test_close_skips_rows_another_transaction_holds(pg_db, space):
+    held = add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation="a",
+                   close_due="2000-01-01T00:00:00Z")  # fmt: skip
+    conn = pg_db.pool.getconn()
+    try:
+        with conn.cursor() as cur:  # an acceptance appending to the Episode
+            cur.execute(
+                "SELECT 1 FROM project_memory.add_jobs WHERE episode_id = %s FOR UPDATE", (held,)
+            )
+            assert pg_db.close_due_episodes() == []
+            assert pg_db.close_open_episodes(space) == []
+        conn.rollback()
+    finally:
+        pg_db.pool.putconn(conn)
+    assert pg_db.close_open_episodes(space) == [held]
+
+
+def test_get_task_jobs_finds_every_episode_of_the_task(pg_db, space):
+    first = add_job(pg_db, space, AddStage.DONE, accept="now() - interval '1 minute'")
+    second = add_job(pg_db, space, AddStage.EXTRACT)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET task_ids = '{t, t2}' WHERE episode_id = %s",
+            (second,),
+        )
+    assert [j.episode_id for j in pg_db.get_task_jobs("t")] == [first, second]
+    assert [j.episode_id for j in pg_db.get_task_jobs("t2")] == [second]
+    assert pg_db.get_task_jobs("unknown") == []
+
+
+def test_an_unknown_outcome_is_refused_before_writing(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    job = claim(pg_db, AddStage.ORGANIZE_ENTRIES)
+    job.outcome = "commited"  # assignment is not validated by the model
+    with pytest.raises(ValueError, match="commited"):
+        pg_db.advance_job(None, job, AddStage.DONE)
+    assert job_row(pg_db, episode)[:2] == (4, "pending")
+    job.outcome = AddOutcome.COMMITTED
+    pg_db.advance_job(None, job, AddStage.DONE)
+    assert [j.outcome for j in pg_db.get_task_jobs("t")] == [AddOutcome.COMMITTED]

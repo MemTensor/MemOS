@@ -15,12 +15,11 @@
 | PROJECT_MEMORY_JUDGE_LLM_THINKING_MODE | 提供方默认 | 判别模型单独设置 thinking.type |
 | PROJECT_MEMORY_JUDGE_LLM_* | 同上一组 | 判别题（段关系）用的模型，可换小模型；同名后缀 |
 | PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION |
-| PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME | 退回 PROJECT_MEMORY_POSTGRES_*，再退回 POSTGRES_* | 与存储层 memos.project_dbs 共用；也可用 PROJECT_MEMORY_POSTGRES_DSN 一次给全 |
+| PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | 见 memos.api.config | 连接存储层 memos.project_dbs；Add 共用它的连接池 |
 | PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
 | PROJECT_MEMORY_LIMITS_FILE | 无 | 长度上限的 YAML/JSON 文件，只写要改的键；默认值见 memos/configs/project_memory_limits.yaml |
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
-| PROJECT_MEMORY_POSTGRES_MAX_CONNECTIONS | 10 | 连接池上限；并行整理时每个线程占一个 |
 | PROJECT_MEMORY_NAIVE_TZ | 见说明 | 没带时区的时间按这个时区理解：Add 受理的 chat_time 只认偏移写法（如 `+08:00`，默认 `+00:00`）；读取时的日期 filter 按时区名（默认 `Asia/Shanghai`） |
 """
 
@@ -128,31 +127,11 @@ def embedding_dims() -> int:
 
 
 def postgres_config(embedding_dimension: int | None = None) -> dict[str, Any]:
-    """The project memory PostgreSQL. PROJECT_DB_* (the shared storage layer, memos.project_dbs)
-    take precedence, then PROJECT_MEMORY_POSTGRES_*, then the core POSTGRES_*."""
-
-    def pick(name: str, legacy: str, core: str, default: str) -> str:
-        for key in (f"PROJECT_DB_{name}", f"PROJECT_MEMORY_POSTGRES_{legacy}", core):
-            value = os.getenv(key)
-            if value is not None and (value or key.endswith("PASSWORD")):
-                return value
-        return default
-
+    """What the Add storage needs beyond its connection pool, which it shares with
+    memos.project_dbs (PROJECT_DB_*)."""
     return {
-        "host": pick("HOST", "HOST", "POSTGRES_HOST", "postgres"),
-        "port": int(pick("PORT", "PORT", "POSTGRES_PORT", "5432")),
-        "user": pick("USER", "USER", "POSTGRES_USER", "postgres"),
-        "password": pick("PASSWORD", "PASSWORD", "POSTGRES_PASSWORD", ""),
-        "db_name": pick("NAME", "DB", "POSTGRES_DB", "postgres"),
         # The shared storage layer (memos.project_dbs, schema_name) reads the same variable.
         "schema_name": os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA", "project_memory"),
-        "dsn": os.getenv("PROJECT_MEMORY_POSTGRES_DSN") or None,
-        "max_connections": int(
-            os.getenv("PROJECT_DB_MAX_CONN")
-            or os.getenv("PROJECT_MEMORY_POSTGRES_MAX_CONNECTIONS", "10")
-        ),
-        "user_name": os.getenv("PROJECT_MEMORY_POSTGRES_USER_NAME", "project_memory"),
-        "use_multi_db": False,
         "embedding_dimension": embedding_dimension or embedding_dims(),
         # zhparser in production; simple where the extension is not installed (tests).
         "text_search_parser": (os.getenv("PROJECT_DB_TEXT_SEARCH_PARSER") or "zhparser")
