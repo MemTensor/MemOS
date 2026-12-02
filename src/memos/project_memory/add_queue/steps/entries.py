@@ -7,9 +7,14 @@ plan in organize_result.attached_plan. S4 reloads the Topics' current entries
 `commit_changeset` in the stage transaction: the entries, the receipt (outcome committed with
 the Topic ids, or staged), and the receipts of the moved Episodes.
 
-A Topic changed by another commit between the read and the write is a VersionConflictError:
-the stage fails and the job is claimed again, which merges against the fresh Topic (the third
-failure marks it failed). A Topic deleted in the meantime ends the job failed at once.
+The commit goes through the writer's entry lanes: other Episodes committing to the same Topic
+in the meantime (new timeline, experiences or decisions, its sources and anchors) are no
+conflict, and topics.version is not checked. Only an experience or decision row this merge
+replaces that changed since the read is a VersionConflictError: the stage fails and the job is
+claimed again, which merges against the fresh rows (the third failure marks it failed). New
+entries have stable ids, so the retry writes the same rows. organize_result.lanes records
+which entry types were committed or skipped. A Topic deleted in the meantime ends the job
+failed at once.
 """
 
 from __future__ import annotations
