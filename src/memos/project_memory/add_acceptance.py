@@ -2,8 +2,9 @@
 
 Acceptance is synchronous and model-free. Each message is stored once per conversation
 (`messages`, keyed by project, conversation key and message id) with a conversation-wide
-`message_seq` assigned in arrival order; a replay with the same id and content keeps its seq and a
-different content is MESSAGE_ID_CONFLICT. In each Space the request's Turns join the
+`message_seq`: a request's new messages follow the conversation's end in chat_time order (an
+RFC 3339 date-time stored in UTC; ties keep the input order). A replay with the same id and
+content keeps its seq and a different content is MESSAGE_ID_CONFLICT. In each Space the request's Turns join the
 conversation's open Episode, a contiguous message_seq range (`episodes`) with its `add_jobs` row
 at stage 0 (EPISODE_OPEN); the Task that sent them is recorded in `add_jobs.task_ids` and its
 range in `organize_result.task_ranges`. Turns rows and their vectors are written by S1.
@@ -348,8 +349,8 @@ class AddAcceptance:
         turns: list[list[dict[str, Any]]],
         stored: dict[str, dict[str, Any]],
     ) -> list[_Turn]:
-        """Insert the new messages with the next seqs of the conversation, in arrival order;
-        stored ones keep theirs. Returns the request's Turns with seqs."""
+        """Insert the new messages with the next seqs of the conversation, in the request's
+        chat_time order; stored ones keep theirs. Returns the request's Turns with seqs."""
         cursor.execute(
             """SELECT COALESCE(MAX(message_seq), 0) AS last_seq FROM messages
                WHERE project_id = %s AND conversation_key = %s""",
