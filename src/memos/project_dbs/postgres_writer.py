@@ -162,13 +162,19 @@ def _insert_rows(cur: Any, rows: list[tuple], schema: str = SCHEMA) -> None:
         execute_values(cur, _INSERT_ENTRY.format(schema=schema), rows, template=_ENTRY_TEMPLATE)
 
 
+def new_entry_id(entry_type: str) -> str:
+    """Entry ids carry their type, as topic ids carry topic_: decision_, experience_ or
+    timeline_ (decision child rows are decision_ too)."""
+    return f"{entry_type}_{uuid.uuid4().hex}"
+
+
 def _new_rows(
     space_id: str, topic_id: str, entries: list[AnyEntry], stamp: datetime
 ) -> list[tuple]:
     """Rows for new ACTIVE entries plus their decision child rows."""
     rows, children = [], []
     for entry in entries:
-        entry_id = str(uuid.uuid4())
+        entry_id = new_entry_id(entry.entry_type)
         entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
         rows.append(
             (entry_id, topic_id, space_id, entry_type, entry_status(entry), None, content,
@@ -194,7 +200,7 @@ def _child_row(
 ) -> tuple:
     content, chat_time, user_ids, extra, embedding = _card_values(card)
     return (
-        str(uuid.uuid4()), topic_id, space_id, "decision", int(status), decision_id, content,
+        new_entry_id("decision"), topic_id, space_id, "decision", int(status), decision_id, content,
         chat_time, user_ids, extra, embedding, stamp, stamp,
     )  # fmt: skip
 
