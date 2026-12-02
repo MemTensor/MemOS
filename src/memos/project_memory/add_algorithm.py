@@ -11,11 +11,13 @@ from typing import TYPE_CHECKING, Any
 from .add_evidence import strong_anchor_keys, unwitnessed_tokens
 from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
+from .config import enabled_entry_types
 from .judge import ModelError
 from .types import stable_uuid, time_key
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from datetime import datetime
 
     from .judge import ModelHub
@@ -502,8 +504,13 @@ def _formation_links(episodes: list[dict]) -> list[dict]:
     return links
 
 
-def _has_evidence(episodes: list[dict]) -> bool:
-    drafts = [d for episode in episodes for d in episode.get("drafts") or []]
+def _has_evidence(episodes: list[dict], entry_types: Iterable[str] | None = None) -> bool:
+    """Enough for a new Topic: entries of the enabled types (PROJECT_MEMORY_ENTRY_TYPES) and a
+    member decision or execution evidence over several Turns or Agent replies."""
+    enabled = enabled_entry_types(entry_types)
+    drafts = [
+        d for episode in episodes for d in episode.get("drafts") or [] if d["kind"] in enabled
+    ]
     turn_ids = {
         (d.get("episode_id"), turn)
         for d in drafts
@@ -860,7 +867,8 @@ def _form(
         if target:
             status = "moved"
         elif attempts >= 3 or aged:
-            has_entry = any(d["kind"] != "timeline" for d in ep["drafts"])
+            kept = enabled_entry_types() & {"decision", "experience"}
+            has_entry = any(d["kind"] in kept for d in ep["drafts"])
             status = "long_unassigned" if has_entry else "archived"
         update = {
             "episode_id": ep["id"],
