@@ -109,6 +109,7 @@ class ConflictCard(BaseModel):  # a conclusion that cannot hold with the current
 
 
 class DecisionExtra(JsonPart):  # extra column of the current conclusion
+    citations: list[str] = Field(default_factory=list)  # observation_ids of the cited anchors
     sources: list[EntrySource] = Field(default_factory=list)  # replaced on rewrite / adoption
     user_labels: dict[str, str] = Field(default_factory=dict)  # member id -> display name
 
@@ -142,6 +143,7 @@ class ExperienceSource(EntrySource):  # one piece of evidence: add / confirm / u
 
 
 class ExperienceExtra(JsonPart):  # extra column of an experience
+    citations: list[str] = Field(default_factory=list)  # observation_ids of the cited anchors
     card: ExperienceCard
     exp_status: Literal["verified", "candidate", "failed_attempt"] = "candidate"
     confidence: float = Field(default=0.5, ge=0.1, le=0.95)  # 0.5 when added
