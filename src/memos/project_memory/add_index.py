@@ -14,6 +14,7 @@ from memos.log import get_logger
 from .add_entry_fields import experience_retired
 from .add_layout import child_key
 from .add_limits import LIMITS, cut_at_sentence
+from .judge import ModelError
 
 
 if TYPE_CHECKING:
@@ -36,6 +37,17 @@ def _vectors(embedder: Callable, texts: list[str], dimension: int) -> list[str]:
             raise ValueError("Embedding provider returned an invalid vector")
         result.append("[" + ",".join(map(str, values)) + "]")
     return result
+
+
+def summary_vector(embedder: Callable | None, summary: str | None, dimension: int) -> str | None:
+    """The Episode summary's retrieval vector; None without a summary or an embedder. A
+    provider failure is a ModelError so the stage retries it."""
+    if embedder is None or not summary:
+        return None
+    try:
+        return _vectors(embedder, [summary], dimension)[0]
+    except Exception as exc:
+        raise ModelError("Project evidence embedding unavailable") from exc
 
 
 def topic_item_content(kind: str, item: dict) -> str:

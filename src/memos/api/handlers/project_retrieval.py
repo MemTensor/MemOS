@@ -7,28 +7,31 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
 
-from memos.api.product_models import APISearchRequest, ProjectListRequest, ProjectMessagesRequest
+from memos.api.product_models import (
+    APISearchRequest,
+    ProjectEntryListRequest,
+    ProjectListRequest,
+    ProjectMessagesRequest,
+)
+from memos.exceptions import ConfigurationError
 from memos.log import get_logger
-from memos.plugins.hook_defs import H
-from memos.plugins.hooks import register_hook
 from memos.project_memory.index import Vector
-from memos.project_memory.messages import read_messages
-from memos.project_memory.retrieval import PERSONAL_GROUPS, PROJECT_GROUPS, ProjectRetrieval
+from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval
 from memos.project_memory.store import (
     AmbiguousMemoryError,
+    EvidenceUnavailableError,
     Hit,
     MissingSpaceError,
     RetrievalStore,
     Scope,
     UnknownDomainError,
 )
-from memos.project_memory.views import ITEM_TYPES, budget
+from memos.project_memory.views import budget, project_selection
 
 
 logger = get_logger(__name__)
@@ -49,7 +52,7 @@ class ProjectReadError(HTTPException):
 _project_candidates: ContextVar[Future | None] = ContextVar("project_candidates", default=None)
 
 
-def _add_project_bucket(results: dict, **kwargs) -> dict:
+def add_project_candidates(results: dict) -> dict:
     ready = _project_candidates.get()
     if ready is not None:
         hits = ready.result(timeout=budget(0.30))
@@ -70,30 +73,6 @@ def _add_project_bucket(results: dict, **kwargs) -> dict:
     return results
 
 
-register_hook(H.SEARCH_MEMORY_RESULTS, _add_project_bucket)
-
-
-@dataclass(frozen=True)
-class ProjectAccess:
-    """May be set on request.state by trusted authentication/authorization middleware."""
-
-    tenant_id: str
-    readable_space_ids: frozenset[str]
-
-
-def _scope(request: Request, spaces: list[str] | None, domains: list[str]) -> Scope:
-    access = getattr(request.state, "project_access", None)
-    if isinstance(access, ProjectAccess) and access.tenant_id:
-        if spaces is None:
-            spaces = sorted(access.readable_space_ids)
-        if not set(spaces) <= access.readable_space_ids:
-            raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found")
-        return Scope(access.tenant_id, tuple(spaces), tuple(domains))
-    # The engineering gateway authenticates the caller before forwarding /product requests.
-    tenant = os.getenv("MEMOS_PROJECT_MEMORY_TENANT_ID") or None
-    return Scope(tenant, None if spaces is None else tuple(spaces), tuple(domains))
-
-
 @contextmanager
 def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]:
     if getattr(app.state, "project_retrieval", None) is not None:
@@ -101,25 +80,17 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
         return
 
     project_db = components.get("project_db")
+    if project_db is None:
+        if components.get("project_add_store") is not None or os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
+            # Retrieval reads through project_db; a pool alone cannot serve it. Fail at startup.
+            raise ConfigurationError("Project retrieval requires project_db")
+        yield
+        return
     with ExitStack() as cleanup:
-        if project_db is not None:
-            pool = project_db.pool
-        elif dsn := os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
-            # Standalone read services may supply a DSN without initializing server components.
-            try:
-                from psycopg2.pool import ThreadedConnectionPool
-            except ImportError as exc:
-                raise ImportError("Project retrieval requires psycopg2-binary") from exc
-
-            pool = ThreadedConnectionPool(1, 16, dsn, connect_timeout=3)
-            cleanup.callback(pool.closeall)
-        else:
-            yield
-            return
-
         embedder = components.get("project_embedder") or components.get("embedder")
         service = ProjectRetrieval(
-            RetrievalStore(pool), _query_embedder(embedder), components.get("project_message_store")
+            RetrievalStore(project_db),
+            _query_embedder(embedder),
         )
         cleanup.callback(service.close)
         app.state.project_retrieval = service
@@ -149,7 +120,7 @@ def _query_embedder(embedder: "BaseEmbedder | None") -> Callable[[str], Vector] 
 def _service(request: Request) -> ProjectRetrieval:
     service = getattr(request.app.state, "project_retrieval", None)
     if service is None:
-        raise HTTPException(503, "Project retrieval is not configured")
+        raise HTTPException(500, "Project retrieval is not configured")
     return service
 
 
@@ -168,7 +139,7 @@ def _names(value: str | list[str] | None, name: str) -> list[str]:
 
 def _personal_search(
     handler: Callable, req: APISearchRequest, views: list[str], limit: int, ready: Future | None
-) -> tuple[list[Hit], list[str], set | None]:
+) -> tuple[list[Hit], set | None]:
     req = req.model_copy(
         update={
             "top_k": 2 * limit,
@@ -186,46 +157,42 @@ def _personal_search(
         result = handler(req).data or {}
     finally:
         _project_candidates.reset(token)
-    hits, missing = [], []
+    hits = []
     for view in views:
-        bucket, group = PERSONAL_GROUPS[view]
-        if bucket not in result and group not in result:
-            missing.append(view)
-            continue
-        items = result.get(group, [])
-        if group not in result:
-            items = [row for cube in result[bucket] for row in cube.get("memories", [])]
-        for rank, item in enumerate(items, 1):
+        group = PERSONAL_GROUPS[view]
+        ranked = ((cube, row) for cube in result.get(group, []) for row in cube.get("memories", []))
+        for rank, (cube, item) in enumerate(ranked, 1):
             if item.get("id"):
-                hits.append(Hit(group, dict(item), 1 / (60 + rank)))
+                hits.append(Hit(group, item, 1 / (60 + rank), bucket=cube))
     hits.sort(key=lambda h: (-h.score, h.key))
     accepted = (
         {tuple(m["project_key"]) for b in result["project_mem"] for m in b["memories"]}
         if "project_mem" in result
         else None
     )
-    return hits, missing, accepted
+    return hits, accepted
 
 
 async def search_project(
     request: Request, req: APISearchRequest, personal_handler: Callable
 ) -> dict:
     views = list(dict.fromkeys(req.include_memory_view or []))
-    if set(views) - PROJECT_GROUPS.keys() - PERSONAL_GROUPS.keys():
+    if set(views) - {"project"} - PERSONAL_GROUPS.keys():
         raise ProjectReadError(400, "INVALID_PARAM", "Unsupported memory view")
     if not req.query.strip() or not req.user_id.strip():
         raise ProjectReadError(422, "SCOPE_REQUIRED", "query and user_id must be non-empty")
     spaces = _names(req.space_ids, "space_ids")
     domains = _names(req.domains, "domains") if "domains" in req.model_fields_set else []
     limit = min(25, max(1, req.memory_limit_number or 9))
-    types = tuple(dict.fromkeys(req.project_item_types or ITEM_TYPES))
-    if set(types) - set(ITEM_TYPES) or req.project_result_format not in {"topic", "item"}:
-        raise ProjectReadError(
-            400, "INVALID_PARAM", "Invalid project component type or result format"
-        )
     if req.conversation_id and req.session_id and req.conversation_id != req.session_id:
-        raise HTTPException(422, "Conflicting session identifiers")
-    scope = _scope(request, spaces, domains)
+        raise ProjectReadError(422, "INVALID_PARAM", "Conflicting session identifiers")
+    try:
+        result_format, item_types = project_selection(
+            req.project_result_format, req.project_item_types
+        )
+    except ValueError as exc:
+        raise ProjectReadError(400, "INVALID_PARAM", str(exc)) from exc
+    scope = Scope(None, tuple(spaces), tuple(domains))
     service = _service(request)
     personal_views = [v for v in views if v in PERSONAL_GROUPS]
     try:
@@ -236,9 +203,9 @@ async def search_project(
             views,
             limit,
             partial(_personal_search, personal_handler, req, personal_views, limit),
-            item_types=types,
-            result_format=req.project_result_format,
             threshold=req.relativity,
+            result_format=result_format,
+            item_types=item_types,
         )
     except MissingSpaceError as exc:
         raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
@@ -250,41 +217,48 @@ async def search_project(
     return {"code": 200, "message": "ok", "data": data}
 
 
-async def get_project(
-    request: Request, memory_id: str, space_id: str | None, view: str | None
-) -> dict | None:
-    scope = _scope(request, _names(space_id, "space_ids") if space_id is not None else None, [])
+async def get_project(request: Request, memory_id: str) -> dict | None:
     service = _service(request)
     try:
         data = await asyncio.wait_for(
-            asyncio.to_thread(service.store.get, scope, memory_id, view == "metadata"), budget(0.45)
+            asyncio.to_thread(service.store.get, Scope(None, None), memory_id),
+            budget(0.45),
         )
-    except AmbiguousMemoryError as exc:
-        raise HTTPException(
-            409, "Memory ID exists in multiple readable spaces; supply space_id"
-        ) from exc
     except Exception as exc:
         logger.warning("Project lookup failed (%s)", type(exc).__name__)
         raise HTTPException(500, "Project retrieval unavailable") from exc
     if data is None:
-        if space_id is None and view is None:
-            return None
-        raise HTTPException(404, "Memory not found")
-    if view is None and data["kind"] != "trajectory":
-        key = "topic_detail_list" if data["kind"] == "topic" else "project_item_list"
-        item = {k: v for k, v in data.items() if k not in {"kind", "cache_policy"}}
-        if data["kind"] == "topic":
-            item.pop("topic_id", None)
-        data = {key: [item]}
+        return None
+    group = "topic_detail_list" if data.pop("kind") == "topic" else "project_item_list"
+    data = {group: [data]}
     return {"code": 200, "message": "Memory retrieved successfully", "data": data}
 
 
+async def list_project_entries(request: Request, req: ProjectEntryListRequest) -> dict:
+    if any(value is not None for value in (req.mem_cube_id, req.user_id, req.agent_id)):
+        raise ProjectReadError(400, "INVALID_PARAM", "Conflicting query parameters")
+    data = await asyncio.to_thread(
+        _service(request).store.list_entries,
+        Scope(None, None),
+        req.topic_id,
+        req.type,
+        req.page,
+        req.size,
+    )
+    if data is None:
+        raise ProjectReadError(404, "MEMORY_NOT_FOUND", "Topic not found")
+    return {"code": 200, "message": "ok", "data": data}
+
+
 async def list_project(request: Request, req: ProjectListRequest) -> dict:
-    if req.mem_cube_id is not None or (
-        req.size is not None and req.page_size is not None and req.size != req.page_size
+    if (
+        req.mem_cube_id is not None
+        or req.user_id is not None
+        or req.agent_id is not None
+        or (req.size is not None and req.page_size is not None and req.size != req.page_size)
     ):
         raise ProjectReadError(400, "INVALID_PARAM", "Conflicting query parameters")
-    scope = _scope(request, _names(req.space_id, "space_ids"), [])
+    scope = Scope(None, tuple(_names(req.space_id, "space_ids")))
     try:
         data = await asyncio.to_thread(
             _service(request).store.list_topics,
@@ -301,28 +275,23 @@ async def list_project(request: Request, req: ProjectListRequest) -> dict:
 
 
 async def project_messages(request: Request, req: ProjectMessagesRequest) -> dict:
-    scope = _scope(
-        request, _names(req.space_id, "space_ids") if req.space_id is not None else None, []
-    )
+    spaces = tuple(_names(req.space_id, "space_ids")) if req.space_id is not None else None
+    scope = Scope(None, spaces)
     service = _service(request)
-    by_tenant = await asyncio.to_thread(service.store.spaces_by_tenant, scope)
-    if req.space_id is not None and not by_tenant:
-        raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found")
-    if service.message_store is None:
-        raise HTTPException(500, "Project message store is not configured")
-    msgs = []
-    for spaces in by_tenant.values():
-        batch = await asyncio.to_thread(
-            read_messages,
-            service.message_store,
-            spaces,
+    try:
+        msgs = await asyncio.to_thread(
+            service.store.messages,
+            scope,
             req.conversation_id,
             req.message_limit_number,
+            req.space_id is None,
         )
-        if batch:
-            if msgs:
-                raise HTTPException(
-                    409, "Conversation ID exists in multiple tenants; supply space_id"
-                )
-            msgs = batch
+    except MissingSpaceError as exc:
+        raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
+    except EvidenceUnavailableError as exc:
+        raise HTTPException(500, "Project source data is unavailable") from exc
+    except AmbiguousMemoryError as exc:
+        raise ProjectReadError(
+            400, "INVALID_PARAM", "Conversation ID exists in multiple tenants; supply space_id"
+        ) from exc
     return {"code": 200, "message": "ok", "data": {"message_detail_list": msgs}}

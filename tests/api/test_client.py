@@ -670,8 +670,8 @@ def test_get_memory_by_id_uses_detail_get_endpoint(
     }
 
 
-def test_get_memory_by_id_requires_memid(client: Any, fetched_requests: list[dict]) -> None:
-    with pytest.raises(ValueError, match="memid is required"):
+def test_get_memory_by_id_requires_memory_id(client: Any, fetched_requests: list[dict]) -> None:
+    with pytest.raises(ValueError, match="memory_id is required"):
         client.get_memory_by_id("")
 
     assert fetched_requests == []
@@ -719,15 +719,38 @@ def test_project_sdk_parameters(client, posted_requests, fetched_requests):
         include_memory_view=["project"],
         space_ids=["A", "B"],
         domains="ops",
+        project_result_format="item",
+        project_item_types=["decision"],
     )
     body = _json_payload(posted_requests[-1])
-    assert (body["space_ids"], body["domains"], body["memory_limit_number"]) == (
-        ["A", "B"],
-        "ops",
-        9,
-    )
-    client.get_memory_by_id("decision-1", space_id="A", view="metadata")
-    assert fetched_requests[-1]["params"] == {"space_id": "A", "view": "metadata"}
+    assert body == {
+        "query": "rollout",
+        "user_id": "member",
+        "include_memory_view": ["project"],
+        "space_ids": ["A", "B"],
+        "domains": "ops",
+        "memory_limit_number": 9,
+        "project_result_format": "item",
+        "project_item_types": ["decision"],
+    }
+    client.get_memory_by_id(memory_id="decision-1")
+    assert "params" not in fetched_requests[-1]
+
+
+def test_project_sdk_rejects_legacy_get_detail_options(client, fetched_requests):
+    with pytest.raises(TypeError, match="view"):
+        client.get_memory_by_id("decision-1", view="metadata")
+    assert fetched_requests == []
+
+
+def test_project_sdk_requires_user_and_project_scope(client, posted_requests):
+    with pytest.raises(ValueError, match="user_id"):
+        client.search_memory(
+            query="migration", agent_id="agent", space_ids="A", include_memory_view=["project"]
+        )
+    with pytest.raises(ValueError, match="space_ids"):
+        client.search_memory(query="migration", user_id="member", include_memory_view=["project"])
+    assert posted_requests == []
 
 
 def test_project_review_sdk_views_and_scope(client, posted_requests):
@@ -736,11 +759,9 @@ def test_project_review_sdk_views_and_scope(client, posted_requests):
         user_id="member",
         space_ids="space-a",
         include_memory_view=["project"],
-        project_result_format="item",
-        project_item_types=["decision"],
     )
     req = _json_payload(posted_requests[-1])
-    assert req["project_result_format"] == "item" and req["project_item_types"] == ["decision"]
+    assert req["space_ids"] == "space-a" and req["include_memory_view"] == ["project"]
     client.get_memory(space_id="space-a", page=2, size=3, filter={"related_id": "agent"})
     assert _json_payload(posted_requests[-1]) == {
         "space_id": "space-a",

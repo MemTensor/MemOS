@@ -1,12 +1,14 @@
-from types import SimpleNamespace
+import os
 
 import pytest
 
+from memos.project_dbs.item import DomainUpdate
 from memos.project_memory.add_attachment import attach_plan, pending_formation_plans
 from memos.project_memory.add_commit import EpisodeFenceError, commit_formation
 from memos.project_memory.add_merge import VersionConflictError, prepare_merge
 from memos.project_memory.add_view import RelationalProjectView
 from tests.project_memory import test_add_commit
+from tests.project_memory.helpers import project_db_on
 from tests.project_memory.test_add_attachment import make_plan
 
 
@@ -52,9 +54,9 @@ def test_prune_only_missing_topics_and_commit_the_rest_after_restart(store, dele
     view = RelationalProjectView(store)
     if delete == "single":
         for tid in (retired, another):
-            view.delete_topic(SimpleNamespace(id=tid, space_id="space"))
+            view.delete_topics_by_id([tid])
     elif delete == "batch":
-        view.delete_topics("space", [retired, another])
+        view.delete_topics_by_id([retired, another])
     else:
         # Other storage producers share these tables and bypass the Add view.
         with store.transaction() as cur:
@@ -82,10 +84,12 @@ def test_detached_formation_keeps_the_same_domain_across_renames(store, external
         with store.transaction() as cur:
             cur.execute("UPDATE domains SET domain='renamed' WHERE id='domain'")
     else:
-        view = RelationalProjectView(store)
-        current = view.get_space("space")
-        current.domains[0].name = "renamed"
-        view.put_space(current)
+        # The update/domains interface renames through project_dbs, keeping the domain ID.
+        db = project_db_on(os.environ["PG_TEST_DSN"], store.schema_name)
+        try:
+            db.update_domains("space", [DomainUpdate(domain_id="domain", new_domain="renamed")])
+        finally:
+            db.close()
 
     with pytest.raises(VersionConflictError):
         commit_formation(store, prepare_merge(None, before))
