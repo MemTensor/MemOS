@@ -602,10 +602,10 @@ def topic_update(
         value = proposed.get(key)
         return value if value is not None and value != base.get(key) else None
 
+    # Add never moves a Topic to another domain: domain stays unset.
     return TopicUpdate(
         topic_id=base["id"],
         expected_version=int(base["version"]),
-        domain=changed("domain"),
         topic_summary=changed("topic_summary"),
         topic_description=changed("topic_description"),
         upsert_entries=upserts,
