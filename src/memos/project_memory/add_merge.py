@@ -45,7 +45,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from .judge import ModelHub
-    from .types import ConflictItem
 
 
 class VersionConflictError(MemOSError):
@@ -53,7 +52,6 @@ class VersionConflictError(MemOSError):
 
 
 _TOPIC_LISTS = ("decisions", "experiences", "timeline", "sources", "anchors")
-_MEMBER_STANCE_TIMES = "_member_stance_times"
 _METADATA = """[系统]
 一个或多个 Episode 刚归入这个主题，输出更新后的 JSON {\"summary\": ..., \"description\": ...}。
 summary 不超过 {summary_limit} 字，说明这项工作的目标；description 不超过 {description_limit} 字，
@@ -101,16 +99,13 @@ def _decision_draft(item: dict) -> DecisionDraft:
         if item.get("category") in decision.CATEGORIES
         else "共同约定",
         change_reason=item.get("reason_quote"),
-        final=item.get("final") is True,
-        approved_by=item.get("approved_by") or [],
-        listed=item.get("listed") or [],
         user_id=item["authors"][0],
         name=item.get("author_name") or item["authors"][0],
         time=_iso_utc(item.get("chat_time")),
     )
 
 
-# Keys a decision rewrite replaces; any other stored key (Add extras) is kept.
+# Keys a decision revision replaces; any other stored key (Add extras) is kept.
 _REPLACED_DECISION_KEYS = {"history", "conflicts", "source", "sources", "content", "time"}
 
 
@@ -124,23 +119,13 @@ def draft_source(draft: DecisionDraft, episode: dict) -> dict:
     }
 
 
-def _member_stance_times(row: dict, options: dict[str, ConflictItem]) -> dict[str, str]:
-    times = {}
-    for option in options.values():
-        if timestamp := _iso_utc(option.time):
-            times.update(dict.fromkeys(option.user_ids, timestamp))
-    recorded = row.get(_MEMBER_STANCE_TIMES)
-    if isinstance(recorded, dict):
-        for member, value in recorded.items():
-            if timestamp := _iso_utc(value):
-                times[member] = max(timestamp, times.get(member, ""), key=time_key)
-    return times
-
-
-def _has_newer_stance(option: ConflictItem, times: dict[str, str], received_time: float) -> bool:
-    return received_time < time_key(option.time) or any(
-        received_time < time_key(times.get(member)) for member in option.user_ids
+def _with_source(sources: list[dict], source: dict) -> list[dict]:
+    """`sources` plus `source` unless the same statement (message and quote) is already there."""
+    same = any(
+        row.get("message_id") == source["message_id"] and row.get("quote") == source["quote"]
+        for row in sources
     )
+    return list(sources) if same else [*sources, source]
 
 
 def _revision_text(name: str, old: str, new: str, limit: int | None = None) -> str:
@@ -154,18 +139,9 @@ def _revision_text(name: str, old: str, new: str, limit: int | None = None) -> s
     return cut_at_sentence(f"{name} 将结论从「{old}」改为「{new}」", limit)[0]
 
 
-def _own_revision(before: Decision, after: Decision, user_id: str) -> tuple[str, str] | None:
-    """The speaker's own position before and after, when this change replaced it."""
-    old_key, new_key = before.item_of(user_id), after.item_of(user_id)
-    if old_key is None or new_key is None:
-        return None
-    old, new = before.items()[old_key].content, after.items()[new_key].content
-    return (old, new) if old != new else None
-
-
-# A conflict or rewrite needs both decisions to rule on the same object. Sibling rules of one Topic
-# (the morning and the night shift, chilled and frozen goods) look like disagreeing values of one
-# rule to dec.update; one yes/no judge question keeps them as separate decisions.
+# A revision needs both decisions to rule on the same object. Sibling rules of one Topic (the
+# morning and the night shift, chilled and frozen goods) look like different values of one rule
+# to dec.update; one yes/no judge question keeps them as separate decisions.
 _SAME_OBJECT = (
     "`new` 和 `existing` 是不是在给同一个对象定规则？对象指规则作用的那个具体事物，例如某个班次、"
     "某类货品、某个接口、某个命令、某个文件、某张报表或某个配置项。对象不同时（如早班和夜班、"
@@ -195,6 +171,8 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
 def _prepare_decision(
     hub: ModelHub, snapshot: dict, episode: dict, item: dict, *, timeline: bool = True
 ) -> None:
+    """Merge one decision draft (single user): add it, reaffirm the same conclusion (later
+    time, one more source) or revise it (the old conclusion and its sources go to history)."""
     topic_id = snapshot["id"]
     draft = _decision_draft(item)
     candidates = {
@@ -210,12 +188,12 @@ def _prepare_decision(
     chosen = candidates.get(plan.decision_id or "")
     if (
         chosen is not None
-        and plan.action in (decision.OP_CONFLICT, decision.OP_REWRITE)
+        and plan.action == decision.OP_REVISE
         and not _same_object(hub, draft, chosen)
     ):
         plan.decision_id = None
         plan.action = decision.OP_ADD
-        plan.guarded.append("新决策和那条决策的对象不同：按新增，不记冲突、不改写")
+        plan.guarded.append("新决策和那条决策的对象不同：按新增，不改定")
     conversation = episode.get("conversation_id") or ""
     target = candidates.get(plan.decision_id or "")
     if target is None:
@@ -228,64 +206,32 @@ def _prepare_decision(
         source = {**memory.source.to_json(), "episode_id": episode["id"]}
         snapshot["decisions"].append({"id": memory.id, **memory.to_project(), "sources": [source]})
         return
+    if plan.action == decision.OP_SKIP:
+        return  # an older statement arriving late never overrides the newer conclusion
     index = next(i for i, row in enumerate(snapshot["decisions"]) if row["id"] == target.id)
     stored = snapshot["decisions"][index]
-    options = target.items()
-    times = _member_stance_times(stored, options)
-    previous_time = time_key(times.get(draft.user_id))
-    received_time = time_key(draft.time)
-    if received_time < previous_time:
-        return
-    if plan.action == decision.OP_RESOLVE and any(
-        _has_newer_stance(option, times, received_time) for option in options.values()
-    ):
-        return
-    memory, applied = decision.apply(target, plan, draft, conversation)
-    if applied.action == decision.OP_REWRITE and _has_newer_stance(
-        options["current"], times, received_time
-    ):
-        return
-
-    if draft.time:
-        times[draft.user_id] = draft.time
-        if applied.action == decision.OP_RESOLVE:
-            # The resolution supersedes the stances behind every considered option.
-            for option in options.values():
-                times.update(dict.fromkeys(option.user_ids, draft.time))
-    if memory is None:
-        # Reaffirming an item advances only the speaker's private stance time.
-        if received_time > previous_time:
-            stored[_MEMBER_STANCE_TIMES] = times
-        return
-
-    reason = draft.change_reason or ""
-    for history in memory.history[len(target.history) :]:
-        history.reason = reason
-    if memory.content != target.content:
-        memory.reason = reason
-    if timeline and (revised := _own_revision(target, memory, draft.user_id)):
-        # A member changing their own position (current or conflicting) is progress too.
-        record = {
-            "id": stable_uuid(f"timeline:{topic_id}:{item['draft_id']}:rewrite"),
-            "content": _revision_text(draft.name, *revised),
-            "episode_id": episode["id"],
-            "time": item.get("chat_time"),
-            "user_ids": item["authors"],
-            "source_refs": item["source_refs"],
-        }
-        snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
-    sources = stored.get("sources") or []
-    if applied.action == decision.OP_RESOLVE:
-        # The adopted item's source plus the statement that decided it.
-        sources = [memory.source.to_json(), draft_source(draft, episode)]
-    elif memory.source != target.source:
-        sources = [memory.source.to_json()]
+    memory = decision.apply(target, plan, draft, conversation)
+    statement = draft_source(draft, episode)
+    if plan.action == decision.OP_REAFFIRM:
+        sources = _with_source(stored.get("sources") or [], statement)
+    else:
+        # The revised conclusion's sources start over; the old ones went to history with it.
+        sources = [statement]
+        if timeline:
+            record = {
+                "id": stable_uuid(f"timeline:{topic_id}:{item['draft_id']}:rewrite"),
+                "content": _revision_text(draft.name, target.content, memory.content),
+                "episode_id": episode["id"],
+                "time": item.get("chat_time"),
+                "user_ids": item["authors"],
+                "source_refs": item["source_refs"],
+            }
+            snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
     snapshot["decisions"][index] = {
         **{key: value for key, value in stored.items() if key not in _REPLACED_DECISION_KEYS},
         "id": memory.id,
         **memory.to_project(),
         "sources": sources,
-        _MEMBER_STANCE_TIMES: times,
     }
 
 
