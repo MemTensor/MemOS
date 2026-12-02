@@ -18,7 +18,7 @@ from memos.project_memory.add_layout import (
     topic_create,
     topic_update,
 )
-from memos.project_memory.decision import OP_JOIN, Plan, apply
+from memos.project_memory.decision import OP_REAFFIRM, Plan, apply
 from memos.project_memory.types import Decision, DecisionDraft
 from tests.project_memory.helpers import add_store_on
 
@@ -188,8 +188,9 @@ def test_update_writes_only_changed_entries_and_deletes_removed_ones(store):
     assert topic["last_chat_time"].isoformat() == "2026-11-19T06:00:00+00:00"
 
 
-def test_conflict_ids_survive_the_decision_rules(store):
-    """The decision module labels conflicts c1..cn; the child row id travels with the item."""
+def test_legacy_conflict_ids_survive_the_decision_rules(store):
+    """Add no longer creates conflicts; a decision's stored conflict rows pass through a
+    reaffirmation with their ids."""
     _write(store, creates=[topic_create(TOPIC)])
     (base,) = store.read_topics("space")
     stored = base["decisions"][0]
@@ -202,7 +203,7 @@ def test_conflict_ids_survive_the_decision_rules(store):
         name="Carol",
         time="2026-11-19T07:00:00+00:00",
     )
-    joined, _ = apply(decision, Plan(action=OP_JOIN, same_as="c1"), draft, "c")
+    joined = apply(decision, Plan(action=OP_REAFFIRM), draft, "c")
     proposed = deepcopy(base)
     proposed["decisions"] = [{"id": joined.id, **joined.to_project()}]
     vectors = {child_key(joined.id, "c", 1): [0.0, 1.0, 0.0]}
@@ -212,7 +213,8 @@ def test_conflict_ids_survive_the_decision_rules(store):
     (topic,) = store.read_topics("space")
     (conflict,) = topic["decisions"][0]["conflicts"]
     assert conflict["id"] == stored["conflicts"][0]["id"]
-    assert conflict["user_ids"] == ["bob", "carol"]
+    assert conflict["user_ids"] == ["bob"]
+    assert topic["decisions"][0]["user_ids"] == ["alice", "carol"]
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
             "SELECT embedding::text AS vector FROM project_entries WHERE id = %s", (conflict["id"],)
