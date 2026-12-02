@@ -114,7 +114,7 @@ def test_service_delete_without_space_uses_relational_delete(add_store, project_
 
 def test_clear_deletes_open_episodes_and_their_jobs(add_store, project_db):
     seed_space(add_store, "space", "project-a", "A", "development")
-    accept = AddAcceptance(add_store)
+    accept = AddAcceptance(add_store, db=project_db)
     accept.accept(
         SimpleNamespace(
             project_id="project-a",
@@ -173,14 +173,13 @@ def test_clear_deletes_staged_episodes(add_store, project_db):
     ).closed_episode_ids
     with add_store.transaction() as cursor:
         cursor.execute(
-            """UPDATE add_jobs SET stage = 'done', outcome = 'staged',
-                      organize_result = organize_result || '{"staged": {"status": "active",
-                                                                        "domain": "dev"}}'
+            """UPDATE add_jobs SET stage = 5, outcome = 'staged',
+                      organize_result = organize_result || '{"staged": {"status": "active"}}'
                WHERE episode_id = %s""",
             (closed,),
         )
     (staged,) = add_store.read_staged("space")
-    assert staged["staged_domain"] == "dev"
+    assert staged["staged_status"] == "active"
     project_db.clear_space("space")
     assert add_store.read_staged("space") == []
     assert add_store.load_episode(closed) is None

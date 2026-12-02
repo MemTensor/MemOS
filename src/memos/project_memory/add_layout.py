@@ -81,9 +81,10 @@ ITEM_VERSION = "item_version"
 
 ADD_TABLES = """
 -- add_jobs is created by memos.project_dbs (postgres_init.sql) in the reviewed layout.
--- One row per Episode lifecycle step: opened, turn, closed, published, claimed, stage_done,
--- finished. stage_done carries the stage's run time and provider-reported usage, so Add timing
--- and token cost can be derived per Episode and attributed to the Turns of each Add request.
+-- One row per Episode lifecycle step: opened, turn, closed, claimed, stage_done, finished
+-- (published by the retired Redis delivery). stage_done carries the stage's run time and
+-- provider-reported usage, so Add timing and token cost can be derived per Episode and
+-- attributed to the Turns of each Add request.
 CREATE TABLE IF NOT EXISTS add_episode_events (
   id          bigserial PRIMARY KEY,
   project_id  text NOT NULL,

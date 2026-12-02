@@ -13,6 +13,17 @@ from tests.project_memory import test_add_store
 add_store = test_add_store.add_store
 
 
+def _jobs(store):
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT j.episode_id, j.stage, j.domain_ids, j.previous_episode_id,
+                      j.close_due_time, e.previous_episode_id AS episode_previous
+               FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+               ORDER BY e.message_seq_start, j.space_id"""
+        )
+        return cursor.fetchall()
+
+
 def _spaces(store, *names):
     with store.transaction() as cursor:
         for name in names:
@@ -37,10 +48,10 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
     )
 
 
-def test_multispace_acceptance_dedup_status_and_reopen(add_store):
+def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     _spaces(add_store, "space-a", "space-b")
     clock = [datetime(2026, 11, 19, 0, 0, tzinfo=timezone.utc)]
-    accept = AddAcceptance(add_store, clock=lambda: clock[0])
+    accept = AddAcceptance(add_store, clock=lambda: clock[0], db=project_db)
     first = _request("task-a", "message-a", spaces=["space-a", "space-b"])
     assert accept.accept(first).closed_episode_ids == []
     assert (
@@ -59,17 +70,19 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store):
         cursor.execute("SELECT message_seq FROM messages")
         assert cursor.fetchone()["message_seq"] == 1
 
-    clock[0] += timedelta(minutes=15)
+    # The storage closes due Episodes by the database clock.
+    with add_store.transaction() as cursor:
+        cursor.execute("UPDATE add_jobs SET close_due_time = now() - interval '1 second'")
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
     assert accept.status("task-a", "member-a")["status"] == "in_progress"
+    assert {add_store.load_episode(eid)["close_reason"] for eid in due} == {"idle"}
+    clock[0] += timedelta(minutes=15)
 
     accept.accept(_request("task-b", "message-b"))
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute(
-            "SELECT episode_id FROM add_jobs WHERE space_id = 'space-a' AND stage = 'episode_open'"
-        )
+        cursor.execute("SELECT episode_id FROM add_jobs WHERE space_id = 'space-a' AND stage = 0")
         episode_id = cursor.fetchone()["episode_id"]
     reopened = add_store.load_episode(episode_id)
     assert reopened["owner_task_id"] == "task-b"
@@ -78,11 +91,43 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store):
     assert [m["origin_task_id"] for m in reopened["messages"]] == ["task-b"]
     assert [m["origin_task_id"] for m in reopened["previous"]["messages"]] == ["task-a"]
     assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (2, 1)
+    (job,) = [row for row in _jobs(add_store) if row["episode_id"] == episode_id]
+    assert job["previous_episode_id"] == job["episode_previous"] == reopened["previous"]["id"]
 
 
-def test_conflict_rolls_back_and_no_conversation_closes(add_store):
+def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_db):
+    """Jobs open at stage 0 with no domains; closing moves them to stage 1 (SEGMENT)."""
+    with add_store.transaction() as cursor:
+        # A Space without domains: Add does not need any.
+        cursor.execute(
+            "INSERT INTO spaces (id, project_id, space_name) VALUES ('bare', 'project-a', 'B')"
+        )
+    accept = AddAcceptance(add_store, AcceptanceSettings(max_turns=2), db=project_db)
+    assert not hasattr(accept, "judge")
+    first = _request("t1", "m1", spaces=["bare"])
+    first.domains = ["not-registered"]  # ignored
+    assert accept.accept(first).closed_episode_ids == []
+    (job,) = _jobs(add_store)
+    assert (job["stage"], job["domain_ids"], job["previous_episode_id"]) == (0, [], None)
+    assert job["close_due_time"] is not None
+    (closed,) = accept.accept(_request("t2", "m2", spaces=["bare"])).closed_episode_ids
+    (job,) = _jobs(add_store)
+    assert (job["episode_id"], job["stage"], job["close_due_time"]) == (closed, 1, None)
+    assert add_store.load_episode(closed)["close_reason"] == "turn_count"
+    accept.accept(_request("t3", "m3", spaces=["bare"]))
+    second = _jobs(add_store)[1]
+    assert (second["stage"], second["previous_episode_id"]) == (0, closed)
+    assert accept.close_open("bare") == [second["episode_id"]]
+    assert add_store.load_episode(second["episode_id"])["close_reason"] == "idle"
+    assert [row["stage"] for row in _jobs(add_store)] == [1, 1]
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM turns")
+        assert cursor.fetchone()["count"] == 0  # Turns are S1's
+
+
+def test_conflict_rolls_back_and_no_conversation_closes(add_store, project_db):
     _spaces(add_store, "space-a", "space-b")
-    accept = AddAcceptance(add_store)
+    accept = AddAcceptance(add_store, db=project_db)
     request = _request("task-a", "message-a", conversation_id=None)
     receipt = accept.accept(request)
     assert len(receipt.closed_episode_ids) == 1
@@ -111,7 +156,7 @@ def test_concurrent_full_replay_uses_original_task(add_store):
     assert sum(result.duplicate for result in results) == 1
 
 
-def test_replay_uses_original_task_after_a_domain_is_added(add_store):
+def test_replay_uses_original_task_whatever_the_domains(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     assert accept.accept(_request("original", "message-a")).task_id == "original"
@@ -119,7 +164,9 @@ def test_replay_uses_original_task_after_a_domain_is_added(add_store):
         cursor.execute(
             "INSERT INTO domains (id, space_id, domain) VALUES ('new-domain', 'space-a', 'new-work')"
         )
-    replay = accept.accept(_request("different-id", "message-a"))
+    replay = _request("different-id", "message-a")
+    replay.domains = ["new-work"]  # domains play no part in Add
+    replay = accept.accept(replay)
     assert replay.task_id == "original"
     assert replay.duplicate
 
@@ -282,8 +329,8 @@ def test_project_comes_from_the_spaces(add_store):
         assert [row["project_id"] for row in cursor.fetchall()] == ["project-a", "project-x"]
 
 
-def test_closes_on_budgets_not_on_phrases(add_store):
-    """A task-switch phrase no longer closes the Episode; budgets and the domain set do."""
+def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
+    """A task-switch phrase or another domain set does not close the Episode; budgets do."""
     _spaces(add_store, "space-a")
     with add_store.transaction() as cursor:
         cursor.execute(
@@ -296,11 +343,8 @@ def test_closes_on_budgets_not_on_phrases(add_store):
     request.domains = ["operations"]
     (closed,) = accept.accept(request).closed_episode_ids
     episode = add_store.load_episode(closed)
-    assert episode["close_reason"] == "domain_change"
-    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2"]
-    with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT domains FROM add_jobs WHERE stage = 'episode_open'")
-        assert cursor.fetchone()["domains"] == ["operations"]
+    assert episode["close_reason"] == "turn_count"
+    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3"]
 
 
 def test_interleaved_messages_of_another_space_split_the_range(add_store):
@@ -316,7 +360,7 @@ def test_interleaved_messages_of_another_space_split_the_range(add_store):
         cursor.execute(
             """SELECT e.message_seq_start, e.message_seq_end, e.previous_episode_id
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-               WHERE j.space_id = 'space-a' AND j.stage = 'episode_open'"""
+               WHERE j.space_id = 'space-a' AND j.stage = 0"""
         )
         assert cursor.fetchone() == {
             "message_seq_start": 3,
