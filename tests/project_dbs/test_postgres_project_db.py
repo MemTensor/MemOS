@@ -35,6 +35,7 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
 
     def create(space_id, name, embedding, domain="dev"):
         (result,) = pg_db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space_id,
                 accept_time=now,
@@ -49,7 +50,7 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
                         last_chat_time=now,
                     )
                 ],
-            )
+            ),
         )
         if name.endswith("older"):  # filters compare the conversation time
             with pg_db._tx() as cur:
@@ -99,6 +100,7 @@ def test_init_creates_tables_and_is_idempotent(pg_db):
             "WHERE table_schema = 'project_memory' ORDER BY table_name"
         )
         assert [r[0] for r in cur.fetchall()] == [
+            "add_jobs",
             "domains",
             "episodes",
             "messages",
@@ -269,7 +271,7 @@ def test_delete_space_waits_for_in_flight_topic_insert(pg_db):
 def test_init_tolerates_existing_text_search_config(pg_db):
     with pg_db._tx() as cur:  # tables gone, configuration left behind
         cur.execute(
-            "DROP TABLE project_memory.turns, project_memory.episodes, "
+            "DROP TABLE project_memory.add_jobs, project_memory.turns, project_memory.episodes, "
             "project_memory.messages, project_memory.project_entries, project_memory.topics, "
             "project_memory.domains, project_memory.spaces"
         )
@@ -346,6 +348,7 @@ def test_embeddings_are_written_kept_and_replaced(pg_db):
     history = [DecisionCard(content="h", chat_time=now, user_ids=[], embedding=vec)]
     conflicts = [ConflictCard(content="c", chat_time=now, user_ids=[], embedding=vec)]
     (created,) = pg_db.apply_changes(
+        None,
         TopicChangeSet(
             space_id=space.id,
             accept_time=now,
@@ -367,11 +370,12 @@ def test_embeddings_are_written_kept_and_replaced(pg_db):
 
     def apply_update(**kw):
         pg_db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=datetime.now(timezone.utc),
                 updates=[TopicUpdate(topic_id=topic_id, **kw)],
-            )
+            ),
         )
 
     apply_update(expected_version=1, topic_summary="x")  # no embedding: topic vector kept
@@ -417,6 +421,7 @@ def test_real_write_back_blocks_clear_space(pg_db, monkeypatch):
     writer = threading.Thread(
         target=pg_db.apply_changes,
         args=(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=datetime.now(timezone.utc),
@@ -459,6 +464,7 @@ def test_task_accepted_while_clear_waits_is_rejected(pg_db, monkeypatch):
     writer = threading.Thread(
         target=pg_db.apply_changes,
         args=(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=datetime.now(timezone.utc),
@@ -489,7 +495,7 @@ def test_task_accepted_while_clear_waits_is_rejected(pg_db, monkeypatch):
     clearer.join(5)
     monkeypatch.undo()
     with pytest.raises(SpaceClearedError):
-        pg_db.apply_changes(late)
+        pg_db.apply_changes(None, late)
     assert pg_db.list_topics(space.id).total == 0
     pg_db.delete_space(space.id)
 
@@ -521,6 +527,7 @@ def test_opposite_order_updates_do_not_deadlock(pg_db, monkeypatch):
     def run(order):
         try:
             pg_db.apply_changes(
+                None,
                 TopicChangeSet(
                     space_id=space.id,
                     accept_time=datetime.now(timezone.utc),
@@ -528,7 +535,7 @@ def test_opposite_order_updates_do_not_deadlock(pg_db, monkeypatch):
                         TopicUpdate(topic_id=t, expected_version=1, topic_summary="x")
                         for t in order
                     ],
-                )
+                ),
             )
             outcomes.append("ok")
         except VersionConflictError:
@@ -569,6 +576,7 @@ def test_derived_columns_and_topic_times_are_written(pg_db):
     space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
     conflict = ConflictCard(content="c", chat_time=chat, user_ids=["bob"])
     (created,) = pg_db.apply_changes(
+        None,
         TopicChangeSet(
             space_id=space.id,
             accept_time=datetime.now(timezone.utc),
@@ -609,11 +617,12 @@ def test_derived_columns_and_topic_times_are_written(pg_db):
 
     def apply_update(**kw):
         pg_db.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=datetime.now(timezone.utc),
                 updates=[TopicUpdate(topic_id=topic_id, **kw)],
-            )
+            ),
         )
 
     apply_update(
@@ -690,6 +699,7 @@ def test_reads_expose_active_entries_only(pg_db):
     space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
     card = {"task_intent": "a", "problem": "b", "principle": "c"}
     (created,) = pg_db.apply_changes(
+        None,
         TopicChangeSet(
             space_id=space.id,
             accept_time=now,
@@ -780,6 +790,7 @@ def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
         now = datetime.now(timezone.utc)
         space, _ = store.create_space("p", "s", domains=[Domain(domain="dev")])
         (created,) = store.apply_changes(
+            None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=now,

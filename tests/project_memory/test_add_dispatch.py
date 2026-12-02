@@ -12,7 +12,7 @@ from memos.mem_scheduler.schemas.task_schemas import (
     PROJECT_ADD_SPACE_TASK_LABEL,
 )
 from memos.project_memory.add_dispatch import EpisodeDispatch
-from memos.project_memory.add_store import PostgresAddStore
+from tests.project_memory.helpers import add_store_on
 
 
 @pytest.fixture
@@ -20,7 +20,7 @@ def database():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("PG_TEST_DSN is required")
-    store = PostgresAddStore(
+    store = add_store_on(
         {"dsn": dsn, "schema_name": f"dispatch_{uuid4().hex}", "embedding_dimension": 3},
     )
     yield store
@@ -28,7 +28,7 @@ def database():
         from psycopg2 import sql
 
         cursor.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(store.schema_name)))
-    store.close()
+    store.pool.closeall()
 
 
 def test_recovery_fences_expired_work_and_duplicate_messages(database):

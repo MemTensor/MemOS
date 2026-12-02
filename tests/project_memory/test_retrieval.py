@@ -72,7 +72,6 @@ def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
     from memos.api.handlers.project_retrieval import project_retrieval_lifespan
     from memos.exceptions import ConfigurationError
 
-    monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
     app = FastAPI()
     with (
         pytest.raises(ConfigurationError, match="project_db"),

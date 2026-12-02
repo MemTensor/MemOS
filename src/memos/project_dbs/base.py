@@ -1,37 +1,28 @@
 """Abstract storage interface for project memory.
 
-Ownership is checked by the outer layer (Playground): storage reads and writes by space_id,
-topic id or entry id directly; only create_space takes project_id. Storage does not check that a
-space exists before writing: a write that finds no space does nothing, unless the write itself
-reveals it (inserting domains into a missing space is SpaceNotFoundError). Reads that return the
-space (assert_spaces) raise SpaceNotFoundError.
-
-Times: a topic carries conversation times (first_chat_time / last_chat_time, the chat_time of
-its messages, given by the organizer) and modification times (create_time / update_time,
-written by storage from the database clock on every write to the topic row). Entries carry
-chat_time plus their own create_time / update_time.
-
-Filter parameters mean the same everywhere:
-  filters  list[TopicFilter]; groups are ORed, conditions inside a group ANDed; None or []
-           means no filter. Only create_time and update_time exist this phase; on topics
-           they compare the conversation times (first_chat_time / last_chat_time).
-  domains  domain names; None means no filter.
-messages, episodes, turns and add_jobs are written by the Add plugin's storage, not here;
-the retrieval reads below only read them.
-
-Retrieval reads of messages, Episodes and Turns share one scope: space_ids (None: any space;
-[]: none), domains (None or []: any; else the domain of the Episode's topic, so unfiled
-Episodes drop out); clear_space deletes a space's Episodes. A message or
-Turn is visible only through such an Episode (a Turn needs both ends inside it). Scores are
-raw: ts_rank_cd for full text, 1 - cosine distance for vectors; thresholds are the caller's.
+Conventions:
+    - Ownership is checked by the caller (Playground); storage reads and writes by id. A
+      write to a missing space does nothing unless the write itself reveals it
+      (SpaceNotFoundError); assert_spaces and clear_space raise it.
+    - Topics carry conversation times (first_chat_time / last_chat_time) and modification
+      times (create_time / update_time, from the database clock); entries carry chat_time
+      and their own create_time / update_time.
+    - filters: groups are ORed, conditions inside a group ANDed; None or [] means no
+      filter. On topics they compare the conversation times.
+    - domains: domain names; None means no filter.
+    - Retrieval reads see messages and Turns only through a visible Episode: one of
+      space_ids (None: any space; []: none) whose topic is in domains (None or []: any).
+    - Scores are raw (ts_rank_cd, or 1 - cosine distance); thresholds are the caller's.
 """
 
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from memos.project_dbs.item import (
+    AddJob,
+    AddStage,
     AnyEntry,
     ConversationMessage,
     Domain,
@@ -41,6 +32,7 @@ from memos.project_dbs.item import (
     EpisodeHit,
     EvidenceMessage,
     EvidenceTurn,
+    Message,
     MessageHit,
     Page,
     SearchHit,
@@ -49,6 +41,7 @@ from memos.project_dbs.item import (
     TopicChangeResult,
     TopicChangeSet,
     TopicFilter,
+    Turn,
     TurnHit,
 )
 
@@ -66,62 +59,78 @@ class BaseProjectDB(ABC):
         instructions: str | None = None,
         domains: list[Domain] | None = None,
     ) -> tuple[Space, list[Domain]]:
-        """Create the space and its initial domains in one transaction; returns the space and
-        the created domains with their ids (a repeated name is inserted once).
-        DomainLimitExceededError if they exceed the cap."""
+        """Create a space and its initial domains in one transaction.
+
+        Args:
+            domains: Initial domains; a repeated name is inserted once.
+
+        Returns:
+            The space and the created domains with their ids.
+        """
 
     @abstractmethod
     def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
-        """Check that every space exists (SpaceNotFoundError) and has every given domain
-        registered (DomainNotFoundError). Returns the spaces in the given order, duplicates
-        dropped, [] for []. Ownership is the caller's check: each Space carries project_id."""
+        """Check that the spaces exist and have the given domains registered.
+
+        Args:
+            domains: Domain names every space must have.
+
+        Returns:
+            The spaces in the given order, duplicates dropped.
+        """
 
     @abstractmethod
     def update_space(
         self, space_id: str, space_name: str | None = None, instructions: str | None = None
     ) -> None:
-        """Omitted fields are kept; an empty instructions string clears it. update_time is
-        bumped even when neither field is given. A missing space: nothing happens."""
+        """Update the name and instructions of a space.
+
+        Args:
+            space_name: New name; None keeps it.
+            instructions: New instructions; None keeps them, "" clears them.
+        """
 
     @abstractmethod
     def delete_space(self, space_id: str) -> None:
-        """Delete the space; domains, topics, entries and Episodes cascade. A missing space:
-        nothing happens."""
+        """Delete a space with its domains, topics, entries and Episodes."""
+
+    @abstractmethod
+    def get_space(self, space_id: str) -> Space | None:
+        """Get a space with its Add columns (resource_bindings, Formation state).
+
+        Returns:
+            The space, or None if it does not exist.
+        """
 
     # ---------- domains ----------
-    # Domain writes touch only domain rows (each written row gets update_time = now()); the
-    # space row's update_time is left alone. A rejected batch changes nothing.
+    # Domain writes touch only domain rows; a rejected batch changes nothing.
     @abstractmethod
     def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
-        """Register in batch; existing names are skipped and keep their values. Returns only
-        the newly registered domains. DomainLimitExceededError if the space would exceed the
-        cap, also under concurrent batches. SpaceNotFoundError if the space is missing (seen by
-        the insert); an empty batch writes nothing and returns []."""
+        """Register domains in batch; existing names are skipped.
+
+        Returns:
+            The newly registered domains.
+        """
 
     @abstractmethod
     def update_domains(self, space_id: str, updates: list[DomainUpdate]) -> None:
-        """Apply the batch in one write (new_domain None keeps the name, description None keeps
-        it, "" clears it); domain_ids must be distinct (the caller rejects duplicates). Rejects
-        the whole batch with DomainRenameConflictError (carrying old and new) when a rename hits
-        the unique name of the space: the first item in request order whose new name is the
-        current name of another domain or the new name of an earlier item. Otherwise
-        DomainNotFoundError (carrying domain_id) for the first requested id, in request order,
-        that is not a domain of the space (unknown, of another space, or the space is missing).
-        Renames are applied by the database row by row, so a chained rename (a -> c together
-        with b -> a) may pass or fail depending on row order; swaps and two items with the same
-        new name always fail. Topics refer to domains by id, so renames need no topic writes."""
+        """Rename domains and update their descriptions in one write.
+
+        Args:
+            updates: One per domain_id; new_domain None keeps the name, description None keeps
+                it and "" clears it.
+        """
 
     @abstractmethod
     def delete_domains(self, space_id: str, domain_ids: list[str]) -> None:
-        """Delete by domain_id within the space. Unknown ids, ids of another space and a
-        missing space are ignored. DomainInUseError rejects the whole batch if any domain is
-        used by a topic; its names are the referenced domains of the batch in list order
-        (create_time, then name)."""
+        """Delete domains of a space; unknown ids are ignored.
+
+        A domain still used by a topic rejects the whole batch.
+        """
 
     @abstractmethod
     def list_domains(self, space_id: str) -> list[Domain]:
-        """Full list, not paginated, in list order: earlier batches first (create_time), then
-        by name. A missing space gives []."""
+        """List every domain of a space, earlier batches first, then by name."""
 
     # ---------- topic and entry reads ----------
     @abstractmethod
@@ -133,10 +142,15 @@ class BaseProjectDB(ABC):
         size: int | None = 10,
         preview_size: int = 5,
     ) -> Page[Topic]:
-        """get/memory by space_id. Topics by last_chat_time (latest conversation) first, then
-        id; size None returns every topic (page is then ignored). Each topic carries at most
-        preview_size ACTIVE entries per type, without history/conflicts: the latest by
-        chat_time (then id), returned in that order for every type."""
+        """get/memory by space_id: a page of topics, latest conversation first.
+
+        Args:
+            size: Page size; None returns every topic.
+            preview_size: ACTIVE entries shown per type on each topic, latest first.
+
+        Returns:
+            A page of topics.
+        """
 
     @abstractmethod
     def list_entries(
@@ -147,39 +161,53 @@ class BaseProjectDB(ABC):
         page: int = 1,
         size: int = 10,
     ) -> Page[AnyEntry]:
-        """get/memory by topic_id. ACTIVE entries of one type by chat_time newest first, then
-        id (timeline too), paginated; decisions carry their full history and conflicts.
-        Filter ranges compare the entry create_time / update_time."""
+        """get/memory by topic_id: a page of ACTIVE entries of one type, latest first.
+
+        Decisions carry their history and conflicts.
+
+        Args:
+            filters: Compared with the entry create_time / update_time.
+
+        Returns:
+            A page of entries.
+        """
 
     @abstractmethod
     def get_topics_detail(
         self, cur: Any | None, topic_ids: list[str], with_entries: bool = True
     ) -> list[Topic]:
-        """cur: as for the search methods. Full topics with all ACTIVE entries (decisions with history/conflicts; entries by
-        chat_time, then id), in the given order of topics. Unknown ids are skipped.
-        with_entries=False returns the topic headers only. Display order is the caller's."""
+        """Get topics with all their ACTIVE entries.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            with_entries: False returns the topic headers only.
+
+        Returns:
+            The topics in the given order; unknown ids are skipped.
+        """
 
     @abstractmethod
     def get_entry(self, entry_id: str) -> AnyEntry | None:
-        """get/memory/{id}: one ACTIVE entry, any type, with topic_id and space_id; a decision
-        child-row id returns its decision. None when the id does not exist or is a retired
-        (ARCHIVED) experience."""
+        """get/memory/{id}: one ACTIVE entry of any type.
+
+        A decision child-row id returns its decision.
+
+        Returns:
+            The entry with its topic_id and space_id, or None if it is missing or retired.
+        """
 
     # ---------- topic writes ----------
     @abstractmethod
-    def apply_changes(self, change_set: TopicChangeSet) -> list[TopicChangeResult]:
-        """Write creates and updates in one transaction; any failure rolls back the batch.
-        first_chat_time / last_chat_time come from the change set (an update moves
-        last_chat_time only when given); create_time / update_time are the database clock
-        (a create sets both, an update sets update_time). Errors:
-        SpaceNotFoundError, SpaceClearedError (accept_time <= clear_time), VersionConflictError,
-        DomainNotFoundError (unregistered domain), TopicNotFoundError (unknown topic),
-        EntryNotFoundError (upserted entry or child id not found).
-        Writing sources recomputes conversation_ids, writing anchors recomputes anchor_keys,
-        in the same statement. Decision history becomes ARCHIVED child rows (append-only;
-        items with an id are kept untouched), conflicts replace the CONFLICT child rows
-        (items with an id keep it). An entry upserted by id is replaced whole; a missing
-        embedding clears the stored vector. Results: creates (ADD) then updates (UPDATE)."""
+    def apply_changes(self, cur: Any | None, change_set: TopicChangeSet) -> list[TopicChangeResult]:
+        """Write topic creates and updates; any failure rolls back the batch.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            change_set: Creates and updates, with their conversation times.
+
+        Returns:
+            Results of the creates (ADD), then of the updates (UPDATE).
+        """
 
     @abstractmethod
     def update_decision(
@@ -189,41 +217,52 @@ class BaseProjectDB(ABC):
         content: str,
         embedding: list[float] | None = None,
     ) -> None:
-        """update/memory. Replace content and embedding (None clears it), delete the
-        CONFLICT child rows and bump the entry version, in one transaction; the topic
-        version and modification times are unchanged. UpdateConflictError if update_time
-        differs (exact, microsecond precision) or the id is not an ACTIVE decision.
-        expected_update_time must be timezone-aware."""
+        """update/memory: replace the content of a decision and clear its conflicts.
+
+        Args:
+            expected_update_time: update_time of the decision as read, timezone-aware.
+            embedding: New vector; None clears it.
+        """
 
     @abstractmethod
     def delete_topics(self, topic_ids: list[str]) -> None:
-        """Entries cascade with topics; Episodes filed under them get topic_id NULL.
-        Unknown ids are ignored."""
+        """Delete topics with their entries; unknown ids are ignored."""
 
     @abstractmethod
     def clear_space(self, space_id: str) -> None:
-        """delete/memory by space_id: delete the space's topics (entries cascade) and its
-        Episodes (Add's add_jobs and add_episode_events cascade), record clear_time and reset
-        the Formation state; keep the space, its domains, and the messages and Turns (they
-        belong to the project). Write-backs of tasks accepted before clear_time are rejected.
-        SpaceNotFoundError if the space does not exist."""
+        """delete/memory by space_id: delete the topics and Episodes of a space.
+
+        The space, its domains, messages and Turns are kept. clear_time is recorded, and
+        write-backs of tasks accepted before it are rejected.
+        """
 
     # ---------- transactions ----------
-    # The search methods (search_* and get_messages_by_ids) take cur first: the cursor of a
-    # transaction() to run inside it, or None to run in a transaction of their own. They may
-    # execute on that cursor itself: rows of cur not yet fetched are lost.
+    # Methods with a leading cur run inside that transaction(), or in their own when None.
     @abstractmethod
-    def transaction(self, timeout_ms: float | None = None) -> AbstractContextManager[Any]:
-        """A transaction yielding cur: one snapshot for every statement in the block
-        (repeatable read; not enforced read-only), each statement limited to timeout_ms when
-        given. Commits when the block ends normally, rolls back on an error."""
+    def transaction(
+        self, timeout_ms: float | None = None, *, snapshot: bool = True
+    ) -> AbstractContextManager[Any]:
+        """Open a transaction; it commits when the block ends and rolls back on an error.
+
+        Args:
+            timeout_ms: Statement timeout.
+            snapshot: True for reads (one snapshot, repeatable read); False for writes such as
+                an Add stage (read committed).
+
+        Returns:
+            A context manager yielding the cursor.
+        """
 
     @abstractmethod
     def savepoint(self, cur: Any, timeout_ms: float) -> AbstractContextManager[None]:
-        """Run the block in a savepoint of cur with its statements limited to timeout_ms. A
-        statement that times out or rejects its input rolls back to the savepoint and raises
-        QueryAbortedError; cur stays usable and gets its own timeout back. Any other database
-        error leaves cur aborted (releasing the savepoint then fails as well)."""
+        """Run the block in a savepoint of cur with a statement timeout.
+
+        A timeout or rejected input rolls back to the savepoint as QueryAbortedError; cur
+        stays usable.
+
+        Args:
+            timeout_ms: Statement timeout inside the block.
+        """
 
     # ---------- search ----------
     @abstractmethod
@@ -237,11 +276,15 @@ class BaseProjectDB(ABC):
         top_k: int = 20,
         conversation_id: str | None = None,
     ) -> list[SearchHit]:
-        """The topic stage of retrieval: the top_k topics with a vector, by cosine distance,
-        ties: topics of conversation_id first, then topic id, then space id. Within space_ids,
-        domains and filters. Score is
-        1 - cosine distance (raw, no threshold); in_conversation tells whether the topic
-        comes from conversation_id."""
+        """Topic stage of retrieval: the nearest topics with a vector.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            conversation_id: Topics from this conversation come first on ties.
+
+        Returns:
+            At most top_k hits scored by 1 - cosine distance, best first.
+        """
 
     @abstractmethod
     def search_topics_by_fulltext(
@@ -254,8 +297,11 @@ class BaseProjectDB(ABC):
         top_k: int = 20,
         conversation_id: str | None = None,
     ) -> list[SearchHit]:
-        """Like search_topics_by_embedding for topics matching any query term (name, summary,
-        description); score is ts_rank_cd, best first."""
+        """Like search_topics_by_embedding, for topics matching any query term.
+
+        Returns:
+            At most top_k hits scored by ts_rank_cd, best first.
+        """
 
     @abstractmethod
     def search_entries_by_embedding(
@@ -272,15 +318,20 @@ class BaseProjectDB(ABC):
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        """The entry stage of retrieval: entries in space_ids, domains and filters
-        (filters apply to the topic conversation times), of topic_ids and entry_types when
-        given (None: any; [] gives []). Decision child rows count for their decision (best
-        score kept); retired experiences are skipped. Per topic the per_topic best entries
-        (score, then entry id), all of them ordered by score (raw: 1 - cosine distance, no
-        threshold), then entries of topics from conversation_id (as the topic stage:
-        conversation_id = ANY(conversation_ids) DESC NULLS LAST, so with no conversation_id
-        topics without conversations come first), then entry id, then space id; at most top_k
-        (None: all)."""
+        """Entry stage of retrieval: the nearest entries, at most per_topic per topic.
+
+        Decision child rows count for their decision; retired experiences are skipped.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            top_k: Total limit; None returns all.
+            topic_ids: Only these topics; None means any.
+            entry_types: Only these types; None means any.
+            conversation_id: Entries of topics from this conversation come first on ties.
+
+        Returns:
+            Hits scored by 1 - cosine distance, best first.
+        """
 
     @abstractmethod
     def search_entries_by_fulltext(
@@ -297,13 +348,15 @@ class BaseProjectDB(ABC):
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
-        """Same as search_entries_by_embedding, matching any query term; score is
-        ts_rank_cd. Blank text gives []."""
+        """Like search_entries_by_embedding, for entries matching any query term.
 
-    # ---------- retrieval reads: Episodes, messages, Turns (see the module docstring) ----------
-    # TODO(cleanup): unused since #2669 (search has no episode / trajectory lane; get_memory/{id}
-    # and get_message read through project_memory.evidence_reads on Add's coming layout).
-    # Remove with the final cleanup, or rework when evidence_reads moves here.
+        Returns:
+            Hits scored by ts_rank_cd, best first; [] for blank text.
+        """
+
+    # ---------- retrieval reads: Episodes, messages, Turns ----------
+    # TODO(cleanup): unused since #2669 (reads go through project_memory.evidence_reads);
+    # remove, or rework when evidence_reads moves here.
     @abstractmethod
     def search_episodes_by_fulltext(
         self,
@@ -313,8 +366,11 @@ class BaseProjectDB(ABC):
         domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[EpisodeHit]:
-        """Visible Episodes with a non-empty summary matching any query term; best ts_rank_cd
-        first, then Episode id, then space id; at most top_k. Blank text gives []."""
+        """Visible Episodes whose summary matches any query term.
+
+        Returns:
+            At most top_k hits by ts_rank_cd, best first; [] for blank text.
+        """
 
     @abstractmethod
     def search_episodes_by_embedding(
@@ -325,8 +381,11 @@ class BaseProjectDB(ABC):
         domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[EpisodeHit]:
-        """Visible Episodes with a non-empty summary and a vector; nearest first, then
-        Episode id, then space id; at most top_k."""
+        """Visible Episodes with a summary and a vector, nearest first.
+
+        Returns:
+            At most top_k hits.
+        """
 
     @abstractmethod
     def search_messages_by_fulltext(
@@ -337,9 +396,11 @@ class BaseProjectDB(ABC):
         domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[MessageHit]:
-        """Non-system messages matching any query term, each through one visible Episode
-        (lowest space id, then Episode id); best ts_rank_cd first, then message id, space id,
-        conversation; at most top_k. Blank text gives []."""
+        """Non-system messages matching any query term, each through one visible Episode.
+
+        Returns:
+            At most top_k hits by ts_rank_cd, best first; [] for blank text.
+        """
 
     @abstractmethod
     def search_turns_by_embedding(
@@ -350,9 +411,11 @@ class BaseProjectDB(ABC):
         domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[TurnHit]:
-        """Turns with a vector whose first and last messages lie inside one visible Episode
-        (lowest space id, then Episode id); nearest first, then Turn id, space id,
-        conversation; at most top_k."""
+        """Turns with a vector inside one visible Episode, nearest first.
+
+        Returns:
+            At most top_k hits.
+        """
 
     @abstractmethod
     def get_messages_by_ids(
@@ -362,8 +425,11 @@ class BaseProjectDB(ABC):
         domains: list[str] | None,
         pairs: list[tuple[str, str]],
     ) -> list[EvidenceMessage]:
-        """For each (episode_id, message_id): the non-system message of that id inside that
-        Episode, when the Episode is visible. In the order of pairs; misses are skipped."""
+        """Get non-system messages by (episode_id, message_id) through visible Episodes.
+
+        Returns:
+            The messages in the order of pairs; misses are skipped.
+        """
 
     @abstractmethod
     def find_episode(
@@ -372,9 +438,14 @@ class BaseProjectDB(ABC):
         space_ids: list[str] | None,
         conversation_key: str | None = None,
     ) -> list[Episode]:
-        """The visible Episode with this id and a non-empty summary, optionally in one
-        conversation. At most 2 results, one per (space, conversation) by space id then
-        conversation; more than one means ambiguous, which the caller decides."""
+        """Find the visible Episode with this id and a summary.
+
+        Args:
+            conversation_key: Only this conversation.
+
+        Returns:
+            At most 2 Episodes, one per (space, conversation); more than one is ambiguous.
+        """
 
     @abstractmethod
     def find_message(
@@ -383,8 +454,7 @@ class BaseProjectDB(ABC):
         space_ids: list[str] | None,
         conversation_key: str | None = None,
     ) -> list[EvidenceMessage]:
-        """Like find_episode for a non-system message id (message ids are per conversation),
-        each through the visible Episode of that (space, conversation) that covers it."""
+        """Like find_episode, for a non-system message id."""
 
     @abstractmethod
     def find_turn(
@@ -393,8 +463,7 @@ class BaseProjectDB(ABC):
         space_ids: list[str] | None,
         conversation_key: str | None = None,
     ) -> list[EvidenceTurn]:
-        """Like find_message for a Turn id; both Turn ends must lie inside the Episode. Of
-        several such Episodes in one (space, conversation) the lowest id is used."""
+        """Like find_episode, for a Turn id; both ends of the Turn lie inside the Episode."""
 
     @abstractmethod
     def list_conversation_messages(
@@ -403,12 +472,146 @@ class BaseProjectDB(ABC):
         space_ids: list[str] | None,
         limit: int | None,
     ) -> list[ConversationMessage]:
-        """The newest `limit` (None: all) user / assistant / tool messages of the
-        conversation covered by a visible Episode, each once, returned oldest first (by
-        msg_seq). Whether the given spaces exist is the caller's check (a missing one adds
-        nothing). AmbiguousConversationError if the conversation is visible in more than one
-        project."""
+        """The latest user / assistant / tool messages of a conversation.
+
+        Only messages covered by a visible Episode are returned.
+
+        Args:
+            limit: Number of messages; None returns all.
+
+        Returns:
+            The messages, oldest first.
+        """
 
     # ---------- lifecycle ----------
     def close(self) -> None:  # noqa: B027 - optional hook
         """Release connections and other resources."""
+
+    # ---------- Add: Episodes, messages, Turns ----------
+    @abstractmethod
+    def get_episodes(self, episode_ids: list[str]) -> list[Episode]:
+        """Get Episodes by id, without their messages.
+
+        Returns:
+            The Episodes in the given order, each once; unknown ids are skipped.
+        """
+
+    @abstractmethod
+    def list_episode_messages(self, episode_id: str) -> list[Message]:
+        """List every message in the range of an Episode, by msg_seq."""
+
+    @abstractmethod
+    def update_episode(
+        self,
+        cur: Any | None,
+        episode_id: str,
+        summary: str | None,
+        embedding: list[float] | None,
+    ) -> None:
+        """S2: write the trajectory summary and vector of an Episode.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            summary: None clears it.
+            embedding: None clears it.
+        """
+
+    @abstractmethod
+    def upsert_turns(self, cur: Any | None, turns: list[Turn]) -> None:
+        """S2: insert Turns, or replace existing ones, in one statement.
+
+        An existing Turn is replaced only when the new msg_ids contain every stored one.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            turns: Distinct Turns, each with message ids.
+        """
+
+    # ---------- Add jobs ----------
+    # Stages: 0 accumulating -> 1 segment -> 2 extract -> 3 topics -> 4 decisions and
+    # experiences -> 5 done. A worker claims a stage, runs it, then advances or fails the job;
+    # both raise LeaseLostError when the job is no longer held under its lease.
+    @abstractmethod
+    def get_task_jobs(self, task_id: str) -> list[AddJob]:
+        """get/status: the jobs of every Episode holding messages of a Task.
+
+        Returns:
+            The jobs by accept_time, then episode_id.
+        """
+
+    @abstractmethod
+    def claim_job(self, stage: AddStage, lease: timedelta) -> AddJob | None:
+        """Claim the oldest claimable job of a stage and lease it.
+
+        Stages 1, 3 and 4 wait until the previous Episode has passed the same stage.
+
+        Args:
+            stage: Stage 1-4.
+            lease: Lease duration; an expired lease can be claimed again.
+
+        Returns:
+            The job with its new lease_token and lease_until, or None if there is none.
+        """
+
+    @abstractmethod
+    def advance_job(self, cur: Any | None, job: AddJob, target_stage: AddStage) -> None:
+        """Advance a claimed job and write its fields; attempt, error and lease are cleared.
+
+        In the write transaction of a stage, call it before the business writes.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            job: The claimed job, carrying the fields to write.
+            target_stage: A stage above job.stage.
+        """
+
+    @abstractmethod
+    def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
+        """Record a failure of the claimed stage; the third one marks the job failed.
+
+        Args:
+            job: The claimed job.
+            error: Error details to store.
+        """
+
+    @abstractmethod
+    def close_due_episodes(self, limit: int = 100) -> list[str]:
+        """Close accumulating Episodes whose close_due_time has passed (stage 0 -> 1).
+
+        Args:
+            limit: Most Episodes closed per call.
+
+        Returns:
+            Ids of the closed Episodes.
+        """
+
+    @abstractmethod
+    def close_open_episodes(self, space_id: str, conversation_key: str | None = None) -> list[str]:
+        """flush: close the accumulating Episodes of a space now (stage 0 -> 1).
+
+        Args:
+            conversation_key: Only this conversation.
+
+        Returns:
+            Ids of the closed Episodes.
+        """
+
+    @abstractmethod
+    def split_episode(
+        self,
+        cur: Any | None,
+        current_episode: Episode,
+        new_episodes: list[Episode],
+        new_jobs: list[AddJob],
+    ) -> None:
+        """S1: shrink the current Episode and insert the new Episodes and their jobs.
+
+        The new jobs start at stage 2, and successors of the current Episode follow the last
+        new one. The current job is not touched; call advance_job first in the same transaction.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+            current_episode: The current Episode with its shrunk range.
+            new_episodes: The new Episodes in order, previous_episode_id already chained.
+            new_jobs: One job per new Episode, in the same order.
+        """

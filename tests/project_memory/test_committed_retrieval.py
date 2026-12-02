@@ -9,12 +9,12 @@ from memos.project_dbs.item import Domain, DomainUpdate
 from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import prepare_merge
-from memos.project_memory.add_store import PostgresAddStore, json_value
+from memos.project_memory.add_store import json_value
 from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.config import postgres_config
 from memos.project_memory.index import Vector
 from memos.project_memory.store import RetrievalStore, Scope
-from tests.project_memory.helpers import project_db_on
+from tests.project_memory.helpers import add_store_on, project_db_on
 
 
 @pytest.fixture
@@ -25,8 +25,7 @@ def setup(monkeypatch):
     from psycopg2 import sql
 
     tenant = f"tenant-{uuid.uuid4().hex}"
-    monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
-    store = PostgresAddStore(
+    store = add_store_on(
         {
             **postgres_config(3),
             "text_search_parser": "simple",
@@ -52,7 +51,7 @@ def setup(monkeypatch):
             cursor.execute(
                 sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(store.schema_name))
             )
-        store.close()
+        store.pool.closeall()
 
 
 def _episode(store, space, eid, text, domain):

@@ -1194,9 +1194,16 @@ TURNS = [
 ]
 
 
+# add_jobs stores the stage as a number and the candidate domains by id (project_dbs layout).
+ADD_STAGES = {"episode_open": 0, "extracting": 1, "organizing": 3, "awaiting_merge": 4,
+              "committing": 4, "done": 5}  # fmt: skip
+
+
 def seed(cursor: Any) -> None:
     """Insert the fixed rows; every timestamp is given explicitly."""
     from psycopg2.extras import Json
+
+    domain_ids = {(row[1], row[2]): row[0] for row in DOMAINS}
 
     cursor.executemany(
         """INSERT INTO spaces (id, project_id, space_name, instructions, create_time, update_time,
@@ -1265,10 +1272,21 @@ def seed(cursor: Any) -> None:
     )
     cursor.executemany(
         """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
-               task_ids, domains, stage, outcome, accept_time, close_due_time, organize_result,
+               task_ids, domain_ids, stage, outcome, accept_time, close_due_time, organize_result,
                topic_ids, update_time)
            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-        [(*row[:11], Json(row[11]), row[12], row[9]) for row in ADD_JOBS],
+        [
+            (
+                *row[:6],
+                [domain_ids[(row[2], name)] for name in row[6]],
+                ADD_STAGES[row[7]],
+                *row[8:11],
+                Json(row[11]),
+                row[12],
+                row[9],
+            )
+            for row in ADD_JOBS
+        ],  # fmt: skip
     )
     cursor.executemany(
         """INSERT INTO turns (project_id, conversation_key, turn_id, msg_ids, content, embedding)
@@ -1401,17 +1419,16 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
     from memos.plugins.hook_defs import H
     from memos.plugins.hooks import register_hook
     from memos.plugins.result_kinds import register_result_kind
-    from memos.project_memory.add_store import PostgresAddStore
     from memos.project_memory.add_view import RelationalProjectView
     from memos.project_memory.plugin import PROJECT_RESULT_KIND, _tagged
     from memos.project_memory.retrieval import ProjectRetrieval
     from memos.project_memory.routes import create_router
     from memos.project_memory.service import ProjectMemoryService
     from memos.project_memory.store import RetrievalStore
-    from tests.project_memory.helpers import project_db_on
+    from tests.project_memory.helpers import add_store_on, project_db_on
 
     schema = "golden_" + uuid4().hex
-    store = PostgresAddStore({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
+    store = add_store_on({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
     retrieval = project_db = None
     try:
         with store.transaction() as cursor:
@@ -1479,7 +1496,7 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
                     sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema))
                 )
         finally:
-            store.close()
+            store.pool.closeall()
 
 
 # ─────────────────────────────── requests ───────────────────────────────
