@@ -141,6 +141,7 @@ def load_children(
             "chat_time": data["chat_time"],
             "user_ids": data["user_ids"],
             **data["extra"],
+            "create_time": data["create_time"],
         }
         history, conflicts = children[data["parent_decision_id"]]
         if data["status"] == EntryStatus.CONFLICT:

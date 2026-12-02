@@ -43,7 +43,6 @@ from memos.api.product_models import (
     APIChatCompleteRequest,
     APIFeedbackRequest,
     APISearchRequest,
-    BaseResponse,
     ChatBusinessRequest,
     ChatPlaygroundRequest,
     ChatRequest,
@@ -65,7 +64,7 @@ from memos.api.product_models import (
     ProjectEntryListRequest,
     ProjectListRequest,
     ProjectMessagesRequest,
-    ProjectSearchData,
+    ProjectSearchResponse,
     RecoverMemoryByRecordIdRequest,
     RecoverMemoryByRecordIdResponse,
     RegisterCubeRequest,
@@ -131,10 +130,10 @@ graph_db = components["graph_db"]
     "/search",
     summary="Search memories",
     response_model=SearchResponse,
-    responses={200: {"model": BaseResponse[ProjectSearchData] | SearchResponse}},
+    responses={200: {"model": ProjectSearchResponse | SearchResponse}},
 )
 async def search_memories(search_req: APISearchRequest, request: Request) -> SearchResponse | dict:
-    """Search project topics or components and return authorized window evidence."""
+    """Search the requested memory views and return project hits grouped by category."""
     views = set(search_req.include_memory_view or [])
     if views & {"trajectory", "episode"}:
         raise HTTPException(400, "Project retrieval uses the project view")
