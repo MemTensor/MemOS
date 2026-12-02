@@ -77,9 +77,7 @@ content 和 key_values 中原样保留数量和单位的写法，包括中文数
 若原话包含原因，可附逐字 reason_quote，绝不推测。附 key_values（逐字值字符串）与
 current_state_clues（逐字现状描述）数组。"""
 _KIND_FIELDS = {
-    "decision": """decision 可带 category、final、approved_by。
-成员明确拍板时，listed 写拍板前助手已列出的各项互斥结论，逐字引用能识别每项结论的连续原文。
-只采信同一会话中早于该成员消息的助手消息。未披露的结论不补写，成员自己的陈述不算披露。
+    "decision": """decision 可带 category。
 """,
     "experience": """experience 可带 card（task_intent、problem、technical_context、failed_shape、principle、
 validation、signal、status）；signal 和 status 只能来自原始证据。省略标记不是证据。
@@ -379,19 +377,6 @@ def _draft(
         reason_text = text_at(row, reason["source_path"]) or ""
         reason_quote = reason_text[reason["start"] : reason["end"]]
         evidence.append({"ref": reason, "quote": reason_quote, "kind": "reason"})
-    approved = [
-        name for name in raw.get("approved_by") or [] if isinstance(name, str) and name in text
-    ]
-    earlier_assistant = [
-        m.get("content") or ""
-        for m in previous.values()
-        if m["role"] in _ROLE_AGENT and time_key(m["chat_time"]) <= time_key(row["chat_time"])
-    ]
-    listed = [
-        item
-        for item in raw.get("listed") or []
-        if isinstance(item, str) and item and any(item in body for body in earlier_assistant)
-    ]
     draft = {
         "draft_id": stable_uuid(f"draft:{episode['id']}:{kind}:{ref}:{content}"),
         "episode_id": episode["id"],
@@ -413,9 +398,6 @@ def _draft(
         "anchor_ids": [str(a.get("anchor_id") or a["observation_id"]) for a in anchors],
         "current_state_clues": list(dict.fromkeys(clues)),
         "category": raw.get("category"),
-        "final": raw.get("final") is True,
-        "approved_by": approved,
-        "listed": listed,
         "card": raw.get("card") if isinstance(raw.get("card"), dict) else {},
     }
     if kind == "experience" and (note := _note_basis(raw, ref, agent_notes or [])):
