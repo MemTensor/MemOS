@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
-from memos.project_dbs.postgres_writer import merge_anchors
+from memos.project_dbs.postgres_writer import merge_anchors, stable_entry_id
 
 from . import decision, experience
 from .add_entry_fields import (
@@ -21,7 +21,7 @@ from .add_entry_fields import (
 )
 from .add_evidence import anchor_keys
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
-from .config import enabled_entry_types
+from .config import ENTRY_TYPE_NAMES, enabled_entry_types
 from .judge import ModelError, fill
 from .types import (
     CARD_FIELDS,
@@ -37,7 +37,6 @@ from .types import (
     ExperienceCard,
     Msg,
     as_list,
-    stable_uuid,
     time_key,
 )
 
@@ -203,7 +202,7 @@ def _prepare_decision(
             Episode(space_id=episode["space_id"], id=episode["id"], conversation_id=conversation),
             topic_id,
         )
-        memory.id = stable_uuid(f"decision:{topic_id}:{item['draft_id']}")
+        memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
         source = {**memory.source.to_json(), "episode_id": episode["id"]}
         snapshot["decisions"].append(
             {
@@ -230,7 +229,7 @@ def _prepare_decision(
         sources, citations = [statement], cited
         if timeline:
             record = {
-                "id": stable_uuid(f"timeline:{topic_id}:{item['draft_id']}:rewrite"),
+                "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:rewrite"),
                 "content": _revision_text(draft.name, target.content, memory.content),
                 "episode_id": episode["id"],
                 "time": item.get("chat_time"),
@@ -344,7 +343,7 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
     if status not in (EXP_VERIFIED, EXP_FAILED) or signal == "none":
         status = EXP_CANDIDATE
     card = ExperienceCard(
-        id=stable_uuid(f"experience:{topic_id}:{draft['draft_id']}"),
+        id=stable_entry_id("experience", f"{topic_id}:{draft['draft_id']}"),
         signal=signal,
         exp_status=status,
         time=draft["chat_time"],
@@ -476,7 +475,7 @@ def _apply_drafts(
             _prepare_experience(hub, topic, episode, draft)
         elif draft["kind"] == "timeline":
             item = {
-                "id": stable_uuid(f"timeline:{topic['id']}:{draft['draft_id']}"),
+                "id": stable_entry_id("timeline", f"{topic['id']}:{draft['draft_id']}"),
                 "content": draft["content"],
                 "episode_id": episode["id"],
                 "time": draft["chat_time"],
@@ -489,7 +488,12 @@ def _apply_drafts(
 
 def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | None = None) -> dict:
     """Reuse verified Drafts to prepare a detached ChangeSet; drafts of entry types that are
-    not enabled (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given) are skipped."""
+    not enabled (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given) are skipped.
+
+    New entries get stable ids (`stable_entry_id` of the Topic and the draft), so merging the
+    same drafts again proposes the same rows. Each Topic edit keeps the snapshot it was merged
+    on (`basis`): an entry-lane commit diffs against it, not against what is stored by then.
+    `lanes` says which entry types this change set commits and which are switched off."""
     enabled = enabled_entry_types(entry_types)
     out = {
         key: deepcopy(plan[key])
@@ -499,6 +503,10 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     if attachment := plan.get("attachment"):
         out["attachment"] = deepcopy(attachment)
         out["created_topic_ids"] = list(attachment["created_topic_ids"])
+    if plan["assignments"]:
+        out["lanes"] = {
+            kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
+        }
     for assignment in plan["assignments"]:
         basis = assignment["topic"]
         proposed = deepcopy(basis)
@@ -564,6 +572,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         out["topics"].append(
             {
                 "topic": proposed,
+                "basis": deepcopy(basis),
                 "expected_version": basis.get("version"),
                 "episode_ids": episode_ids,
                 "append": append,

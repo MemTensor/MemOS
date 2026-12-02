@@ -3,8 +3,14 @@
 New plans arrive with Stage 3's durable Topic assignments. Stage 4 publishes their Entry
 changes and receipt together, preserving independently written Topic metadata.
 `commit_changeset` runs in the caller's stage transaction, after the queue's advance_job
-checked the job's lease; stored ownership, Topic Entry versions, the Space clear time and
-source witnesses fence it. Detached Formation persists its Entry receipt on its owner job for
+checked the job's lease; stored ownership, the Space clear time and source witnesses fence it.
+Attached plans commit through the writer's entry lanes (design figure 15): no topics.version
+check - the Topic's sources, anchors and last chat time merge as unions and the later time -
+and each entry type is applied under its own savepoint, timeline only inserting under stable
+ids, experiences and decisions checked against the entry row's version. A row-version conflict
+raises VersionConflictError, the stage fails and the Worker retries it against the fresh rows;
+the stable ids make the retry name the same rows. The receipt records the lanes
+(organize_result.lanes). Detached Formation persists its Entry receipt on its owner job for
 idempotent recovery.
 
 In-flight plans from before assignment persistence still create or update Topics, move staged
@@ -171,6 +177,8 @@ def _write_topics(
         committed = {row["id"]: row for row in rows}
     creates = [edit for edit in edits if edit["expected_version"] is None]
     attached = bool(changeset.get("attachment"))
+    # Attached plans commit their entries by lanes, without the Topic version fence.
+    lanes = attached
     # An in-flight legacy merge can target a Topic whose next overview is already
     # owned by the background worker. Only the worker may publish that Topic's text.
     background_topics = {
@@ -188,12 +196,20 @@ def _write_topics(
             for edit in creates
         ],
         updates=[
-            _update(cursor, committed, edit, attached=edit["topic"]["id"] in background_topics)
+            _update(
+                cursor,
+                committed,
+                edit,
+                attached=edit["topic"]["id"] in background_topics,
+                lanes=lanes,
+            )
             for edit in updates
         ],
     )
     try:
-        results = write_change_set(cursor, change_set, schema=current_schema(cursor))
+        results = write_change_set(
+            cursor, change_set, schema=current_schema(cursor), entry_lanes=lanes
+        )
     except (SpaceClearedError, SpaceNotFoundError) as exc:
         raise EpisodeFenceError(str(exc)) from exc
     except (StorageVersionConflict, TopicNotFoundError, DomainNotFoundError) as exc:
@@ -293,25 +309,31 @@ def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
             entry.embedding = vector_values(row["vector"])
 
 
-def _update(cursor: Any, committed: dict, edit: dict, *, attached: bool) -> TopicUpdate:
+def _update(
+    cursor: Any, committed: dict, edit: dict, *, attached: bool, lanes: bool = False
+) -> TopicUpdate:
     proposed = edit["topic"]
     base = committed.get(proposed["id"])
     if base is None:
         raise VersionConflictError("The target Topic no longer exists")
-    expected, actual = edit["expected_version"], base["version"]
-    if attached:
-        expected, actual = entry_version(proposed, expected), entry_version(base)
-    if actual != expected:
-        raise VersionConflictError("A target Topic changed while preparing this Episode")
+    if not lanes:
+        expected, actual = edit["expected_version"], base["version"]
+        if attached:
+            expected, actual = entry_version(proposed, expected), entry_version(base)
+        if actual != expected:
+            raise VersionConflictError("A target Topic changed while preparing this Episode")
     vectors = edit.get("item_embeddings")
     if attached and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
         # Unknown model vectors cannot be published under the previous model name.
         vectors = None
+    # Lanes diff against the snapshot the merge read: entries other commits added since are
+    # neither proposed nor deleted, and replaced rows carry the version read with them.
     update = build_update(
-        base,
+        edit.get("basis") or base if lanes else base,
         proposed,
         vectors=vectors,
         embedding=None if attached else edit.get("embedding"),
+        keep_new_ids=lanes,
     )
     if attached:
         if not vectors:
@@ -420,7 +442,10 @@ def _finalize_episode(
         "created_topic_ids": [ids[t] for t in changes["created_topic_ids"] if t in ids] or created,
         "warnings": list(dict.fromkeys([*episode.get("warnings", []), *changes["warnings"]])),
     }
-    persist = {"receipt": receipt}
+    persist: dict[str, Any] = {"receipt": receipt}
+    if changes.get("lanes") and linked:
+        # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
+        persist["lanes"] = changes["lanes"]
     stage = changes["staging"]
     update = next((u for u in changes["staged_updates"] if u["episode_id"] == episode["id"]), {})
     if stage and not linked:

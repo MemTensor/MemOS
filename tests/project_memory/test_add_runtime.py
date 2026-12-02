@@ -344,7 +344,8 @@ def test_formation_reuses_a_committed_topic_and_revises_the_decision(store, proj
 
     (topic_after,) = store.read_topics("test")
     assert topic_after["id"] == topic_before["id"]
-    assert entry_version(topic_after) == entry_version(topic_before) + 1
+    # Entry lanes: committing the entries leaves the Topic version alone.
+    assert entry_version(topic_after) == entry_version(topic_before)
     (decision,) = topic_after["decisions"]
     assert decision["id"] == topic_before["decisions"][0]["id"]
     assert (decision["content"], decision["user_ids"]) == (conflict, ["member"])
