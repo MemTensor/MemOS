@@ -235,3 +235,21 @@ def test_plugin_picks_the_vision_model_like_the_reader(monkeypatch):
     assert plugin._vision_llm(project_llm) is reader_llm
     plugin.context["shared"]["project_vision_llm"] = "override"
     assert plugin._vision_llm(project_llm) == "override"
+
+
+def test_a_last_attempt_that_died_ends_failed(add_store):
+    """The third attempt was claimed and its parser died: once the claim is stale the
+    attachment fails for good instead of a fourth attempt."""
+    _accept(add_store, IMAGE)
+    clock = [datetime(2026, 11, 19, tzinfo=timezone.utc)]
+    parser, calls = _parser(add_store, clock=lambda: clock[0], claim_seconds=60)
+    with add_store.transaction() as cursor:
+        cursor.execute(
+            """UPDATE messages SET attachments = jsonb_set(attachments, '{0,attempt}', '3')"""
+        )
+    assert parser.claim("project", "task:t1", "t1-m", 0, attempt=3) == 4
+    clock[0] += timedelta(seconds=61)
+    assert parser.parse_messages("project", "task:t1", ["t1-m"]) == 0
+    (item,), _ = _attachments(add_store)
+    assert (item["status"], item["error"]) == ("failed", "parse attempts exhausted")
+    assert calls == []
