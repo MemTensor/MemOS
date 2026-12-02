@@ -178,7 +178,7 @@ def test_commit_accepts_extracted_quote_with_source_whitespace(store, project_db
             task_id="pool-task",
             user_id="user",
             space_ids=["space"],
-            conversation_id="pool",
+            session_id="pool",
             messages=messages[:1] if separate_tasks else messages,
         )
     )
@@ -188,7 +188,7 @@ def test_commit_accepts_extracted_quote_with_source_whitespace(store, project_db
                 task_id="result-task",
                 user_id="user",
                 space_ids=["space"],
-                conversation_id="pool",
+                session_id="pool",
                 messages=messages[1:],
             )
         )
@@ -384,7 +384,7 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
             task_id="proposal-task",
             user_id="user",
             space_ids=["space"],
-            conversation_id="adoption",
+            session_id="adoption",
             messages=[
                 {"message_id": "question", "role": "user", "content": "池大小用多少？"},
                 {"message_id": "earlier-proposal", "role": "assistant", "content": proposal},
@@ -398,7 +398,7 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
             task_id="authorization-task",
             user_id="user",
             space_ids=["space"],
-            conversation_id="adoption",
+            session_id="adoption",
             messages=[
                 {"message_id": "authorization", "role": "user", "content": authorization},
                 {"message_id": "later-proposal", "role": "assistant", "content": proposal},

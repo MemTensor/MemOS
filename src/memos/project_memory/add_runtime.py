@@ -156,7 +156,6 @@ class EpisodeAddRuntime:
             "success": status != "failed",
             "task_id": accepted.task_id,
             "status": status,
-            "memory_view": "project",
             "_duplicate": accepted.duplicate,
         }
         if error:

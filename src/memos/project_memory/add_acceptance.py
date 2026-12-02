@@ -93,11 +93,25 @@ def _chars(message: dict[str, Any]) -> int:
     )
 
 
-def _first_agent(agent_id: Any) -> str | None:
-    """messages.agent_id is text: the first of a list."""
-    if isinstance(agent_id, list):
-        agent_id = next((agent for agent in agent_id if isinstance(agent, str) and agent), None)
-    return agent_id if isinstance(agent_id, str) and agent_id else None
+def request_agent(request: Any) -> str | None:
+    """The Agent of the request: `info.related_id`, which the gateway sets to the Agent's
+    internal id; messages.agent_id is NULL without one."""
+    info = getattr(request, "info", None)
+    agent = info.get("related_id") if isinstance(info, dict) else None
+    return agent.strip() if isinstance(agent, str) and agent.strip() else None
+
+
+def request_conversation(request: Any) -> str | None:
+    """The conversation is the request's session_id; empty or the core's `default_session`
+    means none. The `task:` prefix is reserved for requests without one."""
+    conversation_id = getattr(request, "session_id", None)
+    if conversation_id is not None and not isinstance(conversation_id, str):
+        raise AddRequestError("INVALID_PARAM", "session_id must be a string")
+    if conversation_id in (None, "", "default_session"):
+        return None
+    if conversation_id.startswith("task:"):
+        raise AddRequestError("INVALID_PARAM", "session_id uses a reserved prefix")
+    return conversation_id
 
 
 class AddAcceptance:
@@ -128,27 +142,14 @@ class AddAcceptance:
         try:
             spaces = normalize_str_list(getattr(request, "space_ids", None), "space_ids")
         except (TypeError, ValueError) as exc:
-            raise AddRequestError("INVALID_PARAMS", str(exc)) from exc
+            raise AddRequestError("INVALID_PARAM", str(exc)) from exc
         if not isinstance(user_id, str) or not user_id.strip() or not spaces:
             raise AddRequestError("SCOPE_REQUIRED", "user_id and space_ids are required")
         if len(spaces) > PROJECT_MAX_SPACES:
             raise AddRequestError(
-                "INVALID_PARAMS", f"space_ids accepts at most {PROJECT_MAX_SPACES} IDs"
+                "INVALID_PARAM", f"space_ids accepts at most {PROJECT_MAX_SPACES} IDs"
             )
-        conversation_id = getattr(request, "conversation_id", None) or getattr(
-            request, "session_id", None
-        )
-        if conversation_id in ("", "default_session"):
-            conversation_id = None
-        if conversation_id and conversation_id.startswith("task:"):
-            raise AddRequestError("INVALID_PARAMS", "conversation_id uses a reserved prefix")
-
-        member_map = getattr(request, "project_member_map", None) or {}
-        agent_id = getattr(request, "agent_id", None)
-        if isinstance(agent_id, list):
-            agent_id = [member_map.get(agent, agent) for agent in agent_id]
-        elif isinstance(agent_id, str):
-            agent_id = member_map.get(agent_id, agent_id)
+        conversation_id = request_conversation(request)
         conversation_key = conversation_id or f"task:{task_id}"
         with self.store.transaction() as cursor:
             self._lock(cursor, "task", task_id)
@@ -160,12 +161,12 @@ class AddAcceptance:
                 project_id,
                 task_id,
                 user_id,
-                _first_agent(agent_id),
+                request_agent(request),
                 conversation_id,
                 conversation_key,
                 now,
             )
-            raw_turns = normalize_turns(request.messages, task_id, user_id, member_map, now)
+            raw_turns = normalize_turns(request.messages, task_id, now)
             stored = self._stored(cursor, ctx, raw_turns)
             owners = self._owners(cursor, ctx, spaces, raw_turns, stored)
             exact_replay = self._replayed_task(cursor, ctx, len(scopes), raw_turns, stored, owners)
@@ -212,7 +213,7 @@ class AddAcceptance:
         if requested is not None and projects != {requested}:
             raise AddRequestError("SPACE_NOT_FOUND", "Project memory Space was not found", 404)
         if len(projects) != 1:
-            raise AddRequestError("INVALID_PARAMS", "space_ids must belong to one project")
+            raise AddRequestError("INVALID_PARAM", "space_ids must belong to one project")
         return projects.pop()
 
     @staticmethod
@@ -366,20 +367,19 @@ class AddAcceptance:
                     continue
                 seq += 1
                 row["message_seq"] = seq
+                # role_id, role_name and experience_notes stay NULL: the speaker is the caller.
                 cursor.execute(
                     """INSERT INTO messages (
-                        project_id, conversation_key, message_id, message_seq, role, role_id,
-                        role_name, agent_id, content, tool_calls, tool_call_id, chat_time,
-                        accept_time, task_id, experience_notes, content_sha256
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        project_id, conversation_key, message_id, message_seq, role, agent_id,
+                        content, tool_calls, tool_call_id, chat_time, accept_time, task_id,
+                        content_sha256
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         ctx.project_id,
                         ctx.conversation_key,
                         message["message_id"],
                         seq,
                         message["role"],
-                        message["role_id"],
-                        message["role_name"],
                         ctx.agent_id,
                         message["content"],
                         json_value(message["tool_calls"]),
@@ -387,7 +387,6 @@ class AddAcceptance:
                         message["chat_time"],
                         ctx.now,
                         ctx.task_id,
-                        json_value(message["experience_notes"]),
                         message["content_sha256"],
                     ),
                 )

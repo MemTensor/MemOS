@@ -22,7 +22,6 @@ def test_project_add_routes_in_handler(monkeypatch, views, duplicate, runs_perso
         "success": True,
         "status": "running",
         "task_id": "shared-task",
-        "memory_view": "project",
     }
     provider = Mock(return_value={**project, "_duplicate": duplicate})
     monkeypatch.setitem(_hooks, H.PROJECT_MEMORY_ACCEPT, [provider])
@@ -58,3 +57,35 @@ def test_project_add_routes_in_handler(monkeypatch, views, duplicate, runs_perso
         assert cube.add_memories.call_args.args[0].task_id == "shared-task"
     else:
         cube.add_memories.assert_not_called()
+
+
+def test_project_add_fields_keep_only_space_ids_and_views():
+    """The conversation is session_id and the Agent info.related_id: the project mixin no
+    longer declares domains, agent_id, conversation_id or project_member_map."""
+    fields = set(APIADDRequest.model_fields)
+    assert {"space_ids", "allow_memory_view", "session_id", "info"} <= fields
+    assert not {"domains", "agent_id", "conversation_id", "project_member_map"} & fields
+    request = APIADDRequest.model_validate(
+        {
+            "user_id": "user",
+            "space_ids": "space",
+            "allow_memory_view": ["project"],
+            "conversation_id": "chat",
+            "messages": [{"role": "user", "content": "Keep the retry budget at 3."}],
+        }
+    )
+    assert request.session_id is None
+    assert request.project_view_only_flag
+
+
+def test_project_view_disabled_is_a_400_with_a_reason(monkeypatch):
+    from memos.api.handlers import project_view
+
+    monkeypatch.delitem(_hooks, H.PROJECT_MEMORY_ACCEPT, raising=False)
+    request = APIADDRequest.model_validate(
+        {"user_id": "user", "space_ids": ["space"], "allow_memory_view": ["project"]}
+    )
+    for call in (project_view.accept_add, project_view.require_plugin_or_400):
+        with pytest.raises(project_view.ProjectHTTPError) as error:
+            call(request)
+        assert (error.value.status_code, error.value.reason) == (400, "PROJECT_MEMORY_DISABLED")

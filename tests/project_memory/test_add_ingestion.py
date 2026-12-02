@@ -6,7 +6,7 @@ from memos.project_memory.add_ingestion import AddRequestError, normalize_turns
 
 
 def _normalize(messages):
-    return normalize_turns(messages, "task", "member", {}, datetime.now(timezone.utc))
+    return normalize_turns(messages, "task", datetime.now(timezone.utc))
 
 
 @pytest.mark.parametrize("text_blocks", [False, True])
@@ -44,11 +44,7 @@ def test_tool_output_escapes_nul_without_changing_source_identity(text_blocks):
     [
         ("content", "not supported \x00"),
         ("message_id", "message\x00"),
-        ("role_id", "member\x00"),
-        ("role_name", "name\x00"),
         ("tool_call_id", "call\x00"),
-        ("experience_notes", [{"note": "nested\x00"}]),
-        ("experience_notes", {"key\x00": "value"}),
     ],
 )
 def test_unstorable_message_fields_report_original_message_number(field, value):
@@ -61,7 +57,7 @@ def test_unstorable_message_fields_report_original_message_number(field, value):
         _normalize(messages)
 
     assert error.value.status_code == 422
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
 
 
 @pytest.mark.parametrize("with_result", [False, True])
@@ -82,4 +78,39 @@ def test_unstorable_tool_arguments_report_the_original_call_message(with_result)
         _normalize(messages)
 
     assert error.value.status_code == 422
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
+
+
+def test_speaker_fields_are_not_read():
+    """role_id, role_name and experience_notes belong to the retired multi-member design:
+    they are neither stored nor part of the source fingerprint; content is kept whole."""
+    note = "<experience_note>Run the migration before the deploy.</experience_note>"
+    plain = [
+        {"role": "user", "content": "Start"},
+        {"role": "assistant", "content": f"Done. {note}"},
+    ]
+    speaker = [
+        {**plain[0], "role_id": "member\x00", "role_name": "Ann"},
+        {**plain[1], "experience_notes": [{"note": "nested\x00"}]},
+    ]
+    (turn,) = _normalize(plain)
+    assert [_normalize(speaker)[0][i]["content_sha256"] for i in range(2)] == [
+        m["content_sha256"] for m in turn
+    ]
+    assert turn[1]["content"] == f"Done. {note}"
+    assert not {"role_id", "role_name", "experience_notes"} & set(turn[1])
+
+
+def test_role_less_parts_from_memory_content_and_doc_path_are_ignored():
+    """APIADDRequest turns memory_content / doc_path into role-less parts appended to
+    messages; personal memory reads them, project acceptance skips them."""
+    (turn,) = _normalize(
+        [
+            {"role": "user", "content": "Ship it"},
+            {"type": "text", "text": "legacy memory_content"},
+            {"type": "file", "file": {"path": "/tmp/doc.md"}},
+        ]
+    )
+    assert [m["content"] for m in turn] == ["Ship it"]
+    with pytest.raises(AddRequestError, match="project trajectory"):
+        _normalize([{"type": "text", "text": "only legacy content"}])

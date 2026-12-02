@@ -121,7 +121,7 @@ def _add(runtime, user, content, *, run=True):
     task = runtime.accept(
         SimpleNamespace(
             user_id=user,
-            conversation_id=f"conv-{user}",
+            session_id=f"conv-{user}",
             space_ids=["test"],
             messages=[{"message_id": user, "role": "user", "content": content}],
         )
@@ -142,6 +142,8 @@ def test_accepted_messages_wait_in_add_jobs_for_a_worker(store, project_db):
         )
     )
     assert accepted["status"] == "running" and accepted["_duplicate"] is False
+    # The project item of the Add response: no memory_view key (the caller asked for it).
+    assert set(accepted) == {"success", "task_id", "status", "_duplicate"}
     assert runtime.status(accepted["task_id"], "other") is None
     assert runtime.status(accepted["task_id"], "member")["status"] == "in_progress"
     (job,) = project_db.get_task_jobs(accepted["task_id"])
