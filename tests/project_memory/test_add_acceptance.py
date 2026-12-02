@@ -43,7 +43,7 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
         task_id=task_id,
         user_id="member-a",
         space_ids=spaces or ["space-a"],
-        conversation_id=conversation_id,
+        session_id=conversation_id,
         messages=[{"role": "user", "message_id": message_id, "content": text}],
     )
 
@@ -288,7 +288,7 @@ def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     request.messages = [system]
     with pytest.raises(AddRequestError) as error:
         accept.accept(request)
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
 
 
 def test_project_comes_from_the_spaces(add_store):
@@ -313,7 +313,7 @@ def test_project_comes_from_the_spaces(add_store):
     mixed.project_id = None
     with pytest.raises(AddRequestError) as error:
         accept.accept(mixed)
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
 
     unnamed = _request("task-x", "message-a", spaces=["space-x"])
     unnamed.project_id = None
@@ -369,15 +369,16 @@ def test_interleaved_messages_of_another_space_split_the_range(add_store):
         }
 
 
-def test_replayed_message_keeps_its_seq_and_agent_is_text(add_store):
+def test_replayed_message_keeps_its_seq_and_agent_is_info_related_id(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     request = _request("t1", "m1")
-    request.agent_id = ["codex", "helper"]
+    request.info = {"related_id": "codex", "app_id": "app"}
+    request.agent_id = "ignored"  # not a project field any more
     accept.accept(request)
     accept.accept(_request("t2", "m2"))
     replay = _request("t3", "m1")
-    replay.agent_id = ["codex", "helper"]
+    replay.info = {"related_id": "codex"}
     assert accept.accept(replay).duplicate
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
@@ -387,3 +388,26 @@ def test_replayed_message_keeps_its_seq_and_agent_is_text(add_store):
             {"message_id": "m1", "message_seq": 1, "agent_id": "codex"},
             {"message_id": "m2", "message_seq": 2, "agent_id": None},
         ]
+
+
+@pytest.mark.parametrize("session_id", ["", "default_session", None])
+def test_session_id_is_the_conversation_and_default_session_is_none(add_store, session_id):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    request = _request("task-a", "message-a", conversation_id=session_id)
+    request.conversation_id = "not-a-project-field"
+    (closed,) = accept.accept(request).closed_episode_ids
+    episode = add_store.load_episode(closed)
+    assert episode["conversation_key"] == "task:task-a"
+    assert episode["close_reason"] == "no_conversation"
+    accept.accept(_request("task-b", "message-b", conversation_id="chat-1"))
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT conversation_key FROM messages ORDER BY conversation_key")
+        assert [row["conversation_key"] for row in cursor.fetchall()] == ["chat-1", "task:task-a"]
+
+
+def test_reserved_task_prefix_is_an_invalid_param(add_store):
+    _spaces(add_store, "space-a")
+    with pytest.raises(AddRequestError) as error:
+        AddAcceptance(add_store).accept(_request("t", "m", conversation_id="task:other"))
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")

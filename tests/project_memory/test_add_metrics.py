@@ -150,7 +150,7 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
             SimpleNamespace(
                 task_id=task_id,
                 user_id="member",
-                conversation_id="conversation",
+                session_id="conversation",
                 space_ids=["test"],
                 messages=[{"message_id": f"{task_id}:user", "role": "user", "content": text}],
             )
@@ -284,7 +284,7 @@ def test_space_clear_removes_the_adds_it_cleared(store, project_db):
     task = runtime.accept(
         SimpleNamespace(
             user_id="member",
-            conversation_id="conversation",
+            session_id="conversation",
             space_ids=["test"],
             messages=[{"role": "user", "content": "We decided to keep weekly reviews."}],
         )

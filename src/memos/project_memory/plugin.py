@@ -180,7 +180,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             ) from exc
 
     def _require_runtime(self) -> EpisodeAddRuntime:
-        from memos.api.handlers.project_view import ProjectHTTPError
+        from memos.api.handlers.project_view import ProjectHTTPError, disabled_error
 
         try:
             _ = self.service
@@ -191,7 +191,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             ) from exc
 
         if self._runtime is None:
-            raise ProjectHTTPError(503, "Project memory Add is not enabled", "STORE_UNAVAILABLE")
+            raise disabled_error()
         return self._runtime
 
     def _task_status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
