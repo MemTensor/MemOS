@@ -3,13 +3,13 @@
 Add reads and writes the shared tables of `memos.project_dbs` (spaces, domains, topics,
 project_entries, messages, episodes, add_jobs) plus its own `add_episode_events`. An Episode
 is a `messages.message_seq` range of one conversation in one Space (`episodes`); its progress
-through the stages is its `add_jobs` row. `load_episode` / `read_staged` return one dict per
-Episode joining both rows, with Add's state from `add_jobs.organize_result` lifted to
-top-level keys (see `episode_view`).
+through the stages (0 open, 1 segment, 2 extract, 3 topics, 4 entries, 5 done) is its
+`add_jobs` row, claimed and advanced by the Add queue (`add_queue`). `load_episode` /
+`read_staged` return one dict per Episode joining both rows, with Add's state from
+`add_jobs.organize_result` lifted to top-level keys (see `episode_view`).
 
 organize_result keys kept across stage hand-offs (PERSISTENT_KEYS); every other key is the
-transient hand-off of the current stage (work lease, plan, changeset, retry counters, the
-`queued` flag of an Episode waiting for an organize worker, `dispatched_at`):
+transient hand-off of the current stage (e.g. the Formation plan of a quiet Space):
 
 - task_ranges   {task_id: [seq_start, seq_end]}: the messages each Add request (Task) put in
                 this Episode; per-Task ownership for status, metrics, witnesses and replays;
@@ -17,7 +17,8 @@ transient hand-off of the current stage (work lease, plan, changeset, retry coun
 - close         {"reason", "at"}: why and when the Episode was closed;
 - extraction    {"at", "status", "anchors", "anchor_keys"}: the extraction result besides the
                 drafts (add_jobs.drafts) and the summary (episodes.episode_summary);
-- boundary      {"starts", "continues_previous", "judged", "reasons"}: the boundary judgment;
+- boundary      {"starts", "continues_previous", "judged", "reasons"}: S1's boundary judgment
+                ("switch": true on an Episode split off at a work switch);
 - receipt       {"commit_key", "outcome", "topic_ids", "created_topic_ids", "warnings"}: the
                 commit receipt; add_jobs.topic_ids holds the same topic ids;
 - staged        {"status", "domain", "reason", "at", "attempts", "moved_to"}: Default Topic
@@ -32,11 +33,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
+from memos.project_dbs.item import AddStage
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
 
 from .add_layout import ADD_TABLES, aware_time, load_topics
-from .add_turns import backfill_turns
 
 
 if TYPE_CHECKING:
@@ -62,10 +64,47 @@ KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::
 
 EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
        e.previous_episode_id, e.topic_id, e.episode_summary, e.first_chat_time, e.last_chat_time,
-       e.create_time, j.project_id, j.user_id, j.task_ids, j.domains, j.stage, j.outcome,
+       e.create_time, j.project_id, j.user_id, j.task_ids, j.stage, j.outcome,
        j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
        j.organize_result, j.topic_ids, j.error, j.update_time"""
 EPISODE_FROM = "episodes e JOIN add_jobs j ON j.episode_id = e.id"
+
+
+def stage_name(stage: int) -> str:
+    """The name an add_jobs stage is recorded under in add_episode_events.stage."""
+    return AddStage(stage).name.lower()
+
+
+@contextmanager
+def add_cursor(cursor: Any, schema: str) -> Iterator[Any]:
+    """A dictionary cursor on the connection of `cursor`, so in its transaction, with Add's
+    unqualified table names resolved in `schema` for the rest of that transaction."""
+    from psycopg2 import sql
+    from psycopg2.extras import RealDictCursor
+
+    with cursor.connection.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(sql.SQL("SET LOCAL search_path TO {}, public").format(sql.Identifier(schema)))
+        yield cur
+
+
+def default_domain(cursor: Any, space_id: str) -> str:
+    """The domain new Topics of a Space are filed under: Add does not classify by domain, but
+    topics.domain_id is required. The Space's earliest registered domain, else a `default`
+    domain created in the caller's transaction."""
+    cursor.execute(
+        """SELECT domain FROM domains WHERE space_id = %s
+           ORDER BY create_time, id LIMIT 1""",
+        (space_id,),
+    )
+    row = cursor.fetchone()
+    if row is not None:
+        return row["domain"]
+    cursor.execute(
+        """INSERT INTO domains (id, space_id, domain, description)
+           VALUES (%s, %s, 'default', '') ON CONFLICT (space_id, domain) DO NOTHING""",
+        (str(uuid4()), space_id),
+    )
+    return "default"
 
 
 def json_value(value: Any) -> Any:
@@ -93,7 +132,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     extraction = kept.get("extraction") or {}
     receipt = kept.get("receipt") or {}
     staged = kept.get("staged") or {}
-    if row["stage"] == "episode_open":
+    if row["stage"] == AddStage.EPISODE_OPEN:
         state = "open"
     elif extraction.get("at"):
         state = "extracted"
@@ -318,14 +357,8 @@ class PostgresAddStore:
                 f"{self.schema_name}.topics stores {installed['atttypmod']}-dimension vectors; "
                 f"the embedder is configured for {self.dim}"
             )
-        if not present("add_jobs") or not present("add_episode_events"):
+        if not present("add_episode_events"):
             cursor.execute(ADD_TABLES)
-        cursor.execute(
-            "SELECT EXISTS (SELECT 1 FROM messages) AND NOT EXISTS (SELECT 1 FROM turns) AS due"
-        )
-        if cursor.fetchone()["due"]:
-            # Conversations stored before the turns table existed.
-            backfill_turns(cursor)
         if present("add_space_state"):
             # Formation state now lives on spaces (resource_bindings, last_formation_time,
             # formation_version); copy what the layout migration has not, then drop the table.
@@ -375,22 +408,15 @@ class PostgresAddStore:
 
     # ---------- Topics ----------
     def read_topics(
-        self,
-        space_id: str,
-        domains: Sequence[str] | None = None,
-        *,
-        topic_ids: Sequence[str] | None = None,
+        self, space_id: str, *, topic_ids: Sequence[str] | None = None
     ) -> list[dict[str, Any]]:
+        """A Space's Topics (all domains: Add does not classify by domain)."""
         with self.transaction(readonly=True) as cursor:
             return load_topics(
                 cursor,
-                """t.space_id = %s
-                   AND (%s::text[] IS NULL OR d.domain = ANY(%s::text[]))
-                   AND (%s::text[] IS NULL OR t.id = ANY(%s::text[]))""",
+                "t.space_id = %s AND (%s::text[] IS NULL OR t.id = ANY(%s::text[]))",
                 (
                     space_id,
-                    None if domains is None else list(domains),
-                    None if domains is None else list(domains),
                     None if topic_ids is None else list(topic_ids),
                     None if topic_ids is None else list(topic_ids),
                 ),
@@ -418,9 +444,10 @@ class PostgresAddStore:
         """Closed Episodes of a Space that are still moving through the Add stages."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
-                """SELECT episode_id FROM add_jobs
-                   WHERE space_id = %s AND outcome = 'pending' AND stage <> 'episode_open'
-                   ORDER BY episode_id""",
+                f"""SELECT episode_id FROM add_jobs
+                    WHERE space_id = %s AND outcome = 'pending'
+                      AND stage <> {int(AddStage.EPISODE_OPEN)}
+                    ORDER BY episode_id""",
                 (space_id,),
             )
             return [row["episode_id"] for row in cursor.fetchall()]

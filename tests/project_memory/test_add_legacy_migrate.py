@@ -108,11 +108,11 @@ def test_migration_preserves_identity_and_archives_exceptions(add_store, project
     assert episode["messages"][0]["origin_task_id"] == "task"
     # A legacy Episode becomes a message_seq range, its Topic and its add_jobs receipt.
     assert (episode["message_seq_start"], episode["message_seq_end"]) == (1, 1)
-    assert episode["topic_id"] == "topic-b" and episode["stage"] == "done"
+    assert episode["topic_id"] == "topic-b" and episode["stage"] == 5  # DONE
     assert episode["task_ranges"] == {"task": [1, 1]}
-    assert AddAcceptance(add_store).status("task", "owner")["memory_views"]["project"][
-        "memory_ids"
-    ] == ["topic-b"]
+    assert AddAcceptance(add_store, db=project_db).status("task", "owner")["memory_views"][
+        "project"
+    ]["memory_ids"] == ["topic-b"]
     with pytest.raises(ValueError, match="already exists"):
         apply_migration(add_store, plan)
     assert project_db.list_topics("legacy-space").total == 2

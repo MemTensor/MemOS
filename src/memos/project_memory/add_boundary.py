@@ -3,18 +3,17 @@
 Two decisions live here:
 
 - **Closure** (`CloseRules`). Acceptance (M01) stores the messages; every reason an Episode
-  closes comes from M02: idle or maximum wait, Turn count, input volume, a changed domain set,
-  a Turn that does not continue the range, and a work switch.
-- **A work switch** (`judge_switch`). Every Add asks one yes/no question per new Turn, comparing
-  it with the Turn before it (for the first new Turn, the open Episode's last Turn). A switch
-  closes the Episode before that Turn, so a closed Episode never holds two pieces of work and
-  extraction starts at once instead of waiting for the idle timeout.
+  closes comes from M02: idle or maximum wait, Turn count, input volume and a Turn that does not
+  continue the range.
+- **A work switch** (`judge_switch`). S1 (segment) asks one yes/no question per Turn of a closed
+  Episode (one Add request is one Turn), comparing it with the Turn before it. A switch splits
+  the Episode before that Turn, so an Episode never holds two pieces of work.
 
-Extraction asks one further question, `continues`: does the Episode's first Turn continue the
-previous Episode's work? Only that answer needs the previous Episode's summary, which is ready
-only after it has been extracted, so it stays in the extraction stage. `unsure` never splits and
-counts as continuing, so doubt keeps the conservative default. Answers are a few tokens without
-free-text reasons, so a cheaper judge model or a Jev backend can serve them.
+S1 asks one further question, `continues`: does the Episode's first Turn continue the previous
+Episode's work? It compares with the previous Episode's summary when that is extracted, else
+with its last Turn. `unsure` never splits and counts as continuing, so doubt keeps the
+conservative default. Answers are a few tokens without free-text reasons, so a cheaper judge
+model or a Jev backend can serve them.
 """
 
 from __future__ import annotations
@@ -87,19 +86,9 @@ class CloseRules:
         waited = accept_time + timedelta(seconds=self.wait_seconds)
         return "max_wait" if waited <= now else "idle"
 
-    def before_turn(
-        self,
-        *,
-        domains_changed: bool = False,
-        contiguous: bool = True,
-        switched: bool = False,
-    ) -> str | None:
+    def before_turn(self, *, contiguous: bool = True) -> str | None:
         """Why the Episode must close before this Turn is appended."""
-        if not contiguous:
-            return "interleaved"
-        if domains_changed:
-            return "domain_change"
-        return "work_switch" if switched else None
+        return None if contiguous else "interleaved"
 
     def after_turn(
         self, *, turns: int, characters: int, has_conversation: bool = True
