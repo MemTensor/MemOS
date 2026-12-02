@@ -109,6 +109,7 @@ class ConflictCard(BaseModel):  # a conclusion that cannot hold with the current
 
 
 class DecisionExtra(JsonPart):  # extra column of the current conclusion
+    citations: list[str] = Field(default_factory=list)  # observation_ids of the cited anchors
     sources: list[EntrySource] = Field(default_factory=list)  # replaced on rewrite / adoption
     user_labels: dict[str, str] = Field(default_factory=dict)  # member id -> display name
 
@@ -136,11 +137,13 @@ class ExperienceCard(
 class ExperienceSource(EntrySource):  # one piece of evidence: add / confirm / update / refute
     role_id: str | None = None  # member who said it
     chat_time: AwareDatetime | None = None  # evidence message time; drives lifecycle staleness
-    signal: Literal["test", "build", "review", "user", "none"] | None = None
+    # support signal; agent_note: the Agent's <experience_note>; none takes no part in lifecycle
+    signal: Literal["test", "build", "review", "user", "agent_note", "none"] | None = None
     action: Literal["add", "confirm", "update", "refute"] | None = None
 
 
 class ExperienceExtra(JsonPart):  # extra column of an experience
+    citations: list[str] = Field(default_factory=list)  # observation_ids of the cited anchors
     card: ExperienceCard
     exp_status: Literal["verified", "candidate", "failed_attempt"] = "candidate"
     confidence: float = Field(default=0.5, ge=0.1, le=0.95)  # 0.5 when added

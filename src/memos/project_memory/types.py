@@ -30,13 +30,6 @@ ROLE_MEMBER = "member"
 ROLE_AGENT = "agent"
 ROLE_TOOL = "tool"
 
-# 决策动作（决策方案 §5.2）
-OP_ADD = "add"
-OP_JOIN = "join"
-OP_CONFLICT = "conflict"
-OP_REWRITE = "rewrite"
-OP_RESOLVE = "resolve"
-
 # 经验动作（经验方案 §5.2）
 EXP_ADD = "add"
 EXP_UPDATE = "update"

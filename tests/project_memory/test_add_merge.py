@@ -307,85 +307,6 @@ def plan_with_disagreement(draft):
     return plan
 
 
-@pytest.mark.parametrize("same_as", [None, "current"])
-@pytest.mark.parametrize("draft_time", ["2026-11-19T03:00:00Z", "2026-11-19T05:00:00Z"])
-def test_disagreement_changes_respect_the_members_existing_item_time(same_as, draft_time):
-    content = "Export daily." if same_as else "Export weekly."
-    plan = plan_with_disagreement(
-        {
-            "kind": "decision",
-            "content": content,
-            "quote": content,
-            "authors": ["dissenter"],
-            "chat_time": draft_time,
-        }
-    )
-    writer = Writer(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "export-cadence", "same_as": same_as}]}}
-    )
-
-    change = prepare_merge(writer, plan)
-    (result,) = change["topics"][0]["topic"]["decisions"]
-
-    assert result["content"] == "Export daily."
-    if draft_time == "2026-11-19T03:00:00Z":
-        assert result["user_ids"] == ["owner"]
-        assert result["conflicts"][0]["content"] == "Export hourly."
-        assert result["history"] == []
-    elif same_as:
-        assert set(result["user_ids"]) == {"owner", "dissenter"}
-        assert result["conflicts"] == []
-        assert result["history"][0]["reason"] == ""
-    else:
-        assert result["conflicts"][0]["content"] == "Export weekly."
-
-
-@pytest.mark.parametrize(
-    ("draft_time", "should_resolve"),
-    [
-        ("2026-11-19T03:00:00Z", False),
-        ("2026-11-19T05:00:00Z", True),
-    ],
-)
-def test_resolution_does_not_archive_a_newer_choice(draft_time, should_resolve):
-    plan = plan_with_disagreement(
-        {
-            "kind": "decision",
-            "content": "Export daily.",
-            "authors": ["facilitator"],
-            "chat_time": draft_time,
-            "final": True,
-            "listed": ["Export daily.", "Export hourly."],
-        }
-    )
-    writer = Writer(
-        {
-            "dec.update": {
-                "results": [
-                    {
-                        "n": 1,
-                        "decision_id": "export-cadence",
-                        "same_as": "current",
-                        "action": "resolve",
-                        "informed": {"current": "Export daily.", "c1": "Export hourly."},
-                    }
-                ]
-            }
-        }
-    )
-
-    change = prepare_merge(writer, plan)
-    (result,) = change["topics"][0]["topic"]["decisions"]
-
-    assert result["content"] == "Export daily."
-    if should_resolve:
-        assert result["conflicts"] == []
-        assert result["history"][0]["reason"] == ""
-    else:
-        assert result["conflicts"][0]["content"] == "Export hourly."
-        assert result["history"] == []
-
-
 @pytest.mark.parametrize(
     "rows",
     [
@@ -394,7 +315,8 @@ def test_resolution_does_not_archive_a_newer_choice(draft_time, should_resolve):
         [{"n": 1, "action": "rewrite", "decision_id": None}],
         [{"n": 1, "action": "add"}],
         [{"n": 1, "action": "add", "decision_id": None}] * 2,
-        [{"n": 1, "action": "join", "decision_id": "export-cadence", "same_as": "c2"}],
+        [{"n": 1, "action": "conflict", "decision_id": "export-cadence"}],
+        [{"n": 1, "action": "add", "decision_id": "export-cadence"}],
     ],
 )
 def test_invalid_decision_update_cannot_add_a_new_current_decision(rows):
@@ -455,7 +377,8 @@ def test_explicit_new_decision_is_allowed_when_existing_decisions_are_unrelated(
     ]
 
 
-def with_stance(topic, author, content, hour, *, same_as=None, confirms=None):
+def statement(topic, content, hour, action, author="alice"):
+    """One user statement merged into `topic` (None: a new Topic) with the given action."""
     draft = {
         "kind": "decision",
         "draft_id": f"{author}-{hour}",
@@ -464,9 +387,7 @@ def with_stance(topic, author, content, hour, *, same_as=None, confirms=None):
         "authors": [author],
         "author_name": author.title(),
         "chat_time": f"2026-11-19T{hour:02}:00:00Z",
-        "final": confirms is not None,
-        "listed": list((confirms or {}).values()),
-        # Each stance is its own message; one message's clauses are sibling rules instead.
+        # Each statement is its own message; one message's clauses are sibling rules instead.
         "source_refs": [
             {"message_id": f"{author}-{hour}", "source_path": "/content", "start": 0, "end": 1}
         ],
@@ -475,142 +396,67 @@ def with_stance(topic, author, content, hour, *, same_as=None, confirms=None):
     if topic is not None:
         (existing,) = topic["decisions"]
         writer.output["dec.update"] = {
-            "results": [
-                {
-                    "n": 1,
-                    "decision_id": existing["id"],
-                    "same_as": same_as,
-                    "action": "resolve" if confirms else "join" if same_as else "conflict",
-                    "informed": confirms or {},
-                }
-            ]
+            "results": [{"n": 1, "decision_id": existing["id"], "action": action}]
         }
     change = prepare_merge(writer, plan_for(draft, topic))
     return change["topics"][0]["topic"]
 
 
-@pytest.mark.parametrize("reaffirm", [False, True], ids=["join", "reaffirm"])
-def test_newer_member_stance_survives_out_of_order_rewrite(reaffirm):
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    topic = with_stance(topic, "bob", "Export daily.", 2 if reaffirm else 5, same_as="current")
-    if reaffirm:
-        (before_reaffirmation,) = topic["decisions"]
-        topic = with_stance(topic, "bob", "Export daily.", 5, same_as="current")
-        (after_reaffirmation,) = topic["decisions"]
-        assert after_reaffirmation["version"] == before_reaffirmation["version"]
-
+def test_reaffirming_updates_the_time_and_appends_the_source():
+    topic = statement(None, "Export daily.", 1, "add")
     (before,) = topic["decisions"]
-    assert before["user_ids"] == ["alice", "bob"]
-    assert before["time"] == "2026-11-19T01:00:00+00:00"
-    late = with_stance(topic, "bob", "Export weekly.", 3)
-    assert late["decisions"] == [before]
-
-    fresh = with_stance(topic, "bob", "Export weekly.", 6)
-    (rewritten,) = fresh["decisions"]
-    assert rewritten["content"] == "Export weekly."
-    assert rewritten["history"][0]["user_ids"] == ["alice", "bob"]
-
-
-def test_late_move_cannot_withdraw_a_newer_stance_on_an_alternative():
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    topic = with_stance(topic, "bob", "Export hourly.", 2)
-    topic = with_stance(topic, "carol", "Export hourly.", 5, same_as="c1")
-
-    late = with_stance(topic, "carol", "Export daily.", 3, same_as="current")
-    assert late["decisions"] == topic["decisions"]
+    topic = statement(topic, "Export daily.", 5, "reaffirm")
+    (after,) = topic["decisions"]
+    assert (after["id"], after["content"], after["history"]) == (before["id"], "Export daily.", [])
+    assert after["time"] == "2026-11-19T05:00:00+00:00"
+    assert [s["message_id"] for s in after["sources"]] == ["alice-1", "alice-5"]
+    assert after["conflicts"] == [] and not topic["timeline"]
+    # The same statement merged again adds no second source.
+    again = statement(topic, "Export daily.", 5, "reaffirm")
+    assert [s["message_id"] for s in again["decisions"][0]["sources"]] == ["alice-1", "alice-5"]
 
 
-def test_resolution_respects_newer_member_support_on_an_active_alternative():
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    topic = with_stance(topic, "bob", "Export hourly.", 2)
-    topic = with_stance(topic, "bob", "Export hourly.", 5, same_as="c1")
-    (before,) = topic["decisions"]
-    assert before["conflicts"][0]["time"] == "2026-11-19T02:00:00+00:00"
-
-    disclosed = {"current": "Export daily.", "c1": "Export hourly."}
-    late = with_stance(topic, "carol", "Export daily.", 3, same_as="current", confirms=disclosed)
-    assert late["decisions"] == [before]
-
-    fresh = with_stance(topic, "carol", "Export daily.", 6, same_as="current", confirms=disclosed)
-    (resolved,) = fresh["decisions"]
-    assert resolved["conflicts"] == []
-    assert resolved["history"][0]["content"] == "Export hourly."
-
-
-def resolved_export_cadence():
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    topic = with_stance(topic, "bob", "Export hourly.", 2)
-    disclosed = {"current": "Export daily.", "c1": "Export hourly."}
-    return with_stance(topic, "carol", "Export daily.", 6, same_as="current", confirms=disclosed)
+def test_revising_moves_the_old_conclusion_and_its_sources_to_history():
+    topic = statement(None, "Export daily.", 1, "add")
+    topic = statement(topic, "Export daily.", 2, "reaffirm")
+    topic = statement(topic, "Export weekly.", 6, "revise")
+    (decision,) = topic["decisions"]
+    assert (decision["content"], decision["time"]) == (
+        "Export weekly.",
+        "2026-11-19T06:00:00+00:00",
+    )
+    assert [s["message_id"] for s in decision["sources"]] == ["alice-6"]
+    (old,) = decision["history"]
+    assert (old["content"], old["source"]["message_id"]) == ("Export daily.", "alice-1")
+    assert old["change_source"]["message_id"] == "alice-6"
+    assert decision["conflicts"] == []
+    (record,) = topic["timeline"]
+    assert record["content"] == "Alice 将结论从「Export daily.」改为「Export weekly.」"
 
 
-@pytest.mark.parametrize(
-    ("author", "content", "hour", "fresh"),
-    [
-        ("alice", "Export weekly.", 3, False),
-        ("bob", "Export hourly.", 3, False),
-        ("bob", "Export hourly.", 7, True),
-    ],
-    ids=["current-supporter", "archived-supporter", "new-disagreement"],
-)
-def test_resolution_fences_delayed_statements_from_all_affected_members(
-    author, content, hour, fresh
-):
-    topic = resolved_export_cadence()
-    (before,) = topic["decisions"]
-    assert before["content"] == "Export daily."
-    assert before["conflicts"] == []
-    assert before["time"] == "2026-11-19T06:00:00+00:00"
-
-    (after,) = with_stance(topic, author, content, hour)["decisions"]
-    if fresh:
-        (conflict,) = after["conflicts"]
-        assert conflict["content"] == content
-        assert conflict["user_ids"] == [author]
-        assert after["time"] == before["time"]
-        assert after["history"] == before["history"]
-    else:
-        assert after == before
+def test_a_late_older_statement_does_not_revise_the_newer_conclusion():
+    topic = statement(None, "Export daily.", 4, "add")
+    late = statement(topic, "Export hourly.", 2, "revise")
+    assert late["decisions"] == topic["decisions"] and not late["timeline"]
 
 
-def test_active_option_time_bounds_older_stored_member_watermark():
-    topic = resolved_export_cadence()
-    (stored,) = topic["decisions"]
-    stored["_member_stance_times"]["alice"] = "2026-11-19T01:00:00+00:00"
-
-    late = with_stance(topic, "alice", "Export weekly.", 3)
-    assert late["decisions"] == [stored]
-
-
-def test_rewrite_uses_replaced_current_stances_not_unrelated_alternative_stances():
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    alternative = with_stance(topic, "carol", "Export hourly.", 5)
-
-    allowed = with_stance(alternative, "alice", "Export weekly.", 3)
-    (decision,) = allowed["decisions"]
-    assert decision["content"] == "Export weekly."
-    assert decision["conflicts"][0]["content"] == "Export hourly."
-
-    supported = with_stance(alternative, "bob", "Export daily.", 5, same_as="current")
-    late = with_stance(supported, "alice", "Export weekly.", 3)
-    assert late["decisions"] == supported["decisions"]
-
-
-def test_archived_member_stance_still_fences_an_older_statement():
-    topic = with_stance(None, "alice", "Export daily.", 1)
-    topic = with_stance(topic, "bob", "Export daily.", 5, same_as="current")
-    topic = with_stance(topic, "alice", "Export weekly.", 6)
-    (current,) = topic["decisions"]
-    assert current["user_ids"] == ["alice"]
-
-    late = with_stance(topic, "bob", "Export hourly.", 3)
-    assert late["decisions"] == [current]
+def test_a_revision_without_timeline_records_no_progress():
+    topic = statement(None, "Export daily.", 1, "add")
+    writer = Writer({"dec.update": {"results": [
+        {"n": 1, "decision_id": topic["decisions"][0]["id"], "action": "revise"}]}})  # fmt: skip
+    draft = {"kind": "decision", "draft_id": "d", "content": "Export weekly.",
+             "quote": "Export weekly.", "authors": ["alice"], "chat_time": "2026-11-19T06:00:00Z",
+             "source_refs": [{"message_id": "m6", "source_path": "/content", "start": 0,
+                              "end": 1}]}  # fmt: skip
+    change = prepare_merge(writer, plan_for(draft, topic), entry_types={"decision"})
+    proposed = change["topics"][0]["topic"]
+    assert proposed["decisions"][0]["content"] == "Export weekly." and not proposed["timeline"]
 
 
 def test_decision_update_shows_the_original_quotes():
     from memos.project_memory.decision import update_inputs
     from memos.project_memory.prompts import DECISION_UPDATE
-    from memos.project_memory.types import ConflictItem, Decision, DecisionDraft, Source
+    from memos.project_memory.types import Decision, DecisionDraft, Source
 
     draft = DecisionDraft(
         message_id="m2", quote="Default to `false` in CI.", content="CI 默认 false", user_id="bob"
@@ -620,13 +466,11 @@ def test_decision_update_shows_the_original_quotes():
         user_ids=["alice"],
         source=Source("conv", "m1", "Default to `true` everywhere."),
     )
-    decision.conflicts.append(
-        ConflictItem(1, "默认 auto", None, ["carol"], Source("conv", "m3", "Use `auto`."))
-    )
     inputs = update_inputs([draft], [decision], "bail")
     assert inputs["new"][0]["quote"] == "Default to `false` in CI."
-    quotes = [item["quote"] for item in inputs["decisions"][0]["items"]]
-    assert quotes == ["Default to `true` everywhere.", "Use `auto`."]
+    (row,) = inputs["decisions"]
+    assert (row["content"], row["quote"]) == ("默认 true", "Default to `true` everywhere.")
+    assert "items" not in row
     assert "以 quote 原话为准" in DECISION_UPDATE
 
 
@@ -655,12 +499,11 @@ def test_decision_update_shows_recent_history_only_for_matching():
     ]
     (row,) = update_inputs([draft], [decision], "journal")["decisions"]
     assert row["history"] == [
-        {"text": "旧结论 2", "members": ["周工"], "quote": "old 2"},
-        {"text": "旧结论 3", "members": ["周工"], "quote": "old 3"},
+        {"text": "旧结论 2", "quote": "old 2"},
+        {"text": "旧结论 3", "quote": "old 3"},
     ]
-    assert [item["item"] for item in row["items"]] == ["current"], "history 不是可选的项"
     assert "history 只用来帮你判断新决策和这条决策是不是同一件事" in DECISION_UPDATE
-    assert "不能填进 same_as，也不能作为动作的对象" in DECISION_UPDATE
+    assert "不能作为动作的对象" in DECISION_UPDATE
 
 
 def test_decision_update_says_restating_a_conclusion_is_not_changing_it():
@@ -668,50 +511,6 @@ def test_decision_update_says_restating_a_conclusion_is_not_changing_it():
 
     assert "只是在文档、README、注释或说明里写明、引用或复述一条已有结论" in DECISION_UPDATE
     assert "不算把它改了，填 null，按新的事处理" in DECISION_UPDATE
-
-
-@pytest.mark.parametrize(
-    ("author", "recorded"),
-    [("other", True), ("newcomer", False)],
-    ids=["own-conflict-updated", "new-conflict-appended"],
-)
-def test_changing_ones_own_conflicting_position_is_recorded(author, recorded):
-    stored = {
-        "id": "same-decision",
-        "content": "池大小设为 8",
-        "time": "2026-11-19T01:00:00Z",
-        "user_ids": ["user"],
-        "source": {},
-        "history": [],
-        "conflicts": [
-            {
-                "seq": 1,
-                "content": "池大小设为 12",
-                "time": "2026-11-19T02:00:00Z",
-                "user_ids": ["other"],
-                "source": {},
-            }
-        ],
-    }
-    data = plan_for(
-        {"kind": "decision", "content": "池大小设为 16", "authors": [author], "author_name": author}
-    )
-    data["assignments"][0]["topic"]["decisions"] = [stored]
-    writer = Writer(
-        {
-            "dec.update": {
-                "results": [
-                    {"n": 1, "decision_id": "same-decision", "same_as": None, "action": "conflict"}
-                ]
-            }
-        }
-    )
-    proposed = prepare_merge(writer, data)["topics"][0]["topic"]
-    changes = [row["content"] for row in proposed["timeline"]]
-    if recorded:
-        assert changes == [f"{author} 将结论从「池大小设为 12」改为「池大小设为 16」"]
-    else:
-        assert changes == []
 
 
 def test_experience_rows_in_the_previous_shape_are_still_read():
@@ -827,18 +626,12 @@ def _shift_conflict(same):
     data["assignments"][0]["topic"]["decisions"] = [stored]
     writer = JudgingWriter(
         same,
-        {
-            "dec.update": {
-                "results": [
-                    {"n": 1, "decision_id": "morning", "same_as": None, "action": "conflict"}
-                ]
-            }
-        },
+        {"dec.update": {"results": [{"n": 1, "decision_id": "morning", "action": "revise"}]}},
     )
     return writer, prepare_merge(writer, data)["topics"][0]["topic"]["decisions"]
 
 
-def test_a_rule_on_another_object_is_a_new_decision_not_a_conflict():
+def test_a_rule_on_another_object_is_a_new_decision_not_a_revision():
     writer, decisions = _shift_conflict("no")
     assert writer.calls == ["dec.update", "dec.same_object"]
     assert [d["content"] for d in decisions] == [
@@ -853,10 +646,13 @@ def test_a_rule_on_another_object_is_a_new_decision_not_a_conflict():
 
 
 @pytest.mark.parametrize("same", ["yes", "unsure", ModelError("judge down")])
-def test_same_object_or_any_doubt_keeps_the_conflict(same):
+def test_same_object_or_any_doubt_keeps_the_revision(same):
     _, decisions = _shift_conflict(same)
     (decision,) = decisions
-    assert [c["content"] for c in decision["conflicts"]] == ["夜班 22 点发车。"]
+    assert decision["content"] == "夜班 22 点发车。" and decision["conflicts"] == []
+    assert [h["content"] for h in decision["history"]] == [
+        "早班 6 点发车，晚到 10 分钟这班就取消。"
+    ]
 
 
 def test_decision_update_says_different_objects_are_different_matters():
