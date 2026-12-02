@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
+from memos.project_dbs.postgres_writer import merge_anchors
 
 from . import decision, experience
 from .add_entry_fields import (
@@ -405,7 +406,9 @@ def _identity(row: dict, field: str) -> Any:
             tuple(sorted(as_list(row.get("agent_id")))),
         )
     if field == "anchors":
-        return row.get("observation_id") or (row.get("anchor_id"), row.get("path"), row.get("kind"))
+        # Topic anchors are one per key (merge_anchors); a stored anchor without one gets the
+        # first of its candidate keys, as the layout writes it.
+        return row.get("key") or next(iter(anchor_keys([row])), None) or row.get("observation_id")
     return row.get("id")
 
 
@@ -426,6 +429,9 @@ def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
                 },
             }
         return list(sources.values())
+    if field == "anchors":
+        keyed = [{**row, "key": _identity(row, field)} for row in (*items, *additions)]
+        return merge_anchors(keyed[: len(items)], keyed[len(items) :])
     out = {_identity(row, field): row for row in items}
     for row in additions:
         out.setdefault(_identity(row, field), row)
@@ -528,7 +534,8 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         for field in _TOPIC_LISTS:
             before = {_identity(row, field): row for row in basis.get(field) or []}
             after = {_identity(row, field): row for row in proposed[field]}
-            if field == "sources":
+            if field in ("sources", "anchors"):
+                # Both merge into what is stored (a union), so a changed item is no entry edit.
                 append[field] = [row for key, row in after.items() if row != before.get(key)]
                 continue
             modifies_entries |= any(after.get(key) != row for key, row in before.items())
