@@ -127,27 +127,14 @@ def _contested_topic():
     return topic
 
 
-def test_a_contested_decision_is_stated_as_undecided_with_every_side():
-    answer = {
-        "summary": "ledger 月报",
-        "description": "金额来源尚未定论：林工主张读 amount 列，周工主张从 journal 正文提取。",
-    }
-    writer = Writer(answer)
-    metadata, warning = _meta(writer, _contested_topic(), _episodes())
+def test_a_decision_is_stated_as_its_conclusion_only():
+    """Single user: no undecided sides; legacy conflict rows are not facts for the overview."""
+    writer = Writer({"summary": "ledger 月报", "description": "月报金额从 amount 列读取。"})
+    _meta(writer, _contested_topic(), _episodes())
     facts = writer.inputs[0]["current_facts"]
-    assert facts[0] == (
-        "尚未定论：当前结论「月报金额改为从 amount 列读取」（林工）；"
-        "另有周工主张「月报金额继续从 journal 正文提取」"
-    )
-    assert facts[1] == "月报按 UTC 统计"
-    assert metadata["topic_description"] == answer["description"] and warning is None
-
-
-def test_prompt_requires_undecided_decisions_to_list_each_side():
-    writer = Writer({"summary": "导出重试", "description": "导出失败重试 2 次。"})
-    _meta(writer)
-    assert "尚未定论" in writer.prompts[0]
-    assert "不能只写其中一方" in writer.prompts[0]
+    assert facts[:2] == ["月报金额改为从 amount 列读取", "月报按 UTC 统计"]
+    assert not any("journal 正文" in fact for fact in facts)
+    assert "尚未定论" not in writer.prompts[0]
 
 
 def test_the_episode_summary_and_drafts_reach_the_prompt_separately():

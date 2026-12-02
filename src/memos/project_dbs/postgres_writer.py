@@ -2,6 +2,14 @@
 
 write_change_set runs inside the caller's transaction, so Add can commit topics together with
 its own tables; PostgresProjectDB.apply_changes opens a transaction and calls it.
+
+By default a change set is fenced by topics.version (TopicUpdate.expected_version). Add's entry
+commit opts into entry lanes instead (`entry_lanes=True`, design figure 15): the topic header
+fields Add touches merge commutatively (sources and anchors as unions, last_chat_time as the
+later time) without the version fence, topics.version moves only when the summary or
+description is rewritten, and the entries are applied per type, each type ("lane") under its
+own savepoint: timeline only inserts, experience and decision changes are checked against the
+entry row's own version.
 """
 
 import json
@@ -10,7 +18,7 @@ import uuid
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
 from memos.project_dbs.exceptions import (
@@ -43,6 +51,12 @@ _CARD_COLUMNS = {"id", "content", "chat_time", "user_ids", "embedding"}
 _INSERT_ENTRY = """INSERT INTO {schema}.project_entries (id, topic_id, space_id, entry_type,
         status, parent_decision_id, content, chat_time, user_ids, extra, embedding,
         create_time, update_time) VALUES %s"""
+# Lanes in the order they are applied; each is one entry type.
+LANES: tuple[Literal["timeline", "experience", "decision"], ...] = (
+    "timeline",
+    "experience",
+    "decision",
+)
 _ENTRY_TEMPLATE = "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s)"
 
 
@@ -107,6 +121,69 @@ def anchor_keys(anchors: Iterable[JsonPart | dict]) -> list[str]:
     return list(dict.fromkeys(keys))
 
 
+_RELOCATION_HINTS = ("line_hint", "snippet_sha256", "observed_ref")
+
+
+def _anchor_dict(anchor: JsonPart | dict) -> dict:
+    return anchor.model_dump(mode="json") if isinstance(anchor, JsonPart) else dict(anchor)
+
+
+def _anchor_key(data: dict) -> str:
+    key = data.get("key")
+    return key if isinstance(key, str) and key else json.dumps(data, sort_keys=True)
+
+
+def _observations(data: dict) -> list[str]:
+    ids = [data.get("observation_id"), *(data.get("observation_ids") or [])]
+    return list(dict.fromkeys(i for i in ids if isinstance(i, str) and i))
+
+
+def _merge_anchor(kept: dict, new: dict) -> dict:
+    out = dict(kept)
+    if new.get("strength") == "strong":
+        out["strength"] = "strong"
+    for name in _RELOCATION_HINTS:
+        if out.get(name) is None and new.get(name) is not None:
+            out[name] = new[name]
+    observations = list(dict.fromkeys(_observations(kept) + _observations(new)))
+    if len(observations) > 1:
+        out["observation_ids"] = observations
+    refs = list(kept.get("source_refs") or [])
+    seen = {json.dumps(ref, sort_keys=True) for ref in refs}
+    for ref in new.get("source_refs") or []:
+        if json.dumps(ref, sort_keys=True) not in seen:
+            refs.append(ref)
+            seen.add(json.dumps(ref, sort_keys=True))
+    out["source_refs"] = refs
+    # Verification comes from readers (Add writes unchecked): keep whichever side has it.
+    if out.get("validation", "unchecked") == "unchecked" and new.get("validation") not in (
+        None,
+        "unchecked",
+    ):
+        out["validation"], out["checked_at"] = new["validation"], new.get("checked_at")
+    for name in ("confirm_count", "contradict_count"):
+        out[name] = max(int(kept.get(name) or 0), int(new.get(name) or 0))
+    return out
+
+
+def merge_anchors(
+    existing: Iterable[JsonPart | dict], added: Iterable[JsonPart | dict]
+) -> list[dict]:
+    """topics.anchors merged by `key` as a union: one anchor per key, first-seen order.
+
+    An anchor seen again keeps its fields, becomes strong when either observation is, gains
+    the other's observation ids (`observation_ids`, so entry citations still resolve) and
+    source refs, and fills unset relocation hints (line_hint, snippet_sha256, observed_ref).
+    Verification state (validation, checked_at, the counts) written by a reader is kept. The
+    keys and observations merged do not depend on the order of the writers."""
+    merged: dict[str, dict] = {}
+    for raw in [*existing, *added]:
+        data = _anchor_dict(raw)
+        key = _anchor_key(data)
+        merged[key] = _merge_anchor(merged[key], data) if key in merged else data
+    return list(merged.values())
+
+
 def experience_content(card: JsonPart) -> str:
     """content of an experience: task_intent, problem and principle joined, within the
     experience limit of memos.configs.project_memory_limits."""
@@ -154,12 +231,17 @@ def _card_values(card: DecisionCard | ConflictCard) -> tuple:
     return card.content, card.chat_time, list(card.user_ids), json.dumps(extra), card.embedding
 
 
-def _insert_rows(cur: Any, rows: list[tuple], schema: str = SCHEMA) -> None:
+def _insert_rows(
+    cur: Any, rows: list[tuple], schema: str = SCHEMA, *, skip_existing: bool = False
+) -> None:
     if rows:
         from psycopg2.extras import execute_values
 
+        sql = _INSERT_ENTRY.format(schema=schema)
+        if skip_existing:
+            sql += " ON CONFLICT (id) DO NOTHING"
         # Parents precede their children, and each page finishes before the next starts.
-        execute_values(cur, _INSERT_ENTRY.format(schema=schema), rows, template=_ENTRY_TEMPLATE)
+        execute_values(cur, sql, rows, template=_ENTRY_TEMPLATE)
 
 
 def new_entry_id(entry_type: str) -> str:
@@ -168,13 +250,26 @@ def new_entry_id(entry_type: str) -> str:
     return f"{entry_type}_{uuid.uuid4().hex}"
 
 
+def stable_entry_id(entry_type: str, seed: str) -> str:
+    """The id `new_entry_id` would give, derived from `seed`: a writer that commits the same
+    entry again (a retried Add stage) names the same row."""
+    return f"{entry_type}_{uuid.uuid5(uuid.NAMESPACE_URL, f'memos-project-entry:{seed}').hex}"
+
+
 def _new_rows(
-    space_id: str, topic_id: str, entries: list[AnyEntry], stamp: datetime
+    space_id: str,
+    topic_id: str,
+    entries: list[AnyEntry],
+    stamp: datetime,
+    *,
+    keep_ids: bool = False,
+    conflicts: bool = True,
 ) -> list[tuple]:
-    """Rows for new ACTIVE entries plus their decision child rows."""
+    """Rows for new ACTIVE entries plus their decision child rows. `keep_ids` inserts an entry
+    under the id it carries (entry lanes); `conflicts=False` writes no CONFLICT child rows."""
     rows, children = [], []
     for entry in entries:
-        entry_id = new_entry_id(entry.entry_type)
+        entry_id = (entry.id if keep_ids else None) or new_entry_id(entry.entry_type)
         entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
         rows.append(
             (entry_id, topic_id, space_id, entry_type, entry_status(entry), None, content,
@@ -182,7 +277,8 @@ def _new_rows(
         )  # fmt: skip
         if entry.entry_type == "decision":
             cards = [(EntryStatus.ARCHIVED, c) for c in entry.history]
-            cards += [(EntryStatus.CONFLICT, c) for c in entry.conflicts]
+            if conflicts:
+                cards += [(EntryStatus.CONFLICT, c) for c in entry.conflicts]
             for status, card in cards:
                 if card.id is not None:
                     raise EntryNotFoundError(f"Child row not found for a new decision: {card.id}")
@@ -206,10 +302,18 @@ def _child_row(
 
 
 def _replace_children(
-    cur: Any, space_id: str, topic_id: str, decision: AnyEntry, stamp: datetime, schema: str
+    cur: Any,
+    space_id: str,
+    topic_id: str,
+    decision: AnyEntry,
+    stamp: datetime,
+    schema: str,
+    *,
+    conflicts: bool = True,
 ) -> None:
     """history: append-only (items with an id must exist and stay untouched);
-    conflicts: replace wholesale, items with an existing id keep it."""
+    conflicts: replace wholesale, items with an existing id keep it. `conflicts=False` leaves
+    the stored CONFLICT rows as they are (entry lanes never write them)."""
     cur.execute(
         f"SELECT id, status FROM {schema}.project_entries WHERE parent_decision_id = %s",
         (decision.id,),
@@ -223,6 +327,9 @@ def _replace_children(
             )
         elif existing.get(card.id) != EntryStatus.ARCHIVED:
             raise EntryNotFoundError(f"History row not found in decision {decision.id}: {card.id}")
+    if not conflicts:
+        _insert_rows(cur, new_rows, schema)
+        return
     kept = [c for c in decision.conflicts if c.id is not None]
     for card in kept:
         if existing.get(card.id) != EntryStatus.CONFLICT:
@@ -249,7 +356,14 @@ def _replace_children(
 
 
 def _overwrite_entry(
-    cur: Any, space_id: str, topic_id: str, entry: AnyEntry, stamp: datetime, schema: str
+    cur: Any,
+    space_id: str,
+    topic_id: str,
+    entry: AnyEntry,
+    stamp: datetime,
+    schema: str,
+    *,
+    conflicts: bool = True,
 ) -> None:
     """Replace an entry whole (a missing embedding clears the vector); the type cannot
     change. Experiences may be retired or re-activated through status."""
@@ -266,12 +380,93 @@ def _overwrite_entry(
     if cur.rowcount == 0:
         raise EntryNotFoundError(f"{entry_type} entry not found in topic {topic_id}: {entry.id}")
     if entry_type == "decision":
-        _replace_children(cur, space_id, topic_id, entry, stamp, schema)
+        _replace_children(cur, space_id, topic_id, entry, stamp, schema, conflicts=conflicts)
+
+
+# ---------- entry lanes ----------
+def _apply_lane(
+    cur: Any,
+    space_id: str,
+    lane: str,
+    upserts: list[tuple[str, AnyEntry]],
+    deletes: list[tuple[str, list[str]]],
+    stamp: datetime,
+    schema: str,
+) -> None:
+    """One entry type of the updated topics. An entry whose id no row holds is inserted under
+    that id (stable ids make a retried commit name the same row; no id: a new one). A stored
+    timeline entry is left as it is (timeline only appends). A stored experience or decision is
+    replaced only while its row version still equals `entry.version` (the version read with
+    it); otherwise VersionConflictError. Decisions append history rows; CONFLICT rows are never
+    written."""
+    ids = [entry.id for _, entry in upserts if entry.id]
+    stored: dict[str, tuple[str, int]] = {}
+    if ids:
+        cur.execute(
+            f"""SELECT id, topic_id, version FROM {schema}.project_entries
+                WHERE id = ANY(%s) AND parent_decision_id IS NULL ORDER BY id FOR UPDATE""",
+            (ids,),
+        )
+        stored = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    rows: list[tuple] = []
+    for topic_id, entry in upserts:
+        held = stored.get(entry.id) if entry.id else None
+        if held is None:
+            rows += _new_rows(space_id, topic_id, [entry], stamp, keep_ids=True, conflicts=False)
+            continue
+        if held[0] != topic_id:
+            raise EntryNotFoundError(f"{lane} entry {entry.id} is not in topic {topic_id}")
+        if lane == "timeline":
+            continue
+        if held[1] != entry.version:
+            raise VersionConflictError(
+                f"{lane} entry {entry.id} changed since version {entry.version}"
+            )
+        _overwrite_entry(cur, space_id, topic_id, entry, stamp, schema, conflicts=False)
+    _insert_rows(cur, rows, schema, skip_existing=lane == "timeline")
+    for topic_id, entry_ids in deletes:  # ACTIVE rows of this type only; child rows cascade
+        cur.execute(
+            f"""DELETE FROM {schema}.project_entries
+                WHERE topic_id = %s AND id = ANY(%s) AND status = %s AND entry_type = %s""",
+            (topic_id, entry_ids, int(EntryStatus.ACTIVE), lane),
+        )
+
+
+def _write_lanes(
+    cur: Any, space_id: str, updates: list[TopicUpdate], stamp: datetime, schema: str
+) -> None:
+    """Apply the updates' entries type by type, each type under its own savepoint."""
+    for lane in LANES:
+        upserts = [
+            (item.topic_id, entry)
+            for item in updates
+            for entry in item.upsert_entries
+            if entry.entry_type == lane
+        ]
+        deletes = [(item.topic_id, list(item.delete_entry_ids)) for item in updates]
+        deletes = [(topic, ids) for topic, ids in deletes if ids]
+        if not upserts and not deletes:
+            continue
+        savepoint = f"project_entry_lane_{lane}"
+        cur.execute(f"SAVEPOINT {savepoint}")
+        try:
+            _apply_lane(cur, space_id, lane, upserts, deletes, stamp, schema)
+        except BaseException:
+            cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            raise
+        cur.execute(f"RELEASE SAVEPOINT {savepoint}")
 
 
 # ---------- topics ----------
 def _create_topic(
-    cur: Any, space_id: str, domain_id: str, item: TopicCreate, stamp: datetime, schema: str
+    cur: Any,
+    space_id: str,
+    domain_id: str,
+    item: TopicCreate,
+    stamp: datetime,
+    schema: str,
+    *,
+    keep_ids: bool = False,
 ) -> str:
     topic_id = f"topic_{uuid.uuid4().hex}"
     sources = merge_sources([], item.sources)
@@ -300,7 +495,10 @@ def _create_topic(
             stamp,
         ),
     )
-    _insert_rows(cur, _new_rows(space_id, topic_id, item.entries, stamp), schema)
+    rows = _new_rows(
+        space_id, topic_id, item.entries, stamp, keep_ids=keep_ids, conflicts=not keep_ids
+    )
+    _insert_rows(cur, rows, schema)
     return topic_id
 
 
@@ -367,8 +565,69 @@ def _update_topic(
     return sources
 
 
+def _merge_topic_header(
+    cur: Any,
+    space_id: str,
+    domain_id: str | None,
+    item: TopicUpdate,
+    current: tuple[list[dict], list[dict]],
+    stamp: datetime,
+    schema: str,
+) -> list[dict]:
+    """The topic row of an entry-lane commit: sources and anchors merged into the stored ones
+    (unions), last_chat_time the later of the two, no expected_version check; version + 1 only
+    when the summary or description is rewritten. Returns the merged sources."""
+    sources = merge_sources(current[0], item.add_sources)
+    anchors = merge_anchors(current[1], item.anchors or [])
+    cur.execute(
+        f"""UPDATE {schema}.topics SET
+                domain_id = COALESCE(%s, domain_id),
+                version = version + CASE
+                    WHEN %s::text IS DISTINCT FROM topic_summary AND %s::text IS NOT NULL
+                      OR %s::text IS DISTINCT FROM topic_description AND %s::text IS NOT NULL
+                    THEN 1 ELSE 0 END,
+                topic_summary = COALESCE(%s, topic_summary),
+                topic_description = COALESCE(%s, topic_description),
+                embedding = CASE WHEN %s THEN %s::vector ELSE embedding END,
+                anchors = %s::jsonb,
+                anchor_keys = %s::text[],
+                sources = %s::jsonb,
+                conversation_ids = %s::text[],
+                last_chat_time = GREATEST(last_chat_time, COALESCE(%s, last_chat_time)),
+                update_time = %s,
+                commit_time = %s
+            WHERE id = %s AND space_id = %s""",
+        (
+            domain_id,
+            item.topic_summary,
+            item.topic_summary,
+            item.topic_description,
+            item.topic_description,
+            item.topic_summary,
+            item.topic_description,
+            item.embedding is not None,
+            item.embedding,
+            json.dumps(anchors),
+            anchor_keys(anchors),
+            json.dumps(sources),
+            conversation_ids(sources),
+            item.last_chat_time,
+            stamp,
+            stamp,
+            item.topic_id,
+            space_id,
+        ),
+    )
+    return sources
+
+
 def write_change_set(
-    cursor: Any, change_set: TopicChangeSet, *, now: datetime | None = None, schema: str = SCHEMA
+    cursor: Any,
+    change_set: TopicChangeSet,
+    *,
+    now: datetime | None = None,
+    schema: str = SCHEMA,
+    entry_lanes: bool = False,
 ) -> list[TopicChangeResult]:
     """Write one change set inside the caller's transaction; raising leaves the rollback to
     the caller. Locks the space row (FOR KEY SHARE: waits for clear_space, not for domain
@@ -379,7 +638,13 @@ def write_change_set(
     only when given). Results list creates (ADD)
     then updates (UPDATE). Errors: SpaceNotFoundError, SpaceClearedError, DomainNotFoundError,
     TopicNotFoundError, VersionConflictError, EntryNotFoundError. `schema` is where the
-    tables are (Add's configurable schema)."""
+    tables are (Add's configurable schema).
+
+    `entry_lanes` (Add's entry commit, see the module docstring): updates skip the
+    expected_version check and merge the header commutatively (`_merge_topic_header`); their
+    entries are written per type under savepoints (`_write_lanes`), new entries keep the ids
+    they carry, and a stored experience or decision is checked against its own row version
+    (`Entry.version`, the version it was read at). Creates keep their entries' ids too."""
     space_id = change_set.space_id
     with tuple_cursor(cursor) as cur:
         cur.execute(
@@ -399,14 +664,17 @@ def write_change_set(
         )
         domain_ids = dict(cur.fetchall())
         current_sources: dict[str, list] = {}
+        current_anchors: dict[str, list] = {}
         if change_set.updates:
-            # Lock in id order so concurrent change sets cannot deadlock on each other.
+            # Lock in id order so concurrent change sets cannot deadlock on each other; writers
+            # of one topic take turns here, which also serializes its decision lane.
             cur.execute(
-                f"""SELECT id, sources FROM {schema}.topics WHERE id = ANY(%s)
+                f"""SELECT id, sources, anchors FROM {schema}.topics WHERE id = ANY(%s)
                     AND space_id = %s ORDER BY id FOR NO KEY UPDATE""",
                 (sorted({u.topic_id for u in change_set.updates}), space_id),
             )
-            current_sources = dict(cur.fetchall())
+            for topic_id, sources, anchors in cur.fetchall():
+                current_sources[topic_id], current_anchors[topic_id] = sources, anchors
         if now is None:
             cur.execute("SELECT clock_timestamp()")
             now = cur.fetchone()[0]
@@ -418,16 +686,26 @@ def write_change_set(
 
         results = []
         for item in change_set.creates:
-            topic_id = _create_topic(cur, space_id, resolve(item.domain), item, now, schema)
+            topic_id = _create_topic(
+                cur, space_id, resolve(item.domain), item, now, schema, keep_ids=entry_lanes
+            )
             results.append(TopicChangeResult(topic_id=topic_id, operation="ADD"))
         for item in change_set.updates:
             if item.topic_id not in current_sources:
                 raise TopicNotFoundError(f"Topic not found in space {space_id}: {item.topic_id}")
             domain_id = None if item.domain is None else resolve(item.domain)
-            current_sources[item.topic_id] = _update_topic(
-                cur, space_id, domain_id, item, current_sources[item.topic_id], now, schema
-            )
+            if entry_lanes:
+                current = (current_sources[item.topic_id], current_anchors[item.topic_id])
+                current_sources[item.topic_id] = _merge_topic_header(
+                    cur, space_id, domain_id, item, current, now, schema
+                )
+            else:
+                current_sources[item.topic_id] = _update_topic(
+                    cur, space_id, domain_id, item, current_sources[item.topic_id], now, schema
+                )
             results.append(TopicChangeResult(topic_id=item.topic_id, operation="UPDATE"))
+        if entry_lanes:
+            _write_lanes(cur, space_id, list(change_set.updates), now, schema)
         refresh_topic_ranks(cur, [r.topic_id for r in results], schema)
     return results
 

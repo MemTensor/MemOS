@@ -286,9 +286,10 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
 
 
-def test_formation_reuses_a_committed_topic_and_keeps_the_conflict(store, project_db):
-    """A staged Episode a later carrier's Formation joins to a committed Topic: its decision
-    becomes a conflict of the Topic's decision (S3 attaches, S4 merges)."""
+def test_formation_reuses_a_committed_topic_and_revises_the_decision(store, project_db):
+    """A staged Episode a later carrier's Formation joins to a committed Topic: its later
+    statement revises the Topic's decision, the old one goes to history (S3 attaches, S4
+    merges); there are no conflict items."""
     original = "We set the connection pool size to 8."
     conflict = "I recommend the connection pool size be 16."
     hub = Mock()
@@ -343,12 +344,13 @@ def test_formation_reuses_a_committed_topic_and_keeps_the_conflict(store, projec
 
     (topic_after,) = store.read_topics("test")
     assert topic_after["id"] == topic_before["id"]
-    assert entry_version(topic_after) == entry_version(topic_before) + 1
+    # Entry lanes: committing the entries leaves the Topic version alone.
+    assert entry_version(topic_after) == entry_version(topic_before)
     (decision,) = topic_after["decisions"]
     assert decision["id"] == topic_before["decisions"][0]["id"]
-    assert decision["content"] == original
-    (alternative,) = decision["conflicts"]
-    assert alternative["content"] == conflict and alternative["user_ids"] == ["member"]
+    assert (decision["content"], decision["user_ids"]) == (conflict, ["member"])
+    assert [h["content"] for h in decision["history"]] == [original]
+    assert decision["conflicts"] == []
     moved = store.load_episode(old["id"])
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]

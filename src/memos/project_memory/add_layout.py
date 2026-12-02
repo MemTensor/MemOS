@@ -24,7 +24,9 @@ Field mapping (spec item.py): entry `time` <-> `chat_time`; a decision's `source
 of `extra.sources`; experience evidence `content` / `segment_id` <-> `quote` / `episode_id`; a
 retired experience (confidence below the floor) is stored ARCHIVED with its confidence clamped
 to the model's range. Keys the models do not declare stay in `extra` (JsonPart keeps them);
-Add's own entry counter (`version` in the dicts) is `extra.item_version`.
+Add's own entry counter (`version` in the dicts) is `extra.item_version`, while `row_version` is
+the row's `version` column as read: an entry-lane commit checks experience and decision rows
+against it.
 """
 
 from __future__ import annotations
@@ -153,6 +155,7 @@ def _decision_item(entry: Decision) -> dict:
         "sources": sources,
         "user_labels": labels,
         "version": version,
+        "row_version": entry.version,
         "history": [
             {
                 "id": card.id,
@@ -198,6 +201,7 @@ def _experience_item(entry: Experience) -> dict:
         "user_ids": list(entry.user_ids),
         "sources": [_experience_evidence(s) for s in extra.get("sources") or []],
         "version": version,
+        "row_version": entry.version,
     }
     if entry.status == EntryStatus.ARCHIVED:
         item["archived"] = True
@@ -211,6 +215,7 @@ def _timeline_item(entry: Timeline) -> dict:
         "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
+        "row_version": entry.version,
     }
 
 
@@ -362,6 +367,7 @@ _DECISION_KEYS = {
     "history",
     "conflicts",
     "version",
+    "row_version",
     "topic_id",
     "space_id",
     "rev",
@@ -397,11 +403,12 @@ _EXPERIENCE_KEYS = {
     "sources",
     "archived",
     "version",
+    "row_version",
     "content",
     "topic_id",
     "space_id",
 }
-_SIGNALS = {"test", "build", "review", "user", "none"}
+_SIGNALS = {"test", "build", "review", "user", "agent_note", "none"}
 _ACTIONS = {"add", "confirm", "update", "refute"}
 _CARD_TEXT = ("task_intent", "problem", "principle")
 _EVIDENCE_MAPPED = {"content", "segment_id", *_SOURCE_KEYS, "chat_time", "signal", "action"}
@@ -448,7 +455,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
     )
 
 
-_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "topic_id", "space_id"}
+_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "row_version", "topic_id", "space_id"}
 
 
 def _timeline_model(item: dict, fallback: datetime) -> Timeline:
@@ -488,6 +495,7 @@ def entry_model(
         model = _timeline_model(item, fallback)
     if not new:
         model.id = item.get("id")
+        model.version = int(item.get("row_version") or 1)
     model.embedding = _vector(vectors, item.get("id") or "")
     return model
 
@@ -566,11 +574,14 @@ def topic_update(
     *,
     vectors: dict[str, Any] | None = None,
     embedding: list[float] | str | None = None,
+    keep_new_ids: bool = False,
 ) -> TopicUpdate:
     """The change from the committed `base` snapshot to `proposed`, guarded by its version:
     entries whose id storage does not hold are new, entries that differ are replaced by id,
     ACTIVE entries no longer proposed are deleted; sources are appended (storage merges them);
-    header fields are sent only when they differ."""
+    header fields are sent only when they differ. Replaced entries carry the row version they
+    were read at; `keep_new_ids` keeps the ids Add gave new entries (entry lanes insert them
+    under those stable ids instead of generating new ones)."""
     fallback = _fallback_time(proposed)
     base_fallback = _fallback_time(base)
     upserts, keep = [], set()
@@ -579,7 +590,10 @@ def topic_update(
         for item in proposed.get(field) or []:
             current = stored.get(item.get("id"))
             if current is None:
-                upserts.append(entry_model(kind, item, fallback, vectors, new=True))
+                model = entry_model(kind, item, fallback, vectors, new=True)
+                if keep_new_ids:
+                    model.id = item.get("id") or None
+                upserts.append(model)
                 continue
             keep.add(item["id"])
             model = entry_model(kind, item, fallback, vectors)
