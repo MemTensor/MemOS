@@ -1,21 +1,64 @@
-"""S4 decisions and experiences: to be ported from the old runtime in a following commit."""
+"""S4 decisions and experiences: merge the Drafts of attached Episodes into their Topics.
+
+S3 attached the Episode (and any staged Episodes its Formation moved) to Topics and stored the
+plan in organize_result.attached_plan. S4 reloads the Topics' current entries
+(`refresh_attached_plan`), merges the Drafts with the decision / experience models
+(`prepare_merge`), embeds the projection (`index_changeset`) and commits it with
+`commit_changeset` in the stage transaction: the entries, the receipt (outcome committed with
+the Topic ids, or staged), and the receipts of the moved Episodes.
+
+A Topic changed by another commit between the read and the write is a VersionConflictError:
+the stage fails and the job is claimed again, which merges against the fresh Topic (the third
+failure marks it failed). A Topic deleted in the meantime ends the job failed at once.
+"""
 
 from __future__ import annotations
 
-from memos.project_dbs.item import AddJob, AddStage
+from typing import Any
+
+from memos.project_dbs.item import AddJob, AddOutcome, AddStage
+from memos.project_memory.add_attachment import refresh_attached_plan
+from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
+from memos.project_memory.add_index import index_changeset
+from memos.project_memory.add_merge import prepare_merge
 
 from .common import AddResult, AddStep
+from .topics import commit_key
 
 
 class EntryStep(AddStep):
     """Merge the decisions and experiences of the Episode into its topics.
 
-    run: read the topics (get_topics_detail) and similar entries (search_entries_by_*);
-    the target is DONE.
-    save: db.apply_changes(tx, change_set) with the entry writes.
+    work: refresh the attached Topics, merge and embed; the target is DONE.
+    write: commit_changeset with the entry writes and the receipts.
     """
 
     stage = AddStage.ORGANIZE_ENTRIES
 
     def work(self, job: AddJob) -> AddResult:
-        raise NotImplementedError
+        episode = self.store.load_episode(job.episode_id)
+        if episode is None:
+            raise EpisodeFenceError("The Episode no longer exists")
+        plan = episode["attached_plan"]
+        if not plan:
+            raise EpisodeFenceError("The Episode has no attached Topics")
+        # The overview is generated beside the entries, from the same attachment.
+        self.ctx.wake_metadata()
+        plan = refresh_attached_plan(self.store, plan)
+        changeset = index_changeset(
+            prepare_merge(self.ctx.hub, plan),
+            self.ctx.embedder,
+            self.ctx.dim,
+            model_id=self.ctx.embedding_model_id,
+        )
+        linked = list(changeset["linked_topic_ids"])
+        job.outcome = AddOutcome.COMMITTED if linked else AddOutcome.STAGED
+        job.topic_ids = linked
+        return AddResult(target=AddStage.DONE, data={"changeset": changeset})
+
+    def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
+        receipt = commit_changeset(
+            cur, job.episode_id, result.data["changeset"], key=commit_key(job)
+        )
+        job.outcome = AddOutcome(receipt["outcome"])
+        job.topic_ids = list(receipt["topic_ids"])
