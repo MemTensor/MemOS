@@ -68,7 +68,7 @@ def ranked_topics(
     *,
     limit: int = 20,
 ) -> tuple[list[tuple[float, dict]], bool]:
-    """Rank scoped Topic overviews using PostgreSQL text and vector indexes."""
+    """Rank the Space's Topic overviews using PostgreSQL text and vector indexes."""
     summary = str(episode.get("episode_summary") or "")
     terms = list(dict.fromkeys(re.findall(r"\w+", summary)))[:20]
     if not terms:
@@ -80,29 +80,26 @@ def ranked_topics(
             vector = _vectors(embedder, [summary], store.dim)[0]
         except Exception as exc:
             logger.warning("Project memory overview embedding unavailable (%s)", type(exc).__name__)
-    scope = (episode["space_id"], episode.get("domains") or [])
+    space = episode["space_id"]  # the whole Space: Add does not narrow by domain
     # The shared topics.search_tsv is generated with the schema's text search configuration.
     config = getattr(store, "text_search_config", "simple")
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
             """SELECT t.id FROM topics t
-                 JOIN domains d ON d.space_id = t.space_id AND d.id = t.domain_id
-               WHERE t.space_id = %s AND d.domain = ANY(%s::text[])
+               WHERE t.space_id = %s
                  AND t.search_tsv @@ websearch_to_tsquery(%s::regconfig, %s)
                ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.id
                LIMIT %s""",
-            (*scope, config, query, config, query, limit),
+            (space, config, query, config, query, limit),
         )
         lexical = cursor.fetchall()
         semantic = []
         if vector is not None:
             cursor.execute(
                 """SELECT t.id FROM topics t
-                     JOIN domains d ON d.space_id = t.space_id AND d.id = t.domain_id
-                   WHERE t.space_id = %s AND d.domain = ANY(%s::text[])
-                     AND t.embedding IS NOT NULL
+                   WHERE t.space_id = %s AND t.embedding IS NOT NULL
                    ORDER BY t.embedding <=> %s::vector, t.id LIMIT %s""",
-                (*scope, vector, limit),
+                (space, vector, limit),
             )
             semantic = cursor.fetchall()
     scores: Counter[str] = Counter()

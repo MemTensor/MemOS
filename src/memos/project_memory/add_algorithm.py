@@ -16,7 +16,6 @@ from .types import stable_uuid, time_key
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from datetime import datetime
 
     from .judge import ModelHub
@@ -111,12 +110,12 @@ _FORMATION = (
     + """links 的 signals：same_conversation 只说明发生在同一会话，不是同一工作的证据；
 shared_anchor（共同操作的资源）和 similar_summary（摘要共有的具体词）才是正面线索；
 shared_mention 只是都提到同一路径或符号，不能单独作为同一工作的依据。
-以轨迹摘要、资源证据和连边为主。一致领域必须来自各 Episode 候选领域的交集。
+以轨迹摘要、资源证据和连边为主。
 每个 cluster 写出组内共同的交付对象 deliverable（功能、接口、配置项、规则或产出物，保留原文标识符）；
 组内 Episode 没有共同资源时，deliverable 是判定它们属于同一工作的唯一依据，必须来自它们的摘要或证据。
 name 和 deliverable 只写对象（功能、产出物、配置项，保留原文标识符），不写结论、取值或立场。
 反例：「月报金额从journal正文提取」「ledger 导出拷贝暂缓」；正例：「ledger 月报」「ledger 月报导出」。
-输出 JSON {\"clusters\":[{\"episode_ids\":[...],\"domain\":... ,\"name\":... ,\"deliverable\":... ,
+输出 JSON {\"clusters\":[{\"episode_ids\":[...],\"name\":... ,\"deliverable\":... ,
 \"independently_deliverable\": true,\"affects_existing_decisions\":false}]}。
 name 是 20 字以内、点明这项工作的名词短语，不含日期或进展，不得用“规则确认”“相关事项”
 这类概括整个领域的名字。Episode ID 只能出现一次。
@@ -180,14 +179,9 @@ def recall_candidates(
     limit: int = 20,
     degraded: bool | None = None,
 ) -> list[dict]:
-    """Fuse indexed and scoped local signals using weighted reciprocal ranks."""
-    domains = set(episode.get("domains") or [])
-    by_id = {
-        topic["id"]: topic
-        for topic in topics
-        if topic["space_id"] == episode["space_id"]
-        and (not domains or topic.get("domain") in domains or topic.get("domain_id") in domains)
-    }
+    """Fuse indexed and scoped local signals using weighted reciprocal ranks over the Space's
+    Topics (Add does not narrow by domain)."""
+    by_id = {topic["id"]: topic for topic in topics if topic["space_id"] == episode["space_id"]}
     words = _terms(str(episode.get("episode_summary") or ""))
     anchor_frequency = Counter(
         key for topic in by_id.values() for key in topic.get("anchor_keys") or []
@@ -305,7 +299,6 @@ def _evidence(episode: dict) -> list[dict]:
 def _candidate_view(candidate: dict, *, quotes: bool = False) -> dict:
     view = {
         "id": candidate["id"],
-        "domain": candidate.get("domain"),
         "title": candidate.get("topic_name"),
         "summary": candidate.get("topic_summary"),
         "description": candidate.get("topic_description"),
@@ -323,7 +316,6 @@ def _candidate_view(candidate: dict, *, quotes: bool = False) -> dict:
 def _assignment_input(episode: dict, candidates: list[dict]) -> dict:
     return {
         "episode_summary": episode.get("episode_summary") or "",
-        "domains": episode.get("domains") or [],
         "anchors": [
             {
                 "key": anchor.get("anchor_id") or anchor.get("path"),
@@ -351,9 +343,9 @@ def _choose_topic(
     return _assignment_choice(output, candidates, episode)
 
 
-# A group that cannot be its own Topic may still be progress of a Topic a member recalled. A
-# different Domain or an unusable name is a different matter: those are not retried.
-_NOT_ATTACHABLE = frozenset({"empty", "domain_mismatch", "invalid_name", "name_collision"})
+# A group that cannot be its own Topic may still be progress of a Topic a member recalled. An
+# unusable name is a different matter: those are not retried.
+_NOT_ATTACHABLE = frozenset({"empty", "invalid_name", "name_collision"})
 
 
 def _attach_rejected(
@@ -466,7 +458,6 @@ def _episode_input(episode: dict) -> dict:
             "drafts",
             "anchors",
             "anchor_keys",
-            "domains",
             "opened_at",
             "last_turn_at",
             "first_chat_time",
@@ -493,8 +484,6 @@ def _formation_links(episodes: list[dict]) -> list[dict]:
     links: list[dict] = []
     for index, left in enumerate(episodes):
         for offset, right in enumerate(episodes[index + 1 :], start=index + 1):
-            if not set(left.get("domains") or []).intersection(right.get("domains") or []):
-                continue
             signals = []
             if left.get("conversation_id") and left["conversation_id"] == right.get(
                 "conversation_id"
@@ -585,7 +574,6 @@ def _formation_topics(
                     "id": ep["id"],
                     "summary": ep.get("episode_summary"),
                     "evidence": _evidence(ep),
-                    "domains": ep["domains"],
                     "work_evidence_sufficient": _has_evidence([ep]),
                 }
                 for ep in episodes
@@ -609,7 +597,7 @@ def _formation_topics(
         if _STRONG_LINKS.intersection(link["signals"])
     }
     used: set[str] = set()
-    topics: dict[tuple[str, str], tuple[dict, list[dict]]] = {}
+    topics: dict[str, tuple[dict, list[dict]]] = {}
     attached: dict[str, tuple[dict, list[dict]]] = {}
     for cluster in clusters:
         if not isinstance(cluster, dict) or not isinstance(cluster.get("episode_ids"), list):
@@ -628,18 +616,19 @@ def _formation_topics(
         if (tid := cluster.get("topic_id")) is not None:
             attached.setdefault(tid, (recalled[ids[0]][tid], []))[1].extend(batch)
             continue
-        domain, name = cluster["domain"], cluster["name"].strip()
-        key = (domain, name.casefold())
+        name = cluster["name"].strip()
+        key = name.casefold()
         if key in topics:
             # Naming collisions do not establish semantic equivalence between groups.
             rejected.append({"episode_ids": list(ids), "reason": "name_collision"})
             continue
+        # A new Topic is filed under the Space's default domain when it is attached.
         topic = {
             "id": stable_uuid(
                 f"formation:{space.get('id')}:{space.get('formation_version')}:{key}:{ids[0]}"
             ),
             "space_id": batch[0]["space_id"],
-            "domain": domain,
+            "domain": None,
             "topic_name": name,
             "topic_summary": "",
             "topic_description": "",
@@ -703,9 +692,7 @@ def _formation_rejection(
     )
     if unlinked and not _witnessed_deliverable(cluster.get("deliverable"), batch):
         return "unlinked_episode"
-    domain, name = cluster.get("domain"), cluster.get("name")
-    if not isinstance(domain, str) or any(domain not in ep["domains"] for ep in batch):
-        return "domain_mismatch"
+    name = cluster.get("name")
     if (
         not isinstance(name, str)
         or not (0 < count_units(name.strip()) <= LIMITS.topic_name)
@@ -732,7 +719,6 @@ def organize_episode(
     formation_count: int = 10,
     formation_interval: int = 7200,
     all_topics: list[dict] | None = None,
-    load_formation_topics: Callable[[list[str]], list[dict]] | None = None,
 ) -> dict:
     """Prepare assignments and Default Topic changes from committed snapshots only."""
     plan = {
@@ -748,12 +734,7 @@ def organize_episode(
         _assign(plan, choice, [_episode_input(episode)])
         return jsonable(plan)
 
-    domains = episode.get("domains") or []
-    plan["staging"] = {
-        "episode_id": episode["id"],
-        "domain": domains[0] if len(domains) == 1 else None,
-        "reason": "NO_CONFIRMED_TOPIC",
-    }
+    plan["staging"] = {"episode_id": episode["id"], "reason": "NO_CONFIRMED_TOPIC"}
     count = int(space.get("staged_since_last_formation") or 0)
     staged = [
         ep for ep in staged if ep["space_id"] == episode["space_id"] and ep["id"] != episode["id"]
@@ -766,13 +747,6 @@ def organize_episode(
         return jsonable(plan)
 
     topics = candidates if all_topics is None else all_topics
-    missing_domains = {domain for ep in staged for domain in ep["domains"]} - set(domains)
-    if missing_domains and load_formation_topics is not None:
-        try:
-            topics = [*topics, *load_formation_topics(sorted(missing_domains))]
-        except ModelError:
-            plan["warnings"].append("FORMATION_MODEL_UNAVAILABLE")
-            return jsonable(plan)
     _form(
         hub,
         plan,
