@@ -16,6 +16,7 @@ from memos.plugins.result_kinds import register_result_kind
 
 from . import config as pm_config
 from .add_acceptance import AddRequestError
+from .add_attachments import markdown_file_parser, vision_image_parser
 from .add_queue import QueueSettings
 from .add_runtime import EpisodeAddRuntime
 from .add_store import PostgresAddStore
@@ -136,6 +137,8 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 or os.getenv("MOS_EMBEDDER_MODEL"),
                 legacy_status=view.legacy_task_status if archive else None,
                 queue_settings=queue_settings,
+                image_parser=vision_image_parser(self._vision_llm(llm)),
+                file_parser=markdown_file_parser(),
             )
             service = ProjectMemoryService(view, project_db)
             # Last: the queue's workers, the timer and the metadata worker, unless
@@ -148,6 +151,24 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 self._runtime.stop()
                 self._runtime = None
             raise
+
+    def _vision_llm(self, fallback: Any) -> Any:
+        """The vision model for image attachments, as main's reader picks it: the reader's
+        image_parser_llm (IMAGE_PARSER_MODEL, else its general model), else the project LLM."""
+        shared = self.context.get("shared") or {}
+        if shared.get("project_vision_llm") is not None:
+            return shared["project_vision_llm"]
+        reader = (self.context.get("configs") or {}).get("mem_reader_config")
+        image_config = getattr(getattr(reader, "config", None), "image_parser_llm", None)
+        if image_config is None:
+            return fallback
+        try:
+            from memos.llms.factory import LLMFactory
+
+            return LLMFactory.from_config(image_config)
+        except Exception as exc:
+            logger.warning("Project image parsing uses the project LLM (%s)", type(exc).__name__)
+            return fallback
 
     def _accept(self, request: Any) -> dict[str, Any]:
         from memos.api.handlers.project_view import ProjectHTTPError
