@@ -205,7 +205,14 @@ def _prepare_decision(
         )
         memory.id = stable_uuid(f"decision:{topic_id}:{item['draft_id']}")
         source = {**memory.source.to_json(), "episode_id": episode["id"]}
-        snapshot["decisions"].append({"id": memory.id, **memory.to_project(), "sources": [source]})
+        snapshot["decisions"].append(
+            {
+                "id": memory.id,
+                **memory.to_project(),
+                "sources": [source],
+                "citations": list(item.get("citations") or []),
+            }
+        )
         return
     if plan.action == decision.OP_SKIP:
         return  # an older statement arriving late never overrides the newer conclusion
@@ -213,11 +220,14 @@ def _prepare_decision(
     stored = snapshot["decisions"][index]
     memory = decision.apply(target, plan, draft, conversation)
     statement = draft_source(draft, episode)
+    cited = list(item.get("citations") or [])
     if plan.action == decision.OP_REAFFIRM:
         sources = _with_source(stored.get("sources") or [], statement)
+        citations = list(dict.fromkeys([*(stored.get("citations") or []), *cited]))
     else:
-        # The revised conclusion's sources start over; the old ones went to history with it.
-        sources = [statement]
+        # The revised conclusion's sources and citations start over; the old conclusion went
+        # to history with its sources.
+        sources, citations = [statement], cited
         if timeline:
             record = {
                 "id": stable_uuid(f"timeline:{topic_id}:{item['draft_id']}:rewrite"),
@@ -233,6 +243,7 @@ def _prepare_decision(
         "id": memory.id,
         **memory.to_project(),
         "sources": sources,
+        "citations": citations,
     }
 
 
@@ -387,12 +398,18 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
         scratch, legacy, card, action, target, merged, reply.get("reason") or guard_reason
     )
     rows = {row["id"]: row for row in snapshot["experiences"]}
+    # The new card, or the card this draft confirmed, updated or refuted, gains its citations.
+    cited_ids = {card.id} if action in (EXP_ADD, "add_opposed") else {getattr(target, "id", "")}
     for key, updated in scratch.cards.items():
         if key in scratch.modified:
             result = scratch.export(updated)
-            legacy_ids = (rows.get(key) or {}).get("legacy_topic_ids")
+            prior = rows.get(key) or {}
+            legacy_ids = prior.get("legacy_topic_ids")
             if legacy_ids:
                 result["legacy_topic_ids"] = legacy_ids
+            cited = draft.get("citations") or [] if key in cited_ids else []
+            if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
+                result["citations"] = citations
             rows[key] = result
     snapshot["experiences"] = list(rows.values())
 
