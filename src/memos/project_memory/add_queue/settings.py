@@ -14,7 +14,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class QueueSettings:
-    worker: bool = False  # PROJECT_MEMORY_ADD_WORKER: run the stage workers in this process
+    # PROJECT_MEMORY_ADD_WORKER: run the stage workers (and Add's timer) in this process; the
+    # queue is the only Add pipeline, so it is on unless a process is meant to accept only.
+    worker: bool = True
     s1_threads: int = 2  # PROJECT_MEMORY_ADD_S1_THREADS, and so on for S2-S4
     s2_threads: int = 2
     s3_threads: int = 2
