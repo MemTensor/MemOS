@@ -11,14 +11,13 @@ from memos.project_dbs.exceptions import (
     QueryAbortedError,
     SpaceNotFoundError,
 )
-from memos.project_dbs.item import TimeRange, TopicFilter
+from memos.project_dbs.item import Decision, Experience, TimeRange, TopicFilter
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.index import Vector
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.views import (
     ENTRY_FIELDS,
-    PROJECT_ITEM_TYPES,
     budget,
     entry_view,
     parse_topic_filters,
@@ -65,6 +64,7 @@ class Hit:
     score: float
     current_session: bool = False
     bucket: dict | None = None
+    entries: tuple["Hit", ...] = ()
 
     @property
     def key(self) -> tuple:
@@ -196,19 +196,56 @@ def _component(header, item):
     }
 
 
-def _topic_component(header):
-    return _component(
-        header,
-        {
-            "id": header["id"],
-            "content": header["topic_summary"],
-            "time": header["update_time"],
-            "topic_description": header["topic_description"],
-            "user_ids": sorted(
-                {user for source in header.get("sources", []) for user in source["user_id"]}
-            ),
-        },
-    )
+def _search_source(conversation_id: str | None, message_id: str | None = None) -> dict:
+    source = {"conversation_id": conversation_id}
+    if message_id:
+        source["message_id"] = message_id
+    return source
+
+
+def _search_statement(card) -> dict:
+    return {
+        "content": card.content,
+        "create_time": card.create_time.isoformat(),
+        "user_ids": card.user_ids,
+    }
+
+
+def _search_entry(entry, topic, score: float) -> dict:
+    data = {
+        **_search_statement(entry),
+        "id": entry.id,
+        "topic_id": topic.id,
+        "space_id": topic.space_id,
+        "domain": topic.domain,
+        "relativity": score,
+    }
+    extra = entry.extra
+    if isinstance(entry, Decision):
+        if entry.history:
+            data["history"] = [
+                {**_search_statement(card), "reason": card.reason or None} for card in entry.history
+            ]
+        if entry.conflicts:
+            data["conflicts"] = [_search_statement(card) for card in entry.conflicts]
+    elif isinstance(entry, Experience):
+        # Keep the same lifecycle calculation as the detail view.
+        view = entry_view("experience", entry_item(entry), False)
+        data.update(
+            task_intent=extra.card.task_intent,
+            exp_status=extra.exp_status,
+            confidence=extra.confidence,
+            lifecycle=view["lifecycle"],
+        )
+    else:
+        data["sources"] = [
+            _search_source(extra.conversation_id, message_id) for message_id in extra.message_ids
+        ] or ([_search_source(extra.conversation_id)] if extra.conversation_id else [])
+        return data
+    data["sources"] = [
+        _search_source(source.conversation_id, source.message_id) for source in extra.sources
+    ]
+    return data
 
 
 def _topic_preview(snap, space, order):
@@ -269,8 +306,6 @@ class RetrievalStore:
         session: str | None,
         limit: int,
         threshold: float = 0.45,
-        result_format: str = "topic",
-        item_types: frozenset[str] = PROJECT_ITEM_TYPES,
     ) -> tuple[list[Hit], bool]:
         params = {
             "spaces": list(scope.spaces or ()),
@@ -282,84 +317,67 @@ class RetrievalStore:
             "vector": vector.values if vector else None,
         }
         with self.db.transaction(budget(240)) as cur:
-            return self._topics(cur, params, session, threshold, result_format, item_types)
+            return self._topics(cur, params, session, threshold)
 
-    def _snapshots(self, cur, ids, roots, entries, threshold):
-        """The snapshots of the chosen topics with their matched entries (the best six per
-        topic over the threshold); topics hit only through entries read their header."""
-        topics = {tid: roots[tid][2]["topic"] for tid in ids if tid in roots}
-        missing = [tid for tid in ids if tid not in topics]
-        topics.update({t.id: t for t in self.db.get_topics_detail(cur, missing, False)})
-        snapshots = {}
-        for tid in ids:
-            matched = {
-                r["id"]: r["entry"] for score, _, r in entries[tid][:6] if score >= threshold
-            }
-            chosen = sorted(matched.values(), key=lambda entry: (entry.chat_time, entry.id))
-            snapshots[tid] = _snapshot(topics[tid], chosen)
-        return snapshots
-
-    def _topics(self, cur, params, session, threshold, result_format, item_types):
+    def _topics(self, cur, params, session, threshold):
         text, vec, partial = _search_rows(self.db, cur, "topic", params)
         roots = {r["id"]: (score, rank, r) for score, rank, r in _rank_topics(text, vec, session)}
         entries = defaultdict(list)
-        if entry_types := item_types - {"topic"}:
-            text, vec, missing = _search_rows(
-                self.db, cur, "entry", {**params, "entry_types": sorted(entry_types)}
-            )
-            partial |= missing
-            for score, rank, row in _rank_topics(text, vec, session):
-                entries[row["topic_id"]].append((score, rank, row))
-        candidates = set(entries) | (roots.keys() if "topic" in item_types else set())
+        text, vec, missing = _search_rows(
+            self.db, cur, "entry", {**params, "entry_types": sorted(ENTRY_FIELDS)}
+        )
+        partial |= missing
+        for score, rank, row in _rank_topics(text, vec, session):
+            entries[row["topic_id"]].append((score, rank, row))
 
         def priority(tid):
-            root = roots.get(tid, (0, 0, None)) if "topic" in item_types else (0, 0, None)
+            root = roots.get(tid, (0, 0, None))
             score, rank, _ = max([root, *entries[tid]], key=lambda hit: hit[:2])
             return -score, -rank, tid
 
+        candidates = set(entries) | roots.keys()
         ids = [tid for tid in sorted(candidates, key=priority) if -priority(tid)[0] >= threshold][
             : params["k"]
         ]
-        snapshots = self._snapshots(cur, ids, roots, entries, threshold)
+        topics = {tid: roots[tid][2]["topic"] for tid in ids if tid in roots}
+        topics.update(
+            {
+                t.id: t
+                for t in self.db.get_topics_detail(
+                    cur, [tid for tid in ids if tid not in topics], False
+                )
+            }
+        )
         hits = []
         for tid in ids:
-            snap = snapshots[tid]
-            root_score, root_rank, root = roots.get(tid, (0, 0, None))
-            sid = (root or entries[tid][0][2])["space_id"]
-            header = {**_header(snap), "space_id": sid}
-            current = bool(root and root["current"])
-            items = {item["id"]: (kind, item) for kind, item in _items(snap)}
-            ranked = [
-                (score, rank, *items[r["id"]])
-                for score, rank, r in entries[tid]
-                if r["id"] in items
-            ]
-            if result_format == "topic":
-                score, rank, _ = priority(tid)
-                data = topic_detail(
-                    header, sid, [(kind, item) for _, _, kind, item in ranked], False
-                )
-                hits.append(
-                    Hit("topic_detail_list", {**data, "relativity": -score}, -rank, current)
-                )
-                continue
-            if "topic" in item_types and root is not None and root_score >= threshold:
-                hits.append(
-                    Hit(
-                        "project_item_list",
-                        {
-                            **_topic_component(header),
-                            "relativity": root_score,
-                        },
-                        root_rank,
-                        current,
-                    )
-                )
-            for score, rank, kind, item in ranked:
-                data = _component(header, entry_view(kind, item, False))
-                hits.append(Hit("project_item_list", {**data, "relativity": score}, rank, current))
-        hits.sort(key=lambda h: (-h.data["relativity"], -h.score, not h.current_session, h.key))
-        return hits[: params["k"]], partial
+            topic = topics[tid]
+            score, rank, _ = priority(tid)
+            data = {
+                "id": tid,
+                "space_id": topic.space_id,
+                "domain": topic.domain,
+                "topic_name": topic.topic_name,
+                "topic_description": topic.topic_description,
+                "content": topic.topic_summary,
+                "create_time": topic.create_time.isoformat(),
+                "user_ids": sorted({user for source in topic.sources for user in source.user_id}),
+                "relativity": -score,
+                "sources": [_search_source(source.conversation_id) for source in topic.sources],
+            }
+            related = tuple(
+                Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
+                for strength, entry_rank, row in entries[tid][:6]
+                if strength >= threshold
+            )
+            current = tid in roots and roots[tid][2]["current"]
+            hits.append(Hit("topics", data, -rank, current, entries=related))
+        return hits, partial
+
+    def search_messages(
+        self, scope: Scope, vector: Vector, limit: int, threshold: float
+    ) -> list[dict]:
+        with self._evidence_cursor() as cur:
+            return evidence_reads.search_messages(cur, scope.params(), vector, limit, threshold)
 
     def search_windows(self, scope: Scope, vector: Vector, limit: int) -> list[dict] | None:
         with self._evidence_cursor() as cur:
@@ -448,7 +466,7 @@ class RetrievalStore:
         kind, item = result
         return {**_component(header, entry_view(kind, item, True)), "kind": kind}
 
-    def list_topics(self, scope: Scope, page: int, size: int | None, filters: dict) -> dict:
+    def list_topics(self, scope: Scope, page: int, size: int, filters: dict) -> dict:
         scope = self.validate(scope)
         # related_id is still validated but does not filter for now.
         _, bounds = parse_topic_filters(filters)
@@ -463,7 +481,6 @@ class RetrievalStore:
         (space,) = scope.spaces
         listed = self.db.list_topics(space, groups, page, size, preview_size=5)
         return {
-            "space_id": space,
             "total": listed.total,
             "topic_detail_list": [
                 _topic_preview(

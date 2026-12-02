@@ -1866,8 +1866,7 @@ def _list_requests() -> list[Req]:
     reqs = [
         _list("list.space.default", space_id="space-alpha"),
         _list("list.space.page2_size2", space_id="space-alpha", page=2, size=2),
-        _list("list.space.page_size", space_id="space-alpha", page_size=3),
-        _list("list.space.size_equals_page_size", space_id="space-alpha", size=2, page_size=2),
+        _list("list.space.err.page_size", space_id="space-alpha", page_size=3),
         _list("list.space.page_beyond_end", space_id="space-alpha", page=9, size=2),
         _list("list.space.ops", space_id="space-ops"),
         _list("list.space.empty", space_id="space-empty"),
@@ -1927,9 +1926,6 @@ def _list_requests() -> list[Req]:
         _list("list.space.err.out_of_gateway_scope", space_id="space-beta"),
         _list("list.space.err.missing_space_no_gateway", auth="none", space_id="space-missing"),
         _list("list.space.err.mem_cube_id_conflict", space_id="space-alpha", mem_cube_id="cube-1"),
-        _list(
-            "list.space.err.size_page_size_conflict", space_id="space-alpha", size=2, page_size=3
-        ),
         _list("list.space.err.size_over_limit", space_id="space-alpha", size=51),
         _list("list.space.err.page_zero", space_id="space-alpha", page=0),
         _list("list.space.err.blank_space_id", space_id=" "),
@@ -2176,85 +2172,33 @@ def _search_requests() -> list[Req]:
         _search("search.project.err.views_as_string", views=None, include_memory_view="project"),
         _search("search.project.duplicate_views", views=("project", "project")),
         _search("search.limit.three", memory_limit_number=3),
-        # result formats and item types (upstream #2669)
-        _search("search.format.item", project_result_format="item"),
-        _search("search.format.item_cache", "cache", project_result_format="item"),
-        _search(
-            "search.format.item_vector", "how to rollback a deploy", project_result_format="item"
-        ),
-        _search(
-            "search.format.item_decisions",
-            project_result_format="item",
-            project_item_types=["decision"],
-        ),  # fmt: skip
-        _search(
-            "search.format.item_topics_only",
-            project_result_format="item",
-            project_item_types=["topic"],
-        ),  # fmt: skip
-        _search("search.format.item_low_threshold", project_result_format="item", relativity=0),
-        _search("search.format.topic_entries_only", project_item_types=["decision", "timeline"]),
-        _search("search.format.topic_experiences", "cache", project_item_types=["experience"]),
-        _search(
-            "search.format.topic_two_spaces",
-            "release",
-            spaces=["space-alpha", "space-ops"],
-            project_item_types=["timeline"],
-        ),  # fmt: skip
-        _search("search.format.err.bad_format", project_result_format="list"),
-        _search("search.format.err.bad_type", project_item_types=["episode"]),
-        _search("search.format.err.empty_types", project_item_types=[]),
-        _search("search.domains.single", domains="运维"),
-        _search("search.domains.list", domains=["开发", "运维"]),
-        _search("search.domains.unused_domain", domains="设计"),
-        _search("search.domains.err.unregistered", domains="财务"),
-        _search(
-            "search.domains.err.unregistered_in_one_space",
-            spaces=["space-alpha", "space-ops"],
-            domains="开发",
-        ),
-        _search("search.domains.err.blank", domains=" "),
-        _search("search.domains.err.empty_list", domains=[]),
-        _search("search.domains.err.explicit_null", domains=None),
-        _search("search.limit.zero_defaults", memory_limit_number=0),
+        _search("search.project.all_categories", relativity=0),
+        _search("search.limit.err.zero", memory_limit_number=0),
         _search("search.limit.one", memory_limit_number=1),
         _search("search.limit.two", memory_limit_number=2),
-        _search("search.limit.negative", memory_limit_number=-5),
-        _search("search.limit.25", memory_limit_number=25),
-        _search("search.limit.26_capped", memory_limit_number=26),
+        _search("search.limit.err.negative", memory_limit_number=-5),
+        _search("search.limit.30", memory_limit_number=30),
+        _search("search.limit.err.31", memory_limit_number=31),
         _search("search.relativity.zero", relativity=0),
         _search("search.relativity.0_9", relativity=0.9),
         _search("search.relativity.1", relativity=1),
         _search("search.relativity.err.negative", relativity=-0.1),
-        _search("search.conversation.boost_build", conversation_id="conv-build"),
-        _search("search.conversation.boost_cache", conversation_id="conv-cache"),
+        _search("search.conversation.boost_build", session_id="conv-build"),
+        _search("search.conversation.boost_cache", session_id="conv-cache"),
         _search("search.conversation.cache_query_no_conversation", "cache", memory_limit_number=4),
         _search(
             "search.conversation.cache_query_boost_cache",
             "cache",
-            conversation_id="conv-cache",
+            session_id="conv-cache",
             memory_limit_number=4,
         ),
         _search(
             "search.conversation.cache_query_boost_build",
             "cache",
-            conversation_id="conv-build",
+            session_id="conv-build",
             memory_limit_number=4,
         ),
-        _search(
-            "search.conversation.vector_only_boost_cache", "shipping", conversation_id="conv-cache"
-        ),
-        _search("search.conversation.session_id_alias", session_id="conv-cache"),
-        _search(
-            "search.conversation.same_session_and_conversation",
-            conversation_id="conv-cache",
-            session_id="conv-cache",
-        ),
-        _search(
-            "search.conversation.err.conflicting_session",
-            conversation_id="conv-build",
-            session_id="conv-cache",
-        ),
+        _search("search.conversation.vector_only_boost_cache", "shipping", session_id="conv-cache"),
         _search("search.spaces.multiple", spaces=["space-alpha", "space-ops"]),
         _search("search.spaces.duplicates", spaces=["space-alpha", "space-alpha"]),
         _search("search.spaces.ops_after_clear", "oncall", spaces="space-ops"),
@@ -2330,10 +2274,7 @@ def _destructive_requests() -> list[Req]:
             {"space_id": "space-ops"},
         ),
         _list("destructive.domains.rename_list_topics", space_id="space-ops"),
-        _search("destructive.domains.rename_search_new_name", spaces="space-ops", domains="平台"),
-        _search(
-            "destructive.domains.rename_search_old_name", spaces="space-ops", domains="基础设施"
-        ),
+        _search("destructive.domains.rename_search", spaces="space-ops"),
         # delete_memory by topic IDs
         _post(
             "delete.topics.known_and_unknown",
