@@ -39,7 +39,7 @@ def add_messages(pg_db, project, conversation, seqs, *, role="user"):
         for seq in seqs:
             cur.execute(
                 """INSERT INTO project_memory.messages (project_id, conversation_key, message_id,
-                       msg_seq, role, content, chat_time, accept_time, task_id, content_sha256)
+                       message_seq, role, content, chat_time, accept_time, task_id, content_sha256)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, now(), 't', 'h')""",
                 (project, conversation, f"m{seq}", seq, role, f"text {seq}",
                  T0 + timedelta(minutes=seq)),
@@ -76,7 +76,7 @@ def test_episode_messages_are_its_range_in_order(pg_db, space):
             "UPDATE project_memory.episodes SET message_seq_end = 4 WHERE id = %s", (episode,)
         )
     messages = pg_db.list_episode_messages(episode)
-    assert [(m.msg_seq, m.project_id) for m in messages] == [(2, project), (3, project),
+    assert [(m.message_seq, m.project_id) for m in messages] == [(2, project), (3, project),
                                                              (4, project)]  # fmt: skip
     assert pg_db.list_episode_messages("ep_missing") == []
     with pg_db._tx() as cur:
@@ -99,16 +99,17 @@ def test_update_episode_writes_and_clears_the_summary(pg_db, space):
 def test_upsert_turns_replaces_only_with_a_covering_turn(pg_db, space):
     project, _ = space
     vec = [1.0] + [0.0] * (DIM - 1)
+    add_messages(pg_db, project, "c", [1])  # a Turn's id is its first message (foreign key)
 
     def turn(msg_ids, content):
-        return Turn(project_id=project, conversation_key="c", turn_id="u1", message_ids=msg_ids,
+        return Turn(project_id=project, conversation_key="c", turn_id="m1", message_ids=msg_ids,
                     content=content, embedding=vec)  # fmt: skip
 
     def stored():
         with pg_db._tx() as cur:
             cur.execute(
                 """SELECT message_ids, content, embedding IS NOT NULL FROM project_memory.turns
-                   WHERE project_id = %s AND turn_id = 'u1'""",
+                   WHERE project_id = %s AND turn_id = 'm1'""",
                 (project,),
             )
             return cur.fetchone()
@@ -191,7 +192,7 @@ def test_split_episode_writes_the_segments_and_relinks_the_successor(pg_db, chai
         (n1, 2, episode.id, ["t2"], "u2"),
         (n2, 2, n1, ["t3"], "u3"),
     ]
-    assert [m.msg_seq for m in pg_db.list_episode_messages(n2)] == [5, 6]
+    assert [m.message_seq for m in pg_db.list_episode_messages(n2)] == [5, 6]
 
 
 def test_a_lost_lease_rolls_the_split_back(pg_db, chain):
@@ -226,7 +227,8 @@ def test_stage_writes_roll_back_with_the_advance(pg_db, chain):
 def test_upsert_turns_batches_and_rejects_bad_input(pg_db, space):
     project, _ = space
     vec = [1.0] + [0.0] * (DIM - 1)
-    turns = [Turn(project_id=project, conversation_key="c", turn_id=f"u{i}", message_ids=[f"m{i}"],
+    add_messages(pg_db, project, "c", range(150))
+    turns = [Turn(project_id=project, conversation_key="c", turn_id=f"m{i}", message_ids=[f"m{i}"],
                   content=f"t{i}", embedding=vec) for i in range(150)]  # fmt: skip
     pg_db.upsert_turns(None, turns)  # more than one execute_values page
     with pg_db._tx() as cur:
@@ -236,7 +238,7 @@ def test_upsert_turns_batches_and_rejects_bad_input(pg_db, space):
     with pg_db._tx() as cur:
         cur.execute(
             """SELECT embedding IS NULL FROM project_memory.turns
-               WHERE project_id = %s AND turn_id = 'u0'""",
+               WHERE project_id = %s AND turn_id = 'm0'""",
             (project,),
         )
         assert cur.fetchone()[0] is True  # documented: None clears the vector
