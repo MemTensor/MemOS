@@ -156,14 +156,15 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为")
     assert hit.data["id"] == topic_id and hit.data["domain"] == "开发"
     assert "rank_time" not in hit.data  # no ranking key any more
-    assert [row["content"] for row in hit.data["timeline"]] == ["连接池大小改为 16"]
+    (timeline,) = hit.entries
+    assert timeline.group == "timelines" and timeline.data["content"] == "连接池大小改为 16"
     vector = Vector(model="fixture", values=[0.1, 0.2, 0.3])
     assert _recall(retrieval, tenant, space, "完全不相关的词", vector)
 
     (current,) = store.read_topics(space)
     _commit(store, space, "e2", "连接池超时改为 30 秒", {**current, "domain": "开发"})
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为 连接池超时改为")
-    assert len(hit.data["timeline"]) == 2
+    assert len(hit.entries) == 2
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT version FROM topics WHERE id = %s", (topic_id,))
         assert cursor.fetchone()["version"] == 2

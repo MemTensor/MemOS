@@ -375,8 +375,7 @@ class APISearchRequest(BaseRequest, ProjectSearchFields):
     )
     user_id: str = Field(..., description="User ID")
 
-    # Project fields (include_memory_view, space_ids, domains, conversation_id,
-    # memory_limit_number) come from ProjectSearchFields.
+    # Project fields are supplied by ProjectSearchFields.
 
     # ==== Cube scoping ====
     readable_cube_ids: list[str] | None = Field(
@@ -946,14 +945,15 @@ class AddStatusRequest(BaseRequest):
 
 
 class ProjectListRequest(BaseRequest):
+    model_config = {"extra": "forbid"}
+
     space_id: str
     # Recognize conflicting scopes for the existing INVALID_PARAM response.
     mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
-    size: int | None = Field(None, ge=1)
-    page_size: int | None = Field(None, ge=1)
+    size: int = Field(10, ge=1, le=50)
     filter: dict[str, Any] | None = None
 
 
@@ -967,6 +967,7 @@ class ProjectEntryListRequest(BaseRequest):
     agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
     size: int = Field(10, ge=1, le=50)
+    filter: dict[str, Any] | None = None
 
 
 class ProjectMessagesRequest(BaseRequest):
@@ -1102,17 +1103,38 @@ class GetCreateKnowledgebaseData(BaseModel):
     id: str = Field(..., description="Knowledgebase id")
 
 
-class ProjectHit(BaseModel):
-    """A ranked result in one authorized project space."""
+class ProjectSearchSource(BaseModel):
+    episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    conversation_id: str | None
+    message_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
+
+class ProjectRankedHit(BaseModel):
+    content: str
+    relativity: float = Field(ge=0, le=1)
+
+
+class ProjectStructuredHit(ProjectRankedHit):
     id: str
     space_id: str
-    relativity: float
+    domain: str
+    create_time: str
+    user_ids: list[str]
+    sources: list[ProjectSearchSource]
+
+
+class ProjectTopicHit(ProjectStructuredHit):
+    topic_name: str
+    topic_description: str
+
+
+class ProjectEntryHit(ProjectStructuredHit):
+    topic_id: str
 
 
 class ProjectStatement(BaseModel):
     content: str
-    time: str
+    create_time: str
     user_ids: list[str]
 
 
@@ -1120,96 +1142,68 @@ class ProjectHistoryStatement(ProjectStatement):
     reason: str | None
 
 
-class ProjectTimelineItem(ProjectStatement):
-    id: str
+class ProjectDecisionHit(ProjectEntryHit):
+    history: list[ProjectHistoryStatement] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    conflicts: list[ProjectStatement] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
 
-class ProjectDecisionFields(BaseModel):
-    user_labels: dict[str, str]
-    history: list[ProjectHistoryStatement] | None = None
-    conflicts: list[ProjectStatement] | None = None
-
-
-class ProjectExperienceFields(BaseModel):
+class ProjectExperienceHit(ProjectEntryHit):
     task_intent: str
     exp_status: Literal["verified", "candidate", "failed_attempt"]
     confidence: float
     lifecycle: Literal["active", "stale"]
 
 
-class ProjectDecisionItem(ProjectTimelineItem, ProjectDecisionFields):
-    pass
+class ProjectEpisodeHit(ProjectRankedHit):
+    id: str
+    topic_id: str | None
+    space_id: str
+    create_time: str
 
 
-class ProjectExperienceItem(ProjectTimelineItem, ProjectExperienceFields):
-    pass
-
-
-class ProjectTopicHit(ProjectHit):
-    domain: str
-    topic_name: str
-    topic_summary: str
-    topic_description: str
-    update_time: str
-    decisions: list[ProjectDecisionItem]
-    experiences: list[ProjectExperienceItem]
-    timeline: list[ProjectTimelineItem]
-
-
-class ProjectComponentHit(ProjectHit, ProjectStatement):
-    model_config = {"extra": "forbid"}
-    topic_id: str
-    domain: str
-    topic_name: str
-
-
-class ProjectTopicComponentHit(ProjectComponentHit):
-    topic_description: str
-
-
-class ProjectDecisionComponentHit(ProjectComponentHit, ProjectDecisionFields):
-    pass
-
-
-class ProjectExperienceComponentHit(ProjectComponentHit, ProjectExperienceFields):
-    pass
-
-
-class ProjectSourceRef(BaseModel):
+class ProjectMessageHit(ProjectRankedHit):
+    episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    conversation_id: str
     message_id: str
-    source_path: str
-    start: int
-    end: int
 
 
-class ProjectEvidenceHit(BaseModel):
-    conversation_key: str
-    window_key: str
-    content: str
-    source_refs: list[ProjectSourceRef]
-    score: float
+class ProjectMem(BaseModel):
+    topics: list[ProjectTopicHit]
+    decisions: list[ProjectDecisionHit]
+    experiences: list[ProjectExperienceHit]
+    timelines: list[ProjectEntryHit]
+    episodes: list[ProjectEpisodeHit]
+    messages: list[ProjectMessageHit]
+
+
+class SearchMemoryBucket(BaseModel):
+    cube_id: str
+    memories: list[dict[str, Any]]
+    total_nodes: int | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
 
 class ProjectSearchData(BaseModel):
-    topic_detail_list: list[ProjectTopicHit] | None = None
-    project_item_list: (
-        list[
-            ProjectTopicComponentHit
-            | ProjectDecisionComponentHit
-            | ProjectExperienceComponentHit
-            | ProjectComponentHit
-        ]
-        | None
-    ) = None
-    project_evidence_list: list[ProjectEvidenceHit] | None = None
+    text_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    pref_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    tool_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    skill_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    profile_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    event_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    project_mem: ProjectMem | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
 
-class SearchMemoryData(BaseModel):
+class ProjectSearchResponse(BaseModel):
+    code: Literal[200]
+    message: str
+    data: ProjectSearchData
+
+
+class SearchMemoryData(ProjectSearchData):
     """Data model for search memory response based on actual API."""
-
-    topic_detail_list: list[ProjectTopicHit] | None = None
-    project_item_list: list[MemoryDetail] | None = None
-    project_evidence_list: list[ProjectEvidenceHit] | None = None
 
     memory_detail_list: list[MemoryDetail] = Field(
         default_factory=list, alias="memory_detail_list", description="List of memory details"
@@ -1256,7 +1250,6 @@ class GetMemoryData(BaseModel):
     """Data model for search memory response based on actual API."""
 
     topic_detail_list: list[MemoryDetail] = Field(default_factory=list)
-    project_item_list: list[MemoryDetail] = Field(default_factory=list)
     entry_detail_list: list[MemoryDetail] = Field(default_factory=list)
     space_id: str | None = None
     memory_detail_list: list[MemoryDetail] = Field(

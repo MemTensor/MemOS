@@ -22,6 +22,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema  # noqa: TC002 - pydantic needs it at runtime
+from pydantic_core import PydanticCustomError
 
 
 PROJECT_MEMORY_VIEW = "project"
@@ -66,28 +67,12 @@ class ProjectSearchFields(BaseModel):
         None,
         description="Explicitly include project to search authorized project spaces.",
     )
-    project_result_format: str = Field("topic", description="Group by topic, or return flat items.")
-    project_item_types: list[str] | None = Field(
-        None, description="Restrict results to topic, decision, experience, or timeline."
-    )
     space_ids: str | list[str] | None = Field(
         None,
-        description="Project spaces to search. Required when 'project' is requested.",
+        description="Project spaces to search. Required when 'project' is requested (maximum 20).",
     )
-    domains: str | list[str] | None = Field(
-        None,
-        description="Registered domain names to narrow project memory search.",
-    )
-    conversation_id: str | None = Field(
-        None,
-        description="Current conversation; topics sourced from it are prioritised.",
-    )
-    memory_limit_number: int | None = Field(
-        None,
-        description=(
-            "Maximum project topics, or components in item mode. "
-            "Defaults to 9, including when set to zero. Capped at 25."
-        ),
+    memory_limit_number: int = Field(
+        10, ge=1, le=30, description="Maximum number of ranked memories."
     )
     # Internal flags computed from the view list by the before-validator (client input is
     # overwritten); hidden from the OpenAPI schema and excluded from serialization.
@@ -111,6 +96,14 @@ class ProjectSearchFields(BaseModel):
         if isinstance(views, str):
             views = [views]
         _, requested, only = _extract_project(views)
+        if requested:
+            removed = {"conversation_id", "domains", "project_result_format", "project_item_types"}
+            if supplied := removed.intersection(data):
+                raise PydanticCustomError(
+                    "unsupported_project_search_fields",
+                    "Unsupported project search fields: {fields}",
+                    {"fields": ", ".join(sorted(supplied))},
+                )
         data = dict(data)
         data["project_view_flag"] = requested  # always recomputed from the views
         data["project_view_only_flag"] = only
