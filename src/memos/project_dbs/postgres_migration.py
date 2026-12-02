@@ -73,8 +73,8 @@ def is_legacy_layout(cursor: Any, schema: str = SCHEMA) -> bool:
 
 def upgrade_spec_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> bool:
     """Bring an install of an earlier spec revision up to date: messages.msg_seq became
-    message_seq, messages.attachments was added, and the turns table was added (`ddl` is
-    idempotent and creates it). Returns whether anything changed."""
+    message_seq, messages.attachments was added, and the turns and message_chunks tables were
+    added (`ddl` is idempotent and creates them). Returns whether anything changed."""
     changed = False
     with tuple_cursor(cursor) as cur:
         columns = _columns(cur, schema, "messages")
@@ -87,7 +87,7 @@ def upgrade_spec_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> bool:
                     DEFAULT '[]'::JSONB CHECK (jsonb_typeof(attachments) = 'array')"""
             )
             changed = True
-        if not _exists(cur, schema, "turns"):
+        if not _exists(cur, schema, "turns") or not _exists(cur, schema, "message_chunks"):
             cur.execute(ddl)
             changed = True
     return changed

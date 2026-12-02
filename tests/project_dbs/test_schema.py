@@ -56,6 +56,7 @@ def test_tables_and_defaults(cur):
         "add_jobs",
         "domains",
         "episodes",
+        "message_chunks",
         "messages",
         "project_entries",
         "spaces",
@@ -305,3 +306,30 @@ def test_an_install_without_add_jobs_gets_it(cur):
     cur.execute("SELECT to_regclass(%s)", (f"{S}.idx_add_jobs_ready",))
     assert cur.fetchone()[0] is not None
     assert install_schema(cur, ddl, schema=S) == "current"
+
+
+def test_message_chunks_layout(cur):
+    insert = f"""INSERT INTO {S}.message_chunks (id, project_id, conversation_key, chunk_seq,
+                     chunk_kind, prefix, message_seq_start, message_seq_end, source_refs, content,
+                     token_count{{}})
+                 VALUES (%s, 'p', 'c', %s, %s, 'tool=bash', %s, %s, %s::jsonb, 'error: boom', 3{{}})"""
+    plain = insert.format("", "")
+    cur.execute(plain, ("k1", 1, "tool", 1, 2, "[]"))
+    cur.execute(
+        f"""SELECT embed_status, embed_attempt, embedding, search_tsv @@ 'bash'::tsquery
+            FROM {S}.message_chunks"""
+    )
+    assert cur.fetchone() == ("pending", 0, None, True)  # the prefix is searchable
+    violates(cur, "UniqueViolation", plain, ("k2", 1, "tool", 3, 3, "[]"))
+    violates(cur, "CheckViolation", plain, ("k3", 2, "image", 3, 3, "[]"))
+    violates(cur, "CheckViolation", plain, ("k4", 3, "dialog", 4, 3, "[]"))
+    violates(cur, "CheckViolation", plain, ("k5", 4, "dialog", 3, 3, "{}"))
+    with_status = insert.format(", embed_status", ", %s")
+    cur.execute(with_status, ("k6", 5, "tool", 5, 5, "[]", "skipped"))
+    violates(cur, "CheckViolation", with_status, ("k7", 6, "tool", 6, 6, "[]", "queued"))
+    cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = %s",
+                (S, "message_chunks"))  # fmt: skip
+    assert {r[0] for r in cur.fetchall()} == {
+        "message_chunks_pkey", "message_chunks_project_id_conversation_key_chunk_seq_key",
+        "idx_chunks_range", "idx_chunks_embedding", "idx_chunks_search_tsv", "idx_chunks_pending",
+    }  # fmt: skip

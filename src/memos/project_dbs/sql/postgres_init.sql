@@ -153,6 +153,41 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
 -- 原文全文检索
 CREATE INDEX IF NOT EXISTS idx_messages_search_tsv ON project_memory.messages USING gin (search_tsv);
 
+-- 原文块：按片段类型切分的原文块，带模板前缀和检索向量；块不跨 turn 和会话，不对 messages 建外键
+-- （一个块可覆盖同一 turn 的多条消息），删除消息时由存储层在同一事务删除覆盖它的块
+CREATE TABLE IF NOT EXISTS project_memory.message_chunks (
+    id                  TEXT PRIMARY KEY,                       -- 块 ID
+    project_id          TEXT NOT NULL,                          -- 租户
+    conversation_key    TEXT NOT NULL,                          -- 同 messages
+    chunk_seq           INT NOT NULL,                           -- 会话内块序号，从 1 开始，按写入顺序分配
+    chunk_kind          TEXT NOT NULL CHECK (chunk_kind IN ('dialog', 'tool', 'code', 'attachment')),
+    prefix              TEXT NOT NULL DEFAULT '',               -- 模板前缀：时间、role、工具名或路径、标题路径
+    message_seq_start   BIGINT NOT NULL,                        -- 来源消息序号区间（闭区间）
+    message_seq_end     BIGINT NOT NULL,
+    source_refs         JSONB NOT NULL CHECK (jsonb_typeof(source_refs) = 'array'),  -- [{message_id, source_path, start, end}]
+    content             TEXT NOT NULL,                          -- 块正文，已跳过注入块
+    token_count         INT NOT NULL,                           -- count_tokens_text 计的块正文长度
+    embedding           vector({embedding_dimension}),          -- 块向量
+    embed_status        TEXT NOT NULL DEFAULT 'pending' CHECK (embed_status IN ('pending', 'done', 'failed', 'skipped')),  -- skipped：只建全文索引
+    embed_attempt       INT NOT NULL DEFAULT 0,                 -- 向量生成尝试次数
+    search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- 前缀加正文的全文索引，数据库自动维护
+        to_tsvector('project_memory.zh', prefix || ' ' || content)
+    ) STORED,
+    create_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 补写向量时刷新
+
+    UNIQUE (project_id, conversation_key, chunk_seq),
+    CHECK (message_seq_start <= message_seq_end)
+);
+-- 按会话和消息序号区间判断 space 是否可读、按 Episode 区间取块
+CREATE INDEX IF NOT EXISTS idx_chunks_range      ON project_memory.message_chunks (project_id, conversation_key, message_seq_start, message_seq_end);
+-- 块向量召回
+CREATE INDEX IF NOT EXISTS idx_chunks_embedding  ON project_memory.message_chunks USING hnsw (embedding vector_cosine_ops);
+-- 块全文召回
+CREATE INDEX IF NOT EXISTS idx_chunks_search_tsv ON project_memory.message_chunks USING gin (search_tsv);
+-- 后台补齐向量
+CREATE INDEX IF NOT EXISTS idx_chunks_pending    ON project_memory.message_chunks (update_time) WHERE embed_status IN ('pending', 'failed');
+
 -- 轮次：从一条成员原话到下一条成员原话之前的一轮，存问答骨架供按问题检索；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.turns (
     project_id          TEXT NOT NULL,                          -- 租户
