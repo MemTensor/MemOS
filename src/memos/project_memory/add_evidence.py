@@ -1,7 +1,18 @@
-"""Rule-based evidence extracted from uploaded messages and bound resources."""
+"""Rule-based evidence extracted from uploaded messages and bound resources.
+
+Anchors follow GitHub Copilot Memory's citations: each records where a code location was
+observed (source_refs), how strongly (a tool edit or write is strong, a prose mention weak) and
+what would relocate it later - the line from the tool arguments (`line_hint`), the hash of the
+edited or read snippet (`snippet_sha256`) and the branch or commit seen in the conversation
+(`observed_ref`). Add runs at ingestion and cannot read the repository, so every anchor is
+written `validation: "unchecked"` with zero confirm / contradict counts; a reader or a later
+dream checks it against the code.
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 
 from typing import Any
@@ -18,6 +29,16 @@ _TOOL_PATH = re.compile(
     r'"(?:path|file|file_path|filepath|target_file|notebook_path)"\s*:\s*"([^"\\]+)"'
 )
 _QUALIFIED_SYMBOL = re.compile(r"`([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)+)\(\)`")
+# Tool argument names that carry a line number, and the snippet an edit or write leaves behind
+# (the new text first: it is what a later reader finds in the repository).
+_LINE_ARGS = ("line", "start_line", "line_number", "lineno", "offset")
+_SNIPPET_ARGS = ("new_string", "new_str", "content", "file_text", "old_string", "old_str")
+# A branch or commit seen in the conversation (git status, checkout and log output).
+_REF = re.compile(
+    r"\bOn branch (?P<branch>[\w./-]+)"
+    r"|Switched to (?:a new )?branch '(?P<switched>[^']+)'"
+    r"|\bcommit (?P<commit>[0-9a-f]{7,40})\b"
+)
 _KEY_TOKEN = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Za-z_][\w.-]*/[\w./-]+|[A-Z][A-Z_]+\d+|\d+(?:\.\d+)?(?:\s*(?:%|ms|kB|MB|GB|MiB|GiB))?)"
 )
@@ -147,14 +168,63 @@ def _observation(
         "status": "unresolved",
         "trust": "inferred",
         "evidence": "tool_arguments" if pointer != "/content" else "message_text",
+        "line_hint": None,
+        "snippet_sha256": None,
+        "observed_ref": None,
+        "validation": "unchecked",
+        "checked_at": None,
+        "confirm_count": 0,
+        "contradict_count": 0,
         "task_id": message.get("origin_task_id") or message.get("task_id"),
     }
+
+
+def _arguments(raw: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _line_hint(arguments: dict[str, Any]) -> int | None:
+    for name in _LINE_ARGS:
+        value = arguments.get(name)
+        if isinstance(value, str) and value.strip().isdigit():
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return None
+
+
+def _snippet_sha256(arguments: dict[str, Any]) -> str | None:
+    for name in _SNIPPET_ARGS:
+        value = arguments.get(name)
+        if isinstance(value, str) and value:
+            return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return None
+
+
+def _observed_refs(messages: list[dict]) -> list[str | None]:
+    """For each message, the latest branch or commit seen at or before it, else the first one
+    seen after it (None when the conversation shows none)."""
+    seen: list[str | None] = []
+    current = None
+    for row in messages:
+        for match in _REF.finditer(row.get("content") or ""):
+            branch = match["branch"] or match["switched"]
+            current = f"branch:{branch}" if branch else f"commit:{match['commit']}"
+        seen.append(current)
+    first = next((ref for ref in seen if ref), None)
+    return [ref or first for ref in seen]
 
 
 def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) -> list[dict]:
     """Record observations with exact source pointers and trusted explicit bindings."""
     observations: list[dict] = []
-    for row in messages:
+    refs = _observed_refs(messages)
+    for position, row in enumerate(messages):
+        found = len(observations)
         body = row.get("content") or ""
         for match in _FILE.finditer(body):
             observations.append(_observation(row, "/content", match, 0, "file", "mention"))
@@ -169,10 +239,15 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
                 continue
             name = str(function.get("name") or "")
             pointer = f"/tool_calls/{index}/function/arguments"
+            parsed = _arguments(arguments)
+            hints = {"line_hint": _line_hint(parsed), "snippet_sha256": _snippet_sha256(parsed)}
             for match in _TOOL_PATH.finditer(arguments):
                 path = match[1]
                 kind = "test" if path.startswith(("test/", "tests/")) else "file"
-                observations.append(_observation(row, pointer, match, 1, kind, _tool_action(name)))
+                observation = _observation(row, pointer, match, 1, kind, _tool_action(name))
+                observations.append({**observation, **hints})
+        for observation in observations[found:]:
+            observation["observed_ref"] = refs[position]
 
     # Bindings are supplied by the scoped Space, never by an uploaded message or the model.
     for observation in observations:
@@ -187,6 +262,8 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
             observation.update(status="resolved", trust="verified")
         elif matches:
             observation["status"] = "ambiguous"
+        # The Topic merges anchors by this key: the first of the sorted candidate keys.
+        observation["key"] = next(iter(anchor_keys([observation])), None)
     return observations
 
 

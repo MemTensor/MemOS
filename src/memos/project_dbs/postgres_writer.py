@@ -107,6 +107,69 @@ def anchor_keys(anchors: Iterable[JsonPart | dict]) -> list[str]:
     return list(dict.fromkeys(keys))
 
 
+_RELOCATION_HINTS = ("line_hint", "snippet_sha256", "observed_ref")
+
+
+def _anchor_dict(anchor: JsonPart | dict) -> dict:
+    return anchor.model_dump(mode="json") if isinstance(anchor, JsonPart) else dict(anchor)
+
+
+def _anchor_key(data: dict) -> str:
+    key = data.get("key")
+    return key if isinstance(key, str) and key else json.dumps(data, sort_keys=True)
+
+
+def _observations(data: dict) -> list[str]:
+    ids = [data.get("observation_id"), *(data.get("observation_ids") or [])]
+    return list(dict.fromkeys(i for i in ids if isinstance(i, str) and i))
+
+
+def _merge_anchor(kept: dict, new: dict) -> dict:
+    out = dict(kept)
+    if new.get("strength") == "strong":
+        out["strength"] = "strong"
+    for name in _RELOCATION_HINTS:
+        if out.get(name) is None and new.get(name) is not None:
+            out[name] = new[name]
+    observations = list(dict.fromkeys(_observations(kept) + _observations(new)))
+    if len(observations) > 1:
+        out["observation_ids"] = observations
+    refs = list(kept.get("source_refs") or [])
+    seen = {json.dumps(ref, sort_keys=True) for ref in refs}
+    for ref in new.get("source_refs") or []:
+        if json.dumps(ref, sort_keys=True) not in seen:
+            refs.append(ref)
+            seen.add(json.dumps(ref, sort_keys=True))
+    out["source_refs"] = refs
+    # Verification comes from readers (Add writes unchecked): keep whichever side has it.
+    if out.get("validation", "unchecked") == "unchecked" and new.get("validation") not in (
+        None,
+        "unchecked",
+    ):
+        out["validation"], out["checked_at"] = new["validation"], new.get("checked_at")
+    for name in ("confirm_count", "contradict_count"):
+        out[name] = max(int(kept.get(name) or 0), int(new.get(name) or 0))
+    return out
+
+
+def merge_anchors(
+    existing: Iterable[JsonPart | dict], added: Iterable[JsonPart | dict]
+) -> list[dict]:
+    """topics.anchors merged by `key` as a union: one anchor per key, first-seen order.
+
+    An anchor seen again keeps its fields, becomes strong when either observation is, gains
+    the other's observation ids (`observation_ids`, so entry citations still resolve) and
+    source refs, and fills unset relocation hints (line_hint, snippet_sha256, observed_ref).
+    Verification state (validation, checked_at, the counts) written by a reader is kept. The
+    keys and observations merged do not depend on the order of the writers."""
+    merged: dict[str, dict] = {}
+    for raw in [*existing, *added]:
+        data = _anchor_dict(raw)
+        key = _anchor_key(data)
+        merged[key] = _merge_anchor(merged[key], data) if key in merged else data
+    return list(merged.values())
+
+
 def experience_content(card: JsonPart) -> str:
     """content of an experience: task_intent, problem and principle joined, within the
     experience limit of memos.configs.project_memory_limits."""
