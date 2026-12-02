@@ -19,8 +19,8 @@ from memos.plugins.result_kinds import register_result_kind
 
 from . import config as pm_config
 from .add_acceptance import AddRequestError
-from .add_queue import AddQueue
-from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, TopicStep
+from .add_queue import AddQueue, QueueSettings
+from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_runtime import EpisodeAddRuntime
 from .add_store import PostgresAddStore
 from .add_view import RelationalProjectView
@@ -117,11 +117,8 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 "Project memory on PostgreSQL requires the shared project_db "
                 "(plugin context shared['project_db'])"
             )
-        # The new Add queue, built before anything starts: bad PROJECT_MEMORY_ADD_* settings
-        # fail here. Its workers start only with PROJECT_MEMORY_ADD_WORKER=true.
-        steps = [SegmentStep(project_db), ExtractStep(project_db), TopicStep(project_db),
-                 EntryStep(project_db)]  # fmt: skip
-        add_queue = AddQueue(project_db, steps)
+        # Bad PROJECT_MEMORY_ADD_* settings fail here, before anything starts.
+        queue_settings = QueueSettings.from_env()
         redis = shared.get("redis_client")
         scheduler = shared.get("mem_scheduler")
         disabled = set(getattr(scheduler, "disabled_handlers", None) or ())
@@ -140,6 +137,11 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 archive = LegacyArchive.read(Path(archive_path))
             view = RelationalProjectView(postgres, legacy=archive)
             hub = ModelHub(llm=llm, judge_llm=judge_llm)
+            ctx = StepContext(postgres, hub, embedder=project_embed)
+            steps = [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
+                     TopicStep(project_db, ctx), EntryStep(project_db, ctx)]  # fmt: skip
+            # Its workers start only with PROJECT_MEMORY_ADD_WORKER=true.
+            add_queue = AddQueue(project_db, steps, queue_settings)
             self._runtime = EpisodeAddRuntime(
                 postgres,
                 hub,

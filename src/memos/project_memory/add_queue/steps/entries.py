@@ -1,14 +1,13 @@
-"""S4 decisions and experiences: to be implemented by the algorithm team."""
+"""S4 decisions and experiences: to be ported from the old runtime in a following commit."""
 
 from __future__ import annotations
 
-from typing import Any
-
 from memos.project_dbs.item import AddJob, AddStage
-from memos.project_memory.add_queue.base_step import BaseStep, StepResult
+
+from .common import AddResult, AddStep
 
 
-class EntryStep(BaseStep):
+class EntryStep(AddStep):
     """Merge the decisions and experiences of the Episode into its topics.
 
     run: read the topics (get_topics_detail) and similar entries (search_entries_by_*);
@@ -18,8 +17,5 @@ class EntryStep(BaseStep):
 
     stage = AddStage.ORGANIZE_ENTRIES
 
-    def run(self, job: AddJob) -> StepResult:
-        raise NotImplementedError
-
-    def save(self, tx: Any, job: AddJob, result: StepResult) -> None:
+    def work(self, job: AddJob) -> AddResult:
         raise NotImplementedError

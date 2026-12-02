@@ -1,14 +1,13 @@
-"""S2 extract: to be implemented by the algorithm team."""
+"""S2 extract: to be ported from the old runtime in the following commit."""
 
 from __future__ import annotations
 
-from typing import Any
-
 from memos.project_dbs.item import AddJob, AddStage
-from memos.project_memory.add_queue.base_step import BaseStep, StepResult
+
+from .common import AddResult, AddStep
 
 
-class ExtractStep(BaseStep):
+class ExtractStep(AddStep):
     """Extract Drafts, the trajectory summary and the Turn vectors of the Episode.
 
     run: put the Drafts on job.drafts; the target is ORGANIZE_TOPICS (stage 3).
@@ -18,8 +17,5 @@ class ExtractStep(BaseStep):
 
     stage = AddStage.EXTRACT
 
-    def run(self, job: AddJob) -> StepResult:
-        raise NotImplementedError
-
-    def save(self, tx: Any, job: AddJob, result: StepResult) -> None:
+    def work(self, job: AddJob) -> AddResult:
         raise NotImplementedError
