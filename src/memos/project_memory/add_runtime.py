@@ -56,7 +56,6 @@ logger = get_logger(__name__)
 class RuntimeSettings:
     """PROJECT_MEMORY_<NAME> environment variables; the queue's are QueueSettings."""
 
-    sync_wait_seconds: float = 30.0
     scan_seconds: int = 60
     formation_count: int = 10
     formation_interval: int = 7200
@@ -150,33 +149,27 @@ class EpisodeAddRuntime:
 
     # ---------- requests ----------
     def accept(self, request: Any) -> dict[str, Any]:
+        """Accept an Add request. Project memory is always asynchronous: async_mode and mode are
+        ignored and the task is reported running; get/status follows it."""
+        messages = getattr(request, "messages", None) or []
+        if (
+            getattr(request, "memory_content", None) or getattr(request, "doc_path", None)
+        ) and not any(isinstance(m, dict) and m.get("role") for m in messages):
+            # memory_content / doc_path belong to personal memory; with no role messages there is
+            # nothing for the project path to accept, so it stays out of the request's way.
+            return {
+                "success": True,
+                "task_id": getattr(request, "task_id", None),
+                "status": "completed",
+            }
         accepted = self.acceptance.accept(request)
         self._after_commit(accepted)
-        status = "running"
-        error = None
-        if getattr(request, "async_mode", "async") == "sync":
-            deadline = time.monotonic() + self.settings.sync_wait_seconds
-            while True:
-                current = self.status(accepted.task_id, request.user_id) or {}
-                state = current.get("status", "completed")
-                if state != "in_progress":
-                    status = "failed" if state == "failed" else "completed"
-                    error = (current.get("memory_views") or {}).get("project", {}).get("error")
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.1, remaining))
-
-        result = {
-            "success": status != "failed",
+        return {
+            "success": True,
             "task_id": accepted.task_id,
-            "status": status,
+            "status": "running",
             "_duplicate": accepted.duplicate,
         }
-        if error:
-            result["error"] = error
-        return result
 
     def _after_commit(self, accepted: AcceptedAdd) -> None:
         """Work that follows the committed acceptance and never fails the request: the new
