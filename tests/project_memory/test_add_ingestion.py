@@ -114,3 +114,68 @@ def test_role_less_parts_from_memory_content_and_doc_path_are_ignored():
     assert [m["content"] for m in turn] == ["Ship it"]
     with pytest.raises(AddRequestError, match="project trajectory"):
         _normalize([{"type": "text", "text": "only legacy content"}])
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-11-19T10:00:00Z", "2026-11-19T10:00:00+00:00"),
+        ("2026-11-19t10:00:00z", "2026-11-19T10:00:00+00:00"),
+        ("2026-11-19 10:00:00+08:00", "2026-11-19T02:00:00+00:00"),
+        ("2026-11-19T10:00:00.123456789-05:30", "2026-11-19T15:30:00.123456+00:00"),
+        ("2026-11-19T10:00:00.5", "2026-11-19T02:00:00.500000+00:00"),  # naive: +08:00
+    ],
+)
+def test_chat_time_accepts_rfc3339_date_times_and_stores_utc(monkeypatch, value, expected):
+    monkeypatch.setenv("PROJECT_MEMORY_NAIVE_TZ", "+08:00")
+    (turn,) = _normalize([{"role": "user", "content": "Ship", "chat_time": value}])
+    assert turn[0]["chat_time"].isoformat() == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "昨天",
+        "3 days ago",
+        "2026-11-19",
+        "2026-11-19T10:00",
+        "20261119T100000Z",
+        "2026-11-19T10:00:00+0800",
+        "2026-13-01T00:00:00Z",
+        "2026-11-19T24:00:00Z",
+        " 2026-11-19T10:00:00Z",
+        1_700_000_000,
+    ],
+)
+def test_chat_time_rejects_anything_but_a_date_time(value):
+    with pytest.raises(AddRequestError, match="chat_time") as error:
+        _normalize([{"role": "user", "content": "Ship", "chat_time": value}])
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
+
+
+def test_missing_chat_time_is_the_acceptance_time():
+    now = datetime(2026, 11, 19, 1, 2, 3, tzinfo=timezone.utc)
+    (turn,) = normalize_turns([{"role": "user", "content": "Ship", "chat_time": ""}], "t", now)
+    assert turn[0]["chat_time"] == now
+
+
+def test_request_messages_are_ordered_by_chat_time_then_input_position():
+    """message_seq follows chat_time; equal times keep the caller's order. Tool calls pair on
+    the input order before the sort."""
+    call = {"id": "call", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+    turns = _normalize(
+        [
+            {"role": "assistant", "message_id": "a", "content": "Done",
+             "chat_time": "2026-11-19T10:00:03Z"},
+            {"role": "user", "message_id": "u", "content": "Read it",
+             "chat_time": "2026-11-19T10:00:00Z"},
+            {"role": "assistant", "message_id": "c", "tool_calls": [call],
+             "chat_time": "2026-11-19T10:00:01Z"},
+            {"role": "tool", "message_id": "r", "tool_call_id": "call", "content": "text",
+             "chat_time": "2026-11-19T10:00:01Z"},
+        ]
+    )  # fmt: skip
+    (turn,) = turns
+    # The call-only assistant message folds into the tool result that answers it.
+    assert [m["message_id"] for m in turn] == ["u", "r", "a"]
+    assert turn[1]["tool_calls"] == [call]

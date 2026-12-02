@@ -411,3 +411,47 @@ def test_reserved_task_prefix_is_an_invalid_param(add_store):
     with pytest.raises(AddRequestError) as error:
         AddAcceptance(add_store).accept(_request("t", "m", conversation_id="task:other"))
     assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
+
+
+def test_message_seq_follows_chat_time_and_late_messages_append(add_store):
+    """A request's new messages take seqs in chat_time order (ties: input order); a message
+    older than the conversation's end is still appended at the end, stored in UTC."""
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    request = _request("t1", "late-reply")
+    request.messages = [
+        {"role": "assistant", "message_id": "reply", "content": "Done",
+         "chat_time": "2026-11-19T10:05:00+08:00"},
+        {"role": "user", "message_id": "ask", "content": "Do it",
+         "chat_time": "2026-11-19T02:00:00Z"},
+        {"role": "assistant", "message_id": "same-time", "content": "Also",
+         "chat_time": "2026-11-19 10:05:00+08:00"},
+    ]  # fmt: skip
+    accept.accept(request)
+    older = _request("t2", "older")
+    older.messages[0]["chat_time"] = "2026-11-18T00:00:00Z"
+    accept.accept(older)
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            "SELECT message_id, message_seq, chat_time FROM messages ORDER BY message_seq"
+        )
+        rows = cursor.fetchall()
+    assert [(row["message_id"], row["message_seq"]) for row in rows] == [
+        ("ask", 1),
+        ("reply", 2),
+        ("same-time", 3),
+        ("older", 4),
+    ]
+    assert rows[1]["chat_time"] == datetime(2026, 11, 19, 2, 5, tzinfo=timezone.utc)
+
+
+def test_relative_chat_time_is_rejected_before_anything_is_stored(add_store):
+    _spaces(add_store, "space-a")
+    request = _request("t1", "m1")
+    request.messages[0]["chat_time"] = "昨天"
+    with pytest.raises(AddRequestError) as error:
+        AddAcceptance(add_store).accept(request)
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS n FROM messages")
+        assert cursor.fetchone()["n"] == 0
