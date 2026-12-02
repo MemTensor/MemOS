@@ -23,6 +23,7 @@ the third attempt, which marks it failed. Parse results never touch `content` or
 from __future__ import annotations
 
 import os
+import threading
 import time
 
 from datetime import datetime, timedelta, timezone
@@ -157,17 +158,19 @@ class AttachmentParser:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._threads = threads
         self._pool: ContextThreadPoolExecutor | None = None
+        self._guard = threading.Lock()
 
     # ---------- background ----------
     def submit(self, project_id: str, conversation_key: str, message_ids: Sequence[str]) -> None:
         """Parse in the background; failures are logged and left to the next attempt."""
         if not message_ids:
             return
-        if self._pool is None:
-            self._pool = ContextThreadPoolExecutor(
-                max_workers=self._threads, thread_name_prefix="project-add-attachments"
-            )
-        self._pool.submit(self._parse_quietly, project_id, conversation_key, list(message_ids))
+        with self._guard:
+            if self._pool is None:
+                self._pool = ContextThreadPoolExecutor(
+                    max_workers=self._threads, thread_name_prefix="project-add-attachments"
+                )
+            self._pool.submit(self._parse_quietly, project_id, conversation_key, list(message_ids))
 
     def _parse_quietly(self, project_id: str, conversation_key: str, ids: list[str]) -> None:
         try:
@@ -176,9 +179,11 @@ class AttachmentParser:
             logger.warning("Project attachment parsing will retry later (%s)", type(exc).__name__)
 
     def close(self, *, wait: bool = False) -> None:
-        if self._pool is not None:
-            self._pool.shutdown(wait=wait, cancel_futures=not wait)
-            self._pool = None
+        """Stop the background pool; unparsed attachments wait for S2 (or the next submit)."""
+        with self._guard:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=wait, cancel_futures=not wait)
 
     # ---------- parsing ----------
     def parse_messages(
@@ -237,8 +242,9 @@ class AttachmentParser:
             if claimed is None:
                 busy += 1
                 continue
-            if claimed > MAX_ATTEMPTS:  # an attempt died after the last claim
-                self.finish(*key, position, attempt=claimed, fields={"status": "failed"})
+            if claimed > MAX_ATTEMPTS:  # the last attempt died before writing its result
+                self.finish(*key, position, attempt=claimed,
+                            fields={"status": "failed", "error": "parse attempts exhausted"})  # fmt: skip
                 continue
             if self._attempt(key, position, claimed, item, context):
                 parsed += 1
