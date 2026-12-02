@@ -30,6 +30,7 @@ from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
 from .add_attachment import attach_formation, pending_formation_plans, refresh_attached_plan
 from .add_attachments import AttachmentParser
+from .add_chunks import SourceChunks
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
 from .add_merge import VersionConflictError, prepare_merge
@@ -101,9 +102,14 @@ class EpisodeAddRuntime:
         self.legacy_status = legacy_status
         self.embedding_model_id = embedding_model_id
         self.acceptance = AddAcceptance(store, clock=self.now, db=db)
+        # Source chunks and their vectors: written right after acceptance; the timer embeds
+        # what is still pending.
+        self.chunks = SourceChunks(store, db, self.embedder)
         # Images and files of accepted messages: parsed in the background after acceptance
-        # and, for any still pending, at the start of S2.
-        self.attachments = AttachmentParser(store, image=image_parser, file=file_parser)
+        # and, for any still pending, at the start of S2; their text is chunked when parsed.
+        self.attachments = AttachmentParser(
+            store, image=image_parser, file=file_parser, on_parsed=self.chunks.write_attachments
+        )
         self.context = StepContext(
             store,
             hub,
@@ -174,7 +180,15 @@ class EpisodeAddRuntime:
 
     def _after_commit(self, accepted: AcceptedAdd) -> None:
         """Work that follows the committed acceptance and never fails the request: the new
-        messages' pending attachments go to the background parser."""
+        messages' chunks and vectors (the fast path, before the Add returns), then their
+        pending attachments go to the background parser."""
+        if accepted.new_messages:
+            try:
+                self.chunks.write_request(
+                    accepted.project_id, accepted.conversation_key, accepted.new_messages
+                )
+            except Exception as exc:
+                logger.warning("Project source chunks were not written (%s)", type(exc).__name__)
         pending = [
             message["message_id"]
             for message in accepted.new_messages
@@ -235,6 +249,10 @@ class EpisodeAddRuntime:
                 self._start_formation_scan()
             except Exception as exc:
                 logger.warning("Project Add timer will retry (%s)", type(exc).__name__)
+            try:
+                self.chunks.backfill()
+            except Exception as exc:
+                logger.warning("Project chunk vectors will retry (%s)", type(exc).__name__)
             self._stopped.wait(self.settings.scan_seconds)
 
     def _start_formation_scan(self) -> None:
