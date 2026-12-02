@@ -136,7 +136,8 @@ class ExperienceCard(
 class ExperienceSource(EntrySource):  # one piece of evidence: add / confirm / update / refute
     role_id: str | None = None  # member who said it
     chat_time: AwareDatetime | None = None  # evidence message time; drives lifecycle staleness
-    signal: Literal["test", "build", "review", "user", "none"] | None = None
+    # support signal; agent_note: the Agent's <experience_note>; none takes no part in lifecycle
+    signal: Literal["test", "build", "review", "user", "agent_note", "none"] | None = None
     action: Literal["add", "confirm", "update", "refute"] | None = None
 
 

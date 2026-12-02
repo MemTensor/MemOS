@@ -418,6 +418,10 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
         "role_id": author,
         "role": "assistant" if draft.get("origin") == "delegated" else "user",
     }
+    if draft.get("signal") == "agent_note" and signal == "none":
+        # Based on the Agent's <experience_note> and not verified by a result: the evidence says
+        # so. A test, build, review or member signal is stronger and stays the signal.
+        evidence["signal"] = "agent_note"
     scratch = _ExperienceSnapshot(cards, evidence)
     legacy = Episode(
         id=episode["id"],
