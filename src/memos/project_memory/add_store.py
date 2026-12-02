@@ -21,6 +21,8 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 ("switch": true on an Episode split off at a work switch);
 - receipt       {"commit_key", "outcome", "topic_ids", "created_topic_ids", "warnings"}: the
                 commit receipt; add_jobs.topic_ids holds the same topic ids;
+- lanes         {"decision" | "experience" | "timeline": "committed" | "skipped"}: S4's entry
+                lanes; a type switched off by PROJECT_MEMORY_ENTRY_TYPES is skipped;
 - staged        {"status", "reason", "at", "attempts", "moved_to"}: Default Topic
                 state; status active (outcome staged), moved (outcome committed,
                 episodes.topic_id set, add_jobs.topic_ids once its entries are committed),
@@ -55,6 +57,7 @@ PERSISTENT_KEYS = (
     "extraction",
     "boundary",
     "receipt",
+    "lanes",
     "staged",
     "last_error",
     "attached_plan",
