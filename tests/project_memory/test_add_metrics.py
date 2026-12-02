@@ -15,6 +15,7 @@ from memos.project_memory.add_metrics import allocate, attribute, episode_timeli
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
+from tests.project_memory.helpers import add_store_on
 
 
 T0 = datetime(2026, 11, 23, 8, 0, tzinfo=timezone.utc)
@@ -95,7 +96,7 @@ def store():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("PG_TEST_DSN is required")
-    db = PostgresAddStore(
+    db = add_store_on(
         {"dsn": dsn, "schema_name": f"add_metrics_{uuid4().hex}", "embedding_dimension": 3},
     )
     with db.transaction() as cur:
@@ -108,7 +109,7 @@ def store():
         from psycopg2 import sql
 
         cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
-    db.close()
+    db.pool.closeall()
 
 
 def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
@@ -322,18 +323,11 @@ def test_upgrade_installs_the_event_table_on_an_existing_schema(store):
     with store.transaction() as cur:
         cur.execute("DROP TABLE add_episode_events")
     upgraded = PostgresAddStore(
-        {
-            "dsn": os.environ["PG_TEST_DSN"],
-            "schema_name": store.schema_name,
-            "embedding_dimension": 3,
-        },
+        {"schema_name": store.schema_name, "embedding_dimension": 3}, pool=store.pool
     )
-    try:
-        with upgraded.transaction(readonly=True) as cur:
-            cur.execute("SELECT to_regclass('add_episode_events') IS NOT NULL AS present")
-            assert cur.fetchone()["present"]
-    finally:
-        upgraded.close()
+    with upgraded.transaction(readonly=True) as cur:
+        cur.execute("SELECT to_regclass('add_episode_events') IS NOT NULL AS present")
+        assert cur.fetchone()["present"]
 
 
 def test_late_metadata_cost_counts_without_extending_entry_latency():

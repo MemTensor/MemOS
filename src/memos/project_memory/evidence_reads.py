@@ -85,6 +85,52 @@ def search_windows(cur: Any, params: dict, vector: Vector, limit: int) -> list[d
     return [dict(row) for row in cur]
 
 
+def search_messages(
+    cur: Any, params: dict, vector: Vector, limit: int, threshold: float
+) -> list[dict]:
+    if not installed(cur):
+        return []
+    cur.execute(
+        f"""WITH ranked_windows AS (
+            SELECT w.project_id, w.conversation_key, w.window_key,
+                   w.window_data->'source_refs' AS refs,
+                   1-(w.embedding <=> %(vector)s::vector) AS relativity
+            {WINDOWS}
+            AND w.embedding IS NOT NULL AND w.window_data->>'model_id'=%(model)s
+            ORDER BY w.embedding <=> %(vector)s::vector, w.conversation_key, w.window_key
+            LIMIT %(limit)s
+        ), fragments AS (
+            SELECT w.project_id, w.conversation_key, w.window_key, r.ref->>'message_id' AS message_id,
+                   w.relativity, r.position, substring(
+                       to_jsonb(m) #>> string_to_array(substr(r.ref->>'source_path', 2), '/'),
+                       (r.ref->>'start')::int + 1,
+                       (r.ref->>'end')::int - (r.ref->>'start')::int
+                   ) AS content
+            FROM ranked_windows w
+            CROSS JOIN LATERAL jsonb_array_elements(w.refs) WITH ORDINALITY AS r(ref, position)
+            JOIN messages m ON (m.project_id,m.conversation_key,m.message_id)=
+                               (w.project_id,w.conversation_key,r.ref->>'message_id')
+            WHERE w.relativity >= %(threshold)s
+        ), per_message AS (
+            SELECT DISTINCT ON (project_id, conversation_key, message_id)
+                   conversation_key AS conversation_id, message_id, content,
+                   least(1, greatest(0, relativity)) AS relativity
+            FROM fragments
+            ORDER BY project_id, conversation_key, message_id, fragments.relativity DESC, window_key, position
+        )
+        SELECT conversation_id, message_id, content, relativity FROM per_message
+        ORDER BY relativity DESC, conversation_id, message_id LIMIT %(limit)s""",
+        {
+            **params,
+            "vector": vector.sql_value(),
+            "model": vector.model,
+            "limit": limit,
+            "threshold": threshold,
+        },
+    )
+    return [dict(row) for row in cur]
+
+
 def read_window(cur: Any, params: dict, key: str, conversation: str | None) -> list[dict]:
     if not installed(cur):
         return []

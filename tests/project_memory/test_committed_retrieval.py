@@ -9,12 +9,12 @@ from memos.project_dbs.item import Domain, DomainUpdate
 from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import prepare_merge
-from memos.project_memory.add_store import PostgresAddStore, json_value
+from memos.project_memory.add_store import json_value
 from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.config import postgres_config
 from memos.project_memory.index import Vector
 from memos.project_memory.store import RetrievalStore, Scope
-from tests.project_memory.helpers import project_db_on
+from tests.project_memory.helpers import add_store_on, project_db_on
 
 
 @pytest.fixture
@@ -25,8 +25,7 @@ def setup(monkeypatch):
     from psycopg2 import sql
 
     tenant = f"tenant-{uuid.uuid4().hex}"
-    monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
-    store = PostgresAddStore(
+    store = add_store_on(
         {
             **postgres_config(3),
             "text_search_parser": "simple",
@@ -52,7 +51,7 @@ def setup(monkeypatch):
             cursor.execute(
                 sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(store.schema_name))
             )
-        store.close()
+        store.pool.closeall()
 
 
 def _episode(store, space, eid, text, domain):
@@ -156,14 +155,15 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为")
     assert hit.data["id"] == topic_id and hit.data["domain"] == "开发"
     assert "rank_time" not in hit.data  # no ranking key any more
-    assert [row["content"] for row in hit.data["timeline"]] == ["连接池大小改为 16"]
+    (timeline,) = hit.entries
+    assert timeline.group == "timelines" and timeline.data["content"] == "连接池大小改为 16"
     vector = Vector(model="fixture", values=[0.1, 0.2, 0.3])
     assert _recall(retrieval, tenant, space, "完全不相关的词", vector)
 
     (current,) = store.read_topics(space)
     _commit(store, space, "e2", "连接池超时改为 30 秒", {**current, "domain": "开发"})
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为 连接池超时改为")
-    assert len(hit.data["timeline"]) == 2
+    assert len(hit.entries) == 2
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT version FROM topics WHERE id = %s", (topic_id,))
         assert cursor.fetchone()["version"] == 2

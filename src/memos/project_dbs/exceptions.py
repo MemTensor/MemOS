@@ -77,3 +77,9 @@ class QueryAbortedError(ProjectDBError):
     """A statement inside BaseProjectDB.savepoint failed (timeout, or bad input such as a
     vector of the wrong dimension); the savepoint was rolled back and the transaction stays
     usable."""
+
+
+class LeaseLostError(ProjectDBError):
+    """The job is no longer in the claimed stage under this lease_token: its lease expired
+    and another worker claimed it, it advanced or failed already, or it was deleted with its
+    Episode; nothing was written."""

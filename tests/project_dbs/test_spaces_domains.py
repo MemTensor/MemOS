@@ -60,6 +60,42 @@ def test_create_space_rolls_back_when_too_many_domains(db, project):
         db.create_space(project, "s", domains=[Domain(domain=f"d{i}") for i in range(21)])
 
 
+def test_spaces_carry_the_add_columns(db, project):
+    space, _ = db.create_space(project, "a")
+    assert (space.resource_bindings, space.last_formation_time, space.formation_version) == (
+        [], None, 0,
+    )  # fmt: skip
+    (got,) = db.assert_spaces([space.id])
+    assert (got.resource_bindings, got.last_formation_time, got.formation_version) == ([], None, 0)
+    assert db.get_space(space.id) == got
+    assert db.get_space("space_missing") is None
+
+
+def test_only_get_space_reads_the_add_columns(pg_db, project):
+    space, _ = pg_db.create_space(project, "a")
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.spaces SET resource_bindings = '[{"kind": "repo"}]',
+                   last_formation_time = '2026-11-01T00:00:00Z', formation_version = 3
+               WHERE id = %s""",
+            (space.id,),
+        )
+    got = pg_db.get_space(space.id)
+    assert ([b.model_dump() for b in got.resource_bindings], got.formation_version) == (
+        [{"kind": "repo"}], 3,
+    )  # fmt: skip
+    assert got.last_formation_time is not None
+    # A binding that is not an object only breaks get_space, not the space interfaces.
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.spaces SET resource_bindings = '[\"git@host\"]' WHERE id = %s",
+            (space.id,),
+        )
+    (plain,) = pg_db.assert_spaces([space.id])
+    assert plain.formation_version == 0  # not read on the hot path
+    pg_db.delete_space(space.id)
+
+
 def test_assert_spaces_checks_existence_and_domains(db, project):
     a, _ = db.create_space(project, "a", domains=[Domain(domain="开发"), Domain(domain="运维")])
     b, _ = db.create_space(project, "b", domains=[Domain(domain="开发")])
