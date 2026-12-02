@@ -41,7 +41,7 @@ def store():
     finally:
         with db.transaction() as cursor:
             cursor.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
-        db.close()
+        db.pool.closeall()
 
 
 def episode(store, eid, draft, *, start=1):

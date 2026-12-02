@@ -160,7 +160,9 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             shared["project_add_store"] = postgres
             return service
         except Exception:
-            postgres.close()
+            if self._runtime is not None:
+                self._runtime.stop()
+                self._runtime = None
             raise
 
     def _accept(self, request: Any) -> dict[str, Any]:
@@ -222,8 +224,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             self._add_queue.stop()  # waits for the jobs in hand; worker threads are not daemons
             self._add_queue = None
         if self._runtime is not None:
-            self._runtime.stop()
-            self._runtime.store.close()
+            self._runtime.stop()  # the pool belongs to project_db, closed by the server
             self._runtime = None
         self._service = None
         logger.info("[ProjectMemory] plugin stopped")
