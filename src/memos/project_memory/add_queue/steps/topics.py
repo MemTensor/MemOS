@@ -1,14 +1,13 @@
-"""S3 topics: to be implemented by the algorithm team."""
+"""S3 topics: to be ported from the old runtime in a following commit."""
 
 from __future__ import annotations
 
-from typing import Any
-
 from memos.project_dbs.item import AddJob, AddStage
-from memos.project_memory.add_queue.base_step import BaseStep, StepResult
+
+from .common import AddResult, AddStep
 
 
-class TopicStep(BaseStep):
+class TopicStep(AddStep):
     """Decide the topics of the Episode, update them and attach the timeline.
 
     run: recall candidates (search_topics_by_*, get_topics_detail, get_space), set
@@ -19,8 +18,5 @@ class TopicStep(BaseStep):
 
     stage = AddStage.ORGANIZE_TOPICS
 
-    def run(self, job: AddJob) -> StepResult:
-        raise NotImplementedError
-
-    def save(self, tx: Any, job: AddJob, result: StepResult) -> None:
+    def work(self, job: AddJob) -> AddResult:
         raise NotImplementedError

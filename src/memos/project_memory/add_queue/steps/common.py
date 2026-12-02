@@ -1,0 +1,272 @@
+"""What the four Add steps share: their context, the hand-off result and the event log.
+
+Each step implements `work(job)` (reads and model calls, no business writes) and
+`write(cur, tx, job, result)` (business writes in the stage transaction). `AddStep` wraps them
+into the `run` / `save` contract of `BaseStep`:
+
+- run meters the model usage and run time of `work`; a failure is recorded in the event log
+  (claimed + stage_done, and finished when it is the third) before the Worker counts it;
+- save runs `write` with a dictionary cursor on the stage transaction (`add_cursor`) inside a
+  savepoint, then records claimed, finished (at DONE) and stage_done events;
+- an error that no retry can fix (`TERMINAL_ERRORS`: the Space was cleared or removed, a Draft
+  lost its source witness) ends the job at once: outcome failed with the error, stage DONE,
+  instead of three identical failures. In save the business writes are rolled back to the
+  savepoint first.
+"""
+
+from __future__ import annotations
+
+import time
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any
+
+from memos.llms.usage import meter_usage
+from memos.log import get_logger
+from memos.project_dbs.item import AddOutcome, AddStage, JsonPart
+from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError
+from memos.project_memory.add_queue.base_step import BaseStep, StepResult
+from memos.project_memory.add_store import add_cursor, json_value, record_event, stage_name
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from memos.project_dbs.base import BaseProjectDB
+    from memos.project_dbs.item import AddJob
+    from memos.project_memory.add_store import PostgresAddStore
+    from memos.project_memory.judge import ModelHub
+
+
+logger = get_logger(__name__)
+
+# The Worker marks a job failed at its third failure in one stage (MAX_JOB_ATTEMPTS).
+LAST_ATTEMPT = 2
+TERMINAL_ERRORS = (EpisodeFenceError, DraftWitnessError)
+_ERROR_CODES = {"SPACE_CLEARED": 40902, "INVALID_EVIDENCE": 42201}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _noop() -> None:
+    return None
+
+
+@dataclass(frozen=True)
+class StepContext:
+    """Collaborators and limits shared by the steps of one process."""
+
+    store: PostgresAddStore
+    hub: ModelHub | None
+    embedder: Callable[[list[str]], list[list[float]]] | None = None
+    embedding_model_id: str | None = None
+    input_budget: int = 12_000
+    formation_count: int = 10
+    formation_interval: int = 7200
+    clock: Callable[[], datetime] = _utcnow
+    wake_metadata: Callable[[], None] = _noop
+
+    @property
+    def dim(self) -> int:
+        return self.store.dim
+
+
+@dataclass
+class AddResult(StepResult):
+    """What work hands to write: the stage's data, its cost, and a terminal error if any."""
+
+    data: dict[str, Any] = field(default_factory=dict)
+    error: dict[str, Any] | None = None
+    run_ms: int = 0
+    usage: list[dict[str, Any]] = field(default_factory=list)
+
+
+def organize_result(job: AddJob) -> dict[str, Any]:
+    """The job's organize_result as a plain dict (a copy)."""
+    return job.organize_result.model_dump(mode="json") if job.organize_result else {}
+
+
+def set_organize_result(job: AddJob, data: dict[str, Any]) -> None:
+    job.organize_result = JsonPart.model_validate(data)
+
+
+def last_attempt(job: AddJob) -> bool:
+    """This run is the job's last try in its stage: a failure now marks it failed."""
+    return job.attempt >= LAST_ATTEMPT
+
+
+def stage_error(job: AddJob, reason: str, message: str) -> dict[str, Any]:
+    """A PipelineError for add_jobs.error."""
+    return {
+        "code": _ERROR_CODES.get(reason, 50001),
+        "reason": reason,
+        "message": message,
+        "origin": {"stage": stage_name(job.stage), "episode_id": job.episode_id},
+    }
+
+
+def _terminal_reason(error: Exception) -> str:
+    return "INVALID_EVIDENCE" if isinstance(error, DraftWitnessError) else "SPACE_CLEARED"
+
+
+class AddStep(BaseStep):
+    """A stage of the Add pipeline over the shared project memory storage."""
+
+    def __init__(self, db: BaseProjectDB, ctx: StepContext) -> None:
+        super().__init__(db)
+        self.ctx = ctx
+
+    @property
+    def store(self) -> PostgresAddStore:
+        return self.ctx.store
+
+    # ---------- for the steps ----------
+    def work(self, job: AddJob) -> AddResult:
+        """Read and call models; set the add_jobs fields on job. Writes nothing."""
+        raise NotImplementedError
+
+    def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
+        """Business writes of the stage; `cur` is a dictionary cursor on `tx`'s transaction."""
+
+    # ---------- BaseStep ----------
+    def run(self, job: AddJob) -> AddResult:
+        started = time.perf_counter()
+        with meter_usage() as meter:
+            try:
+                result = self.work(job)
+            except TERMINAL_ERRORS as exc:
+                result = self._terminal(job, exc)
+            except Exception as exc:
+                self._record_failure(job, started, meter.summary(), exc)
+                raise
+        result.run_ms = round((time.perf_counter() - started) * 1000)
+        result.usage = meter.summary()
+        return result
+
+    def save(self, tx: Any, job: AddJob, result: StepResult) -> None:
+        assert isinstance(result, AddResult)
+        with add_cursor(tx, self.store.schema_name) as cur:
+            if result.error is None:
+                cur.execute("SAVEPOINT add_step")
+                try:
+                    self.write(cur, tx, job, result)
+                except TERMINAL_ERRORS as exc:
+                    cur.execute("ROLLBACK TO SAVEPOINT add_step")
+                    terminal = self._terminal(job, exc)
+                    result.error, result.target = terminal.error, terminal.target
+                else:
+                    cur.execute("RELEASE SAVEPOINT add_step")
+            if result.error is not None:
+                # advance_job cleared the error and set the target: end the job here.
+                cur.execute(
+                    """UPDATE add_jobs SET stage = %s, outcome = %s, error = %s
+                       WHERE episode_id = %s""",
+                    (
+                        int(AddStage.DONE),
+                        AddOutcome.FAILED.value,
+                        json_value(result.error),
+                        job.episode_id,
+                    ),
+                )
+            self._record_done(cur, job, result)
+
+    # ---------- terminal errors and events ----------
+    def _terminal(self, job: AddJob, error: Exception) -> AddResult:
+        reason = _terminal_reason(error)
+        logger.warning("Project Add job %s ends failed in stage %s (%s)", job.episode_id,
+                       int(job.stage), reason)  # fmt: skip
+        job.outcome = AddOutcome.FAILED
+        return AddResult(target=AddStage.DONE, error=stage_error(job, reason, str(error)))
+
+    def _events(
+        self,
+        cur: Any,
+        job: AddJob,
+        *,
+        next_stage: str,
+        outcome: str | None,
+        run_ms: int,
+        usage: list[dict[str, Any]],
+        error: str | None = None,
+        reason: str | None = None,
+        finished: bool = False,
+    ) -> None:
+        stage = stage_name(job.stage)
+        token = job.lease_token
+        record_event(cur, job.project_id, job.episode_id, "claimed", job.update_time,
+                     stage=stage, attempt=job.attempt,
+                     detail={"label": stage, "token": token})  # fmt: skip
+        if finished:
+            record_event(cur, job.project_id, job.episode_id, "finished", stage=next_stage,
+                         attempt=job.attempt,
+                         detail={"outcome": outcome, "reason": reason})  # fmt: skip
+        record_event(
+            cur,
+            job.project_id,
+            job.episode_id,
+            "stage_done",
+            stage=stage,
+            attempt=job.attempt,
+            detail={
+                "label": stage,
+                "token": token,
+                "run_ms": run_ms,
+                "next_stage": next_stage,
+                "outcome": outcome,
+                "reason": reason,
+                "error": error,
+                "applied": True,
+                "usage": usage,
+            },
+        )
+
+    def _record_done(self, cur: Any, job: AddJob, result: AddResult) -> None:
+        outcome = AddOutcome(job.outcome).value
+        done = result.target == AddStage.DONE or result.error is not None
+        reason = (result.error or {}).get("reason")
+        logger.info(
+            "Project Add stage episode=%s stage=%s attempt=%s run_ms=%d next=%s outcome=%s "
+            "calls=%d total_tokens=%d",
+            job.episode_id,
+            stage_name(job.stage),
+            job.attempt,
+            result.run_ms,
+            stage_name(result.target),
+            outcome,
+            sum(row["calls"] for row in result.usage),
+            sum(row["total_tokens"] for row in result.usage),
+        )
+        self._events(
+            cur,
+            job,
+            next_stage=stage_name(AddStage.DONE if done else result.target),
+            outcome=outcome if done else None,
+            run_ms=result.run_ms,
+            usage=result.usage,
+            reason=reason,
+            finished=done,
+        )
+
+    def _record_failure(
+        self, job: AddJob, started: float, usage: list[dict[str, Any]], error: Exception
+    ) -> None:
+        """A failed run in the event log, in a transaction of its own; best effort."""
+        final = last_attempt(job)
+        try:
+            with self.store.transaction() as cur:
+                self._events(
+                    cur,
+                    job,
+                    next_stage=stage_name(AddStage.DONE) if final else "retry_wait",
+                    outcome=AddOutcome.FAILED.value if final else None,
+                    run_ms=round((time.perf_counter() - started) * 1000),
+                    usage=usage,
+                    error=type(error).__name__,
+                    finished=final,
+                )
+        except Exception as exc:
+            logger.warning("Project Add could not record the failure of %s (%s)",
+                           job.episode_id, type(exc).__name__)  # fmt: skip

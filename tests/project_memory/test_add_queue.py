@@ -15,7 +15,13 @@ import pytest
 from memos.project_dbs.item import AddOutcome, AddStage, JsonPart
 from memos.project_memory.add_queue import AddQueue, BaseStep, QueueSettings, StepResult, Worker
 from memos.project_memory.add_queue import worker as worker_module
-from memos.project_memory.add_queue.steps import EntryStep, ExtractStep, SegmentStep, TopicStep
+from memos.project_memory.add_queue.steps import (
+    EntryStep,
+    ExtractStep,
+    SegmentStep,
+    StepContext,
+    TopicStep,
+)
 from tests.project_dbs.conftest import pg_conn, pg_db  # noqa: F401
 from tests.project_dbs.test_add_jobs import add_job, job_row
 from tests.project_memory.helpers import reset_project_hooks
@@ -164,11 +170,13 @@ def test_settings_from_env(monkeypatch):
 
 
 def test_queue_needs_one_step_per_stage_and_honours_the_switch(pg_db):  # noqa: F811
-    steps = [SegmentStep(pg_db), ExtractStep(pg_db), TopicStep(pg_db), EntryStep(pg_db)]
+    ctx = StepContext(store=Mock(), hub=None)
+    steps = [SegmentStep(pg_db, ctx), ExtractStep(pg_db, ctx), TopicStep(pg_db, ctx),
+             EntryStep(pg_db, ctx)]  # fmt: skip
     with pytest.raises(ValueError, match="One step per stage"):
         AddQueue(pg_db, steps[:3], QueueSettings())
     with pytest.raises(ValueError, match="One step per stage"):
-        AddQueue(pg_db, [*steps[:3], SegmentStep(pg_db)], QueueSettings())
+        AddQueue(pg_db, [*steps[:3], SegmentStep(pg_db, ctx)], QueueSettings())
 
     queue = AddQueue(pg_db, steps[::-1], QueueSettings(s2_threads=3))
     assert [(w.step.stage, w.threads) for w in queue.workers] == [(1, 2), (2, 3), (3, 2), (4, 2)]
