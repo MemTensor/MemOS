@@ -1,0 +1,256 @@
+"""write_change_set(entry_lanes=True): Add's entry commit without the topic version fence."""
+
+import json
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from memos.project_dbs.exceptions import VersionConflictError
+from memos.project_dbs.item import (
+    ConflictCard,
+    Decision,
+    DecisionCard,
+    Domain,
+    EntrySource,
+    EntryStatus,
+    Experience,
+    ExperienceExtra,
+    JsonPart,
+    Source,
+    Timeline,
+    TopicChangeSet,
+    TopicCreate,
+    TopicUpdate,
+)
+from memos.project_dbs.postgres_writer import stable_entry_id, write_change_set
+
+
+T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
+CARD = {"task_intent": "导出", "problem": "丢行", "principle": "先读代码"}
+
+
+def at(minutes: float) -> datetime:
+    return T0 + timedelta(minutes=minutes)
+
+
+def _anchor(key, observation, **extra):
+    fields = {"key": key, "observation_id": observation, "kind": "file", "strength": "weak",
+              "source_refs": [], **extra}  # fmt: skip
+    return JsonPart(**fields)
+
+
+@pytest.fixture
+def topic(pg_db):
+    space, _ = pg_db.create_space("lanes", "s", domains=[Domain(domain="开发")])
+    decision = Decision(
+        content="采用方案A",
+        chat_time=at(10),
+        user_ids=["alice"],
+        conflicts=[ConflictCard(content="采用方案C", chat_time=at(11), user_ids=["bob"])],
+    )
+    experience = Experience(content="", chat_time=at(20), user_ids=[],
+                            extra=ExperienceExtra(card=CARD))  # fmt: skip
+    (result,) = pg_db.apply_changes(
+        None,
+        TopicChangeSet(
+            space_id=space.id,
+            accept_time=datetime.now(timezone.utc),
+            creates=[
+                TopicCreate(
+                    domain="开发",
+                    topic_name="导出",
+                    topic_summary="摘要",
+                    topic_description="描述",
+                    first_chat_time=at(0),
+                    last_chat_time=at(60),
+                    entries=[
+                        decision,
+                        experience,
+                        Timeline(content="完成评审", chat_time=at(30), user_ids=[]),
+                    ],
+                    sources=[Source(conversation_id="c1", user_id=["alice"])],
+                    anchors=[_anchor("path:a.py", "o1")],
+                )  # fmt: skip
+            ],
+        ),
+    )
+    yield space, result.topic_id
+    pg_db.delete_space(space.id)
+
+
+def _lanes(pg_db, space, *updates, conn=None):
+    own = conn is None
+    conn = conn or pg_db.pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            change = TopicChangeSet(space_id=space.id, accept_time=datetime.now(timezone.utc),
+                                    updates=list(updates))  # fmt: skip
+            results = write_change_set(cur, change, entry_lanes=True)
+        if own:
+            conn.commit()
+        return results
+    except Exception:
+        if own:
+            conn.rollback()
+        raise
+    finally:
+        if own:
+            pg_db.pool.putconn(conn)
+
+
+def _topic_row(pg_db, topic_id):
+    conn = pg_db.pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT version, topic_summary, sources, conversation_ids, anchors, anchor_keys,
+                          last_chat_time FROM project_memory.topics WHERE id = %s""",
+                (topic_id,),
+            )
+            row = cur.fetchone()
+        conn.rollback()
+    finally:
+        pg_db.pool.putconn(conn)
+    return dict(zip(("version", "summary", "sources", "conversation_ids", "anchors",
+                     "anchor_keys", "last_chat_time"), row, strict=True))  # fmt: skip
+
+
+def _entries(pg_db, topic_id):
+    (topic,) = pg_db.get_topics_detail(None, [topic_id])
+    return topic
+
+
+def _update(topic_id, **kw):
+    return TopicUpdate(topic_id=topic_id, expected_version=999, **kw)  # a stale version
+
+
+def test_the_header_merges_without_the_version_fence(pg_db, topic):
+    space, topic_id = topic
+    before = _topic_row(pg_db, topic_id)
+    _lanes(
+        pg_db,
+        space,
+        _update(
+            topic_id,
+            add_sources=[Source(conversation_id="c2", user_id=["bob"])],
+            anchors=[_anchor("path:a.py", "o2", strength="strong"), _anchor("path:b.py", "o3")],
+            last_chat_time=at(5),  # older than the stored one: never moves it back
+            upsert_entries=[Timeline(content="新进展", chat_time=at(70), user_ids=[])],
+        ),
+    )
+    after = _topic_row(pg_db, topic_id)
+    assert after["version"] == before["version"]  # no header text rewritten
+    assert after["conversation_ids"] == ["c1", "c2"]
+    assert after["anchor_keys"] == ["path:a.py", "path:b.py"]
+    first = after["anchors"][0]
+    assert (first["observation_ids"], first["strength"]) == (["o1", "o2"], "strong")
+    assert after["last_chat_time"] == before["last_chat_time"] == at(60)
+    # A later chat time does move it; rewriting the summary is what bumps the version.
+    _lanes(pg_db, space, _update(topic_id, last_chat_time=at(90), topic_summary="新摘要"))
+    after = _topic_row(pg_db, topic_id)
+    assert (after["version"], after["summary"], after["last_chat_time"]) == (
+        before["version"] + 1, "新摘要", at(90)
+    )  # fmt: skip
+    _lanes(pg_db, space, _update(topic_id, topic_summary="新摘要"))
+    assert _topic_row(pg_db, topic_id)["version"] == before["version"] + 1
+
+
+def test_timeline_only_appends_under_stable_ids(pg_db, topic):
+    space, topic_id = topic
+    entry_id = stable_entry_id("timeline", "episode-1:draft-1")
+    assert entry_id.startswith("timeline_") and entry_id == stable_entry_id(
+        "timeline", "episode-1:draft-1"
+    )
+    progress = Timeline(id=entry_id, content="上线导出", chat_time=at(70), user_ids=[])
+    _lanes(pg_db, space, _update(topic_id, upsert_entries=[progress]))
+    # The same entry committed again (a retried stage), even reworded, stays one row as stored.
+    again = progress.model_copy(update={"content": "上线导出（重试）"})
+    _lanes(pg_db, space, _update(topic_id, upsert_entries=[again]))
+    timeline = {t.id: t.content for t in _entries(pg_db, topic_id).timeline}
+    assert timeline[entry_id] == "上线导出" and len(timeline) == 2
+
+
+def test_experience_updates_check_the_entry_row_version(pg_db, topic):
+    space, topic_id = topic
+    (stored,) = _entries(pg_db, topic_id).experiences
+    changed = stored.model_copy(
+        update={"extra": ExperienceExtra(card={**CARD, "principle": "先读代码再改"})}
+    )
+    _lanes(pg_db, space, _update(topic_id, upsert_entries=[changed]))
+    (current,) = _entries(pg_db, topic_id).experiences
+    assert (current.version, current.extra.card.principle) == (stored.version + 1, "先读代码再改")
+    stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "principle": "旧"})})
+    with pytest.raises(VersionConflictError, match="experience"):
+        _lanes(pg_db, space, _update(topic_id, upsert_entries=[stale]))
+    assert _entries(pg_db, topic_id).experiences[0].extra.card.principle == "先读代码再改"
+
+
+def test_decisions_append_history_and_never_write_conflicts(pg_db, topic):
+    space, topic_id = topic
+    (stored,) = _entries(pg_db, topic_id).decisions
+    revised = stored.model_copy(
+        update={
+            "content": "采用方案B",
+            "conflicts": [],
+            "history": [
+                *stored.history,
+                DecisionCard(content="采用方案A", chat_time=at(10), user_ids=["alice"],
+                             change_source=EntrySource(message_id="m9", quote="改成 B")),
+            ],
+        }
+    )  # fmt: skip
+    new = Decision(content="另一条", chat_time=at(80), user_ids=["alice"],
+                   conflicts=[ConflictCard(content="x", chat_time=at(80), user_ids=["bob"])])  # fmt: skip
+    _lanes(pg_db, space, _update(topic_id, upsert_entries=[revised, new]))
+    decisions = {d.content: d for d in _entries(pg_db, topic_id).decisions}
+    current = decisions["采用方案B"]
+    assert [h.content for h in current.history] == ["采用方案A"]
+    # The stored conflict row is left alone; the new decision gets none.
+    assert [c.content for c in current.conflicts] == ["采用方案C"]
+    assert decisions["另一条"].conflicts == []
+
+
+def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):
+    space, topic_id = topic
+    (stored,) = _entries(pg_db, topic_id).experiences
+    stale = stored.model_copy(update={"version": stored.version + 5})
+    conn = pg_db.pool.getconn()
+    try:
+        update = _update(
+            topic_id,
+            upsert_entries=[
+                Timeline(content="先写进展", chat_time=at(70), user_ids=[]),
+                stale,
+            ],
+        )
+        with pytest.raises(VersionConflictError):
+            _lanes(pg_db, space, update, conn=conn)
+        with conn.cursor() as cur:  # the transaction is still usable after the lane's rollback
+            cur.execute(
+                """SELECT count(*) FROM project_memory.project_entries
+                   WHERE topic_id = %s AND entry_type = 'timeline'""",
+                (topic_id,),
+            )
+            assert cur.fetchone()[0] == 2  # the timeline lane before it was applied
+            cur.execute("SELECT status FROM project_memory.project_entries WHERE topic_id = %s "
+                        "AND status = %s", (topic_id, int(EntryStatus.CONFLICT)))  # fmt: skip
+            assert len(cur.fetchall()) == 1
+        conn.rollback()  # the caller decides: an Add stage rolls back and retries
+    finally:
+        pg_db.pool.putconn(conn)
+    assert len(_entries(pg_db, topic_id).timeline) == 1
+
+
+def test_lanes_leave_other_callers_on_the_version_fence(pg_db, topic):
+    space, topic_id = topic
+    with pytest.raises(VersionConflictError):
+        pg_db.apply_changes(
+            None,
+            TopicChangeSet(
+                space_id=space.id,
+                accept_time=datetime.now(timezone.utc),
+                updates=[TopicUpdate(topic_id=topic_id, expected_version=999)],
+            ),
+        )
+    assert json.dumps(_topic_row(pg_db, topic_id)["anchors"])  # untouched and readable
