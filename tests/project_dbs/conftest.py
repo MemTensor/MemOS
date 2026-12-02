@@ -73,7 +73,9 @@ def pg_db(pg_conn):
     kwargs["db_name"] = kwargs.pop("dbname")
     # zhparser is usually not installed locally; the schema is the same with simple
     store = PostgresProjectDB(
-        PostgresProjectDBConfig(**kwargs, text_search_parser="simple", embedding_dimension=DIM)
+        PostgresProjectDBConfig(
+            **kwargs, text_search_parser="simple", embedding_dimension=DIM, auto_init=True
+        )
     )
     yield store
     store.close()
@@ -94,6 +96,7 @@ def add_topic(db, space_id: str, domain: str) -> str:
 
     now = datetime.now(timezone.utc)
     (result,) = db.apply_changes(
+        None,
         TopicChangeSet(
             space_id=space_id,
             accept_time=now,
@@ -108,6 +111,6 @@ def add_topic(db, space_id: str, domain: str) -> str:
                     entries=[Decision(content="c", chat_time=now, user_ids=[])],
                 )
             ],
-        )
+        ),
     )
     return result.topic_id
