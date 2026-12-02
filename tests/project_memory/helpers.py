@@ -67,3 +67,25 @@ def add_store_on(config: dict):
     install_project_schema(config)
     pool = project_db_on(config["dsn"], config["schema_name"]).pool
     return PostgresAddStore(config, pool=pool)
+
+
+def drain(db, steps, *, lease_seconds: int = 600, limit: int = 200) -> int:
+    """Run claimable Add jobs as the queue's Workers do, earliest stage first, until none is
+    left; returns how many stage runs happened (failed ones included)."""
+    from datetime import timedelta
+
+    from memos.project_memory.add_queue import Worker
+
+    lease = timedelta(seconds=lease_seconds)
+    workers = sorted((Worker(db, step, 1, lease) for step in steps), key=lambda w: w.step.stage)
+    runs = 0
+    while runs < limit:
+        for worker in workers:
+            job = db.claim_job(worker.step.stage, lease)
+            if job is not None:
+                worker.run_job(job)
+                runs += 1
+                break
+        else:
+            return runs
+    raise AssertionError("Add jobs kept running")

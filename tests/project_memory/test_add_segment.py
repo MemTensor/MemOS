@@ -1,0 +1,200 @@
+"""S1 (SegmentStep) on PostgreSQL: one Add request is one Turn; a work switch splits."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from memos.project_dbs.item import AddStage
+from memos.project_memory.add_acceptance import AddAcceptance
+from memos.project_memory.add_queue.steps import SegmentStep, StepContext
+from memos.project_memory.judge import Answer, ModelError
+from tests.project_memory import test_add_store
+from tests.project_memory.helpers import drain
+
+
+add_store = test_add_store.add_store
+
+
+@pytest.fixture
+def space(add_store):
+    with add_store.transaction() as cursor:
+        cursor.execute("INSERT INTO spaces (id, project_id, space_name) VALUES ('s', 'p', 'S')")
+    return "s"
+
+
+def _accept(acceptance, task, *texts, conversation="chat"):
+    return acceptance.accept(
+        SimpleNamespace(
+            task_id=task,
+            user_id=f"user-{task}",
+            space_ids=["s"],
+            conversation_id=conversation,
+            messages=[
+                message
+                for i, text in enumerate(texts)
+                for message in (
+                    {"message_id": f"{task}:{i}", "role": "user", "content": text},
+                    {"message_id": f"{task}:{i}:a", "role": "assistant", "content": "ok " + text},
+                )
+            ],
+        )
+    )
+
+
+def _judge(switch=(), continues="yes", calls=None):
+    """Switch answers per question key ("t1", ...) and the continuation answer."""
+
+    def judge(scope, state, questions):
+        if calls is not None:
+            calls.append((scope, state))
+        if scope == "episode.switch":
+            return {q: Answer(q, "yes" if q in switch else "no") for q in questions}
+        return {q: Answer(q, continues) for q in questions}
+
+    hub = Mock()
+    hub.judge.side_effect = judge
+    return hub
+
+
+def _embedder(texts):
+    return [[1.0, float(len(text)), 0.5] for text in texts]
+
+
+def _jobs(store):
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT j.*, e.message_seq_start, e.message_seq_end, e.previous_episode_id AS ep_prev
+               FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+               ORDER BY e.message_seq_start"""
+        )
+        return cursor.fetchall()
+
+
+def _turns(store):
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT turn_id, message_ids, content, embedding IS NOT NULL AS embedded
+               FROM turns ORDER BY turn_id"""
+        )
+        return cursor.fetchall()
+
+
+def test_one_request_is_one_turn_and_a_switch_splits(add_store, project_db, space):
+    calls = []
+    acceptance = AddAcceptance(add_store, db=project_db)
+    _accept(acceptance, "t1", "Fix the export.", "And its retry.")
+    _accept(acceptance, "t2", "Now the docs.")
+    _accept(acceptance, "t3", "Docs: add the index.")
+    (episode_id,) = acceptance.close_open("s")
+    step = SegmentStep(
+        project_db, StepContext(add_store, _judge({"t1"}, calls=calls), embedder=_embedder)
+    )
+    assert drain(project_db, [step]) == 1
+
+    # Three requests, three Turns over every non-system message of each request.
+    turns = _turns(add_store)
+    assert [(t["turn_id"], t["message_ids"]) for t in turns] == [
+        ("t1:0", ["t1:0", "t1:0:a", "t1:1", "t1:1:a"]),
+        ("t2:0", ["t2:0", "t2:0:a"]),
+        ("t3:0", ["t3:0", "t3:0:a"]),
+    ]
+    assert turns[0]["content"].startswith("成员：Fix the export.\nAnd its retry.")
+    assert all(t["embedded"] for t in turns)
+    ((scope, state),) = calls  # no previous Episode: only the switch question
+    assert scope == "episode.switch" and len(state["turns"]) == 3
+
+    first, second = _jobs(add_store)
+    assert first["episode_id"] == episode_id
+    assert (first["message_seq_start"], first["message_seq_end"], first["stage"]) == (1, 4, 2)
+    assert (second["message_seq_start"], second["message_seq_end"], second["stage"]) == (5, 8, 2)
+    assert second["previous_episode_id"] == second["ep_prev"] == episode_id
+    assert first["task_ids"] == ["t1"] and second["task_ids"] == ["t2", "t3"]
+    assert second["user_id"] == "user-t2" and second["domain_ids"] == []
+    assert first["organize_result"]["task_ranges"] == {"t1": [1, 4]}
+    assert second["organize_result"]["task_ranges"] == {"t2": [5, 6], "t3": [7, 8]}
+    assert set(second["organize_result"]["task_owners"]) == {"t2", "t3"}
+    assert first["organize_result"]["close"]["reason"] == "work_switch"
+    assert second["organize_result"]["close"]["reason"] == "idle"
+    assert first["organize_result"]["boundary"]["continues_previous"] is False
+    assert second["organize_result"]["boundary"]["switch"] is True
+    assert first["lease_token"] is None and first["attempt"] == 0
+
+    # Each Task's status follows its own Episode; Turn sizes moved with the Turns.
+    assert acceptance.status("t2", "user-t2")["status"] == "in_progress"
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT episode_id, event, stage, detail FROM add_episode_events
+               ORDER BY episode_id, at, id"""
+        )
+        events = cursor.fetchall()
+    by_episode = {}
+    for row in events:
+        by_episode.setdefault(row["episode_id"], []).append(row)
+    assert [r["detail"]["turn_id"] for r in by_episode[second["episode_id"]]
+            if r["event"] == "turn"] == ["t2:0", "t3:0"]  # fmt: skip
+    assert [r["event"] for r in by_episode[episode_id] if r["event"] != "turn"] == [
+        "opened", "closed", "claimed", "stage_done"
+    ]  # fmt: skip
+    done = by_episode[episode_id][-1]["detail"]
+    assert done["next_stage"] == "extract" and done["label"] == "segment"
+    # A split-off Episode skips S1: it waits for S2.
+    assert project_db.claim_job(AddStage.SEGMENT, timedelta(seconds=5)) is None
+
+
+def test_continuation_compares_with_the_previous_episode(add_store, project_db, space):
+    calls = []
+    acceptance = AddAcceptance(add_store, db=project_db)
+    step = SegmentStep(project_db, StepContext(add_store, _judge(continues="no", calls=calls)))
+    _accept(acceptance, "t1", "Fix the export.")
+    acceptance.close_open("s")
+    drain(project_db, [step])
+    _accept(acceptance, "t2", "Now the docs.")
+    (second,) = acceptance.close_open("s")
+    drain(project_db, [step])
+    # The previous Episode is not extracted yet: its last Turn stands in for its summary.
+    assert [scope for scope, _ in calls] == ["episode.boundary"]
+    assert calls[0][1]["previous"]["summary"] == "成员：Fix the export.\nAgent：ok Fix the export."
+    job = next(row for row in _jobs(add_store) if row["episode_id"] == second)
+    assert job["organize_result"]["boundary"] == {
+        "starts": [0], "continues_previous": False, "judged": True, "reasons": []
+    }  # fmt: skip
+    assert len(_turns(add_store)) == 2 and not any(t["embedded"] for t in _turns(add_store))
+
+
+def test_continuation_outage_is_retried_then_assumes_continuity(add_store, project_db, space):
+    acceptance = AddAcceptance(add_store, db=project_db)
+    hub = Mock()
+    hub.judge.side_effect = ModelError("judge down")
+
+    def embed(_texts):
+        raise RuntimeError("embedder down")
+
+    step = SegmentStep(project_db, StepContext(add_store, hub, embedder=embed))
+    _accept(acceptance, "t1", "Fix the export.")
+    acceptance.close_open("s")
+    drain(project_db, [step])
+    _accept(acceptance, "t2", "More on the export.")
+    (second,) = acceptance.close_open("s")
+    # Two failed tries are counted; the third falls back instead of failing the Episode.
+    assert drain(project_db, [step]) == 3
+    job = next(row for row in _jobs(add_store) if row["episode_id"] == second)
+    assert (job["stage"], job["outcome"], job["attempt"]) == (2, "pending", 0)
+    assert job["organize_result"]["warnings"] == ["BOUNDARY_MODEL_UNAVAILABLE"]
+    assert job["organize_result"]["boundary"]["continues_previous"] is True
+    assert job["organize_result"]["boundary"]["judged"] is False
+    # The Turns are kept without vectors when the embedder is down.
+    assert [t["embedded"] for t in _turns(add_store)] == [False, False]
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT detail->>'next_stage' AS next, detail->>'error' AS error
+               FROM add_episode_events WHERE episode_id = %s AND event = 'stage_done'
+               ORDER BY at, id""",
+            (second,),
+        )
+        assert [(r["next"], r["error"]) for r in cursor.fetchall()] == [
+            ("retry_wait", "ModelError"), ("retry_wait", "ModelError"), ("extract", None)
+        ]  # fmt: skip
