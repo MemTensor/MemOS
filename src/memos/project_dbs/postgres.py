@@ -39,6 +39,7 @@ from memos.project_dbs.item import (
     AddOutcome,
     AddStage,
     AnyEntry,
+    ChunkHit,
     ConversationMessage,
     Domain,
     DomainUpdate,
@@ -49,6 +50,7 @@ from memos.project_dbs.item import (
     EvidenceMessage,
     EvidenceTurn,
     Message,
+    MessageChunk,
     MessageHit,
     Page,
     SearchHit,
@@ -248,6 +250,14 @@ def _turn(row: tuple) -> dict:
         "episode_id": episode_id,
         "topic_id": topic_id,
     }  # fmt: skip
+
+
+_CHUNK_FIELDS = tuple(name for name in MessageChunk.model_fields if name != "embedding")
+_CHUNK_COLS = ", ".join(f"k.{name}" for name in _CHUNK_FIELDS)
+
+
+def _chunk(row: tuple) -> MessageChunk:
+    return MessageChunk.model_validate(dict(zip(_CHUNK_FIELDS, row, strict=True)))
 
 
 # A job fails for good at its third failure in one stage.
@@ -1420,6 +1430,174 @@ class PostgresProjectDB(BaseProjectDB):
                 template="(%s, %s, %s, %s, %s, %s::vector)",
                 page_size=len(turns),
             )
+
+    # ---------- Add: message chunks ----------
+    def insert_chunks(self, cur: Any | None, chunks: list[MessageChunk]) -> list[MessageChunk]:
+        if not chunks:
+            return []
+        from psycopg2.extras import execute_values
+
+        out = [chunk.model_copy() for chunk in chunks]
+        with self._cursor(cur) as cur:
+            last: dict[tuple[str, str], int] = {}
+            for key in sorted({(c.project_id, c.conversation_key) for c in out}):
+                # chunk_seq is per conversation: writers of one conversation take turns.
+                lock = json.dumps([self.schema, "chunks", *key])
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock,))
+                cur.execute(
+                    f"""SELECT COALESCE(MAX(chunk_seq), 0) FROM {self.schema}.message_chunks
+                        WHERE project_id = %s AND conversation_key = %s""",
+                    key,
+                )
+                last[key] = cur.fetchone()[0]
+            for chunk in out:
+                key = (chunk.project_id, chunk.conversation_key)
+                last[key] += 1
+                chunk.chunk_seq = last[key]
+            execute_values(
+                cur,
+                f"""INSERT INTO {self.schema}.message_chunks (id, project_id, conversation_key,
+                        chunk_seq, chunk_kind, prefix, message_seq_start, message_seq_end,
+                        source_refs, content, token_count, embedding, embed_status,
+                        embed_attempt)
+                    VALUES %s""",
+                [
+                    (
+                        c.id,
+                        c.project_id,
+                        c.conversation_key,
+                        c.chunk_seq,
+                        c.chunk_kind,
+                        c.prefix,
+                        c.message_seq_start,
+                        c.message_seq_end,
+                        _json([ref.model_dump() for ref in c.source_refs]),
+                        c.content,
+                        c.token_count,
+                        _vector_text(c.embedding) if c.embedding is not None else None,
+                        c.embed_status,
+                        c.embed_attempt,
+                    )
+                    for c in out
+                ],  # fmt: skip
+                template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s)",
+                page_size=len(out),
+            )
+        return out
+
+    def list_pending_chunks(self, limit: int = 100, max_attempts: int = 3) -> list[MessageChunk]:
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {_CHUNK_COLS} FROM {self.schema}.message_chunks k
+                    WHERE k.embed_status IN ('pending', 'failed')
+                      AND (k.embed_status = 'pending' OR k.embed_attempt < %s)
+                    ORDER BY k.update_time, k.id LIMIT %s""",
+                (max_attempts, limit),
+            )
+            return [_chunk(row) for row in cur.fetchall()]
+
+    def set_chunk_embeddings(self, cur: Any | None, results: dict[str, list[float] | None]) -> None:
+        if not results:
+            return
+        from psycopg2.extras import execute_values
+
+        with self._cursor(cur) as cur:
+            execute_values(
+                cur,
+                f"""UPDATE {self.schema}.message_chunks k
+                    SET embedding = v.embedding::vector,
+                        embed_status = CASE WHEN v.embedding IS NULL THEN 'failed'
+                                            ELSE 'done' END,
+                        embed_attempt = k.embed_attempt + 1, update_time = clock_timestamp()
+                    FROM (VALUES %s) AS v(id, embedding)
+                    WHERE k.id = v.id AND k.embed_status IN ('pending', 'failed')""",
+                [
+                    (chunk_id, _vector_text(vector) if vector is not None else None)
+                    for chunk_id, vector in results.items()
+                ],
+                template="(%s, %s::text)",
+                page_size=len(results),
+            )
+
+    def _search_chunks(
+        self, cur: Any | None, space_ids: list[str], query: str | list[float], top_k: int
+    ) -> list[ChunkHit]:
+        semantic = not isinstance(query, str)
+        if semantic:
+            measure, terms, head = "k.embedding <=> %s::vector", "", [_vector_text(query)]
+            match, order = "k.embedding IS NOT NULL", "ASC"
+        else:
+            measure, head = "ts_rank_cd(k.search_tsv, q.value)", [self._ts_config, query]
+            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
+            match, order = "k.search_tsv @@ q.value", "DESC"
+        with self._cursor(cur) as cur:
+            cur.execute(
+                f"""SELECT {_CHUNK_COLS}, e.space_id, e.id, {measure} AS measure
+                    FROM {self.schema}.message_chunks k{terms}
+                    JOIN LATERAL (
+                        SELECT e.id, e.space_id
+                        FROM {self.schema}.episodes e
+                        JOIN {self.schema}.spaces s ON s.id = e.space_id
+                        WHERE s.project_id = k.project_id
+                          AND e.conversation_key = k.conversation_key
+                          AND k.message_seq_start >= e.message_seq_start
+                          AND k.message_seq_end <= e.message_seq_end
+                          AND e.space_id = ANY(%s)
+                        ORDER BY e.space_id, e.id LIMIT 1) e ON true
+                    WHERE {match} AND k.project_id IN (
+                        SELECT project_id FROM {self.schema}.spaces WHERE id = ANY(%s))
+                    ORDER BY measure {order}, k.id LIMIT %s""",
+                [*head, list(space_ids), list(space_ids), top_k],
+            )
+            rows = cur.fetchall()
+        width = len(_CHUNK_FIELDS)
+        return [
+            ChunkHit(
+                chunk=_chunk(row[:width]),
+                space_id=row[width],
+                episode_id=row[width + 1],
+                score=1 - row[-1] if semantic else row[-1],
+            )
+            for row in rows
+        ]
+
+    def search_chunks_by_embedding(
+        self, cur: Any | None, space_ids: list[str], query_vec: list[float], top_k: int = 20
+    ) -> list[ChunkHit]:
+        if not space_ids or top_k <= 0:
+            return []
+        return self._search_chunks(cur, space_ids, query_vec, top_k)
+
+    def search_chunks_by_fulltext(
+        self, cur: Any | None, space_ids: list[str], query_text: str, top_k: int = 20
+    ) -> list[ChunkHit]:
+        if not space_ids or not query_text.strip() or top_k <= 0:
+            return []
+        return self._search_chunks(cur, space_ids, query_text, top_k)
+
+    def delete_messages(
+        self, cur: Any | None, project_id: str, conversation_key: str, message_ids: list[str]
+    ) -> int:
+        if not message_ids:
+            return 0
+        with self._cursor(cur) as cur:
+            cur.execute(
+                f"""DELETE FROM {self.schema}.messages
+                    WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s)
+                    RETURNING message_seq""",
+                (project_id, conversation_key, list(message_ids)),
+            )
+            seqs = [row[0] for row in cur.fetchall()]
+            if seqs:
+                cur.execute(
+                    f"""DELETE FROM {self.schema}.message_chunks
+                        WHERE project_id = %s AND conversation_key = %s
+                          AND EXISTS (SELECT 1 FROM unnest(%s::bigint[]) AS gone(seq)
+                                      WHERE gone.seq BETWEEN message_seq_start
+                                                         AND message_seq_end)""",
+                    (project_id, conversation_key, seqs),
+                )
+        return len(seqs)
 
     # ---------- Add jobs ----------
     def _job(self, row: tuple) -> AddJob:

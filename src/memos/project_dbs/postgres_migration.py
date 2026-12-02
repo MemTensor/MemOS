@@ -73,14 +73,21 @@ def is_legacy_layout(cursor: Any, schema: str = SCHEMA) -> bool:
 
 def upgrade_spec_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> bool:
     """Bring an install of an earlier spec revision up to date: messages.msg_seq became
-    message_seq, and the turns table was added (`ddl` is idempotent and creates it). Returns
-    whether anything changed."""
+    message_seq, messages.attachments was added, and the turns and message_chunks tables were
+    added (`ddl` is idempotent and creates them). Returns whether anything changed."""
     changed = False
     with tuple_cursor(cursor) as cur:
-        if "msg_seq" in _columns(cur, schema, "messages"):
+        columns = _columns(cur, schema, "messages")
+        if "msg_seq" in columns:
             cur.execute(f"ALTER TABLE {schema}.messages RENAME COLUMN msg_seq TO message_seq")
             changed = True
-        if not _exists(cur, schema, "turns"):
+        if "attachments" not in columns:
+            cur.execute(
+                f"""ALTER TABLE {schema}.messages ADD COLUMN attachments JSONB NOT NULL
+                    DEFAULT '[]'::JSONB CHECK (jsonb_typeof(attachments) = 'array')"""
+            )
+            changed = True
+        if not _exists(cur, schema, "turns") or not _exists(cur, schema, "message_chunks"):
             cur.execute(ddl)
             changed = True
     return changed
