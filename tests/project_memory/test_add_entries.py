@@ -13,6 +13,7 @@ from memos.project_memory.add_queue.steps import (
     TopicStep,
 )
 from memos.project_memory.add_queue.steps import entries as entries_module
+from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
 from tests.project_memory.helpers import drain
 from tests.project_memory.test_add_topics import _add, hub_for
@@ -91,30 +92,141 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
         ]
 
 
-def test_a_concurrent_topic_change_is_merged_again(add_store, project_db, space, monkeypatch):
-    hub = _merge_hub()
+def _lane_hub():
+    """The seed message is a decision that Formation makes a Topic of; later Episodes attach to
+    the first recalled Topic. "Pool size ..." restates the decision (reaffirm); anything else is
+    a timeline record and an experience."""
+    hub = Mock()
+
+    def write(scope, _prompt, inputs):
+        if scope == "episode.extract":
+            message = inputs["episode"][0]
+            text = message["content"]
+            draft = {"message_id": message["id"], "quote": text, "content": text}
+            drafts = (
+                [{**draft, "kind": "decision"}]
+                if text.startswith("Pool size")
+                else [{**draft, "kind": "timeline"},
+                      {**draft, "kind": "experience",
+                       "card": {"task_intent": "pool", "problem": text, "principle": text}}]
+            )  # fmt: skip
+            return {"episode_summary": "connection pool sizing " + text, "drafts": drafts}
+        if scope == "episode.assign":
+            if not inputs["candidates"]:
+                return {"action": "stage"}
+            return {"action": "attach", "topic_id": inputs["candidates"][0]["id"],
+                    "relationship": "same_work", "same_deliverable": True,
+                    "positive_basis": "same_goal", "independently_deliverable": False,
+                    "affects_existing_decisions": True}  # fmt: skip
+        if scope == "episode.formation":
+            ids = [ep["id"] for ep in inputs["episodes"]]
+            return {"clusters": [{"episode_ids": ids, "name": "Connection pool sizing",
+                                  "deliverable": "connection pool sizing",
+                                  "independently_deliverable": True,
+                                  "affects_existing_decisions": False}]}  # fmt: skip
+        if scope == "dec.update":
+            (row,) = inputs["decisions"]
+            return {"results": [{"n": 1, "decision_id": row["id"], "action": "reaffirm"}]}
+        if scope == "exp.merge":
+            return {"action": "add"}
+        raise AssertionError(f"Unexpected model operation {scope}")
+
+    hub.write.side_effect = write
+    hub.judge.side_effect = lambda scope, state, questions: {
+        q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions
+    }
+    return hub
+
+
+def _two_attached(add_store, project_db, hub, first, second):
+    """A Topic from a seed Episode, then two Episodes of other conversations attached to it and
+    waiting for S4; returns the step context, their ids and the Topic as it is now."""
     acceptance = AddAcceptance(add_store, db=project_db)
-    steps = _all_steps(project_db, add_store, hub, formation_count=1)
+    ctx = StepContext(add_store, hub, formation_count=1)
+    steps = [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
+             TopicStep(project_db, ctx), EntryStep(project_db, ctx)]  # fmt: skip
+    _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
+    drain(project_db, steps)
+    ids = [_add(acceptance, "t1", first, conversation="a"),
+           _add(acceptance, "t2", second, conversation="b")]  # fmt: skip
+    drain(project_db, steps[:3])
+    assert [add_store.load_episode(eid)["stage"] for eid in ids] == [4, 4]
+    (topic,) = add_store.read_topics("s")
+    return ctx, ids, topic
+
+
+def _race(monkeypatch, project_db, ctx):
+    """The first S4 run reads its Topic, then the other Episode's S4 commits before it writes."""
     work = entries_module.EntryStep.work
     runs = []
 
     def racing_work(self, job):
         result = work(self, job)
-        runs.append(job.attempt)
+        runs.append((job.episode_id, job.attempt))
         if len(runs) == 1:
-            # Another Episode's commit lands on the Topic between the read and the write.
-            with add_store.transaction() as cursor:
-                cursor.execute("UPDATE topics SET version = version + 1")
+            drain(project_db, [EntryStep(project_db, ctx)])
         return result
 
     monkeypatch.setattr(entries_module.EntryStep, "work", racing_work)
-    episode_id = _add(acceptance, "t1", "Pool size is 8 connections.")
-    drain(project_db, steps)
-    assert runs == [0, 1]  # the conflict failed the first try; the retry merged again
-    episode = add_store.load_episode(episode_id)
-    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (5, "committed", 0)
+    drain(project_db, [EntryStep(project_db, ctx)])
+    return runs
+
+
+def _lanes(add_store, episode_id):
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT organize_result FROM add_jobs WHERE episode_id = %s", (episode_id,))
+        return cursor.fetchone()["organize_result"].get("lanes")
+
+
+def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space, monkeypatch):
+    first, second = "Raised the pool after timeouts.", "Lowered the idle timeout."
+    ctx, ids, before = _two_attached(add_store, project_db, _lane_hub(), first, second)
+    runs = _race(monkeypatch, project_db, ctx)
+    assert sorted(runs) == sorted((eid, 0) for eid in ids)  # no retry: no version failure
+    for eid in ids:
+        episode = add_store.load_episode(eid)
+        assert (episode["stage"], episode["outcome"]) == (5, "committed")
+        assert _lanes(add_store, eid) == dict.fromkeys(
+            ("decision", "experience", "timeline"), "committed"
+        )
     (topic,) = add_store.read_topics("s")
-    assert [d["content"] for d in topic["decisions"]] == ["Pool size is 8 connections."]
+    assert sorted(t["content"] for t in topic["timeline"]) == sorted([first, second])
+    assert sorted(e["card"]["principle"] for e in topic["experiences"]) == sorted([first, second])
+    assert topic["version"] == before["version"]  # entries never move the Topic version
+    assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged
+
+
+def test_a_changed_entry_row_is_merged_again(add_store, project_db, space, monkeypatch):
+    statement = "Pool size is 8 connections."
+    ctx, ids, before = _two_attached(add_store, project_db, _lane_hub(), statement, statement)
+    (decision,) = before["decisions"]
+    runs = _race(monkeypatch, project_db, ctx)
+    late = runs[0][0]  # read first, wrote last: the decision row it reaffirmed had moved on
+    assert runs[-1] == (late, 1) and len(runs) == 3
+    for eid in ids:
+        episode = add_store.load_episode(eid)
+        assert (episode["stage"], episode["outcome"], episode["attempt"]) == (5, "committed", 0)
+    (topic,) = add_store.read_topics("s")
+    (merged,) = topic["decisions"]
+    assert merged["id"] == decision["id"] and merged["row_version"] == decision["row_version"] + 2
+    # Both reaffirmations landed: the seed statement first, then each Episode's once.
+    assert merged["sources"][0]["message_id"] == "t0"
+    assert sorted(s["message_id"] for s in merged["sources"]) == ["t0", "t1", "t2"]
+
+
+def test_a_disabled_type_is_a_skipped_lane(add_store, project_db, space, monkeypatch):
+    from memos.project_memory import config
+
+    monkeypatch.setattr(config, "ENTRY_TYPES", frozenset({"decision", "timeline"}))
+    acceptance = AddAcceptance(add_store, db=project_db)
+    episode_id = _add(acceptance, "t0", "Pool size is 8 connections.")
+    drain(project_db, _all_steps(project_db, add_store, _lane_hub(), formation_count=1))
+    assert add_store.load_episode(episode_id)["outcome"] == "committed"
+    assert _lanes(add_store, episode_id) == {
+        "decision": "committed",
+        "experience": "skipped",
+        "timeline": "committed",
+    }
 
 
 def test_a_deleted_topic_ends_the_job_failed_at_once(add_store, project_db, space):

@@ -80,7 +80,7 @@ def test_decision_defaults_and_embedding_excluded():
     dumped = d.model_dump()
     assert dumped["entry_type"] == "decision" and dumped["status"] == EntryStatus.ACTIVE == 0
     assert dumped["history"] == [] and dumped["conflicts"] == []
-    assert dumped["extra"] == {"sources": [], "user_labels": {}}
+    assert dumped["extra"] == {"citations": [], "sources": [], "user_labels": {}}
     assert "embedding" not in dumped
     card = DecisionCard(content="A", chat_time=NOW, user_ids=[], embedding=[0.1])
     assert "embedding" not in card.model_dump()
