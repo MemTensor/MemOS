@@ -165,7 +165,13 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
             SimpleNamespace(user_id="member", space_ids=["test"], async_mode="sync",
                             messages=[{"role": "user", "content": "Weekly review stays."}])
         )  # fmt: skip
-        assert (sync["status"], sync["success"]) == ("completed", True)
+        # async_mode is ignored: the request returns at once and the Workers finish it.
+        assert (sync["status"], sync["success"]) == ("running", True)
+        assert "memory_view" not in sync
+        deadline = time.monotonic() + 10
+        while runtime.status(sync["task_id"], "member")["status"] != "completed":
+            assert time.monotonic() < deadline, "the Workers did not finish the Add"
+            time.sleep(0.05)
         task = _add(runtime, "alice", "Open conversation.", run=False)["task_id"]
         assert runtime.status(task, "alice")["status"] == "completed"  # still open
         with store.transaction() as cur:
@@ -446,3 +452,18 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
     assert _image_status(store) == "pending"
     _drain(runtime)
     assert _image_status(store) == "done"
+
+
+def test_personal_only_content_skips_the_project_path(store):
+    """memory_content / doc_path without role messages leave project memory out, without 422."""
+    project_db = project_db_on(os.environ["PG_TEST_DSN"], store.schema_name)
+    runtime = _runtime(store, project_db, Mock())
+    result = runtime.accept(
+        SimpleNamespace(user_id="member", space_ids=["test"], task_id="t-personal",
+                        memory_content="Personal note.", doc_path=None,
+                        messages=[{"type": "text", "text": "Personal note."}])
+    )  # fmt: skip
+    assert result == {"success": True, "task_id": "t-personal", "status": "completed"}
+    with store.transaction() as cur:
+        cur.execute("SELECT count(*) AS n FROM add_jobs WHERE 't-personal' = ANY(task_ids)")
+        assert cur.fetchone()["n"] == 0
