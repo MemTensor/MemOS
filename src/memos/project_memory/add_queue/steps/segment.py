@@ -31,7 +31,7 @@ from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import _vectors
 from memos.project_memory.add_layout import aware_time, vector_values
 from memos.project_memory.add_store import record_event, stage_name
-from memos.project_memory.add_turns import EMBED_CHARS, turn_skeleton
+from memos.project_memory.add_turns import EMBED_CHARS, request_turns, turn_skeleton
 from memos.project_memory.judge import ModelError
 
 from .common import (
@@ -48,18 +48,6 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
-
-
-def request_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Non-system messages in message_seq order, grouped by the request that sent them."""
-    turns: list[list[dict[str, Any]]] = []
-    for message in messages:
-        if message["role"] == "system":
-            continue
-        if not turns or turns[-1][-1]["task_id"] != message["task_id"]:
-            turns.append([])
-        turns[-1].append(message)
-    return turns
 
 
 def turn_text(messages: list[dict[str, Any]]) -> dict[str, str]:
