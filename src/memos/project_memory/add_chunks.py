@@ -34,6 +34,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from memos.configs.project_memory_limits import LIMITS
+from memos.log import get_logger
 from memos.project_dbs.item import MessageChunk, SourceRef
 
 
@@ -41,10 +42,15 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from memos.configs.project_memory_limits import LengthSettings
+    from memos.project_dbs.base import BaseProjectDB
+
+    from .add_store import PostgresAddStore
 
     Count = Callable[[str], int]
 
 _Unit = tuple[int, int, int]  # (start, end, size): a span and its tokens or characters
+
+logger = get_logger(__name__)
 
 
 _BLANK_LINE = re.compile(r"\n[ \t]*\n")
@@ -576,3 +582,125 @@ def chunk_attachments(
         for group in _merge(pieces, budget, at_level=settings.section_min_tokens):
             builder.add(group)
     return builder.chunks
+
+
+# ---------- writing: the fast path, attachment text and the vector backfill ----------
+EMBED_CHARS = 8000  # prefix and content sent to the embedder; the stored chunk stays whole
+
+
+def _embed_text(chunk: MessageChunk) -> str:
+    return f"{chunk.prefix}\n{chunk.content}"[:EMBED_CHARS] if chunk.prefix else chunk.content
+
+
+class SourceChunks:
+    """Writes message_chunks rows and their vectors.
+
+    - `write_request`: the fast path after the acceptance transaction commits; the request's
+      new messages are chunked, embedded in one batch (one call per chunk when the batch
+      fails, the pattern of `MultiModalStructMemReader._embed_memory_items`) and inserted. A
+      chunk whose vector failed stays pending for the backfill; nothing here fails the Add.
+    - `write_attachments`: the text of attachments parsed after acceptance, once per
+      attachment.
+    - `backfill`: the queue timer embeds pending chunks and retries failed ones (three
+      attempts in all).
+    """
+
+    def __init__(
+        self,
+        store: PostgresAddStore,
+        db: BaseProjectDB,
+        embedder: Callable[[list[str]], list[list[float]]] | None,
+        settings: ChunkSettings | None = None,
+    ) -> None:
+        self.store = store
+        self.db = db
+        self.embedder = embedder
+        self.settings = settings or ChunkSettings.from_limits()
+
+    def write_request(
+        self, project_id: str, conversation_key: str, messages: Sequence[dict[str, Any]]
+    ) -> list[MessageChunk]:
+        chunks = chunk_messages(project_id, conversation_key, messages, self.settings)
+        if not chunks:
+            return []
+        wanted = [chunk for chunk in chunks if chunk.embed_status == "pending"]
+        if self.embedder is not None and wanted:
+            for chunk, vector in zip(wanted, self._vectors(wanted).values(), strict=True):
+                chunk.embed_attempt = 1
+                if vector is not None:
+                    chunk.embedding, chunk.embed_status = vector, "done"
+        return self.db.insert_chunks(None, chunks)
+
+    def write_attachments(
+        self, project_id: str, conversation_key: str, message_id: str
+    ) -> list[MessageChunk]:
+        """Chunk the parsed attachments of a message that have no chunks yet."""
+        with self.store.transaction() as cursor:
+            lock = json.dumps([self.store.schema_name, "attachment-chunks", project_id,
+                               conversation_key, message_id])  # fmt: skip
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock,))
+            cursor.execute(
+                """SELECT message_id, message_seq, role, content, chat_time, attachments
+                   FROM messages
+                   WHERE project_id = %s AND conversation_key = %s AND message_id = %s""",
+                (project_id, conversation_key, message_id),
+            )
+            message = cursor.fetchone()
+            if message is None or message["role"] == "system":
+                return []
+            cursor.execute(
+                """SELECT DISTINCT ref->>'source_path' AS path
+                   FROM message_chunks k, jsonb_array_elements(k.source_refs) ref
+                   WHERE k.project_id = %s AND k.conversation_key = %s
+                     AND ref->>'message_id' = %s
+                     AND ref->>'source_path' LIKE '/attachments/%%'""",
+                (project_id, conversation_key, message_id),
+            )
+            chunked = {int(row["path"].split("/")[2]) for row in cursor.fetchall()}
+            positions = [
+                index
+                for index, item in enumerate(message["attachments"] or [])
+                if item.get("status") == "done" and index not in chunked
+            ]
+            if not positions:
+                return []
+            chunks = chunk_attachments(
+                project_id, conversation_key, message, self.settings, positions=positions
+            )
+            inserted = self.db.insert_chunks(cursor, chunks)
+        if self.embedder is not None and inserted:
+            self.db.set_chunk_embeddings(None, self._vectors(inserted))
+        return inserted
+
+    def backfill(self, limit: int = 100) -> int:
+        """Embed chunks still waiting for a vector; returns how many got one."""
+        if self.embedder is None:
+            return 0
+        chunks = self.db.list_pending_chunks(limit)
+        if not chunks:
+            return 0
+        results = self._vectors(chunks)
+        self.db.set_chunk_embeddings(None, results)
+        return sum(vector is not None for vector in results.values())
+
+    def _vectors(self, chunks: Sequence[MessageChunk]) -> dict[str, list[float] | None]:
+        """One batch, else one call per chunk; None where the vector failed."""
+        from .add_index import _vectors
+        from .add_layout import vector_values
+
+        dim = self.store.dim
+        texts = [_embed_text(chunk) for chunk in chunks]
+        try:
+            vectors = _vectors(self.embedder, texts, dim)
+            return {c.id: vector_values(v) for c, v in zip(chunks, vectors, strict=True)}
+        except Exception as exc:
+            logger.warning("[EMBED_FALLBACK] chunk batch of %d failed (%s)", len(texts),
+                           type(exc).__name__)  # fmt: skip
+        out: dict[str, list[float] | None] = {}
+        for chunk, text in zip(chunks, texts, strict=True):
+            try:
+                out[chunk.id] = vector_values(_vectors(self.embedder, [text], dim)[0])
+            except Exception as exc:
+                logger.warning("Project chunk vector failed (%s)", type(exc).__name__)
+                out[chunk.id] = None
+        return out
