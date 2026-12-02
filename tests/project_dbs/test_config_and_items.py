@@ -17,6 +17,8 @@ from memos.project_dbs.item import (
     ExperienceCard,
     ExperienceExtra,
     JsonPart,
+    Message,
+    MessageAttachment,
     Source,
     Space,
     Topic,
@@ -281,3 +283,25 @@ def test_conflict_card_carries_id_and_source():
         id="c1", content="C", chat_time=NOW, user_ids=["b"], source=EntrySource(message_id="m")
     )
     assert card.model_dump()["source"]["message_id"] == "m"
+
+
+def test_message_attachment_items():
+    """messages.attachments: one item per image or file part, parsed in the background."""
+    image = MessageAttachment(part_index=1, type="image", url="https://x/a.png")
+    assert (image.status, image.attempt, image.text, image.locations) == ("pending", 0, None, [])
+    done = MessageAttachment.model_validate(
+        {"part_index": 0, "type": "file", "filename": "a.md", "inline_text": "# A",
+         "status": "done", "text": "# A", "locations": [{"page": 1, "start": 0}],
+         "update_time": NOW.isoformat()}
+    )  # fmt: skip
+    assert done.locations[0].model_dump() == {"page": 1, "start": 0}
+    for bad in ({"type": "audio"}, {"status": "parsing"}):
+        with pytest.raises(ValidationError):
+            MessageAttachment.model_validate({"part_index": 0, "type": "image", **bad})
+    message = Message(
+        project_id="p", conversation_key="c", message_id="m", message_seq=1, role="user",
+        content="", chat_time=NOW, accept_time=NOW, task_id="t", content_sha256="h",
+        attachments=[image],
+    )  # fmt: skip
+    assert message.attachments == [image]
+    assert Message.model_validate({**message.model_dump(), "attachments": []}).attachments == []
