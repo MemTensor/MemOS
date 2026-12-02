@@ -2,14 +2,26 @@
 
 import pytest
 
-from memos.project_memory.add_attachment import attach_plan, pending_formation_plans
+from memos.project_memory.add_attachment import (
+    attach_formation,
+    attach_plan,
+    pending_formation_plans,
+)
+from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import jsonable
 from memos.project_memory.add_merge import VersionConflictError
 from tests.project_memory import test_add_commit, test_committed_retrieval
+from tests.project_memory.test_add_commit import commit
 
 
 store = test_add_commit.store
 setup = test_committed_retrieval.setup
+
+
+def attach(store, plan, carrier_id):
+    """S3's write: attach_plan for the carrier in a transaction of its own."""
+    with store.transaction() as cursor:
+        return attach_plan(cursor, plan, carrier_id=carrier_id)
 
 
 def make_plan(store, eid, *, standalone=False):
@@ -18,7 +30,7 @@ def make_plan(store, eid, *, standalone=False):
     with store.transaction() as cursor:
         cursor.execute(
             "UPDATE add_jobs SET stage = %s, outcome = %s WHERE episode_id = %s",
-            ("done" if standalone else "organizing", "staged" if standalone else "pending", eid),
+            (5 if standalone else 3, "staged" if standalone else "pending", eid),
         )
     ep = store.load_episode(eid)
     return jsonable(
@@ -65,13 +77,11 @@ def make_plan(store, eid, *, standalone=False):
 
 def test_stage3_persists_real_ownership_once_before_entries(store):
     plan = make_plan(store, "one")
-    with pytest.raises(VersionConflictError):
-        attach_plan(store, plan, carrier_id="one", attempt=1, work_token="stale")
+    with pytest.raises(EpisodeFenceError):
+        attach(store, plan, "other")  # only the organizing Episode carries its plan
     assert not store.read_topics("space")
-    attached = attach_plan(store, plan, carrier_id="one", attempt=1, work_token="active-token")
-    assert (
-        attach_plan(store, plan, carrier_id="one", attempt=1, work_token="active-token") == attached
-    )
+    attached = attach(store, plan, "one")
+    assert attach(store, plan, "one") == attached
     (topic,) = store.read_topics("space")
     assert topic["id"] == attached["assignments"][0]["topic"]["id"] != "placeholder"
     assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
@@ -86,9 +96,9 @@ def test_stage3_persists_real_ownership_once_before_entries(store):
 
 def test_quiet_formation_attachment_survives_worker_loss(store):
     plan = make_plan(store, "staged", standalone=True)
-    attached = attach_plan(store, plan)
+    attached = attach_formation(store, plan)
     assert pending_formation_plans(store, "space") == [attached]
-    assert attach_plan(store, plan) == attached
+    assert attach_formation(store, plan) == attached
     assert store.read_staged("space") == []
     assert store.read_space("space")["formation_version"] == 1
     assert (
@@ -98,12 +108,11 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
 
 @pytest.mark.parametrize("standalone", [False, True])
 def test_entry_commit_keeps_independent_metadata_and_replays_once(store, standalone):
-    from memos.project_memory.add_commit import commit_changeset, commit_formation
+    from memos.project_memory.add_commit import commit_formation
     from memos.project_memory.add_merge import prepare_merge
 
     plan = make_plan(store, "one", standalone=standalone)
-    kwargs = {} if standalone else {"carrier_id": "one", "attempt": 1, "work_token": "active-token"}
-    attached = attach_plan(store, plan, **kwargs)
+    attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
     edit = prepare_merge(None, attached)
     edit["attachment"] = attached["attachment"]
     old = attached["assignments"][0]["topic"]
@@ -116,13 +125,13 @@ def test_entry_commit_keeps_independent_metadata_and_replays_once(store, standal
             (old["id"],),
         )
         if not standalone:
-            cur.execute("UPDATE add_jobs SET stage = 'committing' WHERE episode_id = 'one'")
+            cur.execute("UPDATE add_jobs SET stage = 4 WHERE episode_id = 'one'")
     edit["topics"][0]["embedding"] = [0, 1, 0]
 
     def finish():
         if standalone:
             return commit_formation(store, edit)
-        return commit_changeset(store, "one", 1, edit, work_token="active-token")
+        return commit(store, "one", edit)
 
     receipt = finish()
     assert finish() == receipt
@@ -141,32 +150,27 @@ def test_entry_commit_keeps_independent_metadata_and_replays_once(store, standal
 
 def test_entry_commit_detects_real_entry_change_and_allows_fixed_target_retry(store):
     from memos.project_memory.add_attachment import refresh_attached_plan
-    from memos.project_memory.add_commit import commit_changeset
     from memos.project_memory.add_merge import prepare_merge
 
     plan = make_plan(store, "one")
-    attached = attach_plan(store, plan, carrier_id="one", attempt=1, work_token="active-token")
+    attached = attach(store, plan, "one")
     with store.transaction() as cur:
         cur.execute("UPDATE topics SET version = version + 1")
-        cur.execute("UPDATE add_jobs SET stage = 'committing'")
+        cur.execute("UPDATE add_jobs SET stage = 4")
     edit = prepare_merge(None, attached)
     edit["attachment"] = attached["attachment"]
     with pytest.raises(VersionConflictError):
-        commit_changeset(store, "one", 1, edit)
+        commit(store, "one", edit)
     fresh = refresh_attached_plan(store, store.load_episode("one")["attached_plan"])
     edit = prepare_merge(None, fresh)
     edit["attachment"] = fresh["attachment"]
-    assert (
-        commit_changeset(store, "one", 1, edit)["topic_ids"]
-        == attached["attachment"]["created_topic_ids"]
-    )
+    assert commit(store, "one", edit)["topic_ids"] == attached["attachment"]["created_topic_ids"]
 
 
 @pytest.mark.parametrize("mode", ["disabled", "unavailable", "new_model"])
 def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
     from unittest.mock import Mock
 
-    from memos.project_memory.add_commit import commit_changeset
     from memos.project_memory.add_index import index_changeset
     from memos.project_memory.add_merge import prepare_merge
     from tests.project_memory.test_committed_retrieval import _episode
@@ -223,23 +227,18 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
         )
 
     first = prepare_merge(None, plan_for(eid, initial, "owner"))
-    commit_changeset(
-        store,
-        eid,
-        1,
-        index_changeset(first, lambda xs: [[1, 0, 0]] * len(xs), 3, model_id="legacy"),
+    commit(
+        store, eid, index_changeset(first, lambda xs: [[1, 0, 0]] * len(xs), 3, model_id="legacy")
     )
     (old,) = store.read_topics(space)
     did = old["decisions"][0]["id"]
     eid = "second"
     _episode(store, space, eid, text, "开发")
     with store.transaction() as cur:
-        cur.execute("UPDATE add_jobs SET stage='organizing' WHERE episode_id=%s", (eid,))
-    attached = attach_plan(
-        store, plan_for(eid, old, "reviewer"), carrier_id=eid, attempt=1, work_token="t"
-    )
+        cur.execute("UPDATE add_jobs SET stage=3 WHERE episode_id=%s", (eid,))
+    attached = attach(store, plan_for(eid, old, "reviewer"), eid)
     with store.transaction() as cur:
-        cur.execute("UPDATE add_jobs SET stage='committing' WHERE episode_id=%s", (eid,))
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id=%s", (eid,))
     hub = Mock()
     hub.write.return_value = {
         "results": [{"n": 1, "decision_id": did, "same_as": "current", "action": "join"}]
@@ -252,7 +251,7 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
         "unavailable": Mock(side_effect=ValueError("offline")),
         "new_model": lambda texts: [[0, 1, 0]] * len(texts),
     }[mode]
-    commit_changeset(store, eid, 1, index_changeset(edit, embed, 3, model_id="next"))
+    commit(store, eid, index_changeset(edit, embed, 3, model_id="next"))
     with store.transaction(readonly=True) as cur:
         cur.execute(
             "SELECT id, embedding::text AS vector FROM project_entries WHERE topic_id=%s",
