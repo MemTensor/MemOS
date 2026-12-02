@@ -9,6 +9,8 @@ Add goes through the plugin's acceptance hook; its runtime is replaced by the ac
 
 from __future__ import annotations
 
+import uuid
+
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -20,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from memos.api.handlers.project_view import ProjectHTTPError
 from memos.project_memory.add_acceptance import AddAcceptance
+from memos.project_memory.add_store import json_value
 from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.errors import REASONS, reason_of
 from memos.project_memory.plugin import CommunityProjectMemoryPlugin
@@ -42,7 +45,6 @@ def http(add_store, project_db):
     acceptance = AddAcceptance(add_store)
     plugin._runtime = SimpleNamespace(
         accept=lambda request: {"task_id": acceptance.accept(request).task_id},
-        status=acceptance.status,
     )
     with patch(
         "memos.api.handlers.init_server",
@@ -118,6 +120,57 @@ def topic_ids(http):
     with http.store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT id FROM topics ORDER BY id")
         return [row["id"] for row in cursor.fetchall()]
+
+
+def open_task(
+    http,
+    space_id,
+    *,
+    project_id="project-a",
+    user_id="member",
+    task_id="task",
+    stage=0,
+    outcome="pending",
+    seq=(1, 1),
+    topic_ids=(),
+    conversation="chat",
+    error=None,
+):
+    """An Episode with its add_jobs row, as acceptance leaves it. Status tests seed the row:
+    acceptance itself is not migrated to the reviewed add_jobs layout on this branch."""
+    episode_id = f"episode_{uuid.uuid4().hex}"
+    with http.store.transaction() as cursor:
+        cursor.execute(
+            """INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
+                   message_seq_end, first_chat_time, last_chat_time)
+               VALUES (%s, %s, %s, %s, %s, now(), now())""",
+            (episode_id, space_id, conversation, seq[0], seq[1]),
+        )
+        cursor.execute(
+            """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key,
+                   user_id, task_ids, domain_ids, stage, outcome, accept_time, topic_ids,
+                   organize_result, error)
+               VALUES (%s, %s, %s, %s, %s, %s, '{}', %s, %s, now(), %s, %s, %s)""",
+            (
+                episode_id,
+                project_id,
+                space_id,
+                conversation,
+                user_id,
+                [task_id],
+                int(stage),
+                outcome,
+                list(topic_ids),
+                json_value(
+                    {
+                        "task_ranges": {task_id: list(seq)},
+                        "task_owners": {task_id: {"user_id": user_id}},
+                    }
+                ),
+                json_value(error) if error is not None else None,
+            ),
+        )
+    return episode_id
 
 
 def test_space_create_get_update_delete(http):
@@ -399,7 +452,48 @@ def test_plugin_needs_project_db_on_the_relational_path():
     try:
         with pytest.raises(RuntimeError, match="project_db"):
             plugin._build_service(shared)
+        # The status hook reports a service that cannot be built as 503, not as a raw error.
+        plugin.context = {"shared": shared, "configs": {}}
+        with pytest.raises(ProjectHTTPError) as unready:
+            plugin._task_status("task")
+        assert (unready.value.status_code, unready.value.reason) == (503, "STORE_UNAVAILABLE")
+        assert "project_db" not in str(unready.value.detail)
     finally:
+        reset_project_hooks()
+
+
+def test_plugin_hands_the_service_status_to_the_runtime(monkeypatch):
+    """The runtime's sync replay reads the Task status through the service."""
+    from memos.project_memory import plugin as plugin_module
+
+    built = {}
+
+    class Runtime:
+        def __init__(self, *_args, **kwargs):
+            built.update(kwargs)
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(plugin_module, "EpisodeAddRuntime", Runtime)
+    plugin = CommunityProjectMemoryPlugin()
+    plugin.on_load()
+    shared = {
+        "redis_client": Mock(),
+        "mem_scheduler": SimpleNamespace(use_redis_queue=True, disabled_handlers=()),
+        "submit_scheduler_messages": Mock(),
+        "project_add_store": Mock(),
+        "project_db": Mock(),
+    }
+    try:
+        service = plugin._build_service(shared)
+        assert built["task_status"] == service.task_status
+    finally:
+        if plugin._add_queue is not None:
+            plugin._add_queue.stop()
         reset_project_hooks()
 
 
@@ -434,37 +528,46 @@ def test_add_errors_carry_reason(http):
     assert add(http, space_id).status_code == 200
 
 
-def test_scheduler_status_reports_project_tasks(http, monkeypatch):
-    """A project task answers from the plugin; a core status of the same task is merged in."""
+def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypatch):
+    """With user_id the project task is read first and the core status of the same task is
+    merged into it; a task unknown to project memory is the core's."""
+    from fastapi import HTTPException
+
     import memos.api.routers.server_router as server_router
 
     core = {}
-    monkeypatch.setattr(
-        server_router.handlers.scheduler_handler,
-        "handle_scheduler_status",
-        lambda **kw: core.get((kw["task_id"], kw["user_id"]))
-        or {"code": 200, "message": "core", "data": []},
-    )
+    seen = []
 
-    def status(task_id, user_id="member"):
-        response = http.client.get(
-            "/product/scheduler/status", params={"user_id": user_id, "task_id": task_id}
-        )
+    def handle(**kw):
+        seen.append(kw)
+        answer = core.get((kw["task_id"], kw["user_id"]))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer or {"code": 200, "message": "core", "data": []}
+
+    monkeypatch.setattr(server_router.handlers.scheduler_handler, "handle_scheduler_status", handle)
+
+    def status(task_id=None, user_id="member", **extra):
+        params = {"user_id": user_id, **({"task_id": task_id} if task_id else {}), **extra}
+        response = http.client.get("/product/scheduler/status", params=params)
         assert response.status_code == 200, response.text
         return response.json()
 
     space_id = create(http)["space_id"]
-    task_id = add(http, space_id, task_id="task-1").json()["data"][0]["task_id"]
-    (task,) = status(task_id)["data"]
-    assert task["task_id"] == task_id and task["status"] == "completed"
+    open_task(http, space_id, task_id="task-1")
+    # Personal memory has nothing for the task (core 404): the project status alone.
+    core["task-1", "member"] = HTTPException(404, "not found")
+    (task,) = status("task-1")["data"]
+    assert task["task_id"] == "task-1" and task["status"] == "completed"
     project = task["memory_views"]["project"]
-    assert project["memory_ids"] == [] and project["open_episode_messages"] == 1
+    assert project == {"memory_ids": [], "open_episode_messages": 1}
+    assert seen[-1]["prefer_running"] is True
 
     # The same add also wrote personal memory that is still running: the merged task runs.
-    core[task_id, "member"] = SimpleNamespace(
+    core["task-1", "member"] = SimpleNamespace(
         data=[{"status": "in_progress", "memory_views": {"added": 2, "updated": 1, "deleted": 0}}]
     )
-    (merged,) = status(task_id)["data"]
+    (merged,) = status("task-1")["data"]
     assert merged["status"] == "in_progress"
     assert {k: merged["memory_views"][k] for k in ("added", "updated", "deleted")} == {
         "added": 2,
@@ -472,10 +575,104 @@ def test_scheduler_status_reports_project_tasks(http, monkeypatch):
         "deleted": 0,
     }
     assert merged["memory_views"]["project"] == project
+    # The core's real items carry no memory_views: the status merges, the views stay project's.
+    from memos.api.product_models import StatusResponse, StatusResponseItem
 
-    # Another user's task id, or an unknown one, is the core's.
-    assert status(task_id, user_id="other")["message"] == "core"
+    core["task-1", "member"] = StatusResponse(
+        data=[StatusResponseItem(task_id="task-1", status="failed")]
+    )
+    (failed,) = status("task-1")["data"]
+    assert failed["status"] == "failed" and failed["memory_views"]["project"] == project
+    core.clear()
+
+    # The project part is not filtered by user: another user sees it merged with their own.
+    assert status("task-1", user_id="other")["data"][0]["memory_views"]["project"] == project
+
+    # Unknown to project memory: the core answers alone, as before.
     assert status("missing")["message"] == "core"
+    assert "prefer_running" not in seen[-1]
+    # Without task_id: the user's personal tasks.
+    assert status()["message"] == "core"
+    assert seen[-1]["task_id"] is None
+
+
+def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypatch):
+    """No user_id: the project-memory task, found by task_id alone (no owner check, no
+    metrics, nothing personal). An unknown task is a 404; no task_id is a 422."""
+    import memos.api.routers.server_router as server_router
+
+    def no_core(**_kw):
+        raise AssertionError("the personal status must not be read")
+
+    monkeypatch.setattr(
+        server_router.handlers.scheduler_handler, "handle_scheduler_status", no_core
+    )
+
+    def status(**params):
+        return http.client.get("/product/scheduler/status", params=params)
+
+    space_id = create(http)["space_id"]
+    open_task(http, space_id, task_id="pm_task-1", project_id="project-a", user_id="member")
+    for params in ({}, {"user_id": ""}):
+        response = status(task_id="pm_task-1", **params)
+        assert response.status_code == 200, (params, response.text)
+        (task,) = response.json()["data"]
+        assert task["task_id"] == "pm_task-1" and task["status"] == "completed"
+        assert task["memory_views"] == {
+            "added": 0,
+            "updated": 0,
+            "deleted": 0,
+            "project": {"memory_ids": [], "open_episode_messages": 1},  # no metrics
+        }
+
+    # An unknown task: 404. No task_id: 422.
+    assert status(task_id="missing").status_code == 404
+    assert status().status_code == 422
+
+
+def test_scheduler_status_aggregates_the_task_episodes(http):
+    """A Task spread over Episodes: any Episode still running makes the Task run; otherwise a
+    failed one makes it fail and its error is returned; memory_ids are unioned."""
+
+    def status(task_id):
+        response = http.client.get("/product/scheduler/status", params={"task_id": task_id})
+        assert response.status_code == 200, response.text
+        return response.json()["data"][0]
+
+    space_id = create(http)["space_id"]
+    open_task(http, space_id, task_id="running", stage=2, outcome="pending", conversation="a")
+    open_task(http, space_id, task_id="running", stage=5, outcome="failed", conversation="b")
+    assert status("running")["status"] == "in_progress"  # running wins over failed
+
+    open_task(
+        http,
+        space_id,
+        task_id="failed",
+        stage=5,
+        outcome="failed",
+        conversation="c",
+        topic_ids=["topic_kept"],
+        error={"code": "EXTRACT_FAILED", "message": "model unavailable"},
+    )
+    open_task(http, space_id, task_id="failed", stage=5, outcome="committed",
+              conversation="d", topic_ids=["topic_kept", "topic_second"])  # fmt: skip
+    failed = status("failed")
+    assert failed["status"] == "failed"
+    project = failed["memory_views"]["project"]
+    assert project["memory_ids"] == ["topic_kept", "topic_second"]
+    assert project["error"] == {"code": "EXTRACT_FAILED", "message": "model unavailable"}
+    assert failed["memory_views"]["updated"] == 2
+
+    open_task(http, space_id, task_id="staged", stage=5, outcome="staged", conversation="e")
+    assert status("staged")["status"] == "completed"
+    assert "error" not in status("staged")["memory_views"]["project"]
+
+    # A failure counts in any stage, an open Episode included; an empty error is not returned.
+    open_task(http, space_id, task_id="open-failed", stage=0, outcome="failed",
+              conversation="f", error={})  # fmt: skip
+    open_failed = status("open-failed")
+    assert open_failed["status"] == "failed"
+    assert "error" not in open_failed["memory_views"]["project"]
 
 
 def test_project_scope_is_checked_on_add_and_search(http):

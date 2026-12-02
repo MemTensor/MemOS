@@ -1,4 +1,4 @@
-"""Clear and delete Topics over Add's authoritative tables, and answer legacy task status.
+"""Clear and delete Topics over Add's authoritative tables.
 
 Reads are served by the retrieval service; spaces and domains go through memos.project_dbs."""
 
@@ -10,18 +10,12 @@ from .add_store import json_value, record_event
 
 
 if TYPE_CHECKING:
-    from .add_legacy import LegacyArchive
     from .add_store import PostgresAddStore
 
 
 class RelationalProjectView:
-    def __init__(
-        self,
-        store: PostgresAddStore,
-        legacy: LegacyArchive | None = None,
-    ) -> None:
+    def __init__(self, store: PostgresAddStore) -> None:
         self.store = store
-        self.legacy = legacy
 
     def _clear_topics(self, cursor: Any, space_id: str, now: Any) -> list[str]:
         """Record clear_time, reset Formation, fail the unfinished Episodes, retire the staged
@@ -101,20 +95,3 @@ class RelationalProjectView:
                 "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id", (list(topic_ids),)
             )
             return sorted(row["id"] for row in cursor.fetchall())
-
-    def _legacy_allowed(self, space_id: str) -> bool:
-        row = self.store.read_space(space_id)
-        return row is not None and row["cleared_at"] is None
-
-    def legacy_task_status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
-        if self.legacy is None or task_id not in self.legacy.nodes:
-            return None
-        remembered = self.legacy.nodes[task_id]["metadata"].get("memory_ids") or []
-        with self.store.transaction(readonly=True) as cursor:
-            cursor.execute(
-                """SELECT t.id FROM topics t JOIN spaces s ON s.id = t.space_id
-                   WHERE s.clear_time IS NULL AND t.id = ANY(%s::text[])""",
-                (remembered,),
-            )
-            visible = {row["id"] for row in cursor.fetchall()}
-        return self.legacy.task_status(task_id, user_id, self._legacy_allowed, visible)
