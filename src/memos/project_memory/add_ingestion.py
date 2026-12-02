@@ -60,18 +60,75 @@ def strip_injection(text: str) -> str:
     return "".join(pieces)
 
 
-def _message_text(value: Any) -> str:
+_BASE64_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+
+def _encoded(data: str) -> bool:
+    """FileContentParser's base64 heuristic: a data URL, or a long run of base64 characters."""
+    return data.startswith("data:") or (len(data) > 100 and set(data[:100]) <= _BASE64_ALPHABET)
+
+
+def _attachment(index: int, part: dict[str, Any]) -> dict[str, Any] | None:
+    """The messages.attachments item of an image or file part; None for any other part.
+
+    Pending items are parsed in the background (add_attachments): an http(s) or
+    data:image;base64 image, a file URL. A file whose text the gateway already parsed is done
+    on arrival. Other image addresses, an uploaded file id, encoded file data and audio are
+    kept as unsupported references.
+    """
+    from memos.mem_reader.read_multi_modal.image_parser import is_sendable_image_url
+
+    kind = part.get("type")
+    if kind == "image_url":
+        image = part.get("image_url")
+        url = image.get("url") if isinstance(image, dict) else image
+        url = url if isinstance(url, str) else ""
+        status = "pending" if url and is_sendable_image_url(url) else "unsupported"
+        return {"part_index": index, "type": "image", "url": url or None, "status": status}
+    if kind == "file":
+        file = part.get("file") if isinstance(part.get("file"), dict) else {}
+        data = file.get("file_data") if isinstance(file.get("file_data"), str) else ""
+        item = {
+            "part_index": index,
+            "type": "file",
+            "file_id": file.get("file_id") or None,
+            "filename": file.get("filename") or None,
+        }
+        location = data[1:] if data.startswith("@") else data
+        if location.startswith(("http://", "https://")):
+            return {**item, "url": location, "status": "pending"}
+        if data and not _encoded(data):
+            return {**item, "inline_text": data, "status": "done", "text": data}
+        return {**item, "status": "unsupported"}
+    if kind == "input_audio":
+        audio = part.get("input_audio") if isinstance(part.get("input_audio"), dict) else {}
+        name = f"audio.{audio['format']}" if isinstance(audio.get("format"), str) else None
+        return {"part_index": index, "type": "file", "filename": name, "status": "unsupported",
+                "error": "input_audio is not supported"}  # fmt: skip
+    return None
+
+
+def _message_parts(value: Any) -> tuple[str, list[dict[str, Any]]]:
+    """The text parts joined with newlines, and the image and file parts as attachments."""
     if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return "\n".join(
-            part["text"]
-            for part in value
-            if isinstance(part, dict)
-            and part.get("type") == "text"
-            and isinstance(part.get("text"), str)
-        )
-    return ""
+        return value, []
+    parts = [value] if isinstance(value, dict) else value if isinstance(value, list) else []
+    texts, attachments = [], []
+    for index, part in enumerate(parts):
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        elif (item := _attachment(index, part)) is not None:
+            attachments.append(item)
+    return "\n".join(texts), attachments
+
+
+def attachment_refs(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the source fingerprint covers of each attachment: its reference (type, address,
+    file id, name or inline text), never its parse result."""
+    keys = ("type", "url", "file_id", "filename", "inline_text")
+    return [{key: item.get(key) for key in keys} for item in attachments]
 
 
 def _naive_zone() -> timezone:
@@ -119,9 +176,12 @@ def parse_chat_time(value: Any, now: datetime) -> datetime:
 
 
 def message_fingerprint(message: dict[str, Any]) -> str:
-    """content_sha256: role, content, tool_calls and tool_call_id; a replay with the same
-    message id must carry the same source."""
+    """content_sha256: role, content, tool_calls, tool_call_id and the attachment references;
+    a replay with the same message id must carry the same source. Parse results written back
+    to the attachments do not change it."""
     content = {key: message.get(key) for key in ("role", "content", "tool_calls", "tool_call_id")}
+    if message.get("attachments"):
+        content["attachments"] = attachment_refs(message["attachments"])
     return hashlib.sha256(
         json.dumps(content, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
@@ -268,21 +328,23 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
                 "MESSAGE_ID_CONFLICT", "message IDs must be unique in a request", 409
             )
         message_ids.add(message_id)
+        text, attachments = _message_parts(raw.get("content"))
         message = {
             "message_id": message_id,
             "role": role,
-            "content": _message_text(raw.get("content")),
+            "content": text,
             "tool_calls": raw.get("tool_calls"),
             "tool_call_id": raw.get("tool_call_id"),
+            "attachments": attachments,
             "chat_time": parse_chat_time(raw.get("chat_time"), now),
         }
         if role == "tool" and not message["tool_call_id"]:
             raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
-        if not message["content"] and not message["tool_calls"]:
+        if not message["content"] and not message["tool_calls"] and not attachments:
             raise AddRequestError("INVALID_PARAM", "message content cannot be empty")
         message["tool_calls"] = _tool_calls(message["tool_calls"], position)
         message["content"] = strip_injection(message["content"])
-        for field in ("message_id", "tool_call_id"):
+        for field in ("message_id", "tool_call_id", "attachments"):
             _reject_nul(message[field], field, position)
         if role != "tool":
             _reject_nul(message["content"], "content", position)
