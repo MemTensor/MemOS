@@ -438,20 +438,43 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
     episodes = []
 
     def write(scope, _prompt, inputs):
+        if scope != "episode.extract":
+            return {"action": "stage"}
         episodes.append(inputs)
-        return {"episode_summary": "", "drafts": []}
+        (message,) = inputs["episode"]
+        return {
+            "episode_summary": "Latency chart reviewed",
+            "drafts": [
+                {
+                    "kind": "timeline",
+                    "content": "Reviewed a p95 latency chart.",
+                    "message_id": message["id"],
+                    "quote": "p95 latency chart",
+                    "source_path": "/attachments/0/text",
+                }
+            ],
+        }
 
     hub.write.side_effect = write
     runtime = EpisodeAddRuntime(
         store, hub, project_db, RuntimeSettings(),
         queue_settings=QueueSettings(worker=False),
-        image_parser=lambda url, context: "A latency chart",
+        image_parser=lambda url, context: "A p95 latency chart",
     )  # fmt: skip
     runtime.attachments.submit = lambda *args: None  # the background parse never ran
     runtime.accept(_image_request())
     assert _image_status(store) == "pending"
     _drain(runtime)
     assert _image_status(store) == "done"
+    # The description parsed at the start of S2 is extraction input and a citable source.
+    (sent,) = episodes[0]["episode"]
+    assert sent["attachments"] == [
+        {"source_path": "/attachments/0/text", "name": "image", "text": "A p95 latency chart"}
+    ]
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT drafts FROM add_jobs")
+        (draft,) = cur.fetchone()["drafts"]
+    assert draft["source_refs"][0]["source_path"] == "/attachments/0/text"
 
 
 def test_personal_only_content_skips_the_project_path(store):
