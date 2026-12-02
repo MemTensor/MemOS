@@ -518,7 +518,7 @@ class BaseProjectDB(ABC):
 
     @abstractmethod
     def upsert_turns(self, cur: Any | None, turns: list[Turn]) -> None:
-        """S2: insert Turns, or replace existing ones, in one statement.
+        """S1: insert Turns, or replace existing ones, in one statement.
 
         An existing Turn is replaced only when the new message_ids contain every stored one.
 

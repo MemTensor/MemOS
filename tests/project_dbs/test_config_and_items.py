@@ -173,6 +173,16 @@ def test_build_project_db_config_from_env(monkeypatch):
     assert (config.host, config.port, config.embedding_dimension) == ("pg", 5433, 768)
 
 
+def test_project_db_pool_defaults_to_twenty_connections(monkeypatch):
+    """The Add queue's worker threads share the project_db pool with the API."""
+    from memos.api.handlers.config_builders import build_project_db_config
+
+    monkeypatch.setenv("PROJECT_DB_HOST", "pg")
+    monkeypatch.delenv("PROJECT_DB_MAX_CONN", raising=False)
+    assert build_project_db_config().config.maxconn == 20
+    assert PostgresProjectDBConfig(host="h", user="u", password="p", db_name="d").maxconn == 20
+
+
 def test_config_rejects_minconn_above_maxconn():
     with pytest.raises(ValidationError):
         PostgresProjectDBConfig(host="h", user="u", password="p", db_name="d", minconn=5, maxconn=2)
