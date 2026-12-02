@@ -1,7 +1,6 @@
 """Project read adapter for the existing product endpoints."""
 
 import asyncio
-import os
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -81,7 +80,7 @@ def project_retrieval_lifespan(app: FastAPI, components: dict) -> Iterator[None]
 
     project_db = components.get("project_db")
     if project_db is None:
-        if components.get("project_add_store") is not None or os.getenv("MEMOS_PROJECT_MEMORY_DSN"):
+        if components.get("project_add_store") is not None:
             # Retrieval reads through project_db; a pool alone cannot serve it. Fail at startup.
             raise ConfigurationError("Project retrieval requires project_db")
         yield

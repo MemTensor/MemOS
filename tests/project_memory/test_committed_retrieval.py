@@ -25,7 +25,6 @@ def setup(monkeypatch):
     from psycopg2 import sql
 
     tenant = f"tenant-{uuid.uuid4().hex}"
-    monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
     store = add_store_on(
         {
             **postgres_config(3),
@@ -52,7 +51,7 @@ def setup(monkeypatch):
             cursor.execute(
                 sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(store.schema_name))
             )
-        store.close()
+        store.pool.closeall()
 
 
 def _episode(store, space, eid, text, domain):

@@ -1496,7 +1496,7 @@ def golden_app(dsn: str) -> Iterator[SimpleNamespace]:
                     sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema))
                 )
         finally:
-            store.close()
+            store.pool.closeall()
 
 
 # ─────────────────────────────── requests ───────────────────────────────

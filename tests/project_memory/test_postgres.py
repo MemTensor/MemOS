@@ -96,7 +96,7 @@ def service():
                 pg_sql.SQL("DROP SCHEMA {} CASCADE").format(pg_sql.Identifier(db.schema_name))
             )
         project_db.close()
-        db.close()
+        db.pool.closeall()
 
 
 @pytest.fixture

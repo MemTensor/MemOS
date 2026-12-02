@@ -60,9 +60,10 @@ def install_project_schema(config: dict) -> None:
         conn.close()
 
 
-def add_store_on(config: dict, **kwargs):
-    """建好表后返回 PostgresAddStore。"""
+def add_store_on(config: dict):
+    """建好表后返回 PostgresAddStore，连接池与生产一样取自 PostgresProjectDB（用完 store.pool.closeall()）。"""
     from memos.project_memory.add_store import PostgresAddStore
 
     install_project_schema(config)
-    return PostgresAddStore(config, **kwargs)
+    pool = project_db_on(config["dsn"], config["schema_name"]).pool
+    return PostgresAddStore(config, pool=pool)

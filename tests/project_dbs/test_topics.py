@@ -210,6 +210,29 @@ def test_get_entry_returns_decision_for_child_ids(db, space):
     assert db.get_entry("missing") is None
 
 
+def test_entry_ids_carry_their_type(db, space):
+    topic_id = create(
+        db,
+        space,
+        entries=[
+            decision(
+                history=[DecisionCard(content="A", chat_time=at(1), user_ids=[])],
+                conflicts=[ConflictCard(content="C", chat_time=at(2), user_ids=[])],
+            ),
+            experience(),
+            timeline(),
+        ],
+    )
+    topic = detail(db, topic_id)
+    (d,), (e,), (t,) = topic.decisions, topic.experiences, topic.timeline
+    ids = {"decision": [d.id, d.history[0].id, d.conflicts[0].id], "experience": [e.id],
+           "timeline": [t.id]}  # fmt: skip
+    for entry_type, entry_ids in ids.items():
+        for entry_id in entry_ids:
+            prefix, _, rest = entry_id.partition("_")
+            assert (prefix, len(rest)) == (entry_type, 32), entry_id
+
+
 # ---------- update ----------
 def test_update_fields_entries_and_sources(db, space):
     keep, replace, drop = decision("保留", 1), decision("旧结论", 2), decision("删除", 3)

@@ -28,7 +28,7 @@ def database():
         from psycopg2 import sql
 
         cursor.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(store.schema_name)))
-    store.close()
+    store.pool.closeall()
 
 
 def test_recovery_fences_expired_work_and_duplicate_messages(database):

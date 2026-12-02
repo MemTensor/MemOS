@@ -241,16 +241,16 @@ def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, A
 
 
 class PostgresAddStore:
-    """A connection pool over the shared project memory schema.
+    """Add's storage over the shared project memory schema, on the connection pool of
+    memos.project_dbs (which owns and closes it).
 
     The store serves every project: a row's project comes from the request or from the Space
     that owns it, never from the process environment."""
 
-    def __init__(self, config: dict[str, Any], *, pool: Any | None = None) -> None:
+    def __init__(self, config: dict[str, Any], *, pool: Any) -> None:
         try:
             from psycopg2 import sql
             from psycopg2.extras import RealDictCursor
-            from psycopg2.pool import ThreadedConnectionPool
         except ImportError as exc:
             raise ImportError("Project memory Add requires the psycopg2 PostgreSQL driver") from exc
 
@@ -267,32 +267,11 @@ class PostgresAddStore:
             sql.Identifier(self.schema_name)
         )
         self._cursor_factory = RealDictCursor
-        dsn = config.get("dsn")
-        parameters = (
-            {"dsn": dsn}
-            if dsn
-            else {
-                "host": config.get("host", "localhost"),
-                "port": int(config.get("port", 5432)),
-                "user": config.get("user", "postgres"),
-                "password": config.get("password", ""),
-                "dbname": config.get("db_name", "postgres"),
-            }
-        )
-        self._owns_pool = pool is None
-        self.pool = (
-            pool
-            if pool is not None
-            else ThreadedConnectionPool(1, int(config.get("max_connections", 10)), **parameters)
-        )
-        try:
-            with self.transaction() as cursor:
-                # Same lock as memos.project_dbs, so the two installers never race.
-                cursor.execute("SELECT pg_advisory_xact_lock(%s)", (INIT_LOCK_KEY,))
-                self._install(cursor, sql)
-        except Exception:
-            self.close()
-            raise
+        self.pool = pool
+        with self.transaction() as cursor:
+            # Same lock as memos.project_dbs, so the two installers never race.
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (INIT_LOCK_KEY,))
+            self._install(cursor, sql)
 
     def _install(self, cursor: Any, sql: Any) -> None:
         """Create the Add-owned tables that are missing. The shared tables (spaces ... turns,
@@ -361,10 +340,6 @@ class PostgresAddStore:
                 yield cursor
         finally:
             self.pool.putconn(connection)
-
-    def close(self) -> None:
-        if self._owns_pool:
-            self.pool.closeall()
 
     # ---------- spaces ----------
     def read_space(self, space_id: str) -> dict[str, Any] | None:
