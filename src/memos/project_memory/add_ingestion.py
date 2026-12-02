@@ -83,24 +83,13 @@ def _timestamp(value: Any, now: datetime) -> datetime:
             parsed = parsed.replace(tzinfo=tz)
         return parsed.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise AddRequestError("INVALID_PARAMS", "chat_time must be an ISO 8601 timestamp") from exc
+        raise AddRequestError("INVALID_PARAM", "chat_time must be an ISO 8601 timestamp") from exc
 
 
-def message_fingerprint(message: dict[str, Any], *, explicit_time: bool = True) -> str:
-    content = {
-        key: message.get(key)
-        for key in (
-            "role",
-            "role_id",
-            "role_name",
-            "content",
-            "tool_calls",
-            "tool_call_id",
-            "experience_notes",
-        )
-    }
-    if explicit_time:
-        content["chat_time"] = message["chat_time"].isoformat()
+def message_fingerprint(message: dict[str, Any]) -> str:
+    """content_sha256: role, content, tool_calls and tool_call_id; a replay with the same
+    message id must carry the same source."""
+    content = {key: message.get(key) for key in ("role", "content", "tool_calls", "tool_call_id")}
     return hashlib.sha256(
         json.dumps(content, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
@@ -118,14 +107,14 @@ def _contains_nul(value: Any) -> bool:
 
 def _reject_nul(value: Any, field: str, position: int) -> None:
     if _contains_nul(value):
-        raise AddRequestError("INVALID_PARAMS", f"message {position + 1} {field} contains a NUL")
+        raise AddRequestError("INVALID_PARAM", f"message {position + 1} {field} contains a NUL")
 
 
 def _tool_calls(value: Any, position: int) -> list[dict[str, Any]] | None:
     if value is None:
         return None
     if not isinstance(value, list):
-        raise AddRequestError("INVALID_PARAMS", "tool_calls must be a list")
+        raise AddRequestError("INVALID_PARAM", "tool_calls must be a list")
     calls = []
     for call in value:
         function = call.get("function") if isinstance(call, dict) else None
@@ -139,7 +128,7 @@ def _tool_calls(value: Any, position: int) -> list[dict[str, Any]] | None:
             or not isinstance(function.get("arguments"), str)
         ):
             raise AddRequestError(
-                "INVALID_PARAMS", "tool call requires id, name and string arguments"
+                "INVALID_PARAM", "tool call requires id, name and string arguments"
             )
         calls.append(
             {**call, "function": {**function, "arguments": strip_injection(function["arguments"])}}
@@ -148,13 +137,19 @@ def _tool_calls(value: Any, position: int) -> list[dict[str, Any]] | None:
     return calls
 
 
+def _raw_part(value: Any) -> bool:
+    """A role-less content part (`memory_content` / `doc_path` and pure input items): personal
+    memory reads it, project acceptance ignores it."""
+    return isinstance(value, dict) and "role" not in value and isinstance(value.get("type"), str)
+
+
 def _project_messages(raw_messages: list[Any]) -> Iterator[tuple[int, str, Any]]:
     """A tool result owns its invocation. Preserve the caller's result ID and input order."""
     pending = {}
     matched = set()
     inputs = {}
     for pos, msg in enumerate(raw_messages):
-        if not isinstance(msg, dict):
+        if not isinstance(msg, dict) or _raw_part(msg):
             continue
         if msg.get("role") == "user":
             pending.clear()
@@ -171,18 +166,16 @@ def _project_messages(raw_messages: list[Any]) -> Iterator[tuple[int, str, Any]]
             matched.add((owner, cid))
 
     for position, raw in enumerate(raw_messages):
+        if _raw_part(raw):
+            continue
         if isinstance(raw, dict) and raw.get("role") == "assistant" and raw.get("tool_calls"):
-            if raw.get("content") or raw.get("experience_notes"):
+            if raw.get("content"):
                 yield position, "", {**raw, "tool_calls": None}
             for index, call in enumerate(raw["tool_calls"]):
                 if (position, call["id"]) in matched:
                     continue
                 # Calls without an output still constitute a tool message with empty content.
-                single = (
-                    len(raw["tool_calls"]) == 1
-                    and not raw.get("content")
-                    and not raw.get("experience_notes")
-                )
+                single = len(raw["tool_calls"]) == 1 and not raw.get("content")
                 yield (
                     position,
                     f":tool:{index}",
@@ -204,31 +197,33 @@ def _project_messages(raw_messages: list[Any]) -> Iterator[tuple[int, str, Any]]
                 raw = {**raw, "tool_calls": [inputs[position]]}
             if not raw.get("tool_calls"):
                 raise AddRequestError(
-                    "INVALID_PARAMS", "tool message requires the invocation name and arguments"
+                    "INVALID_PARAM", "tool message requires the invocation name and arguments"
                 )
             own = _tool_calls(raw["tool_calls"], position)
             if len(own) != 1 or own[0]["id"] != cid:
                 raise AddRequestError(
-                    "INVALID_PARAMS", "tool message must contain its own single invocation"
+                    "INVALID_PARAM", "tool message must contain its own single invocation"
                 )
         yield position, "", raw
 
 
-def normalize_turns(
-    raw_messages: Any, task_id: str, user_id: str, member_map: dict[str, str], now: datetime
-) -> list[list[dict[str, Any]]]:
-    """Preserve submitted message ordering, grouping around user message boundaries."""
+def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list[dict[str, Any]]]:
+    """Preserve submitted message ordering, grouping around user message boundaries.
+
+    The speaker fields of the multi-member design (role_id, role_name, experience_notes) are
+    not read: the caller is the request's user and an Agent writes its notes into content.
+    """
     if not isinstance(raw_messages, list):
-        raise AddRequestError("INVALID_PARAMS", "messages must be a list")
+        raise AddRequestError("INVALID_PARAM", "messages must be a list")
     turns: list[list[dict[str, Any]]] = []
     leading_system: list[dict[str, Any]] = []
     message_ids: set[str] = set()
     for position, id_suffix, raw in _project_messages(raw_messages):
         if not isinstance(raw, dict):
-            raise AddRequestError("INVALID_PARAMS", "message must be an object")
+            raise AddRequestError("INVALID_PARAM", "message must be an object")
         role = raw.get("role")
         if not isinstance(role, str) or role not in {"user", "assistant", "tool", "system"}:
-            raise AddRequestError("INVALID_PARAMS", "unsupported message role")
+            raise AddRequestError("INVALID_PARAM", "unsupported message role")
         message_id = (
             raw.get("message_id")
             or raw.get("id")
@@ -239,36 +234,25 @@ def normalize_turns(
                 "MESSAGE_ID_CONFLICT", "message IDs must be unique in a request", 409
             )
         message_ids.add(message_id)
-        role_id = raw.get("role_id") or (user_id if role == "user" else None)
-        role_name = raw.get("role_name")
-        mapped_id = member_map.get(role_id, role_id) if isinstance(role_id, str) else role_id
         message = {
             "message_id": message_id,
             "role": role,
-            "role_id": mapped_id,
-            "role_name": role_name,
             "content": _message_text(raw.get("content")),
             "tool_calls": raw.get("tool_calls"),
             "tool_call_id": raw.get("tool_call_id"),
-            "experience_notes": raw.get("experience_notes"),
             "chat_time": _timestamp(raw.get("chat_time"), now),
         }
         if role == "tool" and not message["tool_call_id"]:
-            raise AddRequestError("INVALID_PARAMS", "tool message requires tool_call_id")
-        if not message["content"] and not message["tool_calls"] and not message["experience_notes"]:
-            raise AddRequestError("INVALID_PARAMS", "message content cannot be empty")
-        message["raw_sha256"] = message_fingerprint(
-            message, explicit_time=bool(raw.get("chat_time"))
-        )
+            raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
+        if not message["content"] and not message["tool_calls"]:
+            raise AddRequestError("INVALID_PARAM", "message content cannot be empty")
         message["tool_calls"] = _tool_calls(message["tool_calls"], position)
         message["content"] = strip_injection(message["content"])
-        for field in ("message_id", "role_id", "role_name", "tool_call_id", "experience_notes"):
+        for field in ("message_id", "tool_call_id"):
             _reject_nul(message[field], field, position)
         if role != "tool":
             _reject_nul(message["content"], "content", position)
-        message["content_sha256"] = message_fingerprint(
-            message, explicit_time=bool(raw.get("chat_time"))
-        )
+        message["content_sha256"] = message_fingerprint(message)
         if role == "tool" and "\x00" in message["content"]:
             # PostgreSQL text cannot hold NUL. Escape backslashes to preserve literal escapes
             # in this body, and retain the source fingerprint for replay and conflict checks.
@@ -282,7 +266,7 @@ def normalize_turns(
             turns.append([])
         turns[-1].append(message)
     if not turns:
-        raise AddRequestError("INVALID_PARAMS", "messages must include project trajectory content")
+        raise AddRequestError("INVALID_PARAM", "messages must include project trajectory content")
     return turns
 
 

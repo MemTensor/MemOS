@@ -108,7 +108,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
                 task_id=task_id,
                 user_id="member",
                 space_ids=["space-a"],
-                conversation_id="session",
+                session_id="session",
                 messages=[{"message_id": task_id, "role": "user", "content": "Check the result."}],
             )
         ).closed_episode_ids

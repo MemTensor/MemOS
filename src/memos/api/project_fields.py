@@ -117,7 +117,11 @@ class ProjectSearchFields(BaseModel):
 
 
 class ProjectAddFields(BaseModel):
-    """Fields added to APIADDRequest for project memory."""
+    """Fields added to APIADDRequest for project memory.
+
+    The conversation is the request's `session_id` (empty or `default_session`: none) and the
+    Agent is `info.related_id`; neither needs a project field of its own.
+    """
 
     allow_memory_view: list[str] | None = Field(
         None,
@@ -129,25 +133,6 @@ class ProjectAddFields(BaseModel):
     space_ids: str | list[str] | None = Field(
         None,
         description="Project spaces to organise into. Required when 'project' is requested.",
-    )
-    domains: str | list[str] | None = Field(
-        None,
-        description="Registered domain names for the write. Defaults to all Space domains.",
-    )
-    agent_id: str | list[str] | None = Field(
-        None,
-        description="Agent whose output is being recorded.",
-    )
-    conversation_id: str | None = Field(
-        None,
-        description="Conversation / session identifier (alias of session_id for project memory).",
-    )
-    project_member_map: dict[str, str] | None = Field(
-        None,
-        description=(
-            "Internal id -> caller's external id for the members and agents in this request; "
-            "project memory stores the external ids."
-        ),
     )
 
     # Internal flags computed from the view list by the before-validator (client input is
@@ -169,10 +154,4 @@ class ProjectAddFields(BaseModel):
         data = dict(data)
         data["project_view_flag"] = requested  # always recomputed from the views
         data["project_view_only_flag"] = only
-        if requested:
-            # Sync conversation_id <-> session_id alias
-            if data.get("conversation_id") and not data.get("session_id"):
-                data["session_id"] = data["conversation_id"]
-            elif data.get("session_id") and not data.get("conversation_id"):
-                data["conversation_id"] = data["session_id"]
         return data
