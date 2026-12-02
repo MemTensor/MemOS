@@ -143,6 +143,19 @@ def test_message_seq_unique_per_conversation(cur):
     violates(cur, "CheckViolation", insert.replace("'user'", "'bot'"), ("c1", "m3", 2))
 
 
+def test_message_attachments_default_to_an_empty_array(cur):
+    insert = f"""INSERT INTO {S}.messages (project_id, conversation_key, message_id, message_seq,
+                     role, content, chat_time, accept_time, task_id, content_sha256{{}})
+                 VALUES ('p', 'c', %s, %s, 'user', '', now(), now(), 't', 'h'{{}})"""
+    cur.execute(insert.format("", ""), ("m1", 1))
+    cur.execute(f"SELECT attachments FROM {S}.messages WHERE message_id = 'm1'")
+    assert cur.fetchone() == ([],)
+    cur.execute(insert.format(", attachments", ", %s::jsonb"), ("m2", 2, '[{"type": "image"}]'))
+    violates(cur, "CheckViolation", insert.format(", attachments", ", %s::jsonb"),
+             ("m3", 3, '{"type": "image"}'))  # fmt: skip
+    violates(cur, "NotNullViolation", insert.format(", attachments", ", NULL"), ("m4", 4))
+
+
 def test_required_extensions_include_btree_gist():
     from memos.project_dbs.postgres import required_extensions
 
