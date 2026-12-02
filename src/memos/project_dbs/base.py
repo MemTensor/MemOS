@@ -498,7 +498,7 @@ class BaseProjectDB(ABC):
 
     @abstractmethod
     def list_episode_messages(self, episode_id: str) -> list[Message]:
-        """List every message in the range of an Episode, by msg_seq."""
+        """List every message in the range of an Episode, by message_seq."""
 
     @abstractmethod
     def update_episode(
