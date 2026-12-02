@@ -628,3 +628,69 @@ def test_extraction_prompt_states_the_v3_review_rules():
         "同一轮里谁都没说过的取值不要写",
     ):
         assert phrase in _EXTRACT
+
+
+def _with_attachment(text, status="done"):
+    return row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[
+            {
+                "part_index": 1,
+                "type": "file",
+                "filename": "spec.md",
+                "status": status,
+                "text": text,
+            },  # fmt: skip
+        ],
+    )
+
+
+def test_parsed_attachment_text_is_extraction_input_and_a_citable_source():
+    member = _with_attachment("# 规范\n接口超时统一为 30 秒。")
+    output = {
+        "episode_summary": "按附件规范统一接口超时",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "接口超时统一为 30 秒。",
+                "message_id": "ask",
+                "quote": "接口超时统一为 30 秒。",
+                "source_path": "/attachments/0/text",
+            }
+        ],
+    }
+    writer = Writer(output)
+    result = extract_episode(writer, {"id": "episode"}, [member])
+    (sent,) = writer.calls[0][1]["episode"]
+    assert sent["attachments"] == [
+        {
+            "source_path": "/attachments/0/text",
+            "name": "spec.md",
+            "text": "# 规范\n接口超时统一为 30 秒。",
+        },  # fmt: skip
+    ]
+    assert "/attachments/<i>/text" in writer.prompts[0]
+    (draft,) = result["drafts"]
+    assert draft["source_refs"] == [
+        {"message_id": "ask", "source_path": "/attachments/0/text", "start": 5, "end": 18}
+    ]
+
+
+def test_unparsed_attachments_are_not_sent_and_long_ones_are_trimmed_first():
+    pending = _with_attachment("not yet", status="pending")
+    writer = Writer({"episode_summary": "", "drafts": []})
+    extract_episode(writer, {"id": "episode"}, [pending])
+    assert "attachments" not in writer.calls[0][1]["episode"][0]
+
+    long = _with_attachment("段落。" * 3000)
+    reply = row("reply", "assistant", "收到，按规范改。")
+    writer = Writer({"episode_summary": "", "drafts": []})
+    result = extract_episode(writer, {"id": "episode"}, [long, reply], input_budget=1000)
+    member, agent = writer.calls[0][1]["episode"]
+    assert len(member["attachments"][0]["text"]) < 3000
+    assert agent["content"] == "收到，按规范改。"  # the attachment gave way before the reply
+    assert member["content"] == "按附件里的规范做。"
+    assert "ask" in result["input_truncations"]
