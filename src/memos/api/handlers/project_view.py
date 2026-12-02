@@ -205,7 +205,8 @@ def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]
     return out
 
 
-def task_status(task_id: str, user_id: str) -> dict[str, Any] | None:
+def task_status(task_id: str, project_id: str | None = None) -> dict[str, Any] | None:
+    """A project-memory task, checked against project_id when given; None when unknown."""
     if not project_enabled():
         return None
-    return _single(H.PROJECT_MEMORY_TASK_STATUS, task_id=task_id, user_id=user_id)
+    return _single(H.PROJECT_MEMORY_TASK_STATUS, task_id=task_id, project_id=project_id)

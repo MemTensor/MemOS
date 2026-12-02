@@ -231,37 +231,62 @@ def scheduler_allstatus():
     "/scheduler/status", summary="Get scheduler running status", response_model=StatusResponse
 )
 def scheduler_status(
-    user_id: str = Query(..., description="User ID"),
-    task_id: str | None = Query(None, description="Optional Task ID to query a specific task"),
+    user_id: str | None = Query(
+        None,
+        description=(
+            "User ID: personal-memory tasks, merged into the project-memory task of the same "
+            "task_id. Without it only the project-memory task is read"
+        ),
+    ),
+    task_id: str | None = Query(
+        None, description="Task ID; required without user_id, optional with it"
+    ),
+    project_id: str | None = Query(
+        None,
+        description=(
+            "Project of the project-memory task: when given, the task must belong to it; "
+            "otherwise it is not found in project memory"
+        ),
+    ),
 ):
     """Get scheduler running status."""
-    if task_id:
-        # memory view `project`: tasks are tracked by the project-memory plugin
-        project_task = project_view.task_status(task_id=task_id, user_id=user_id)
-        if project_task is not None:
-            # The same task may also carry personal memory (one add with both views):
-            # merge the core status into it.
-            try:
-                core = handlers.scheduler_handler.handle_scheduler_status(
-                    user_id=user_id,
-                    task_id=task_id,
-                    status_tracker=status_tracker,
-                    prefer_running=True,
-                )
-                project_task = project_view.merge_task_status(project_task, core)
-            except Exception:
-                pass
-            # Project task status carries memory_views which StatusResponseItem
-            # does not model; return as raw JSON to bypass response_model validation.
-            from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse
 
-            return JSONResponse(
-                content={
-                    "code": 200,
-                    "message": "Memory get status successfully",
-                    "data": [project_task],
-                }
+    def project_response(project_task: dict) -> JSONResponse:
+        # Project task status carries memory_views which StatusResponseItem
+        # does not model; return as raw JSON to bypass response_model validation.
+        return JSONResponse(
+            content={
+                "code": 200,
+                "message": "Memory get status successfully",
+                "data": [project_task],
+            }
+        )
+
+    if not task_id and not user_id:
+        raise HTTPException(422, "user_id or task_id is required")
+    project_task = None
+    if task_id:
+        # Project memory first: found by task_id, checked against project_id when given.
+        project_task = project_view.task_status(task_id=task_id, project_id=project_id or None)
+    if not user_id:
+        if project_task is None:
+            raise HTTPException(404, f"Task {task_id} not found")
+        return project_response(project_task)
+    if project_task is not None:
+        # The same task may also carry personal memory (one add with both views):
+        # merge the core status into it.
+        try:
+            core = handlers.scheduler_handler.handle_scheduler_status(
+                user_id=user_id,
+                task_id=task_id,
+                status_tracker=status_tracker,
+                prefer_running=True,
             )
+            project_task = project_view.merge_task_status(project_task, core)
+        except Exception:
+            pass
+        return project_response(project_task)
     return handlers.scheduler_handler.handle_scheduler_status(
         user_id=user_id,
         task_id=task_id,

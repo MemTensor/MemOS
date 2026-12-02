@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import threading
 
-from pathlib import Path
 from typing import Any
 
 from memos.log import get_logger
@@ -133,12 +132,8 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         if postgres is None:
             postgres = PostgresAddStore(pm_config.postgres_config(), pool=project_db.pool)
         try:
-            archive = None
-            if archive_path := os.getenv("PROJECT_MEMORY_LEGACY_ARCHIVE"):
-                from .add_legacy import LegacyArchive
-
-                archive = LegacyArchive.read(Path(archive_path))
-            view = RelationalProjectView(postgres, legacy=archive)
+            view = RelationalProjectView(postgres)
+            service = ProjectMemoryService(view, project_db)
             hub = ModelHub(llm=llm, judge_llm=judge_llm)
             self._runtime = EpisodeAddRuntime(
                 postgres,
@@ -151,10 +146,9 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 )
                 or os.getenv("PROJECT_MEMORY_EMBEDDER_MODEL")
                 or os.getenv("MOS_EMBEDDER_MODEL"),
-                legacy_status=view.legacy_task_status if archive else None,
+                task_status=service.task_status,
             )
             self._runtime.start()
-            service = ProjectMemoryService(view, project_db)
             add_queue.start()  # last: nothing after it can fail and leave it running
             self._add_queue = add_queue
             shared["project_add_store"] = postgres
@@ -210,8 +204,17 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             raise ProjectHTTPError(503, "Project memory Add is not enabled", "STORE_UNAVAILABLE")
         return self._runtime
 
-    def _task_status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
-        return self._require_runtime().status(task_id, user_id)
+    def _task_status(self, task_id: str, project_id: str | None = None) -> dict[str, Any] | None:
+        from memos.api.handlers.project_view import ProjectHTTPError
+
+        try:
+            service = self.service
+        except Exception as exc:
+            logger.warning("Project memory service is not ready (%s)", type(exc).__name__)
+            raise ProjectHTTPError(
+                503, "Project memory temporarily unavailable", "STORE_UNAVAILABLE"
+            ) from exc
+        return service.task_status(task_id, project_id)
 
     def _run_stage(self, space_id: str, batch: list, **kwargs: Any) -> None:
         self._require_runtime().handle(batch)
