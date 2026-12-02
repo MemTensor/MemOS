@@ -12,7 +12,7 @@ def reset_project_hooks() -> None:
         _hooks.pop(name, None)
 
 
-def project_db_on(dsn: str, schema: str):
+def project_db_on(dsn: str, schema: str, *, maxconn: int = 4):
     """连到 `dsn` 所指数据库里 Add 存储已装好的 `schema` 的 PostgresProjectDB，与生产同一套表
     （调用方负责 close）。"""
     from psycopg2.extensions import parse_dsn
@@ -32,7 +32,7 @@ def project_db_on(dsn: str, schema: str):
             password=params.get("password", ""),
             db_name=params.get("dbname", "postgres"),
             minconn=1,
-            maxconn=4,
+            maxconn=maxconn,
         )
     )
 
