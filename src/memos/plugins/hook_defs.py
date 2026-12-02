@@ -93,13 +93,9 @@ class H:
     DREAM_EXECUTE = "dream.execute"
 
     # project memory (memory view `project`) — single-provider business hooks.
-    # The core only validates fields, routes requests, and dispatches the Add stages;
-    # the active project-memory plugin implements all of them.
+    # The core only validates fields and routes requests; the active project-memory plugin
+    # implements them and runs the Add stages on its own queue (add_jobs).
     PROJECT_MEMORY_ACCEPT = "project_memory.accept"
-    PROJECT_MEMORY_PROCESS = "project_memory.process"
-    PROJECT_MEMORY_SPACE = "project_memory.space"
-    PROJECT_MEMORY_MERGE = "project_memory.merge"
-    PROJECT_MEMORY_MERGE_RESULT = "project_memory.merge_result"
     PROJECT_MEMORY_DELETE = "project_memory.delete"
     PROJECT_MEMORY_TASK_STATUS = "project_memory.task_status"
 
@@ -202,14 +198,6 @@ define_hook(
     description="Accept an add request for the `project` view: store messages, enqueue work",
     params=["request"],
 )
-
-for hook, purpose in (
-    (H.PROJECT_MEMORY_PROCESS, "Extract one closed Episode"),
-    (H.PROJECT_MEMORY_SPACE, "Recall and organize an Episode in its Space"),
-    (H.PROJECT_MEMORY_MERGE, "Prepare entry changes for an Episode"),
-    (H.PROJECT_MEMORY_MERGE_RESULT, "Finalize and commit the prepared changes"),
-):
-    define_hook(hook, description=purpose, params=["space_id", "batch", "scheduler_context"])
 
 define_hook(
     H.PROJECT_MEMORY_DELETE,
