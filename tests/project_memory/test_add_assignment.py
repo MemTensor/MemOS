@@ -80,13 +80,13 @@ def episode(eid, **extra):
     ],
     ids=["committed", "moved"],
 )
-def test_recall_preserves_predecessor_and_does_not_expose_other_domains_or_drafts(previous):
+def test_recall_preserves_predecessor_and_does_not_expose_drafts(previous):
     ep = episode("new", previous=previous)
     ranked = recall_candidates(
         ep,
         [
-            topic("excluded", "other"),
-            topic("top", "project"),
+            topic("foreign", "project", space_id="other-space"),
+            topic("top", "other"),  # any domain of the Space: Add does not narrow by domain
             topic("prior", "project", "Unrelated title", topic_summary="Unrelated overview"),
         ],
         limit=1,
@@ -106,26 +106,15 @@ def test_recall_preserves_predecessor_and_does_not_expose_other_domains_or_draft
         ]
     )
 
-    def unexpected_topic_read(_domains):
-        pytest.fail("Direct Topic attachment should not load additional Domains")
-
     plan = organize_episode(
-        writer,
-        ep,
-        ranked,
-        [episode("staged", domains=["other"])],
-        {"staged_since_last_formation": 9},
-        now=NOW,
-        load_formation_topics=unexpected_topic_read,
+        writer, ep, ranked, [episode("staged")], {"staged_since_last_formation": 9}, now=NOW
     )
     assert plan["assignments"][0]["topic"]["id"] == "prior"
     assert "secret draft content" not in str(writer.calls[0][1])
 
 
 @pytest.mark.parametrize(
-    "destination",
-    [topic("prior", "other"), topic("prior", "project", space_id="foreign")],
-    ids=["other-domain", "other-space"],
+    "destination", [topic("prior", "project", space_id="foreign")], ids=["other-space"]
 )
 def test_moved_predecessor_target_must_still_be_in_scope(destination):
     current = episode(
@@ -371,18 +360,22 @@ def test_attach_after_rejection_uses_the_same_evidence_guards():
     assert updates["old"]["status"] == "active"
 
 
-def test_formation_keeps_bounded_context_from_unresolved_episode_domains():
-    current = episode("new")
-    unresolved = episode("unresolved", domains=["reliability"])
-    related = episode("related", domains=["reliability"])
-    primary = [topic(f"primary-{i:02}", "project") for i in range(20)]
-    secondary = [topic(f"secondary-{i:02}", "reliability") for i in range(20)]
-    all_topics = [
-        *primary,
-        *secondary,
-        topic("out-of-scope", "unrelated"),
-        topic("foreign", "reliability", space_id="foreign"),
+def test_formation_keeps_bounded_context_across_the_space():
+    """Formation shows a bounded set of the Space's Topics, whatever their domain, and no
+    domain field: Add does not classify by domain."""
+    current = episode("new", episode_summary="Cache rollout deployment primary")
+    unresolved = episode("unresolved", episode_summary="Replica failover secondary")
+    related = episode("related", episode_summary="Replica failover secondary")
+    primary = [
+        topic(f"primary-{i:02}", "project", topic_summary="Cache rollout deployment primary")
+        for i in range(20)
     ]
+    secondary = [
+        topic(f"secondary-{i:02}", "reliability", "Replica failover",
+              topic_summary="Replica failover secondary")
+        for i in range(20)
+    ]  # fmt: skip
+    all_topics = [*primary, *secondary, topic("foreign", "reliability", space_id="foreign")]
     writer = Writer([{"action": "stage"}, {"clusters": []}])
     plan = organize_episode(
         writer,
@@ -394,16 +387,16 @@ def test_formation_keeps_bounded_context_from_unresolved_episode_domains():
         all_topics=all_topics,
     )
     direct = writer.calls[0][1]["candidates"]
-    assert {candidate["domain"] for candidate in direct} == {"project"}
-    existing = writer.calls[-1][1]["existing_topics"]
-    assert [candidate["domain"] for candidate in existing[:2]] == ["project", "reliability"]
+    assert all("domain" not in candidate for candidate in direct)
+    assert "domains" not in writer.calls[0][1]
+    formation = writer.calls[-1][1]
+    assert all("domains" not in row for row in formation["episodes"])
+    existing = formation["existing_topics"]
     assert len(existing) == len({candidate["id"] for candidate in existing}) == 24
-    for candidate in existing:
-        assert candidate["episode_ids"] == (
-            ["new"] if candidate["domain"] == "project" else ["unresolved", "related"]
-        )
-    assert {candidate["domain"] for candidate in existing} == {"project", "reliability"}
+    assert "foreign" not in {candidate["id"] for candidate in existing}
+    assert all("domain" not in candidate for candidate in existing)
     assert plan["assignments"] == []
+    assert "domain" not in plan["staging"]
 
 
 def formation_reply(ids, name="Cache deployment"):
@@ -411,7 +404,6 @@ def formation_reply(ids, name="Cache deployment"):
         "clusters": [
             {
                 "episode_ids": ids,
-                "domain": "project",
                 "name": name,
                 "independently_deliverable": True,
                 "affects_existing_decisions": False,
@@ -882,8 +874,6 @@ def _rejected_formation(reason, fallback=()):
         reply["clusters"][0]["independently_deliverable"] = False
     elif reason == "invalid_name":
         reply["clusters"][0]["name"] = "2026-11 cache"
-    elif reason == "domain_mismatch":
-        reply["clusters"][0]["domain"] = "other"
     writer = Writer([{"action": "stage"}, reply, {"assignments": list(fallback)}])
     plan = _formation_plan(
         writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
@@ -942,8 +932,8 @@ def test_attach_after_rejection_still_passes_the_assignment_guards():
     assert plan["assignments"] == []
 
 
-@pytest.mark.parametrize("reason", ["invalid_name", "domain_mismatch"])
-def test_a_bad_name_or_domain_is_not_retried(reason):
+@pytest.mark.parametrize("reason", ["invalid_name"])
+def test_a_bad_name_is_not_retried(reason):
     writer, plan = _rejected_formation(reason)
     assert plan["formation"]["rejected"][0]["reason"] == reason
     assert [scope for scope, _ in writer.calls] == ["episode.assign", "episode.formation"]
