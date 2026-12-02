@@ -265,17 +265,20 @@ def scheduler_status(
 
     if not task_id and not user_id:
         raise HTTPException(422, "user_id or task_id is required")
-    project_task = None
-    if task_id:
-        # Project memory first: found by task_id, checked against project_id when given.
-        project_task = project_view.task_status(task_id=task_id, project_id=project_id or None)
+    # Project memory first: looked up by task_id; project_id, when given, must own every Episode.
+    project_task = (
+        project_view.task_status(task_id=task_id, project_id=project_id or None)
+        if task_id
+        else None
+    )
     if not user_id:
+        # Project memory only: an unknown task is a 404.
         if project_task is None:
             raise HTTPException(404, f"Task {task_id} not found")
         return project_response(project_task)
     if project_task is not None:
-        # The same task may also carry personal memory (one add with both views):
-        # merge the core status into it.
+        # One add may carry both views: merge the task's personal status into the project part.
+        # A core error (e.g. no personal part, a 404) leaves the project part alone.
         try:
             core = handlers.scheduler_handler.handle_scheduler_status(
                 user_id=user_id,
@@ -287,6 +290,7 @@ def scheduler_status(
         except Exception:
             pass
         return project_response(project_task)
+    # Project memory does not know the task: the personal status answers alone, as before.
     return handlers.scheduler_handler.handle_scheduler_status(
         user_id=user_id,
         task_id=task_id,
