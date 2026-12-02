@@ -9,7 +9,6 @@ from memos.project_memory.add_attachment import (
 )
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import jsonable
-from memos.project_memory.add_merge import VersionConflictError
 from tests.project_memory import test_add_commit, test_committed_retrieval
 from tests.project_memory.test_add_commit import commit
 
@@ -148,8 +147,9 @@ def test_entry_commit_keeps_independent_metadata_and_replays_once(store, standal
     assert store.load_episode("one")["attached_plan"] is None
 
 
-def test_entry_commit_detects_real_entry_change_and_allows_fixed_target_retry(store):
-    from memos.project_memory.add_attachment import refresh_attached_plan
+def test_entry_commit_is_not_fenced_by_the_topic_version(store):
+    """Entry lanes: a Topic version bump (a header rewrite) between the merge and the commit is
+    no conflict, and the entry commit itself leaves topics.version alone."""
     from memos.project_memory.add_merge import prepare_merge
 
     plan = make_plan(store, "one")
@@ -157,14 +157,14 @@ def test_entry_commit_detects_real_entry_change_and_allows_fixed_target_retry(st
     with store.transaction() as cur:
         cur.execute("UPDATE topics SET version = version + 1")
         cur.execute("UPDATE add_jobs SET stage = 4")
+        cur.execute("SELECT id, version FROM topics")
+        before = {row["id"]: row["version"] for row in cur.fetchall()}
     edit = prepare_merge(None, attached)
     edit["attachment"] = attached["attachment"]
-    with pytest.raises(VersionConflictError):
-        commit(store, "one", edit)
-    fresh = refresh_attached_plan(store, store.load_episode("one")["attached_plan"])
-    edit = prepare_merge(None, fresh)
-    edit["attachment"] = fresh["attachment"]
     assert commit(store, "one", edit)["topic_ids"] == attached["attachment"]["created_topic_ids"]
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id, version FROM topics")
+        assert {row["id"]: row["version"] for row in cur.fetchall()} == before
 
 
 @pytest.mark.parametrize("mode", ["disabled", "unavailable", "new_model"])
