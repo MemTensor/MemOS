@@ -67,20 +67,93 @@ def _decision() -> Decision:
     )
 
 
-def test_complete_decision_update_requires_explicit_option_comparison():
+def _draft(content="B 方案", message="m1", time="2026-10-30T10:00:00+08:00", **extra):
+    return DecisionDraft(message, "q", content, user_id="user_b", name="用户B", time=time, **extra)
+
+
+@pytest.mark.parametrize(
+    ("row", "action", "target"),
+    [
+        ({"decision_id": None, "action": "add"}, "add", None),
+        ({"decision_id": "d1", "action": "reaffirm"}, "reaffirm", "d1"),
+        ({"decision_id": "d1", "action": "revise"}, "revise", "d1"),
+        ({"decision_id": "d1", "action": "join"}, "reaffirm", "d1"),  # earlier vocabulary
+        ({"decision_id": "d1", "action": "rewrite"}, "revise", "d1"),
+        ({"decision_id": "d9", "action": "revise"}, "add", None),  # not recalled
+    ],
+)
+def test_decide_has_only_add_reaffirm_and_revise(row, action, target):
+    plan = dec.decide(_draft(), row, {"d1": _decision()})
+    assert (plan.action, plan.decision_id) == (action, target)
+
+
+def test_any_user_revises_and_no_conflict_is_kept():
+    """单用户场景：没有负责人之分，也不再挂冲突项。"""
+    d = _decision()
+    other = DecisionDraft("m2", "改成 B", "B 方案", user_id="user_c", name="用户C",
+                          time="2026-10-30T10:00:00+08:00", change_reason="A 方案太慢")  # fmt: skip
+    plan = dec.decide(other, {"decision_id": "d1", "action": "revise"}, {"d1": d})
+    assert plan.action == "revise"
+    after = dec.apply(d, plan, other, "conv")
+    assert (after.content, after.user_ids, after.conflicts) == ("B 方案", ["user_c"], [])
+    (old,) = after.history
+    assert (old.content, old.user_ids, old.source.message_id) == ("A 方案", ["user_b"], "m0")
+    assert (old.reason, old.change_source.message_id, old.change_source.quote) == (
+        "A 方案太慢", "m2", "改成 B"
+    )  # fmt: skip
+    assert after.version == d.version + 1 and d.content == "A 方案", "输入不变"
+
+
+def test_reaffirm_keeps_the_conclusion_and_takes_the_later_time():
+    d = _decision()
+    later_draft = _draft("A 方案", time="2026-10-31T10:00:00+08:00")
+    after = dec.apply(d, dec.Plan(action="reaffirm", decision_id="d1"), later_draft, "c")
+    assert (after.content, after.history) == ("A 方案", [])
+    assert after.time == "2026-10-31T10:00:00+08:00"
+    earlier = dec.apply(d, dec.Plan(action="reaffirm"), _draft("A 方案", time="2026-10-01"), "c")
+    assert earlier.time == d.time, "重申不把时间往回拨"
+    newcomer = DecisionDraft("m5", "q", "A 方案", user_id="user_c", name="用户C", time="")
+    joined = dec.apply(d, dec.Plan(action="reaffirm"), newcomer, "c")
+    assert joined.user_ids == ["user_b", "user_c"]
+
+
+def test_a_late_older_statement_never_overrides_the_newer_conclusion():
+    old = _draft(time="2026-10-28T10:00:00+08:00")
+    plan = dec.decide(old, {"decision_id": "d1", "action": "revise"}, {"d1": _decision()})
+    assert plan.action == dec.OP_SKIP and plan.guarded
+
+
+def test_revising_to_the_same_text_is_a_reaffirmation():
+    same = _draft("A  方案")
+    plan = dec.decide(same, {"decision_id": "d1", "action": "revise"}, {"d1": _decision()})
+    assert plan.action == "reaffirm" and plan.guarded
+
+
+def test_complete_decision_update_requires_add_or_an_existing_decision():
     target = _decision()
-    draft = DecisionDraft("m", "q", target.content, user_id="user_b")
-    row = {"n": 1, "decision_id": target.id, "action": "join"}
     hub = Mock()
-    hub.write.return_value = {"results": [row]}
 
-    with pytest.raises(ModelError, match="same_as"):
-        dec.update(hub, [draft], [target], "Topic", require_complete=True)
+    def answer(**row):
+        hub.write.return_value = {"results": [{"n": 1, **row}]}
+        return dec.update(hub, [_draft()], [target], "Topic", require_complete=True)
 
-    row["same_as"] = None
-    assert dec.update(hub, [draft], [target], "Topic", require_complete=True) == [row]
-    row["same_as"] = "current"
-    assert dec.update(hub, [draft], [target], "Topic", require_complete=True) == [row]
+    assert answer(decision_id=None, action="add")[0]["action"] == "add"
+    assert answer(decision_id="d1", action="revise")[0]["action"] == "revise"
+    for bad in (
+        {"decision_id": None, "action": "revise"},
+        {"action": "add"},
+        {"decision_id": "d9", "action": "reaffirm"},
+        {"decision_id": "d1", "action": "conflict"},
+        {"decision_id": "d1", "action": "add"},
+    ):
+        with pytest.raises(ModelError, match="Decision update"):
+            answer(**bad)
+
+
+def test_decision_update_has_no_conflict_or_ruling_vocabulary():
+    for word in ("same_as", "conflict", "resolve", "informed", "adopts", "approved_by", "listed"):
+        assert word not in dec.DECISION_UPDATE
+    assert '"reaffirm"' in dec.DECISION_UPDATE and '"revise"' in dec.DECISION_UPDATE
 
 
 def test_invariant_owner_not_empty():
@@ -90,29 +163,14 @@ def test_invariant_owner_not_empty():
         d.check()
 
 
-def test_sibling_rules_from_one_message_never_rewrite_each_other():
+def test_sibling_rules_from_one_message_never_revise_each_other():
     d = _decision()
     d.source = Source("conv", "m-sample", "留样 125 克，保存 48 小时。")
-    sibling = DecisionDraft(
-        "m-sample",
-        "留样 125 克，保存 48 小时。",
-        "每道菜留样 125 克。",
-        user_id="user_b",
-        name="用户B",
-        time="2026-10-30T10:00:00+08:00",
-    )
-    row = {"decision_id": "d1", "same_as": None, "action": "rewrite"}
+    sibling = _draft("每道菜留样 125 克。", message="m-sample")
+    row = {"decision_id": "d1", "action": "revise"}
     plan = dec.decide(sibling, row, {"d1": d})
     assert plan.action == "add" and plan.decision_id is None and plan.guarded
-    later = DecisionDraft(
-        "m-later",
-        "q",
-        "每道菜留样 150 克。",
-        user_id="user_b",
-        name="用户B",
-        time="2026-10-30T10:00:00+08:00",
-    )
-    assert dec.decide(later, row, {"d1": d}).action == "rewrite"
+    assert dec.decide(_draft("每道菜留样 150 克。", "m-later"), row, {"d1": d}).action == "revise"
 
 
 # ── 经验 ───────────────────────────────────────────────────────────────────
