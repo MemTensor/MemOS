@@ -87,6 +87,7 @@ class DecisionCard(BaseModel):  # one superseded conclusion; an ARCHIVED child r
     content: str  # child content column
     chat_time: AwareDatetime  # child chat_time column: when that conclusion was made
     user_ids: list[str]  # child user_ids column: owners at the time
+    create_time: datetime | None = Field(default=None, exclude=True)  # read-only row metadata
     reason: str | None = None  # child extra: why it was superseded
     source: EntrySource | None = None  # child extra: where the old conclusion came from
     change_source: EntrySource | None = None  # child extra: the message that superseded it
@@ -98,6 +99,7 @@ class ConflictCard(BaseModel):  # a conclusion that cannot hold with the current
     content: str  # child content column
     chat_time: AwareDatetime  # child chat_time column
     user_ids: list[str]  # child user_ids column: members supporting it
+    create_time: datetime | None = Field(default=None, exclude=True)  # read-only row metadata
     source: EntrySource | None = None  # child extra: where it came from
     embedding: list[float] | None = Field(default=None, exclude=True)  # write-only
 
