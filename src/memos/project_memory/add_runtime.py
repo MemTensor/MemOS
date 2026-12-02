@@ -29,6 +29,7 @@ from memos.log import get_logger
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
 from .add_attachment import attach_formation, pending_formation_plans, refresh_attached_plan
+from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
 from .add_merge import VersionConflictError, prepare_merge
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
 
     from memos.project_dbs.base import BaseProjectDB
 
+    from .add_acceptance import AcceptedAdd
+    from .add_attachments import FileParse, ImageParse
     from .add_store import PostgresAddStore
     from .judge import ModelHub
 
@@ -85,6 +88,8 @@ class EpisodeAddRuntime:
         legacy_status: Callable[[str, str], dict | None] | None = None,
         embedding_model_id: str | None = None,
         queue_settings: QueueSettings | None = None,
+        image_parser: ImageParse | None = None,
+        file_parser: FileParse | None = None,
     ) -> None:
         self.store = store
         self.hub = hub
@@ -96,6 +101,9 @@ class EpisodeAddRuntime:
         self.legacy_status = legacy_status
         self.embedding_model_id = embedding_model_id
         self.acceptance = AddAcceptance(store, clock=self.now, db=db)
+        # Images and files of accepted messages: parsed in the background after acceptance
+        # and, for any still pending, at the start of S2.
+        self.attachments = AttachmentParser(store, image=image_parser, file=file_parser)
         self.context = StepContext(
             store,
             hub,
@@ -106,6 +114,7 @@ class EpisodeAddRuntime:
             formation_interval=self.settings.formation_interval,
             clock=lambda: self.now(),
             wake_metadata=self.metadata.wake,
+            attachments=self.attachments,
         )
         self.steps = [
             SegmentStep(db, self.context),
@@ -136,6 +145,7 @@ class EpisodeAddRuntime:
     # ---------- requests ----------
     def accept(self, request: Any) -> dict[str, Any]:
         accepted = self.acceptance.accept(request)
+        self._after_commit(accepted)
         status = "running"
         error = None
         if getattr(request, "async_mode", "async") == "sync":
@@ -161,6 +171,19 @@ class EpisodeAddRuntime:
         if error:
             result["error"] = error
         return result
+
+    def _after_commit(self, accepted: AcceptedAdd) -> None:
+        """Work that follows the committed acceptance and never fails the request: the new
+        messages' pending attachments go to the background parser."""
+        pending = [
+            message["message_id"]
+            for message in accepted.new_messages
+            if any(item.get("status") == "pending" for item in message.get("attachments") or [])
+        ]
+        try:
+            self.attachments.submit(accepted.project_id, accepted.conversation_key, pending)
+        except Exception as exc:
+            logger.warning("Project attachments wait for S2 (%s)", type(exc).__name__)
 
     def status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
         current = self.acceptance.status(task_id, user_id)
@@ -194,6 +217,7 @@ class EpisodeAddRuntime:
 
     def stop(self) -> None:
         self._stopped.set()
+        self.attachments.close()  # pending parses resume at S2
         self.queue.stop()  # waits for the jobs in hand
         if self._thread:
             self._thread.join(timeout=5)

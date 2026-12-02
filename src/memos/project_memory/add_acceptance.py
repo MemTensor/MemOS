@@ -53,6 +53,12 @@ class AcceptedAdd:
     task_id: str
     closed_episode_ids: list[str]
     duplicate: bool = False
+    project_id: str = ""
+    conversation_key: str = ""
+    # The messages this request stored for the first time, in message_seq order (with seq,
+    # role, content, tool_calls, attachments, chat_time): the fast path after the commit
+    # chunks them and parses their attachments.
+    new_messages: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -172,8 +178,14 @@ class AddAcceptance:
             owners = self._owners(cursor, ctx, spaces, raw_turns, stored)
             exact_replay = self._replayed_task(cursor, ctx, len(scopes), raw_turns, stored, owners)
             turns = self._store_messages(cursor, ctx, raw_turns, stored)
+            new_messages = tuple(
+                message
+                for turn in turns
+                for message in turn.messages
+                if message["message_id"] not in stored
+            )
             if exact_replay:
-                return AcceptedAdd(exact_replay, [], duplicate=True)
+                return AcceptedAdd(exact_replay, [], True, project_id, conversation_key)
             closed = []
             for space in scopes:
                 new_turns = [
@@ -183,7 +195,7 @@ class AddAcceptance:
                 ]
                 if new_turns:
                     closed.extend(self._append_space(cursor, ctx, space, new_turns))
-            return AcceptedAdd(task_id, closed)
+            return AcceptedAdd(task_id, closed, False, project_id, conversation_key, new_messages)
 
     def _lock(self, cursor: Any, key_type: str, key: str) -> None:
         lock_id = json.dumps([self.store.schema_name, key_type, key])
