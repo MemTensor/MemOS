@@ -1361,8 +1361,8 @@ class PostgresProjectDB(BaseProjectDB):
                     JOIN {self.schema}.spaces s ON s.id = e.space_id
                     JOIN {self.schema}.messages m ON m.project_id = s.project_id
                         AND m.conversation_key = e.conversation_key
-                        AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                    WHERE e.id = %s ORDER BY m.msg_seq""",
+                        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                    WHERE e.id = %s ORDER BY m.message_seq""",
                 (episode_id,),
             )
             rows = cur.fetchall()
