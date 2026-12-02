@@ -672,10 +672,8 @@ def test_assignment_and_formation_read_verified_source_quotes():
     assert count_units(evidence["quote"]) <= LIMITS.quote < count_units(quoted["quote"])
     quoted_views = [c for c in inputs["candidates"] if "decision_quotes" in c]
     assert len(quoted_views) == 5
-    assert [q["quote"] for q in quoted_views[0]["decision_quotes"]] == [
-        "Expose `--safe`.",
-        "Call it `--safe-mode`.",
-    ]
+    # Single user: a decision's legacy conflict rows are no evidence for assignment.
+    assert [q["quote"] for q in quoted_views[0]["decision_quotes"]] == ["Expose `--safe`."]
     for prompt in (_ASSIGN, _ASSIGN_BATCH, _FORMATION):
         assert "先读这些原文再判断交付对象" in prompt
 

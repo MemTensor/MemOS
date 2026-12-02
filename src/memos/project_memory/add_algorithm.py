@@ -280,14 +280,13 @@ def _clip(text: str) -> str:
 
 
 def _decision_quotes(topic: dict) -> list[dict]:
-    """Source quotes of a Topic's latest decisions, with each open conflicting position."""
+    """Source quotes of a Topic's latest decisions."""
     rows = sorted(topic.get("decisions") or [], key=lambda row: time_key(row.get("time")))[-3:]
     quotes = []
     for row in rows:
-        for item in [row, *(row.get("conflicts") or [])]:
-            if quote := ((item.get("source") or {}).get("quote") or "").strip():
-                quotes.append({"decision_id": row.get("id"), "quote": _clip(quote)})
-    return quotes[:6]
+        if quote := ((row.get("source") or {}).get("quote") or "").strip():
+            quotes.append({"decision_id": row.get("id"), "quote": _clip(quote)})
+    return quotes
 
 
 def _evidence(episode: dict) -> list[dict]:
