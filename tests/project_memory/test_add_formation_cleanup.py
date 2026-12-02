@@ -3,9 +3,9 @@ import os
 import pytest
 
 from memos.project_dbs.item import DomainUpdate
-from memos.project_memory.add_attachment import attach_plan, pending_formation_plans
-from memos.project_memory.add_commit import EpisodeFenceError, commit_formation
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_attachment import attach_formation, pending_formation_plans
+from memos.project_memory.add_commit import commit_formation
+from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.add_view import RelationalProjectView
 from tests.project_memory import test_add_commit
 from tests.project_memory.helpers import project_db_on
@@ -25,7 +25,7 @@ def _batch(store, members):
     first["assignments"] = [p["assignments"][0] for p in plans]
     first["staged_updates"] = [p["staged_updates"][0] for p in plans]
     first["formation"]["version"] = store.read_space("space")["formation_version"]
-    return attach_plan(store, first)
+    return attach_formation(store, first)
 
 
 def _stored(store, owner):
@@ -76,9 +76,8 @@ def test_prune_only_missing_topics_and_commit_the_rest_after_restart(store, dele
 
 
 @pytest.mark.parametrize("external_writer", [False, True])
-def test_detached_formation_keeps_the_same_domain_across_renames(store, external_writer):
-    from memos.project_memory.add_attachment import refresh_attached_plan
-
+def test_detached_formation_ignores_domain_renames(store, external_writer):
+    """Add does not scope Topics by domain: a rename does not hold back the commit."""
     before = _batch(store, ["work"])
     if external_writer:
         with store.transaction() as cur:
@@ -91,16 +90,16 @@ def test_detached_formation_keeps_the_same_domain_across_renames(store, external
         finally:
             db.close()
 
-    with pytest.raises(VersionConflictError):
-        commit_formation(store, prepare_merge(None, before))
-    (plan,) = pending_formation_plans(store, "space")
-    updated = refresh_attached_plan(store, plan)
-    assert updated["assignments"][0]["topic"]["domain"] == "renamed"
-    receipt = commit_formation(store, prepare_merge(None, updated))
-    assert receipt["moved"] == {"work": updated["assignments"][0]["topic"]["id"]}
+    topic_id = before["assignments"][0]["topic"]["id"]
+    receipt = commit_formation(store, prepare_merge(None, before))
+    assert receipt["moved"] == {"work": topic_id}
+    (topic,) = store.read_topics("space")
+    assert (topic["domain_id"], topic["domain"]) == ("domain", "renamed")
+    # The moved Episode's job now carries the Topic as its receipt.
+    assert store.load_episode("work")["topic_ids"] == [topic_id]
 
 
-def test_same_topic_moved_to_another_domain_cannot_publish_old_drafts(store):
+def test_a_topic_moved_to_another_domain_still_receives_its_drafts(store):
     from memos.project_memory.add_attachment import refresh_attached_plan
 
     plan = _batch(store, ["work"])
@@ -109,7 +108,7 @@ def test_same_topic_moved_to_another_domain_cannot_publish_old_drafts(store):
         cur.execute("INSERT INTO domains (id, space_id, domain) VALUES ('other','space','other')")
         cur.execute("UPDATE topics SET domain_id='other' WHERE id=%s", (topic_id,))
     refreshed = refresh_attached_plan(store, plan)
-    with pytest.raises(EpisodeFenceError):
-        commit_formation(store, prepare_merge(None, refreshed))
+    commit_formation(store, prepare_merge(None, refreshed))
     assert not pending_formation_plans(store, "space")
-    assert not store.read_topics("space")[0]["timeline"]
+    (topic,) = store.read_topics("space")
+    assert topic["domain"] == "other" and topic["timeline"]
