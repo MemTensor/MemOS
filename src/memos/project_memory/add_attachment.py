@@ -1,4 +1,8 @@
-"""Stage 3 durably assigns Episodes before independent metadata and Entry processing."""
+"""Stage 3 durably assigns Episodes before independent metadata and Entry processing.
+
+`attach_plan` writes in the caller's transaction: S3's stage transaction for an Episode's own
+plan (the queue's lease fences it), or a transaction of its own for a quiet Space's Formation
+(`attach_formation`)."""
 
 from __future__ import annotations
 
@@ -23,7 +27,6 @@ from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
-from .types import time_key
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -206,15 +209,12 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str]) -> None:
             update["topic_id"] = ids[update["topic_id"]]
 
 
-def attach_plan(
-    store: PostgresAddStore,
-    plan: dict,
-    *,
-    carrier_id: str | None = None,
-    attempt: int | None = None,
-    work_token: str | None = None,
-) -> dict:
-    """Persist Episode ownership, metadata work, and the replayable Entry plan atomically."""
+def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
+    """Persist Episode ownership, metadata work, and the replayable Entry plan in the caller's
+    transaction (a dictionary cursor).
+
+    With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
+    Without it the plan is a quiet Space's Formation, owned by its first assigned Episode."""
     if not plan["assignments"]:
         return plan
     if plan["episode_id"] != carrier_id:
@@ -223,49 +223,45 @@ def attach_plan(
     space = plan["space_id"]
     formation = plan["formation"]
     owner = carrier_id or plan["assignments"][0]["episodes"][0]["id"]
-    with store.transaction() as cur:
-        scope = read_space(cur, space, lock=True)
-        current = load_episode(cur, owner, lock=True)
-        if current is None or current["space_id"] != space:
-            raise EpisodeFenceError("Attachment owner no longer exists in the Space")
-        _fence(scope, current["accept_time"])
-        now = scope["commit_clock"]
-        if carrier_id:
-            work = current["organize_result"].get("work") or {}
-            if (
-                current["stage"] != "organizing"
-                or current["outcome"] != "pending"
-                or current["attempt"] != attempt
-                or work_token != work.get("token")
-                or (work.get("until") and time_key(work["until"]) <= time_key(now))
-            ):
-                raise VersionConflictError("Attachment worker no longer owns its processing lease")
-            if existing := current["attached_plan"]:
-                return existing
-            key = f"episode:{owner}"
-        else:
-            key = f"formation:{space}:{formation['version']}"
-            existing = current["organize_result"].get("formation_plan")
-            if existing and existing["attachment"]["key"] == key:
-                return existing
-        if formation and scope["formation_version"] != formation["version"]:
-            raise VersionConflictError("Default Topic Formation changed before assignment")
-        episodes = _staged_episodes(cur, out, current if carrier_id else None)
-        for ep in episodes.values():
-            _fence(scope, ep["accept_time"])
-            _assert_witnesses(cur, ep)
-        ids, created = _attach_topics(cur, out, episodes)
-        _bind(cur, out, ids, created)
-        out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
-        if formation:
-            _write_staged_updates(
-                cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id
-            )
-            _advance_formation(cur, space, now)
-        field = "attached_plan" if carrier_id else "formation_plan"
-        cur.execute(
-            """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
-               WHERE episode_id = %s""",
-            (json_value({field: out}), owner),
+    scope = read_space(cur, space, lock=True)
+    current = load_episode(cur, owner, lock=True)
+    if current is None or current["space_id"] != space:
+        raise EpisodeFenceError("Attachment owner no longer exists in the Space")
+    _fence(scope, current["accept_time"])
+    now = scope["commit_clock"]
+    if carrier_id:
+        if existing := current["attached_plan"]:
+            return existing
+        key = f"episode:{owner}"
+    else:
+        key = f"formation:{space}:{formation['version']}"
+        existing = current["organize_result"].get("formation_plan")
+        if existing and existing["attachment"]["key"] == key:
+            return existing
+    if formation and scope["formation_version"] != formation["version"]:
+        raise VersionConflictError("Default Topic Formation changed before assignment")
+    episodes = _staged_episodes(cur, out, current if carrier_id else None)
+    for ep in episodes.values():
+        _fence(scope, ep["accept_time"])
+        _assert_witnesses(cur, ep)
+    ids, created = _attach_topics(cur, out, episodes)
+    _bind(cur, out, ids, created)
+    out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
+    if formation:
+        _write_staged_updates(
+            cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id
         )
+        _advance_formation(cur, space, now)
+    field = "attached_plan" if carrier_id else "formation_plan"
+    cur.execute(
+        """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
+           WHERE episode_id = %s""",
+        (json_value({field: out}), owner),
+    )
     return out
+
+
+def attach_formation(store: PostgresAddStore, plan: dict) -> dict:
+    """attach_plan for a quiet Space's Formation, in a transaction of its own."""
+    with store.transaction() as cur:
+        return attach_plan(cur, plan)

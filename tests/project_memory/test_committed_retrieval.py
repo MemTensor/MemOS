@@ -54,7 +54,8 @@ def setup(monkeypatch):
         store.pool.closeall()
 
 
-def _episode(store, space, eid, text, domain):
+def _episode(store, space, eid, text, domain=None):
+    """An Episode at S4 over one member message (`domain` is unused: Add has no domains)."""
     with store.transaction() as cursor:
         cursor.execute("SELECT project_id FROM spaces WHERE id = %s", (space,))
         project_id = cursor.fetchone()["project_id"]
@@ -72,17 +73,15 @@ def _episode(store, space, eid, text, domain):
         )
         cursor.execute(
             """INSERT INTO add_jobs(episode_id, project_id, space_id, conversation_key, user_id,
-                          task_ids, domains, stage, attempt, accept_time, organize_result)
-               VALUES (%s,%s,%s,%s,'user','{task}',%s,'committing',1,now(),%s)""",
+                          task_ids, domain_ids, stage, accept_time, organize_result)
+               VALUES (%s,%s,%s,%s,'user','{task}','{}',4,now(),%s)""",
             (
                 eid,
                 project_id,
                 space,
                 eid,
-                [domain],
                 json_value(
                     {
-                        "work": {"token": "t"},
                         "task_ranges": {"task": [1, 1]},
                         "task_owners": {"task": {"user_id": "user"}},
                     }
@@ -131,7 +130,8 @@ def _commit(store, space, eid, text, basis):
         return [[0.1, 0.2, 0.3] for _ in texts]
 
     edit = index_changeset(_changeset(space, eid, text, basis), embed, 3, model_id="fixture")
-    (topic_id,) = commit_changeset(store, eid, 1, edit, work_token="t")["topic_ids"]
+    with store.transaction() as cursor:
+        (topic_id,) = commit_changeset(cursor, eid, edit, key=f"{eid}:1")["topic_ids"]
     return topic_id
 
 

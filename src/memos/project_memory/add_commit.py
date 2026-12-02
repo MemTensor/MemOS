@@ -1,9 +1,11 @@
-"""PostgreSQL transaction for one prepared Episode result and its read projection.
+"""PostgreSQL writes of one prepared Episode result and its read projection.
 
 New plans arrive with Stage 3's durable Topic assignments. Stage 4 publishes their Entry
-changes and receipt together, preserving independently written Topic metadata. The Episode
-lease, stored ownership, Topic Entry versions and source witnesses fence the transaction.
-Detached Formation persists its Entry receipt on its owner job for idempotent recovery.
+changes and receipt together, preserving independently written Topic metadata.
+`commit_changeset` runs in the caller's stage transaction, after the queue's advance_job
+checked the job's lease; stored ownership, Topic Entry versions, the Space clear time and
+source witnesses fence it. Detached Formation persists its Entry receipt on its owner job for
+idempotent recovery.
 
 In-flight plans from before assignment persistence still create or update Topics, move staged
 Episodes and advance Formation as part of this transaction. Their storage-generated ids are
@@ -39,7 +41,6 @@ from .add_store import (
     load_episode,
     read_space,
 )
-from .add_store import record_event as add_event
 from .types import time_key
 
 
@@ -432,8 +433,9 @@ def _finalize_episode(
         }
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
             receipt["outcome"] = "skipped"
+    # The stage itself is the queue's (advance_job); this is the receipt.
     cursor.execute(
-        f"""UPDATE add_jobs SET stage = 'done', outcome = %s, topic_ids = %s,
+        f"""UPDATE add_jobs SET outcome = %s, topic_ids = %s,
                   next_retry_time = NULL, update_time = %s,
                   organize_result = {KEEP_PERSISTENT} || %s::jsonb
             WHERE episode_id = %s""",
@@ -450,16 +452,20 @@ def _finalize_episode(
         cursor.execute(
             "UPDATE episodes SET topic_id = %s WHERE id = %s", (linked[0], episode["id"])
         )
-    add_event(
-        cursor,
-        episode["project_id"],
-        episode["id"],
-        "finished",
-        stage="done",
-        attempt=episode["attempt"],
-        detail={"outcome": receipt["outcome"]},
-    )
     return receipt
+
+
+def _receipt_moved(cursor: Any, changes: dict, ids: dict[str, str], now: Any, skip: str | None):
+    """Staged Episodes a Formation moved into Topics: once their entries are committed, their
+    jobs carry the Topic as receipt (outcome committed, topic_ids)."""
+    for edit in changes["topics"]:
+        moved = [eid for eid in edit["episode_ids"] if eid != skip]
+        if moved:
+            cursor.execute(
+                """UPDATE add_jobs SET outcome = 'committed', topic_ids = %s, update_time = %s
+                   WHERE episode_id = ANY(%s::text[]) AND outcome IN ('staged', 'committed')""",
+                ([ids[edit["topic"]["id"]]], now, moved),
+            )
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
@@ -478,62 +484,50 @@ def _fence(scope: dict | None, accepted: Any) -> None:
         raise EpisodeFenceError("Space was cleared after this Episode was accepted")
 
 
-def commit_changeset(
-    store: PostgresAddStore,
-    episode_id: str,
-    attempt: int,
-    changeset: dict,
-    *,
-    work_token: str | None = None,
-) -> dict:
-    """Write the prepared result once under the caller's Space gate."""
+def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str) -> dict:
+    """Write an Episode's prepared result in the caller's transaction (a dictionary cursor).
+
+    The caller holds the job's lease (the queue's advance_job ran first in the transaction);
+    `key` names this commit in the receipt and the Topics' last_commit_key, and a result
+    already committed under it is returned as is.
+    """
     space = changeset["space_id"]
     if changeset["episode_id"] != episode_id:
         raise EpisodeFenceError("ChangeSet belongs to a different Episode")
-    key = f"{episode_id}:{attempt}"
-    with store.transaction() as cursor:
-        # Lock in the same order as Space clear and domain maintenance.
-        scope = read_space(cursor, space, lock=True)
-        if scope is None:
-            raise EpisodeFenceError("Space no longer exists")
-        current = load_episode(cursor, episode_id, lock=True)
-        if current is None or current["space_id"] != space:
-            raise EpisodeFenceError("Episode no longer exists in this Space")
-        if current["commit_key"] == key:
-            return current["result"]
-        if (
-            current["stage"] != "committing"
-            or current["attempt"] != attempt
-            or current["outcome"] != "pending"
-        ):
-            raise VersionConflictError("ChangeSet is from an inactive processing attempt")
-        now = scope["commit_clock"]
-        work = current["organize_result"].get("work") or {}
-        expired = work.get("until") and time_key(work["until"]) <= time_key(now)
-        if work_token is not None and (work_token != work.get("token") or expired):
-            raise VersionConflictError("ChangeSet worker no longer owns its processing lease")
-        _fence(scope, current["accept_time"])
-        formation = changeset["formation"]
-        attached = bool(changeset.get("attachment"))
-        if formation and not attached and scope["formation_version"] != formation["version"]:
-            raise VersionConflictError("Default Topic Formation changed during preparation")
+    # Lock in the same order as Space clear and domain maintenance.
+    scope = read_space(cursor, space, lock=True)
+    if scope is None:
+        raise EpisodeFenceError("Space no longer exists")
+    current = load_episode(cursor, episode_id, lock=True)
+    if current is None or current["space_id"] != space:
+        raise EpisodeFenceError("Episode no longer exists in this Space")
+    if current["commit_key"] == key:
+        return current["result"]
+    now = scope["commit_clock"]
+    _fence(scope, current["accept_time"])
+    formation = changeset["formation"]
+    attached = bool(changeset.get("attachment"))
+    if formation and not attached and scope["formation_version"] != formation["version"]:
+        raise VersionConflictError("Default Topic Formation changed during preparation")
 
-        if attached:
-            scoped = _bound_episodes(cursor, changeset, current["attached_plan"])
-            scoped.setdefault(current["id"], current)
-        else:
-            scoped = _staged_episodes(cursor, changeset, current)
-        for row in scoped.values():
-            _fence(scope, row["accept_time"])
-            _assert_witnesses(cursor, row)
-        # Formation merges several Episodes: the change set is as old as the earliest.
-        accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
-        ids, created = _write_topics(cursor, changeset, scoped, accepted, key)
-        if not attached:
-            _write_staged_updates(cursor, changeset, scoped, ids, now, skip=current["id"])
-            if formation:
-                _advance_formation(cursor, space, now)
-        return _finalize_episode(cursor, changeset, current, key, ids, created, now)
+    if attached:
+        scoped = _bound_episodes(cursor, changeset, current["attached_plan"])
+        scoped.setdefault(current["id"], current)
+    else:
+        scoped = _staged_episodes(cursor, changeset, current)
+    for row in scoped.values():
+        _fence(scope, row["accept_time"])
+        _assert_witnesses(cursor, row)
+    # Formation merges several Episodes: the change set is as old as the earliest.
+    accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
+    ids, created = _write_topics(cursor, changeset, scoped, accepted, key)
+    if attached:
+        _receipt_moved(cursor, changeset, ids, now, skip=current["id"])
+    else:
+        _write_staged_updates(cursor, changeset, scoped, ids, now, skip=current["id"])
+        if formation:
+            _advance_formation(cursor, space, now)
+    return _finalize_episode(cursor, changeset, current, key, ids, created, now)
 
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
@@ -570,7 +564,9 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         if changeset["topics"]:
             accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
             ids, created = _write_topics(cursor, changeset, scoped, accepted, key)
-        if not attachment:
+        if attachment:
+            _receipt_moved(cursor, changeset, ids, now, skip=None)
+        else:
             _write_staged_updates(cursor, changeset, scoped, ids, now)
             _advance_formation(cursor, space, now)
         result = {
