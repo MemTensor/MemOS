@@ -37,9 +37,9 @@ def http(add_store, project_db):
     service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
     reset_project_hooks()
     plugin = CommunityProjectMemoryPlugin()
-    plugin.on_load()  # registers the plugin's hooks: accept, delete, task status, Add stages
+    plugin.on_load()  # registers the plugin's hooks: accept, delete, task status
     plugin._service = service
-    acceptance = AddAcceptance(add_store)
+    acceptance = AddAcceptance(add_store, db=project_db)
     plugin._runtime = SimpleNamespace(
         accept=lambda request: {"task_id": acceptance.accept(request).task_id},
         status=acceptance.status,
@@ -422,15 +422,13 @@ def add(http, space_ids, **extra):
 def test_add_errors_carry_reason(http):
     missing = add(http, "no-such-space")
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
-    empty = create(http, "Empty", domains=())["space_id"]
-    response = add(http, empty)
-    assert response.status_code == 400
-    assert response.json()["reason"] == "SPACE_DOMAIN_NOT_CONFIGURED"
-    space_id = create(http)["space_id"]
-    response = add(http, space_id, domains="没有这个领域")
-    assert response.status_code == 400 and response.json()["reason"] == "DOMAIN_NOT_REGISTERED"
     response = add(http, None)
     assert response.status_code == 422 and response.json()["reason"] == "SCOPE_REQUIRED"
+    # Domains play no part in Add: a Space without domains, or a domain it lacks, is fine.
+    empty = create(http, "Empty", domains=())["space_id"]
+    assert add(http, empty).status_code == 200
+    space_id = create(http)["space_id"]
+    assert add(http, space_id, domains="没有这个领域").status_code == 200
     assert add(http, space_id).status_code == 200
 
 

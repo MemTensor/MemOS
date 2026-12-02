@@ -12,10 +12,11 @@ import pytest
 
 from memos.llms.usage import CHAT, record_usage
 from memos.project_memory.add_metrics import allocate, attribute, episode_timeline
+from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
-from tests.project_memory.helpers import add_store_on
+from tests.project_memory.helpers import add_store_on, drain
 
 
 T0 = datetime(2026, 11, 23, 8, 0, tzinfo=timezone.utc)
@@ -112,15 +113,26 @@ def store():
     db.pool.closeall()
 
 
-def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
+@pytest.fixture
+def add_store(store):
+    """The store under the name the shared project_db fixture builds on."""
+    return store
+
+
+def _runtime(store, project_db, hub, **kwargs):
+    return EpisodeAddRuntime(
+        store, hub, project_db, RuntimeSettings(), queue_settings=QueueSettings(worker=False),
+        **kwargs,
+    )  # fmt: skip
+
+
+def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", "2")
-    clock = {"now": T0}
-    queue = []
     calls = []
 
     def write(scope, _prompt, _inputs):
         assert scope == "episode.extract"
-        calls.append(clock["now"])
+        calls.append(scope)
         if len(calls) == 1:
             record_usage(CHAT, "chat-m", {"prompt_tokens": 500})
             raise ModelError("provider timeout")
@@ -129,11 +141,9 @@ def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
 
     hub = Mock()
     hub.write.side_effect = write
-    # Two Turns: one boundary judgment before extraction, answered "no switch".
+    # Two requests, two Turns: S1 asks one switch question, answered "no switch".
     hub.judge.side_effect = lambda scope, state, questions: {q: Answer(q, "no") for q in questions}
-    runtime = EpisodeAddRuntime(
-        store, hub, queue.extend, Mock(), RuntimeSettings(), clock=lambda: clock["now"]
-    )
+    runtime = _runtime(store, project_db, hub)
 
     def add(task_id, text):
         return runtime.accept(
@@ -154,38 +164,32 @@ def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
     assert open_metrics["completed_at"] is None and open_metrics["closed_at"] is None
     assert open_metrics["episodes"][0]["state"] == "open"
 
-    clock["now"] = T0 + timedelta(seconds=10)
-    add("task-b", "b" * 100)  # The second Turn closes the Episode and publishes extraction.
-    assert len(queue) == 1
-
-    clock["now"] = T0 + timedelta(seconds=12)
-    runtime.handle([queue.pop()])  # Fails once and waits for a retry.
-    clock["now"] = T0 + timedelta(seconds=20)
-    runtime.recover()
-    clock["now"] = T0 + timedelta(seconds=23)
-    runtime.handle([queue.pop()])
+    add("task-b", "b" * 100)  # The second Turn closes the Episode.
+    # S1, then S2 fails once and its retry ends the Episode skipped.
+    assert drain(project_db, runtime.steps) == 3
     assert len(calls) == 2
 
     first, second = metrics("task-a"), metrics("task-b")
     (episode,) = first["episodes"]
     assert episode["outcome"] == "skipped" and episode["close_reason"] == "turn_count"
-    assert episode["buffer_ms"] == 10_000
-    assert episode["queue_ms"] == 5_000  # 10s→12s first delivery, 20s→23s retry delivery
-    assert episode["retry_wait_ms"] == 8_000
-    assert episode["processing_ms"] == 13_000
     assert (episode["claims"], episode["retries"], episode["turns"], episode["tasks"]) == (
-        2,
+        3,
         1,
         2,
         2,
     )
-    assert [stage["next_stage"] for stage in episode["stages"]] == ["retry_wait", "done"]
-    assert episode["stages"][0]["error"] == "ModelError"
-    assert episode["stages"][0]["reason"] == "MODEL_UNAVAILABLE"
+    assert [stage["label"] for stage in episode["stages"]] == ["segment", "extract", "extract"]
+    assert [stage["next_stage"] for stage in episode["stages"]] == [
+        "extract",
+        "retry_wait",
+        "done",
+    ]
+    assert episode["stages"][1]["error"] == "ModelError"
+    assert episode["unfinished_stages"] == 0
     assert episode["usage"][0]["prompt_tokens"] == 1500
+    assert episode["processing_ms"] is not None and episode["buffer_ms"] is not None
 
-    assert first["latency_ms"] == 23_000 and first["close_wait_ms"] == 10_000
-    assert second["latency_ms"] == 13_000 and second["close_wait_ms"] == 0
+    assert first["latency_ms"] >= second["latency_ms"] >= 0
     assert first["completed_at"] == second["completed_at"]
     a, b = first["usage"]["models"][0], second["usage"]["models"][0]
     assert (a["prompt_tokens"], b["prompt_tokens"]) == (1125, 375)
@@ -196,8 +200,7 @@ def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
     json.dumps(runtime.status("task-a", "member"))  # The status route returns raw JSON.
 
 
-def test_usage_without_provider_counts_is_not_complete(store):
-    queue = []
+def test_usage_without_provider_counts_is_not_complete(store, project_db):
     hub = Mock()
 
     def write(scope, _prompt, _inputs):
@@ -205,7 +208,7 @@ def test_usage_without_provider_counts_is_not_complete(store):
         return {"episode_summary": "", "drafts": []}
 
     hub.write.side_effect = write
-    runtime = EpisodeAddRuntime(store, hub, queue.extend, Mock(), RuntimeSettings())
+    runtime = _runtime(store, project_db, hub)
     task = runtime.accept(
         SimpleNamespace(
             user_id="member",
@@ -213,7 +216,7 @@ def test_usage_without_provider_counts_is_not_complete(store):
             messages=[{"role": "user", "content": "We decided to keep weekly reviews."}],
         )
     )["task_id"]
-    runtime.handle([queue.pop()])
+    drain(project_db, runtime.steps)
     metrics = runtime.status(task, "member")["memory_views"]["project"]["metrics"]
     assert metrics["completed_at"] is not None
     assert metrics["usage"]["models"][0]["calls_without_usage"] == 1
@@ -276,10 +279,8 @@ def test_episode_finished_before_event_recording_uses_its_update_time():
     assert timeline["processing_ms"] == 8000
 
 
-def test_space_clear_removes_the_adds_it_cleared(store):
-    from tests.project_memory.helpers import project_db_on
-
-    runtime = EpisodeAddRuntime(store, Mock(), Mock(), Mock(), RuntimeSettings())
+def test_space_clear_removes_the_adds_it_cleared(store, project_db):
+    runtime = _runtime(store, project_db, Mock())
     task = runtime.accept(
         SimpleNamespace(
             user_id="member",
@@ -289,11 +290,7 @@ def test_space_clear_removes_the_adds_it_cleared(store):
         )
     )["task_id"]
     assert runtime.status(task, "member") is not None
-    project_db = project_db_on(os.environ["PG_TEST_DSN"], store.schema_name)
-    try:
-        project_db.clear_space("test")
-    finally:
-        project_db.close()
+    project_db.clear_space("test")
     # The Episode, its job and its events are deleted with the space's memory.
     assert runtime.status(task, "member") is None
     with store.transaction(readonly=True) as cursor:
@@ -301,15 +298,13 @@ def test_space_clear_removes_the_adds_it_cleared(store):
         assert cursor.fetchone()["n"] == 0
 
 
-def test_embedding_backends_without_usage_make_the_bill_incomplete(store):
+def test_embedding_backends_without_usage_make_the_bill_incomplete(store, project_db):
     from memos.llms.usage import meter_usage
 
-    runtime = EpisodeAddRuntime(
+    runtime = _runtime(
         store,
+        project_db,
         Mock(),
-        Mock(),
-        Mock(),
-        RuntimeSettings(),
         embedder=lambda texts: [[0.0, 0.0, 1.0] for _ in texts],
         embedding_model_id="local-embed",
     )
