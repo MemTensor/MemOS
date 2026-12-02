@@ -43,7 +43,7 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
         task_id=task_id,
         user_id="member-a",
         space_ids=spaces or ["space-a"],
-        conversation_id=conversation_id,
+        session_id=conversation_id,
         messages=[{"role": "user", "message_id": message_id, "content": text}],
     )
 
@@ -288,7 +288,7 @@ def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     request.messages = [system]
     with pytest.raises(AddRequestError) as error:
         accept.accept(request)
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
 
 
 def test_project_comes_from_the_spaces(add_store):
@@ -313,7 +313,7 @@ def test_project_comes_from_the_spaces(add_store):
     mixed.project_id = None
     with pytest.raises(AddRequestError) as error:
         accept.accept(mixed)
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
 
     unnamed = _request("task-x", "message-a", spaces=["space-x"])
     unnamed.project_id = None
@@ -369,15 +369,16 @@ def test_interleaved_messages_of_another_space_split_the_range(add_store):
         }
 
 
-def test_replayed_message_keeps_its_seq_and_agent_is_text(add_store):
+def test_replayed_message_keeps_its_seq_and_agent_is_info_related_id(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     request = _request("t1", "m1")
-    request.agent_id = ["codex", "helper"]
+    request.info = {"related_id": "codex", "app_id": "app"}
+    request.agent_id = "ignored"  # not a project field any more
     accept.accept(request)
     accept.accept(_request("t2", "m2"))
     replay = _request("t3", "m1")
-    replay.agent_id = ["codex", "helper"]
+    replay.info = {"related_id": "codex"}
     assert accept.accept(replay).duplicate
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
@@ -387,3 +388,86 @@ def test_replayed_message_keeps_its_seq_and_agent_is_text(add_store):
             {"message_id": "m1", "message_seq": 1, "agent_id": "codex"},
             {"message_id": "m2", "message_seq": 2, "agent_id": None},
         ]
+
+
+@pytest.mark.parametrize("session_id", ["", "default_session", None])
+def test_session_id_is_the_conversation_and_default_session_is_none(add_store, session_id):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    request = _request("task-a", "message-a", conversation_id=session_id)
+    request.conversation_id = "not-a-project-field"
+    (closed,) = accept.accept(request).closed_episode_ids
+    episode = add_store.load_episode(closed)
+    assert episode["conversation_key"] == "task:task-a"
+    assert episode["close_reason"] == "no_conversation"
+    accept.accept(_request("task-b", "message-b", conversation_id="chat-1"))
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT conversation_key FROM messages ORDER BY conversation_key")
+        assert [row["conversation_key"] for row in cursor.fetchall()] == ["chat-1", "task:task-a"]
+
+
+def test_reserved_task_prefix_is_an_invalid_param(add_store):
+    _spaces(add_store, "space-a")
+    with pytest.raises(AddRequestError) as error:
+        AddAcceptance(add_store).accept(_request("t", "m", conversation_id="task:other"))
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
+
+
+def test_message_seq_follows_chat_time_and_late_messages_append(add_store):
+    """A request's new messages take seqs in chat_time order (ties: input order); a message
+    older than the conversation's end is still appended at the end, stored in UTC."""
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    request = _request("t1", "late-reply")
+    request.messages = [
+        {"role": "assistant", "message_id": "reply", "content": "Done",
+         "chat_time": "2026-11-19T10:05:00+08:00"},
+        {"role": "user", "message_id": "ask", "content": "Do it",
+         "chat_time": "2026-11-19T02:00:00Z"},
+        {"role": "assistant", "message_id": "same-time", "content": "Also",
+         "chat_time": "2026-11-19 10:05:00+08:00"},
+    ]  # fmt: skip
+    accept.accept(request)
+    older = _request("t2", "older")
+    older.messages[0]["chat_time"] = "2026-11-18T00:00:00Z"
+    accept.accept(older)
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            "SELECT message_id, message_seq, chat_time FROM messages ORDER BY message_seq"
+        )
+        rows = cursor.fetchall()
+    assert [(row["message_id"], row["message_seq"]) for row in rows] == [
+        ("ask", 1),
+        ("reply", 2),
+        ("same-time", 3),
+        ("older", 4),
+    ]
+    assert rows[1]["chat_time"] == datetime(2026, 11, 19, 2, 5, tzinfo=timezone.utc)
+
+
+def test_relative_chat_time_is_rejected_before_anything_is_stored(add_store):
+    _spaces(add_store, "space-a")
+    request = _request("t1", "m1")
+    request.messages[0]["chat_time"] = "昨天"
+    with pytest.raises(AddRequestError) as error:
+        AddAcceptance(add_store).accept(request)
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS n FROM messages")
+        assert cursor.fetchone()["n"] == 0
+
+
+def test_attachments_are_stored_and_loaded_with_the_episode(add_store):
+    _spaces(add_store, "space-a")
+    request = _request("t1", "m1", conversation_id=None)
+    request.messages[0]["content"] = [
+        {"type": "image_url", "image_url": {"url": "https://cdn.example/chart.png"}},
+        {"type": "file", "file": {"file_data": "# Notes", "filename": "notes.md"}},
+    ]
+    (closed,) = AddAcceptance(add_store).accept(request).closed_episode_ids
+    (message,) = add_store.load_episode(closed)["messages"]
+    assert message["content"] == ""
+    assert [(a["type"], a["status"]) for a in message["attachments"]] == [
+        ("image", "pending"),
+        ("file", "done"),
+    ]

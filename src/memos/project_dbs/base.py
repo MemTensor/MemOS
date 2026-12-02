@@ -24,6 +24,7 @@ from memos.project_dbs.item import (
     AddJob,
     AddStage,
     AnyEntry,
+    ChunkHit,
     ConversationMessage,
     Domain,
     DomainUpdate,
@@ -33,6 +34,7 @@ from memos.project_dbs.item import (
     EvidenceMessage,
     EvidenceTurn,
     Message,
+    MessageChunk,
     MessageHit,
     Page,
     SearchHit,
@@ -518,13 +520,70 @@ class BaseProjectDB(ABC):
 
     @abstractmethod
     def upsert_turns(self, cur: Any | None, turns: list[Turn]) -> None:
-        """S2: insert Turns, or replace existing ones, in one statement.
+        """S1: insert Turns, or replace existing ones, in one statement.
 
         An existing Turn is replaced only when the new message_ids contain every stored one.
 
         Args:
             cur: Cursor of transaction(), or None for a transaction of its own.
             turns: Distinct Turns, each with message ids.
+        """
+
+    # ---------- Add: message chunks ----------
+    # A chunk is readable in a space when its [message_seq_start, message_seq_end] lies inside
+    # one Episode of that space (open ones included), like a Turn; spaces share one copy.
+    @abstractmethod
+    def insert_chunks(self, cur: Any | None, chunks: list[MessageChunk]) -> list[MessageChunk]:
+        """Insert chunks, giving each conversation's next chunk_seq in the given order.
+
+        Embedding, embed_status and embed_attempt are written as given (the fast path embeds
+        before inserting; a chunk without a vector stays pending).
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+
+        Returns:
+            The chunks with their chunk_seq.
+        """
+
+    @abstractmethod
+    def list_pending_chunks(self, limit: int = 100, max_attempts: int = 3) -> list[MessageChunk]:
+        """Chunks waiting for a vector: pending, or failed fewer than max_attempts times;
+        least recently updated first. Skipped chunks never get one."""
+
+    @abstractmethod
+    def set_chunk_embeddings(self, cur: Any | None, results: dict[str, list[float] | None]) -> None:
+        """Record one embedding attempt per chunk id: a vector marks it done, None marks it
+        failed (retried by the backfill until max_attempts). Done and skipped chunks are not
+        touched.
+
+        Args:
+            cur: Cursor of transaction(), or None for a transaction of its own.
+        """
+
+    @abstractmethod
+    def search_chunks_by_embedding(
+        self, cur: Any | None, space_ids: list[str], query_vec: list[float], top_k: int = 20
+    ) -> list[ChunkHit]:
+        """Chunks with a vector readable in the spaces, nearest first, each through one
+        Episode (the first by space id, then Episode id)."""
+
+    @abstractmethod
+    def search_chunks_by_fulltext(
+        self, cur: Any | None, space_ids: list[str], query_text: str, top_k: int = 20
+    ) -> list[ChunkHit]:
+        """Chunks readable in the spaces whose prefix or content matches any query term, by
+        ts_rank_cd; [] for blank text."""
+
+    @abstractmethod
+    def delete_messages(
+        self, cur: Any | None, project_id: str, conversation_key: str, message_ids: list[str]
+    ) -> int:
+        """Delete messages of one conversation and, in the same transaction, every chunk whose
+        range covers one of them (chunks have no foreign key: one covers several messages).
+
+        Returns:
+            The number of messages deleted.
         """
 
     # ---------- Add jobs ----------

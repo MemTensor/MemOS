@@ -82,7 +82,7 @@ def _steps(project_db, store, hub, **settings):
 def _add(acceptance, task, text, conversation="chat"):
     acceptance.accept(
         SimpleNamespace(task_id=task, user_id="member", space_ids=["s"],
-                        conversation_id=conversation,
+                        session_id=conversation,
                         messages=[{"message_id": task, "role": "user", "content": text}])
     )  # fmt: skip
     (episode_id,) = acceptance.close_open("s")

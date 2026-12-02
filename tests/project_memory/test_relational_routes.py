@@ -411,7 +411,7 @@ def add(http, space_ids, **extra):
         http,
         "add",
         user_id="member",
-        conversation_id="chat",
+        session_id="chat",
         allow_memory_view=["project"],
         messages=[{"role": "user", "content": "Project notes"}],
         **({"space_ids": space_ids} if space_ids is not None else {}),
@@ -505,6 +505,7 @@ def test_project_view_disabled_returns_400(http):
     reset_project_hooks()
     response = add(http, space_id)
     assert response.status_code == 400 and "not enabled" in response.text
+    assert response.json()["reason"] == "PROJECT_MEMORY_DISABLED"
 
 
 def test_expected_4xx_are_not_logged_as_hook_failures(http, monkeypatch):

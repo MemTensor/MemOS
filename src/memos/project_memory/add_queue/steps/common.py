@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from memos.project_dbs.base import BaseProjectDB
     from memos.project_dbs.item import AddJob
+    from memos.project_memory.add_attachments import AttachmentParser
     from memos.project_memory.add_store import PostgresAddStore
     from memos.project_memory.judge import ModelHub
 
@@ -68,6 +69,8 @@ class StepContext:
     formation_interval: int = 7200
     clock: Callable[[], datetime] = _utcnow
     wake_metadata: Callable[[], None] = _noop
+    # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
+    attachments: AttachmentParser | None = None
 
     @property
     def dim(self) -> int:
