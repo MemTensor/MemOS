@@ -61,8 +61,8 @@ def _episode(store, space, eid, text, domain=None):
         project_id = cursor.fetchone()["project_id"]
         cursor.execute(
             """INSERT INTO messages(project_id, conversation_key, message_id, message_seq, role,
-                          content, chat_time, accept_time, task_id, content_sha256)
-               VALUES (%s,%s,%s,1,'user',%s,now(),now(),'task','fixture')""",
+                          content, chat_time, accept_time, task_id)
+               VALUES (%s,%s,%s,1,'user',%s,now(),now(),'task')""",
             (project_id, eid, eid, text),
         )
         cursor.execute(

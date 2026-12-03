@@ -39,8 +39,8 @@ def add_messages(pg_db, project, conversation, seqs, *, role="user"):
         for seq in seqs:
             cur.execute(
                 """INSERT INTO project_memory.messages (project_id, conversation_key, message_id,
-                       message_seq, role, content, chat_time, accept_time, task_id, content_sha256)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, now(), 't', 'h')""",
+                       message_seq, role, content, chat_time, accept_time, task_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, now(), 't')""",
                 (project, conversation, f"m{seq}", seq, role, f"text {seq}",
                  T0 + timedelta(minutes=seq)),
             )  # fmt: skip

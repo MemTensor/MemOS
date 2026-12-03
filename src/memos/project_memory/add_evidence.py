@@ -81,6 +81,35 @@ def _tool_action(name: str) -> str:
     return "mention"
 
 
+def message_witnesses(messages: list[dict]) -> dict[str, dict]:
+    """Find each message's member witness without changing its Turn.
+
+    A result uploaded separately may use a preceding user message in the same Episode
+    when both requests came from the same caller. An assistant reply never authorizes
+    a decision on its own.
+    """
+    members = {
+        row.get("turn_id") or row["message_id"]: row for row in messages if row["role"] == "user"
+    }
+    witnesses = {}
+    previous = None
+    for row in messages:
+        if row["role"] == "system":
+            continue
+        if row["role"] == "user":
+            previous = row
+            witness = row
+        else:
+            witness = members.get(row.get("turn_id") or row["message_id"])
+            if witness is None and previous is not None:
+                caller = row.get("origin_user_id")
+                if caller and caller == previous.get("origin_user_id"):
+                    witness = previous
+        if witness is not None:
+            witnesses[str(row["message_id"])] = witness
+    return witnesses
+
+
 def source_ref(message_id: str, field: str, start: int, end: int) -> dict[str, Any]:
     return {"message_id": message_id, "source_path": field, "start": start, "end": end}
 

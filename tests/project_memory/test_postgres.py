@@ -68,13 +68,13 @@ def service():
           INSERT INTO project_entries(id,topic_id,space_id,entry_type,status,parent_decision_id,content,chat_time)
           VALUES ('old','topic_db','A','decision',1,'decision-1','release later',now());
           UPDATE project_entries SET version=4 WHERE id='exp-1';
-          INSERT INTO messages(project_id,conversation_key,message_id,message_seq,role,content,chat_time,accept_time,task_id,content_sha256)
-          VALUES ('tenant','builder','u',1,'user','release plan',now(),now(),'job','fixture'),
-                 ('tenant','builder','t',2,'tool','verbose output ERR409',now(),now(),'job','fixture'),
-                 ('tenant','builder','a',3,'assistant','done',now(),now(),'job','fixture'),
-                 ('tenant','builder','x',4,'user','hidden release',now(),now(),'job','fixture'),
-                 ('tenant','second','u',1,'user','release release release',now(),now(),'job','fixture'),
-                 ('other','builder','u',1,'user','foreign release',now(),now(),'job','fixture');
+          INSERT INTO messages(project_id,conversation_key,message_id,message_seq,role,content,chat_time,accept_time,task_id)
+          VALUES ('tenant','builder','u',1,'user','release plan',now(),now(),'job'),
+                 ('tenant','builder','t',2,'tool','verbose output ERR409',now(),now(),'job'),
+                 ('tenant','builder','a',3,'assistant','done',now(),now(),'job'),
+                 ('tenant','builder','x',4,'user','hidden release',now(),now(),'job'),
+                 ('tenant','second','u',1,'user','release release release',now(),now(),'job'),
+                 ('other','builder','u',1,'user','foreign release',now(),now(),'job');
           INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,message_seq_end,
                                topic_id,episode_summary,embedding,first_chat_time,last_chat_time)
           VALUES ('ep','A','builder',1,3,'topic_db','release summary','[1,0,0]',now(),now()),

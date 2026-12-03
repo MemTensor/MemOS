@@ -526,7 +526,8 @@ class RetrievalStore:
             cur.execute(f"SELECT DISTINCT m.project_id {visible} LIMIT 2", params)
             if len(cur.fetchall()) > 1:
                 raise AmbiguousMemoryError
-            fields = f"""m.message_id,m.role,m.content,m.chat_time,m.role_id,m.role_name,
+            fields = f"""m.message_id,m.role,m.content,m.chat_time,
+                to_jsonb(m)->>'role_id' AS role_id,to_jsonb(m)->>'role_name' AS role_name,
                 m.tool_calls,m.message_seq AS seq,
                 CASE WHEN m.role='tool' THEN COALESCE(
                     (SELECT c->'function' FROM jsonb_array_elements(m.tool_calls) c

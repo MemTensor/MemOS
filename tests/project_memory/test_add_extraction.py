@@ -305,6 +305,33 @@ def test_agent_decision_without_the_member_instruction_is_still_dropped():
     assert result["dropped_drafts"] == 1
 
 
+def test_delegated_result_cannot_use_a_different_callers_member_witness():
+    member = row("ask", "user", "Update the pool.")
+    reply = row(
+        "reply",
+        "assistant",
+        "Updated the pool.",
+        turn_id="another-turn",
+        origin_user_id="other-caller",
+    )
+    writer = Writer(
+        {
+            "episode_summary": "Pool update",
+            "drafts": [
+                {
+                    "kind": "timeline",
+                    "content": reply["content"],
+                    "message_id": "reply",
+                    "quote": reply["content"],
+                }
+            ],
+        }
+    )
+    result = extract_episode(writer, {"id": "episode"}, [member, reply])
+    assert result["drafts"] == []
+    assert result["dropped_drafts"] == 1
+
+
 @pytest.mark.parametrize(
     ("content", "quote"),
     [
