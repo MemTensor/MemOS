@@ -2,7 +2,14 @@ import uuid
 
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 
 # Import message types from core types module
@@ -13,6 +20,7 @@ from memos.types import MessageList, MessagesType, PermissionDict, SearchMode
 
 logger = get_logger(__name__)
 T = TypeVar("T")
+_ADD_CONTENT_PART_TYPES = frozenset({"text", "image_url", "input_audio", "file", "refusal"})
 
 
 class BaseRequest(BaseModel):
@@ -753,6 +761,44 @@ class APIADDRequest(BaseRequest, ProjectAddFields):
         None,
         description="(Internal) Operation definitions for multi-cube write permissions.",
     )
+
+    @field_validator("messages", mode="wrap")
+    @classmethod
+    def _validate_project_content_parts(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> Any:
+        """Validate known content parts, leaving new part types to project ingestion."""
+        if not info.data.get("project_view_flag") or not isinstance(value, list):
+            return handler(value)
+
+        messages = list(value)
+        original_parts = {}
+        for index, message in enumerate(value):
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            parts = [content] if isinstance(content, dict) else content
+            if not isinstance(parts, list):
+                continue
+            known = [
+                part
+                for part in parts
+                if not (
+                    isinstance(part, dict)
+                    and isinstance(part.get("type"), str)
+                    and part["type"] not in _ADD_CONTENT_PART_TYPES
+                )
+            ]
+            if len(known) != len(parts):
+                messages[index] = {**message, "content": known}
+                original_parts[index] = content
+
+        validated = handler(messages)
+        if info.data.get("project_view_only_flag"):
+            # The raw part indices locate attachments in the submitted project message.
+            for index, content in original_parts.items():
+                validated[index]["content"] = content
+        return validated
 
     @model_validator(mode="after")
     def _convert_deprecated_fields(self) -> "APIADDRequest":
