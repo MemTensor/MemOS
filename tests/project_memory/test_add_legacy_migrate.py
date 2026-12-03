@@ -93,7 +93,7 @@ def test_migration_preserves_identity_and_archives_exceptions(add_store, project
     plan = plan_migration(_legacy_snapshot(), {"legacy-space": "project-a"}, "project-a")
     assert plan.report()["counts"]["messages"] == 1
     apply_migration(add_store, plan)
-    assert [d.domain for d in project_db.list_domains("legacy-space")] == ["development"]
+    assert project_db.get_space("legacy-space").space_name == "Legacy"
     # The experience lives in its last topic and keeps the other legacy topic links.
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
@@ -187,7 +187,7 @@ def test_migration_rolls_back_space_on_failed_topic_insert(add_store):
     from psycopg2.errors import ForeignKeyViolation
 
     plan = plan_migration(_legacy_snapshot(), {"legacy-space": "project-a"}, "project-a")
-    plan.topics[-1]["domain_id"] = "not-in-source"
+    plan.topics[-1]["space_id"] = "not-in-source"
     with pytest.raises(ForeignKeyViolation):
         apply_migration(add_store, plan)
     assert add_store.read_space("legacy-space") is None

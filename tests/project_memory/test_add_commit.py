@@ -34,9 +34,6 @@ def store():
             cursor.execute(
                 "INSERT INTO spaces(id, project_id, space_name) VALUES ('space','project','Test')"
             )
-            cursor.execute(
-                "INSERT INTO domains(id, space_id, domain) VALUES ('domain','space','project')"
-            )
         yield db
     finally:
         with db.transaction() as cursor:

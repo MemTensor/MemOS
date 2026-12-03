@@ -32,10 +32,6 @@ def _spaces(store, *names):
                 "INSERT INTO spaces (id, project_id, space_name) VALUES (%s, %s, %s)",
                 (name, "project-a", name),
             )
-            cursor.execute(
-                "INSERT INTO domains (id, space_id, domain) VALUES (%s, %s, 'development')",
-                (f"{name}-domain", name),
-            )
 
 
 def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="Ship the text"):
@@ -185,10 +181,6 @@ def test_replay_uses_original_task_whatever_the_domains(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     assert accept.accept(_request("original", "message-a")).task_id == "original"
-    with add_store.transaction() as cursor:
-        cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('new-domain', 'space-a', 'new-work')"
-        )
     replay = _request("different-id", "message-a")
     replay.domains = ["new-work"]  # domains play no part in Add
     replay = accept.accept(replay)
@@ -339,9 +331,6 @@ def test_project_comes_from_the_spaces(add_store):
         cursor.execute(
             "INSERT INTO spaces (id, project_id, space_name) VALUES ('space-x', 'project-x', 'X')"
         )
-        cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('x-domain', 'space-x', 'development')"
-        )
     accept = AddAcceptance(add_store)
 
     with pytest.raises(AddRequestError) as error:
@@ -373,10 +362,6 @@ def test_project_comes_from_the_spaces(add_store):
 def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
     """A task-switch phrase or another domain set does not close the Episode; budgets do."""
     _spaces(add_store, "space-a")
-    with add_store.transaction() as cursor:
-        cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('ops', 'space-a', 'operations')"
-        )
     accept = AddAcceptance(add_store, AcceptanceSettings(max_turns=3))
     assert accept.accept(_request("t1", "m1")).closed_episode_ids == []
     assert accept.accept(_request("t2", "m2", text="换个任务，看看发布")).closed_episode_ids == []

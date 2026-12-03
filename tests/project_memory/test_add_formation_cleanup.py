@@ -1,14 +1,10 @@
-import os
-
 import pytest
 
-from memos.project_dbs.item import DomainUpdate
 from memos.project_memory.add_attachment import attach_formation, pending_formation_plans
 from memos.project_memory.add_commit import commit_formation
 from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.add_view import RelationalProjectView
 from tests.project_memory import test_add_commit
-from tests.project_memory.helpers import project_db_on
 from tests.project_memory.test_add_attachment import make_plan
 
 
@@ -73,42 +69,3 @@ def test_prune_only_missing_topics_and_commit_the_rest_after_restart(store, dele
     assert not pending_formation_plans(store)
     assert store.load_episode("three")["topic_id"] == kept
     assert store.read_topics("space")[0]["timeline"][0]["content"] == "池大小设为 16"
-
-
-@pytest.mark.parametrize("external_writer", [False, True])
-def test_detached_formation_ignores_domain_renames(store, external_writer):
-    """Add does not scope Topics by domain: a rename does not hold back the commit."""
-    before = _batch(store, ["work"])
-    if external_writer:
-        with store.transaction() as cur:
-            cur.execute("UPDATE domains SET domain='renamed' WHERE id='domain'")
-    else:
-        # The update/domains interface renames through project_dbs, keeping the domain ID.
-        db = project_db_on(os.environ["PG_TEST_DSN"], store.schema_name)
-        try:
-            db.update_domains("space", [DomainUpdate(domain_id="domain", new_domain="renamed")])
-        finally:
-            db.close()
-
-    topic_id = before["assignments"][0]["topic"]["id"]
-    receipt = commit_formation(store, prepare_merge(None, before))
-    assert receipt["moved"] == {"work": topic_id}
-    (topic,) = store.read_topics("space")
-    assert (topic["domain_id"], topic["domain"]) == ("domain", "renamed")
-    # The moved Episode's job now carries the Topic as its receipt.
-    assert store.load_episode("work")["topic_ids"] == [topic_id]
-
-
-def test_a_topic_moved_to_another_domain_still_receives_its_drafts(store):
-    from memos.project_memory.add_attachment import refresh_attached_plan
-
-    plan = _batch(store, ["work"])
-    topic_id = plan["assignments"][0]["topic"]["id"]
-    with store.transaction() as cur:
-        cur.execute("INSERT INTO domains (id, space_id, domain) VALUES ('other','space','other')")
-        cur.execute("UPDATE topics SET domain_id='other' WHERE id=%s", (topic_id,))
-    refreshed = refresh_attached_plan(store, plan)
-    commit_formation(store, prepare_merge(None, refreshed))
-    assert not pending_formation_plans(store, "space")
-    (topic,) = store.read_topics("space")
-    assert topic["domain"] == "other" and topic["timeline"]

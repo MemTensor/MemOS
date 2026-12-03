@@ -101,9 +101,6 @@ def store():
     )
     with db.transaction() as cur:
         cur.execute("INSERT INTO spaces (id, space_name, project_id) VALUES ('test','T','project')")
-        cur.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('product','test','product')"
-        )
     yield db
     with db.transaction() as cur:
         from psycopg2 import sql
