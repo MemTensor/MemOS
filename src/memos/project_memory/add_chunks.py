@@ -8,7 +8,7 @@ attachment text, cut by scenario into `message_chunks` rows.
   never a chunk of its own. A long result is split at line breaks into `tool_tokens` windows
   and only the first, the last and those matching an error pattern are embedded (the others
   are `skipped`: full text only). An output identical to an earlier one is chunked once.
-- code: a diff is split per `diff --git` file and then per `@@` hunk, other code per fenced
+- code: a diff is split per `diff --git` file and then per `@@` section, other code per fenced
   block; adjacent small pieces merge up to `code_chars` non-whitespace characters (never down
   to single functions).
 - attachment: parsed Markdown split by heading hierarchy, sections merged to
