@@ -947,7 +947,7 @@ class AddStatusRequest(BaseRequest):
 ProjectTimeFilter = Annotated[
     dict[str, Any] | None,
     Field(
-        description="Filter by create_at or update_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
+        description="Filter by created_at or updated_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
     ),
 ]
 

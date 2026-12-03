@@ -87,7 +87,7 @@ Preference memory can be divided into explicit preference memory and implicit pr
 | `original_text`        | `str`                                    | Original text containing user preference information                         |
 | `embedding`        | `str`                                    | Embedding vector for semantic search and retrieval                         |
 | `preference`        | `str`                                    | User preference information              |
-| `create_at`        | `str`                                    | Creation timestamp (ISO 8601)                         |
+| `created_at`        | `str`                                    | Creation timestamp (ISO 8601)                         |
 | `mem_cube_id`        | `str`                                    | Memory cube ID, used to associate preference memory with specific memory cubes                         |
 | `score`        | `float `                                | Similarity score between preference memory and query in search results   |
 
