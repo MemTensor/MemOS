@@ -190,14 +190,14 @@ _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "m
                    "last_chat_time", "create_time")  # fmt: skip
 _MESSAGE_FIELDS = ("message_id", "conversation_key", "space_id", "episode_id", "topic_id",
                    "content", "role", "agent_id", "tool_calls",
-                   "tool_call_id", "chat_time", "task_id")  # fmt: skip
+                   "tool_call_id", "chat_time", "task_id", "message_seq", "attachments")  # fmt: skip
 _CONVERSATION_FIELDS = ("message_id", "role", "content", "chat_time",
                         "tool_calls", "tool_call_id", "message_seq")  # fmt: skip
 _EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
 # The Episode columns come from the Episode the message or Turn is read through.
 _MESSAGE_COLS = (
     "m.message_id, m.conversation_key, e.space_id, e.id, e.topic_id, m.content, m.role, "
-    "m.agent_id, m.tool_calls, m.tool_call_id, m.chat_time, m.task_id"
+    "m.agent_id, m.tool_calls, m.tool_call_id, m.chat_time, m.task_id, m.message_seq, m.attachments"
 )
 _TURN_COLS = (
     "u.turn_id, u.conversation_key, u.project_id, u.message_ids, u.content, e.space_id, e.id, "
