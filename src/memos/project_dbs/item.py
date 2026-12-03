@@ -433,6 +433,8 @@ class EvidenceMessage(BaseModel):  # a message as retrieval reads it, through on
     agent_id: str | None = None
     tool_calls: list[JsonPart] | None = None
     tool_call_id: str | None = None
+    message_seq: int | None = None
+    attachments: list[MessageAttachment] = Field(default_factory=list)
     chat_time: AwareDatetime
     task_id: str  # task that first accepted it
 

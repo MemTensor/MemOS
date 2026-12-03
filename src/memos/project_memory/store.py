@@ -1,9 +1,12 @@
 """Scoped reads from the same PostgreSQL rows that Add commits."""
 
+import re
+
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import (
@@ -13,8 +16,9 @@ from memos.project_dbs.exceptions import (
 )
 from memos.project_dbs.item import Decision, Experience, TimeRange, TopicFilter
 from memos.project_memory import evidence_reads
+from memos.project_memory.add_evidence import text_at
 from memos.project_memory.add_layout import entry_item
-from memos.project_memory.index import Vector
+from memos.project_memory.index import Vector, terms
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.views import (
     ENTRY_FIELDS,
@@ -22,6 +26,15 @@ from memos.project_memory.views import (
     entry_view,
     parse_topic_filters,
     topic_detail,
+)
+
+
+if TYPE_CHECKING:
+    from memos.project_dbs.item import ChunkHit
+
+
+_CHUNK_SOURCE_PATH = re.compile(
+    r"/(?:content|tool_calls/[0-9]{1,8}/function/arguments|attachments/[0-9]{1,8}/text)"
 )
 
 
@@ -265,6 +278,65 @@ def _topic_preview(snap, space, order):
     return data
 
 
+def _chunk_messages(
+    db: BaseProjectDB,
+    cur,
+    spaces: list[str],
+    hits: list[tuple[float, "ChunkHit"]],
+    query: str,
+    limit: int,
+) -> list[dict]:
+    """Project each visible chunk back to exact fragments of its original messages."""
+    pairs = list(
+        dict.fromkeys(
+            (hit.episode_id, ref.message_id) for _, hit in hits for ref in hit.chunk.source_refs
+        )
+    )
+    originals = {
+        (row.episode_id, row.message_id): (
+            row.message_seq,
+            row.model_dump(include={"content", "tool_calls", "attachments"}),
+        )
+        for row in db.get_messages_by_ids(cur, spaces, None, pairs)
+    }
+    query_terms = set(terms(query))
+    result = {}
+    for score, hit in hits:
+        chunk = hit.chunk
+        fragments = {}
+        for ref in chunk.source_refs:
+            key = (chunk.project_id, chunk.conversation_key, ref.message_id)
+            original = originals.get((hit.episode_id, ref.message_id))
+            if (
+                original is None
+                or original[0] is None
+                or not chunk.message_seq_start <= original[0] <= chunk.message_seq_end
+                or not _CHUNK_SOURCE_PATH.fullmatch(ref.source_path)
+            ):
+                break
+            text = text_at(original[1], ref.source_path)
+            if text is None or not 0 <= ref.start < ref.end <= len(text):
+                break
+            fragment = text[ref.start : ref.end]
+            matches = len(query_terms.intersection(terms(fragment)))
+            if key not in fragments or matches > fragments[key][0]:
+                fragments[key] = (
+                    matches,
+                    {
+                        "message_id": ref.message_id,
+                        "conversation_id": chunk.conversation_key,
+                        "content": fragment,
+                        "relativity": min(1.0, max(0.0, score)),
+                    },
+                )
+        else:
+            for key, (_, fragment) in sorted(fragments.items(), key=lambda item: -item[1][0]):
+                result.setdefault(key, fragment)
+            if len(result) >= limit:
+                break
+    return list(result.values())[:limit]
+
+
 class RetrievalStore:
     def __init__(self, db: BaseProjectDB):
         self.db = db
@@ -378,8 +450,34 @@ class RetrievalStore:
         return hits, partial
 
     def search_messages(
-        self, scope: Scope, vector: Vector, limit: int, threshold: float
+        self, scope: Scope, query: str, vector: Vector | None, limit: int, threshold: float
     ) -> list[dict]:
+        spaces = list(scope.spaces or ())
+        top_k = max(10, limit * 2)
+        with self.db.transaction(budget(240)) as cur:
+            lexical = self.db.search_chunks_by_fulltext(cur, spaces, query, top_k)
+            semantic = []
+            if vector is not None:
+                try:
+                    with self.db.savepoint(cur, budget(75)):
+                        semantic = self.db.search_chunks_by_embedding(
+                            cur, spaces, vector.values, top_k
+                        )
+                except QueryAbortedError:
+                    pass  # The text index also covers chunks without an embedding.
+            ranked = {hit.chunk.id: (hit.score / (hit.score + 0.1), hit) for hit in lexical}
+            for hit in semantic:
+                current = ranked.get(hit.chunk.id)
+                if current is None or hit.score > current[0]:
+                    ranked[hit.chunk.id] = (hit.score, hit)
+            hits = sorted(
+                (item for item in ranked.values() if item[0] >= threshold),
+                key=lambda item: -item[0],
+            )
+            evidence = _chunk_messages(self.db, cur, spaces, hits, query, limit)
+        if evidence or vector is None:
+            return evidence
+        # Older installations can still expose only published evidence windows.
         with self._evidence_cursor() as cur:
             return evidence_reads.search_messages(cur, scope.params(), vector, limit, threshold)
 
