@@ -174,3 +174,5 @@ npm run build
 ## 许可证
 
 本插件遵循 [Apache License 2.0](LICENSE)。
+
+千问办公 macOS 2.3.4 可通过 `qwenwork-cn` 接入本地 OpenCode/Flash 实时 Hook 和五个项目记忆 Skill；本期验证个人身份，不回填历史。首次安装在 Viewer 填写宿主确认的个人 Skill 目录绝对路径，目录尚不存在也可创建。宿主共享存储模式使用 `~/.qwenworkcn/skills`，隔离模式使用身份目录，两种存储模式不等同于个人/企业账号类型；不按已有目录猜账号。当前宿主没有已验证的外部目录查询入口，因此需要一次性指定路径。重新部署沿用安装记录中的目录。配置位置、限制及真实对话验证记录见 [Hook 兼容说明](docs/compatibility-hooks.md#qwenworkcn-realtime-adapter)。

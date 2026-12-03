@@ -7,11 +7,12 @@ import { promisify } from 'node:util';
 import { profiles, getProfile } from './registry.ts';
 import { hookEvents } from './_shared/hooks.ts';
 import { object } from './_shared/transcript.ts';
+import { qwenworkSkills } from './qwenwork-cn/paths.ts';
 import type { AdapterProfile } from './types.ts';
 import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, type InstallPlan } from './_shared/install-files.ts';
 const run=promisify(execFile);
 const marker='memos-project-memory';
-interface Options { home?:string; cwd?:string; dshHome?:string }
+interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string }
 interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string }
 export interface InstallResult { installed:boolean; files:string[]; instructions:string[] }
 const quote=(value:string):string=>`'${value.replace(/'/g,"'\\''")}'`;
@@ -68,7 +69,12 @@ function kimiBlock(entries:Record<string,unknown>):string{
 }
 function stripKimi(text:string):string{return text.replace(new RegExp(`(?:\\n)?# ${marker}:start\\n[\\s\\S]*?# ${marker}:end\\n?`,'g'),'');}
 async function prepareSkills(profile:AdapterProfile,options:Options,previous:Record<string,unknown>):Promise<Array<{path:string;text:string}>>{
- const root=skillRoot(previous,targetPath(profile,profile.skillPath,options));
+ const root=profile.id==='qwenwork-cn'
+  ? await qwenworkSkills(options.home??homedir(),skillRoot(previous,'')||options.skillDirectory)
+  : skillRoot(previous,targetPath(profile,profile.skillPath,options));
+ if(profile.id==='qwenwork-cn'&&options.skillDirectory!==undefined
+  &&await installPath(root)!==await installPath(await qwenworkSkills(options.home??homedir(),options.skillDirectory)))
+  throw new Error('更新接入必须沿用原 Skill 目录；切换账号目录请先卸载原接入，再重新安装。');
  const writes:Array<{path:string;text:string}>=[];
  for(const [sourceName,installedName] of [['project-memory',marker],['create-project-space','memos-create-project-space'],['bind-project-space','memos-bind-project-space'],['list-project-spaces','memos-list-project-spaces'],['unbind-project-space','memos-unbind-project-space']]){
   const source=fileURLToPath(new URL(`../../skills/${sourceName}/`,import.meta.url));
@@ -88,6 +94,7 @@ async function prepareSkills(profile:AdapterProfile,options:Options,previous:Rec
 
 async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
  const profile=getProfile(id);const home=options.home??homedir();const cwd=options.cwd??process.cwd();
+ if(options.skillDirectory!==undefined&&id!=='qwenwork-cn')throw new Error('仅千问办公接入支持指定个人 Skill 目录');
  if(id==='prime-agent')return (await import('./prime-agent/install.ts')).preparePrime(options);
  if(profile.kind!=='hook'){
   const {prepareNative}=await import('./_shared/native-install.ts');return prepareNative(profile,{home,cwd,dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});
@@ -111,6 +118,7 @@ async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
    for(const value of id==='factory-droid'?[]:id==='antigravity-cli'?[config[marker]]:id==='zcode'?[config.hooks,object(config.hooks).events]:[config.hooks]){
     if(value!==undefined&&(value===null||typeof value!=='object'||Array.isArray(value)))throw new Error(`Invalid hook configuration object in ${path}`);
    }
+   if(id==='qwenwork-cn'&&(config.disableAllHooks===true||object(config.hooksConfig).enabled===false||object(config.hooksConfig).headlessFastMode===true))throw new Error('QwenWork user hooks are disabled; enable them in the host configuration before installing');
    const map=eventMap(config,id,true);
    for(const event of new Set([...Object.keys(object(previous.entries)),...Object.keys(entries)])){
     const existing=map[event];if(existing!==undefined&&!Array.isArray(existing))throw new Error(`Invalid ${event} hook list in ${path}`);
@@ -235,9 +243,9 @@ export async function listInstalledAgents(options:Options={}):Promise<Array<Adap
 export async function listAgents():Promise<Array<AdapterProfile&{route:string;detected:boolean;version:string|null;installed:boolean;support:string}>>{
  return Promise.all(profiles.map(async profile=>{
   let version:string|null=null;let detected=false;
-  if(profile.id!=='doubao-work')try{const result=await run(profile.command,['--version'],{timeout:2500,maxBuffer:8192});detected=true;version=(result.stdout||result.stderr).trim().split('\n')[0]??null;}catch{/* Not installed or no version probe supported. */}
-  if(!detected&&process.platform==='darwin'&&['workbuddy','doubao-work'].includes(profile.id)){
-   const bundle=profile.id==='doubao-work'?'DoubaoWork':'WorkBuddy';
+  if(!['doubao-work','qwenwork-cn'].includes(profile.id))try{const result=await run(profile.command,['--version'],{timeout:2500,maxBuffer:8192});detected=true;version=(result.stdout||result.stderr).trim().split('\n')[0]??null;}catch{/* Not installed or no version probe supported. */}
+  if(!detected&&process.platform==='darwin'&&['workbuddy','doubao-work','qwenwork-cn'].includes(profile.id)){
+   const bundle=profile.id==='doubao-work'?'DoubaoWork':profile.id==='qwenwork-cn'?'QwenWorkCN':'WorkBuddy';
    try{const output=await run('plutil',['-extract','CFBundleShortVersionString','raw',`/Applications/${bundle}.app/Contents/Info.plist`]);version=output.stdout.trim();detected=!!version;}catch{/* Desktop absent. */}
   }
   const installed=await adapterInstalled(profile);
