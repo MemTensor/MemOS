@@ -21,7 +21,7 @@
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
 | PROJECT_MEMORY_ENTRY_TYPES | decision,experience,timeline | 启用的条目类型（逗号分隔，至少一个）；关闭的类型不抽取、不合并、不提交，也不计入 Topic 新建条件和 summary 输入，用于消融实验 |
-| PROJECT_MEMORY_NAIVE_TZ | 见说明 | 没带时区的时间按这个时区理解：Add 受理的 chat_time 只认偏移写法（如 `+08:00`，默认 `+00:00`）；读取时的日期 filter 按时区名（默认 `Asia/Shanghai`） |
+| PROJECT_MEMORY_NAIVE_TZ | UTC | Add 的无时区 chat_time 和读取时的无时区日期筛选共用该配置，可用 `Asia/Shanghai` 等时区名或 `+08:00` 等 UTC 偏移 |
 """
 
 from __future__ import annotations
