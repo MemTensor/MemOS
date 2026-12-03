@@ -458,6 +458,9 @@ ProjectOrPersonalList = Annotated[
 
 @router.post("/get_memory", summary="Get memories for user", response_model=GetMemoryResponse)
 async def get_memories(memory_req: Annotated[ProjectOrPersonalList, Body()], request: Request):
+    """Page project topics by space_id (topic_detail_list), or entries by topic_id and type
+    (entry_detail_list). Each project page includes total. Also supports personal memory lists.
+    """
     if isinstance(memory_req, ProjectEntryListRequest):
         return await list_project_entries(request, memory_req)
     if isinstance(memory_req, ProjectListRequest):
@@ -474,7 +477,10 @@ async def get_memory_by_id(
     memory_id: str,
     request: Request,
 ) -> GetMemoryResponse | dict:
-    """Read a project topic or component, or an existing personal memory."""
+    """Read a project topic, decision, experience, or timeline entry directly in data by ID.
+
+    Personal memory IDs continue to use the personal memory lookup.
+    """
     if request.query_params:
         raise ProjectReadError(400, "INVALID_PARAM", "Memory detail accepts only its path ID")
     retrieval = getattr(request.app.state, "project_retrieval", None)
