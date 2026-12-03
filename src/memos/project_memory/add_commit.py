@@ -34,7 +34,7 @@ from memos.project_dbs.exceptions import VersionConflictError as StorageVersionC
 from memos.project_dbs.item import TopicChangeSet, TopicUpdate
 from memos.project_dbs.postgres_writer import experience_content, write_change_set
 
-from .add_evidence import text_at
+from .add_evidence import message_witnesses, text_at
 from .add_layout import aware_time, current_schema, load_topics, mark_topics, vector_values
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
@@ -111,11 +111,7 @@ def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
 
 def _assert_witnesses(cursor: Any, episode: dict) -> None:
     rows = _witness_rows(cursor, episode)
-    turn_owners = {
-        row["turn_id"]: row["origin_task_id"]
-        for row in episode["messages"]
-        if row["role"] == "user"
-    }
+    witnesses = message_witnesses(episode["messages"])
     for draft in episode["drafts"]:
         owner = draft.get("origin_task_id")
         refs = draft.get("source_refs") or []
@@ -125,8 +121,9 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
             row = rows.get(ref["message_id"])
             if row is None or row["witness_episode_id"] != episode["id"] or row["role"] == "system":
                 raise DraftWitnessError("Draft source must be a non-system message in its Episode")
-            if turn_owners.get(row["turn_id"]) != owner:
-                raise DraftWitnessError("Draft Task does not match the Turn's member message")
+            member = witnesses.get(ref["message_id"])
+            if member is None or member["origin_task_id"] != owner:
+                raise DraftWitnessError("Draft Task does not match its member witness")
             if not _quote_matches(row, ref, draft["quote"]):
                 raise DraftWitnessError("Draft quote differs from the committed trajectory")
             if draft["kind"] == "decision":

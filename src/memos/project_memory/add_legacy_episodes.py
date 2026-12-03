@@ -71,18 +71,14 @@ def _message(node: dict[str, Any], episode: dict[str, Any], owner: dict[str, Any
         "conversation_key": episode["conversation_key"],
         "message_id": message_id,
         "role": role,
-        "role_id": meta.get("role_id") or None,
-        "role_name": meta.get("role_name") or None,
         "agent_id": _first(meta.get("agent_id")),
         "content": node["memory"],
         "tool_calls": tool_calls,
         "tool_call_id": meta.get("tool_call_id") or None,
-        "experience_notes": meta.get("experience_notes") or None,
         "chat_time": recorded_time(meta.get("chat_time")),
         "accept_time": recorded_time(owner.get("create_time"), owner.get("created_at")),
         "task_id": owner["task_id"],
     }
-    message["content_sha256"] = message_fingerprint(message)
     return message
 
 
@@ -225,7 +221,7 @@ def rebuild_legacy_trajectories(
                 raise ValueError("legacy Turn has multiple assignments in the same Space")
             for key, message in zip(keys, batch, strict=True):
                 stored = messages.get(key)
-                if stored and stored["content_sha256"] != message["content_sha256"]:
+                if stored and message_fingerprint(stored) != message_fingerprint(message):
                     raise ValueError("legacy message ID conflicts with another representation")
             # Messages new to the conversation take the next seqs, in the Episode's order.
             seqs, assigned = [], next_seq[episode["conversation_key"]]
