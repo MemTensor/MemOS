@@ -197,11 +197,12 @@ class NodeHandler:
     ) -> TreeNodeTextualMemoryMetadata:
         metadata_1 = metadata_a.model_dump()
         metadata_2 = metadata_b.model_dump()
+        now = datetime.now().isoformat()
         merged_metadata = {
             "sources": (metadata_1["sources"] or []) + (metadata_2["sources"] or []),
             "embedding": self.embedder.embed([memory])[0],
-            "update_at": datetime.now().isoformat(),
-            "created_at": datetime.now().isoformat(),
+            "updated_at": now,
+            "created_at": now,
         }
         for key in metadata_1:
             if key in merged_metadata:

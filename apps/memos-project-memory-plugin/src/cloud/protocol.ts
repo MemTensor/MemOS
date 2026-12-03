@@ -22,7 +22,7 @@ function algorithmTimeFilter(condition: unknown): unknown {
     if (!condition || typeof condition !== 'object' || Array.isArray(condition)) return condition;
     return Object.fromEntries(Object.entries(condition).map(([field, value]) => {
         if ((field === 'and' || field === 'or') && Array.isArray(value)) return [field, value.map(algorithmTimeFilter)];
-        const key = field === 'create_time' ? 'create_at' : field === 'update_time' ? 'update_at' : field;
+        const key = field === 'create_time' ? 'created_at' : field === 'update_time' ? 'updated_at' : field;
         return [key, value];
     }));
 }
