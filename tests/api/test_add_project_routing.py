@@ -2,11 +2,14 @@ from unittest.mock import Mock
 
 import pytest
 
+from pydantic import ValidationError
+
 from memos.api.handlers.add_handler import AddHandler
 from memos.api.handlers.base_handler import HandlerDependencies
 from memos.api.product_models import APIADDRequest
 from memos.plugins.hook_defs import H
 from memos.plugins.hooks import _hooks
+from memos.project_memory.add_ingestion import normalize_turns
 
 
 @pytest.mark.parametrize(
@@ -76,6 +79,29 @@ def test_project_add_fields_keep_only_space_ids_and_views():
     )
     assert request.session_id is None
     assert request.project_view_only_flag
+
+
+def test_project_only_add_ignores_unknown_parts_without_moving_attachments():
+    from datetime import datetime, timezone
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "future_part", "text": "ignored"},
+                {"type": "text", "text": "正文"},
+                {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}},
+            ],
+        }
+    ]
+    payload = {"user_id": "user", "space_ids": ["space"], "messages": messages}
+    request = APIADDRequest.model_validate({**payload, "allow_memory_view": ["project"]})
+    [[message]] = normalize_turns(request.messages, "task", datetime.now(timezone.utc))
+    assert message["content"] == "正文"
+    [attachment] = message["attachments"]
+    assert (attachment["part_index"], attachment["status"]) == (2, "unsupported")
+    with pytest.raises(ValidationError):
+        APIADDRequest.model_validate(payload)
 
 
 def test_project_view_disabled_is_a_400_with_a_reason(monkeypatch):
