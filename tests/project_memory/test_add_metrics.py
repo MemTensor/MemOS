@@ -11,11 +11,11 @@ from uuid import uuid4
 import pytest
 
 from memos.llms.usage import CHAT, record_usage
-from memos.project_memory.add_metrics import allocate, attribute, episode_timeline
+from memos.project_memory.add_metrics import allocate, attribute, episode_timeline, task_metrics
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import Answer, ModelError
-from tests.project_memory.helpers import add_store_on, drain
+from tests.project_memory.helpers import add_store_on, drain, task_status
 
 
 T0 = datetime(2026, 11, 23, 8, 0, tzinfo=timezone.utc)
@@ -153,7 +153,8 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
         )
 
     def metrics(task_id):
-        return runtime.status(task_id, "member")["memory_views"]["project"]["metrics"]
+        with store.transaction(readonly=True) as cursor:
+            return task_metrics(cursor, "project", task_id, "member")
 
     add("task-a", "a" * 300)
     open_metrics = metrics("task-a")
@@ -193,7 +194,7 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
     assert a["total_tokens"] + b["total_tokens"] == 1601
     assert first["usage"]["complete"] and second["usage"]["complete"]
     assert first["usage"]["attribution"] == "turn_characters"
-    json.dumps(runtime.status("task-a", "member"))  # The status route returns raw JSON.
+    json.dumps(metrics("task-a"))  # metrics stay JSON-serializable
 
 
 def test_usage_without_provider_counts_is_not_complete(store, project_db):
@@ -285,10 +286,10 @@ def test_space_clear_removes_the_adds_it_cleared(store, project_db):
             messages=[{"role": "user", "content": "We decided to keep weekly reviews."}],
         )
     )["task_id"]
-    assert runtime.status(task, "member") is not None
+    assert task_status(store, project_db, task) is not None
     project_db.clear_space("test")
     # The Episode, its job and its events are deleted with the space's memory.
-    assert runtime.status(task, "member") is None
+    assert task_status(store, project_db, task) is None
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT count(*) AS n FROM add_jobs")
         assert cursor.fetchone()["n"] == 0
