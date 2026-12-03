@@ -198,10 +198,11 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
         if eid == "first":
             drafts.append(dict(draft, kind="timeline", draft_id="unchanged"))
         with store.transaction() as cur:
-            cur.execute("UPDATE messages SET role_id=%s WHERE message_id=%s", (author, eid))
             cur.execute(
-                "UPDATE add_jobs SET drafts=%s WHERE episode_id=%s",
-                (test_add_commit.json_value(drafts), eid),
+                """UPDATE add_jobs SET drafts=%s, organize_result=jsonb_set(
+                       organize_result, '{task_owners,task,user_id}', to_jsonb(%s::text))
+                   WHERE episode_id=%s""",
+                (test_add_commit.json_value(drafts), author, eid),
             )
         return jsonable(
             {

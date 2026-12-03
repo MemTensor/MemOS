@@ -123,6 +123,17 @@ def test_tool_calls_become_the_prefix_of_their_result():
     assert path_prefix[0].prefix.endswith("tool=read path=a/b.py")
 
 
+def test_tool_chunk_uses_matching_call_without_changing_the_source_rows():
+    messages = [
+        msg(1, "assistant", tool_calls=call("read_file", path="src/app.py")),
+        msg(2, "tool", "source text"),
+    ]
+    (chunk,) = run(messages)
+    assert chunk.prefix.endswith("tool=read_file path=src/app.py")
+    assert chunk.source_refs[0].message_id == "m2"
+    assert messages[1]["tool_calls"] is None
+
+
 def test_long_tool_output_windows_embed_only_ends_and_errors():
     lines = [f"line {i} ok" for i in range(60)]  # 3 words each, 180 words
     lines[25] = "ERROR: connection refused"

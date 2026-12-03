@@ -136,8 +136,8 @@ def test_episode_ranges_do_not_overlap(cur):
 
 def test_message_seq_unique_per_conversation(cur):
     insert = f"""INSERT INTO {S}.messages (project_id, conversation_key, message_id, message_seq,
-                     role, content, chat_time, accept_time, task_id, content_sha256)
-                 VALUES ('p', %s, %s, %s, 'user', 'hi', now(), now(), 't', 'h')"""
+                     role, content, chat_time, accept_time, task_id)
+                 VALUES ('p', %s, %s, %s, 'user', 'hi', now(), now(), 't')"""
     cur.execute(insert, ("c1", "m1", 1))
     cur.execute(insert, ("c2", "m1", 1))
     violates(cur, "UniqueViolation", insert, ("c1", "m2", 1))
@@ -146,8 +146,8 @@ def test_message_seq_unique_per_conversation(cur):
 
 def test_message_attachments_default_to_an_empty_array(cur):
     insert = f"""INSERT INTO {S}.messages (project_id, conversation_key, message_id, message_seq,
-                     role, content, chat_time, accept_time, task_id, content_sha256{{}})
-                 VALUES ('p', 'c', %s, %s, 'user', '', now(), now(), 't', 'h'{{}})"""
+                     role, content, chat_time, accept_time, task_id{{}})
+                 VALUES ('p', 'c', %s, %s, 'user', '', now(), now(), 't'{{}})"""
     cur.execute(insert.format("", ""), ("m1", 1))
     cur.execute(f"SELECT attachments FROM {S}.messages WHERE message_id = 'm1'")
     assert cur.fetchone() == ([],)

@@ -116,8 +116,6 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
     message_id          TEXT NOT NULL,                          -- 调用方消息 ID，缺省由受理生成
     message_seq         BIGINT NOT NULL,                        -- 会话内序号，从 1 开始，受理时分配
     role                TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
-    role_id             TEXT,                                   -- 旧的多成员设计，Add 不再写入（NULL）
-    role_name           TEXT,                                   -- 旧的多成员设计，Add 不再写入（NULL）
     agent_id            TEXT,                                   -- 请求的 info.related_id；没传为空
     content             TEXT NOT NULL,                          -- text 块拼接的正文，完整保存，不截断；图片、文件不进正文
     tool_calls          JSONB,                                  -- 工具调用原样
@@ -126,8 +124,6 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
     chat_time           TIMESTAMPTZ NOT NULL,                   -- 消息发生时间，ISO 8601 标准时间，存为 UTC
     accept_time         TIMESTAMPTZ NOT NULL,                   -- 首次受理时间
     task_id             TEXT NOT NULL,                          -- 首次受理它的 Task
-    experience_notes    JSONB,                                  -- 旧字段，Add 不再写入（NULL）；经验写在 content 的 <experience_note> 里
-    content_sha256      TEXT NOT NULL,                          -- 原文 hash，含附件引用、不含附件解析结果；同 ID 不同内容判 MESSAGE_ID_CONFLICT
     search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- content 的全文索引，数据库自动维护
         to_tsvector('project_memory.zh', content)
     ) STORED,

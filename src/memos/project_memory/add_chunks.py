@@ -348,10 +348,9 @@ def _merge(pieces: list[_Piece], budget: int, *, at_level: int | None = None) ->
     return groups
 
 
-def _tool_parts(message: dict[str, Any]) -> tuple[str, ...]:
+def _tool_parts(call: dict[str, Any]) -> tuple[str, ...]:
     """The call as one line: tool=<name> path=<...> cmd=<...>."""
-    calls = message.get("tool_calls") or []
-    function = (calls[0].get("function") or {}) if calls and isinstance(calls[0], dict) else {}
+    function = call.get("function") or {}
     name = function.get("name")
     if not name:
         return ()
@@ -393,10 +392,14 @@ def _code_chunks(
 
 
 def _tool_chunks(
-    builder: _Builder, message: dict[str, Any], settings: ChunkSettings, count: Count
+    builder: _Builder,
+    message: dict[str, Any],
+    settings: ChunkSettings,
+    count: Count,
+    call: dict[str, Any],
 ) -> None:
     text = message["content"]
-    parts = _tool_parts(message)
+    parts = _tool_parts(call)
     if _DIFF_FILE.search(text):
         _code_chunks(builder, message, settings, parts)
         return
@@ -440,6 +443,7 @@ def chunk_messages(
     builder = _Builder(project_id, conversation_key, count)
     dialog: list[_Piece] = []
     seen_outputs: set[str] = set()
+    invocations: dict[str, dict[str, Any]] = {}
 
     def flush() -> None:
         for group in _merge(dialog, settings.dialog_tokens):
@@ -447,17 +451,27 @@ def chunk_messages(
         dialog.clear()
 
     for message in messages:
+        if message["role"] == "system":
+            continue
+        calls = {
+            call["id"]: call
+            for call in message.get("tool_calls") or []
+            if isinstance(call, dict) and isinstance(call.get("id"), str)
+        }
+        if message["role"] == "assistant":
+            invocations.update(calls)
         text = message.get("content") or ""
-        if message["role"] == "system" or not text.strip():
-            if message["role"] != "system":
-                flush()  # a call without output still separates the dialog around it
+        if not text.strip():
+            flush()  # a call without output still separates the dialog around it
             continue
         if message["role"] == "tool":
             flush()
             if text.strip() in seen_outputs:
                 continue
             seen_outputs.add(text.strip())
-            _tool_chunks(builder, message, settings, count)
+            call_id = message.get("tool_call_id")
+            call = calls.get(call_id) or invocations.get(call_id) or {}
+            _tool_chunks(builder, message, settings, count, call)
         elif _has_code(text):
             flush()
             _code_chunks(builder, message, settings)

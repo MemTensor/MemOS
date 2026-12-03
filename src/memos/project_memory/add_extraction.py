@@ -13,6 +13,7 @@ from memos.log import get_logger
 from .add_evidence import (
     anchor_keys,
     collect_anchors,
+    message_witnesses,
     quote_ref,
     source_ref,
     text_at,
@@ -577,11 +578,7 @@ def _verify_drafts(
     aliases: dict[str, str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     by_id = {str(row["message_id"]): row for row in messages}
-    members = {
-        str(row.get("turn_id") or row["message_id"]): row
-        for row in messages
-        if row["role"] in _ROLE_MEMBER
-    }
+    witnesses = message_witnesses(messages)
     history = {str(row["message_id"]): row for row in previous_messages}
     resolvable = {anchor["observation_id"]: anchor["observation_id"] for anchor in anchors}
     resolvable.update(aliases or {})
@@ -605,7 +602,7 @@ def _verify_drafts(
         if row is None:
             _note(notes, item, "message_not_in_episode")
             continue
-        member = members.get(str(row.get("turn_id") or mid))
+        member = witnesses.get(mid)
         if member is None:
             _note(notes, item, "no_member_turn")
             continue

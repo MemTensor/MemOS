@@ -33,14 +33,14 @@ def test_tool_output_escapes_nul_without_changing_source_identity(text_blocks):
     assert first["content"] == expected
     assert first["message_id"] == "result"
     assert first["tool_call_id"] == "call"
-    assert first["tool_calls"] == [call]
-    assert _normalize(messages)[0][-1]["content_sha256"] == first["content_sha256"]
+    assert first["tool_calls"] is None
+    assert message_fingerprint(_normalize(messages)[0][-1]) == message_fingerprint(first)
     assert messages[-1]["content"] == ([{"type": "text", "text": raw}] if text_blocks else raw)
 
     messages[-1]["content"] = expected
     literal = _normalize(messages)[0][-1]
-    assert literal["content"] == expected
-    assert literal["content_sha256"] != first["content_sha256"]
+    assert literal["content"] == expected.replace("\\", r"\\")
+    assert message_fingerprint(literal) != message_fingerprint(first)
 
 
 @pytest.mark.parametrize(
@@ -97,10 +97,9 @@ def test_speaker_fields_are_not_read():
         {**plain[0], "role_id": "member\x00", "role_name": "Ann"},
         {**plain[1], "experience_notes": [{"note": "nested\x00"}]},
     ]
-    (turn,) = _normalize(plain)
-    assert [_normalize(speaker)[0][i]["content_sha256"] for i in range(2)] == [
-        m["content_sha256"] for m in turn
-    ]
+    now = datetime.now(timezone.utc)
+    (turn,) = normalize_turns(plain, "task", now)
+    assert normalize_turns(speaker, "task", now) == [turn]
     assert turn[1]["content"] == f"Done. {note}"
     assert not {"role_id", "role_name", "experience_notes"} & set(turn[1])
 
@@ -185,9 +184,9 @@ def test_request_messages_are_ordered_by_chat_time_then_input_position():
         ]
     )  # fmt: skip
     (turn,) = turns
-    # The call-only assistant message folds into the tool result that answers it.
-    assert [m["message_id"] for m in turn] == ["u", "r", "a"]
+    assert [m["message_id"] for m in turn] == ["u", "c", "r", "a"]
     assert turn[1]["tool_calls"] == [call]
+    assert turn[2]["tool_calls"] is None
 
 
 def _parts(*parts, role="user"):
@@ -234,12 +233,29 @@ def test_a_message_of_attachments_only_is_valid_and_hashes_its_references():
     assert (message["content"], message["attachments"][0]["status"]) == ("", "pending")
     # A single part as content is one attachment too.
     (turn,) = _normalize([{"role": "user", "message_id": "m", "content": image}])
-    assert turn[0]["content_sha256"] == message["content_sha256"]
+    assert message_fingerprint(turn[0]) == message_fingerprint(message)
     other = _parts({"type": "image_url", "image_url": {"url": "https://cdn.example/b.png"}})
-    assert other["content_sha256"] != message["content_sha256"]
+    assert message_fingerprint(other) != message_fingerprint(message)
     # Parse results written back later do not change the fingerprint.
     parsed = {**message, "attachments": [{**message["attachments"][0], "status": "done",
                                           "text": "A chart", "attempt": 1}]}  # fmt: skip
-    assert message_fingerprint(parsed) == message["content_sha256"]
+    assert message_fingerprint(parsed) == message_fingerprint(message)
     text_only = _parts({"type": "text", "text": "hi"})
-    assert message_fingerprint({**text_only, "attachments": []}) == text_only["content_sha256"]
+    assert message_fingerprint({**text_only, "attachments": []}) == message_fingerprint(text_only)
+
+
+def test_request_keeps_one_turn_with_multiple_users_and_a_standalone_tool_result():
+    (turn,) = _normalize(
+        [
+            {"role": "user", "message_id": "u1", "content": "Start"},
+            {
+                "role": "tool",
+                "message_id": "result",
+                "tool_call_id": "previous-call",
+                "content": "Result",
+            },
+            {"role": "user", "message_id": "u2", "content": "Follow up"},
+        ]
+    )
+    assert [row["message_id"] for row in turn] == ["u1", "result", "u2"]
+    assert turn[1]["tool_calls"] is None

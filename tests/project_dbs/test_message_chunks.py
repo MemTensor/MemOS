@@ -51,9 +51,8 @@ def world(pg_db):
         for seq in range(1, 5):
             cur.execute(
                 """INSERT INTO project_memory.messages (project_id, conversation_key,
-                       message_id, message_seq, role, content, chat_time, accept_time, task_id,
-                       content_sha256)
-                   VALUES (%s, %s, %s, %s, 'user', 'text', now(), now(), 't', 'h')""",
+                       message_id, message_seq, role, content, chat_time, accept_time, task_id)
+                   VALUES (%s, %s, %s, %s, 'user', 'text', now(), now(), 't')""",
                 (ids["p"], ids["c"], f"m{seq}", seq),
             )
         for episode, space, start, end in (

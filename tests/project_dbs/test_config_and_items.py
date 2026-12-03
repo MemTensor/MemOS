@@ -300,7 +300,7 @@ def test_message_attachment_items():
             MessageAttachment.model_validate({"part_index": 0, "type": "image", **bad})
     message = Message(
         project_id="p", conversation_key="c", message_id="m", message_seq=1, role="user",
-        content="", chat_time=NOW, accept_time=NOW, task_id="t", content_sha256="h",
+        content="", chat_time=NOW, accept_time=NOW, task_id="t",
         attachments=[image],
     )  # fmt: skip
     assert message.attachments == [image]

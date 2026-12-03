@@ -260,16 +260,16 @@ def check_migrated(cur, s: str) -> None:
          "quality_score": 0.7}
     ]  # fmt: skip
     assert entries["tl1"]["status"] == 0
-    # messages: message_seq per conversation, role_id / agent_id filled
+    # messages: message_seq per conversation and converted agent_id
     assert fetch(
         cur,
-        f"""SELECT conversation_key, message_id, message_seq, role_id, agent_id, accept_time
+        f"""SELECT conversation_key, message_id, message_seq, agent_id, accept_time
             FROM {s}.messages ORDER BY conversation_key, message_seq""",
     ) == [
-        ("c1", "m1", 1, "alice", "codex", T),
-        ("c1", "m2", 2, None, "codex", T),
-        ("c1", "m3", 3, "carol", None, T + timedelta(minutes=5)),
-        ("task:t9", "m9", 1, "alice", None, T),
+        ("c1", "m1", 1, "codex", T),
+        ("c1", "m2", 2, "codex", T),
+        ("c1", "m3", 3, None, T + timedelta(minutes=5)),
+        ("task:t9", "m9", 1, None, T),
     ]
     # episodes: message_seq ranges, topic from result / moved_to_topic_id, chat times
     assert fetch(
@@ -365,13 +365,47 @@ def test_install_without_message_attachments_gets_the_column(pg_conn, scratch_sc
         cur.execute(f"ALTER TABLE {s}.messages DROP COLUMN attachments")
         cur.execute(
             f"""INSERT INTO {s}.messages (project_id, conversation_key, message_id, message_seq,
-                    role, content, chat_time, accept_time, task_id, content_sha256)
-                VALUES ('p', 'c', 'm', 1, 'user', 'hi', now(), now(), 't', 'h')"""
+                    role, content, chat_time, accept_time, task_id)
+                VALUES ('p', 'c', 'm', 1, 'user', 'hi', now(), now(), 't')"""
         )
         assert install_schema(cur, ddl, schema=s) == "upgraded"
         assert install_schema(cur, ddl, schema=s) == "current"
         cur.execute(f"SELECT attachments FROM {s}.messages")
         assert cur.fetchall() == [([],)]
+
+
+def test_install_retires_legacy_message_columns_without_rewriting_source(pg_conn, scratch_schema):
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    s = scratch_schema("pm_raw_message_upgrade")
+    ddl = render_ddl(DIM, "simple", schema=s)
+    with pg_conn.cursor() as cur:
+        cur.execute(ddl)
+        cur.execute(
+            f"""ALTER TABLE {s}.messages
+                ADD COLUMN IF NOT EXISTS role_id TEXT,
+                ADD COLUMN IF NOT EXISTS role_name TEXT,
+                ADD COLUMN IF NOT EXISTS experience_notes JSONB,
+                ADD COLUMN IF NOT EXISTS chunk_map JSONB,
+                ADD COLUMN IF NOT EXISTS content_sha256 TEXT NOT NULL DEFAULT 'old';
+                INSERT INTO {s}.messages
+                    (project_id, conversation_key, message_id, message_seq, role,
+                     content, attachments, chat_time, accept_time, task_id)
+                VALUES ('p', 'c', 'm1', 1, 'user', 'source', '[{{"type": "file"}}]', now(), now(), 't')"""
+        )
+        assert install_schema(cur, ddl, schema=s) == "upgraded"
+        assert install_schema(cur, ddl, schema=s) == "current"
+        cur.execute(f"SELECT to_jsonb(m) FROM {s}.messages m WHERE message_id = 'm1'")
+        (row,) = cur.fetchone()
+        assert (row["message_seq"], row["content"], row["attachments"]) == (
+            1,
+            "source",
+            [{"type": "file"}],
+        )
+        assert (
+            not {"content_sha256", "role_id", "role_name", "experience_notes", "chunk_map"}
+            & row.keys()
+        )
 
 
 def test_install_without_message_chunks_gets_the_table(pg_conn, scratch_schema):
