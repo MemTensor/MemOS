@@ -43,11 +43,11 @@ def parse_time_filter(condition: dict) -> TopicFilter:
                 raise ValueError(f"Expected a non-empty list of conditions under '{operator}'")
             return TopicFilter(**{field: [parse_time_filter(child) for child in children]})
 
-    fields = {"create_at": "create_time", "update_at": "update_time"}
+    fields = {"created_at": "create_time", "updated_at": "update_time"}
     ranges = {}
     for key, bounds in condition.items():
         if key not in fields:
-            raise ValueError("Project filters support only create_at and update_at")
+            raise ValueError("Project filters support only created_at and updated_at")
         if isinstance(bounds, str):
             bounds = {"eq": bounds}
         if (

@@ -174,7 +174,7 @@ def test_space_date_filter_accepts_the_docker_timezone(client, monkeypatch):
         "/product/get_memory",
         json={
             "space_id": "A",
-            "filter": {"and": [{"update_at": {"gte": "2020-01-02", "lt": "2020-01-03"}}]},
+            "filter": {"and": [{"updated_at": {"gte": "2020-01-02", "lt": "2020-01-03"}}]},
         },
     )
     assert response.status_code == 200
@@ -373,7 +373,7 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert not {"user_labels", "domain", "item_type"} & item.keys()
     filtered = client.post(
         "/product/get_memory",
-        json={"space_id": "A", "filter": {"update_at": {"lt": "2020-01-03T00:00:00Z"}}},
+        json={"space_id": "A", "filter": {"updated_at": {"lt": "2020-01-03T00:00:00Z"}}},
     ).json()["data"]
     assert filtered["total"] == 1
     with sql(service.store) as cur:
@@ -529,7 +529,7 @@ def test_read_and_list_contract(client):
         json={
             "space_id": "A",
             "filter": {
-                "and": [{"create_at": {"gte": "2020-01-01"}}, {"update_at": {"lt": "2020-01-03"}}]
+                "and": [{"created_at": {"gte": "2020-01-01"}}, {"updated_at": {"lt": "2020-01-03"}}]
             },
         },
     ).json()["data"]
@@ -790,8 +790,8 @@ def test_invalid_listing_does_not_fall_through_to_personal_memory(client, params
 @pytest.mark.parametrize("kind", ["decision", "experience", "timeline"])
 def test_entry_list_time_filter_and_direct_detail(client, kind):
     body = {"topic_id": "topic_db", "type": kind}
-    before = {"update_at": {"lt": "2000-01-01"}}
-    after = {"create_at": {"gte": "2000-01-01"}}
+    before = {"updated_at": {"lt": "2000-01-01"}}
+    after = {"created_at": {"gte": "2000-01-01"}}
 
     def page(filters):
         response = client.post("/product/get_memory", json={**body, "filter": filters})
@@ -819,8 +819,8 @@ def test_entry_list_time_filter_and_direct_detail(client, kind):
         {"create_time": {"gte": "2020-01-01"}},
         {"or": [{"domain": "dev"}]},
         {"and": "invalid"},
-        {"update_at": {"in": []}},
-        {"and": [{"create_at": {"gte": "yesterday"}}]},
+        {"updated_at": {"in": []}},
+        {"and": [{"created_at": {"gte": "yesterday"}}]},
     ],
 )
 def test_invalid_project_time_filter(client, scope, invalid):
