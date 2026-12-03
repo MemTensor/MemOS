@@ -15,7 +15,7 @@ import os
 import random as _random
 import socket
 
-from typing import Annotated, Literal
+from typing import Annotated
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import Discriminator, Tag
@@ -29,6 +29,7 @@ from memos.api.handlers.chat_handler import ChatHandler
 from memos.api.handlers.cube_handler import CubeHandler
 from memos.api.handlers.feedback_handler import FeedbackHandler
 from memos.api.handlers.project_retrieval import (
+    ProjectReadError,
     get_project,
     list_project,
     list_project_entries,
@@ -42,7 +43,6 @@ from memos.api.product_models import (
     APIChatCompleteRequest,
     APIFeedbackRequest,
     APISearchRequest,
-    BaseResponse,
     ChatBusinessRequest,
     ChatPlaygroundRequest,
     ChatRequest,
@@ -64,7 +64,7 @@ from memos.api.product_models import (
     ProjectEntryListRequest,
     ProjectListRequest,
     ProjectMessagesRequest,
-    ProjectSearchData,
+    ProjectSearchResponse,
     RecoverMemoryByRecordIdRequest,
     RecoverMemoryByRecordIdResponse,
     RegisterCubeRequest,
@@ -126,30 +126,21 @@ graph_db = components["graph_db"]
 # =============================================================================
 
 
-def _plugin_serves(request: Request) -> bool:
-    """Without a retrieval service, the project memory plugin answers project reads itself."""
-    return (
-        getattr(request.app.state, "project_retrieval", None) is None
-        and project_view.project_enabled()
-    )
-
-
 @router.post(
     "/search",
     summary="Search memories",
     response_model=SearchResponse,
-    responses={200: {"model": BaseResponse[ProjectSearchData] | SearchResponse}},
+    responses={200: {"model": ProjectSearchResponse | SearchResponse}},
 )
 async def search_memories(search_req: APISearchRequest, request: Request) -> SearchResponse | dict:
-    """Search all three project indexes under a single project view and result budget."""
+    """Search the requested memory views and return project hits grouped by category."""
     views = set(search_req.include_memory_view or [])
     if views & {"trajectory", "episode"}:
         raise HTTPException(400, "Project retrieval uses the project view")
-    if "project" in views and not _plugin_serves(request):
+    if "project" in views:
         # The relational reader supplies project results to the personal search hook.
         with project_view.retrieval_serves_project():
             return await search_project(request, search_req, search_handler.handle_search_memories)
-    # Without the relational reader the project plugin answers project views through its hooks.
     return await run_in_threadpool(search_handler.handle_search_memories, search_req)
 
 
@@ -240,37 +231,55 @@ def scheduler_allstatus():
     "/scheduler/status", summary="Get scheduler running status", response_model=StatusResponse
 )
 def scheduler_status(
-    user_id: str = Query(..., description="User ID"),
-    task_id: str | None = Query(None, description="Optional Task ID to query a specific task"),
+    user_id: str | None = Query(
+        None,
+        description=(
+            "User ID: personal-memory tasks, merged into the project-memory task of the same "
+            "task_id. Without it only the project-memory task is read"
+        ),
+    ),
+    task_id: str | None = Query(
+        None, description="Task ID; required without user_id, optional with it"
+    ),
 ):
     """Get scheduler running status."""
-    if task_id:
-        # memory view `project`: tasks are tracked by the project-memory plugin
-        project_task = project_view.task_status(task_id=task_id, user_id=user_id)
-        if project_task is not None:
-            # The same task may also carry personal memory (one add with both views):
-            # merge the core status into it.
-            try:
-                core = handlers.scheduler_handler.handle_scheduler_status(
-                    user_id=user_id,
-                    task_id=task_id,
-                    status_tracker=status_tracker,
-                    prefer_running=True,
-                )
-                project_task = project_view.merge_task_status(project_task, core)
-            except Exception:
-                pass
-            # Project task status carries memory_views which StatusResponseItem
-            # does not model; return as raw JSON to bypass response_model validation.
-            from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse
 
-            return JSONResponse(
-                content={
-                    "code": 200,
-                    "message": "Memory get status successfully",
-                    "data": [project_task],
-                }
+    def project_response(project_task: dict) -> JSONResponse:
+        # Project task status carries memory_views which StatusResponseItem
+        # does not model; return as raw JSON to bypass response_model validation.
+        return JSONResponse(
+            content={
+                "code": 200,
+                "message": "Memory get status successfully",
+                "data": [project_task],
+            }
+        )
+
+    if not task_id and not user_id:
+        raise HTTPException(422, "user_id or task_id is required")
+    # Project memory first: looked up by task_id; its project is checked by the gateway.
+    project_task = project_view.task_status(task_id=task_id) if task_id else None
+    if not user_id:
+        # Project memory only: an unknown task is a 404.
+        if project_task is None:
+            raise HTTPException(404, f"Task {task_id} not found")
+        return project_response(project_task)
+    if project_task is not None:
+        # One add may carry both views: merge the task's personal status into the project part.
+        # A core error (e.g. no personal part, a 404) leaves the project part alone.
+        try:
+            core = handlers.scheduler_handler.handle_scheduler_status(
+                user_id=user_id,
+                task_id=task_id,
+                status_tracker=status_tracker,
+                prefer_running=True,
             )
+            project_task = project_view.merge_task_status(project_task, core)
+        except Exception:
+            pass
+        return project_response(project_task)
+    # Project memory does not know the task: the personal status answers alone, as before.
     return handlers.scheduler_handler.handle_scheduler_status(
         user_id=user_id,
         task_id=task_id,
@@ -452,13 +461,7 @@ async def get_memories(memory_req: Annotated[ProjectOrPersonalList, Body()], req
     if isinstance(memory_req, ProjectEntryListRequest):
         return await list_project_entries(request, memory_req)
     if isinstance(memory_req, ProjectListRequest):
-        if not _plugin_serves(request):
-            return await list_project(request, memory_req)
-        # Without the relational reader the project plugin serves the authoritative topics.
-        return GetMemoryResponse(
-            message="Memories retrieved successfully",
-            data=await run_in_threadpool(project_view.list_topics, memory_req),
-        )
+        return await list_project(request, memory_req)
     return await run_in_threadpool(
         handlers.memory_handler.handle_get_memories,
         get_mem_req=memory_req,
@@ -470,27 +473,15 @@ async def get_memories(memory_req: Annotated[ProjectOrPersonalList, Body()], req
 async def get_memory_by_id(
     memory_id: str,
     request: Request,
-    space_id: str | None = None,
-    view: Literal["metadata", "content"] | None = None,
-    kind: Literal["message", "turn", "episode"] | None = None,
-    conversation_id: str | None = None,
 ) -> GetMemoryResponse | dict:
-    """Read a topic, entry, original message, Turn skeleton, or Episode summary by ID.
-
-    Supply space_id or use the verified project scope from the gateway. Use
-    view=metadata for an online cache check and view=content to read the object.
-    For a message or Turn, kind and conversation_id distinguish caller-supplied IDs.
-    """
+    """Read a project topic or component, or an existing personal memory."""
+    if request.query_params:
+        raise ProjectReadError(400, "INVALID_PARAM", "Memory detail accepts only its path ID")
     retrieval = getattr(request.app.state, "project_retrieval", None)
-    if space_id is not None or view is not None or kind is not None or retrieval is not None:
-        result = await get_project(request, memory_id, space_id, view, kind, conversation_id)
+    if retrieval is not None:
+        result = await get_project(request, memory_id)
         if result is not None:
             return result
-    elif project_view.project_enabled():
-        # Without the relational reader the project plugin resolves topic and entry IDs.
-        found = await run_in_threadpool(project_view.get_by_id, memory_id)
-        if found is not None:
-            return GetMemoryResponse(message="Memory retrieved successfully", data=found)
     return await run_in_threadpool(
         handlers.memory_handler.handle_get_memory,
         memory_id=memory_id,
@@ -502,10 +493,6 @@ async def get_memory_by_id(
     "/get_message", summary="Read project conversation messages", response_model=GetMemoryResponse
 )
 async def get_project_messages(req: ProjectMessagesRequest, request: Request) -> dict:
-    if _plugin_serves(request):
-        # Without the retrieval service the project plugin reads its own message store.
-        data = await run_in_threadpool(project_view.get_messages, req)
-        return {"code": 200, "message": "ok", "data": data}
     return await project_messages(request, req)
 
 
@@ -521,8 +508,8 @@ def get_memory_by_ids(memory_ids: list[str]):
     "/delete_memory", summary="Delete memories for user", response_model=DeleteMemoryResponse
 )
 def delete_memories(memory_req: DeleteMemoryRequest):
-    if memory_req.space_id:
-        # memory view `project`: delete topics, keep the space, instructions and domains
+    if project_view.deletes_project_memory(memory_req):
+        # memory view `project`: clear a space or delete topics by ID; spaces and domains stay
         return DeleteMemoryResponse(
             message="Memories deleted successfully",
             data=project_view.delete_topics(memory_req),

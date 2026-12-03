@@ -1,28 +1,24 @@
 """项目记忆（memory view `project`）的数据结构。
 
-口径（11/16–11/17 定）：
-- Space 就是一个 mem_cube：`space_id` 即 cube id，隔离沿用 `user_name = space_id`，不新造 tenant_id。
-- Space 的名称、项目指令、领域清单也放在这个 cube 里：一条 `ProjectSpaceMemory` 节点。
-- 主题、决策、经验、会话消息、episode 都是 `Memory` 表里的一行，靠 `properties.memory_type` 区分。
-- 决策一行的样子照《决策抽取 · 维护 · 冲突处理 模块方案评审》§2.3；
-  经验一行的样子照《经验抽取 · 验证 · 维护 模块方案评审》§2.3。
-- 节点 id 一律 UUID：`Memory.id` 是全表主键，核心读节点时还会按 UUID 校验。
+Add 流水线与合并规则在内存里用的决策、经验、Episode、消息等；落库在 PostgreSQL 的关系表。
+- 决策的样子照《决策抽取 · 维护 · 冲突处理 模块方案评审》§2.3；
+  经验的样子照《经验抽取 · 验证 · 维护 模块方案评审》§2.3。
 """
 
 from __future__ import annotations
 
 import copy
-import os
 import uuid
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
 
 
 # ── memory_type ────────────────────────────────────────────────────────────
 
-MEMORY_VIEW_PROJECT = "project"
 PROJECT_SPACE = "ProjectSpaceMemory"
 PROJECT_TOPIC = "ProjectTopicMemory"
 PROJECT_DECISION = "ProjectDecisionMemory"
@@ -30,10 +26,6 @@ PROJECT_EXPERIENCE = "ExperienceMemory"
 PROJECT_MESSAGE = "ProjectMessageMemory"
 PROJECT_EPISODE = "ProjectEpisodeMemory"
 PROJECT_TASK = "ProjectTaskMemory"
-PROJECT_INDEX = "ProjectIndexMemory"
-
-# 不属于任何 Space 的辅助节点（任务、id → space 的索引）放在这个命名空间
-INDEX_NAMESPACE = "__project_memory_index__"
 
 ROLE_MEMBER = "member"
 ROLE_AGENT = "agent"
@@ -45,7 +37,6 @@ OP_JOIN = "join"
 OP_CONFLICT = "conflict"
 OP_REWRITE = "rewrite"
 OP_RESOLVE = "resolve"
-DECISION_ACTIONS = (OP_ADD, OP_RESOLVE, OP_REWRITE, OP_JOIN, OP_CONFLICT)
 
 # 经验动作（经验方案 §5.2）
 EXP_ADD = "add"
@@ -57,11 +48,6 @@ EXP_ACTIONS = (EXP_ADD, EXP_UPDATE, EXP_CONFIRM, EXP_REFUTE)
 EXP_VERIFIED = "verified"
 EXP_CANDIDATE = "candidate"
 EXP_FAILED = "failed_attempt"
-
-# episode 与段关系（每轮一次判别）
-TURN_FOLLOW_UP = "follow_up"
-TURN_NEW_TASK = "new_task"
-TURN_END_TOPIC = "end_topic"
 
 
 def new_uuid() -> str:
@@ -113,6 +99,11 @@ def now_iso() -> str:
 class Domain:
     name: str
     description: str = ""
+    # 领域的稳定标识：改名不变，修改、删除按它定位
+    domain_id: str = ""
+
+    def to_api(self) -> dict[str, Any]:
+        return {"domain_id": self.domain_id, "name": self.name, "description": self.description}
 
 
 @dataclass
@@ -150,7 +141,16 @@ class Space:
             space_name=p.get("space_name", ""),
             instructions=p.get("instructions", "") or "",
             project_id=p.get("project_id", "") or "",
-            domains=[Domain(**d) for d in p.get("domains") or []],
+            domains=[
+                Domain(
+                    name=d.get("name", ""),
+                    description=d.get("description") or "",
+                    # 加 domain_id 之前写入的领域没有 ID：按空间和名称给一个固定的，下次写回时落库
+                    domain_id=d.get("domain_id")
+                    or stable_uuid(f"project-domain:{p.get('space_id', '')}:{d.get('name', '')}"),
+                )
+                for d in p.get("domains") or []
+            ],
             epoch=int(p.get("epoch") or 0),
             create_time=p.get("create_time") or now_iso(),
             update_time=p.get("update_time") or now_iso(),
@@ -161,7 +161,7 @@ class Space:
             "space_id": self.space_id,
             "space_name": self.space_name,
             "instructions": self.instructions,
-            "domains": [asdict(d) for d in self.domains],
+            "domains": [d.to_api() for d in self.domains],
             "create_time": self.create_time,
             "update_time": self.update_time,
         }
@@ -459,10 +459,6 @@ class HistoryItem:
         )
 
 
-class Fenced(Exception):  # noqa: N818
-    """整理期间 Space 被删除或清空、主题被删除：这一段的结果不再写回（PRD 删除围栏）。"""
-
-
 class InvariantError(AssertionError):
     """三条不变式之一被破坏。写入前自检，不通过就不写。"""
 
@@ -688,78 +684,25 @@ class ExperienceCard:
         )
 
 
-# ── 任务 ───────────────────────────────────────────────────────────────────
+# ── 任务状态（GET /product/scheduler/status 的项目记忆部分） ─────────────────
 
 
-@dataclass
-class TaskRecord:
+class ProjectTaskView(BaseModel):
+    """任务在这个项目里留下的记忆视图（memory_views.project）。"""
+
+    memory_ids: list[str] = Field(default_factory=list)  # 提交回执里的主题
+    open_episode_messages: int = 0  # 仍在积累中的 Episode 里本任务的消息数（多 Space 去重）
+    error: dict[str, Any] | None = None  # failed 时的第一个错误
+
+
+class ProjectMemoryViews(BaseModel):
+    added: int = 0
+    updated: int = 0
+    deleted: int = 0
+    project: ProjectTaskView
+
+
+class ProjectTaskStatus(BaseModel):
     task_id: str
-    user_id: str = ""
-    space_ids: list[str] = field(default_factory=list)
-    status: str = "in_progress"  # in_progress | completed | failed
-    memory_ids: list[str] = field(default_factory=list)
-    pending_spaces: list[str] = field(default_factory=list)
-    message_ids: list[str] = field(default_factory=list)  # 这个任务存下的消息节点
-    open_episode_messages: int = 0  # 查询时现算（还留在没整理的段里的本任务消息数）
-    error: str = ""
-    trace: list[str] = field(default_factory=list)  # 这个任务的整理过程（调试用，默认不返回）
-    create_time: str = field(default_factory=now_iso)
-    update_time: str = field(default_factory=now_iso)
-
-    def to_props(self) -> dict[str, Any]:
-        return {k: copy.deepcopy(v) for k, v in asdict(self).items()}
-
-    @classmethod
-    def from_props(cls, p: dict[str, Any]) -> TaskRecord:
-        keys = set(cls.__dataclass_fields__)
-        return cls(**{k: v for k, v in p.items() if k in keys})
-
-    def to_api(self) -> dict[str, Any]:
-        return {
-            "task_id": self.task_id,
-            "status": self.status,
-            "memory_views": {
-                "added": 0,
-                "updated": len(self.memory_ids),
-                "deleted": 0,
-                "project": {
-                    "memory_ids": list(self.memory_ids),
-                    "open_episode_messages": self.open_episode_messages,
-                    **({"error": self.error} if self.error else {}),
-                    # 调试：PROJECT_MEMORY_DEBUG_TRACE=true 时带上整理过程
-                    **(
-                        {"trace": list(self.trace)}
-                        if os.getenv("PROJECT_MEMORY_DEBUG_TRACE", "false").lower() == "true"
-                        else {}
-                    ),
-                },
-            },
-        }
-
-
-# ── 一次整理的结果（trace 给人看链路）────────────────────────────────────────
-
-
-@dataclass
-class OrganizeResult:
-    topic_ids: list[str] = field(default_factory=list)
-    decision_ops: list[dict[str, Any]] = field(default_factory=list)
-    experience_ops: list[dict[str, Any]] = field(default_factory=list)
-    dropped: list[dict[str, Any]] = field(default_factory=list)
-    trace: list[str] = field(default_factory=list)
-    failed_episodes: int = 0
-    errors: list[str] = field(default_factory=list)
-
-    def log(self, line: str) -> None:
-        self.trace.append(line)
-
-    def merge(self, other: OrganizeResult) -> None:
-        for t in other.topic_ids:
-            if t not in self.topic_ids:
-                self.topic_ids.append(t)
-        self.decision_ops += other.decision_ops
-        self.experience_ops += other.experience_ops
-        self.dropped += other.dropped
-        self.trace += other.trace
-        self.failed_episodes += other.failed_episodes
-        self.errors += other.errors
+    status: Literal["in_progress", "completed", "failed"]
+    memory_views: ProjectMemoryViews

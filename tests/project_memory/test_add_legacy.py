@@ -54,7 +54,3 @@ def test_archive_scope_and_permissions(tmp_path):
     assert restored.get_experience("experience", "space-a").task_intent == "old card"
     assert restored.get_experience("experience", "space-b") is None
     assert restored.find_node("task") is None
-    assert restored.task_status("task", "other", lambda _space: True, set()) is None
-    assert restored.task_status("task", "user", lambda _space: False, set()) is None
-    status = restored.task_status("task", "user", lambda _space: True, set())
-    assert status["memory_views"]["project"]["memory_ids"] == []

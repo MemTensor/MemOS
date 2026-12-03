@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import threading
 
-from pathlib import Path
 from typing import Any
 
 from memos.log import get_logger
@@ -19,12 +18,13 @@ from memos.plugins.result_kinds import register_result_kind
 
 from . import config as pm_config
 from .add_acceptance import AddRequestError
+from .add_queue import AddQueue
+from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, TopicStep
 from .add_runtime import EpisodeAddRuntime
 from .add_store import PostgresAddStore
-from .errors import from_service, http_error, reason_of
-from .graph_store import ProjectStore
+from .add_view import RelationalProjectView
+from .errors import http_error, reason_of
 from .judge import ModelHub
-from .locks import InProcessLocks
 from .service import ProjectMemoryService
 
 
@@ -36,9 +36,7 @@ PROJECT_RESULT_KIND = "project_mem"  # 项目记忆在核心检索结果里的�
 class CommunityProjectMemoryPlugin(MemOSPlugin):
     name = "project_memory"
     version = "0.2.0"
-    description = (
-        "Project memory view: spaces, topics, decisions and experiences over MemOS Memory nodes"
-    )
+    description = "Project memory view: spaces, topics, decisions and experiences"
 
     @property
     def enabled_by_default(self) -> bool:
@@ -51,30 +49,11 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         self.context: dict[str, Any] = {"shared": {}, "configs": {}}
         self._service: ProjectMemoryService | None = None
         self._runtime: EpisodeAddRuntime | None = None
+        self._add_queue: AddQueue | None = None
         self._init_lock = threading.RLock()
-        self._local_locks = InProcessLocks()
         self.register_hook(H.PROJECT_MEMORY_ACCEPT, _tagged(self._accept))
         self.register_hook(
-            H.PROJECT_MEMORY_EXECUTE,
-            lambda space_id, batch, **kw: self.service.execute(space_id, batch),
-        )
-        self.register_hook(
-            H.PROJECT_MEMORY_SEARCH, _tagged(lambda request, **kw: self.service.search(request))
-        )
-        self.register_hook(
-            H.PROJECT_MEMORY_GET, _tagged(lambda request, **kw: self.service.list_topics(request))
-        )
-        self.register_hook(
-            H.PROJECT_MEMORY_GET_BY_ID, lambda memory_id, **kw: self.service.get_by_id(memory_id)
-        )
-        self.register_hook(
             H.PROJECT_MEMORY_DELETE, _tagged(lambda request, **kw: self.service.delete(request))
-        )
-        self.register_hook(
-            H.PROJECT_MEMORY_MESSAGES,
-            lambda conversation_id, space_id=None, limit=None, **kw: self.service.get_message(
-                conversation_id, space_id, limit
-            ),
         )
         self.register_hook(
             H.PROJECT_MEMORY_TASK_STATUS,
@@ -82,11 +61,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         )
         for hook in PROJECT_ADD_STAGE_HOOKS.values():
             self.register_hook(hook, self._run_stage)
-        self.register_hook("search.intercept", self._search_intercept)
-        # 混合检索走核心链路：作为一类结果加进去、过同一道门槛，最后组成对外的列表
         register_result_kind(PROJECT_RESULT_KIND)
-        self.register_hook(H.SEARCH_MEMORY_RESULTS, self._search_add_bucket)
-        self.register_hook(H.SEARCH_RESULTS_AFTER_RERANK, self._search_finish)
         logger.info("[ProjectMemory] plugin loaded")
 
     def init_components(self, context: dict) -> None:
@@ -113,20 +88,9 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
 
         # 只接管项目记忆自己的报错类，核心的异常处理不动
         self._app.add_exception_handler(ProjectHTTPError, _project_error)
-        self.register_router(create_router(self, legacy_flush=not self._uses_episode_store()))
-        if self._uses_episode_store():
-            _ = self.service
+        self.register_router(create_router(self))
+        _ = self.service
         logger.info("[ProjectMemory] routes registered")
-
-    def _uses_episode_store(self) -> bool:
-        shared = self.context.get("shared") or {}
-        return bool(shared.get("project_add_store")) or (
-            not shared.get("project_graph_db")
-            and (
-                shared.get("project_db") is not None
-                or os.getenv("PROJECT_MEMORY_GRAPH_DB", "postgres") == "postgres"
-            )
-        )
 
     @property
     def service(self) -> ProjectMemoryService:
@@ -134,28 +98,29 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         with self._init_lock:
             if self._service is None:
                 self._service = self._build_service(shared)
-            if self._service.submit is None and shared.get("submit_scheduler_messages"):
-                self._service.submit = self._submit
             return self._service
 
     def _build_service(self, shared: dict[str, Any]) -> ProjectMemoryService:
+        if self._add_queue is not None:  # rebuilt, e.g. after init_components
+            self._add_queue.stop()
+            self._add_queue = None
         embedder = shared.get("project_embedder")
         project_embed = embedder.embed if embedder is not None else None
         llm = shared.get("project_llm") or pm_config.build_llm() or shared.get("llm")
         judge_llm = shared.get("project_judge_llm") or pm_config.build_llm(
             "PROJECT_MEMORY_JUDGE_LLM"
         )
-        if not self._uses_episode_store():
-            graph_db = shared.get("project_graph_db") or pm_config.build_graph_db(
-                shared.get("graph_db")
+        project_db = shared.get("project_db")
+        if project_db is None:
+            raise RuntimeError(
+                "Project memory on PostgreSQL requires the shared project_db "
+                "(plugin context shared['project_db'])"
             )
-            return ProjectMemoryService(
-                ProjectStore(graph_db, embedder=project_embed),
-                ModelHub(llm=llm, judge_llm=judge_llm, graph_db=graph_db),
-                lock=self._lock,
-            )
-        from .add_view import RelationalProjectView
-
+        # The new Add queue, built before anything starts: bad PROJECT_MEMORY_ADD_* settings
+        # fail here. Its workers start only with PROJECT_MEMORY_ADD_WORKER=true.
+        steps = [SegmentStep(project_db), ExtractStep(project_db), TopicStep(project_db),
+                 EntryStep(project_db)]  # fmt: skip
+        add_queue = AddQueue(project_db, steps)
         redis = shared.get("redis_client")
         scheduler = shared.get("mem_scheduler")
         disabled = set(getattr(scheduler, "disabled_handlers", None) or ())
@@ -165,19 +130,11 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             raise RuntimeError("Project memory Add requires all four configured scheduler stages")
         postgres = shared.get("project_add_store")
         if postgres is None:
-            config = pm_config.postgres_config()
-            project_db = shared.get("project_db")
-            postgres = PostgresAddStore(
-                config, pool=project_db.pool if project_db is not None else None
-            )
+            postgres = PostgresAddStore(pm_config.postgres_config(), pool=project_db.pool)
         try:
-            archive = None
-            if archive_path := os.getenv("PROJECT_MEMORY_LEGACY_ARCHIVE"):
-                from .add_legacy import LegacyArchive
-
-                archive = LegacyArchive.read(Path(archive_path))
-            view = RelationalProjectView(postgres, embedder=project_embed, legacy=archive)
-            hub = ModelHub(llm=llm, judge_llm=judge_llm, graph_db=None)
+            view = RelationalProjectView(postgres)
+            service = ProjectMemoryService(view, project_db)
+            hub = ModelHub(llm=llm, judge_llm=judge_llm)
             self._runtime = EpisodeAddRuntime(
                 postgres,
                 hub,
@@ -189,21 +146,23 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 )
                 or os.getenv("PROJECT_MEMORY_EMBEDDER_MODEL")
                 or os.getenv("MOS_EMBEDDER_MODEL"),
-                legacy_status=view.legacy_task_status if archive else None,
+                task_status=service.task_status,
             )
             self._runtime.start()
+            add_queue.start()  # last: nothing after it can fail and leave it running
+            self._add_queue = add_queue
             shared["project_add_store"] = postgres
-            return ProjectMemoryService(view, hub, lock=self._lock)
+            return service
         except Exception:
-            postgres.close()
+            if self._runtime is not None:
+                self._runtime.stop()
+                self._runtime = None
             raise
 
     def _accept(self, request: Any) -> dict[str, Any]:
         from memos.api.handlers.project_view import ProjectHTTPError
 
         _require_scope(request)
-        if not self._uses_episode_store():
-            return self.service.accept(request)
         runtime = self._require_runtime()
         try:
             return runtime.accept(request)
@@ -245,109 +204,30 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
             raise ProjectHTTPError(503, "Project memory Add is not enabled", "STORE_UNAVAILABLE")
         return self._runtime
 
-    def _task_status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
-        if self._uses_episode_store():
-            return self._require_runtime().status(task_id, user_id)
-        return self.service.task_status(task_id, user_id)
+    def _task_status(self, task_id: str) -> dict[str, Any] | None:
+        from memos.api.handlers.project_view import ProjectHTTPError
+
+        try:
+            service = self.service
+        except Exception as exc:
+            logger.warning("Project memory service is not ready (%s)", type(exc).__name__)
+            raise ProjectHTTPError(
+                503, "Project memory temporarily unavailable", "STORE_UNAVAILABLE"
+            ) from exc
+        return service.task_status(task_id)
 
     def _run_stage(self, space_id: str, batch: list, **kwargs: Any) -> None:
         self._require_runtime().handle(batch)
-
-    def _search_intercept(self, request: Any) -> Any | None:
-        """Called by hookable('search').intercept before handle_search_memories runs.
-
-        只要项目记忆：插件直接回答（同样按请求的 `relativity` 过门槛）。同时要个人记忆：这里只做
-        校验（报错要在这里抛，钩子里的异常会被吞掉），检索交给核心链路：`search.memory_results`
-        把项目记忆的候选作为 `project_mem` 一类加进结果，核心照常过门槛，`after_rerank` 再组成
-        `project_item_list`。
-        """
-        from memos.api.handlers.project_view import (
-            _fill_readable_cube_ids,
-            has_project_view,
-            only_project,
-        )
-
-        if not has_project_view(request):
-            return None
-        _require_scope(request)
-        _fill_readable_cube_ids(request)
-        try:
-            if not only_project(request):
-                self.service.check_search(request)
-                return None
-            found = self.service.search_result(request)
-        except (LookupError, ValueError) as e:
-            raise from_service(e) from e
-        rel = float(getattr(request, "relativity", 0) or 0)
-        found = {k: [x for x in v if x.get("relativity", 1.0) >= rel] for k, v in found.items()}
-        found.update(degraded=["trajectory", "episode"], truncated=False)
-        return {"code": 200, "message": "Search completed successfully", "data": found}
-
-    def _search_add_bucket(
-        self, handler: Any | None = None, search_req: Any | None = None, results=None, **kw
-    ):
-        """search.memory_results：混合检索时把项目记忆的候选加进核心的结果（`project_mem`）。"""
-        from memos.api.handlers.project_view import has_project_view, only_project
-
-        if not isinstance(results, dict) or not has_project_view(search_req):
-            return results
-        if only_project(search_req):
-            return results
-        found = self.service.search_result(search_req)
-        key, rows = next(iter(found.items()))
-        results[PROJECT_RESULT_KIND] = [
-            {
-                "cube_id": "project",
-                "list_key": key,
-                "memories": [
-                    {
-                        "id": r["id"],
-                        "memory": r.get("topic_summary") or r.get("content", ""),
-                        "metadata": {"relativity": r.get("relativity", 1.0)},
-                        "payload": r,
-                    }
-                    for r in rows
-                ],
-            }
-        ]
-        return results
-
-    def _search_finish(
-        self, handler: Any | None = None, search_req: Any | None = None, results=None, **kw
-    ):
-        """search.results.after_rerank：把过完门槛的 `project_mem` 组成对外的列表。"""
-        if not isinstance(results, dict):
-            return results
-        buckets = results.get(PROJECT_RESULT_KIND)
-        # Only the plugin's own bucket needs conversion. The relational retrieval
-        # adapter reads its ranked project keys after personal search returns.
-        if not buckets or "list_key" not in buckets[0]:
-            return results
-        del results[PROJECT_RESULT_KIND]
-        key = buckets[0]["list_key"]
-        results[key] = [
-            m["payload"] for b in buckets for m in b.get("memories") or [] if m.get("payload")
-        ]
-        return results
-
-    def _lock(self, key: str):
-        """项目记忆的按键锁：工程注册了 `H.PROJECT_MEMORY_LOCK`（分布式锁）就用它，否则进程内锁。
-
-        每次取锁时查一次钩子，企业版扩展插件晚于本插件加载也能生效。
-        """
-        from memos.plugins.hooks import _hooks, trigger_single_hook
-
-        if _hooks.get(H.PROJECT_MEMORY_LOCK):
-            return trigger_single_hook(H.PROJECT_MEMORY_LOCK, key=key)
-        return self._local_locks(key)
 
     def _submit(self, items: list) -> None:
         self.context["shared"]["submit_scheduler_messages"](items)
 
     def on_shutdown(self) -> None:
+        if self._add_queue is not None:
+            self._add_queue.stop()  # waits for the jobs in hand; worker threads are not daemons
+            self._add_queue = None
         if self._runtime is not None:
-            self._runtime.stop()
-            self._runtime.store.close()
+            self._runtime.stop()  # the pool belongs to project_db, closed by the server
             self._runtime = None
         self._service = None
         logger.info("[ProjectMemory] plugin stopped")
@@ -368,7 +248,8 @@ def _tagged(fn):
 
 
 def _require_scope(request: Any) -> None:
-    """带 project 的写入与检索：user_id、space_ids 必填，space_ids 最多 20 个（PRD 规则）。
+    """带 project 的写入：user_id、space_ids 必填，space_ids 最多 20 个（PRD 规则）。
+    检索的同样校验在检索服务里。
 
     在插件里校验而不是放进共享的请求模型：企业版的请求模型自己有一套校验，两边叠加会互相干扰。
     """

@@ -12,6 +12,7 @@ import pytest
 from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_store import PostgresAddStore, json_value
+from tests.project_memory.helpers import add_store_on, project_db_on, task_status
 
 
 @pytest.fixture
@@ -20,13 +21,13 @@ def add_store():
     if not dsn:
         pytest.skip("PG_TEST_DSN is required for the relational project memory tests")
     schema = f"test_add_{uuid.uuid4().hex}"
-    store = PostgresAddStore({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
+    store = add_store_on({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
     try:
         yield store
     finally:
         with store.transaction() as cursor:
             cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
-        store.close()
+        store.pool.closeall()
 
 
 def test_schema_and_rollback(add_store):
@@ -67,7 +68,7 @@ def test_reads_follow_the_space_across_projects(add_store):
             )
             cursor.execute(
                 """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                       topic_description, create_time, update_time)
+                                       topic_description, first_chat_time, last_chat_time)
                    VALUES (%s, %s, %s, 'Release', '', '', now(), now())""",
                 (f"{space}-topic", space, f"{space}-domain"),
             )
@@ -83,7 +84,9 @@ def test_reads_follow_the_space_across_projects(add_store):
 
 
 @pytest.mark.parametrize("moved", [False, True], ids=["committed", "moved"])
-def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(add_store, moved):
+def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
+    add_store, project_db, moved
+):
     with add_store.transaction() as cursor:
         cursor.execute(
             "INSERT INTO spaces (id, project_id, space_name) VALUES ('space-a', 'project-a', 'A')"
@@ -93,7 +96,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
         )
         cursor.execute(
             """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                                   topic_description, create_time, update_time)
+                                   topic_description, first_chat_time, last_chat_time)
                VALUES ('prior-topic', 'space-a', 'dev', 'Database caching', '', '', now(), now()),
                       ('older-topic', 'space-a', 'dev', 'Database logging', '', '', now(), now())"""
         )
@@ -141,7 +144,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
             staged="active" if moved else None,
         )
         finish(staged_id, "staged", [], staged="active", summary="Follow-up notes")
-    original_status = acceptance.status("original-task", "member")
+    original_status = task_status(add_store, project_db, "original-task")
     assert original_status["memory_views"]["project"]["memory_ids"] == prior_topics
     if moved:
         # Formation moves the prior Episode: outcome committed, its Topic set, receipt kept.
@@ -201,7 +204,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(a
     assert assignment["topic"]["id"] == "prior-topic"
     assert [episode["id"] for episode in assignment["episodes"]] == [staged_id]
     # The move changes the Episode's outcome, not the Task's receipt.
-    after = acceptance.status("original-task", "member")
+    after = task_status(add_store, project_db, "original-task")
     assert after["status"] == original_status["status"]
     assert after["memory_views"]["project"]["memory_ids"] == prior_topics
 
@@ -212,10 +215,11 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
         pytest.skip("PG_TEST_DSN is required for the relational project memory tests")
     schema = f"test_add_{uuid.uuid4().hex}"
     config = {"dsn": dsn, "schema_name": schema, "embedding_dimension": 3}
+    pool = project_db_on(dsn, schema).pool
     with pytest.raises(RuntimeError, match="zhparser"):
-        PostgresAddStore({**config, "text_search_parser": "zhparser"})
-    PostgresAddStore({**config, "text_search_parser": "simple"}).close()
-    store = PostgresAddStore({**config, "text_search_parser": "zhparser"})
+        PostgresAddStore({**config, "text_search_parser": "zhparser"}, pool=pool)
+    add_store_on({**config, "text_search_parser": "simple"}).pool.closeall()
+    store = PostgresAddStore({**config, "text_search_parser": "zhparser"}, pool=pool)
     try:
         with store.transaction(readonly=True) as cursor:
             cursor.execute("SELECT to_regclass(%s) AS present", (f"{schema}.project_entries",))
@@ -223,4 +227,4 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
     finally:
         with store.transaction() as cursor:
             cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
-        store.close()
+        store.pool.closeall()

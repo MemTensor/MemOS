@@ -12,7 +12,7 @@
           "Server API"
         ],
         "summary": "Search memories",
-        "description": "Search all three project indexes under a single project view and result budget.",
+        "description": "Search the requested memory views and return project hits grouped by category.",
         "operationId": "search_memories_product_search_post",
         "requestBody": {
           "content": {
@@ -33,7 +33,7 @@
                   "$ref": "#/components/schemas/SearchResponse",
                   "anyOf": [
                     {
-                      "$ref": "#/components/schemas/BaseResponse_ProjectSearchData_"
+                      "$ref": "#/components/schemas/ProjectSearchResponse"
                     },
                     {
                       "$ref": "#/components/schemas/SearchResponse"
@@ -217,13 +217,20 @@
           {
             "name": "user_id",
             "in": "query",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": "string",
-              "description": "User ID",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "User ID: personal-memory tasks, merged into the project-memory task of the same task_id. Without it only the project-memory task is read",
               "title": "User Id"
             },
-            "description": "User ID"
+            "description": "User ID: personal-memory tasks, merged into the project-memory task of the same task_id. Without it only the project-memory task is read"
           },
           {
             "name": "task_id",
@@ -238,10 +245,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional Task ID to query a specific task",
+              "description": "Task ID; required without user_id, optional with it",
               "title": "Task Id"
             },
-            "description": "Optional Task ID to query a specific task"
+            "description": "Task ID; required without user_id, optional with it"
           }
         ],
         "responses": {
@@ -697,7 +704,7 @@
           "Server API"
         ],
         "summary": "Get memory by id",
-        "description": "Read a topic, entry, original message, Turn skeleton, or Episode summary by ID.\n\nSupply space_id or use the verified project scope from the gateway. Use\nview=metadata for an online cache check and view=content to read the object.\nFor a message or Turn, kind and conversation_id distinguish caller-supplied IDs.",
+        "description": "Read a project topic or component, or an existing personal memory.",
         "operationId": "get_memory_by_id_product_get_memory__memory_id__get",
         "parameters": [
           {
@@ -707,79 +714,6 @@
             "schema": {
               "type": "string",
               "title": "Memory Id"
-            }
-          },
-          {
-            "name": "space_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Space Id"
-            }
-          },
-          {
-            "name": "view",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "enum": [
-                    "metadata",
-                    "content"
-                  ],
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "View"
-            }
-          },
-          {
-            "name": "kind",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "enum": [
-                    "message",
-                    "turn",
-                    "episode"
-                  ],
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Kind"
-            }
-          },
-          {
-            "name": "conversation_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Conversation Id"
             }
           }
         ],
@@ -1403,7 +1337,7 @@
         "tags": [
           "Project Memory"
         ],
-        "summary": "Register domains (whole batch validated)",
+        "summary": "Register domains (whole batch validated); returns the new ones",
         "operationId": "create_domains_product_create_domains_post",
         "requestBody": {
           "content": {
@@ -2376,7 +2310,7 @@
               }
             ],
             "title": "Include Memory View",
-            "description": "The project view searches topics and entries, messages or turn skeletons, and episode summaries. 'project' is never included by default."
+            "description": "Explicitly include project to search authorized project spaces."
           },
           "space_ids": {
             "anyOf": [
@@ -2394,49 +2328,15 @@
               }
             ],
             "title": "Space Ids",
-            "description": "Project spaces to search. Required when 'project' is requested."
-          },
-          "domains": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domains",
-            "description": "Registered domain names to narrow project memory search."
-          },
-          "conversation_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Conversation Id",
-            "description": "Current conversation; topics sourced from it are prioritised."
+            "description": "Project spaces to search. Required when 'project' is requested (maximum 20)."
           },
           "memory_limit_number": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "integer",
+            "maximum": 30.0,
+            "minimum": 1.0,
             "title": "Memory Limit Number",
-            "description": "Maximum results across the requested project and personal views. Default 9; silently capped at 25. "
+            "description": "Maximum number of ranked memories.",
+            "default": 10
           },
           "query": {
             "type": "string",
@@ -2760,37 +2660,6 @@
           "id"
         ],
         "title": "Audio"
-      },
-      "BaseResponse_ProjectSearchData_": {
-        "properties": {
-          "code": {
-            "type": "integer",
-            "title": "Code",
-            "description": "Response status code",
-            "default": 200
-          },
-          "message": {
-            "type": "string",
-            "title": "Message",
-            "description": "Response message"
-          },
-          "data": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ProjectSearchData"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Response data"
-          }
-        },
-        "type": "object",
-        "required": [
-          "message"
-        ],
-        "title": "BaseResponse[ProjectSearchData]"
       },
       "ChatBusinessRequest": {
         "properties": {
@@ -4294,112 +4163,25 @@
         ],
         "title": "Custom"
       },
-      "Decision": {
-        "properties": {
-          "content": {
-            "type": "string",
-            "title": "Content"
-          },
-          "time": {
-            "type": "string",
-            "title": "Time"
-          },
-          "user_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "User Ids"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source"
-          },
-          "change_source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Change Source"
-          },
-          "id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Id"
-          },
-          "user_labels": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "type": "object",
-            "title": "User Labels"
-          },
-          "history": {
-            "items": {
-              "$ref": "#/components/schemas/Statement"
-            },
-            "type": "array",
-            "title": "History"
-          },
-          "conflicts": {
-            "items": {
-              "$ref": "#/components/schemas/Statement"
-            },
-            "type": "array",
-            "title": "Conflicts"
-          }
-        },
-        "type": "object",
-        "required": [
-          "content",
-          "time",
-          "user_ids",
-          "id"
-        ],
-        "title": "Decision"
-      },
       "DeleteDomainsRequest": {
         "properties": {
           "space_id": {
             "type": "string",
             "title": "Space Id"
           },
-          "domains": {
+          "domain_ids": {
             "items": {
               "type": "string"
             },
             "type": "array",
-            "title": "Domains"
+            "title": "Domain Ids",
+            "description": "\u5f85\u5220\u9664\u7684\u9886\u57df ID\uff1b\u5df2\u4e0d\u5b58\u5728\u7684\u5ffd\u7565"
           }
         },
         "type": "object",
         "required": [
           "space_id",
-          "domains"
+          "domain_ids"
         ],
         "title": "DeleteDomainsRequest"
       },
@@ -4494,7 +4276,7 @@
               }
             ],
             "title": "Memory Ids",
-            "description": "Memory IDs"
+            "description": "Memory IDs. When all of them start with `topic_`, those project memory topics are deleted. Cannot be used together with space_id."
           },
           "file_ids": {
             "anyOf": [
@@ -4583,7 +4365,7 @@
               }
             ],
             "title": "Space Id",
-            "description": "Project memory: delete topics of this space (keeps the space itself)."
+            "description": "Project memory: clear all topics of this space (keeps the space and its domains). Cannot be used together with memory_ids, file_ids, filter, user_id or session_id."
           }
         },
         "type": "object",
@@ -4644,10 +4426,10 @@
       },
       "DomainUpdateItem": {
         "properties": {
-          "name": {
+          "domain_id": {
             "type": "string",
-            "title": "Name",
-            "description": "\u73b0\u6709\u540d\u79f0"
+            "title": "Domain Id",
+            "description": "\u9886\u57df ID\uff08create_domains / list_domains \u8fd4\u56de\uff09"
           },
           "new_name": {
             "anyOf": [
@@ -4675,76 +4457,9 @@
         },
         "type": "object",
         "required": [
-          "name"
+          "domain_id"
         ],
         "title": "DomainUpdateItem"
-      },
-      "Entry": {
-        "properties": {
-          "content": {
-            "type": "string",
-            "title": "Content"
-          },
-          "time": {
-            "type": "string",
-            "title": "Time"
-          },
-          "user_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "User Ids"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source"
-          },
-          "change_source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Change Source"
-          },
-          "id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "content",
-          "time",
-          "user_ids",
-          "id"
-        ],
-        "title": "Entry"
       },
       "ExistMemCubeIdRequest": {
         "properties": {
@@ -4796,148 +4511,6 @@
         ],
         "title": "ExistMemCubeIdResponse",
         "description": "Response model for checking if mem cube id exists."
-      },
-      "Experience": {
-        "properties": {
-          "content": {
-            "type": "string",
-            "title": "Content"
-          },
-          "time": {
-            "type": "string",
-            "title": "Time"
-          },
-          "user_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "User Ids"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source"
-          },
-          "change_source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Change Source"
-          },
-          "id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Id"
-          },
-          "task_intent": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Task Intent"
-          },
-          "exp_status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Exp Status"
-          },
-          "confidence": {
-            "anyOf": [
-              {
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Confidence"
-          },
-          "lifecycle": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Lifecycle"
-          },
-          "card": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Card"
-          },
-          "version": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Version"
-          },
-          "sources": {
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array",
-            "title": "Sources"
-          }
-        },
-        "type": "object",
-        "required": [
-          "content",
-          "time",
-          "user_ids",
-          "id"
-        ],
-        "title": "Experience"
       },
       "File": {
         "properties": {
@@ -4995,18 +4568,6 @@
       },
       "GetMemoryDashboardRequest": {
         "properties": {
-          "space_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Space Id",
-            "description": "Project memory: read or delete topics of this space. Mutually exclusive with mem_cube_id when used for project topics."
-          },
           "mem_cube_id": {
             "anyOf": [
               {
@@ -5157,18 +4718,6 @@
       },
       "GetMemoryRequest": {
         "properties": {
-          "space_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Space Id",
-            "description": "Project memory: read or delete topics of this space. Mutually exclusive with mem_cube_id when used for project topics."
-          },
           "mem_cube_id": {
             "type": "string",
             "title": "Mem Cube Id",
@@ -5463,6 +5012,142 @@
         "title": "PermissionDict",
         "description": "Typed dictionary for chat message dictionaries."
       },
+      "ProjectDecisionHit": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "relativity": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Relativity"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "create_time": {
+            "type": "string",
+            "title": "Create Time"
+          },
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
+          "topic_id": {
+            "type": "string",
+            "title": "Topic Id"
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectHistoryStatement"
+            },
+            "type": "array",
+            "title": "History"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectStatement"
+            },
+            "type": "array",
+            "title": "Conflicts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
+          "relativity",
+          "id",
+          "space_id",
+          "domain",
+          "create_time",
+          "user_ids",
+          "sources",
+          "topic_id"
+        ],
+        "title": "ProjectDecisionHit"
+      },
+      "ProjectEntryHit": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "relativity": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Relativity"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "create_time": {
+            "type": "string",
+            "title": "Create Time"
+          },
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
+          "topic_id": {
+            "type": "string",
+            "title": "Topic Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
+          "relativity",
+          "id",
+          "space_id",
+          "domain",
+          "create_time",
+          "user_ids",
+          "sources",
+          "topic_id"
+        ],
+        "title": "ProjectEntryHit"
+      },
       "ProjectEntryListRequest": {
         "properties": {
           "topic_id": {
@@ -5491,108 +5176,6 @@
             "minimum": 1.0,
             "title": "Size",
             "default": 10
-          }
-        },
-        "type": "object",
-        "required": [
-          "topic_id",
-          "type"
-        ],
-        "title": "ProjectEntryListRequest"
-      },
-      "ProjectEpisodeHit": {
-        "properties": {
-          "id": {
-            "type": "string",
-            "title": "Id"
-          },
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
-          "relativity": {
-            "type": "number",
-            "title": "Relativity"
-          },
-          "conversation_id": {
-            "type": "string",
-            "title": "Conversation Id"
-          },
-          "topic_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Topic Id"
-          },
-          "content": {
-            "type": "string",
-            "title": "Content"
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "space_id",
-          "relativity",
-          "conversation_id",
-          "topic_id",
-          "content"
-        ],
-        "title": "ProjectEpisodeHit"
-      },
-      "ProjectListRequest": {
-        "properties": {
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
-          "mem_cube_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mem Cube Id"
-          },
-          "page": {
-            "type": "integer",
-            "minimum": 1.0,
-            "title": "Page",
-            "default": 1
-          },
-          "size": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 50.0,
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Size"
-          },
-          "page_size": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "maximum": 50.0,
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Page Size"
           },
           "filter": {
             "anyOf": [
@@ -5607,51 +5190,31 @@
             "title": "Filter"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
-          "space_id"
+          "topic_id",
+          "type"
         ],
-        "title": "ProjectListRequest"
+        "title": "ProjectEntryListRequest"
       },
-      "ProjectMessageHit": {
+      "ProjectEpisodeHit": {
         "properties": {
-          "id": {
-            "type": "string",
-            "title": "Id"
-          },
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
-          "relativity": {
-            "type": "number",
-            "title": "Relativity"
-          },
-          "conversation_id": {
-            "type": "string",
-            "title": "Conversation Id"
-          },
           "content": {
             "type": "string",
             "title": "Content"
           },
-          "role": {
-            "anyOf": [
-              {
-                "type": "string",
-                "enum": [
-                  "user",
-                  "assistant",
-                  "tool"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Role"
+          "relativity": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Relativity"
           },
-          "message_id": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "topic_id": {
             "anyOf": [
               {
                 "type": "string"
@@ -5660,47 +5223,284 @@
                 "type": "null"
               }
             ],
-            "title": "Message Id"
+            "title": "Topic Id"
           },
-          "tool_calls": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/ChatCompletionMessageFunctionToolCallParam"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Tool Calls"
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
           },
-          "message_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Message Ids"
+          "create_time": {
+            "type": "string",
+            "title": "Create Time"
           }
         },
         "type": "object",
         "required": [
+          "content",
+          "relativity",
+          "id",
+          "topic_id",
+          "space_id",
+          "create_time"
+        ],
+        "title": "ProjectEpisodeHit"
+      },
+      "ProjectExperienceHit": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "relativity": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Relativity"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "create_time": {
+            "type": "string",
+            "title": "Create Time"
+          },
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
+          "topic_id": {
+            "type": "string",
+            "title": "Topic Id"
+          },
+          "task_intent": {
+            "type": "string",
+            "title": "Task Intent"
+          },
+          "exp_status": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "candidate",
+              "failed_attempt"
+            ],
+            "title": "Exp Status"
+          },
+          "confidence": {
+            "type": "number",
+            "title": "Confidence"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "active",
+              "stale"
+            ],
+            "title": "Lifecycle"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
+          "relativity",
           "id",
           "space_id",
+          "domain",
+          "create_time",
+          "user_ids",
+          "sources",
+          "topic_id",
+          "task_intent",
+          "exp_status",
+          "confidence",
+          "lifecycle"
+        ],
+        "title": "ProjectExperienceHit"
+      },
+      "ProjectHistoryStatement": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "create_time": {
+            "type": "string",
+            "title": "Create Time"
+          },
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
+          "create_time",
+          "user_ids",
+          "reason"
+        ],
+        "title": "ProjectHistoryStatement"
+      },
+      "ProjectListRequest": {
+        "properties": {
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page",
+            "default": 1
+          },
+          "size": {
+            "type": "integer",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Size",
+            "default": 10
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filter"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "space_id"
+        ],
+        "title": "ProjectListRequest"
+      },
+      "ProjectMem": {
+        "properties": {
+          "topics": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectTopicHit"
+            },
+            "type": "array",
+            "title": "Topics"
+          },
+          "decisions": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectDecisionHit"
+            },
+            "type": "array",
+            "title": "Decisions"
+          },
+          "experiences": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectExperienceHit"
+            },
+            "type": "array",
+            "title": "Experiences"
+          },
+          "timelines": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectEntryHit"
+            },
+            "type": "array",
+            "title": "Timelines"
+          },
+          "episodes": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectEpisodeHit"
+            },
+            "type": "array",
+            "title": "Episodes"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectMessageHit"
+            },
+            "type": "array",
+            "title": "Messages"
+          }
+        },
+        "type": "object",
+        "required": [
+          "topics",
+          "decisions",
+          "experiences",
+          "timelines",
+          "episodes",
+          "messages"
+        ],
+        "title": "ProjectMem"
+      },
+      "ProjectMessageHit": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "relativity": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Relativity"
+          },
+          "episode_id": {
+            "type": "string",
+            "title": "Episode Id"
+          },
+          "conversation_id": {
+            "type": "string",
+            "title": "Conversation Id"
+          },
+          "message_id": {
+            "type": "string",
+            "title": "Message Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
           "relativity",
           "conversation_id",
-          "content"
+          "message_id"
         ],
-        "title": "ProjectMessageHit",
-        "description": "One message, or a Turn skeleton with its ordered message_ids."
+        "title": "ProjectMessageHit"
       },
       "ProjectMessagesRequest": {
         "properties": {
@@ -5744,6 +5544,7 @@
             "title": "User Id"
           }
         },
+        "additionalProperties": false,
         "type": "object",
         "required": [
           "conversation_id"
@@ -5752,46 +5553,145 @@
       },
       "ProjectSearchData": {
         "properties": {
-          "project_item_list": {
+          "text_mem": {
             "items": {
-              "anyOf": [
-                {
-                  "$ref": "#/components/schemas/ProjectTopicHit"
-                },
-                {
-                  "$ref": "#/components/schemas/ProjectMessageHit"
-                },
-                {
-                  "$ref": "#/components/schemas/ProjectEpisodeHit"
-                }
-              ]
+              "$ref": "#/components/schemas/SearchMemoryBucket"
             },
             "type": "array",
-            "title": "Project Item List"
+            "title": "Text Mem"
           },
-          "degraded": {
+          "pref_mem": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/SearchMemoryBucket"
             },
             "type": "array",
-            "title": "Degraded"
+            "title": "Pref Mem"
           },
-          "truncated": {
-            "type": "boolean",
-            "title": "Truncated"
+          "tool_mem": {
+            "items": {
+              "$ref": "#/components/schemas/SearchMemoryBucket"
+            },
+            "type": "array",
+            "title": "Tool Mem"
+          },
+          "skill_mem": {
+            "items": {
+              "$ref": "#/components/schemas/SearchMemoryBucket"
+            },
+            "type": "array",
+            "title": "Skill Mem"
+          },
+          "profile_mem": {
+            "items": {
+              "$ref": "#/components/schemas/SearchMemoryBucket"
+            },
+            "type": "array",
+            "title": "Profile Mem"
+          },
+          "event_mem": {
+            "items": {
+              "$ref": "#/components/schemas/SearchMemoryBucket"
+            },
+            "type": "array",
+            "title": "Event Mem"
+          },
+          "project_mem": {
+            "$ref": "#/components/schemas/ProjectMem",
+            "title": "Project Mem"
+          }
+        },
+        "type": "object",
+        "title": "ProjectSearchData"
+      },
+      "ProjectSearchResponse": {
+        "properties": {
+          "code": {
+            "type": "integer",
+            "const": 200,
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ProjectSearchData"
           }
         },
         "type": "object",
         "required": [
-          "project_item_list",
-          "degraded",
-          "truncated"
+          "code",
+          "message",
+          "data"
         ],
-        "title": "ProjectSearchData",
-        "description": "Project hits in final rank order, with partial-retrieval status."
+        "title": "ProjectSearchResponse"
+      },
+      "ProjectSearchSource": {
+        "properties": {
+          "episode_id": {
+            "type": "string",
+            "title": "Episode Id"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          },
+          "message_id": {
+            "type": "string",
+            "title": "Message Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "conversation_id"
+        ],
+        "title": "ProjectSearchSource"
+      },
+      "ProjectStatement": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "create_time": {
+            "type": "string",
+            "title": "Create Time"
+          },
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
+          "create_time",
+          "user_ids"
+        ],
+        "title": "ProjectStatement"
       },
       "ProjectTopicHit": {
         "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "relativity": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Relativity"
+          },
           "id": {
             "type": "string",
             "title": "Id"
@@ -5800,65 +5700,49 @@
             "type": "string",
             "title": "Space Id"
           },
-          "relativity": {
-            "type": "number",
-            "title": "Relativity"
-          },
           "domain": {
             "type": "string",
             "title": "Domain"
+          },
+          "create_time": {
+            "type": "string",
+            "title": "Create Time"
+          },
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Sources"
           },
           "topic_name": {
             "type": "string",
             "title": "Topic Name"
           },
-          "topic_summary": {
-            "type": "string",
-            "title": "Topic Summary"
-          },
           "topic_description": {
             "type": "string",
             "title": "Topic Description"
-          },
-          "update_time": {
-            "type": "string",
-            "title": "Update Time"
-          },
-          "decisions": {
-            "items": {
-              "$ref": "#/components/schemas/Decision"
-            },
-            "type": "array",
-            "title": "Decisions"
-          },
-          "experiences": {
-            "items": {
-              "$ref": "#/components/schemas/Experience"
-            },
-            "type": "array",
-            "title": "Experiences"
-          },
-          "timeline": {
-            "items": {
-              "$ref": "#/components/schemas/Entry"
-            },
-            "type": "array",
-            "title": "Timeline"
           }
         },
         "type": "object",
         "required": [
+          "content",
+          "relativity",
           "id",
           "space_id",
-          "relativity",
           "domain",
+          "create_time",
+          "user_ids",
+          "sources",
           "topic_name",
-          "topic_summary",
-          "topic_description",
-          "update_time",
-          "decisions",
-          "experiences",
-          "timeline"
+          "topic_description"
         ],
         "title": "ProjectTopicHit"
       },
@@ -6006,6 +5890,32 @@
         "title": "RegisterCubeResponseData",
         "description": "Data model for cube registration response."
       },
+      "SearchMemoryBucket": {
+        "properties": {
+          "cube_id": {
+            "type": "string",
+            "title": "Cube Id"
+          },
+          "memories": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Memories"
+          },
+          "total_nodes": {
+            "type": "integer",
+            "title": "Total Nodes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cube_id",
+          "memories"
+        ],
+        "title": "SearchMemoryBucket"
+      },
       "SearchMode": {
         "type": "string",
         "enum": [
@@ -6062,67 +5972,6 @@
           "space_id"
         ],
         "title": "SpaceIdRequest"
-      },
-      "Statement": {
-        "properties": {
-          "content": {
-            "type": "string",
-            "title": "Content"
-          },
-          "time": {
-            "type": "string",
-            "title": "Time"
-          },
-          "user_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "User Ids"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source"
-          },
-          "change_source": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Change Source"
-          }
-        },
-        "type": "object",
-        "required": [
-          "content",
-          "time",
-          "user_ids"
-        ],
-        "title": "Statement"
       },
       "StatusResponse": {
         "properties": {
