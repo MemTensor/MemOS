@@ -680,6 +680,19 @@ def test_a_disagreement_from_another_member_is_kept_as_a_conflict():
     assert not topic["timeline"]
 
 
+def test_joining_a_conflict_preserves_the_current_conclusions_sources():
+    topic = statement(None, "Export daily.", 1, "add")
+    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
+    (before,) = topic["decisions"]
+    topic = statement(topic, "Export hourly.", 4, "join", author="carol", same_as="c1")
+    (after,) = topic["decisions"]
+
+    (conflict,) = after["conflicts"]
+    assert conflict["user_ids"] == ["bob", "carol"]
+    assert after["sources"] == before["sources"]
+    assert after["source"] == before["source"]
+
+
 def test_one_member_keeps_one_conflict_item_when_they_restate_it():
     topic = statement(None, "Export daily.", 1, "add")
     topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")

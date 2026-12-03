@@ -232,9 +232,8 @@ def _prepare_decision(
         # An additional statement backs the current conclusion.
         sources = _with_source(stored.get("sources") or [], statement)
         citations = list(dict.fromkeys([*(stored.get("citations") or []), *cited]))
-    elif plan.action == decision.OP_CONFLICT:
-        # The current conclusion and its sources stay; the new statement is stored on the
-        # conflict row.
+    elif plan.action in (decision.OP_CONFLICT, decision.OP_JOIN):
+        # The statement concerns a conflict; retain the current conclusion's provenance.
         sources = list(stored.get("sources") or [])
         citations = list(stored.get("citations") or [])
     else:
