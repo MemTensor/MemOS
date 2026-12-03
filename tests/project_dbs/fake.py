@@ -1,18 +1,18 @@
 """In-memory BaseProjectDB for algorithm and API unit tests. Not for production.
 
 Stores rows the way PostgreSQL does (decision child rows with status / parent_decision_id) and
-shares the writer's derivation helpers and the ranking formula. Search is not implemented.
+shares the writer's derivation helpers. Search is not implemented.
 """
 
 import copy
 import threading
 import uuid
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB
 from memos.project_dbs.exceptions import (
-    DomainAlreadyExistsError,
     DomainInUseError,
     DomainLimitExceededError,
     DomainNotFoundError,
@@ -34,6 +34,7 @@ from memos.project_dbs.item import (
     Topic,
     TopicChangeResult,
 )
+from memos.project_dbs.postgres import rename_conflict
 from memos.project_dbs.postgres_rows import ENTRY_TYPES, TOPIC_FIELDS
 from memos.project_dbs.postgres_writer import (
     anchor_keys,
@@ -42,7 +43,6 @@ from memos.project_dbs.postgres_writer import (
     experience_content,
     merge_sources,
 )
-from memos.project_dbs.ranking import RankSignals, rank_time
 
 
 ACTIVE, ARCHIVED, CONFLICT = (int(s) for s in EntryStatus)
@@ -61,7 +61,8 @@ class FakeProjectDB(BaseProjectDB):
     def __init__(self):
         self._lock = threading.RLock()
         self._spaces: dict[str, Space] = {}
-        self._domains: dict[str, list[Domain]] = {}  # space_id -> domains in registration order
+        # space_id -> domains in list order: registration batches, by name within a batch
+        self._domains: dict[str, list[Domain]] = {}
         self._topics: dict[str, dict] = {}  # topic_id -> topics row
         self._rows: dict[str, dict] = {}  # entry id -> project_entries row
 
@@ -72,23 +73,27 @@ class FakeProjectDB(BaseProjectDB):
         return self._spaces[space_id]
 
     def _add_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
-        merged = list(self._domains[space_id])
+        """Register the new names (insert order) or raise DomainLimitExceededError; changes
+        nothing on error."""
+        added: list[Domain] = []
         for item in domains:
-            if all(d.domain != item.domain for d in merged):
+            if all(d.domain != item.domain for d in [*self._domains[space_id], *added]):
                 new = Domain(
                     id=str(uuid.uuid4()),
                     space_id=space_id,
                     domain=item.domain,
                     description=item.description,
                 )
-                merged.append(new)
+                added.append(new)
+        merged = self._domains[space_id] + sorted(added, key=lambda d: d.domain)
         if len(merged) > MAX_DOMAINS_PER_SPACE:
             raise DomainLimitExceededError(
                 f"Space {space_id} would exceed {MAX_DOMAINS_PER_SPACE} domains"
             )
-        return merged
+        self._domains[space_id] = merged
+        return [d.model_copy() for d in added]
 
-    def create_space(self, project_id, space_name, instructions=None, domains=None) -> Space:
+    def create_space(self, project_id, space_name, instructions=None, domains=None):
         with self._lock:
             now = _now()
             space = Space(
@@ -101,34 +106,21 @@ class FakeProjectDB(BaseProjectDB):
             )
             self._domains[space.id] = []
             try:
-                merged = self._add_domains(space.id, domains or [])
+                added = self._add_domains(space.id, domains or [])
             except DomainLimitExceededError:
                 del self._domains[space.id]
                 raise
             self._spaces[space.id] = space
-            self._domains[space.id] = merged
-            return space.model_copy()
+            return space.model_copy(), added
 
-    def list_spaces(self, project_id, space_ids=None) -> list[Space]:
-        with self._lock:
-            spaces = [
-                s
-                for s in self._spaces.values()
-                if s.project_id == project_id and (space_ids is None or s.id in space_ids)
-            ]
-            missing = set(space_ids or []) - {s.id for s in spaces}
-            if missing:
-                raise SpaceNotFoundError(f"Space not found: {sorted(missing)}")
-            spaces.sort(key=lambda s: s.id)
-            spaces.sort(key=lambda s: s.create_time, reverse=True)
-            return [s.model_copy() for s in spaces]
-
-    def assert_spaces(self, project_id, space_ids, domains=None) -> list[Space]:
+    def assert_spaces(self, space_ids, domains=None) -> list[Space]:
         with self._lock:
             ordered = list(dict.fromkeys(space_ids))
             if not ordered:
                 return []
-            found = {s.id: s for s in self.list_spaces(project_id, ordered)}
+            missing_spaces = [s for s in ordered if s not in self._spaces]
+            if missing_spaces:
+                raise SpaceNotFoundError(f"Space not found: {missing_spaces}")
             missing = [
                 (s, d)
                 for s in ordered
@@ -137,19 +129,18 @@ class FakeProjectDB(BaseProjectDB):
             ]
             if missing:
                 raise DomainNotFoundError(f"Domain not registered (space, domain): {missing}")
-            return [found[s] for s in ordered]
+            return [self._spaces[s].model_copy() for s in ordered]
 
-    def update_space(self, space_id, space_name=None, instructions=None) -> Space:
-        if space_name is None and instructions is None:
-            raise ValueError("update_space needs space_name or instructions")
+    def update_space(self, space_id, space_name=None, instructions=None) -> None:
         with self._lock:
-            space = self._require_space(space_id)
+            space = self._spaces.get(space_id)
+            if space is None:
+                return
             if space_name is not None:
                 space.space_name = space_name
             if instructions is not None:
                 space.instructions = instructions or None
             space.update_time = _now()
-            return space.model_copy()
 
     def delete_space(self, space_id) -> None:
         with self._lock:
@@ -157,47 +148,53 @@ class FakeProjectDB(BaseProjectDB):
             self._domains.pop(space_id, None)
             self._drop_topics([k for k, v in self._topics.items() if v["space_id"] == space_id])
 
+    def get_space(self, space_id) -> Space | None:
+        with self._lock:
+            space = self._spaces.get(space_id)
+            return space.model_copy() if space else None
+
     # ---------- domains ----------
     def create_domains(self, space_id, domains) -> list[Domain]:
         with self._lock:
-            self._require_space(space_id)
-            before = {d.id for d in self._domains[space_id]}
-            self._domains[space_id] = self._add_domains(space_id, domains)
-            return [d.model_copy() for d in self._domains[space_id] if d.id not in before]
+            if not domains:
+                return []
+            self._require_space(space_id)  # PostgreSQL: the foreign key of the insert
+            return self._add_domains(space_id, domains)
 
-    def update_domains(self, space_id, updates: list[DomainUpdate]) -> list[Domain]:
-        with self._lock:
-            working = [d.model_copy() for d in self._domains.get(space_id, [])]
-            updated: dict[str, Domain] = {}
-            for item in updates:
-                current = next((d for d in working if d.domain == item.domain), None)
-                if current is None:
-                    raise DomainNotFoundError(
-                        f"Domain not found in space {space_id}: {item.domain}"
-                    )
-                if item.new_domain is not None:
-                    if any(d.domain == item.new_domain and d is not current for d in working):
-                        raise DomainAlreadyExistsError(
-                            f"Domain already exists in space {space_id}: {item.new_domain}"
-                        )
-                    current.domain = item.new_domain
-                if item.description is not None:
-                    current.description = item.description
-                updated[current.id] = current
-            if space_id in self._domains:
-                self._domains[space_id] = working
-            return [d.model_copy() for d in updated.values()]
-
-    def delete_domains(self, space_id, names) -> list[Domain]:
+    def update_domains(self, space_id, updates: list[DomainUpdate]) -> None:
+        """Like the one UPDATE in PostgreSQL: rows are written one by one in request order and
+        a name taken at that moment fails the batch; then unknown ids are reported."""
         with self._lock:
             domains = self._domains.get(space_id, [])
-            deleted = [d for d in domains if d.domain in names]
+            current = {d.id: d.domain for d in domains}
+            names = dict(current)
+            for item in updates:
+                if item.domain_id in names and item.new_domain is not None:
+                    if any(n == item.new_domain and i != item.domain_id for i, n in names.items()):
+                        raise rename_conflict(current, updates)
+                    names[item.domain_id] = item.new_domain
+            missing = next((u.domain_id for u in updates if u.domain_id not in names), None)
+            if missing is not None:
+                raise DomainNotFoundError(f"Domain not found: {missing}", missing)
+            for d in domains:
+                for item in updates:
+                    if item.domain_id == d.id:
+                        d.domain = names[d.id]
+                        if item.description is not None:
+                            d.description = item.description
+
+    def delete_domains(self, space_id, domain_ids) -> None:
+        with self._lock:
+            domains = self._domains.get(space_id, [])
+            deleted = [d for d in domains if d.id in domain_ids]
             used = {t["domain_id"] for t in self._topics.values() if t["space_id"] == space_id}
-            if any(d.id in used for d in deleted):
-                raise DomainInUseError(f"Domain still referenced by topics in space {space_id}")
-            if space_id in self._domains:
+            busy = [d.domain for d in deleted if d.id in used]
+            if busy:
+                raise DomainInUseError(
+                    f"Domains still referenced by topics in space {space_id}: {busy}", busy
+                )
+            if deleted:
                 self._domains[space_id] = [d for d in domains if d not in deleted]
-            return [d.model_copy() for d in deleted]
 
     def list_domains(self, space_id) -> list[Domain]:
         with self._lock:
@@ -237,23 +234,18 @@ class FakeProjectDB(BaseProjectDB):
             for r in self._rows.values()
         )
 
-    def _pick_key(self, row: dict):
-        """PREVIEW_ORDER of the PostgreSQL backend."""
-        if row["entry_type"] == "decision":
-            k1, k2 = int(self._has_conflict(row["id"])), len(row["user_ids"])
-        elif row["entry_type"] == "experience":
-            k1 = int(row["extra"].get("exp_status") == "verified")
-            k2 = row["extra"].get("confidence") or 0
-        else:
-            k1 = k2 = 0
-        return (-k1, -k2, -row["chat_time"].timestamp(), row["id"])
+    @staticmethod
+    def _recent(rows: list[dict]) -> list[dict]:
+        """RECENT_ORDER: chat_time newest first, then id."""
+        rows = sorted(rows, key=lambda r: r["id"])
+        return sorted(rows, key=lambda r: r["chat_time"], reverse=True)
 
     def _ordered(self, rows: list[dict], entry_type: str, limit: int | None = None) -> list[dict]:
-        """Display order; with a limit, the first `limit` by preview order."""
-        rows = sorted(rows, key=self._pick_key)[:limit]
-        if entry_type == "timeline":
-            rows.sort(key=lambda r: (r["chat_time"], r["id"]))
-        return rows
+        """Without a limit: get_topics_detail order. With one: the list_topics preview, the
+        `limit` latest rows by chat_time, newest first for every type."""
+        if limit is None:
+            return sorted(rows, key=lambda r: (r["chat_time"], r["id"]))
+        return self._recent(rows)[:limit]
 
     def _active(self, topic_id: str, entry_type: str) -> list[dict]:
         return [
@@ -272,7 +264,8 @@ class FakeProjectDB(BaseProjectDB):
             domain=domain,
             **{k: copy.deepcopy(stored[k]) for k in (
                 "space_id", "topic_name", "topic_summary", "topic_description", "sources",
-                "create_time", "update_time", "version", "anchors")},
+                "first_chat_time", "last_chat_time", "create_time", "update_time", "version",
+                "anchors")},
         )  # fmt: skip
         if with_entries:
             for entry_type, field in TOPIC_FIELDS.items():
@@ -286,6 +279,7 @@ class FakeProjectDB(BaseProjectDB):
         if not filters:
             return True
         ops = {
+            "eq": lambda a, b: a == b,
             "gt": lambda a, b: a > b,
             "gte": lambda a, b: a >= b,
             "lt": lambda a, b: a < b,
@@ -308,37 +302,30 @@ class FakeProjectDB(BaseProjectDB):
     # ---------- reads ----------
     def list_topics(self, space_id, filters=None, page=1, size=10, preview_size=5):
         with self._lock:
+            # Topic filters and order use the conversation times.
             ids = [
                 k
                 for k, v in self._topics.items()
-                if v["space_id"] == space_id and self._matches(v, filters)
+                if v["space_id"] == space_id
+                and self._matches(
+                    {"create_time": v["first_chat_time"], "update_time": v["last_chat_time"]},
+                    filters,
+                )
             ]
             ids.sort()
-            ids.sort(key=lambda k: self._topics[k]["update_time"], reverse=True)
-            ids.sort(key=lambda k: self._topics[k]["extra"].get("rank_time") is None)
-            ids.sort(  # rank_time DESC NULLS LAST, stable on ties
-                key=lambda k: datetime.fromisoformat(
-                    self._topics[k]["extra"].get("rank_time") or "0001-01-01T00:00:00+00:00"
-                ),
-                reverse=True,
-            )
-            chosen = ids[(page - 1) * size : page * size]
+            ids.sort(key=lambda k: self._topics[k]["last_chat_time"], reverse=True)
+            chosen = ids if size is None else ids[(page - 1) * size : page * size]
             items = [self._topic(k, max(preview_size, 0)) for k in chosen]
             return Page[Topic](items=items, total=len(ids), page=page, size=size)
 
     def list_entries(self, topic_id, entry_type, filters=None, page=1, size=10):
         with self._lock:
-            rows = [
-                r
-                for r in self._active(topic_id, entry_type)
-                if self._matches({"create_time": r["chat_time"], "update_time": r["chat_time"]},
-                                 filters)
-            ]  # fmt: skip
-            rows = self._ordered(rows, entry_type)
+            rows = [r for r in self._active(topic_id, entry_type) if self._matches(r, filters)]
+            rows = self._recent(rows)
             chosen = [self._entry(r) for r in rows[(page - 1) * size : page * size]]
             return Page(items=chosen, total=len(rows), page=page, size=size)
 
-    def get_topics_detail(self, topic_ids, with_entries=True):
+    def get_topics_detail(self, cur, topic_ids, with_entries=True):
         with self._lock:
             return [
                 self._topic(k, None, with_entries)
@@ -349,7 +336,7 @@ class FakeProjectDB(BaseProjectDB):
     def get_entry(self, entry_id):
         with self._lock:
             row = self._rows.get(entry_id)
-            if row is None:
+            if row is None or (row["status"] != ACTIVE and row["parent_decision_id"] is None):
                 return None
             return self._entry(self._rows[row["parent_decision_id"] or entry_id])
 
@@ -357,7 +344,7 @@ class FakeProjectDB(BaseProjectDB):
     @staticmethod
     def _row(space_id, topic_id, entry_type, status, parent, card, extra, now) -> dict:
         return {
-            "id": str(uuid.uuid4()),
+            "id": f"{entry_type}_{uuid.uuid4().hex}",
             "topic_id": topic_id,
             "space_id": space_id,
             "entry_type": entry_type,
@@ -446,27 +433,7 @@ class FakeProjectDB(BaseProjectDB):
             if child["status"] == CONFLICT and child_id not in kept:
                 del rows[child_id]
 
-    def _refresh_rank(self, topics: dict, rows: dict, topic_id: str) -> None:
-        topic = topics[topic_id]
-        mine = [r for r in rows.values() if r["topic_id"] == topic_id]
-        active = [r for r in mine if r["status"] == ACTIVE]
-        members = {u for r in active for u in r["user_ids"]}
-        members |= {u for s in topic["sources"] for u in s.get("user_id") or []}
-        signals = RankSignals(
-            open_conflicts=sum(r["status"] == CONFLICT for r in mine),
-            active_decisions=sum(r["entry_type"] == "decision" for r in active),
-            verified_experiences=sum(
-                r["entry_type"] == "experience" and r["extra"].get("exp_status") == "verified"
-                for r in active
-            ),
-            members=len(members - {""}),
-            conversations=len(topic["conversation_ids"]),
-        )
-        key, bonus = rank_time(topic["update_time"], signals)
-        topic["extra"]["rank_time"] = key.astimezone(timezone.utc).isoformat()
-        topic["extra"]["rank"] = bonus
-
-    def apply_changes(self, change_set):
+    def apply_changes(self, cur, change_set):
         with self._lock:
             space = self._require_space(change_set.space_id)
             if space.clear_time is not None and change_set.accept_time <= space.clear_time:
@@ -493,8 +460,10 @@ class FakeProjectDB(BaseProjectDB):
                     "topic_description": item.topic_description,
                     "sources": sources,
                     "conversation_ids": conversation_ids(sources),
-                    "create_time": item.create_time,
-                    "update_time": item.update_time,
+                    "first_chat_time": item.first_chat_time,
+                    "last_chat_time": item.last_chat_time,
+                    "create_time": now,
+                    "update_time": now,
                     "commit_time": now,
                     "version": 1,
                     "anchors": anchors,
@@ -512,7 +481,7 @@ class FakeProjectDB(BaseProjectDB):
                     raise VersionConflictError(f"Topic {item.topic_id} changed")
                 if item.domain is not None:
                     stored["domain_id"] = resolve(item.domain)
-                for field in ("topic_summary", "topic_description", "update_time"):
+                for field in ("topic_summary", "topic_description", "last_chat_time"):
                     if getattr(item, field) is not None:
                         stored[field] = getattr(item, field)
                 if item.anchors is not None:
@@ -521,7 +490,7 @@ class FakeProjectDB(BaseProjectDB):
                 stored["sources"] = merge_sources(stored["sources"], item.add_sources)
                 stored["conversation_ids"] = conversation_ids(stored["sources"])
                 stored["version"] += 1
-                stored["commit_time"] = now
+                stored["update_time"] = stored["commit_time"] = now
                 doomed = {
                     i
                     for i in item.delete_entry_ids
@@ -537,8 +506,6 @@ class FakeProjectDB(BaseProjectDB):
                     else:
                         self._overwrite(rows, space.id, item.topic_id, entry, now)
                 results.append(TopicChangeResult(topic_id=item.topic_id, operation="UPDATE"))
-            for result in results:
-                self._refresh_rank(topics, rows, result.topic_id)
             self._topics, self._rows = topics, rows
             return results
 
@@ -560,38 +527,109 @@ class FakeProjectDB(BaseProjectDB):
                 for k, r in self._rows.items()
                 if not (r["parent_decision_id"] == decision_id and r["status"] == CONFLICT)
             }
-            self._refresh_rank(self._topics, self._rows, row["topic_id"])
-            return self._entry(row)
 
     def delete_topics(self, topic_ids):
         with self._lock:
-            return self._drop_topics(list(topic_ids))
+            self._drop_topics(list(topic_ids))
 
     def clear_space(self, space_id):
         with self._lock:
             space = self._require_space(space_id)
             space.clear_time = _now()
-            return self._drop_topics(
-                [k for k, v in self._topics.items() if v["space_id"] == space_id]
-            )
+            # The fake keeps no Episodes.
+            self._drop_topics([k for k, v in self._topics.items() if v["space_id"] == space_id])
 
     # ---------- search: not implemented ----------
+    # ---------- transactions: the fake has no transactions; cur is ignored ----------
+    @contextmanager
+    def transaction(self, timeout_ms=None, *, snapshot=True):
+        yield None
+
+    @contextmanager
+    def savepoint(self, cur, timeout_ms):
+        yield
+
     def search_topics_by_embedding(
-        self, space_ids, query_vec, domains=None, filters=None, top_k=20
-    ):
+        self, cur, space_ids, query_vec, domains=None, filters=None, top_k=20, conversation_id=None,
+    ):  # fmt: skip
         raise NotImplementedError
 
     def search_topics_by_fulltext(
-        self, space_ids, query_text, domains=None, filters=None, top_k=20
-    ):
+        self, cur, space_ids, query_text, domains=None, filters=None, top_k=20, conversation_id=None,
+    ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_embedding(
-        self, space_ids, query_vec, domains=None, filters=None, top_k=20, per_topic=6
-    ):
+        self, cur, space_ids, query_vec, *, domains=None, filters=None, top_k=None, per_topic=6,
+        topic_ids=None, entry_types=None, conversation_id=None,
+    ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_fulltext(
-        self, space_ids, query_text, domains=None, filters=None, top_k=20, per_topic=6
-    ):
+        self, cur, space_ids, query_text, *, domains=None, filters=None, top_k=None, per_topic=6,
+        topic_ids=None, entry_types=None, conversation_id=None,
+    ):  # fmt: skip
+        raise NotImplementedError
+
+    # ---------- retrieval reads: not implemented (the fake keeps no messages / Episodes) ----------
+    def search_episodes_by_fulltext(self, cur, space_ids, query_text, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def search_episodes_by_embedding(self, cur, space_ids, query_vec, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def search_messages_by_fulltext(self, cur, space_ids, query_text, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def search_turns_by_embedding(self, cur, space_ids, query_vec, domains=None, top_k=20):
+        raise NotImplementedError
+
+    def get_messages_by_ids(self, cur, space_ids, domains, pairs):
+        raise NotImplementedError
+
+    def find_episode(self, memory_id, space_ids, conversation_key=None):
+        raise NotImplementedError
+
+    def find_message(self, memory_id, space_ids, conversation_key=None):
+        raise NotImplementedError
+
+    def find_turn(self, memory_id, space_ids, conversation_key=None):
+        raise NotImplementedError
+
+    def list_conversation_messages(self, conversation_key, space_ids, limit):
+        raise NotImplementedError
+
+    # ---------- Add: not implemented (the fake keeps no Episodes, messages or Turns) ----------
+    def get_episodes(self, episode_ids):
+        raise NotImplementedError
+
+    def list_episode_messages(self, episode_id):
+        raise NotImplementedError
+
+    def update_episode(self, cur, episode_id, summary, embedding):
+        raise NotImplementedError
+
+    def upsert_turns(self, cur, turns):
+        raise NotImplementedError
+
+    # ---------- Add jobs: not implemented (the fake keeps no Episodes) ----------
+    def get_task_jobs(self, task_id):
+        raise NotImplementedError
+
+    def claim_job(self, stage, lease):
+        raise NotImplementedError
+
+    def advance_job(self, cur, job, target_stage):
+        raise NotImplementedError
+
+    def fail_job(self, job, error):
+        raise NotImplementedError
+
+    def close_due_episodes(self, limit=100):
+        raise NotImplementedError
+
+    def close_open_episodes(self, space_id, conversation_key=None):
+        raise NotImplementedError
+
+    def split_episode(self, cur, current_episode, new_episodes, new_jobs):
         raise NotImplementedError

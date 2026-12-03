@@ -167,7 +167,10 @@ def plan_migration(
         plan.spaces.append(row)
         for domain in configured:
             name = domain["name"]
-            domain_id = stable_uuid(f"project-domain:{identifier}:{name}")
+            # 已带 domain_id 的沿用，接入方拿到过的 ID 迁移后不变
+            domain_id = domain.get("domain_id") or stable_uuid(
+                f"project-domain:{identifier}:{name}"
+            )
             domains[(identifier, name)] = domain_id
             plan.domains.append(
                 {
@@ -305,11 +308,15 @@ def main() -> None:
                 parser.error("archive is occupied by a different snapshot")
         else:
             plan.archive.write(args.archive)
-        store = PostgresAddStore(postgres_config())
+        # The same storage as the server: memos.project_dbs from PROJECT_DB_*, its pool shared.
+        from memos.api.handlers.config_builders import build_project_db_config
+        from memos.project_dbs.factory import ProjectDBFactory
+
+        project_db = ProjectDBFactory.from_config(build_project_db_config())
         try:
-            apply_migration(store, plan)
+            apply_migration(PostgresAddStore(postgres_config(), pool=project_db.pool), plan)
         finally:
-            store.close()
+            project_db.close()
     sys.stdout.write(json.dumps({**plan.report(), "applied": args.apply}, sort_keys=True) + "\n")
 
 

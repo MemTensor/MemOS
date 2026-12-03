@@ -5,7 +5,6 @@ import asyncio
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
-from functools import partial
 from threading import BoundedSemaphore
 from typing import TYPE_CHECKING
 
@@ -20,14 +19,13 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
-PROJECT_LANES = ("project", "trajectory", "episode")
 PERSONAL_GROUPS = {
-    "detail_factual": ("text_mem", "memory_detail_list"),
-    "preference": ("pref_mem", "preference_detail_list"),
-    "tool_memory": ("tool_mem", "tool_memory_detail_list"),
-    "skill": ("skill_mem", "skill_detail_list"),
-    "profile": ("profile_mem", "profile_detail_list"),
-    "event": ("event_mem", "event_detail_list"),
+    "detail_factual": "text_mem",
+    "preference": "pref_mem",
+    "tool_memory": "tool_mem",
+    "skill": "skill_mem",
+    "profile": "profile_mem",
+    "event": "event_mem",
 }
 
 
@@ -62,18 +60,8 @@ def mix(lanes: list[list[Hit]], limit: int) -> tuple[list[Hit], bool]:
                 key,
             )
 
-        eligible = remaining.copy()
-        for lane in lanes:
-            evidence = [
-                h.key
-                for h in lane
-                if h.kind in {"episode", "message", "turn"} and h.key in remaining
-            ]
-            eligible.difference_update(evidence[1:])
-        best = min(eligible, key=priority)
+        best = min(remaining, key=priority)
         remaining.remove(best)
-        relevance = scores[best] / peak - 0.25 * similarity[best]
-        hits[best].data["relativity"] = round(max(0.0, relevance), 6)
         selected.append(hits[best])
         for key in remaining:
             union = features[key] | features[best]
@@ -124,7 +112,6 @@ class ProjectRetrieval:
         deadline = asyncio.get_running_loop().time() + budget(0.46)
         # Scope errors fail the entire request, including mixed searches.
         scope = await asyncio.wait_for(asyncio.to_thread(self.store.validate, scope), budget(0.25))
-        degraded = set()
         lanes = {}
         project_ready = Future()
         accepted_project = None
@@ -141,33 +128,38 @@ class ProjectRetrieval:
                     logger.warning("Project query embedding unavailable (%s)", type(exc).__name__)
             return None
 
-        async def recall(channel: str) -> None:
+        async def recall_project() -> None:
             vector = await shared_vector
-            hits, partial_vectors = await asyncio.to_thread(
+            hits, _ = await asyncio.to_thread(
                 self.store.recall,
                 scope,
-                channel,
                 query,
                 vector,
                 session,
                 limit,
                 threshold,
             )
-            lanes[channel] = hits
-            if channel == "project":
-                project_ready.set_result(hits)
-            if partial_vectors:
-                degraded.add(channel + ".vector")
+            lanes["project"] = hits
+            project_ready.set_result(hits)
+
+        evidence = []
+
+        async def recall_evidence() -> None:
+            vector = await shared_vector
+            if vector is None:
+                return
+            evidence.extend(
+                await asyncio.to_thread(self.store.search_messages, scope, vector, limit, threshold)
+            )
 
         async def recall_personal() -> None:
             if personal is None:
                 raise LookupError("Personal search is unavailable")
             nonlocal accepted_project
-            hits, missing, accepted_project = await self._provider_call(
+            hits, accepted_project = await self._provider_call(
                 personal, project_ready if "project" in views else None
             )
             lanes["personal"] = hits
-            degraded.update(missing)
 
         async def run(channel: str, call: Callable) -> None:
             try:
@@ -177,26 +169,53 @@ class ProjectRetrieval:
             except Exception as exc:
                 if channel == "project" and not project_ready.done():
                     project_ready.set_result([])
-                degraded.add(channel)
                 logger.warning(
                     "Project search channel %s unavailable (%s)", channel, type(exc).__name__
                 )
 
         shared_vector = asyncio.create_task(embedding())
-        calls = [run(v, partial(recall, v)) for v in PROJECT_LANES if "project" in views]
+        calls = []
+        if "project" in views:
+            calls.append(run("project", recall_project))
+            calls.append(run("evidence", recall_evidence))
         if any(v in PERSONAL_GROUPS for v in views):
             calls.append(run("personal", recall_personal))
         await asyncio.gather(*calls)
         if accepted_project is not None and "project" in lanes:
             lanes["project"] = [hit for hit in lanes["project"] if hit.key in accepted_project]
-        selected, truncated = mix([lanes[k] for k in sorted(lanes)], limit)
-        data = {PERSONAL_GROUPS[v][1]: [] for v in views if v in PERSONAL_GROUPS}
-        if "project" in views:
-            data["project_item_list"] = []
-        for hit in selected:
-            data[hit.group].append(hit.data)
-        return {
-            **data,
-            "degraded": sorted(degraded),
-            "truncated": truncated,
+        if len(lanes) > 1:
+            selected, _ = mix([lanes[k] for k in sorted(lanes)], limit)
+        else:
+            selected = next(iter(lanes.values()), [])[:limit]
+        data = {PERSONAL_GROUPS[v]: [] for v in views if v in PERSONAL_GROUPS}
+        project = {
+            "topics": [],
+            "decisions": [],
+            "experiences": [],
+            "timelines": [],
+            # Storage currently publishes per-conversation segments; this bucket
+            # is for episodes that aggregate multiple conversations.
+            "episodes": [],
+            "messages": evidence,
         }
+        if "project" in views:
+            data["project_mem"] = project
+        personal_buckets = {}
+        for hit in selected:
+            if hit.bucket is None:
+                project[hit.group].append(hit.data)
+                for entry in hit.entries:
+                    project[entry.group].append(entry.data)
+                continue
+            bucket_key = (hit.group, hit.bucket["cube_id"])
+            if bucket_key not in personal_buckets:
+                bucket = {**hit.bucket, "memories": []}
+                data[hit.group].append(bucket)
+                personal_buckets[bucket_key] = bucket
+            bucket = personal_buckets[bucket_key]
+            bucket["memories"].append(hit.data)
+            if "total_nodes" in bucket:
+                bucket["total_nodes"] = len(bucket["memories"])
+        for rows in project.values():
+            rows.sort(key=lambda row: -row["relativity"])
+        return data

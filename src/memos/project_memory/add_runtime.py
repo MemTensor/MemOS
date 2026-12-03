@@ -107,8 +107,8 @@ class EpisodeAddRuntime:
         *,
         clock: Callable[[], datetime] | None = None,
         embedder: Callable[[list[str]], list[list[float]]] | None = None,
-        legacy_status: Callable[[str, str], dict | None] | None = None,
         embedding_model_id: str | None = None,
+        task_status: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self.store = store
         self.hub = hub
@@ -117,8 +117,8 @@ class EpisodeAddRuntime:
         self.settings = settings or RuntimeSettings.from_env()
         self.now = clock or (lambda: datetime.now(timezone.utc))
         self.embedder = self._metered(embedder, embedding_model_id) if embedder else None
-        self.legacy_status = legacy_status
         self.embedding_model_id = embedding_model_id
+        self.task_status = task_status
         self.acceptance = AddAcceptance(store, clock=self.now)
         self.dispatch = EpisodeDispatch(store, lease_seconds=self.settings.stage_lease_seconds)
         self._stopped = threading.Event()
@@ -155,7 +155,11 @@ class EpisodeAddRuntime:
                         else "completed"
                     )
                     if accepted.duplicate:
-                        existing = self.status(accepted.task_id, request.user_id) or {}
+                        existing = (
+                            self.task_status(accepted.task_id)
+                            if self.task_status is not None
+                            else None
+                        ) or {}
                         status = existing.get("status", "completed")
                         if status == "in_progress":
                             status = "running"
@@ -176,19 +180,6 @@ class EpisodeAddRuntime:
         if error:
             result["error"] = error
         return result
-
-    def status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
-        current = self.acceptance.status(task_id, user_id)
-        old = self.legacy_status(task_id, user_id) if self.legacy_status else None
-        if current is None:
-            return old
-        if old:
-            views = current["memory_views"]
-            project = views["project"]
-            historical = old["memory_views"]["project"]["memory_ids"]
-            project["memory_ids"] = sorted(set(project["memory_ids"]).union(historical))
-            views["updated"] = len(project["memory_ids"])
-        return current
 
     def _publish(self, episode_id: str) -> None:
         try:

@@ -3,15 +3,12 @@ import uuid
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 # Import message types from core types module
-from memos.api.project_fields import ProjectAddFields, ProjectScopeFields, ProjectSearchFields
+from memos.api.project_fields import ProjectAddFields, ProjectSearchFields
 from memos.log import get_logger
-from memos.project_memory.index import Decision, Entry, Experience
 from memos.types import MessageList, MessagesType, PermissionDict, SearchMode
-from memos.types.openai_chat_completion_types.chat_completion_message_function_tool_call_param import (
-    ChatCompletionMessageFunctionToolCallParam,
-)
 
 
 logger = get_logger(__name__)
@@ -378,8 +375,7 @@ class APISearchRequest(BaseRequest, ProjectSearchFields):
     )
     user_id: str = Field(..., description="User ID")
 
-    # Project fields (include_memory_view, space_ids, domains, conversation_id,
-    # memory_limit_number) come from ProjectSearchFields.
+    # Project fields are supplied by ProjectSearchFields.
 
     # ==== Cube scoping ====
     readable_cube_ids: list[str] | None = Field(
@@ -949,29 +945,41 @@ class AddStatusRequest(BaseRequest):
 
 
 class ProjectListRequest(BaseRequest):
+    model_config = {"extra": "forbid"}
+
     space_id: str
-    mem_cube_id: str | None = None
+    # Recognize conflicting scopes for the existing INVALID_PARAM response.
+    mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
-    size: int | None = Field(None, ge=1, le=50)
-    page_size: int | None = Field(None, ge=1, le=50)
+    size: int = Field(10, ge=1, le=50)
     filter: dict[str, Any] | None = None
 
 
 class ProjectEntryListRequest(BaseRequest):
+    model_config = {"extra": "forbid"}
+
     topic_id: str = Field(min_length=1)
     type: Literal["decision", "experience", "timeline"]
+    mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
     size: int = Field(10, ge=1, le=50)
+    filter: dict[str, Any] | None = None
 
 
 class ProjectMessagesRequest(BaseRequest):
+    model_config = {"extra": "forbid"}
+
     conversation_id: str = Field(min_length=1)
     space_id: str | None = None
     message_limit_number: int | None = Field(None, ge=1)
     user_id: str | None = None
 
 
-class GetMemoryRequest(BaseRequest, ProjectScopeFields):
+class GetMemoryRequest(BaseRequest):
     """Request model for getting memories."""
 
     mem_cube_id: str = Field(..., description="Cube ID")
@@ -1002,7 +1010,13 @@ class DeleteMemoryRequest(BaseRequest):
     """Request model for deleting memories."""
 
     writable_cube_ids: list[str] | None = Field(None, description="Writable cube IDs")
-    memory_ids: list[str] | None = Field(None, description="Memory IDs")
+    memory_ids: list[str] | None = Field(
+        None,
+        description=(
+            "Memory IDs. When all of them start with `topic_`, those project memory topics "
+            "are deleted. Cannot be used together with space_id."
+        ),
+    )
     file_ids: list[str] | None = Field(None, description="File IDs")
     filter: dict[str, Any] | None = Field(
         None,
@@ -1029,7 +1043,10 @@ class DeleteMemoryRequest(BaseRequest):
     )
     space_id: str | None = Field(
         None,
-        description="Project memory: delete topics of this space (keeps the space itself).",
+        description=(
+            "Project memory: clear all topics of this space (keeps the space and its domains). "
+            "Cannot be used together with memory_ids, file_ids, filter, user_id or session_id."
+        ),
     )
 
     @model_validator(mode="after")
@@ -1086,56 +1103,107 @@ class GetCreateKnowledgebaseData(BaseModel):
     id: str = Field(..., description="Knowledgebase id")
 
 
-class ProjectHit(BaseModel):
-    """A ranked result in one authorized project space."""
+class ProjectSearchSource(BaseModel):
+    episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    conversation_id: str | None
+    message_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
+
+class ProjectRankedHit(BaseModel):
+    content: str
+    relativity: float = Field(ge=0, le=1)
+
+
+class ProjectStructuredHit(ProjectRankedHit):
     id: str
     space_id: str
-    relativity: float
-
-
-class ProjectTopicHit(ProjectHit):
     domain: str
+    create_time: str
+    user_ids: list[str]
+    sources: list[ProjectSearchSource]
+
+
+class ProjectTopicHit(ProjectStructuredHit):
     topic_name: str
-    topic_summary: str
     topic_description: str
-    update_time: str
-    decisions: list[Decision]
-    experiences: list[Experience]
-    timeline: list[Entry]
 
 
-class ProjectMessageHit(ProjectHit):
-    """One message, or a Turn skeleton with its ordered message_ids."""
+class ProjectEntryHit(ProjectStructuredHit):
+    topic_id: str
 
-    conversation_id: str
+
+class ProjectStatement(BaseModel):
     content: str
-    role: Literal["user", "assistant", "tool"] | None = None
-    message_id: str | None = None
-    tool_calls: list[ChatCompletionMessageFunctionToolCallParam] | None = None
-    message_ids: list[str] | None = None
+    create_time: str
+    user_ids: list[str]
 
 
-class ProjectEpisodeHit(ProjectHit):
-    conversation_id: str
+class ProjectHistoryStatement(ProjectStatement):
+    reason: str | None
+
+
+class ProjectDecisionHit(ProjectEntryHit):
+    history: list[ProjectHistoryStatement] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    conflicts: list[ProjectStatement] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+
+class ProjectExperienceHit(ProjectEntryHit):
+    task_intent: str
+    exp_status: Literal["verified", "candidate", "failed_attempt"]
+    confidence: float
+    lifecycle: Literal["active", "stale"]
+
+
+class ProjectEpisodeHit(ProjectRankedHit):
+    id: str
     topic_id: str | None
-    content: str
+    space_id: str
+    create_time: str
+
+
+class ProjectMessageHit(ProjectRankedHit):
+    episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    conversation_id: str
+    message_id: str
+
+
+class ProjectMem(BaseModel):
+    topics: list[ProjectTopicHit]
+    decisions: list[ProjectDecisionHit]
+    experiences: list[ProjectExperienceHit]
+    timelines: list[ProjectEntryHit]
+    episodes: list[ProjectEpisodeHit]
+    messages: list[ProjectMessageHit]
+
+
+class SearchMemoryBucket(BaseModel):
+    cube_id: str
+    memories: list[dict[str, Any]]
+    total_nodes: int | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
 
 class ProjectSearchData(BaseModel):
-    """Project hits in final rank order, with partial-retrieval status."""
+    text_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    pref_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    tool_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    skill_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    profile_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    event_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    project_mem: ProjectMem | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
-    project_item_list: list[ProjectTopicHit | ProjectMessageHit | ProjectEpisodeHit]
-    degraded: list[str]
-    truncated: bool
+
+class ProjectSearchResponse(BaseModel):
+    code: Literal[200]
+    message: str
+    data: ProjectSearchData
 
 
-class SearchMemoryData(BaseModel):
+class SearchMemoryData(ProjectSearchData):
     """Data model for search memory response based on actual API."""
-
-    project_item_list: list[MemoryDetail] = Field(default_factory=list)
-    degraded: list[str] = Field(default_factory=list)
-    truncated: bool = False
 
     memory_detail_list: list[MemoryDetail] = Field(
         default_factory=list, alias="memory_detail_list", description="List of memory details"

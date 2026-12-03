@@ -1,0 +1,109 @@
+"""The Worker of one Add stage: a thread pool whose threads claim and run jobs."""
+
+from __future__ import annotations
+
+import random
+import threading
+
+from typing import TYPE_CHECKING
+
+from memos.context.context import ContextThreadPoolExecutor
+from memos.log import get_logger
+from memos.project_dbs.exceptions import LeaseLostError
+
+
+if TYPE_CHECKING:
+    from datetime import timedelta
+
+    from memos.project_dbs.base import BaseProjectDB
+    from memos.project_dbs.item import AddJob
+
+    from .base_step import BaseStep
+
+
+logger = get_logger(__name__)
+
+# Waiting when there is nothing to claim: about 1s (±20%, so threads do not poll in step).
+IDLE_SECONDS = 1.0
+
+
+class Worker:
+    """Runs one stage with `threads` threads, each claiming jobs until stop()."""
+
+    def __init__(self, db: BaseProjectDB, step: BaseStep, threads: int, lease: timedelta):
+        if threads < 1:
+            raise ValueError(f"A worker needs at least one thread, got {threads}")
+        self.db = db
+        self.step = step
+        self.threads = threads
+        self.lease = lease
+        self._stopping = threading.Event()
+        self._executor: ContextThreadPoolExecutor | None = None
+        # The executor joins its threads when the interpreter exits, before atexit handlers
+        # run; signal the loops first so a process that never calls stop() can still exit.
+        threading._register_atexit(self._stopping.set)
+
+    def start(self) -> None:
+        if self._executor is not None:
+            return
+        self._stopping.clear()
+        self._executor = ContextThreadPoolExecutor(
+            max_workers=self.threads, thread_name_prefix=f"project-add-s{int(self.step.stage)}"
+        )
+        for _ in range(self.threads):
+            self._executor.submit(self._loop)
+        logger.info("Project Add worker of stage %s started", int(self.step.stage))
+
+    def stop(self) -> None:
+        """Stop claiming and wait until each thread has finished its current job."""
+        if self._executor is None:
+            return
+        self._stopping.set()
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._executor = None
+        logger.info("Project Add worker of stage %s stopped", int(self.step.stage))
+
+    def _loop(self) -> None:
+        stage = int(self.step.stage)
+        try:
+            while not self._stopping.is_set():
+                try:
+                    job = self.db.claim_job(self.step.stage, self.lease)
+                except Exception as e:
+                    logger.warning("Project Add claim of stage %s failed (%s)", stage,
+                                   type(e).__name__)  # fmt: skip
+                    job = None
+                if job is None:
+                    self._stopping.wait(IDLE_SECONDS * random.uniform(0.8, 1.2))
+                    continue
+                self.run_job(job)
+        except BaseException as e:
+            # Nobody reads the future: say why this thread stopped claiming.
+            logger.error("Project Add thread of stage %s exited (%s)", stage, type(e).__name__)
+            raise
+
+    def run_job(self, job: AddJob) -> None:
+        """Run one claimed job: run, then advance and save in one transaction."""
+        try:
+            result = self.step.run(job)
+            with self.db.transaction(snapshot=False) as tx:
+                # Advance first: the lease is checked before any business write.
+                self.db.advance_job(tx, job, result.target)
+                self.step.save(tx, job, result)
+        except LeaseLostError:
+            logger.info("Project Add job %s was taken over; result dropped", job.episode_id)
+        except Exception as e:
+            # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
+            logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
+                           int(job.stage), type(e).__name__)  # fmt: skip
+            self._fail(job, e)
+
+    def _fail(self, job: AddJob, error: Exception) -> None:
+        try:
+            self.db.fail_job(job, {"type": type(error).__name__, "message": str(error)[:2000]})
+        except LeaseLostError:
+            logger.info("Project Add job %s was taken over; failure dropped", job.episode_id)
+        except Exception as e:
+            # Not recorded: the lease expires and the job is claimed again.
+            logger.warning("Project Add job %s: recording the failure failed (%s)",
+                           job.episode_id, type(e).__name__)  # fmt: skip

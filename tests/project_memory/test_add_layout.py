@@ -18,9 +18,9 @@ from memos.project_memory.add_layout import (
     topic_create,
     topic_update,
 )
-from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.decision import OP_JOIN, Plan, apply
 from memos.project_memory.types import Decision, DecisionDraft
+from tests.project_memory.helpers import add_store_on
 
 
 AT = datetime(2026, 11, 19, 1, tzinfo=timezone.utc)
@@ -31,8 +31,8 @@ TOPIC = {
     "topic_name": "Exports",
     "topic_summary": "Export daily",
     "topic_description": "",
-    "create_time": "2026-11-18T01:00:00+00:00",
-    "update_time": "2026-11-19T05:00:00+00:00",
+    "first_chat_time": "2026-11-18T01:00:00+00:00",
+    "last_chat_time": "2026-11-19T05:00:00+00:00",
     "sources": [{"conversation_id": "c", "user_id": ["alice"], "agent_id": ["codex", "other"]}],
     "anchors": [{"path": "src/export.py", "kind": "file"}],
     "decisions": [
@@ -101,7 +101,7 @@ def store():
         pytest.skip("PG_TEST_DSN is required for the shared schema layout")
     from psycopg2 import sql
 
-    db = PostgresAddStore(
+    db = add_store_on(
         {"dsn": dsn, "schema_name": f"test_layout_{uuid.uuid4().hex}", "embedding_dimension": 3},
     )
     with db.transaction() as cursor:
@@ -116,7 +116,7 @@ def store():
     finally:
         with db.transaction() as cursor:
             cursor.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
-        db.close()
+        db.pool.closeall()
 
 
 def _write(store, *, creates=(), updates=()):
@@ -135,7 +135,7 @@ def test_entries_round_trip_with_storage_ids_and_chat_time_order(store):
     assert created.topic_id.startswith("topic_") and len(created.topic_id) == 38
     (topic,) = store.read_topics("space")
     assert topic["id"] == created.topic_id
-    assert topic["create_time"].isoformat() == TOPIC["create_time"]
+    assert topic["first_chat_time"].isoformat() == TOPIC["first_chat_time"]
     assert topic["sources"] == [{"conversation_id": "c", "user_id": ["alice"], "agent_id": "codex"}]
     assert "path:src/export.py" in topic["anchor_keys"]
     (decision,) = topic["decisions"]
@@ -167,7 +167,7 @@ def test_update_writes_only_changed_entries_and_deletes_removed_ones(store):
     first["content"] = "First, revised"
     proposed["timeline"] = [first]
     proposed["timeline"].append({"id": "new", "content": "Third", "time": "2026-11-19T06:00:00"})
-    proposed["update_time"] = "2026-11-19T06:00:00+00:00"
+    proposed["last_chat_time"] = "2026-11-19T06:00:00+00:00"
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT id, version FROM project_entries")
         before = {row["id"]: row["version"] for row in cursor.fetchall()}
@@ -185,7 +185,7 @@ def test_update_writes_only_changed_entries_and_deletes_removed_ones(store):
     (topic,) = store.read_topics("space")
     assert topic["version"] == 2
     assert [row["content"] for row in topic["timeline"]] == ["First, revised", "Third"]
-    assert topic["update_time"].isoformat() == "2026-11-19T06:00:00+00:00"
+    assert topic["last_chat_time"].isoformat() == "2026-11-19T06:00:00+00:00"
 
 
 def test_conflict_ids_survive_the_decision_rules(store):
