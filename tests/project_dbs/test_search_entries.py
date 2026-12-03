@@ -135,8 +135,7 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
         None,
         [world["space"].id],
         Q,
-        topic_ids=world["topics"],
-        domains=["dev"],
+        topic_ids=[world["a"], world["b"], world["retired"], world["old"]],
         filters=RECENT,
         per_topic=2,
     )
@@ -160,7 +159,7 @@ def test_embedding_scope_filters(pg_db, world):
         for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics)
     }
     assert found == {world["a"], world["b"], world["ops"], world["old"]}  # retired skipped
-    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics, domains=["ops"])
+    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[world["ops"]])
     assert [h.entry.content for h in ops] == ["rollback ops"]
     assert pg_db.search_entries_by_embedding(None, [], Q, topic_ids=topics) == []
     assert pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[]) == []

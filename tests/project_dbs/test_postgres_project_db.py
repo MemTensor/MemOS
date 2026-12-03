@@ -64,11 +64,10 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
     vector_only = create(space.id, "migration", other_vector)
     text_only = create(space.id, "rollback notes", None)
     create(space.id, "rollback older", vector)
-    create(space.id, "rollback operations", vector, domain="ops")
     create(other_space.id, "rollback unscoped", vector)
 
     filters = [TopicFilter(update_time=TimeRange(gte=now - timedelta(hours=1)))]
-    kwargs = {"domains": ["dev"], "filters": filters}
+    kwargs = {"filters": filters}
     hits = pg_db.search_topics_by_embedding(None, [space.id], vector, **kwargs)
     assert [hit.topic.id for hit in hits] == [both, vector_only]
     assert [hit.score for hit in hits] == pytest.approx([1.0, 0.0])
@@ -101,7 +100,6 @@ def test_init_creates_tables_and_is_idempotent(pg_db):
         )
         assert [r[0] for r in cur.fetchall()] == [
             "add_jobs",
-            "domains",
             "episodes",
             "message_chunks",
             "messages",
@@ -121,7 +119,7 @@ def test_delete_space_removes_topics_and_entries(pg_db):
     _episode(pg_db, space.id, topic_id)
     pg_db.delete_space(space.id)
     with pg_db._tx() as cur:
-        for table in ("spaces", "domains", "topics", "project_entries", "episodes"):
+        for table in ("spaces", "topics", "project_entries", "episodes"):
             column = "id" if table == "spaces" else "space_id"
             cur.execute(
                 f"SELECT count(*) FROM project_memory.{table} WHERE {column} = %s", (space.id,)
@@ -148,7 +146,7 @@ def test_factory_builds_postgres_backend(pg_db):
     store = ProjectDBFactory.from_config(factory)
     try:
         assert isinstance(store, PostgresProjectDB)
-        assert store.list_domains("missing") == []
+        assert store.get_space("missing") is None
     finally:
         store.close()
 
@@ -194,53 +192,10 @@ def test_lost_connection_fails_once_then_recovers(pg_db):
         with pg_db._tx() as cur:
             cur.execute("SELECT pg_terminate_backend(%s)", (pid,))
         with pytest.raises(psycopg2.Error):
-            store.list_domains("missing")  # the pooled connection is dead
-        assert store.list_domains("missing") == []  # the pool opened a new one
+            store.get_space("missing")  # the pooled connection is dead
+        assert store.get_space("missing") is None  # the pool opened a new one
     finally:
         store.close()
-
-
-def test_domain_cap_holds_under_concurrent_batches(pg_db):
-    import threading
-
-    from memos.project_dbs.exceptions import DomainLimitExceededError
-    from memos.project_dbs.item import Domain
-
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain=f"d{i}") for i in range(15)])
-    results = []
-
-    def register(i):
-        try:
-            pg_db.create_domains(space.id, [Domain(domain=f"t{i}_{j}") for j in range(3)])
-            results.append("ok")
-        except DomainLimitExceededError:
-            results.append("limit")
-
-    threads = [threading.Thread(target=register, args=(i,)) for i in range(6)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert sorted(results) == ["limit"] * 5 + ["ok"]
-    assert len(pg_db.list_domains(space.id)) == 18
-    pg_db.delete_space(space.id)
-
-
-def test_domain_writers_do_not_block_topic_inserts(pg_db):
-    import threading
-
-    from memos.project_dbs.item import Domain
-    from tests.project_dbs.conftest import add_topic
-
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
-    with pg_db._tx() as cur:
-        pg_db._lock_space(cur, space.id)  # what create_domains holds; apply_changes must not wait
-        inserted = threading.Event()
-        t = threading.Thread(target=lambda: (add_topic(pg_db, space.id, "开发"), inserted.set()))
-        t.start()
-        assert inserted.wait(5), "topic insert blocked by the domain-writer lock"
-    t.join()
-    pg_db.delete_space(space.id)
 
 
 def test_delete_space_waits_for_in_flight_topic_insert(pg_db):
@@ -250,14 +205,13 @@ def test_delete_space_waits_for_in_flight_topic_insert(pg_db):
     from memos.project_dbs.item import Domain
 
     space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
-    (domain,) = pg_db.list_domains(space.id)
     done = threading.Event()
     with pg_db._tx() as cur:  # an organizer transaction that has inserted a topic
         cur.execute(
-            """INSERT INTO project_memory.topics (id, space_id, domain_id, topic_name,
+            """INSERT INTO project_memory.topics (id, space_id, topic_name,
                    topic_summary, topic_description, first_chat_time, last_chat_time)
-               VALUES (%s, %s, %s, 'n', 's', 'd', now(), now())""",
-            (str(uuid.uuid4()), space.id, domain.id),
+               VALUES (%s, %s, 'n', 's', 'd', now(), now())""",
+            (str(uuid.uuid4()), space.id),
         )
         t = threading.Thread(target=lambda: (pg_db.delete_space(space.id), done.set()))
         t.start()
@@ -274,7 +228,7 @@ def test_init_tolerates_existing_text_search_config(pg_db):
         cur.execute(
             "DROP TABLE project_memory.add_jobs, project_memory.turns, project_memory.episodes, "
             "project_memory.messages, project_memory.project_entries, project_memory.topics, "
-            "project_memory.domains, project_memory.spaces"
+            "project_memory.spaces"
         )
     pg_db._init_schema()
     with pg_db._tx() as cur:
@@ -759,7 +713,7 @@ def test_clear_space_deletes_topics_and_episodes_and_resets_formation(pg_db):
     sql = "SELECT count(*) FROM project_memory.episodes WHERE id = ANY(%s)"
     assert _row(pg_db, sql, ([filed, unfiled],)) == (0,)
     assert _row(pg_db, sql, ([kept],)) == (1,)  # other spaces are untouched
-    assert pg_db.list_topics(space.id).total == 0 and pg_db.list_domains(space.id)
+    assert pg_db.list_topics(space.id).total == 0 and pg_db.get_space(space.id) is not None
     assert _row(
         pg_db,
         """SELECT clear_time IS NOT NULL, last_formation_time, formation_version
@@ -808,7 +762,7 @@ def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
         assert [t.id for t in store.list_topics(space.id).items] == [topic_id]
         (decision,) = store.list_entries(topic_id, "decision").items
         assert store.get_entry(decision.id).content == "rollback first"
-        assert store.assert_spaces([space.id], ["dev"])[0].id == space.id
+        assert store.assert_spaces([space.id])[0].id == space.id
         assert store.search_topics_by_fulltext(None, [space.id], "rollback")[0].topic.id == topic_id
         assert store.search_entries_by_fulltext(None, [space.id], "rollback", topic_ids=[topic_id])[
             0
