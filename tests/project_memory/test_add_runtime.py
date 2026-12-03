@@ -29,9 +29,6 @@ def store():
     )
     with db.transaction() as cur:
         cur.execute("INSERT INTO spaces (id, space_name, project_id) VALUES ('test','T','project')")
-        cur.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('product','test','product')"
-        )
     yield db
     with db.transaction() as cur:
         from psycopg2 import sql
@@ -294,12 +291,10 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
 
 
-def test_formation_reuses_a_committed_topic_and_revises_the_decision(store, project_db):
-    """A staged Episode a later carrier's Formation joins to a committed Topic: its later
-    statement revises the Topic's decision, the old one goes to history (S3 attaches, S4
-    merges); there are no conflict items."""
+def test_formation_reuses_topic_and_preserves_conflicting_decision(store, project_db):
+    """Formation attaches a staged disagreement and writes both users' positions."""
     original = "We set the connection pool size to 8."
-    conflict = "I recommend the connection pool size be 16."
+    conflict = "I confirm the connection pool size should be 16."
     hub = Mock()
 
     def write(scope, _prompt, inputs):
@@ -322,10 +317,12 @@ def test_formation_reuses_a_committed_topic_and_revises_the_decision(store, proj
                       "affects_existing_decisions": False}
             )  # fmt: skip
             return {"clusters": [{"episode_ids": [eid], **assignment} for eid in pool]}
+        if scope == "topic.metadata":
+            return {"topic_summary": "Connection pool sizing", "topic_description": ""}
         if scope == "dec.update":
             (target,) = inputs["decisions"]
             return {"results": [{"n": 1, "decision_id": target["id"], "same_as": None,
-                                 "action": "rewrite"}]}  # fmt: skip
+                                 "action": "conflict"}]}  # fmt: skip
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -356,9 +353,13 @@ def test_formation_reuses_a_committed_topic_and_revises_the_decision(store, proj
     assert entry_version(topic_after) == entry_version(topic_before)
     (decision,) = topic_after["decisions"]
     assert decision["id"] == topic_before["decisions"][0]["id"]
-    assert (decision["content"], decision["user_ids"]) == (conflict, ["member"])
-    assert [h["content"] for h in decision["history"]] == [original]
-    assert decision["conflicts"] == []
+    assert (decision["content"], decision["user_ids"]) == (original, ["owner"])
+    assert decision["source"]["message_id"] == "owner"
+    assert decision["history"] == []
+    (dissent,) = decision["conflicts"]
+    assert (dissent["content"], dissent["user_ids"]) == (conflict, ["member"])
+    assert dissent["source"]["message_id"] == "member"
+    assert dissent["source"]["quote"] == conflict
     moved = store.load_episode(old["id"])
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]
