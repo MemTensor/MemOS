@@ -50,3 +50,17 @@ test('engineering protocol keeps POST, zero success code, Token and canonical fi
   f.respond({ status: 'completed' }); await f.client.call('get/status', { task_id: 'task' }); assert.equal(f.calls[1]!.method, 'POST');
   f.respond({ space_id: 'space' }, 200); await assert.rejects(f.client.call('create/space', { space_name: 'wrong envelope' }), /200/);
 });
+
+test('algorithm project queries retain size, translate time filters and accept grouped hits', async t => {
+  const f = await setup(t);
+  const filter = { and: [{ create_time: { gte: '2026-11-30' } }, { update_time: { lt: '2026-12-01' } }] };
+  f.respond({ total: 0, entry_detail_list: [] });
+  await f.client.call('get/memory', { topic_id: 't', type: 'experience', size: 10, filter });
+  assert.deepEqual(f.calls[0]!.body, { topic_id: 't', type: 'experience', size: 10,
+    filter: { and: [{ created_at: { gte: '2026-11-30' } }, { updated_at: { lt: '2026-12-01' } }] } });
+  const project_mem = { topics: [], decisions: [], experiences: [], timelines: [], episodes: [],
+    messages: [{ conversation_id: 'c1', message_id: 'm1', content: 'confirmed', relativity: 0.9 }] };
+  f.respond({ project_mem });
+  assert.deepEqual(await f.client.call('search/memory', { user_id: 'u', query: 'q', space_ids: ['s'],
+    include_memory_view: ['project'] }), { project_mem });
+});
