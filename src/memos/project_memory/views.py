@@ -5,6 +5,8 @@ import os
 from datetime import datetime, time, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
 
+from memos.project_dbs.item import TimeRange, TopicFilter
+
 
 ENTRY_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
 
@@ -30,30 +32,34 @@ def timestamp(value: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=default_timezone())
 
 
-def parse_topic_filters(filters: dict) -> tuple[str | None, list[tuple[str, str, datetime]]]:
-    if set(filters) - {"related_id", "create_time", "update_time"}:
-        raise ValueError("Unsupported project topic filter")
-    related = filters.get("related_id")
-    if "related_id" in filters:
-        if isinstance(related, dict) and set(related) == {"contains"}:
-            related = related["contains"]
-        if not isinstance(related, str) or not related.strip():
-            raise ValueError("related_id must be a member or agent ID")
-    time_bounds = []
-    for field in ("create_time", "update_time"):
-        if field in filters:
-            bounds = filters[field]
-            if (
-                not isinstance(bounds, dict)
-                or not bounds
-                or set(bounds) - {"gte", "gt", "lte", "lt", "eq"}
-            ):
-                raise ValueError("Invalid topic time filter")
-            for op, value in bounds.items():
-                if not isinstance(value, str):
-                    raise ValueError("Expected an ISO date or timestamp")
-                time_bounds.append((field, op, timestamp(value)))
-    return related, time_bounds
+def parse_time_filter(condition: dict) -> TopicFilter:
+    """Translate a MemOS filter expression, preserving its AND/OR grouping."""
+    if not isinstance(condition, dict) or not condition:
+        raise ValueError("Expected a non-empty project filter condition")
+    for operator, field in (("and", "all_of"), ("or", "any_of")):
+        if operator in condition:
+            children = condition[operator]
+            if len(condition) != 1 or not isinstance(children, list) or not children:
+                raise ValueError(f"Expected a non-empty list of conditions under '{operator}'")
+            return TopicFilter(**{field: [parse_time_filter(child) for child in children]})
+
+    fields = {"create_at": "create_time", "update_at": "update_time"}
+    ranges = {}
+    for key, bounds in condition.items():
+        if key not in fields:
+            raise ValueError("Project filters support only create_at and update_at")
+        if isinstance(bounds, str):
+            bounds = {"eq": bounds}
+        if (
+            not isinstance(bounds, dict)
+            or not bounds
+            or bounds.keys() - TimeRange.model_fields.keys()
+        ):
+            raise ValueError("Invalid project time filter comparison")
+        if not all(isinstance(value, str) for value in bounds.values()):
+            raise ValueError("Expected an ISO date or timestamp")
+        ranges[fields[key]] = TimeRange(**{op: timestamp(value) for op, value in bounds.items()})
+    return TopicFilter(**ranges)
 
 
 def time_key(row: dict) -> tuple:
@@ -101,7 +107,6 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
     common = ("id", "content", "time", "user_ids")
     data = {k: payload[k] for k in common if k in payload}
     if kind == "decision":
-        data["user_labels"] = payload.get("user_labels", {})
         if full:
             data["source"] = decision_source(payload.get("source") or {})
         for key in ("history", "conflicts"):
