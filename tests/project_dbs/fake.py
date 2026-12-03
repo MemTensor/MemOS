@@ -287,8 +287,8 @@ class FakeProjectDB(BaseProjectDB):
             "lt": lambda a, b: a < b,
             "lte": lambda a, b: a <= b,
         }
-        for group in filters:
-            ok = True
+
+        def matches(group):
             for column in ("create_time", "update_time"):
                 time_range = getattr(group, column)
                 if time_range is None:
@@ -296,10 +296,12 @@ class FakeProjectDB(BaseProjectDB):
                 for op, check in ops.items():
                     value = getattr(time_range, op)
                     if value is not None and not check(values[column], value):
-                        ok = False
-            if ok:
-                return True
-        return False
+                        return False
+            return all(matches(child) for child in group.all_of or []) and (
+                group.any_of is None or any(matches(child) for child in group.any_of)
+            )
+
+        return any(matches(group) for group in filters)
 
     # ---------- reads ----------
     def list_topics(self, space_id, filters=None, page=1, size=10, preview_size=5):
