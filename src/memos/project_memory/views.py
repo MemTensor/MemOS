@@ -30,7 +30,13 @@ def timestamp(value: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=default_timezone())
 
 
+# The filter boundary uses the names the personal-memory nodes store; storage and
+# TopicFilter use create_time / update_time.
+_TIME_ALIASES = {"created_at": "create_time", "updated_at": "update_time"}
+
+
 def parse_topic_filters(filters: dict) -> tuple[str | None, list[tuple[str, str, datetime]]]:
+    filters = {_TIME_ALIASES.get(key, key): value for key, value in filters.items()}
     if set(filters) - {"related_id", "create_time", "update_time"}:
         raise ValueError("Unsupported project topic filter")
     related = filters.get("related_id")

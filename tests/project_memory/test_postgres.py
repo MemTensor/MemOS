@@ -181,6 +181,25 @@ def test_space_date_filter_accepts_the_docker_timezone(client, monkeypatch):
     assert response.json()["data"]["total"] == 1
 
 
+def test_space_filter_accepts_the_boundary_names(client):
+    # created_at maps to first_chat_time (2020-01-01T01:00Z in the fixture).
+    window = client.post(
+        "/product/get_memory",
+        json={
+            "space_id": "A",
+            "filter": {"created_at": {"gte": "2020-01-01", "lt": "2020-01-02"}},
+        },
+    )
+    assert window.json()["data"]["total"] == 1
+    # A bare value is not an operator object.
+    rejected = client.post(
+        "/product/get_memory",
+        json={"space_id": "A", "filter": {"created_at": "2020-01-01T01:00:00Z"}},
+    )
+    assert rejected.status_code == 400
+    assert rejected.json()["reason"] == "INVALID_FILTER"
+
+
 @pytest.mark.parametrize(
     "params",
     [
@@ -296,6 +315,107 @@ def test_project_search_contract(client, service):
         rejected = search(client, **{field: "obsolete"})
         assert rejected.status_code == rejected.json()["code"] == 422
         assert field in rejected.json()["message"]
+
+
+def test_search_global_time_filter_applies_to_project_memory(client):
+    """A global and/or condition filters project recall by the topic conversation times."""
+    filtered = search(
+        client,
+        relativity=0,
+        filter={"and": [{"created_at": {"gte": "2021-01-01T00:00:00+00:00"}}]},
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["data"]["project_mem"]["topics"] == []
+
+    kept = search(
+        client,
+        relativity=0,
+        filter={"and": [{"updated_at": {"lt": "2020-01-03T00:00:00+00:00"}}]},
+    )
+    assert [topic["id"] for topic in kept.json()["data"]["project_mem"]["topics"]] == ["topic_db"]
+
+
+def test_search_project_group_filters_project_memory_and_ignores_personal_groups(client):
+    filtered = search(
+        client,
+        relativity=0,
+        filter={
+            "cube_ua": {"and": [{"agent_id": "agent_a"}]},
+            "project": {"and": [{"updated_at": {"gte": "2021-01-01T00:00:00+00:00"}}]},
+        },
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["data"]["project_mem"]["topics"] == []
+
+    # A per-source filter without the project group applies no project condition.
+    kept = search(client, relativity=0, filter={"cube_ua": {"and": [{"agent_id": "agent_a"}]}})
+    assert [topic["id"] for topic in kept.json()["data"]["project_mem"]["topics"]] == ["topic_db"]
+
+
+def test_search_time_fields_map_to_the_topic_conversation_times(client):
+    """created_at reads the first chat time and updated_at the last one."""
+    # The fixture topic's first chat is 2020-01-01T01:00Z and its last chat 2020-01-02T01:00Z;
+    # each bound separates the two columns, so a swapped mapping would keep the topic.
+    early = search(
+        client,
+        relativity=0,
+        filter={"and": [{"created_at": {"gte": "2020-01-02T00:00:00+00:00"}}]},
+    )
+    assert early.json()["data"]["project_mem"]["topics"] == []
+    late = search(
+        client,
+        relativity=0,
+        filter={"and": [{"updated_at": {"lt": "2020-01-02T00:00:00+00:00"}}]},
+    )
+    assert late.json()["data"]["project_mem"]["topics"] == []
+
+
+def test_search_or_conditions_are_ored_in_storage(client):
+    response = search(
+        client,
+        relativity=0,
+        filter={
+            "or": [
+                {"created_at": {"gte": "2021-01-01T00:00:00+00:00"}},
+                {"updated_at": {"lte": "2021-01-01T00:00:00+00:00"}},
+            ]
+        },
+    )
+    assert [topic["id"] for topic in response.json()["data"]["project_mem"]["topics"]] == [
+        "topic_db"
+    ]
+
+
+def test_invalid_project_filter_is_not_checked_without_the_project_view(client):
+    from memos.api.routers import server_router
+
+    personal = SearchResponse(message="ok", data={})
+    with patch.object(
+        server_router.search_handler, "handle_search_memories", return_value=personal
+    ):
+        response = search(
+            client, views=["detail_factual"], filter={"and": [{"agent_id": "agent_a"}]}
+        )
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"and": [{"agent_id": "agent_a"}]},
+        {"and": [{"created_at": "2020-01-01"}]},
+        {
+            "and": [
+                {"created_at": {"gte": "2020-01-01"}},
+                {"or": [{"updated_at": {"lt": "2020-01-02"}}]},
+            ]
+        },
+    ],
+)
+def test_search_project_filter_rejects_unsupported_conditions(client, condition):
+    response = search(client, filter=condition)
+    assert response.status_code == 400
+    assert response.json()["reason"] == "INVALID_FILTER"
 
 
 def test_final_detail_envelopes_and_space_pagination(client, service):

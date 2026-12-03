@@ -104,12 +104,16 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
     query = params["vector"] if semantic else params["query"]
     if kind == "topic":
         search = db.search_topics_by_embedding if semantic else db.search_topics_by_fulltext
-        hits = search(cur, spaces, query, domains, top_k=params["k"], conversation_id=session)
+        hits = search(
+            cur, spaces, query, domains, filters=params["filters"], top_k=params["k"],
+            conversation_id=session,
+        )  # fmt: skip
         return [_topic_row(hit, semantic) for hit in hits]
     if kind == "entry":
         search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
         hits = search(
-            cur, spaces, query, domains=domains, top_k=params["entry_candidates"], per_topic=6,
+            cur, spaces, query, domains=domains, filters=params["filters"],
+            top_k=params["entry_candidates"], per_topic=6,
             entry_types=params["entry_types"], conversation_id=session,
         )  # fmt: skip
         return [_entry_row(hit, semantic) for hit in hits]
@@ -306,6 +310,7 @@ class RetrievalStore:
         session: str | None,
         limit: int,
         threshold: float = 0.45,
+        filters: list[TopicFilter] | None = None,
     ) -> tuple[list[Hit], bool]:
         params = {
             "spaces": list(scope.spaces or ()),
@@ -315,6 +320,7 @@ class RetrievalStore:
             "query": query,
             "session": session,
             "vector": vector.values if vector else None,
+            "filters": filters,
         }
         with self.db.transaction(budget(240)) as cur:
             return self._topics(cur, params, session, threshold)

@@ -15,6 +15,7 @@ from memos.project_memory.views import budget
 
 
 if TYPE_CHECKING:
+    from memos.project_dbs.item import TopicFilter
     from memos.project_memory.store import RetrievalStore
 
 
@@ -108,6 +109,7 @@ class ProjectRetrieval:
         personal: Callable | None = None,
         *,
         threshold: float = 0.45,
+        filters: "list[TopicFilter] | None" = None,
     ) -> dict:
         deadline = asyncio.get_running_loop().time() + budget(0.46)
         # Scope errors fail the entire request, including mixed searches.
@@ -138,6 +140,7 @@ class ProjectRetrieval:
                 session,
                 limit,
                 threshold,
+                filters,
             )
             lanes["project"] = hits
             project_ready.set_result(hits)
