@@ -52,10 +52,10 @@ def _accept(store, *parts, task="t1", text="Look at this chart", session=None):
 def _attachments(store, message_id="t1-m"):
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
-            "SELECT attachments, content_sha256 FROM messages WHERE message_id = %s", (message_id,)
+            "SELECT attachments, content FROM messages WHERE message_id = %s", (message_id,)
         )
         row = cursor.fetchone()
-    return row["attachments"], row["content_sha256"]
+    return row["attachments"], row["content"]
 
 
 def _parser(store, image=None, file=None, **kwargs):
@@ -74,12 +74,12 @@ def _parser(store, image=None, file=None, **kwargs):
 
 def test_pending_attachments_are_parsed_and_written_back(add_store):
     accepted = _accept(add_store, IMAGE, FILE)
-    before, sha = _attachments(add_store)
+    before, content = _attachments(add_store)
     parsed = []
     parser, calls = _parser(add_store, on_parsed=lambda *key: parsed.append(key))
     assert parser.parse_messages("project", "task:t1", ["t1-m"]) == 2
-    after, sha_after = _attachments(add_store)
-    assert sha_after == sha  # parse results never change the source fingerprint
+    after, content_after = _attachments(add_store)
+    assert content_after == content
     image, file = after
     assert (image["status"], image["text"], image["attempt"], image["error"]) == (
         "done",
@@ -167,6 +167,27 @@ def test_background_submit_parses_after_acceptance(add_store):
     parser.submit("project", "task:t1", ["t1-m"])
     parser.close(wait=True)
     assert _attachments(add_store)[0][0]["status"] == "done"
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_attachment_retries_reach_terminal_state_without_another_submission(add_store, background):
+    accepted = _accept(add_store, IMAGE, session="open" if background else None)
+
+    def broken(url, context):
+        raise AttachmentParseError("vision model unavailable")
+
+    parser, calls = _parser(add_store, image=broken)
+    if background:
+        assert not accepted.closed_episode_ids
+        parser.submit("project", "open", ["t1-m"])
+        parser.close(wait=True)
+    else:
+        (episode_id,) = accepted.closed_episode_ids
+        assert parser.ensure_episode(episode_id) == 0
+
+    (item,), _ = _attachments(add_store)
+    assert len(calls) == MAX_ATTEMPTS
+    assert (item["status"], item["attempt"]) == ("failed", MAX_ATTEMPTS)
 
 
 class _VisionLLM:

@@ -16,8 +16,7 @@ Each attempt is claimed and written back conditionally on the array element: a c
 pending element whose last attempt failed or went stale to the next attempt; the result is
 written only while the element is still pending at that attempt, so a parser that lost its
 claim cannot overwrite a newer one. A failure leaves the element pending with its error until
-the third attempt, which marks it failed. Parse results never touch `content` or
-`content_sha256`.
+the third attempt, which marks it failed. Parse results leave the original message text intact.
 """
 
 from __future__ import annotations
@@ -174,7 +173,7 @@ class AttachmentParser:
 
     def _parse_quietly(self, project_id: str, conversation_key: str, ids: list[str]) -> None:
         try:
-            self.parse_messages(project_id, conversation_key, ids)
+            self.parse_messages(project_id, conversation_key, ids, retry=True)
         except Exception as exc:
             logger.warning("Project attachment parsing will retry later (%s)", type(exc).__name__)
 
@@ -187,7 +186,12 @@ class AttachmentParser:
 
     # ---------- parsing ----------
     def parse_messages(
-        self, project_id: str, conversation_key: str, message_ids: Sequence[str]
+        self,
+        project_id: str,
+        conversation_key: str,
+        message_ids: Sequence[str],
+        *,
+        retry: bool = False,
     ) -> int:
         """Parse the claimable pending attachments of these messages; returns how many."""
         with self.store.transaction(readonly=True) as cursor:
@@ -199,7 +203,7 @@ class AttachmentParser:
                 (project_id, conversation_key, list(message_ids)),
             )
             rows = cursor.fetchall()
-        return sum(self._parse_row(row)[0] for row in rows)
+        return sum(self._parse_row(row, retry=retry)[0] for row in rows)
 
     def ensure_episode(self, episode_id: str) -> int:
         """Parse what an Episode's messages still wait for; wait for attempts in flight
@@ -222,14 +226,14 @@ class AttachmentParser:
                 rows = cursor.fetchall()
             in_flight = 0
             for row in rows:
-                done, busy = self._parse_row(row)
+                done, busy = self._parse_row(row, retry=True)
                 parsed += done
                 in_flight += busy
             if not in_flight or time.monotonic() >= deadline:
                 return parsed
             time.sleep(_WAIT_STEP)
 
-    def _parse_row(self, row: dict[str, Any]) -> tuple[int, int]:
+    def _parse_row(self, row: dict[str, Any], *, retry: bool) -> tuple[int, int]:
         """(parsed, still in flight elsewhere) for one message's pending attachments."""
         key = (row["project_id"], row["conversation_key"], row["message_id"])
         context = (row["content"] or "")[:CONTEXT_CHARS]
@@ -238,16 +242,22 @@ class AttachmentParser:
             if item.get("status") != "pending":
                 continue
             attempt = int(item.get("attempt") or 0)
-            claimed = self.claim(*key, position, attempt=attempt)
-            if claimed is None:
+            while (claimed := self.claim(*key, position, attempt=attempt)) is not None:
+                if claimed > MAX_ATTEMPTS:  # the last parser died before writing its result
+                    self.finish(
+                        *key,
+                        position,
+                        attempt=claimed,
+                        fields={"status": "failed", "error": "parse attempts exhausted"},
+                    )
+                    break
+                result = self._attempt(key, position, claimed, item, context)
+                if result is not None or not retry:
+                    parsed += int(bool(result))
+                    break
+                attempt = claimed
+            else:
                 busy += 1
-                continue
-            if claimed > MAX_ATTEMPTS:  # the last attempt died before writing its result
-                self.finish(*key, position, attempt=claimed,
-                            fields={"status": "failed", "error": "parse attempts exhausted"})  # fmt: skip
-                continue
-            if self._attempt(key, position, claimed, item, context):
-                parsed += 1
         if parsed and self.on_parsed is not None:
             try:
                 self.on_parsed(*key)
@@ -257,7 +267,8 @@ class AttachmentParser:
 
     def _attempt(
         self, key: tuple[str, str, str], position: int, attempt: int, item: dict, context: str
-    ) -> bool:
+    ) -> bool | None:
+        """Return None when this attempt wrote a retryable failure."""
         try:
             if item.get("type") == "image":
                 if self.image is None:
@@ -273,8 +284,10 @@ class AttachmentParser:
             logger.warning(
                 "Project attachment parse attempt %s failed (%s)", attempt, type(exc).__name__
             )
-            self.finish(*key, position, attempt=attempt, fields={"status": status, "error": error})
-            return False
+            saved = self.finish(
+                *key, position, attempt=attempt, fields={"status": status, "error": error}
+            )
+            return None if saved and status == "pending" else False
         fields = {"status": "done", "text": text, "locations": locations, "error": None}
         return self.finish(*key, position, attempt=attempt, fields=fields)
 
