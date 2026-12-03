@@ -50,11 +50,10 @@ def service():
               ALTER COLUMN last_chat_time SET DEFAULT now();
           INSERT INTO spaces(id,project_id,space_name)
           VALUES ('A','tenant','A'),('B','tenant','B'),('C','other','C'),('empty','tenant','Empty');
-          INSERT INTO domains(id,space_id,domain) VALUES ('dev','A','开发'),('ops','A','运维'),('b','B','开发');
-          INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
+          INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
                              sources,conversation_ids,create_time,update_time,
                              first_chat_time,last_chat_time)
-          VALUES ('topic_db','A','dev','release','build summary','release notes',
+          VALUES ('topic_db','A','release','build summary','release notes',
             '[{"user_id":["author"],"conversation_id":"builder","internal":true}]','{builder}',now(),now(),
             now(),now());
           UPDATE topics SET first_chat_time='2020-01-01T01:00:00Z', last_chat_time='2020-01-02T01:00:00Z',
@@ -357,8 +356,8 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     ).json()["data"]
     assert filtered["total"] == 1
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,create_time,update_time)
-          SELECT 'page-'||n,'A','dev','topic','','',now(),now() FROM generate_series(1,51) n""")
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,create_time,update_time)
+          SELECT 'page-'||n,'A','topic','','',now(),now() FROM generate_series(1,51) n""")
     all_topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
     assert set(all_topics) == {"topic_detail_list", "total"}
     assert len(all_topics["topic_detail_list"]) == 10 and all_topics["total"] == 52
@@ -372,9 +371,11 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
 
 @pytest.fixture
 def published_windows(service):
-    """Use the final Add layout while exercising the independent read side."""
+    """Simulate the legacy published-window layout for compatibility reads."""
     with sql(service.store) as cur:
         cur.execute("""
+          CREATE TABLE domains (id text PRIMARY KEY, space_id text NOT NULL, domain text NOT NULL);
+          INSERT INTO domains(id,space_id,domain) VALUES ('dev','A','开发'),('ops','A','运维'),('b','B','开发');
           ALTER TABLE messages ADD COLUMN turn_id text, ADD COLUMN chunk_map jsonb DEFAULT '{}';
           DROP TABLE add_jobs;
           CREATE TABLE add_jobs (
@@ -473,7 +474,7 @@ def test_lexical_survives_unavailable_or_wrong_dimension_embedding(client, servi
     assert not data["messages"]
 
 
-def test_domain_tenant_clear_and_partial_scope(client, service):
+def test_tenant_clear_and_partial_scope(client, service):
     assert search(client, space_ids=["A", "C"]).status_code == 200
     assert search(client, space_ids=["A", "missing"]).status_code == 404
     with sql(service.store) as cur:
@@ -488,7 +489,7 @@ def test_read_and_list_contract(client):
     project = search(client).json()["data"]["project_mem"]
     (topic,) = project["topics"]
     (decision,) = project["decisions"]
-    assert (decision["id"], topic["domain"]) == ("decision-1", "开发")
+    assert (decision["id"], topic["id"]) == ("decision-1", "topic_db")
     (timeline,) = project["timelines"]
     assert set(timeline) == {
         "id",
@@ -600,9 +601,9 @@ def test_project_search_latency(client, service):
     with sql(service.store) as cur:
         # The request's SQL timeout does not apply to building the benchmark fixture.
         cur.execute("SET LOCAL statement_timeout=0")
-        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
                           create_time,update_time,embedding)
-                       SELECT 'bench-'||n, 'A','dev','bench-'||n,'bench','',now(),now(),
+                       SELECT 'bench-'||n, 'A','bench-'||n,'bench','',now(),now(),
                               ARRAY[0,1,n/10000.0]::vector
                        FROM generate_series(1,10000) n""")
         cur.execute("ANALYZE topics")
@@ -676,9 +677,9 @@ def test_mixed_request_preserves_core_result_buckets_and_personal_id_fallback(cl
 def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
     service.embed = None
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
                           conversation_ids,create_time,update_time)
-                       SELECT 't-'||n,'A','dev','repair','', '',
+                       SELECT 't-'||n,'A','repair','', '',
                               CASE WHEN n=29 THEN '{builder}'::text[] ELSE '{}'::text[] END,
                               now(), now() FROM generate_series(1,29) n""")
 
