@@ -85,7 +85,6 @@ class EpisodeAddRuntime:
         *,
         clock: Callable[[], datetime] | None = None,
         embedder: Callable[[list[str]], list[list[float]]] | None = None,
-        legacy_status: Callable[[str, str], dict | None] | None = None,
         embedding_model_id: str | None = None,
         queue_settings: QueueSettings | None = None,
         image_parser: ImageParse | None = None,
@@ -98,7 +97,6 @@ class EpisodeAddRuntime:
         self.now = clock or (lambda: datetime.now(timezone.utc))
         self.embedder = self._metered(embedder, embedding_model_id) if embedder else None
         self.metadata = MetadataWorker(store, hub, self.embedder, embedding_model_id)
-        self.legacy_status = legacy_status
         self.embedding_model_id = embedding_model_id
         self.acceptance = AddAcceptance(store, clock=self.now, db=db)
         # Source chunks and their vectors: written right after acceptance; the timer embeds
@@ -193,17 +191,7 @@ class EpisodeAddRuntime:
             logger.warning("Project attachments wait for S2 (%s)", type(exc).__name__)
 
     def status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
-        current = self.acceptance.status(task_id, user_id)
-        old = self.legacy_status(task_id, user_id) if self.legacy_status else None
-        if current is None:
-            return old
-        if old:
-            views = current["memory_views"]
-            project = views["project"]
-            historical = old["memory_views"]["project"]["memory_ids"]
-            project["memory_ids"] = sorted(set(project["memory_ids"]).union(historical))
-            views["updated"] = len(project["memory_ids"])
-        return current
+        return self.acceptance.status(task_id, user_id)
 
     # ---------- background ----------
     def start(self) -> None:

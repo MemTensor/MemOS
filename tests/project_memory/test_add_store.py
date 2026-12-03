@@ -12,7 +12,7 @@ import pytest
 from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_store import PostgresAddStore, json_value
-from tests.project_memory.helpers import add_store_on, project_db_on
+from tests.project_memory.helpers import add_store_on, project_db_on, task_status
 
 
 @pytest.fixture
@@ -134,7 +134,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
             staged="active" if moved else None,
         )
         finish(staged_id, "staged", [], staged="active", summary="Follow-up notes")
-    original_status = acceptance.status("original-task", "member")
+    original_status = task_status(add_store, project_db, "original-task")
     assert original_status["memory_views"]["project"]["memory_ids"] == prior_topics
     if moved:
         # Formation moves the prior Episode: outcome committed, its Topic set, receipt kept.
@@ -182,7 +182,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
     assert assignment["topic"]["id"] == "prior-topic"
     assert [episode["id"] for episode in assignment["episodes"]] == [staged_id]
     # The move changes the Episode's outcome, not the Task's receipt.
-    after = acceptance.status("original-task", "member")
+    after = task_status(add_store, project_db, "original-task")
     assert after["status"] == original_status["status"]
     assert after["memory_views"]["project"]["memory_ids"] == prior_topics
 

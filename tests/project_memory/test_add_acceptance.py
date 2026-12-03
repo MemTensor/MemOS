@@ -9,6 +9,7 @@ import pytest
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance, AddRequestError
 from tests.project_memory import test_add_store
+from tests.project_memory.helpers import task_status
 
 
 add_store = test_add_store.add_store
@@ -52,9 +53,12 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     first = _request("task-a", "message-a", spaces=["space-a", "space-b"])
     assert accept.accept(first).closed_episode_ids == []
     assert (
-        accept.status("task-a", "member-a")["memory_views"]["project"]["open_episode_messages"] == 1
+        task_status(add_store, project_db, "task-a")["memory_views"]["project"][
+            "open_episode_messages"
+        ]
+        == 1
     )
-    assert accept.status("task-a", "other-member") is None
+    assert task_status(add_store, project_db, "unknown-task") is None
 
     assert (
         accept.accept(_request("replay", "message-a", spaces=first.space_ids)).task_id == "task-a"
@@ -73,7 +77,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
-    assert accept.status("task-a", "member-a")["status"] == "in_progress"
+    assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
     assert {add_store.load_episode(eid)["close_reason"] for eid in due} == {"idle"}
     clock[0] += timedelta(minutes=15)
 
@@ -162,7 +166,7 @@ def test_conflict_rolls_back_and_no_conversation_closes(add_store, project_db):
     with pytest.raises(AddRequestError) as missing:
         accept.accept(_request("task-b", "message-b", spaces=["space-a", "missing"]))
     assert missing.value.reason == "SPACE_NOT_FOUND"
-    assert accept.status("task-b", "member-a") is None
+    assert task_status(add_store, project_db, "task-b") is None
 
 
 def test_concurrent_full_replay_uses_original_task(add_store):
