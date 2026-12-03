@@ -25,7 +25,6 @@ from .types import (
     PROJECT_SPACE,
     PROJECT_TOPIC,
     ExperienceCard,
-    stable_uuid,
 )
 
 
@@ -33,7 +32,6 @@ from .types import (
 class MigrationPlan:
     archive: LegacyArchive
     spaces: list[dict[str, Any]] = field(default_factory=list)
-    domains: list[dict[str, Any]] = field(default_factory=list)
     topics: list[dict[str, Any]] = field(default_factory=list)
     episodes: list[dict[str, Any]] = field(default_factory=list)
     messages: list[dict[str, Any]] = field(default_factory=list)
@@ -52,17 +50,13 @@ class MigrationPlan:
         }
 
 
-def _topic_row(node: dict[str, Any], domains: dict[tuple[str, str], str]) -> dict[str, Any]:
+def _topic_row(node: dict[str, Any]) -> dict[str, Any]:
     meta = node["metadata"]
     space = meta["user_name"]
-    domain = domains.get((space, meta.get("domain")))
-    if domain is None:
-        raise ValueError("Topic domain is absent from the legacy Space")
     timeline = meta.get("timeline") or []
     return {
         "id": node["id"],
         "space_id": space,
-        "domain_id": domain,
         "topic_name": meta.get("topic_name") or node["memory"],
         "topic_summary": meta.get("topic_summary") or "",
         "topic_description": meta.get("topic_description") or "",
@@ -140,13 +134,11 @@ def plan_migration(
     plan = MigrationPlan(archive)
     spaces = {}
     topics = {}
-    domains = {}
     for node in archive.nodes.values():
         meta = node["metadata"]
         if meta.get("memory_type") != PROJECT_SPACE:
             continue
         identifier = node["id"]
-        configured = meta.get("domains") or []
         try:
             row = {
                 "id": identifier,
@@ -161,30 +153,16 @@ def plan_migration(
             continue
         spaces[identifier] = {
             **row,
-            "domain_names": [domain["name"] for domain in configured],
             "legacy_epoch": meta.get("epoch") or 0,
         }
         plan.spaces.append(row)
-        for domain in configured:
-            name = domain["name"]
-            # 已带 domain_id 的沿用，接入方拿到过的 ID 迁移后不变
-            domain_id = domain.get("domain_id") or stable_uuid(
-                f"project-domain:{identifier}:{name}"
-            )
-            domains[(identifier, name)] = domain_id
-            plan.domains.append(
-                {
-                    "id": domain_id,
-                    "space_id": identifier,
-                    "domain": name,
-                    "description": domain.get("description") or "",
-                }
-            )
     for node in archive.nodes.values():
         if node["metadata"].get("memory_type") != PROJECT_TOPIC:
             continue
         try:
-            row = _topic_row(node, domains)
+            row = _topic_row(node)
+            if row["space_id"] not in spaces:
+                raise ValueError("Original Space is unavailable")
         except ValueError as error:
             _archive_only(plan, node["id"], "topic", str(error))
             continue
@@ -216,7 +194,7 @@ def plan_migration(
 
 
 # Insert order; topics (and their entries) go through add_layout.import_topics.
-_TABLES = ("spaces", "domains", "topics", "messages", "episodes", "add_jobs")
+_TABLES = ("spaces", "topics", "messages", "episodes", "add_jobs")
 _JSON_COLUMNS = {"tool_calls", "experience_notes", "organize_result"}
 
 

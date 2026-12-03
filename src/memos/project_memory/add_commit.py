@@ -42,7 +42,6 @@ from .add_merge import VersionConflictError
 from .add_store import (
     KEEP_PERSISTENT,
     PERSISTENT_KEYS,
-    default_domain,
     json_value,
     load_episode,
     read_space,
@@ -147,15 +146,9 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
 
 
 def _check_scope(edit: dict, space: str) -> None:
-    """A Topic edit stays in the Episodes' Space; Add does not scope Topics by domain."""
+    """A Topic edit stays in the Episodes' Space."""
     if edit["topic"]["space_id"] != space or not edit["episode_ids"]:
         raise EpisodeFenceError("ChangeSet Topic is outside the Episode Space")
-
-
-def new_topic(cursor: Any, space: str, topic: dict) -> dict:
-    """A proposed new Topic filed under the Space's default domain (topics.domain_id is
-    required, but Add does not classify by domain)."""
-    return {**topic, "domain": default_domain(cursor, space)}
 
 
 def _write_topics(
@@ -189,7 +182,7 @@ def _write_topics(
         accept_time=aware_time(accept_time),
         creates=[
             build_create(
-                new_topic(cursor, space, edit["topic"]),
+                edit["topic"],
                 vectors=edit.get("item_embeddings"),
                 embedding=edit.get("embedding"),
             )
@@ -519,7 +512,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     space = changeset["space_id"]
     if changeset["episode_id"] != episode_id:
         raise EpisodeFenceError("ChangeSet belongs to a different Episode")
-    # Lock in the same order as Space clear and domain maintenance.
+    # Lock in the same order as Space clear.
     scope = read_space(cursor, space, lock=True)
     if scope is None:
         raise EpisodeFenceError("Space no longer exists")

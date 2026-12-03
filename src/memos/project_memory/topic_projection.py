@@ -84,7 +84,7 @@ def topic_snapshot(row: dict) -> Topic:
     return Topic.model_validate(
         {
             "id": row["id"],
-            "domain": row["domain"],
+            "domain": row.get("domain") or "",
             "topic_name": row["topic_name"],
             "topic_summary": row["topic_summary"] or "",
             "topic_description": row["topic_description"] or "",
