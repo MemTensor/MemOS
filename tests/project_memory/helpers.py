@@ -89,3 +89,12 @@ def drain(db, steps, *, lease_seconds: int = 600, limit: int = 200) -> int:
         else:
             return runs
     raise AssertionError("Add jobs kept running")
+
+
+def task_status(add_store, project_db, task_id):
+    """一个任务的状态，和服务的读法一样：按 task_id 读 project_dbs 里的 jobs。"""
+    from memos.project_memory.add_view import RelationalProjectView
+    from memos.project_memory.service import ProjectMemoryService
+
+    service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
+    return service.task_status(task_id)

@@ -17,12 +17,10 @@ from .types import (
     PROJECT_TASK,
     ExperienceCard,
     Msg,
-    TaskRecord,
 )
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -160,29 +158,6 @@ class LegacyArchive:
     def list_messages(self, space_id: str, conversation_id: str) -> list[Msg]:
         messages = [_message(node) for node in self._messages[(space_id, conversation_id)]]
         return sorted(messages, key=lambda message: (message.seq, message.chat_time, message.id))
-
-    def task_status(
-        self,
-        task_id: str,
-        user_id: str,
-        space_allowed: Callable[[str], bool],
-        visible_topic_ids: set[str],
-    ) -> dict[str, Any] | None:
-        node = self.nodes.get(task_id)
-        if not node or node["metadata"].get("memory_type") != PROJECT_TASK:
-            return None
-        task = TaskRecord.from_props(node["metadata"])
-        if (
-            task.user_id != user_id
-            or not task.space_ids
-            or not all(map(space_allowed, task.space_ids))
-        ):
-            return None
-        task.memory_ids = [topic for topic in task.memory_ids if topic in visible_topic_ids]
-        if task.status == "in_progress":
-            task.status = "failed"
-            task.error = "Legacy task was archived before processing finished"
-        return task.to_api()
 
 
 def _message(node: dict[str, Any]) -> Msg:

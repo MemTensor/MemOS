@@ -217,13 +217,20 @@
           {
             "name": "user_id",
             "in": "query",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": "string",
-              "description": "User ID",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "User ID: personal-memory tasks, merged into the project-memory task of the same task_id. Without it only the project-memory task is read",
               "title": "User Id"
             },
-            "description": "User ID"
+            "description": "User ID: personal-memory tasks, merged into the project-memory task of the same task_id. Without it only the project-memory task is read"
           },
           {
             "name": "task_id",
@@ -238,10 +245,10 @@
                   "type": "null"
                 }
               ],
-              "description": "Optional Task ID to query a specific task",
+              "description": "Task ID; required without user_id, optional with it",
               "title": "Task Id"
             },
-            "description": "Optional Task ID to query a specific task"
+            "description": "Task ID; required without user_id, optional with it"
           }
         ],
         "responses": {

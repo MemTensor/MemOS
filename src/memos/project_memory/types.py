@@ -8,12 +8,13 @@ Add 流水线与合并规则在内存里用的决策、经验、Episode、消息
 from __future__ import annotations
 
 import copy
-import os
 import uuid
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
 
 
 # ── memory_type ────────────────────────────────────────────────────────────
@@ -676,50 +677,25 @@ class ExperienceCard:
         )
 
 
-# ── 任务 ───────────────────────────────────────────────────────────────────
+# ── 任务状态（GET /product/scheduler/status 的项目记忆部分） ─────────────────
 
 
-@dataclass
-class TaskRecord:
+class ProjectTaskView(BaseModel):
+    """任务在这个项目里留下的记忆视图（memory_views.project）。"""
+
+    memory_ids: list[str] = Field(default_factory=list)  # 提交回执里的主题
+    open_episode_messages: int = 0  # 仍在积累中的 Episode 里本任务的消息数（多 Space 去重）
+    error: dict[str, Any] | None = None  # failed 时的第一个错误
+
+
+class ProjectMemoryViews(BaseModel):
+    added: int = 0
+    updated: int = 0
+    deleted: int = 0
+    project: ProjectTaskView
+
+
+class ProjectTaskStatus(BaseModel):
     task_id: str
-    user_id: str = ""
-    space_ids: list[str] = field(default_factory=list)
-    status: str = "in_progress"  # in_progress | completed | failed
-    memory_ids: list[str] = field(default_factory=list)
-    pending_spaces: list[str] = field(default_factory=list)
-    message_ids: list[str] = field(default_factory=list)  # 这个任务存下的消息节点
-    open_episode_messages: int = 0  # 查询时现算（还留在没整理的段里的本任务消息数）
-    error: str = ""
-    trace: list[str] = field(default_factory=list)  # 这个任务的整理过程（调试用，默认不返回）
-    create_time: str = field(default_factory=now_iso)
-    update_time: str = field(default_factory=now_iso)
-
-    def to_props(self) -> dict[str, Any]:
-        return {k: copy.deepcopy(v) for k, v in asdict(self).items()}
-
-    @classmethod
-    def from_props(cls, p: dict[str, Any]) -> TaskRecord:
-        keys = set(cls.__dataclass_fields__)
-        return cls(**{k: v for k, v in p.items() if k in keys})
-
-    def to_api(self) -> dict[str, Any]:
-        return {
-            "task_id": self.task_id,
-            "status": self.status,
-            "memory_views": {
-                "added": 0,
-                "updated": len(self.memory_ids),
-                "deleted": 0,
-                "project": {
-                    "memory_ids": list(self.memory_ids),
-                    "open_episode_messages": self.open_episode_messages,
-                    **({"error": self.error} if self.error else {}),
-                    # 调试：PROJECT_MEMORY_DEBUG_TRACE=true 时带上整理过程
-                    **(
-                        {"trace": list(self.trace)}
-                        if os.getenv("PROJECT_MEMORY_DEBUG_TRACE", "false").lower() == "true"
-                        else {}
-                    ),
-                },
-            },
-        }
+    status: Literal["in_progress", "completed", "failed"]
+    memory_views: ProjectMemoryViews
