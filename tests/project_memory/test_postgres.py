@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from memos.api.product_models import GetMemoryResponse, SearchResponse
+from memos.api.product_models import GetMemoryResponse, ProjectSearchResponse, SearchResponse
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import EvidenceUnavailableError, RetrievalStore, Scope
@@ -173,7 +173,7 @@ def test_space_date_filter_accepts_the_docker_timezone(client, monkeypatch):
         "/product/get_memory",
         json={
             "space_id": "A",
-            "filter": {"update_time": {"gte": "2020-01-02", "lt": "2020-01-03"}},
+            "filter": {"and": [{"updated_at": {"gte": "2020-01-02", "lt": "2020-01-03"}}]},
         },
     )
     assert response.status_code == 200
@@ -206,9 +206,13 @@ def test_project_search_contract(client, service):
         cur.execute("""UPDATE project_entries SET content='xyzzy', create_time='2021-05-01Z' WHERE id='old';
             UPDATE project_entries SET extra='{"sources":[{"conversation_id":"builder","message_id":"a","quote":"done"}]}',
                                        create_time='2021-05-02Z' WHERE id='decision-1';
-            UPDATE topics SET create_time='2021-05-03Z' WHERE id='topic_db';""")
+            UPDATE topics SET create_time='2021-05-03Z', update_time='2021-05-04Z' WHERE id='topic_db';""")
     response = search(client, "xyzzy", relativity=0)
     assert response.status_code == 200
+    assert (
+        ProjectSearchResponse.model_validate(response.json()).model_dump(exclude_unset=True)
+        == response.json()
+    )
     data = response.json()["data"]
     assert set(data) == {"project_mem"}
     project = data["project_mem"]
@@ -225,8 +229,8 @@ def test_project_search_contract(client, service):
     assert set(topic) == {
         "id",
         "space_id",
-        "domain",
         "topic_name",
+        "update_time",
         "content",
         "topic_description",
         "user_ids",
@@ -234,6 +238,9 @@ def test_project_search_contract(client, service):
         "relativity",
         "create_time",
     }
+    assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
+        "2021-05-04T00:00:00Z"
+    )
     assert topic["user_ids"] == ["author"]
     assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
         "2021-05-03T00:00:00+00:00"
@@ -250,7 +257,6 @@ def test_project_search_contract(client, service):
         "id",
         "topic_id",
         "space_id",
-        "domain",
         "content",
         "create_time",
         "user_ids",
@@ -273,7 +279,6 @@ def test_project_search_contract(client, service):
         "id",
         "topic_id",
         "space_id",
-        "domain",
         "content",
         "create_time",
         "user_ids",
@@ -295,6 +300,20 @@ def test_project_search_contract(client, service):
         rejected = search(client, **{field: "obsolete"})
         assert rejected.status_code == rejected.json()["code"] == 422
         assert field in rejected.json()["message"]
+
+
+def test_search_topic_sources_preserve_known_message_ids(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""UPDATE topics SET sources='[
+            {"conversation_id":"builder","message_id":"m1"},
+            {"conversation_id":"builder","message_id":"m2"},
+            {"conversation_id":null}]' WHERE id='topic_db'""")
+    (topic,) = search(client).json()["data"]["project_mem"]["topics"]
+    assert topic["sources"] == [
+        {"conversation_id": "builder", "message_id": "m1"},
+        {"conversation_id": "builder", "message_id": "m2"},
+        {"conversation_id": None},
+    ]
 
 
 def test_final_detail_envelopes_and_space_pagination(client, service):
@@ -324,7 +343,7 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
         "message_limit_number",
         "user_id",
     }
-    topic = client.get("/product/get_memory/topic_db").json()["data"]["topic_detail_list"][0]
+    topic = client.get("/product/get_memory/topic_db").json()["data"]
     assert topic["id"] == "topic_db" and topic["sources"] == [
         {"user_id": ["author"], "conversation_id": "builder", "agent_id": None}
     ]
@@ -334,7 +353,8 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
         "2020-01-02T01:00:00+00:00"
     )
-    assert "rank_time" not in topic and "relativity" not in topic
+    assert not {"domain", "rank_time", "relativity"} & topic.keys()
+    assert "user_labels" not in topic["decisions"][0]
     (experience,) = topic["experiences"]
     assert experience["content"] == "test｜build｜cache" and experience["version"] == 4
     assert set(experience["card"]) == {
@@ -346,13 +366,13 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
         "validation",
         "anchors",
     }
-    item = client.get("/product/get_memory/old").json()["data"]["entry_detail_list"][0]
+    item = client.get("/product/get_memory/old").json()["data"]
     assert item["id"] == "decision-1" and item["history"]
     assert set(item["source"]) == {"conversation_id", "message_id", "quote"}
-    assert "item_type" not in item
+    assert not {"user_labels", "domain", "item_type"} & item.keys()
     filtered = client.post(
         "/product/get_memory",
-        json={"space_id": "A", "filter": {"update_time": {"lt": "2020-01-03T00:00:00Z"}}},
+        json={"space_id": "A", "filter": {"updated_at": {"lt": "2020-01-03T00:00:00Z"}}},
     ).json()["data"]
     assert filtered["total"] == 1
     with sql(service.store) as cur:
@@ -525,7 +545,7 @@ def test_tenant_clear_and_partial_scope(client, service):
         cur.execute("DELETE FROM topics WHERE space_id='A'")
     data = search(client).json()["data"]
     assert all(not hits for hits in data["project_mem"].values())
-    assert "topic_detail_list" not in (get(client, "topic_db").json().get("data") or {})
+    assert get(client, "topic_db").json()["data"] == {}
 
 
 def test_read_and_list_contract(client):
@@ -533,12 +553,12 @@ def test_read_and_list_contract(client):
     (topic,) = project["topics"]
     (decision,) = project["decisions"]
     assert (decision["id"], topic["id"]) == ("decision-1", "topic_db")
+    assert decision["topic_id"] == topic["id"]
     (timeline,) = project["timelines"]
     assert set(timeline) == {
         "id",
         "topic_id",
         "space_id",
-        "domain",
         "content",
         "create_time",
         "user_ids",
@@ -546,10 +566,16 @@ def test_read_and_list_contract(client):
         "relativity",
     }
     assert decision["history"][0]["reason"] is None
-    detail = get(client, "topic_db").json()["data"]["topic_detail_list"][0]
+    detail = get(client, "topic_db").json()["data"]
     assert detail["experiences"][0]["card"]["principle"] == "cache"
     listing = client.post(
-        "/product/get_memory", json={"space_id": "A", "filter": {"related_id": "author"}}
+        "/product/get_memory",
+        json={
+            "space_id": "A",
+            "filter": {
+                "and": [{"created_at": {"gte": "2020-01-01"}}, {"updated_at": {"lt": "2020-01-03"}}]
+            },
+        },
     ).json()["data"]
     assert listing["total"] == 1 and listing["topic_detail_list"][0]["id"] == "topic_db"
     assert listing["topic_detail_list"][0]["sources"]
@@ -803,3 +829,45 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
 )
 def test_invalid_listing_does_not_fall_through_to_personal_memory(client, params):
     assert client.post("/product/get_memory", json=params).status_code == 422
+
+
+@pytest.mark.parametrize("kind", ["decision", "experience", "timeline"])
+def test_entry_list_time_filter_and_direct_detail(client, kind):
+    body = {"topic_id": "topic_db", "type": kind}
+    before = {"updated_at": {"lt": "2000-01-01"}}
+    after = {"created_at": {"gte": "2000-01-01"}}
+
+    def page(filters):
+        response = client.post("/product/get_memory", json={**body, "filter": filters})
+        assert response.status_code == 200
+        return response.json()["data"]
+
+    assert page({"and": [after, before]}) == {"total": 0, "entry_detail_list": []}
+    result = page({"and": [after, {"or": [before, after]}]})
+    assert result["total"] == 1
+    (entry,) = result["entry_detail_list"]
+    assert "user_labels" not in entry
+    assert get(client, entry["id"]).json()["data"] == {
+        **entry,
+        "topic_id": "topic_db",
+        "space_id": "A",
+        "topic_name": "release",
+    }
+
+
+@pytest.mark.parametrize("scope", [{"space_id": "A"}, {"topic_id": "topic_db", "type": "decision"}])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"related_id": "author"},
+        {"create_time": {"gte": "2020-01-01"}},
+        {"or": [{"domain": "dev"}]},
+        {"and": "invalid"},
+        {"updated_at": {"in": []}},
+        {"and": [{"created_at": {"gte": "yesterday"}}]},
+    ],
+)
+def test_invalid_project_time_filter(client, scope, invalid):
+    response = client.post("/product/get_memory", json={**scope, "filter": invalid})
+    assert response.status_code == 400
+    assert response.json()["reason"] == "INVALID_FILTER"

@@ -216,23 +216,25 @@ async def get_project(request: Request, memory_id: str) -> dict | None:
         raise HTTPException(500, "Project retrieval unavailable") from exc
     if data is None:
         return None
-    group = "topic_detail_list" if data.pop("kind") == "topic" else "entry_detail_list"
-    data = {group: [data]}
+    data = {key: value for key, value in data.items() if key != "kind"}
     return {"code": 200, "message": "Memory retrieved successfully", "data": data}
 
 
 async def list_project_entries(request: Request, req: ProjectEntryListRequest) -> dict:
-    # Project entry filters share the pending project-search filter semantics.
     if any(value is not None for value in (req.mem_cube_id, req.user_id, req.agent_id)):
         raise ProjectReadError(400, "INVALID_PARAM", "Conflicting query parameters")
-    data = await asyncio.to_thread(
-        _service(request).store.list_entries,
-        Scope(None, None),
-        req.topic_id,
-        req.type,
-        req.page,
-        req.size,
-    )
+    try:
+        data = await asyncio.to_thread(
+            _service(request).store.list_entries,
+            Scope(None, None),
+            req.topic_id,
+            req.type,
+            req.page,
+            req.size,
+            req.filter,
+        )
+    except ValueError as exc:
+        raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     if data is None:
         raise ProjectReadError(404, "MEMORY_NOT_FOUND", "Topic not found")
     return {"code": 200, "message": "ok", "data": data}
