@@ -4,7 +4,10 @@ import threading
 import time
 import uuid
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
+from queue import Queue
 
 import pytest
 
@@ -254,6 +257,46 @@ def test_a_deleted_job_cannot_be_advanced_or_failed(pg_db, space):
         pg_db.advance_job(None, job, AddStage.ORGANIZE_TOPICS)
     with pytest.raises(LeaseLostError):
         pg_db.fail_job(job, {"reason": "x"})
+
+
+@pytest.mark.parametrize("operation", ["clear_space", "delete_space"])
+def test_space_removal_waits_for_stage_write_without_deadlocking(
+    pg_db, pg_conn, space, monkeypatch, operation
+):
+    add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    job = claim(pg_db, AddStage.ORGANIZE_ENTRIES)
+    remove_space = getattr(pg_db, operation)
+    remove_pid = Queue()
+    original_tx = pg_db._tx
+
+    @contextmanager
+    def removal_tx():
+        with original_tx() as cur:
+            cur.execute("SET LOCAL lock_timeout = '4s'")
+            remove_pid.put(cur.connection.get_backend_pid())
+            yield cur
+
+    monkeypatch.setattr(pg_db, "_tx", removal_tx)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with pg_db.transaction(snapshot=False) as writer:
+            pg_db.advance_job(writer, job, AddStage.DONE)
+            removal = executor.submit(remove_space, space)
+            pid = remove_pid.get(timeout=4)
+            with pg_conn.cursor() as admin:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    admin.execute("SELECT pg_blocking_pids(%s)", (pid,))
+                    if writer.connection.get_backend_pid() in admin.fetchone()[0]:
+                        break
+                    time.sleep(0.01)
+                else:
+                    pytest.fail("Space removal did not wait for the stage write")
+            writer.execute("SET LOCAL lock_timeout = '3s'")
+            writer.execute(
+                "SELECT id FROM project_memory.spaces WHERE id = %s FOR UPDATE", (space,)
+            )
+            assert writer.fetchone() == (space,)
+        removal.result(timeout=5)
 
 
 def test_close_due_episodes_honours_the_limit(pg_db, space):

@@ -456,9 +456,10 @@ class PostgresProjectDB(BaseProjectDB):
 
     def delete_space(self, space_id: str) -> None:
         # Topics, entries and Episodes go with it through ON DELETE CASCADE.
-        # TODO(add-migration): Episodes go before their add_jobs rows, the reverse of the Add
-        # writes (add_jobs first), so this can deadlock with them; lock add_jobs first.
         with self._tx() as cur:
+            if not self._lock_space(cur, space_id, exclusive=True):
+                return
+            self._lock_space_jobs(cur, space_id)
             cur.execute(f"DELETE FROM {self.schema}.spaces WHERE id = %s", (space_id,))
 
     def get_space(self, space_id: str) -> Space | None:
@@ -627,10 +628,10 @@ class PostgresProjectDB(BaseProjectDB):
     def clear_space(self, space_id: str) -> None:
         with self._tx() as cur:
             # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) and Add
-            # acceptance (FOR SHARE) on this space; the row also tells a missing space.
-            cur.execute(f"SELECT 1 FROM {self.schema}.spaces WHERE id = %s FOR UPDATE", (space_id,))
-            if cur.fetchone() is None:
+            # acceptance (FOR SHARE) on this space.
+            if not self._lock_space(cur, space_id, exclusive=True):
                 raise SpaceNotFoundError(f"Space not found: {space_id}")
+            self._lock_space_jobs(cur, space_id)
             # clock_timestamp(), not now(): stamp the moment the clear takes effect, after
             # waiting for in-flight write-backs, so tasks accepted before it are rejected.
             # A new Formation round starts from scratch.
@@ -643,8 +644,21 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
             # add_jobs, including its events, cascades with the Episodes; messages and Turns
             # belong to the project and may be shared with other spaces, so they stay.
-            # TODO(add-migration): lock order as in delete_space (add_jobs before Episodes).
             cur.execute(f"DELETE FROM {self.schema}.episodes WHERE space_id = %s", (space_id,))
+
+    def _lock_space(self, cur: Any, space_id: str, *, exclusive: bool = False) -> bool:
+        """Acquire the Space gate used before job and Episode rows."""
+        mode = "UPDATE" if exclusive else "KEY SHARE"
+        cur.execute(f"SELECT 1 FROM {self.schema}.spaces WHERE id = %s FOR {mode}", (space_id,))
+        return cur.fetchone() is not None
+
+    def _lock_space_jobs(self, cur: Any, space_id: str) -> None:
+        cur.execute(
+            f"""SELECT j.episode_id FROM {self.schema}.episodes e
+                JOIN {self.schema}.add_jobs j ON j.episode_id = e.id
+                WHERE e.space_id = %s ORDER BY j.episode_id FOR UPDATE OF j""",
+            (space_id,),
+        )
 
     # ---------- search ----------
     @staticmethod
@@ -1487,9 +1501,14 @@ class PostgresProjectDB(BaseProjectDB):
         if AddStage(target_stage) <= job.stage:
             raise ValueError(f"A job moves forward: {job.stage} -> {target_stage}")
         values = _job_values(job)
-        # Called first in a stage transaction: the lease is checked before any business write,
-        # and the job row is locked before Episode rows (the storage lock order).
+        # Match acceptance's conversation/Space lock order. S3 and S4 write under the
+        # exclusive Space gate also taken by Formation, so acquire it before the job.
         with self._cursor(cur) as cur:
+            if job.stage == AddStage.SEGMENT:
+                self._lock_add_conversation(cur, job.conversation_key)
+            exclusive = job.stage in (AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES)
+            self._lock_space(cur, job.space_id, exclusive=exclusive)
+            # Check the lease before any business write and lock the job before its Episode.
             cur.execute(
                 f"""UPDATE {self.schema}.add_jobs
                     SET stage = %s, user_id = %s, task_ids = %s, outcome = %s, drafts = %s,
@@ -1574,9 +1593,13 @@ class PostgresProjectDB(BaseProjectDB):
         from psycopg2.extras import execute_values
 
         new_ids = [e.id for e in new_episodes]
-        # TODO(add-migration): an Episode that acceptance opens during the split still points
-        # at the current Episode and is not relinked; opening and splitting need a shared lock.
         with self._cursor(cur) as cur:
+            self._lock_add_conversation(cur, current_episode.conversation_key)
+            self._lock_space(cur, current_episode.space_id)
+            cur.execute(
+                f"SELECT 1 FROM {self.schema}.add_jobs WHERE episode_id = %s FOR UPDATE",
+                (current_episode.id,),
+            )
             try:
                 # 1. Shrink the current Episode (same id) to the first segment. This comes
                 # before the inserts: the new ranges overlap its old one, and the exclusion
@@ -1658,3 +1681,8 @@ class PostgresProjectDB(BaseProjectDB):
                 raise ValueError(
                     f"Episode ranges of the split are invalid: {e.diag.message_primary}"
                 ) from e
+
+    def _lock_add_conversation(self, cur: Any, conversation_key: str) -> None:
+        # Same key as Add acceptance, so split and opening a successor cannot interleave.
+        key = json.dumps([self.schema, "conversation", conversation_key])
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))

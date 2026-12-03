@@ -17,8 +17,6 @@ later one becomes an Episode of its own with its job at stage 2, with the Tasks,
 
 from __future__ import annotations
 
-import json
-
 from datetime import datetime
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
@@ -253,12 +251,6 @@ class SegmentStep(AddStep):
         split = result.data.get("split")
         if not split:
             return
-        # Acceptance opens Episodes under the same lock: none can start between the split and
-        # the relinking of the current Episode's successors.
-        cur.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (json.dumps([self.store.schema_name, "conversation", job.conversation_key]),),
-        )
         self.db.split_episode(tx, split["current"], split["episodes"], split["jobs"])
         for new, messages in zip(split["jobs"], split["turns"], strict=True):
             data = organize_result(new)
