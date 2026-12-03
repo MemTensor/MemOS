@@ -315,7 +315,6 @@ def plan_with_disagreement(draft):
         [{"n": 1, "action": "rewrite", "decision_id": None}],
         [{"n": 1, "action": "add"}],
         [{"n": 1, "action": "add", "decision_id": None}] * 2,
-        [{"n": 1, "action": "conflict", "decision_id": "export-cadence"}],
         [{"n": 1, "action": "add", "decision_id": "export-cadence"}],
     ],
 )
@@ -377,7 +376,7 @@ def test_explicit_new_decision_is_allowed_when_existing_decisions_are_unrelated(
     ]
 
 
-def statement(topic, content, hour, action, author="alice"):
+def statement(topic, content, hour, action, author="alice", same_as=None):
     """One user statement merged into `topic` (None: a new Topic) with the given action."""
     draft = {
         "kind": "decision",
@@ -395,9 +394,10 @@ def statement(topic, content, hour, action, author="alice"):
     writer = Writer()
     if topic is not None:
         (existing,) = topic["decisions"]
-        writer.output["dec.update"] = {
-            "results": [{"n": 1, "decision_id": existing["id"], "action": action}]
-        }
+        row = {"n": 1, "decision_id": existing["id"], "action": action}
+        if same_as is not None:
+            row["same_as"] = same_as
+        writer.output["dec.update"] = {"results": [row]}
     change = prepare_merge(writer, plan_for(draft, topic))
     return change["topics"][0]["topic"]
 
@@ -469,8 +469,14 @@ def test_decision_update_shows_the_original_quotes():
     inputs = update_inputs([draft], [decision], "bail")
     assert inputs["new"][0]["quote"] == "Default to `false` in CI."
     (row,) = inputs["decisions"]
-    assert (row["content"], row["quote"]) == ("默认 true", "Default to `true` everywhere.")
-    assert "items" not in row
+    (item,) = row["items"]
+    assert (item["item"], item["text"], item["quote"]) == (
+        "current",
+        "默认 true",
+        "Default to `true` everywhere.",
+    )
+    assert item["members"] == ["alice"]
+    assert "content" not in row
     assert "以 quote 原话为准" in DECISION_UPDATE
 
 
@@ -499,8 +505,8 @@ def test_decision_update_shows_recent_history_only_for_matching():
     ]
     (row,) = update_inputs([draft], [decision], "journal")["decisions"]
     assert row["history"] == [
-        {"text": "旧结论 2", "quote": "old 2"},
-        {"text": "旧结论 3", "quote": "old 3"},
+        {"text": "旧结论 2", "members": ["周工"], "quote": "old 2"},
+        {"text": "旧结论 3", "members": ["周工"], "quote": "old 3"},
     ]
     assert "history 只用来帮你判断新决策和这条决策是不是同一件事" in DECISION_UPDATE
     assert "不能作为动作的对象" in DECISION_UPDATE
@@ -646,13 +652,13 @@ def test_a_rule_on_another_object_is_a_new_decision_not_a_revision():
 
 
 @pytest.mark.parametrize("same", ["yes", "unsure", ModelError("judge down")])
-def test_same_object_or_any_doubt_keeps_the_revision(same):
+def test_a_non_owner_disagreement_on_the_same_object_is_recorded_as_a_conflict(same):
     _, decisions = _shift_conflict(same)
     (decision,) = decisions
-    assert decision["content"] == "夜班 22 点发车。" and decision["conflicts"] == []
-    assert [h["content"] for h in decision["history"]] == [
-        "早班 6 点发车，晚到 10 分钟这班就取消。"
-    ]
+    assert decision["content"] == "早班 6 点发车，晚到 10 分钟这班就取消。"
+    (conflict,) = decision["conflicts"]
+    assert (conflict["content"], conflict["user_ids"]) == ("夜班 22 点发车。", ["sun"])
+    assert decision["user_ids"] == ["zhao"] and decision["history"] == []
 
 
 def test_decision_update_says_different_objects_are_different_matters():
@@ -660,3 +666,41 @@ def test_decision_update_says_different_objects_are_different_matters():
 
     assert "同一件事要求对象相同" in DECISION_UPDATE
     assert "「早班 6 点发车」和「夜班 22 点发车」" in DECISION_UPDATE
+
+
+def test_a_disagreement_from_another_member_is_kept_as_a_conflict():
+    topic = statement(None, "Export daily.", 1, "add")
+    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
+    (decision,) = topic["decisions"]
+    assert decision["content"] == "Export daily."
+    assert decision["user_ids"] == ["alice"]
+    (conflict,) = decision["conflicts"]
+    assert (conflict["content"], conflict["user_ids"]) == ("Export hourly.", ["bob"])
+    assert conflict["source"]["message_id"] == "bob-3"
+    assert not topic["timeline"]
+
+
+def test_one_member_keeps_one_conflict_item_when_they_restate_it():
+    topic = statement(None, "Export daily.", 1, "add")
+    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
+    topic = statement(topic, "Export every hour.", 4, "conflict", author="bob")
+    (decision,) = topic["decisions"]
+    (conflict,) = decision["conflicts"]
+    assert (conflict["content"], conflict["time"]) == (
+        "Export every hour.",
+        "2026-11-19T04:00:00+00:00",
+    )
+    assert conflict["user_ids"] == ["bob"]
+
+
+def test_resolving_a_disagreement_moves_the_other_options_to_history():
+    topic = statement(None, "Export daily.", 1, "add")
+    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
+    topic = statement(topic, "Export every hour.", 7, "resolve", same_as="c1")
+    (decision,) = topic["decisions"]
+    assert decision["content"] == "Export hourly."
+    assert decision["user_ids"] == ["bob", "alice"]
+    assert decision["time"] == "2026-11-19T07:00:00+00:00"
+    assert decision["conflicts"] == []
+    assert [h["content"] for h in decision["history"]] == ["Export daily."]
+    assert decision["history"][0]["source"]["message_id"] == "alice-1"
