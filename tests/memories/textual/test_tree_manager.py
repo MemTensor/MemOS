@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from memos.memories.textual.item import TextualMemoryItem, TreeNodeTextualMemoryMetadata
+from memos.memories.textual.tree_text_memory.organize.handler import NodeHandler
 from memos.memories.textual.tree_text_memory.organize.manager import MemoryManager
 
 
@@ -142,3 +143,11 @@ def test_add_returns_written_node_ids(memory_manager):
     assert isinstance(ids, list)
     assert all(isinstance(i, str) for i in ids)
     assert len(ids) > 0
+
+
+def test_merged_node_sets_its_own_update_time(mock_graph_store, mock_llm, mock_embedder):
+    handler = NodeHandler(mock_graph_store, mock_llm, mock_embedder)
+    original = TreeNodeTextualMemoryMetadata(sources=[], updated_at="2020-01-01T00:00:00")
+    merged = handler._merge_metadata("merged", original, original)
+    assert merged.updated_at == merged.created_at
+    assert merged.updated_at != original.updated_at

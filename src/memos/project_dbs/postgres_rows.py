@@ -75,20 +75,24 @@ def filters_sql(
 ) -> str:
     """' AND (OR of AND groups)' over the mapped columns; '' when unfiltered.
     columns maps the filter fields create_time / update_time to SQL expressions."""
-    groups = []
-    for group in filters or []:
+
+    def predicate(group: TopicFilter) -> str:
         conditions = []
-        for field in ("create_time", "update_time"):
+        for field, column in columns.items():
             time_range = getattr(group, field)
-            if time_range is None:
-                continue
-            for op, sql_op in _RANGE_OPS:
-                value = getattr(time_range, op)
-                if value is not None:
-                    conditions.append(f"{columns[field]} {sql_op} %s")
-                    params.append(value)
-        groups.append("(" + " AND ".join(conditions) + ")" if conditions else "TRUE")
-    return " AND (" + " OR ".join(groups) + ")" if groups else ""
+            if time_range is not None:
+                for op, sql_op in _RANGE_OPS:
+                    value = getattr(time_range, op)
+                    if value is not None:
+                        conditions.append(f"{column} {sql_op} %s")
+                        params.append(value)
+        conditions.extend(predicate(child) for child in group.all_of or [])
+        if group.any_of is not None:
+            alternatives = " OR ".join(predicate(child) for child in group.any_of)
+            conditions.append(f"({alternatives or 'FALSE'})")
+        return "(" + " AND ".join(conditions) + ")" if conditions else "TRUE"
+
+    return " AND (" + " OR ".join(map(predicate, filters)) + ")" if filters else ""
 
 
 # Topic filters compare the conversation times: create_time is the first and update_time
