@@ -186,13 +186,16 @@ def test_experience_updates_check_the_entry_row_version(pg_db, topic):
     assert _entries(pg_db, topic_id).experiences[0].extra.card.principle == "先读代码再改"
 
 
-def test_decisions_append_history_and_never_write_conflicts(pg_db, topic):
+def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).decisions
     revised = stored.model_copy(
         update={
             "content": "采用方案B",
-            "conflicts": [],
+            "conflicts": [
+                stored.conflicts[0].model_copy(update={"content": "更新方案C"}),
+                ConflictCard(content="采用方案D", chat_time=at(72), user_ids=["dana"]),
+            ],
             "history": [
                 *stored.history,
                 DecisionCard(content="采用方案A", chat_time=at(10), user_ids=["alice"],
@@ -206,9 +209,10 @@ def test_decisions_append_history_and_never_write_conflicts(pg_db, topic):
     decisions = {d.content: d for d in _entries(pg_db, topic_id).decisions}
     current = decisions["采用方案B"]
     assert [h.content for h in current.history] == ["采用方案A"]
-    # The stored conflict row is left alone; the new decision gets none.
-    assert [c.content for c in current.conflicts] == ["采用方案C"]
-    assert decisions["另一条"].conflicts == []
+    assert [c.content for c in current.conflicts] == ["更新方案C", "采用方案D"]
+    assert current.conflicts[0].id == stored.conflicts[0].id
+    assert current.conflicts[1].id is not None
+    assert [c.content for c in decisions["另一条"].conflicts] == ["x"]
 
 
 def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):

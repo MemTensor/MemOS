@@ -21,7 +21,6 @@ from .add_commit import (
     _staged_episodes,
     _write_staged_updates,
     entry_version,
-    new_topic,
 )
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
@@ -150,15 +149,11 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
                 (
                     topic["id"],
                     topic_create(
-                        new_topic(
-                            cur,
-                            space,
-                            {
-                                "topic_name": topic["topic_name"],
-                                "create_time": min(starts),
-                                "update_time": max(ends),
-                            },
-                        )
+                        {
+                            "topic_name": topic["topic_name"],
+                            "create_time": min(starts),
+                            "update_time": max(ends),
+                        }
                     ),
                 )
             )

@@ -228,19 +228,18 @@ def entry_item(entry: Any) -> dict:
     return _timeline_item(entry)
 
 
-_TOPIC_SELECT = """SELECT t.id, t.space_id, t.domain_id, d.domain, t.topic_name, t.topic_summary,
+_TOPIC_SELECT = """SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
        t.topic_description, t.sources, t.anchors, t.extra, t.embedding::text AS embedding,
        t.version, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time,
        t.commit_time
   FROM topics t
-  JOIN spaces s ON s.id = t.space_id
-  JOIN domains d ON d.space_id = t.space_id AND d.id = t.domain_id"""
+  JOIN spaces s ON s.id = t.space_id"""
 
 
 def load_topics(
     cursor: Any, where: str, params: tuple, *, entry_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Topics matching `where` (over `topics t`, `spaces s`, `domains d`) as Add dicts.
+    """Topics matching `where` (over `topics t`, `spaces s`) as Add dicts.
 
     Entries are the ACTIVE rows plus retired (ARCHIVED) experiences in chat-time order;
     decisions carry their history and conflicts. Retrieval can restrict entries to matched IDs.
@@ -551,7 +550,6 @@ def topic_create(
     """A new Topic from the proposed snapshot; every entry is new and gets a storage id."""
     fallback = _fallback_time(topic)
     return TopicCreate(
-        domain=topic["domain"],
         topic_name=topic["topic_name"],
         topic_summary=topic.get("topic_summary") or "",
         topic_description=topic.get("topic_description") or "",
@@ -616,7 +614,6 @@ def topic_update(
         value = proposed.get(key)
         return value if value is not None and value != base.get(key) else None
 
-    # Add never moves a Topic to another domain: domain stays unset.
     return TopicUpdate(
         topic_id=base["id"],
         expected_version=int(base["version"]),
@@ -664,15 +661,14 @@ def import_topics(cursor: Any, topics: list[dict]) -> None:
             first = aware_time(topic.get("create_time"), fallback)
             last = aware_time(topic.get("update_time"), fallback)
             cur.execute(
-                """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
+                """INSERT INTO topics (id, space_id, topic_name, topic_summary,
                        topic_description, sources, conversation_ids, anchors, anchor_keys,
                        first_chat_time, last_chat_time, create_time, update_time)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::jsonb, %s::text[],
+                   VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::jsonb, %s::text[],
                            %s, %s, %s, %s)""",
                 (
                     topic["id"],
                     topic["space_id"],
-                    topic["domain_id"],
                     topic["topic_name"],
                     topic.get("topic_summary") or "",
                     topic.get("topic_description") or "",

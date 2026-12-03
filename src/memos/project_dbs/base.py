@@ -9,9 +9,8 @@ Conventions:
       and their own create_time / update_time.
     - filters: groups are ORed, conditions inside a group ANDed; None or [] means no
       filter. On topics they compare the conversation times.
-    - domains: domain names; None means no filter.
-    - Retrieval reads see messages and Turns only through a visible Episode: one of
-      space_ids (None: any space; []: none) whose topic is in domains (None or []: any).
+    - Retrieval reads see messages and Turns only through Episodes of the requested
+      spaces (None: any space; []: none). Nonempty legacy domain filters are rejected.
     - Scores are raw (ts_rank_cd, or 1 - cosine distance); thresholds are the caller's.
 """
 
@@ -27,7 +26,6 @@ from memos.project_dbs.item import (
     ChunkHit,
     ConversationMessage,
     Domain,
-    DomainUpdate,
     EntryHit,
     Episode,
     EpisodeHit,
@@ -61,25 +59,11 @@ class BaseProjectDB(ABC):
         instructions: str | None = None,
         domains: list[Domain] | None = None,
     ) -> tuple[Space, list[Domain]]:
-        """Create a space and its initial domains in one transaction.
-
-        Args:
-            domains: Initial domains; a repeated name is inserted once.
-
-        Returns:
-            The space and the created domains with their ids.
-        """
+        """Create a space. The legacy domain argument and second return value are obsolete."""
 
     @abstractmethod
     def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
-        """Check that the spaces exist and have the given domains registered.
-
-        Args:
-            domains: Domain names every space must have.
-
-        Returns:
-            The spaces in the given order, duplicates dropped.
-        """
+        """Check that spaces exist and return them in request order without duplicates."""
 
     @abstractmethod
     def update_space(
@@ -94,7 +78,7 @@ class BaseProjectDB(ABC):
 
     @abstractmethod
     def delete_space(self, space_id: str) -> None:
-        """Delete a space with its domains, topics, entries and Episodes."""
+        """Delete a space with its topics, entries and Episodes."""
 
     @abstractmethod
     def get_space(self, space_id: str) -> Space | None:
@@ -103,36 +87,6 @@ class BaseProjectDB(ABC):
         Returns:
             The space, or None if it does not exist.
         """
-
-    # ---------- domains ----------
-    # Domain writes touch only domain rows; a rejected batch changes nothing.
-    @abstractmethod
-    def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
-        """Register domains in batch; existing names are skipped.
-
-        Returns:
-            The newly registered domains.
-        """
-
-    @abstractmethod
-    def update_domains(self, space_id: str, updates: list[DomainUpdate]) -> None:
-        """Rename domains and update their descriptions in one write.
-
-        Args:
-            updates: One per domain_id; new_domain None keeps the name, description None keeps
-                it and "" clears it.
-        """
-
-    @abstractmethod
-    def delete_domains(self, space_id: str, domain_ids: list[str]) -> None:
-        """Delete domains of a space; unknown ids are ignored.
-
-        A domain still used by a topic rejects the whole batch.
-        """
-
-    @abstractmethod
-    def list_domains(self, space_id: str) -> list[Domain]:
-        """List every domain of a space, earlier batches first, then by name."""
 
     # ---------- topic and entry reads ----------
     @abstractmethod

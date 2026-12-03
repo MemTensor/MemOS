@@ -28,24 +28,10 @@ CREATE TABLE IF NOT EXISTS project_memory.spaces (
 -- 按项目列出空间
 CREATE INDEX IF NOT EXISTS idx_spaces_project ON project_memory.spaces (project_id);
 
--- 领域
-CREATE TABLE IF NOT EXISTS project_memory.domains (
-    id              TEXT PRIMARY KEY,                       -- 内部 domain_id
-    space_id        TEXT NOT NULL,
-    domain          TEXT NOT NULL,                          -- 对外领域名称
-    description     TEXT NOT NULL DEFAULT '',
-    create_time     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    update_time     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,  -- 删除空间时级联删除领域
-    UNIQUE (space_id, domain),
-    UNIQUE (space_id, id)                                   -- 供主题表做同空间外键
-);
-
 -- 主题
 CREATE TABLE IF NOT EXISTS project_memory.topics (
     id                  TEXT PRIMARY KEY,                       -- 主题 ID，存储层生成，以 topic_ 开头
     space_id            TEXT NOT NULL,                          -- 所属空间
-    domain_id           TEXT NOT NULL,                          -- 所属领域，须属于同一空间
     topic_name          TEXT NOT NULL,                          -- 名称
     topic_summary       TEXT NOT NULL,                          -- 摘要
     topic_description   TEXT NOT NULL,                          -- 描述
@@ -69,13 +55,12 @@ CREATE TABLE IF NOT EXISTS project_memory.topics (
     anchor_keys         TEXT[] NOT NULL DEFAULT '{}',           -- 由 anchors 派生的检索键，与 anchors 同次写入
 
     UNIQUE (space_id, id),                                      -- 供条目表做同空间外键
-    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,  -- 删除空间时级联删除主题
-    FOREIGN KEY (space_id, domain_id) REFERENCES project_memory.domains (space_id, id)  -- 领域被引用时禁止删除
+    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE   -- 删除空间时级联删除主题
 );
+-- 空间内按更新时间分页
+CREATE INDEX IF NOT EXISTS idx_topics_space_updated ON project_memory.topics (space_id, update_time DESC, id);
 -- 空间内按会话时间（last_chat_time）分页
 CREATE INDEX IF NOT EXISTS idx_topics_space_last_chat   ON project_memory.topics (space_id, last_chat_time DESC, id);
--- 空间内按领域筛选、检查领域引用
-CREATE INDEX IF NOT EXISTS idx_topics_space_domain      ON project_memory.topics (space_id, domain_id);
 -- 同会话召回、search 的 conversation_id 优先（conversation_ids @> ARRAY[:conversation_id]）
 CREATE INDEX IF NOT EXISTS idx_topics_conversation_ids  ON project_memory.topics USING gin (conversation_ids);
 -- 主题向量召回
@@ -114,7 +99,7 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     CHECK ((entry_type = 'decision' AND status <> 0) = (parent_decision_id IS NOT NULL))  -- 决策的旧结论、冲突项必须挂到所属决策
 );
 -- 按主题读取当前条目，并按 chat_time 排序
-CREATE INDEX IF NOT EXISTS idx_entries_topic_chat ON project_memory.project_entries (topic_id, entry_type, status, chat_time DESC, id);
+CREATE INDEX IF NOT EXISTS idx_entries_topic ON project_memory.project_entries (topic_id, entry_type, status, chat_time);
 -- 读取一条决策的旧结论与冲突项
 CREATE INDEX IF NOT EXISTS idx_entries_parent     ON project_memory.project_entries (parent_decision_id, status, chat_time) WHERE parent_decision_id IS NOT NULL;
 -- 空间内按类型、状态筛选

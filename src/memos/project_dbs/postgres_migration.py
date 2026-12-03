@@ -71,6 +71,23 @@ def is_legacy_layout(cursor: Any, schema: str = SCHEMA) -> bool:
         return bool({"time", "history"} & _columns(cur, schema, "project_entries"))
 
 
+def retire_domains(cur: Any, schema: str) -> bool:
+    """Keep legacy classifications for recovery while detaching them from live Topics."""
+    removed = False
+    if "domain_id" in _columns(cur, schema, "topics"):
+        cur.execute(
+            f"""UPDATE {schema}.topics
+                SET extra = extra || jsonb_build_object('legacy_domain_id', domain_id)
+                WHERE domain_id IS NOT NULL"""
+        )
+        cur.execute(f"ALTER TABLE {schema}.topics DROP COLUMN domain_id")
+        removed = True
+    if _exists(cur, schema, "domains"):
+        cur.execute(f"ALTER TABLE {schema}.domains RENAME TO legacy_domains_v2")
+        removed = True
+    return removed
+
+
 def upgrade_spec_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> bool:
     """Bring an install of an earlier spec revision up to date: messages.msg_seq became
     message_seq, messages.attachments was added, and the turns and message_chunks tables were
@@ -101,6 +118,7 @@ def migrate_legacy_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> dict[s
         renamed = _rename_legacy_tables(cur, schema)
         _migrate_spaces(cur, schema)
         _migrate_topics(cur, schema)
+        retire_domains(cur, schema)
         counts = _migrate_entries(cur, schema)
         cur.execute(ddl)  # new messages / episodes tables and the spec indexes
         if "messages" in renamed:

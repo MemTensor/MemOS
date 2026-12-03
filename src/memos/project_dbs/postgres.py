@@ -20,14 +20,10 @@ from typing import Any, Literal
 from memos.configs.project_db import PostgresProjectDBConfig
 from memos.dependency import require_python_package
 from memos.log import get_logger
-from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB
+from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import (
     AmbiguousConversationError,
-    DomainAlreadyExistsError,
-    DomainInUseError,
-    DomainLimitExceededError,
     DomainNotFoundError,
-    DomainRenameConflictError,
     LeaseLostError,
     ProjectDBError,
     QueryAbortedError,
@@ -42,7 +38,6 @@ from memos.project_dbs.item import (
     ChunkHit,
     ConversationMessage,
     Domain,
-    DomainUpdate,
     EntryHit,
     EntryStatus,
     Episode,
@@ -65,6 +60,7 @@ from memos.project_dbs.item import (
 from memos.project_dbs.postgres_migration import (
     is_legacy_layout,
     migrate_legacy_layout,
+    retire_domains,
     upgrade_spec_layout,
 )
 from memos.project_dbs.postgres_rows import (
@@ -94,7 +90,6 @@ __all__ = [
     "install_schema",
     "is_legacy_layout",
     "migrate_legacy_layout",
-    "rename_conflict",
     "render_ddl",
     "required_extensions",
     "write_change_set",
@@ -164,12 +159,14 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
             migrate_legacy_layout(cur, ddl, schema)
             return "migrated"
         upgraded = upgrade_spec_layout(cur, ddl, schema)
+        upgraded = retire_domains(cur, schema) or upgraded
         # Indexes added after the first install; the DDL is IF NOT EXISTS throughout.
         missing = []
         for added in (
             "idx_episodes_previous",
             "idx_topics_space_last_chat",
-            "idx_entries_topic_chat",
+            "idx_topics_space_updated",
+            "idx_entries_topic",
             "add_jobs",
         ):
             cur.execute("SELECT to_regclass(%s)", (f"{schema}.{added}",))
@@ -178,30 +175,10 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
         if missing:
             cur.execute(ddl)
         if upgraded or missing:
-            # Superseded by the conversation-time indexes above.
-            cur.execute(
-                f"DROP INDEX IF EXISTS {schema}.idx_topics_space_updated, "
-                f"{schema}.idx_entries_topic"
-            )
+            # Superseded by the revised entry index.
+            cur.execute(f"DROP INDEX IF EXISTS {schema}.idx_entries_topic_chat")
             return "upgraded" if upgraded else "updated"
     return "current"
-
-
-def rename_conflict(names: dict[str, str], updates: list[DomainUpdate]) -> ProjectDBError:
-    """The error for an update_domains batch that hit the unique name of the space, from the
-    space's current domains (domain_id -> name, read after the failed write rolled back): the
-    first item in request order whose new name is the current name of another domain or the
-    new name of an earlier item. DomainAlreadyExistsError if no item matches (the domains
-    changed in between)."""
-    taken: set[str] = set()
-    for item in updates:
-        old, new = names.get(item.domain_id), item.new_domain
-        if old is None or new is None:
-            continue
-        if new in taken or any(n == new and i != item.domain_id for i, n in names.items()):
-            return DomainRenameConflictError(f"Domain rename conflict: {old} -> {new}", old, new)
-        taken.add(new)
-    return DomainAlreadyExistsError("Domain rename conflicts with an existing name")
 
 
 # ---------- rows of the retrieval reads: Episodes, messages, Turns ----------
@@ -416,7 +393,6 @@ class PostgresProjectDB(BaseProjectDB):
     _SPACE_COLS = "id, project_id, space_name, instructions, create_time, update_time, clear_time"
     # Add-only columns: read by get_space alone, so the hot paths never parse them.
     _SPACE_ADD_COLS = "resource_bindings, last_formation_time, formation_version"
-    _DOMAIN_COLS = "id, space_id, domain, description"
 
     @staticmethod
     def _space(row: tuple) -> Space:
@@ -424,43 +400,6 @@ class PostgresProjectDB(BaseProjectDB):
                  "clear_time", "resource_bindings", "last_formation_time",
                  "formation_version")  # fmt: skip
         return Space.model_validate(dict(zip(names, row, strict=False)))
-
-    @staticmethod
-    def _domain(row: tuple) -> Domain:
-        return Domain(id=row[0], space_id=row[1], domain=row[2], description=row[3])
-
-    def _lock_space(self, cur: Any, space_id: str) -> None:
-        """Lock the space row for a domain batch so concurrent batches run one at a time and
-        the cap cannot be overshot. FOR NO KEY UPDATE lets topic inserts (FOR KEY SHARE
-        through the foreign key) go on. A missing space locks nothing."""
-        cur.execute(
-            f"SELECT 1 FROM {self.schema}.spaces WHERE id = %s FOR NO KEY UPDATE", (space_id,)
-        )
-
-    def _insert_domains(self, cur: Any, space_id: str, domains: list[Domain]) -> list[Domain]:
-        """Insert in one statement and return the newly registered rows, in insert order;
-        existing names are skipped. A missing space is SpaceNotFoundError (foreign key)."""
-        from psycopg2 import errors
-        from psycopg2.extras import execute_values
-
-        try:
-            rows = execute_values(
-                cur,
-                f"""INSERT INTO {self.schema}.domains (id, space_id, domain, description)
-                    VALUES %s ON CONFLICT (space_id, domain) DO NOTHING
-                    RETURNING {self._DOMAIN_COLS}""",
-                [(str(uuid.uuid4()), space_id, item.domain, item.description) for item in domains],
-                fetch=True,
-            )
-        except errors.ForeignKeyViolation as e:
-            raise SpaceNotFoundError(f"Space not found: {space_id}") from e
-        return [self._domain(row) for row in rows]
-
-    @staticmethod
-    def _limit_exceeded(space_id: str) -> DomainLimitExceededError:
-        return DomainLimitExceededError(
-            f"Space {space_id} would exceed {MAX_DOMAINS_PER_SPACE} domains"
-        )
 
     def create_space(
         self,
@@ -477,35 +416,23 @@ class PostgresProjectDB(BaseProjectDB):
                 (space_id, project_id, space_name, instructions or None),
             )
             space = self._space(cur.fetchone())
-            # The space is not visible to others yet, so the inserted rows are all its domains.
-            created = self._insert_domains(cur, space_id, domains) if domains else []
-            if len(created) > MAX_DOMAINS_PER_SPACE:
-                raise self._limit_exceeded(space_id)  # rolls the space back too
-        return space, created
+        return space, []
 
     def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
         ordered = list(dict.fromkeys(space_ids))
         if not ordered:
             return []
-        cols = ", ".join(f"s.{name}" for name in self._SPACE_COLS.split(", "))
         with self._tx() as cur:
-            # Each space once with no domain, plus one row per registered domain asked for.
             cur.execute(
-                f"""SELECT {cols}, d.domain FROM {self.schema}.spaces s
-                    LEFT JOIN {self.schema}.domains d
-                        ON d.space_id = s.id AND d.domain = ANY(%s)
-                    WHERE s.id = ANY(%s)""",
-                (list(domains or []), ordered),
+                f"SELECT {self._SPACE_COLS} FROM {self.schema}.spaces WHERE id = ANY(%s)",
+                (ordered,),
             )
-            rows = cur.fetchall()
-        found = {row[0]: self._space(row[:-1]) for row in rows}
-        registered = {(row[0], row[-1]) for row in rows if row[-1] is not None}
-        missing_spaces = [s for s in ordered if s not in found]
-        if missing_spaces:
-            raise SpaceNotFoundError(f"Space not found: {missing_spaces}")
-        missing = [(s, d) for s in ordered for d in domains or [] if (s, d) not in registered]
+            found = {row[0]: self._space(row) for row in cur.fetchall()}
+        missing = [space for space in ordered if space not in found]
         if missing:
-            raise DomainNotFoundError(f"Domain not registered (space, domain): {missing}")
+            raise SpaceNotFoundError(f"Space not found: {missing}")
+        if domains:
+            raise DomainNotFoundError("Domain filters are no longer supported")
         return [found[space_id] for space_id in ordered]
 
     def update_space(
@@ -525,7 +452,7 @@ class PostgresProjectDB(BaseProjectDB):
             )
 
     def delete_space(self, space_id: str) -> None:
-        # Domains, topics, entries and Episodes go with it through ON DELETE CASCADE.
+        # Topics, entries and Episodes go with it through ON DELETE CASCADE.
         # TODO(add-migration): Episodes go before their add_jobs rows, the reverse of the Add
         # writes (add_jobs first), so this can deadlock with them; lock add_jobs first.
         with self._tx() as cur:
@@ -540,92 +467,6 @@ class PostgresProjectDB(BaseProjectDB):
             )
             row = cur.fetchone()
         return self._space(row) if row else None
-
-    # ---------- domains ----------
-    def create_domains(self, space_id: str, domains: list[Domain]) -> list[Domain]:
-        if not domains:
-            return []
-        with self._tx() as cur:
-            # Lock, insert, count: the count is a new statement after the lock was granted, so
-            # it sees the batches committed before ours; exceeding the cap rolls ours back.
-            self._lock_space(cur, space_id)
-            added = self._insert_domains(cur, space_id, domains)
-            cur.execute(
-                f"SELECT count(*) FROM {self.schema}.domains WHERE space_id = %s", (space_id,)
-            )
-            if cur.fetchone()[0] > MAX_DOMAINS_PER_SPACE:
-                raise self._limit_exceeded(space_id)
-        return added
-
-    def update_domains(self, space_id: str, updates: list[DomainUpdate]) -> None:
-        from psycopg2 import errors
-
-        if not updates:
-            return
-        # Renames apply row by row, so a chained rename (a -> c with b -> a) may pass or fail
-        # depending on row order; swaps and two items with the same new name always fail.
-        rows = ", ".join(["(%s, %s::text, %s::text)"] * len(updates))
-        params = [v for u in updates for v in (u.domain_id, u.new_domain, u.description)]
-        try:
-            with self._tx() as cur:
-                cur.execute(
-                    f"""UPDATE {self.schema}.domains d
-                        SET domain = COALESCE(v.new_domain, d.domain),
-                            description = COALESCE(v.description, d.description),
-                            update_time = now()
-                        FROM (VALUES {rows}) AS v(id, new_domain, description)
-                        WHERE d.space_id = %s AND d.id = v.id
-                        RETURNING d.id""",
-                    [*params, space_id],
-                )
-                found = {row[0] for row in cur.fetchall()}
-                missing = next((u.domain_id for u in updates if u.domain_id not in found), None)
-                if missing is not None:  # raised inside the transaction: the batch rolls back
-                    raise DomainNotFoundError(f"Domain not found: {missing}", missing)
-        except errors.UniqueViolation as e:
-            # (space_id, domain) is unique: find the rename that hit it, on this path only.
-            names = {d.id: d.domain for d in self.list_domains(space_id)}
-            raise rename_conflict(names, updates) from e
-
-    def delete_domains(self, space_id: str, domain_ids: list[str]) -> None:
-        from psycopg2 import errors
-
-        if not domain_ids:
-            return
-        try:
-            with self._tx() as cur:
-                cur.execute(
-                    f"DELETE FROM {self.schema}.domains WHERE space_id = %s AND id = ANY(%s)",
-                    (space_id, list(domain_ids)),
-                )
-        except errors.ForeignKeyViolation as e:
-            # topics.domain_id references domains: any referenced domain rejects the batch.
-            names = self._domains_in_use(space_id, domain_ids)
-            raise DomainInUseError(
-                f"Domains still referenced by topics in space {space_id}: {names}", names
-            ) from e
-
-    def _domains_in_use(self, space_id: str, domain_ids: list[str]) -> list[str]:
-        """Names of the given domains that a topic references, in list order."""
-        with self._tx() as cur:
-            cur.execute(
-                f"""SELECT d.domain FROM {self.schema}.domains d
-                    WHERE d.space_id = %s AND d.id = ANY(%s) AND EXISTS (
-                        SELECT 1 FROM {self.schema}.topics t
-                        WHERE t.space_id = d.space_id AND t.domain_id = d.id)
-                    ORDER BY d.create_time, d.domain""",
-                (space_id, list(domain_ids)),
-            )
-            return [row[0] for row in cur.fetchall()]
-
-    def list_domains(self, space_id: str) -> list[Domain]:
-        with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {self._DOMAIN_COLS} FROM {self.schema}.domains
-                    WHERE space_id = %s ORDER BY create_time, domain""",
-                (space_id,),
-            )
-            return [self._domain(row) for row in cur.fetchall()]
 
     # ---------- topic and entry reads ----------
     def list_topics(
@@ -643,7 +484,6 @@ class PostgresProjectDB(BaseProjectDB):
             total = cur.fetchone()[0]
             cur.execute(
                 f"""SELECT {_TOPIC_COLS} FROM {self.schema}.topics t
-                    JOIN {self.schema}.domains d ON d.id = t.domain_id
                     WHERE {where} ORDER BY {TOPIC_ORDER} LIMIT %s OFFSET %s""",
                 # LIMIT NULL is no limit
                 [*params, size, (page - 1) * size if size is not None else 0],
@@ -694,7 +534,7 @@ class PostgresProjectDB(BaseProjectDB):
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
         cur.execute(
             f"""SELECT {_TOPIC_COLS} FROM {self.schema}.topics t
-                JOIN {self.schema}.domains d ON d.id = t.domain_id WHERE t.id = ANY(%s)""",
+                WHERE t.id = ANY(%s)""",
             (list(topic_ids),),
         )
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
@@ -810,13 +650,11 @@ class PostgresProjectDB(BaseProjectDB):
         domains: list[str] | None,
         filters: list[TopicFilter] | None,
     ) -> tuple[str, list[Any]]:
-        """Conditions on topic `t` (joined with its domain `d`): in the spaces and domains,
-        within the topic time filters."""
+        """Restrict Topics to the requested spaces and time filters."""
         params: list[Any] = [list(space_ids)]
         where = "t.space_id = ANY(%s)"
         if domains:
-            where += " AND d.domain = ANY(%s)"
-            params.append(list(domains))
+            raise DomainNotFoundError("Domain filters are no longer supported")
         where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         return where, params
 
@@ -827,15 +665,12 @@ class PostgresProjectDB(BaseProjectDB):
         domains: list[str] | None,
         filters: list[TopicFilter] | None,
     ) -> tuple[str, str, list[Any]]:
-        """Joins and conditions keeping entries `alias` in the spaces; their topic `t` and its
-        domain `d` are joined only when the domains or the topic time filters need them."""
+        """Restrict Entries to the requested spaces and Topic time fields."""
         joins, where, params = "", f"{alias}.space_id = ANY(%s)", [list(space_ids)]
-        if domains or filters:
-            joins = f" JOIN {self.schema}.topics t ON t.id = {alias}.topic_id"
         if domains:
-            joins += f" JOIN {self.schema}.domains d ON d.id = t.domain_id"
-            where += " AND d.domain = ANY(%s)"
-            params.append(list(domains))
+            raise DomainNotFoundError("Domain filters are no longer supported")
+        if filters:
+            joins = f" JOIN {self.schema}.topics t ON t.id = {alias}.topic_id"
         where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         return joins, where, params
 
@@ -869,8 +704,7 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(
                 f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
                         %s = ANY(t.conversation_ids) AS in_conversation
-                    FROM {self.schema}.topics t
-                    JOIN {self.schema}.domains d ON d.id = t.domain_id{terms}
+                    FROM {self.schema}.topics t{terms}
                     WHERE {where} AND {match}
                     ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
                     LIMIT %s""",
@@ -1051,9 +885,8 @@ class PostgresProjectDB(BaseProjectDB):
         )  # fmt: skip
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
-    # A message or Turn is read through an Episode that is visible: in the given spaces (None:
-    # any) and of a topic in the given domains (None or []: any); each one through the first
-    # such Episode by space id, then Episode id. clear_space deletes a space's Episodes, so no
+    # A message or Turn is read through the first Episode visible in the given spaces, ordered
+    # by space id and Episode id. clear_space deletes a space's Episodes, so no
     # Episode from before a clear is left to hide.
     def _visible(
         self, space_ids: list[str] | None, domains: list[str] | None = None
@@ -1065,10 +898,7 @@ class PostgresProjectDB(BaseProjectDB):
             where += " AND e.space_id = ANY(%s)"
             params.append(list(space_ids))
         if domains:
-            where += f""" AND EXISTS (SELECT 1 FROM {self.schema}.topics t
-                JOIN {self.schema}.domains d ON d.id = t.domain_id
-                WHERE t.id = e.topic_id AND t.space_id = e.space_id AND d.domain = ANY(%s))"""
-            params.append(list(domains))
+            raise DomainNotFoundError("Domain filters are no longer supported")
         return where, params
 
     def _covering_episode(
