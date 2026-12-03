@@ -123,7 +123,7 @@ export async function readTranscript(path: string, sourceNamespace=path): Promis
     const occurrence=(duplicates.get(identity ?? signature) ?? 0)+1;duplicates.set(identity ?? signature,occurrence);
     // Retain versions of growing/rewritten records; never collapse identical separate source occurrences.
     const sourceId=identity ? `${sourceNamespace}:${identity}:${signature}` : `${sourceNamespace}:record:${signature}:${occurrence}`;
-    rows.push({sourceId,raw,message:asMessage(raw),nativeTurnId:textField(item,'turn_id','prompt_id','generation_id','turnId') ?? (typeof item.turnId==='number'?String(item.turnId):undefined) ?? textField(payload,'turn_id')});
+    rows.push({sourceId,raw,message:asMessage(raw),nativeTurnId:textField(item,'turn_id','prompt_id','promptId','generation_id','turnId') ?? (typeof item.turnId==='number'?String(item.turnId):undefined) ?? textField(payload,'turn_id')});
   }
   return rows;
 }

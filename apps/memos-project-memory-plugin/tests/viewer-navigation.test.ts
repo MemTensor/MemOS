@@ -19,7 +19,7 @@ class Element {
     return this.children.flatMap(child => [...(selector.startsWith('.') ? child.className.split(' ').includes(selector.slice(1)) : child.tagName === selector) ? [child] : [], ...child.querySelectorAll(selector)]);
   }
   querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
-  click() { this.listeners.click?.({ currentTarget: this, target: this }); }
+  click() { if (!this.disabled) return this.listeners.click?.({ currentTarget: this, target: this }); }
   get text(): string { return this.textContent + this.children.map(node => node.text).join(''); }
 }
 const agentSelector = '#session-filters select[name="agent"]';
@@ -34,12 +34,13 @@ async function harness() {
   (globalThis as any).document = document;
   // @ts-expect-error browser module intentionally has no separate declaration file
   const view = await import('../viewer/view.js');
-  const requests: Array<{ path: string; finish(body: unknown): void }> = [];
-  const fetch = (path: string) => new Promise(resolve => requests.push({ path, finish: body => resolve({ ok: true, json: async () => body }) }));
+  const requests: Array<{ path: string; options?: any; finish(body: unknown, status?: number): void }> = [];
+  const fetch = (path: string, options: any) => new Promise(resolve => requests.push({ path, options, finish: (body, status = 200) => resolve({ ok: status < 400, status, json: async () => body }) }));
   const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
   const context: any = { ...view, document, fetch, Date, window: { location: { hash: '' }, scrollTo() {}, addEventListener() {} } };
   runInNewContext(source + `\nglobalThis.testApp = {
-    setState(next) { state = next; }, setPage(next) { window.location.hash = '#' + next; }, openSession, renderSessions,
+    setState(next) { state = next; }, setPage(next) { window.location.hash = '#' + next; }, openSession, renderSessions, renderAgents,
+    agentReload() { reload = renderAgents; },
     selection() { return {project: selectedProject,session: selectedSession,page: tracePage}; }
   };`, context);
   const state = {
@@ -79,4 +80,41 @@ test('Agent then project selection isolates equal names, scopes options and rest
   assert.equal(h.app.selection().project,'p2');
   assert.equal(h.app.selection().session,'other');
   assert.equal(h.app.selection().page,1);
+});
+
+
+test('Agent installation shows pending and failure at its own card, then changes state after a successful retry', async () => {
+  const h = await harness();
+  h.app.setPage('agents'); h.app.agentReload();
+  const agent = { id: 'qwenwork-cn', name: '千问办公', installed: false, detected: true, versions: ['2.3.4'] };
+  const loading = h.app.renderAgents(); h.requests.at(-1)!.finish([agent]); await loading;
+  const card = h.node('#agent-list').children[0]!;
+  const directory = card.querySelector('input');
+  assert.ok(directory, 'first installation must accept the host-provided directory before it exists');
+  directory.value = '/Users/example/.qwenworkcn/identities/' + 'a'.repeat(64) + '/skills';
+  const install = card.querySelector('button')!;
+  const pending = install.click();
+  assert.equal(install.disabled, true);
+  const notice = card.querySelector('.notice');
+  assert.ok(notice, 'installation feedback must be visible inside the clicked Agent card');
+  assert.equal(notice.hidden, false);
+  assert.match(notice.text, /正在安装/);
+  assert.equal(h.requests.at(-1)!.path, '/api/adapters/qwenwork-cn/install');
+  assert.equal(JSON.parse(h.requests.at(-1)!.options.body).skillDirectory, directory.value);
+  h.requests.at(-1)!.finish({ error: '请指定千问办公当前账号的个人 Skill 目录。' }, 400);
+  await pending;
+  assert.equal(install.disabled, false);
+  assert.match(notice.text, /失败.*指定/);
+  assert.match(notice.className, /error/);
+  assert.ok(directory.value.endsWith('/skills'));
+  directory.value = '/Users/example/.qwenworkcn/identities/' + 'b'.repeat(64) + '/skills';
+  const retry = install.click();
+  assert.match(notice.text, /正在安装/);
+  assert.equal(JSON.parse(h.requests.at(-1)!.options.body).skillDirectory, directory.value);
+  h.requests.at(-1)!.finish({ installed: true });
+  await new Promise(resolve => setImmediate(resolve));
+  h.requests.at(-1)!.finish([{ ...agent, installed: true }]);
+  await retry;
+  assert.match(h.node('#agent-list').text, /已适配/);
+  assert.doesNotMatch(h.node('#agent-list').text, /安装 MemOS 接入/);
 });
