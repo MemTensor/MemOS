@@ -725,7 +725,7 @@ def test_unparsed_attachments_are_not_sent_and_long_ones_are_trimmed_first():
 
 def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     body = "x" * 200
-    messages = [row(f"m{i}", "user", body, role_id="alice") for i in range(1, 6)]
+    messages = [row(f"m{i}", "user", body, role_id="alice", turn_id=f"t{i}") for i in range(1, 6)]
     first = {
         "episode_summary": "先按 x 做",
         "drafts": [
@@ -749,3 +749,33 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     assert writer.calls[1][1]["running_summary"] == "先按 x 做"
     assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
     assert result["episode_summary"] == "先按 x 做，再看后续"
+
+
+def test_extraction_windows_keep_a_multiple_user_request_intact():
+    text = "x" * 170
+    messages = [
+        row("request", "user", text, turn_id="request"),
+        row("follow", "user", text, turn_id="request"),
+        row("result", "assistant", "Done.", turn_id="request"),
+        row("first", "user", text, turn_id="first", chat_time="2026-11-19T08:00:00+08:00"),
+        row("last", "user", "Thanks.", turn_id="last"),
+    ]
+    previous = row("earlier", "user", "An earlier task.", turn_id="earlier")
+    writer = Writer({"episode_summary": "", "drafts": []})
+
+    extract_episode(
+        writer,
+        {"id": "episode", "previous": {"episode_summary": "Earlier summary."}},
+        messages,
+        [previous],
+        input_budget=300,
+    )
+
+    assert len(writer.calls) == 2
+    first, second = (call[1] for call in writer.calls)
+    assert [row["id"] for row in first["episode"]] == ["first"]
+    assert [row["id"] for row in second["episode"]] == ["request", "follow", "result", "last"]
+    assert first["previous_summary"] == "Earlier summary."
+    assert [row["id"] for row in first["prior"]] == ["earlier"]
+    assert not second["prior"]
+    assert "previous_summary" not in second
