@@ -75,31 +75,30 @@ def _draft(content="B 方案", message="m1", time="2026-10-30T10:00:00+08:00", *
     ("row", "action", "target"),
     [
         ({"decision_id": None, "action": "add"}, "add", None),
-        ({"decision_id": "d1", "action": "reaffirm"}, "reaffirm", "d1"),
-        ({"decision_id": "d1", "action": "revise"}, "revise", "d1"),
-        ({"decision_id": "d1", "action": "join"}, "reaffirm", "d1"),  # earlier vocabulary
-        ({"decision_id": "d1", "action": "rewrite"}, "revise", "d1"),
+        ({"decision_id": "d1", "action": "reaffirm"}, "join", "d1"),
+        ({"decision_id": "d1", "action": "revise"}, "rewrite", "d1"),
+        ({"decision_id": "d1", "action": "join"}, "join", "d1"),  # earlier vocabulary
+        ({"decision_id": "d1", "action": "rewrite"}, "rewrite", "d1"),
+        ({"decision_id": "d1", "action": "conflict"}, "rewrite", "d1"),
         ({"decision_id": "d9", "action": "revise"}, "add", None),  # not recalled
     ],
 )
-def test_decide_has_only_add_reaffirm_and_revise(row, action, target):
+def test_decide_returns_the_guarded_action(row, action, target):
     plan = dec.decide(_draft(), row, {"d1": _decision()})
     assert (plan.action, plan.decision_id) == (action, target)
 
 
-def test_any_user_revises_and_no_conflict_is_kept():
-    """单用户场景：没有负责人之分，也不再挂冲突项。"""
+def test_another_users_different_conclusion_is_kept_as_a_conflict():
     d = _decision()
     other = DecisionDraft("m2", "改成 B", "B 方案", user_id="user_c", name="用户C",
                           time="2026-10-30T10:00:00+08:00", change_reason="A 方案太慢")  # fmt: skip
     plan = dec.decide(other, {"decision_id": "d1", "action": "revise"}, {"d1": d})
-    assert plan.action == "revise"
-    after = dec.apply(d, plan, other, "conv")
-    assert (after.content, after.user_ids, after.conflicts) == ("B 方案", ["user_c"], [])
-    (old,) = after.history
-    assert (old.content, old.user_ids, old.source.message_id) == ("A 方案", ["user_b"], "m0")
-    assert (old.reason, old.change_source.message_id, old.change_source.quote) == (
-        "A 方案太慢", "m2", "改成 B"
+    assert plan.action == "conflict" and plan.guarded
+    after, _ = dec.apply(d, plan, other, "conv")
+    assert (after.content, after.user_ids, after.history) == ("A 方案", ["user_b"], [])
+    (conflict,) = after.conflicts
+    assert (conflict.content, conflict.user_ids, conflict.source.message_id) == (
+        "B 方案", ["user_c"], "m2"
     )  # fmt: skip
     assert after.version == d.version + 1 and d.content == "A 方案", "输入不变"
 
@@ -107,13 +106,13 @@ def test_any_user_revises_and_no_conflict_is_kept():
 def test_reaffirm_keeps_the_conclusion_and_takes_the_later_time():
     d = _decision()
     later_draft = _draft("A 方案", time="2026-10-31T10:00:00+08:00")
-    after = dec.apply(d, dec.Plan(action="reaffirm", decision_id="d1"), later_draft, "c")
+    after, _ = dec.apply(d, dec.Plan(action="reaffirm", decision_id="d1"), later_draft, "c")
     assert (after.content, after.history) == ("A 方案", [])
     assert after.time == "2026-10-31T10:00:00+08:00"
-    earlier = dec.apply(d, dec.Plan(action="reaffirm"), _draft("A 方案", time="2026-10-01"), "c")
+    earlier, _ = dec.apply(d, dec.Plan(action="reaffirm"), _draft("A 方案", time="2026-10-01"), "c")
     assert earlier.time == d.time, "重申不把时间往回拨"
     newcomer = DecisionDraft("m5", "q", "A 方案", user_id="user_c", name="用户C", time="")
-    joined = dec.apply(d, dec.Plan(action="reaffirm"), newcomer, "c")
+    joined, _ = dec.apply(d, dec.Plan(action="reaffirm"), newcomer, "c")
     assert joined.user_ids == ["user_b", "user_c"]
 
 
@@ -123,10 +122,10 @@ def test_a_late_older_statement_never_overrides_the_newer_conclusion():
     assert plan.action == dec.OP_SKIP and plan.guarded
 
 
-def test_revising_to_the_same_text_is_a_reaffirmation():
+def test_revising_to_the_same_text_is_a_join():
     same = _draft("A  方案")
     plan = dec.decide(same, {"decision_id": "d1", "action": "revise"}, {"d1": _decision()})
-    assert plan.action == "reaffirm" and plan.guarded
+    assert (plan.action, plan.same_as) == ("join", "current") and plan.guarded
 
 
 def test_complete_decision_update_requires_add_or_an_existing_decision():
@@ -139,21 +138,24 @@ def test_complete_decision_update_requires_add_or_an_existing_decision():
 
     assert answer(decision_id=None, action="add")[0]["action"] == "add"
     assert answer(decision_id="d1", action="revise")[0]["action"] == "revise"
+    assert answer(decision_id="d1", action="conflict")[0]["action"] == "conflict"
+    assert answer(decision_id="d1", same_as="current", action="resolve")[0]["action"] == "resolve"
     for bad in (
         {"decision_id": None, "action": "revise"},
         {"action": "add"},
         {"decision_id": "d9", "action": "reaffirm"},
-        {"decision_id": "d1", "action": "conflict"},
         {"decision_id": "d1", "action": "add"},
+        {"decision_id": "d1", "same_as": "c9", "action": "join"},
+        {"decision_id": "d1", "action": "skip"},
     ):
         with pytest.raises(ModelError, match="Decision update"):
             answer(**bad)
 
 
-def test_decision_update_has_no_conflict_or_ruling_vocabulary():
-    for word in ("same_as", "conflict", "resolve", "informed", "adopts", "approved_by", "listed"):
-        assert word not in dec.DECISION_UPDATE
-    assert '"reaffirm"' in dec.DECISION_UPDATE and '"revise"' in dec.DECISION_UPDATE
+def test_decision_update_keeps_conflict_and_resolution_vocabulary():
+    for word in ("same_as", "conflict", "resolve", "rewrite", "join", "adopts"):
+        assert word in dec.DECISION_UPDATE
+    assert "不同用户" in dec.DECISION_UPDATE and "同一位用户" in dec.DECISION_UPDATE
 
 
 def test_invariant_owner_not_empty():
@@ -170,7 +172,7 @@ def test_sibling_rules_from_one_message_never_revise_each_other():
     row = {"decision_id": "d1", "action": "revise"}
     plan = dec.decide(sibling, row, {"d1": d})
     assert plan.action == "add" and plan.decision_id is None and plan.guarded
-    assert dec.decide(_draft("每道菜留样 150 克。", "m-later"), row, {"d1": d}).action == "revise"
+    assert dec.decide(_draft("每道菜留样 150 克。", "m-later"), row, {"d1": d}).action == "rewrite"
 
 
 # ── 经验 ───────────────────────────────────────────────────────────────────
