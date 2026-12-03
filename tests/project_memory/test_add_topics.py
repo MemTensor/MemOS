@@ -103,7 +103,7 @@ def test_an_unassigned_episode_is_staged(add_store, project_db, space):
     assert acceptance.status("t1", "member")["status"] == "completed"
 
 
-def test_formation_attaches_new_topics_under_a_default_domain(add_store, project_db, space):
+def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space):
     hub = hub_for()
     wake = Mock()
     acceptance = AddAcceptance(add_store, db=project_db)
@@ -114,8 +114,7 @@ def test_formation_attaches_new_topics_under_a_default_domain(add_store, project
     drain(project_db, steps)
     # The second Episode carries Formation: both go to one new Topic in stage 3.
     (topic,) = add_store.read_topics("s")
-    assert (topic["domain"], topic["topic_name"]) == ("default", "Connection pool sizing")
-    assert [d.domain for d in project_db.list_domains("s")] == ["default"]
+    assert (topic["space_id"], topic["topic_name"]) == ("s", "Connection pool sizing")
     carrier = add_store.load_episode(second)
     assert (carrier["stage"], carrier["outcome"], carrier["topic_id"]) == (
         4,
@@ -132,19 +131,6 @@ def test_formation_attaches_new_topics_under_a_default_domain(add_store, project
     assert set(topic["extra"]["metadata_pending"]) == {first, second}
     wake.assert_called()
     assert add_store.read_space("s")["formation_version"] == 1
-
-
-def test_new_topics_take_the_earliest_registered_domain(add_store, project_db, space):
-    with add_store.transaction() as cursor:
-        cursor.execute(
-            """INSERT INTO domains (id, space_id, domain, create_time)
-               VALUES ('late', 's', 'ops', now()), ('early', 's', 'dev', now() - interval '1 day')"""
-        )
-    acceptance = AddAcceptance(add_store, db=project_db)
-    _add(acceptance, "t1", "Pool size is 8 connections.")
-    drain(project_db, _steps(project_db, add_store, hub_for(), formation_count=1))
-    (topic,) = add_store.read_topics("s")
-    assert (topic["domain_id"], topic["domain"]) == ("early", "dev")
 
 
 def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, space, monkeypatch):
