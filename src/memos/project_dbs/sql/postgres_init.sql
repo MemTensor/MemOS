@@ -193,7 +193,7 @@ CREATE TABLE IF NOT EXISTS project_memory.turns (
     project_id          TEXT NOT NULL,                          -- 租户
     conversation_key    TEXT NOT NULL,                          -- 同 messages
     turn_id             TEXT NOT NULL,                          -- 本轮第一条消息的 message_id
-    message_ids         TEXT[] NOT NULL,                        -- 本轮消息，按 message_seq 排列；过短的成员原话并入上一轮
+    message_ids         TEXT[] NOT NULL,                        -- 本次请求首次受理的非 system 消息，按 message_seq 排列
     content             TEXT NOT NULL,                          -- 问答骨架：成员原话、最后一条 Agent 回复、用到的工具名
     embedding           vector({embedding_dimension}),          -- 问答骨架的检索向量；受理不调模型，由 Add 后台补齐
 
