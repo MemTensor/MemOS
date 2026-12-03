@@ -36,21 +36,13 @@ def world(pg_db):
                       (%s, %s, 'd', '2026-01-01T00:00:00+00:00')""",
             (a, p1, b, p1, c, p2, d, p1),
         )
-        domains = [(f"{a}_dev", a, "dev"), (f"{a}_ops", a, "ops"), (f"{b}_dev", b, "dev"),
-                   (f"{c}_dev", c, "dev"), (f"{d}_dev", d, "dev")]  # fmt: skip
-        for row in domains:
-            cur.execute(
-                "INSERT INTO project_memory.domains (id, space_id, domain) VALUES (%s, %s, %s)",
-                row,
-            )
-        topics = [(f"{h}_ta", a, f"{a}_dev"), (f"{h}_to", a, f"{a}_ops"),
-                  (f"{h}_tb", b, f"{b}_dev"), (f"{h}_tc", c, f"{c}_dev"),
-                  (f"{h}_td", d, f"{d}_dev")]  # fmt: skip
+        topics = [(f"{h}_ta", a), (f"{h}_to", a), (f"{h}_tb", b),
+                  (f"{h}_tc", c), (f"{h}_td", d)]  # fmt: skip
         for row in topics:
             cur.execute(
-                """INSERT INTO project_memory.topics (id, space_id, domain_id, topic_name,
+                """INSERT INTO project_memory.topics (id, space_id, topic_name,
                        topic_summary, topic_description, first_chat_time, last_chat_time)
-                   VALUES (%s, %s, %s, 'n', 's', 'd', now(), now())""",
+                   VALUES (%s, %s, 'n', 's', 'd', now(), now())""",
                 row,
             )
         calls = json.dumps([{"id": "call1", "name": "run"}])
@@ -127,8 +119,7 @@ def space_sets(w):
 
 def scopes(w):
     for spaces in space_sets(w):
-        for domains in (None, ["dev"], ["ops"]):
-            yield spaces, domains
+        yield spaces, None
 
 
 def test_episode_visibility(pg_db, world):
@@ -139,8 +130,6 @@ def test_episode_visibility(pg_db, world):
     }
     assert f"{h}_ed2" in found  # in a cleared space, created after the clear
     assert f"{h}_ea3" not in found  # empty summary
-    ops = pg_db.search_episodes_by_fulltext(None, None, "rollback", ["ops"], 20)
-    assert [x.episode.id for x in ops] == [f"{h}_ea2"]  # domain of the Episode's topic
     assert pg_db.search_episodes_by_fulltext(None, [world["a"]], "  ", None, 5) == []
     assert pg_db.search_episodes_by_embedding(None, [world["a"]], Q, None, 0) == []
     (hit,) = pg_db.search_episodes_by_fulltext(None, [world["c"]], "rollback", None, 5)
