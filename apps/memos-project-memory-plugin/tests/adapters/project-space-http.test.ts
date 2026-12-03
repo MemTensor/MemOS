@@ -10,7 +10,7 @@ import { PluginService } from '../../src/server/service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 const execute = promisify(execFile);
 
-test('dialog CLI and current launcher manage one project across bind, local list, unbind and expiry', async t => {
+for (const agentType of ['qwen-code', 'qwenwork-cn']) test(`${agentType}: dialog CLI and current launcher manage one project across bind, local list, unbind and expiry`, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pm-project-http-'));
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
   const calls: string[] = [];
@@ -28,7 +28,7 @@ test('dialog CLI and current launcher manage one project across bind, local list
     await new Promise<void>(resolve => server.close(() => resolve())); service.close();
     await rm(directory, { recursive: true, force: true });
   });
-  const identity = { agentType: 'qwen-code', nativeSessionId: 'dialog', cwd: '/current-project', event: 'turn-start', turnKey: 'one' };
+  const identity = { agentType, nativeSessionId: 'dialog', cwd: '/current-project', event: 'turn-start', turnKey: 'one' };
   const context = await service.createContext(identity);
   assert.match(context.createIdentifiers, /unbind --space-id '<按解绑规则确定的 Space ID>'/);
   assert.match(context.createIdentifiers, /--space-id '<用户提供的 Space ID>'/);

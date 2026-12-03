@@ -94,7 +94,7 @@ test('OpenCode preparation ignores an explicitly uninstalled alternate version a
 test('every adapter remains unchanged on consecutive deployments', async t => {
   for (const profile of profiles) {
     const options = await fixture(t);
-    await installAdapter(profile.id, options);
+    await installAdapter(profile.id, { ...options, ...(profile.id === 'qwenwork-cn' ? { skillDirectory: join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills') } : {}) });
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = await updateInstalledAdapters(options);
       assert.deepEqual(result.map(({ id, status }) => ({ id, status })), [{ id: profile.id, status: 'unchanged' }]);

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,6 +57,10 @@ test('managed legacy service is replaced on the same port, preserving SQLite and
   const health = await (await fetch(old.url + '/api/health')).json() as any;
   assert.equal(health.apiVersion, LOCAL_API_VERSION); assert.equal(health.runtimeRevision, currentRuntimeRevision());
   assert.equal(await ensure(directory), old.url);
+  // Sandboxed agents may read the endpoint and use loopback HTTP without writing service locks.
+  chmodSync(directory, 0o500);
+  try { assert.equal(await ensure(directory), old.url); }
+  finally { chmodSync(directory, 0o700); }
   assert.equal(JSON.parse(readFileSync(join(directory, 'service.json'), 'utf8')).pid, endpoint.pid);
   const restored = new Store(join(directory, 'memory.sqlite'));
   assert.deepEqual(restored.binding(project.scopeId)?.spaceIds, ['saved-space']); restored.close();

@@ -100,11 +100,12 @@ async function withStartupLock(work: (previousUrl?: string) => Promise<string>):
 }
 let starting: Promise<string> | null = null;
 async function startService(): Promise<string> {
+    const existing = await running();
     if (process.env.MEMOS_PM_URL) {
-        const existing = await running();
         if (existing) return existing.url;
         throw new Error('指定本地服务不可用');
     }
+    if (existing && compatible(existing)) return existing.url;
     return withStartupLock(startManagedService);
 }
 async function startManagedService(previousUrl?: string): Promise<string> {

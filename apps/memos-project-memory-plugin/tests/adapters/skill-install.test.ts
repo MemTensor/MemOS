@@ -17,7 +17,8 @@ async function fixture(t: test.TestContext) {
 
 test('adapters supporting Space management deploy all five Skills with its native commands and uninstalls owned files', async t => {
   for (const profile of profiles.filter(profile => profile.id !== 'doubao-work')) {
-    const options = await fixture(t), result = await installAdapter(profile.id, options);
+    const options = await fixture(t);
+    const result = await installAdapter(profile.id, { ...options, ...(profile.id === 'qwenwork-cn' ? { skillDirectory: join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills') } : {}) });
     const paths = result.files.filter(path => path.endsWith('.md'));
     assert.deepEqual(paths.filter(path => path.endsWith('/SKILL.md')).map(path => /\/(memos-[^/]+)\/SKILL.md$/.exec(path)![1]).sort(), skills.map(name => `memos-${name}`).sort(), profile.id);
     const contents = new Map(await Promise.all(paths.map(async path => [path, await readFile(path, 'utf8')] as const)));
@@ -47,7 +48,7 @@ test('adapters supporting Space management deploy all five Skills with its nativ
       assert.match(create, /RLM_SESSION_ID/);
     }
     if (['cursor-cli', 'grok-build'].includes(profile.id)) assert.match(create, /--context "\$MEMOS_PM_CREATE_CONTEXT"/);
-    await uninstallAdapter(profile.id, options);
+    await uninstallAdapter(profile.id, { ...options, ...(profile.id === 'qwenwork-cn' ? { skillDirectory: join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills') } : {}) });
     for (const path of result.files.filter(path => path.endsWith('.md') || /\.(?:mjs|js|ts)$/.test(path))) await assert.rejects(readFile(path), { code: 'ENOENT' }, `${profile.id}: ${path}`);
   }
 });

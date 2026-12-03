@@ -3,13 +3,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PluginService } from '../../src/server/service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
-test('real Hook subprocess creates context while unbound and only the following user turn reaches add/message', async t => {
+for (const agent of ['qwen-code', 'qwenwork-cn']) test(`${agent}: real Hook subprocess creates context while unbound and only the following user turn reaches add/message`, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'memos-hook-create-'));
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
   service.configure({ apiKey: 'fixture-key' });
@@ -27,13 +27,20 @@ test('real Hook subprocess creates context while unbound and only the following 
     await new Promise<void>(resolve => server.close(() => resolve())); service.close();
     await rm(directory, { recursive: true, force: true });
   });
+  const transcript: unknown[] = [];
   async function hook(name: string, promptId: string, extra: Record<string, unknown>) {
-    const child = spawn(process.execPath, ['src/adapters/qwen-code/index.ts', name], {
+    if (agent === 'qwenwork-cn') {
+      const role = name === 'UserPromptSubmit' ? 'user' : 'assistant';
+      transcript.push({ type: role, sessionId: 'dialog', uuid: `${promptId}:${role}`, ...(role === 'user' ? { promptId } : {}),
+        timestamp: extra.timestamp, message: { role, content: extra.submitted_prompt ?? extra.prompt ?? extra.last_assistant_message } });
+      await writeFile(join(directory, 'hook.jsonl'), transcript.map(row => JSON.stringify(row)).join('\n') + '\n');
+    }
+    const child = spawn(process.execPath, [`src/adapters/${agent}/index.ts`, name], {
       env: { ...process.env, MEMOS_PM_URL: url, MEMOS_PM_DATA_DIR: directory }, stdio: ['pipe', 'pipe', 'pipe'],
     });
     let output = '', errors = '';
     child.stdout.on('data', value => output += value); child.stderr.on('data', value => errors += value);
-    child.stdin.end(JSON.stringify({ session_id: 'dialog', cwd: '/session-project', hook_event_name: name, prompt_id: promptId, ...extra }));
+    child.stdin.end(JSON.stringify({ session_id: 'dialog', cwd: '/session-project', hook_event_name: name, ...(agent === 'qwenwork-cn' ? { transcript_path: join(directory, 'hook.jsonl') } : { prompt_id: promptId }), ...extra }));
     const [code] = await once(child, 'close'); assert.equal(code, 0, errors);
     return output ? JSON.parse(output) : undefined;
   }

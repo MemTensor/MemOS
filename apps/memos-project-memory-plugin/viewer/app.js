@@ -31,8 +31,8 @@ function clearNotices() {
     const notice = $(selector); setText(notice, ''); notice.hidden = true;
   }
 }
-function notifyAgent(message, error = false) {
-  const notice = $('#agent-notice'); setText(notice, errorText(message)); notice.hidden = false;
+function notifyAgent(message, error = false, notice = $('#agent-notice')) {
+  setText(notice, errorText(message)); notice.hidden = false;
   notice.className = error ? 'notice error' : 'notice';
 }
 function notify(message, error = false) {
@@ -697,14 +697,15 @@ function agentUsageNotes(agent) {
   };
   return agent.limitations?.length ? notes[agent.id] ?? agent.limitations.map(errorText) : [];
 }
-async function changeAdapter(agent, operation) {
+async function changeAdapter(agent, operation, notice, skillDirectory) {
   const generation = noticeGeneration;
   const current = () => pageName() === 'agents' && generation === noticeGeneration;
   const label = { install: t("安装"), repair: t("更新"), uninstall: t("卸载") }[operation];
+  if (current()) notifyAgent(t("{0} 接入正在{1}…", agent.name ?? agent.id, label), false, notice);
   try {
-    await api(`/api/adapters/${encodeURIComponent(agent.id)}/${operation}`, {});
+    await api(`/api/adapters/${encodeURIComponent(agent.id)}/${operation}`, skillDirectory === undefined ? {} : { skillDirectory });
   } catch (error) {
-    if (current()) notifyAgent(t("{0} 接入{1}失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true);
+    if (current()) notifyAgent(t("{0} 接入{1}失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true, notice);
     return;
   }
   if (current()) notifyAgent(agentActionMessage(agent, operation));
@@ -726,11 +727,21 @@ async function renderAgents() {
       for (const text of usageNotes) items.append(el('li', text));
       notes.append(el('summary', t("使用提示")), items); card.append(notes);
     }
-    const controls = el('div', '', 'actions');
-    for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("卸载 MemOS 接入"), 'uninstall']] : [[t("安装 MemOS 接入"), 'install']]) {
-      controls.append(button(label, () => changeAdapter(agent, operation), operation === 'install' ? '' : 'secondary'));
+    let skillDirectory;
+    if (agent.id === 'qwenwork-cn' && !agent.installed) {
+      const label = el('label', t("千问办公个人 Skill 目录"));
+      skillDirectory = el('input'); skillDirectory.type = 'text'; skillDirectory.name = 'skillDirectory';
+      attr(skillDirectory, 'aria-label', t("千问办公个人 Skill 目录"));
+      attr(skillDirectory, 'placeholder', t("填写千问办公当前账号的目录绝对路径"));
+      label.append(skillDirectory);
+      card.append(label, el('p', t("当前版本需手动指定一次宿主提供的路径；目录尚不存在也可安装，后续更新自动沿用。"), 'muted'));
     }
-    card.append(controls); list.append(card);
+    const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
+    notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
+    for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("卸载 MemOS 接入"), 'uninstall']] : [[t("安装 MemOS 接入"), 'install']]) {
+      controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value), operation === 'install' ? '' : 'secondary'));
+    }
+    card.append(controls, notice); list.append(card);
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));
 }
