@@ -11,10 +11,11 @@ from uuid import uuid4
 import pytest
 
 from memos.llms.usage import CHAT, record_usage
-from memos.project_memory.add_metrics import allocate, attribute, episode_timeline
+from memos.project_memory.add_metrics import allocate, attribute, episode_timeline, task_metrics
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
+from tests.project_memory.helpers import add_store_on, task_status
 
 
 T0 = datetime(2026, 11, 23, 8, 0, tzinfo=timezone.utc)
@@ -91,11 +92,16 @@ def test_timeline_separates_queue_run_and_retry_wait():
 
 
 @pytest.fixture
+def add_store(store):
+    return store
+
+
+@pytest.fixture
 def store():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("PG_TEST_DSN is required")
-    db = PostgresAddStore(
+    db = add_store_on(
         {"dsn": dsn, "schema_name": f"add_metrics_{uuid4().hex}", "embedding_dimension": 3},
     )
     with db.transaction() as cur:
@@ -108,10 +114,10 @@ def store():
         from psycopg2 import sql
 
         cur.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
-    db.close()
+    db.pool.closeall()
 
 
-def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
+def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", "2")
     clock = {"now": T0}
     queue = []
@@ -146,7 +152,8 @@ def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
         )
 
     def metrics(task_id):
-        return runtime.status(task_id, "member")["memory_views"]["project"]["metrics"]
+        with store.transaction(readonly=True) as cursor:
+            return task_metrics(cursor, "project", task_id, "member")
 
     add("task-a", "a" * 300)
     open_metrics = metrics("task-a")
@@ -192,10 +199,10 @@ def test_merged_episode_bills_each_add_by_its_turns(store, monkeypatch):
     assert a["total_tokens"] + b["total_tokens"] == 1601
     assert first["usage"]["complete"] and second["usage"]["complete"]
     assert first["usage"]["attribution"] == "turn_characters"
-    json.dumps(runtime.status("task-a", "member"))  # The status route returns raw JSON.
+    json.dumps(metrics("task-a"))  # metrics stay JSON-serializable
 
 
-def test_usage_without_provider_counts_is_not_complete(store):
+def test_usage_without_provider_counts_is_not_complete(store, project_db):
     queue = []
     hub = Mock()
 
@@ -213,7 +220,8 @@ def test_usage_without_provider_counts_is_not_complete(store):
         )
     )["task_id"]
     runtime.handle([queue.pop()])
-    metrics = runtime.status(task, "member")["memory_views"]["project"]["metrics"]
+    with store.transaction(readonly=True) as cursor:
+        metrics = task_metrics(cursor, "project", task, "member")
     assert metrics["completed_at"] is not None
     assert metrics["usage"]["models"][0]["calls_without_usage"] == 1
     assert metrics["usage"]["complete"] is False
@@ -275,9 +283,7 @@ def test_episode_finished_before_event_recording_uses_its_update_time():
     assert timeline["processing_ms"] == 8000
 
 
-def test_space_clear_finishes_the_adds_it_failed(store):
-    from memos.project_memory.add_view import RelationalProjectView
-
+def test_space_clear_removes_the_adds_it_cleared(store, project_db):
     runtime = EpisodeAddRuntime(store, Mock(), Mock(), Mock(), RuntimeSettings())
     task = runtime.accept(
         SimpleNamespace(
@@ -287,11 +293,13 @@ def test_space_clear_finishes_the_adds_it_failed(store):
             messages=[{"role": "user", "content": "We decided to keep weekly reviews."}],
         )
     )["task_id"]
-    RelationalProjectView(store).clear_space_topics("test")
-    metrics = runtime.status(task, "member")["memory_views"]["project"]["metrics"]
-    (episode,) = metrics["episodes"]
-    assert episode["outcome"] == "failed" and not episode["finished_estimated"]
-    assert metrics["closed_at"] is not None and metrics["completed_at"] is not None
+    assert task_status(store, project_db, task) is not None
+    project_db.clear_space("test")
+    # The Episode, its job and its events are deleted with the space's memory.
+    assert task_status(store, project_db, task) is None
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT count(*) AS n FROM add_episode_events")
+        assert cursor.fetchone()["n"] == 0
 
 
 def test_embedding_backends_without_usage_make_the_bill_incomplete(store):
@@ -316,15 +324,8 @@ def test_upgrade_installs_the_event_table_on_an_existing_schema(store):
     with store.transaction() as cur:
         cur.execute("DROP TABLE add_episode_events")
     upgraded = PostgresAddStore(
-        {
-            "dsn": os.environ["PG_TEST_DSN"],
-            "schema_name": store.schema_name,
-            "embedding_dimension": 3,
-        },
+        {"schema_name": store.schema_name, "embedding_dimension": 3}, pool=store.pool
     )
-    try:
-        with upgraded.transaction(readonly=True) as cur:
-            cur.execute("SELECT to_regclass('add_episode_events') IS NOT NULL AS present")
-            assert cur.fetchone()["present"]
-    finally:
-        upgraded.close()
+    with upgraded.transaction(readonly=True) as cur:
+        cur.execute("SELECT to_regclass('add_episode_events') IS NOT NULL AS present")
+        assert cur.fetchone()["present"]

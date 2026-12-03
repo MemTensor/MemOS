@@ -1,0 +1,258 @@
+"""PostgreSQL-only: the Add queue framework (Worker, AddQueue, QueueSettings) with fake steps."""
+
+import threading
+import time
+import uuid
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+from memos.project_dbs.item import AddOutcome, AddStage, JsonPart
+from memos.project_memory.add_queue import AddQueue, BaseStep, QueueSettings, StepResult, Worker
+from memos.project_memory.add_queue import worker as worker_module
+from memos.project_memory.add_queue.steps import EntryStep, ExtractStep, SegmentStep, TopicStep
+from tests.project_dbs.conftest import pg_conn, pg_db  # noqa: F401
+from tests.project_dbs.test_add_jobs import add_job, job_row
+from tests.project_memory.helpers import reset_project_hooks
+
+
+LEASE = timedelta(minutes=5)
+
+
+@pytest.fixture(autouse=True)
+def no_other_jobs(pg_db):  # noqa: F811
+    """Claims are schema-wide: start every test without jobs left by others."""
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.add_jobs")
+
+
+@pytest.fixture
+def space(pg_db):  # noqa: F811
+    space, _ = pg_db.create_space(f"queue-{uuid.uuid4().hex}", "s")
+    yield space.id
+    pg_db.delete_space(space.id)
+
+
+@dataclass
+class SummaryResult(StepResult):
+    summary: str = ""
+
+
+class FakeExtract(BaseStep):
+    """S2 stand-in: sets job fields in run, writes the Episode summary in save."""
+
+    stage = AddStage.EXTRACT
+
+    def __init__(self, db, *, fail_run=False, fail_save=False):
+        super().__init__(db)
+        self.fail_run = fail_run
+        self.fail_save = fail_save
+        self.saved = []
+
+    def run(self, job):
+        if self.fail_run:
+            raise RuntimeError("model down")
+        job.outcome = AddOutcome.STAGED
+        job.drafts = [JsonPart.model_validate({"draft": job.episode_id})]
+        return SummaryResult(AddStage.ORGANIZE_TOPICS, summary=f"sum {job.episode_id}")
+
+    def save(self, tx, job, result):
+        self.db.update_episode(tx, job.episode_id, result.summary, None)
+        if self.fail_save:
+            raise RuntimeError("save broke")
+        self.saved.append(job.episode_id)
+
+
+def summary_of(pg_db, episode_id):  # noqa: F811
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT episode_summary FROM project_memory.episodes WHERE id = %s", (episode_id,)
+        )
+        return cur.fetchone()[0]
+
+
+def claim(pg_db):  # noqa: F811
+    return pg_db.claim_job(AddStage.EXTRACT, LEASE)
+
+
+def test_run_job_advances_with_the_job_fields_and_the_business_writes(pg_db, space):  # noqa: F811
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    step = FakeExtract(pg_db)
+    Worker(pg_db, step, 1, LEASE).run_job(claim(pg_db))
+
+    stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
+    assert (stage, outcome, attempt, token, leased, error) == (3, "staged", 0, None, False, None)
+    assert drafts == [{"draft": episode}]  # set on the job in run, written by advance_job
+    assert summary_of(pg_db, episode) == f"sum {episode}"
+    assert step.saved == [episode]
+
+
+def test_a_failed_save_rolls_the_stage_back_and_counts(pg_db, space):  # noqa: F811
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    Worker(pg_db, FakeExtract(pg_db, fail_save=True), 1, LEASE).run_job(claim(pg_db))
+
+    stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
+    assert (stage, outcome, attempt, token, leased) == (2, "pending", 1, None, False)
+    assert error == {"type": "RuntimeError", "message": "save broke"}
+    assert drafts == []
+    assert summary_of(pg_db, episode) is None  # the save before the error rolled back
+
+
+def test_the_third_failure_marks_the_job_failed(pg_db, space):  # noqa: F811
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    worker = Worker(pg_db, FakeExtract(pg_db, fail_run=True), 1, LEASE)
+    for attempt in (1, 2, 3):
+        worker.run_job(claim(pg_db))
+        assert job_row(pg_db, episode)[:3] == (
+            2, "failed" if attempt == 3 else "pending", attempt
+        )  # fmt: skip
+    assert claim(pg_db) is None  # a failed job is not claimed again
+
+
+def test_a_lost_lease_drops_the_result(pg_db, space):  # noqa: F811
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    job = claim(pg_db)
+    step = FakeExtract(pg_db)
+    Worker(pg_db, step, 1, LEASE).run_job(job.model_copy(update={"lease_token": "taken"}))
+
+    stage, outcome, attempt, token, *_ = job_row(pg_db, episode)
+    assert (stage, outcome, attempt, token) == (2, "pending", 0, job.lease_token)
+    assert summary_of(pg_db, episode) is None
+    assert step.saved == []
+
+
+def test_worker_threads_drain_the_stage_and_stop_promptly(pg_db, space):  # noqa: F811
+    episodes = [add_job(pg_db, space, AddStage.EXTRACT, conversation=f"c{i}") for i in range(5)]
+    worker = Worker(pg_db, FakeExtract(pg_db), 2, LEASE)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while any(job_row(pg_db, e)[0] != 3 for e in episodes):
+            assert time.monotonic() < deadline, "jobs were not drained"
+            time.sleep(0.05)
+    finally:
+        began = time.monotonic()
+        worker.stop()
+    assert time.monotonic() - began < 3  # idle waits are interrupted
+    assert not [t for t in threading.enumerate() if t.name.startswith("project-add-s2")]
+
+
+def test_settings_from_env(monkeypatch):
+    assert QueueSettings.from_env().worker is False  # off unless switched on
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", "true")
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S3_THREADS", "5")
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_LEASE_SECONDS", "30")
+    settings = QueueSettings.from_env()
+    assert (settings.worker, settings.threads(AddStage.ORGANIZE_TOPICS), settings.lease_seconds) == (
+        True, 5, 30
+    )  # fmt: skip
+    assert settings.threads(AddStage.SEGMENT) == 2
+    with pytest.raises(ValueError):
+        QueueSettings(s1_threads=0)
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", " TRUE ")
+    assert QueueSettings.from_env().worker is True
+    for name, value in (("WORKER", "yes"), ("S1_THREADS", "abc"), ("LEASE_SECONDS", "1.5")):
+        monkeypatch.setenv(f"PROJECT_MEMORY_ADD_{name}", value)
+        with pytest.raises(ValueError, match=f"PROJECT_MEMORY_ADD_{name}"):
+            QueueSettings.from_env()
+        monkeypatch.delenv(f"PROJECT_MEMORY_ADD_{name}")
+
+
+def test_queue_needs_one_step_per_stage_and_honours_the_switch(pg_db):  # noqa: F811
+    steps = [SegmentStep(pg_db), ExtractStep(pg_db), TopicStep(pg_db), EntryStep(pg_db)]
+    with pytest.raises(ValueError, match="One step per stage"):
+        AddQueue(pg_db, steps[:3], QueueSettings())
+    with pytest.raises(ValueError, match="One step per stage"):
+        AddQueue(pg_db, [*steps[:3], SegmentStep(pg_db)], QueueSettings())
+
+    queue = AddQueue(pg_db, steps[::-1], QueueSettings(s2_threads=3))
+    assert [(w.step.stage, w.threads) for w in queue.workers] == [(1, 2), (2, 3), (3, 2), (4, 2)]
+    queue.start()  # the switch is off by default: no threads
+    assert all(w._executor is None for w in queue.workers)
+    queue.stop()
+
+    queue = AddQueue(pg_db, steps, QueueSettings(worker=True, s1_threads=1, s2_threads=1,
+                                                 s3_threads=1, s4_threads=1))  # fmt: skip
+    queue.start()  # no jobs in the table, so the skeleton steps are never run
+    try:
+        names = {t.name.rsplit("_", 1)[0] for t in threading.enumerate()}
+        assert {f"project-add-s{i}" for i in (1, 2, 3, 4)} <= names
+    finally:
+        queue.stop()
+    assert not [t for t in threading.enumerate() if t.name.startswith("project-add-s")]
+
+
+class FlakyDB:
+    """claim_job raises once, then hands out one job; fail_job raises too."""
+
+    def __init__(self):
+        self.claims = 0
+        self.failed = []
+
+    def claim_job(self, stage, lease):
+        self.claims += 1
+        if self.claims == 1:
+            raise RuntimeError("database down")
+        if self.claims == 2:
+            return SimpleNamespace(episode_id="ep", stage=stage, lease_token="t")
+        return None
+
+    @contextmanager
+    def transaction(self, snapshot=True):
+        yield None
+
+    def fail_job(self, job, error):
+        self.failed.append(error)
+        raise RuntimeError("database down")
+
+
+def test_the_loop_survives_claim_and_failure_errors(monkeypatch):
+    monkeypatch.setattr(worker_module, "IDLE_SECONDS", 0.01)
+    db = FlakyDB()
+    worker = Worker(db, FakeExtract(db, fail_run=True), 1, LEASE)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 5
+        while db.claims < 5:
+            assert time.monotonic() < deadline, "the loop stopped claiming"
+            time.sleep(0.01)
+    finally:
+        worker.stop()
+    assert db.failed == [{"type": "RuntimeError", "message": "model down"}]
+    worker.start()  # a stopped worker starts again
+    try:
+        claims = db.claims
+        deadline = time.monotonic() + 5
+        while db.claims == claims:
+            assert time.monotonic() < deadline, "the restarted worker does not claim"
+            time.sleep(0.01)
+    finally:
+        worker.stop()
+
+
+def test_bad_queue_settings_fail_the_plugin_before_anything_starts(monkeypatch):
+    from memos.project_memory.plugin import CommunityProjectMemoryPlugin
+
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S1_THREADS", "abc")
+    plugin = CommunityProjectMemoryPlugin()
+    plugin.on_load()
+    shared = {
+        "project_db": Mock(),
+        "redis_client": Mock(),
+        "mem_scheduler": SimpleNamespace(use_redis_queue=True, disabled_handlers=()),
+        "submit_scheduler_messages": Mock(),
+        "project_add_store": Mock(),
+    }
+    try:
+        with patch("memos.project_memory.plugin.EpisodeAddRuntime") as runtime:
+            with pytest.raises(ValueError, match="PROJECT_MEMORY_ADD_S1_THREADS"):
+                plugin._build_service(shared)
+            runtime.assert_not_called()
+        assert plugin._add_queue is None
+    finally:
+        reset_project_hooks()

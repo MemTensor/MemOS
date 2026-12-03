@@ -4,9 +4,16 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
 
-from memos.project_memory.add_layout import load_topics
+from memos.project_dbs.base import BaseProjectDB
+from memos.project_dbs.exceptions import (
+    DomainNotFoundError,
+    QueryAbortedError,
+    SpaceNotFoundError,
+)
+from memos.project_dbs.item import Decision, Experience, TimeRange, TopicFilter
+from memos.project_memory import evidence_reads
+from memos.project_memory.add_layout import entry_item
 from memos.project_memory.index import Vector
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.views import (
@@ -14,7 +21,6 @@ from memos.project_memory.views import (
     budget,
     entry_view,
     parse_topic_filters,
-    time_key,
     topic_detail,
 )
 
@@ -31,17 +37,23 @@ class UnknownDomainError(ValueError):
     pass
 
 
+class EvidenceUnavailableError(LookupError):
+    pass
+
+
 @dataclass(frozen=True)
 class Scope:
     tenant: str | None
     spaces: tuple[str, ...] | None
     domains: tuple[str, ...] = ()
+    domain_ids: frozenset[str] | None = None
 
     def params(self) -> dict:
         return {
             "tenant": self.tenant,
             "spaces": None if self.spaces is None else list(self.spaces),
             "domains": list(self.domains),
+            "domain_ids": sorted(self.domain_ids) if self.domain_ids is not None else None,
         }
 
 
@@ -51,116 +63,69 @@ class Hit:
     data: dict
     score: float
     current_session: bool = False
-    kind: str | None = None
+    bucket: dict | None = None
+    entries: tuple["Hit", ...] = ()
 
     @property
     def key(self) -> tuple:
-        key = (self.group, self.data.get("space_id", ""), self.data["id"])
-        if self.kind in {"turn", "message"}:
-            return (*key, self.kind, self.data["conversation_id"])
-        return key
+        scope = self.bucket["cube_id"] if self.bucket is not None else self.data.get("space_id", "")
+        return self.group, scope, self.data["id"]
 
 
-SPACE = """(%(tenant)s::text IS NULL OR s.project_id=%(tenant)s)
-       AND (%(spaces)s::text[] IS NULL OR s.id=ANY(%(spaces)s))"""
-DOMAIN = "(cardinality(%(domains)s::text[])=0 OR d.domain=ANY(%(domains)s))"
-TOPICS = "FROM topics t JOIN spaces s ON s.id=t.space_id JOIN domains d ON d.id=t.domain_id"
-EPISODES = """FROM episodes e JOIN spaces s ON s.id=e.space_id
-              LEFT JOIN topics t ON t.id=e.topic_id AND t.space_id=e.space_id LEFT JOIN domains d ON d.id=t.domain_id"""
-LIVE = "(s.clear_time IS NULL OR e.create_time>s.clear_time)"
-MESSAGES = """ JOIN messages m ON m.project_id=s.project_id AND m.conversation_key=e.conversation_key
-               AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
-# Both ends of the ordered Turn must be visible together to return its skeleton.
-TURNS = """ JOIN turns u ON u.project_id=s.project_id AND u.conversation_key=e.conversation_key
-            JOIN messages first_msg ON (first_msg.project_id,first_msg.conversation_key,first_msg.message_id)=
-                (u.project_id,u.conversation_key,u.msg_ids[1])
-            JOIN messages last_msg ON (last_msg.project_id,last_msg.conversation_key,last_msg.message_id)=
-                (u.project_id,u.conversation_key,u.msg_ids[cardinality(u.msg_ids)])
-            AND first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"""
-TRACE_SCOPE = f"{SPACE} AND {DOMAIN} AND {LIVE}"
-EPISODE_COLS = "e.id, e.space_id, e.conversation_key AS conversation_id, e.topic_id"
-MESSAGE_COLS = """m.message_id AS id, m.message_id, m.conversation_key AS conversation_id,
-                  e.space_id, e.id AS episode_id, e.topic_id, m.content, m.role, m.role_id,
-                  m.role_name, m.agent_id, m.tool_calls, m.tool_call_id, m.chat_time, m.task_id AS source_task_id"""
-TURN_COLS = """u.turn_id AS id, u.turn_id, u.conversation_key AS conversation_id, u.msg_ids AS message_ids,
-               e.space_id, e.id AS episode_id, e.topic_id, u.content"""
-TS_QUERY = "replace(plainto_tsquery(%(config)s::regconfig,%(query)s)::text,' & ',' | ')::tsquery"
+def _topic_row(hit, semantic):
+    """A topic hit as the row the ranking reads: measure is the distance for vectors."""
+    return {
+        "id": hit.topic.id,
+        "space_id": hit.topic.space_id,
+        "kind": "topic",
+        "current": hit.in_conversation,
+        "measure": 1 - hit.score if semantic else hit.score,
+        "topic": hit.topic,
+    }
 
 
-def _evidence_source(kind: str) -> str:
-    """Choose one visible Episode per source before applying rank and LIMIT. A Turn
-    needs its entire interval; a Message needs only its own sequence number."""
-    if kind == "message":
-        source = "FROM messages m"
-        alias = "m"
-        bounds = "m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end"
-    else:
-        source = """FROM turns u
-                    JOIN messages first_msg ON (first_msg.project_id,first_msg.conversation_key,first_msg.message_id)=
-                        (u.project_id,u.conversation_key,u.msg_ids[1])
-                    JOIN messages last_msg ON (last_msg.project_id,last_msg.conversation_key,last_msg.message_id)=
-                        (u.project_id,u.conversation_key,u.msg_ids[cardinality(u.msg_ids)])"""
-        alias = "u"
-        bounds = (
-            "first_msg.msg_seq >= e.message_seq_start AND last_msg.msg_seq <= e.message_seq_end"
-        )
-    return f"""{source} JOIN LATERAL (
-               SELECT e.id,e.topic_id,e.space_id {EPISODES}
-               WHERE {TRACE_SCOPE} AND s.project_id={alias}.project_id
-                 AND e.conversation_key={alias}.conversation_key AND {bounds}
-               ORDER BY e.space_id,e.id LIMIT 1) e ON true"""
+def _entry_row(hit, semantic):
+    entry = hit.entry
+    return {
+        "id": entry.id,
+        "space_id": entry.space_id,
+        "topic_id": entry.topic_id,
+        "kind": entry.entry_type,
+        "current": False,  # the current-conversation boost is for topics only
+        "measure": 1 - hit.score if semantic else hit.score,
+        "entry": entry,
+    }
 
 
-def _ranked(cur, fields, source, where, params, alias, *, semantic=False, per_topic=False):
-    if semantic:
-        # Keep the distance expression indexable by pgvector.
-        measure = f"{alias}.embedding <=> %(vector)s::vector"
-        condition = f"{alias}.embedding IS NOT NULL"
-        order = "ASC"
-    else:
-        measure = f"ts_rank_cd({alias}.search_tsv, q)"
-        source += f" CROSS JOIN (SELECT {TS_QUERY} AS q) query_terms"
-        condition = f"{alias}.search_tsv @@ q"
-        order = "DESC"
-    statement = f"SELECT {fields}, {measure} AS measure {source} WHERE {where} AND {condition}"
-    if per_topic:
-        statement = f"""SELECT DISTINCT ON (topic_id,id) * FROM ({statement}) matches
-                        ORDER BY topic_id,id,measure {order}"""
-        statement = f"""SELECT * FROM (SELECT scored.*, row_number() OVER
-                   (PARTITION BY topic_id ORDER BY measure {order}, id) AS position
-                   FROM ({statement}) scored) ranked WHERE position<=%(k)s"""
-    cur.execute(
-        statement
-        + f" ORDER BY measure {order}"
-        + (", (%(session)s=ANY(conversation_ids)) DESC NULLS LAST" if alias in {"t", "x"} else "")
-        + ", id, space_id"
-        + (", conversation_id" if alias in {"u", "m"} else "")
-        + ("" if per_topic else " LIMIT %(k)s"),
-        params,
-    )
-    return cur.fetchall()
+def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
+    """The ranked rows of one lane: the storage search of `kind` (full text, or vector with
+    semantic)."""
+    spaces, domains, session = params["spaces"], params["domains"], params["session"]
+    query = params["vector"] if semantic else params["query"]
+    if kind == "topic":
+        search = db.search_topics_by_embedding if semantic else db.search_topics_by_fulltext
+        hits = search(cur, spaces, query, domains, top_k=params["k"], conversation_id=session)
+        return [_topic_row(hit, semantic) for hit in hits]
+    if kind == "entry":
+        search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
+        hits = search(
+            cur, spaces, query, domains=domains, top_k=params["entry_candidates"], per_topic=6,
+            entry_types=params["entry_types"], conversation_id=session,
+        )  # fmt: skip
+        return [_entry_row(hit, semantic) for hit in hits]
+    raise ValueError(f"Unknown recall lane {kind}")
 
 
-def _search_rows(cur, fields, source, where, params, alias, *, lexical=True, per_topic=False):
-    from psycopg2 import DataError, OperationalError
-
-    text = (
-        _ranked(cur, fields, source, where, params, alias, per_topic=per_topic) if lexical else []
-    )
+def _search_rows(db: BaseProjectDB, cur, kind, params):
+    text = _ranked(db, cur, kind, params)
     if params["vector"] is None:
         return text, [], True
-    cur.execute("SAVEPOINT semantic_search")
     try:
-        cur.execute(f"SET LOCAL statement_timeout = '{round(budget(75))}ms'")
-        semantic = _ranked(
-            cur, fields, source, where, params, alias, semantic=True, per_topic=per_topic
-        )
-    except (DataError, OperationalError):
-        cur.execute("ROLLBACK TO SAVEPOINT semantic_search")
+        # The vector lane has its own time budget; a failure keeps the text rows.
+        with db.savepoint(cur, budget(75)):
+            semantic = _ranked(db, cur, kind, params, semantic=True)
+    except QueryAbortedError:
         return text, [], True
-    finally:
-        cur.execute("RELEASE SAVEPOINT semantic_search")
-        cur.execute(f"SET LOCAL statement_timeout = '{round(budget(240))}ms'")
     return text, [r for r in semantic if 1 - r["measure"] >= 0.35], False
 
 
@@ -172,8 +137,7 @@ def _rank_topics(lexical, semantic, session):
         for rank, row in enumerate(rows, 1):
             key = row["id"]
             score = 1 - row["measure"] if is_vector else row["measure"] / (row["measure"] + 0.1)
-            current = bool(session and session in row["conversation_ids"])
-            if current and row["kind"] == "topic":
+            if row["current"] and row["kind"] == "topic":
                 score = min(1, score + 0.1)
             strength, rrf, _ = scores.get(key, (0, 0, row))
             scores[key] = max(strength, score), rrf + (0 if key in seen else 1 / (60 + rank)), row
@@ -181,9 +145,37 @@ def _rank_topics(lexical, semantic, session):
     return sorted(scores.values(), key=lambda item: (-item[0], -item[1], item[2]["id"]))
 
 
-def _snapshots(cur, ids, entry_ids=None):
-    rows = load_topics(cur, "t.id=ANY(%s)", (ids,), entry_ids=entry_ids) if ids else []
-    return {row["id"]: topic_snapshot(row).model_dump(exclude_none=True) for row in rows}
+def _entries(topic):
+    return [*topic.decisions, *topic.experiences, *topic.timeline]
+
+
+def _snapshot(topic, entries=None):
+    """The topic_snapshot of a project_dbs Topic: its header with the conversation times as
+    create_time / update_time, the entries (default: the Topic's own) as Add dicts."""
+    row = {
+        "id": topic.id,
+        "domain": topic.domain,
+        "topic_name": topic.topic_name,
+        "topic_summary": topic.topic_summary,
+        "topic_description": topic.topic_description,
+        "create_time": topic.first_chat_time,
+        "update_time": topic.last_chat_time,
+        "sources": [source.model_dump(mode="json", exclude_unset=True) for source in topic.sources],
+        **{field: [] for field in ENTRY_FIELDS.values()},
+    }
+    for entry in _entries(topic) if entries is None else entries:
+        item = entry_item(entry)
+        if entry.entry_type == "experience":
+            item.update(content=entry.content, version=entry.version)
+        row[ENTRY_FIELDS[entry.entry_type]].append(item)
+    return topic_snapshot(row).model_dump(exclude_none=True)
+
+
+def _in_scope(scope, topic):
+    """Whether a topic read by id lies in the scope (spaces, domain names)."""
+    return (scope.spaces is None or topic.space_id in scope.spaces) and (
+        not scope.domains or topic.domain in scope.domains
+    )
 
 
 def _header(snapshot):
@@ -194,14 +186,76 @@ def _items(snapshot):
     return [(kind, item) for kind, field in ENTRY_FIELDS.items() for item in snapshot[field]]
 
 
-def _topic_preview(snap, space):
-    data = topic_detail(_header(snap), space, [], False)
+def _component(header, item):
+    return {
+        **item,
+        "topic_id": header["id"],
+        "space_id": header["space_id"],
+        "domain": header["domain"],
+        "topic_name": header["topic_name"],
+    }
+
+
+def _search_source(conversation_id: str | None, message_id: str | None = None) -> dict:
+    source = {"conversation_id": conversation_id}
+    if message_id:
+        source["message_id"] = message_id
+    return source
+
+
+def _search_statement(card) -> dict:
+    return {
+        "content": card.content,
+        "create_time": card.create_time.isoformat(),
+        "user_ids": card.user_ids,
+    }
+
+
+def _search_entry(entry, topic, score: float) -> dict:
+    data = {
+        **_search_statement(entry),
+        "id": entry.id,
+        "topic_id": topic.id,
+        "space_id": topic.space_id,
+        "domain": topic.domain,
+        "relativity": score,
+    }
+    extra = entry.extra
+    if isinstance(entry, Decision):
+        if entry.history:
+            data["history"] = [
+                {**_search_statement(card), "reason": card.reason or None} for card in entry.history
+            ]
+        if entry.conflicts:
+            data["conflicts"] = [_search_statement(card) for card in entry.conflicts]
+    elif isinstance(entry, Experience):
+        # Keep the same lifecycle calculation as the detail view.
+        view = entry_view("experience", entry_item(entry), False)
+        data.update(
+            task_intent=extra.card.task_intent,
+            exp_status=extra.exp_status,
+            confidence=extra.confidence,
+            lifecycle=view["lifecycle"],
+        )
+    else:
+        data["sources"] = [
+            _search_source(extra.conversation_id, message_id) for message_id in extra.message_ids
+        ] or ([_search_source(extra.conversation_id)] if extra.conversation_id else [])
+        return data
+    data["sources"] = [
+        _search_source(source.conversation_id, source.message_id) for source in extra.sources
+    ]
+    return data
+
+
+def _topic_preview(snap, space, order):
+    data = topic_detail(_header(snap), space, [], True)
     for kind, field in ENTRY_FIELDS.items():
-        recent = sorted(snap[field], key=time_key, reverse=True)[:5]
+        recent = sorted(snap[field], key=lambda item: order[item["id"]])
         data[field] = [
             {
                 k: v
-                for k, v in entry_view(kind, item, False).items()
+                for k, v in entry_view(kind, item, True).items()
                 if k not in {"history", "conflicts"}
             }
             for item in recent
@@ -210,53 +264,43 @@ def _topic_preview(snap, space):
 
 
 class RetrievalStore:
-    def __init__(self, pool: Any, schema: str = "project_memory"):
-        self.pool = pool
-        self.schema = schema
+    def __init__(self, db: BaseProjectDB):
+        self.db = db
 
     @contextmanager
-    def cursor(self) -> Iterator[Any]:
+    def _evidence_cursor(self) -> Iterator:
+        """A dictionary cursor on the store schema for evidence_reads.
+        TODO(add migration): evidence_reads still runs its own SQL on Add's coming layout."""
         from psycopg2 import sql
         from psycopg2.extras import RealDictCursor
 
-        conn = self.pool.getconn()
-        try:
-            with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                cur.execute(
-                    sql.SQL("SET LOCAL search_path TO {}, public").format(
-                        sql.Identifier(self.schema)
-                    )
+        with (
+            self.db.transaction(budget(240)) as cur,
+            cur.connection.cursor(cursor_factory=RealDictCursor) as evidence,
+        ):
+            evidence.execute(
+                sql.SQL("SET LOCAL search_path TO {}, public").format(
+                    sql.Identifier(self.db.schema)
                 )
-                cur.execute(f"SET LOCAL statement_timeout = '{round(budget(240))}ms'")
-                yield cur
-        finally:
-            self.pool.putconn(conn)
+            )
+            yield evidence
 
     def validate(self, scope: Scope) -> Scope:
         if not scope.spaces:
             raise MissingSpaceError
-        with self.cursor() as cur:
-            cur.execute(
-                f"""SELECT s.project_id,s.id,d.domain FROM spaces s
-                         LEFT JOIN domains d ON d.space_id=s.id WHERE {SPACE}""",
-                scope.params(),
-            )
-            rows = cur.fetchall()
-        tenants = {r["project_id"] for r in rows}
-        if len(tenants) != 1 or set(scope.spaces) != {r["id"] for r in rows}:
-            raise MissingSpaceError
-        if any(
-            set(scope.domains) - {r["domain"] for r in rows if r["id"] == space}
-            for space in scope.spaces
-        ):
-            raise UnknownDomainError
-        return Scope(tenants.pop(), scope.spaces, scope.domains)
+        try:
+            spaces = self.db.assert_spaces(list(scope.spaces), list(scope.domains))
+        except SpaceNotFoundError as exc:
+            raise MissingSpaceError from exc
+        except DomainNotFoundError as exc:
+            raise UnknownDomainError from exc
+        projects = {space.project_id for space in spaces}
+        project_id = next(iter(projects)) if len(projects) == 1 else None
+        return Scope(project_id, scope.spaces, scope.domains, scope.domain_ids)
 
     def recall(
         self,
         scope: Scope,
-        channel: str,
         query: str,
         vector: Vector | None,
         session: str | None,
@@ -264,338 +308,257 @@ class RetrievalStore:
         threshold: float = 0.45,
     ) -> tuple[list[Hit], bool]:
         params = {
-            **scope.params(),
+            "spaces": list(scope.spaces or ()),
+            "domains": list(scope.domains),
             "k": max(10, limit * 2),
+            "entry_candidates": max(60, limit * 12),
             "query": query,
             "session": session,
-            "config": self.schema + ".zh",
-            "vector": vector.sql_value() if vector else None,
+            "vector": vector.values if vector else None,
         }
-        with self.cursor() as cur:
-            if channel == "project":
-                return self._topics(cur, params, session, threshold)
-            if channel == "episode":
-                return self._episodes(cur, params, session)
-            if channel == "trajectory":
-                return self._trajectory(cur, params, session)
-            raise ValueError("Unknown project recall channel")
+        with self.db.transaction(budget(240)) as cur:
+            return self._topics(cur, params, session, threshold)
 
     def _topics(self, cur, params, session, threshold):
-        cols = "t.id,t.space_id,t.conversation_ids,'topic' AS kind"
-        text, vec, partial = _search_rows(cur, cols, TOPICS, f"{SPACE} AND {DOMAIN}", params, "t")
-        roots = _rank_topics(text, vec, session)
-        ids = [r["id"] for _, _, r in roots][: params["k"]]
+        text, vec, partial = _search_rows(self.db, cur, "topic", params)
+        roots = {r["id"]: (score, rank, r) for score, rank, r in _rank_topics(text, vec, session)}
         entries = defaultdict(list)
-        if ids:
-            cols = """COALESCE(x.parent_decision_id,x.id) AS id,t.space_id,t.id AS topic_id,
-                      t.conversation_ids,x.entry_type AS kind"""
-            text, vec, missing = _search_rows(
-                cur,
-                cols,
-                TOPICS + " JOIN project_entries x ON x.topic_id=t.id",
-                "t.id=ANY(%(ids)s) AND (x.status=0 OR x.parent_decision_id IS NOT NULL)",
-                {**params, "ids": ids},
-                "x",
-                per_topic=True,
-            )
-            partial |= missing
-            for score, rank, row in _rank_topics(text, vec, session):
-                entries[row["topic_id"]].append((score, rank, row))
-        entry_ids = [row["id"] for ranked in entries.values() for _, _, row in ranked]
-        snapshots = _snapshots(cur, ids, entry_ids)
+        text, vec, missing = _search_rows(
+            self.db, cur, "entry", {**params, "entry_types": sorted(ENTRY_FIELDS)}
+        )
+        partial |= missing
+        for score, rank, row in _rank_topics(text, vec, session):
+            entries[row["topic_id"]].append((score, rank, row))
+
+        def priority(tid):
+            root = roots.get(tid, (0, 0, None))
+            score, rank, _ = max([root, *entries[tid]], key=lambda hit: hit[:2])
+            return -score, -rank, tid
+
+        candidates = set(entries) | roots.keys()
+        ids = [tid for tid in sorted(candidates, key=priority) if -priority(tid)[0] >= threshold][
+            : params["k"]
+        ]
+        topics = {tid: roots[tid][2]["topic"] for tid in ids if tid in roots}
+        topics.update(
+            {
+                t.id: t
+                for t in self.db.get_topics_detail(
+                    cur, [tid for tid in ids if tid not in topics], False
+                )
+            }
+        )
         hits = []
-        for root_score, root_rank, root in roots[: len(ids)]:
-            sid, tid = root["space_id"], root["id"]
-            snap = snapshots[tid]
-            header = _header(snap)
-            current = bool(session and session in root["conversation_ids"])
-            items = {item["id"]: (kind, item) for kind, item in _items(snap)}
-            ranked = [
-                (score, rank, *items[row["id"]])
-                for score, rank, row in entries[tid]
-                if row["id"] in items
-            ]
-            score = max([root_score, *(s for s, *_ in ranked)])
-            if score >= threshold:
-                data = topic_detail(header, sid, [(k, v) for _, _, k, v in ranked], False)
-                hits.append(
-                    Hit("project_item_list", {**data, "relativity": score}, root_rank, current)
-                )
-        hits.sort(key=lambda h: (-h.data["relativity"], -h.score, not h.current_session, h.key))
-        return hits[: params["k"]], partial
-
-    def _episodes(self, cur, params, session):
-        cols = EPISODE_COLS + ", e.episode_summary AS content"
-        text, vec, partial = _search_rows(
-            cur, cols, EPISODES, TRACE_SCOPE + " AND e.episode_summary <> ''", params, "e"
-        )
-        hits = {}
-        for lane in (text, vec):
-            for rank, row in enumerate(lane, 1):
-                key = row["id"]
-                if key not in hits:
-                    data = {k: v for k, v in row.items() if k != "measure"}
-                    hits[key] = Hit(
-                        "project_item_list", data, 0, row["conversation_id"] == session, "episode"
-                    )
-                hits[key].score += 1 / (60 + rank)
-        return _ordered_hits(hits.values(), params["k"]), partial
-
-    def _trajectory(self, cur, params, session):
-        text = _ranked(
-            cur,
-            MESSAGE_COLS,
-            _evidence_source("message"),
-            "m.role<>'system'",
-            params,
-            "m",
-        )
-        _, turns, partial = _search_rows(
-            cur, TURN_COLS, _evidence_source("turn"), "TRUE", params, "u", lexical=False
-        )
-        if not text:
-            hits = [_trace_hit(row, "turn", 1 - row["measure"], session) for row in turns]
-            return _ordered_hits(hits, params["k"]), partial
-
-        # Give every member the rank of its best matching Turn, regardless of Turn length.
-        # Message ids are local to a tenant and conversation. The Episode identifies its Space.
-        scores = defaultdict(float)
-        rows = {}
-        for rank, row in enumerate(text, 1):
-            key = row["conversation_id"], row["id"]
-            scores[key] = 0.6 / (60 + rank)
-            rows[key] = row
-        best_turn = {}
-        for rank, turn in enumerate(turns, 1):
-            for mid in turn["message_ids"]:
-                best_turn.setdefault(
-                    (turn["conversation_id"], mid), (0.4 / (60 + rank), turn["episode_id"])
-                )
-        for key, (score, _episode_id) in best_turn.items():
-            scores[key] += score
-        keys = list(scores)
-        missing = [key for key in keys if key not in rows]
-        if missing:
-            cur.execute(
-                f"""SELECT {MESSAGE_COLS} {EPISODES}{MESSAGES}
-                         JOIN unnest(%(episodes)s::text[],%(ids)s::text[]) AS hit(eid,mid)
-                           ON hit.eid=e.id AND hit.mid=m.message_id
-                         WHERE {TRACE_SCOPE} AND m.role<>'system'""",
-                {
-                    **params,
-                    "episodes": [best_turn[k][1] for k in missing],
-                    "ids": [k[1] for k in missing],
-                },
+        for tid in ids:
+            topic = topics[tid]
+            score, rank, _ = priority(tid)
+            data = {
+                "id": tid,
+                "space_id": topic.space_id,
+                "domain": topic.domain,
+                "topic_name": topic.topic_name,
+                "topic_description": topic.topic_description,
+                "content": topic.topic_summary,
+                "create_time": topic.create_time.isoformat(),
+                "user_ids": sorted({user for source in topic.sources for user in source.user_id}),
+                "relativity": -score,
+                "sources": [_search_source(source.conversation_id) for source in topic.sources],
+            }
+            related = tuple(
+                Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
+                for strength, entry_rank, row in entries[tid][:6]
+                if strength >= threshold
             )
-            rows.update({(r["conversation_id"], r["id"]): r for r in cur})
-        return _ordered_hits(
-            [_trace_hit(rows[k], "message", scores[k], session) for k in keys if k in rows],
-            params["k"],
-        ), partial
+            current = tid in roots and roots[tid][2]["current"]
+            hits.append(Hit("topics", data, -rank, current, entries=related))
+        return hits, partial
 
-    def get(
+    def search_messages(
+        self, scope: Scope, vector: Vector, limit: int, threshold: float
+    ) -> list[dict]:
+        with self._evidence_cursor() as cur:
+            return evidence_reads.search_messages(cur, scope.params(), vector, limit, threshold)
+
+    def search_windows(self, scope: Scope, vector: Vector, limit: int) -> list[dict] | None:
+        with self._evidence_cursor() as cur:
+            return evidence_reads.search_windows(cur, scope.params(), vector, limit)
+
+    def read_message(
         self,
         scope: Scope,
-        memory_id: str,
-        metadata_only: bool,
-        kind: str | None = None,
-        conversation: str | None = None,
+        conversation_key: str,
+        message_id: str,
+        source_path: str,
+        start: int = 0,
+        limit: int = 1024,
     ) -> dict | None:
-        # The gateway can return a typed reference; Add also accepts caller-assigned opaque IDs.
-        if kind is None:
-            for prefix, evidence in (
-                ("msg_", "message"),
-                ("turn_", "turn"),
-                ("ep-", "episode"),
-                ("episode_", "episode"),
-            ):
-                if memory_id.startswith(prefix):
-                    kind = evidence
-                    break
-        params = {**scope.params(), "id": memory_id, "kind": kind, "conversation": conversation}
-        with self.cursor() as cur:
-            if kind or conversation:
-                return self._get_evidence(cur, params, metadata_only)
-            cur.execute(
-                f"""SELECT t.id AS topic_id,t.space_id,'topic' AS kind,t.id {TOPICS}
-                            WHERE {SPACE} AND t.id=%(id)s
-                            UNION ALL SELECT t.id,t.space_id,x.entry_type,COALESCE(x.parent_decision_id,x.id)
-                            {TOPICS} JOIN project_entries x ON x.topic_id=t.id
-                            WHERE {SPACE} AND x.id=%(id)s AND (x.status=0 OR x.parent_decision_id IS NOT NULL)""",
-                params,
+        if not scope.tenant:
+            raise ValueError("Reading original messages requires an authorized project")
+        if start < 0 or limit < 1:
+            raise ValueError("start must be nonnegative and limit must be positive")
+        with self._evidence_cursor() as cur:
+            if not evidence_reads.installed(cur):
+                raise EvidenceUnavailableError
+            return evidence_reads.read_message(
+                cur, scope.params(), conversation_key, message_id, source_path, start, limit
             )
-            row = cur.fetchone()
-            if row:
-                data = {**row, "cache_policy": "live"}
-                if metadata_only:
-                    return data
-                snap = _snapshots(cur, [row["topic_id"]])[row["topic_id"]]
-                header = _header(snap)
-                if row["kind"] == "topic":
-                    return {**topic_detail(header, row["space_id"], _items(snap), True), **data}
-                kind, item = next((k, i) for k, i in _items(snap) if i["id"] == row["id"])
-                return {
-                    **entry_view(kind, item, True),
-                    "domain": header["domain"],
-                    "topic_name": header["topic_name"],
-                    **data,
-                }
-            return self._get_evidence(cur, params, metadata_only)
 
-    def _get_evidence(self, cur, params, metadata_only):
-        matches = []
-        for kind, cols, joins, where in (
-            (
-                "episode",
-                EPISODE_COLS + ", e.episode_summary AS content",
-                "",
-                "e.id=%(id)s AND e.episode_summary<>''",
-            ),
-            ("message", MESSAGE_COLS, MESSAGES, "m.message_id=%(id)s AND m.role<>'system'"),
-            ("turn", TURN_COLS, TURNS, "u.turn_id=%(id)s"),
-        ):
-            if params.get("kind") and kind != params["kind"]:
-                continue
-            cur.execute(
-                f"SELECT DISTINCT ON (e.space_id,e.conversation_key) {cols} {EPISODES}{joins} WHERE {TRACE_SCOPE} AND {where} "
-                "AND (%(conversation)s::text IS NULL OR e.conversation_key=%(conversation)s) "
-                "ORDER BY e.space_id,e.conversation_key,e.id LIMIT 2",
-                {**params, "conversation": params.get("conversation")},
+    def grep_messages(
+        self,
+        scope: Scope,
+        pattern: str,
+        role: str | None = None,
+        tool_name: str | None = None,
+        ignore_case: bool = False,
+        conversation_id: str | None = None,
+        cursor: tuple[str, int, str, int] | None = None,
+    ) -> dict:
+        if not scope.tenant:
+            raise ValueError("Searching original messages requires an authorized project")
+        if not pattern:
+            raise ValueError("pattern must be a nonempty literal string")
+        with self._evidence_cursor() as cur:
+            if not evidence_reads.installed(cur):
+                raise EvidenceUnavailableError
+            return evidence_reads.grep_messages(
+                cur,
+                scope.params(),
+                pattern=pattern,
+                role=role,
+                tool_name=tool_name,
+                ignore_case=ignore_case,
+                conversation=conversation_id,
+                after=cursor,
+                limit=20,
             )
-            matches.extend({**r, "kind": kind, "cache_policy": "live"} for r in cur)
-        if len(matches) > 1:
-            raise AmbiguousMemoryError
-        if matches:
-            row = matches[0]
-            return {
-                k: v
-                for k, v in row.items()
-                if not metadata_only
-                or k in {"kind", "id", "space_id", "conversation_id", "cache_policy"}
-            }
-        return None
 
-    def list_topics(self, scope: Scope, page: int, size: int | None, filters: dict) -> dict:
+    def get(
+        self, scope: Scope, memory_id: str, kind: str | None = None, conversation: str | None = None
+    ) -> dict | None:
+        if kind == "window":
+            with self._evidence_cursor() as cur:
+                params = {**scope.params(), "id": memory_id}
+                matches = evidence_reads.read_window(cur, params, memory_id, conversation)
+            if len(matches) > 1:
+                raise AmbiguousMemoryError
+            return {**matches[0], "id": memory_id, "kind": "window"} if matches else None
+        # Topic ids carry the topic_ prefix; any other id is an entry (a decision child-row id
+        # reads as its decision).
+        if memory_id.startswith("topic_"):
+            topics = self.db.get_topics_detail(None, [memory_id])
+            if not topics or not _in_scope(scope, topics[0]):
+                return None
+            topic = topics[0]
+            snap = _snapshot(topic)
+            header = {**_header(snap), "space_id": topic.space_id}
+            return {**topic_detail(header, topic.space_id, _items(snap), True), "kind": "topic"}
+        entry = self.db.get_entry(memory_id)
+        if entry is None:
+            return None
+        topics = self.db.get_topics_detail(None, [entry.topic_id], with_entries=False)
+        if not topics or not _in_scope(scope, topics[0]):
+            return None
+        snap = _snapshot(topics[0], [entry])
+        header = {**_header(snap), "space_id": entry.space_id}
+        result = next(((k, i) for k, i in _items(snap) if i["id"] == entry.id), None)
+        if result is None:
+            return None
+        kind, item = result
+        return {**_component(header, entry_view(kind, item, True)), "kind": kind}
+
+    def list_topics(self, scope: Scope, page: int, size: int, filters: dict) -> dict:
         scope = self.validate(scope)
-        params = scope.params()
-        where = SPACE
-        related, bounds = parse_topic_filters(filters)
-        if related is not None:
-            params["related"] = related
-            where += """ AND EXISTS(SELECT 1 FROM jsonb_array_elements(t.sources) src
-                WHERE (src->'user_id') ? %(related)s OR src->>'agent_id'=%(related)s)"""
-        operators = {"gte": ">=", "gt": ">", "lte": "<=", "lt": "<", "eq": "="}
+        # related_id is still validated but does not filter for now.
+        _, bounds = parse_topic_filters(filters)
+        ranges = defaultdict(dict)
         for field, op, bound in bounds:
-            name = f"{field}_{op}"
-            params[name] = bound
-            where += f" AND t.{field} {operators[op]} %({name})s"
-        with self.cursor() as cur:
-            cur.execute(f"SELECT count(*) AS n {TOPICS} WHERE {where}", params)
-            total = cur.fetchone()["n"]
-            sql = f"SELECT t.id {TOPICS} WHERE {where} ORDER BY t.update_time DESC,t.id"
-            if size is not None:
-                sql += " LIMIT %(size)s OFFSET %(offset)s"
-                params.update(size=size, offset=(page - 1) * size)
-            cur.execute(sql, params)
-            ids = [r["id"] for r in cur]
-            cur.execute(
-                """SELECT id FROM (
-                SELECT id, row_number() OVER (PARTITION BY topic_id,entry_type ORDER BY chat_time DESC,id) n
-                FROM project_entries WHERE topic_id=ANY(%s) AND status=0
-            ) preview WHERE n<=5""",
-                (ids,),
-            )
-            snaps = _snapshots(cur, ids, [row["id"] for row in cur])
-            (space,) = scope.spaces
-            return {
-                "space_id": space,
-                "total": total,
-                "topic_detail_list": [_topic_preview(snaps[i], space) for i in ids],
-            }
+            ranges[field][op] = bound
+        groups = (
+            [TopicFilter(**{field: TimeRange(**ops) for field, ops in ranges.items()})]
+            if ranges
+            else None
+        )
+        (space,) = scope.spaces
+        listed = self.db.list_topics(space, groups, page, size, preview_size=5)
+        return {
+            "total": listed.total,
+            "topic_detail_list": [
+                _topic_preview(
+                    _snapshot(topic),
+                    space,
+                    {entry.id: n for n, entry in enumerate(_entries(topic))},
+                )
+                for topic in listed.items
+            ],
+        }
 
     def list_entries(
         self, scope: Scope, topic: str, kind: str, page: int, size: int
     ) -> dict | None:
-        params = {
-            **scope.params(),
-            "topic": topic,
-            "kind": kind,
-            "size": size,
-            "offset": (page - 1) * size,
-        }
-        with self.cursor() as cur:
-            cur.execute(f"SELECT t.id {TOPICS} WHERE {SPACE} AND t.id=%(topic)s", params)
-            if cur.fetchone() is None:
-                return None
-            where = (
-                "FROM project_entries WHERE topic_id=%(topic)s AND entry_type=%(kind)s AND status=0"
-            )
-            cur.execute("SELECT count(*) AS n " + where, params)
-            total = cur.fetchone()["n"]
-            cur.execute(
-                "SELECT id "
-                + where
-                + " ORDER BY chat_time DESC,id LIMIT %(size)s OFFSET %(offset)s",
-                params,
-            )
-            ids = [row["id"] for row in cur]
-            items = []
-            if ids:
-                snap = _snapshots(cur, [topic], ids)[topic]
-                by_id = {
-                    item["id"]: entry_view(kind, item, True) for item in snap[ENTRY_FIELDS[kind]]
-                }
-                items = [by_id[i] for i in ids]
-            return {"total": total, "entry_detail_list": items}
+        topics = self.db.get_topics_detail(None, [topic], with_entries=False)
+        if not topics or not _in_scope(scope, topics[0]):
+            return None
+        listed = self.db.list_entries(topic, kind, page=page, size=size)
+        items = []
+        if listed.items:
+            snap = _snapshot(topics[0], listed.items)
+            by_id = {item["id"]: entry_view(kind, item, True) for item in snap[ENTRY_FIELDS[kind]]}
+            items = [by_id[entry.id] for entry in listed.items]
+        return {"total": listed.total, "entry_detail_list": items}
 
-    def messages(self, scope: Scope, conversation: str, limit: int | None) -> list[dict]:
-        """Read each message once, even when multiple authorized Episodes cover it."""
-        with self.cursor() as cur:
-            if scope.spaces:
-                cur.execute(f"SELECT s.id FROM spaces s WHERE {SPACE}", scope.params())
-                if {row["id"] for row in cur} != set(scope.spaces):
-                    raise MissingSpaceError
+    def messages(
+        self, scope: Scope, conversation: str, limit: int | None, dedup: bool = False
+    ) -> list[dict]:
+        if scope.spaces:
+            try:
+                self.db.assert_spaces(list(scope.spaces))
+            except SpaceNotFoundError as exc:
+                raise MissingSpaceError from exc
+        with self._evidence_cursor() as cur:
             params = {**scope.params(), "conversation": conversation, "limit": limit}
-            cur.execute(
-                f"""SELECT DISTINCT s.project_id {EPISODES}{MESSAGES}
-                           WHERE {TRACE_SCOPE} AND e.conversation_key=%(conversation)s LIMIT 2""",
-                params,
-            )
+            if not evidence_reads.installed(cur):
+                raise EvidenceUnavailableError
+            visible = evidence_reads.VISIBLE_MESSAGES
+            cur.execute(f"SELECT DISTINCT m.project_id {visible} LIMIT 2", params)
             if len(cur.fetchall()) > 1:
                 raise AmbiguousMemoryError
+            fields = f"""m.message_id,m.role,m.content,m.chat_time,m.role_id,m.role_name,
+                m.tool_calls,m.message_seq AS seq,
+                CASE WHEN m.role='tool' THEN COALESCE(
+                    (SELECT c->'function' FROM jsonb_array_elements(m.tool_calls) c
+                       WHERE c->>'id'=m.tool_call_id LIMIT 1),
+                    (SELECT c->'function' FROM messages input
+                       CROSS JOIN LATERAL jsonb_array_elements(input.tool_calls) c
+                       WHERE (input.project_id,input.conversation_key)=(m.project_id,m.conversation_key)
+                         AND input.role='assistant' AND input.message_seq<m.message_seq
+                         AND c->>'id'=m.tool_call_id
+                         AND EXISTS (SELECT 1 FROM ({evidence_reads.GRANTS}) g
+                             WHERE (g.project_id,g.conversation_key)=(input.project_id,input.conversation_key)
+                               AND input.message_seq BETWEEN g.first_seq AND g.last_seq)
+                       ORDER BY input.message_seq DESC LIMIT 1)
+                ) END AS tool"""
+            query = f"SELECT {fields} {visible}"
+            if dedup:
+                keys = """role,chat_time,content,CASE WHEN tool IS NOT NULL
+                    THEN jsonb_build_array(tool->'arguments')
+                    ELSE jsonb_path_query_array(coalesce(tool_calls,'[]'), '$[*].function.arguments')
+                    END"""
+                query = f"SELECT DISTINCT ON ({keys}) * FROM ({query}) raw ORDER BY {keys},seq DESC"
             cur.execute(
-                f"""SELECT * FROM (SELECT m.message_id,m.role,m.content,m.chat_time,m.role_id,
-                            m.role_name,m.tool_calls,m.tool_call_id,m.msg_seq FROM messages m
-                            WHERE m.conversation_key=%(conversation)s AND m.role IN ('user','assistant','tool') AND EXISTS
-                            (SELECT 1 {EPISODES} WHERE {TRACE_SCOPE} AND m.project_id=s.project_id
-                              AND m.conversation_key=e.conversation_key
-                              AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end)
-                            ORDER BY m.msg_seq DESC LIMIT %(limit)s) page ORDER BY msg_seq""",
+                f"SELECT * FROM (SELECT * FROM ({query}) visible ORDER BY seq DESC LIMIT %(limit)s) recent ORDER BY seq",
                 params,
             )
-            return [
-                {k: v for k, v in row.items() if k != "msg_seq" and v is not None} for row in cur
-            ]
-
-
-def _trace_hit(row, kind, score, session):
-    fields = (
-        "id",
-        "space_id",
-        "conversation_id",
-        "content",
-        "message_id",
-        "message_ids",
-        "role",
-        "tool_calls",
-    )
-    data = {k: row[k] for k in fields if row.get(k) is not None}
-    return Hit("project_item_list", data, score, data["conversation_id"] == session, kind)
-
-
-def _ordered_hits(hits, k):
-    ordered = sorted(hits, key=lambda h: (-h.score, not h.current_session, h.key))[:k]
-    if ordered:
-        for hit in ordered:
-            hit.data["relativity"] = hit.score / ordered[0].score
-    return ordered
+            messages = []
+            for row in cur:
+                data = {
+                    key: value
+                    for key, value in row.items()
+                    if key not in {"seq", "tool_calls", "tool"}
+                }
+                data.update(
+                    role_id=row["role_id"] or "", role_name=row["role_name"] or row["role_id"] or ""
+                )
+                if call := row["tool"]:
+                    data.update(tool_name=call["name"], tool_args=call["arguments"])
+                messages.append(data)
+            return messages

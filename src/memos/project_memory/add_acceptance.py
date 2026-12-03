@@ -29,7 +29,6 @@ from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 
 from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
-from .add_metrics import task_metrics
 from .add_store import json_value, record_event
 
 
@@ -504,7 +503,8 @@ class AddAcceptance:
     ) -> dict[str, Any]:
         episode_id = str(uuid4())
         times = [message["chat_time"] for message in turn.messages]
-        # reopen: the latest closed Episode of this Space and conversation since the last clear.
+        # reopen: the latest closed Episode of this Space and conversation (a clear deletes the
+        # Episodes from before it).
         cursor.execute(
             """INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
                                      message_seq_end, previous_episode_id, first_chat_time,
@@ -512,10 +512,8 @@ class AddAcceptance:
                VALUES (%s, %s, %s, %s, %s, (
                     SELECT e.id FROM episodes e
                       JOIN add_jobs j ON j.episode_id = e.id
-                      JOIN spaces s ON s.id = e.space_id
                     WHERE e.space_id = %s AND e.conversation_key = %s
                       AND j.stage <> 'episode_open'
-                      AND (s.clear_time IS NULL OR e.create_time > s.clear_time)
                       AND e.message_seq_end < %s AND %s
                     ORDER BY e.message_seq_end DESC LIMIT 1
                ), %s, %s, %s)""",
@@ -682,52 +680,3 @@ class AddAcceptance:
             return [
                 self._close(cursor, row["episode_id"], "idle", now) for row in cursor.fetchall()
             ]
-
-    def status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
-        with self.store.transaction(readonly=True) as cursor:
-            cursor.execute(
-                """SELECT project_id, conversation_key, stage, outcome, topic_ids, error,
-                          organize_result->'task_ranges'->%s AS task_range
-                   FROM add_jobs
-                   WHERE task_ids @> ARRAY[%s]::text[]
-                     AND organize_result->'task_owners'->%s->>'user_id' = %s
-                   ORDER BY accept_time, episode_id""",
-                (task_id, task_id, task_id, user_id),
-            )
-            rows = cursor.fetchall()
-            if not rows:
-                return None
-            metrics = task_metrics(cursor, rows[0]["project_id"], task_id, user_id)
-        status = "completed"
-        if any(row["outcome"] == "pending" and row["stage"] != "episode_open" for row in rows):
-            status = "in_progress"
-        elif any(row["outcome"] == "failed" for row in rows):
-            status = "failed"
-        memory_ids = sorted({topic for row in rows for topic in row["topic_ids"] or []})
-        # A message accepted into several Spaces counts once.
-        open_messages = {
-            (row["conversation_key"], seq)
-            for row in rows
-            if row["stage"] == "episode_open" and row["task_range"]
-            for seq in range(row["task_range"][0], row["task_range"][1] + 1)
-        }
-        project = {
-            "memory_ids": memory_ids,
-            "open_episode_messages": len(open_messages),
-            # Timing and attributed model usage; completed_at stays null while an Episode is open.
-            "metrics": metrics,
-        }
-        if status == "failed":
-            first_error = next((row["error"] for row in rows if row["error"]), None)
-            if first_error:
-                project["error"] = first_error
-        return {
-            "task_id": task_id,
-            "status": status,
-            "memory_views": {
-                "added": 0,
-                "updated": len(memory_ids),
-                "deleted": 0,
-                "project": project,
-            },
-        }

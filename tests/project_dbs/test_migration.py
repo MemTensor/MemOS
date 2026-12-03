@@ -177,7 +177,7 @@ def check_migrated(cur, s: str) -> None:
     )
     assert {r[0] for r in tables} == {
         "spaces", "domains", "topics", "project_entries", "messages", "episodes", "turns",
-        "add_space_state", "add_episode_events",
+        "add_jobs", "add_space_state", "add_episode_events",
         "legacy_messages_v1", "legacy_episodes_v1", "legacy_episode_turns_v1",
     }  # fmt: skip
     # spaces
@@ -186,12 +186,16 @@ def check_migrated(cur, s: str) -> None:
         f"SELECT clear_time, resource_bindings, last_formation_time, formation_version "
         f"FROM {s}.spaces",
     ) == [(T - timedelta(days=1), [{"repo": "memos"}], T, 3)]
-    # topics: ids kept, sources normalised, derived columns, commit_time, rank key
+    # topics: ids kept, sources normalised, derived columns, commit_time, chat times
     rows = fetch(
         cur,
-        f"SELECT id, sources, conversation_ids, commit_time, extra FROM {s}.topics ORDER BY id",
+        f"""SELECT id, sources, conversation_ids, commit_time, extra, first_chat_time,
+                   last_chat_time, create_time, update_time FROM {s}.topics ORDER BY id""",
     )
-    (t1, sources, ids, commit_time, extra), (t2, _, ids2, commit_time2, extra2) = rows
+    (
+        (t1, sources, ids, commit_time, extra, *times1),
+        (t2, _, ids2, commit_time2, extra2, *times2),
+    ) = rows
     assert (t1, t2) == ("topic_old1", "topic_old2")
     assert sources == [
         {"user_id": ["alice"], "agent_id": "codex", "agent_ids": ["codex", "cc"],
@@ -202,15 +206,20 @@ def check_migrated(cur, s: str) -> None:
     assert ids == ["c1", "c2"] and ids2 == []
     assert commit_time == datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     assert commit_time2 == T + timedelta(hours=1)  # no committed_at: update_time
+    assert extra["committed_at"] == "2026-11-18T12:00:00+00:00"
     assert extra["last_commit_key"] == "k" and "rank_time" in extra and "rank" in extra2
-    # one open conflict, one decision, members alice + bob, two conversations
     assert extra["rank"]["total"] == 12 + 4 + 6 + 3
-    assert fetch(
+    # the old chat-time columns fill the conversation times; their values are kept
+    assert times1 == [T - timedelta(hours=5), T, T - timedelta(hours=5), T]
+    assert times2 == [T, T + timedelta(hours=1), T, T + timedelta(hours=1)]
+    defaults = dict(fetch(
         cur,
-        "SELECT column_default FROM information_schema.columns "
-        "WHERE table_schema = %s AND table_name = 'topics' AND column_name = 'create_time'",
+        "SELECT column_name, column_default FROM information_schema.columns "
+        "WHERE table_schema = %s AND table_name = 'topics' AND column_name LIKE '%%_time'",
         (s,),
-    ) == [(None,)]
+    ))  # fmt: skip
+    assert defaults["first_chat_time"] is None and defaults["last_chat_time"] is None
+    assert defaults["create_time"] == defaults["update_time"] == "CURRENT_TIMESTAMP"
     # entries
     columns = {r[0] for r in fetch(
         cur,
@@ -302,7 +311,7 @@ def test_init_migrates_the_project_memory_schema(pg_db, pg_conn, monkeypatch):
         seed(cur, "project_memory")
     store = PostgresProjectDB(pg_db.config)
     try:
-        (topic,) = store.get_topics_detail(["topic_old1"])
+        (topic,) = store.get_topics_detail(None, ["topic_old1"])
         assert [d.content for d in topic.decisions] == ["Export daily."]
         (d,) = topic.decisions
         assert [h.content for h in d.history] == ["Export weekly.", "Export monthly."]
@@ -310,10 +319,10 @@ def test_init_migrates_the_project_memory_schema(pg_db, pg_conn, monkeypatch):
         assert [e.id for e in topic.experiences] == ["x_ok"]  # x_low retired
         assert topic.sources[0].user_id == ["alice"] and topic.sources[0].agent_id == "codex"
         assert store.get_entry(d.conflicts[0].id).id == "d1"
-        assert store.get_entry("x_low").status == 1
+        assert store.get_entry("x_low") is None  # retired: not read by id
         page = store.list_topics("sp")
-        assert [t.id for t in page.items] == ["topic_old1", "topic_old2"]  # rank: 25h bonus
-        assert store.list_spaces("p", ["sp"])[0].clear_time == T - timedelta(days=1)
+        assert [t.id for t in page.items] == ["topic_old2", "topic_old1"]  # update_time
+        assert store.assert_spaces(["sp"])[0].clear_time == T - timedelta(days=1)
     finally:
         store.close()
         with pg_conn.cursor() as cur:

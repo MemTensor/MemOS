@@ -1,17 +1,15 @@
 """项目记忆（Project Memory）：MemOS 新增的一种记忆 view（`project`）。
 
-口径：基于 MemOS 现有能力实现，不另起一套存储。Space 对应一个 mem_cube，
-主题 / 决策 / 经验都是 `Memory` 表里的一行，靠 `properties.memory_type` 区分。
+存储是 PostgreSQL 的关系表（memos.project_dbs 与 Add 流水线共用一套 schema）。
 
 模块：
-- `types`      数据结构（决策、经验、主题、动作）
-- `judge`      判定与生成的统一接口 judge() / write()
-- `episode`    段切分（决策与经验共用）
-- `decision`   抽取 → 同类识别 → 冲突识别与解决 + 按动作落库
-- `experience` 规则闸 → 过滤 → 抽卡片 → 合并
-- `store`      存进 Memory 节点（GraphProjectStore / InMemoryProjectStore）
-- `pipeline`   主干（add → 整理 → 落库；search → topic_detail_list）
-- `plugin`     插件入口，照 Dream 的形状（需要 memos.plugins，故延迟导入）
+- `plugin`      插件入口：Add 运行时、Space 与领域接口、删除
+- `service`     Space 与领域的 8 个接口、清空与删除主题
+- `add_*`       Add 流水线：受理 → Episode → 抽取 → 归主题 → 合并 → 提交
+- `decision` / `experience`  决策与经验的合并规则（Add 的 merge 阶段用）
+- `retrieval` / `store` / `views`  检索服务（search、get_memory、get_message 的项目部分）
+- `judge`       判定与生成的统一接口 judge() / write()
+- `types`       数据结构（决策、经验、主题、动作）
 
 延迟导入插件，是为了让算法与存储这几层能脱离完整 MemOS 依赖单独跑。
 """
