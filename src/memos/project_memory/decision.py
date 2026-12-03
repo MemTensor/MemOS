@@ -1,17 +1,15 @@
-"""决策的合并与改定（单用户场景）：Add 的 merge 阶段调用。抽取与核对在 add_extraction。
+"""决策的合并、冲突记录与改定：Add 的 merge 阶段调用。抽取与核对在 add_extraction。
 
-只保留一位用户使用 Agent 的场景（表结构评审 2026-12-01 修订、实现评审图 14）：没有多成员立场、
-冲突项和裁决。一条新决策对已有决策只有三种处理：
+项目记忆里可能有多位用户上传的会话：同一件事可能由不同用户给出不同结论，同一用户也可能前后
+给出不同结论。这些结论都要如实保留，由后来的人自己判断，Add 不替任何人裁决。
 
-    add       新增：一件新的事
-    reaffirm  重申：同一结论再次确认——时间取较晚的、追加出处
-    revise    改定：用户明确改成另一结论——旧结论连同出处进 history
+    ℳ  模型比对：找同一件事、相同结论、定动作             → update()
+    𝒢  代码护栏：负责人、时间先后、同一条消息拆出的规则   → decide()
+    𝒲  落库前的状态转移：加入、记冲突、改定、拍板解决     → apply()
 
-    ℳ  模型比对：找同一件事、定动作                    → update()
-    𝒢  代码护栏：同一消息拆出的规则、晚到的旧表态        → decide()
-    𝒲  落库前的状态转移                                → apply()
-
-召回范围：只在这一段归到的主题里。召回为空时不调模型，直接新增。Add 不再写冲突子行（status 2）。
+一条决策在库里是一组行：当前结论（ACTIVE），旧结论（ARCHIVED）和尚未解决的不一致结论
+（CONFLICT）作为子行挂在这条决策下。同一位用户同一时间只支持一项结论；支持另一项时从原来
+那一项移出，移空的不一致结论进入 history。
 """
 
 from __future__ import annotations
@@ -23,6 +21,7 @@ from .add_limits import LIMITS, cut_at_sentence
 from .judge import ModelError
 from .prompts import DECISION_UPDATE
 from .types import (
+    ConflictItem,
     Decision,
     DecisionDraft,
     Episode,
@@ -30,7 +29,6 @@ from .types import (
     InvariantError,
     Source,
     later,
-    time_key,
 )
 
 
@@ -41,18 +39,22 @@ if TYPE_CHECKING:
 CATEGORIES = ("范围", "对外约定", "共同约定")
 
 OP_ADD = "add"
-OP_REAFFIRM = "reaffirm"
-OP_REVISE = "revise"
-OP_SKIP = "skip"  # code only: a late, older statement never overrides a newer conclusion
-ACTIONS = (OP_ADD, OP_REAFFIRM, OP_REVISE)
-# Earlier model vocabulary, still understood: joining the conclusion reaffirms it, rewriting it
-# revises it.
-_ALIASES = {"join": OP_REAFFIRM, "rewrite": OP_REVISE}
+OP_JOIN = "join"  # 采用或同意已有的一项结论
+OP_CONFLICT = "conflict"  # 结论不同：记成尚未解决的不一致结论
+OP_REWRITE = "rewrite"  # 负责人改定当前结论
+OP_RESOLVE = "resolve"  # 明确拍板：以某一项为准，其余进 history
+OP_SKIP = "skip"  # 负责人更早的表态：既不注意见也不记成新的不一致结论
+# Earlier vocabulary, still understood.
+OP_REAFFIRM = "reaffirm"  # = join current
+OP_REVISE = "revise"  # = rewrite current
+_ALIASES = {OP_REAFFIRM: OP_JOIN, OP_REVISE: OP_REWRITE}
+ACTIONS = (OP_ADD, OP_JOIN, OP_CONFLICT, OP_REWRITE, OP_RESOLVE)
+MODEL_ACTIONS = (*ACTIONS, OP_REAFFIRM, OP_REVISE)
 
 
-def _action(row: dict[str, Any]) -> str:
-    raw = str(row.get("action") or "")
-    return _ALIASES.get(raw, raw)
+def _action(raw: Any) -> str:
+    action = str(raw or "")
+    return _ALIASES.get(action, action)
 
 
 # ── ℳ 模型比对 ───────────────────────────────────────────────────────────────
@@ -64,30 +66,39 @@ def update_inputs(
     new = [
         {
             "n": i + 1,
+            "name": d.name,
             "time": d.time,
             "content": d.content,
             "quote": cut_at_sentence(d.quote, LIMITS.quote)[0],
+            "final": d.final,
+            "approved_by": d.approved_by,
         }
         for i, d in enumerate(drafts)
     ]
     olds = []
     for dec in decisions:
+        items = []
+        for key, it in dec.items().items():
+            items.append(
+                {
+                    "item": key,
+                    "members": [dec.user_labels.get(u, u) for u in it.user_ids],
+                    "time": it.time,
+                    "text": it.content,
+                    "quote": cut_at_sentence(it.source.quote or "", LIMITS.quote)[0],
+                }
+            )
         # Recent superseded conclusions only help recognise the same matter; the prompt never
-        # lets them be an action target.
+        # lets them be a same_as or an action target.
         history = [
-            {"text": h.content, "quote": cut_at_sentence(h.source.quote or "", LIMITS.quote)[0]}
+            {
+                "text": h.content,
+                "members": [dec.user_labels.get(u, u) for u in h.user_ids],
+                "quote": cut_at_sentence(h.source.quote or "", LIMITS.quote)[0],
+            }
             for h in dec.history[-2:]
         ]
-        olds.append(
-            {
-                "id": dec.id,
-                "topic": topic_name,
-                "time": dec.time,
-                "content": dec.content,
-                "quote": cut_at_sentence(dec.source.quote or "", LIMITS.quote)[0],
-                "history": history,
-            }
-        )
+        olds.append({"id": dec.id, "topic": topic_name, "items": items, "history": history})
     return {"new": new, "decisions": olds}
 
 
@@ -96,21 +107,29 @@ def _require_complete_updates(
 ) -> list[dict[str, Any]]:
     if not isinstance(rows, list) or len(rows) != count:
         raise ModelError("Decision update must return one result for each Draft")
-    candidates = {decision.id for decision in decisions}
+    candidates = {decision.id: decision for decision in decisions}
     by_n: dict[int, dict[str, Any]] = {}
     for row in rows:
         index = row.get("n") if isinstance(row, dict) else None
         if type(index) is not int or not 1 <= index <= count or index in by_n:
             raise ModelError("Decision update has an invalid or duplicate Draft number")
         target = row.get("decision_id")
-        action = _action(row)
+        action = _action(row.get("action"))
+        if action not in ACTIONS:
+            raise ModelError("Decision update has an unknown action")
         if target is None:
             if "decision_id" not in row or action != OP_ADD:
                 raise ModelError("Decision update must explicitly select add for a new Decision")
+        elif action == OP_ADD:
+            raise ModelError("Decision update must not name a target when adding a new Decision")
         elif not isinstance(target, str) or target not in candidates:
             raise ModelError("Decision update references a Decision outside the snapshot")
-        elif action not in (OP_REAFFIRM, OP_REVISE):
-            raise ModelError("Decision update must reaffirm or revise an existing Decision")
+        else:
+            same_as = row.get("same_as")
+            if same_as is not None and (
+                not isinstance(same_as, str) or same_as not in candidates[target].items()
+            ):
+                raise ModelError("Decision update references an unknown Decision option")
         by_n[index] = row
     return [by_n[index] for index in range(1, count + 1)]
 
@@ -129,7 +148,7 @@ def update(
     rows = [r for r in out.get("results") or [] if isinstance(r, dict)]
     by_n = {int(r.get("n", 0) or 0): r for r in rows}
     return [
-        by_n.get(i + 1, {"n": i + 1, "decision_id": None, "action": OP_ADD})
+        by_n.get(i + 1, {"n": i + 1, "decision_id": None, "same_as": None, "action": OP_ADD})
         for i in range(len(drafts))
     ]
 
@@ -143,43 +162,77 @@ class Plan:
 
     action: str
     decision_id: str | None = None
+    same_as: str | None = None
     model_action: str = ""
     reason: str = ""
     guarded: list[str] = field(default_factory=list)  # 被护栏改掉的原因
-
-
-def _same_text(left: str | None, right: str | None) -> bool:
-    return "".join((left or "").split()) == "".join((right or "").split())
+    merge_with: str = ""  # rewrite 时并入某一项（负责人改投时由 apply 补）
+    absorb: str = ""  # rewrite 时新结论已包含某一项不一致结论的立场
 
 
 def decide(draft: DecisionDraft, row: dict[str, Any], candidates: dict[str, Decision]) -> Plan:
-    """模型给的指向（decision_id）与动作，经代码护栏后的处理。"""
-    model_action = str(row.get("action") or "")
+    """模型给的指向（decision_id、same_as）与动作，经代码护栏后的处理。"""
+    model_action = _action(row.get("action"))
     plan = Plan(action=OP_ADD, model_action=model_action, reason=str(row.get("reason") or ""))
     did = row.get("decision_id")
     dec = candidates.get(did) if isinstance(did, str) else None
     if did and dec is None:
         plan.guarded.append(f"decision_id {did} 不在召回的决策里，按新增")
-    action = _action(row)
-    if dec is None or action == OP_ADD:
+    if dec is None:
         return plan
     plan.decision_id = dec.id
-    if action not in (OP_REAFFIRM, OP_REVISE):
-        plan.guarded.append(f"模型给 {model_action}，按重申处理")
-        action = OP_REAFFIRM
-    if action == OP_REVISE and _same_text(draft.content, dec.content):
-        plan.guarded.append("新结论与当前结论相同，按重申")
-        action = OP_REAFFIRM
-    if action == OP_REVISE and dec.source.message_id and dec.source.message_id == draft.message_id:
-        # One message stating several rules yields sibling decisions; the user does not revise
+
+    items = dec.items()
+    same_as = row.get("same_as")
+    if same_as is None:
+        same_as = next(
+            (key for key, it in items.items() if _same_text(it.content, draft.content)), None
+        )
+        if same_as is not None:
+            plan.guarded.append(f"新结论与 {same_as} 相同，按采用那一项")
+    if same_as is None and model_action == OP_JOIN:
+        # "join" with no item named means the current conclusion.
+        same_as = "current"
+    if same_as and same_as not in items:
+        plan.guarded.append(f"same_as {same_as} 不是这条决策里的项，按没有相同项")
+        same_as = None
+    plan.same_as = same_as
+
+    if same_as is None and dec.source.message_id and dec.source.message_id == draft.message_id:
+        # One message stating several rules yields sibling decisions; a member does not revise
         # a rule with the next clause of the same sentence.
         plan.decision_id = None
         plan.guarded.append("同一条消息里拆出的另一条规则，按新增")
         return plan
-    if action == OP_REVISE and time_key(draft.time) < time_key(dec.time):
-        plan.guarded.append("早于当前结论的旧表态，不覆盖更新的结论")
+
+    own = draft.user_id in dec.user_ids
+    late = not (draft.time and dec.time and draft.time < dec.time)
+    if same_as is not None:
+        action = OP_RESOLVE if model_action == OP_RESOLVE and dec.conflicts and late else OP_JOIN
+    elif own and late:
+        action = OP_REWRITE
+    elif own:
         action = OP_SKIP
+    else:
+        action = OP_CONFLICT
+
+    if model_action and model_action != action:
+        why = {
+            OP_JOIN: "与已有的一项结论相同",
+            OP_CONFLICT: "结论不同：说话人不是当前结论的负责人，或表态早于当前结论",
+            OP_REWRITE: "说话人是当前结论的负责人，且不早于当前结论",
+            OP_RESOLVE: "同一件事有不一致结论，且明确以某一项为准",
+            OP_SKIP: "说话人是当前结论的负责人，但这句话早于当前结论：不改写，也不记成新的一项",
+        }[action]
+        plan.guarded.append(f"模型给 {model_action}，代码改为 {action}：{why}")
+
     plan.action = action
+    adopts = row.get("adopts")
+    if adopts and action == OP_REWRITE:
+        if isinstance(adopts, str) and adopts != "current" and adopts in items:
+            plan.absorb = adopts
+        else:
+            plan.guarded.append(f"adopts {adopts} 不是这条决策里的不一致结论，不吸收")
     return plan
 
 
@@ -202,44 +255,163 @@ def new_decision(draft: DecisionDraft, ep: Episode, topic_id: str) -> Decision:
     return d
 
 
-def apply(dec: Decision, plan: Plan, draft: DecisionDraft, conversation_id: str) -> Decision:
-    """重申或改定一条决策，返回改后的决策（输入不变）。
+def apply(
+    dec: Decision, plan: Plan, draft: DecisionDraft, conversation_id: str
+) -> tuple[Decision | None, Plan]:
+    """按状态转移表改一条决策。
 
-    重申：时间取较晚的一次，提交人补上说话人；出处由调用方追加。
-    改定：当前结论连同出处、提交人进 history（reason 为改定原因，change_source 为改定原话），
-    新结论成为当前结论。
+    返回（改后的决策，实际执行的动作）。决策为 None 表示不写入（他已经在那一项里）。
     """
     out = Decision.from_node(dec.id, dec.content, {"project": dec.to_project()})
-    user = draft.user_id
-    out.user_labels[user] = draft.name
-    statement = Source(conversation_id, draft.message_id, draft.quote)
-    if plan.action == OP_REAFFIRM:
-        out.time = later(out.time, draft.time)
-        if user not in out.user_ids:
-            out.user_ids.append(user)
-    elif plan.action == OP_REVISE:
+    u = draft.user_id
+    out.user_labels[u] = draft.name
+    src = Source(conversation_id, draft.message_id, draft.quote)
+    new_item = ConflictItem(0, draft.content or "", draft.time, [u], src)
+    before = {c.seq: c.content for c in out.conflicts}
+    h0 = len(out.history)
+    absorbed: set[int] = set()
+
+    def to_history(item: ConflictItem, reason: str) -> None:
         out.history.append(
             HistoryItem(
                 len(out.history) + 1,
-                out.content,
-                out.time,
-                list(out.user_ids),
-                out.source,
-                draft.change_reason or "",
-                statement,
+                item.content,
+                item.time,
+                list(item.user_ids),
+                item.source,
+                reason,
+                src,
             )
         )
-        out.content, out.time, out.source, out.user_ids = (
-            draft.content or "",
-            draft.time,
-            statement,
-            [user],
-        )
-        out.reason = draft.change_reason or ""
+
+    def move_out(keep: str | None) -> None:
+        """一位用户只支持一项：从别的项移出；当前结论只剩他一人时不移；被移空的不一致结论进 history。"""
+        if keep != "current" and u in out.user_ids and len(out.user_ids) > 1:
+            out.user_ids.remove(u)
+        for c in list(out.conflicts):
+            if f"c{c.seq}" != keep and u in c.user_ids:
+                c.user_ids.remove(u)
+                if not c.user_ids:
+                    to_history(c, f"{draft.name} 改为支持另一项结论")
+                    out.conflicts.remove(c)
+
+    action = _action(plan.action)
+    if action == OP_SKIP:
+        return None, plan
+    if action == OP_JOIN and plan.same_as not in (None, "current"):
+        target = plan.same_as
+        if out.item_of(u) == target:
+            return None, plan
+        if u in out.user_ids and len(out.user_ids) == 1:
+            # The speaker is the only owner of the current conclusion but now supports a
+            # conflicting one: promote that item to current, the old one goes to history.
+            action = OP_REWRITE
+            plan = Plan(
+                action=OP_REWRITE,
+                decision_id=plan.decision_id,
+                same_as=target,
+                model_action=plan.model_action,
+                reason=plan.reason,
+                guarded=[
+                    *plan.guarded,
+                    "负责人改去支持某一项不一致结论：并入那一项，原结论进 history",
+                ],
+                merge_with=target,
+            )
+
+    if action == OP_JOIN:
+        target = plan.same_as or "current"
+        if target == "current":
+            # Repeating a conclusion keeps the latest time; a member already there stays once.
+            out.time = later(out.time, draft.time)
+            if u not in out.user_ids:
+                move_out("current")
+                out.user_ids.append(u)
+        else:
+            if out.item_of(u) == target:
+                return None, plan
+            move_out(target)
+            item = out.conflict(target)
+            item.time = later(item.time, draft.time)
+            item.user_ids.append(u)
+
+    elif action == OP_CONFLICT:
+        mine = out.item_of(u)
+        if mine and mine.startswith("c"):
+            c = out.conflict(mine)  # 他已有自己独占的一项：更新那一项
+            if len(c.user_ids) == 1:
+                c.content, c.time, c.source = new_item.content, new_item.time, src
+            else:
+                move_out(None)
+                out.conflicts.append(
+                    ConflictItem(_next_seq(out), new_item.content, new_item.time, [u], src)
+                )
+        else:
+            move_out(None)
+            out.conflicts.append(
+                ConflictItem(_next_seq(out), new_item.content, new_item.time, [u], src)
+            )
+
+    elif action == OP_REWRITE:
+        to_history(out.items()["current"], draft.change_reason or "")
+        if plan.merge_with:
+            # Promote a conflicting conclusion to current; the old current goes to history and
+            # the other conflicting conclusions stay.
+            item = out.conflict(plan.merge_with)
+            out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
+            out.content, out.time, out.source = item.content, item.time, item.source
+            out.user_ids = list(item.user_ids) + ([u] if u not in item.user_ids else [])
+        else:
+            out.content, out.time, out.source, out.user_ids = (
+                new_item.content,
+                new_item.time,
+                src,
+                [u],
+            )
+            out.reason = draft.change_reason or ""
+            if plan.absorb:
+                # The new conclusion already contains this item's stance: it is no longer a
+                # disagreement and does not go to history.
+                item = out.conflict(plan.absorb)
+                out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
+                out.user_ids += [x for x in item.user_ids if x != u]
+                absorbed.add(item.seq)
+        move_out("current")
+
+    elif action == OP_RESOLVE:
+        chosen_key = plan.same_as or "current"
+        chosen = out.items()[chosen_key]
+        reason = f"{draft.name} 确定以「{_short(chosen.content)}」为准"
+        for key, it in out.items().items():
+            if key != chosen_key:
+                to_history(it, reason)
+        out.content, out.source = chosen.content, chosen.source
+        out.user_ids = list(chosen.user_ids) + ([u] if u not in chosen.user_ids else [])
+        out.time = draft.time
+        out.conflicts = []
+
     else:
-        raise ValueError(f"未知动作 {plan.action}")
+        raise ValueError(f"未知动作 {action}")
+
     out.version += 1
     out.rev = dec.rev
-    if not out.user_ids:
-        raise InvariantError("当前结论的提交人不能为空")
-    return out
+    out.check()
+    kept = {x.seq for x in out.conflicts} | absorbed
+    gone = [c for s, c in before.items() if s not in kept]
+    landed = {h.content for h in out.history[h0:]} | {out.content}
+    for c in gone:
+        if c not in landed:
+            raise InvariantError(f"不变式 2：不一致结论「{c}」被移走但没有进 history")
+    return out, plan
+
+
+def _same_text(left: str | None, right: str | None) -> bool:
+    return "".join((left or "").split()) == "".join((right or "").split())
+
+
+def _next_seq(d: Decision) -> int:
+    return max([c.seq for c in d.conflicts] + [0]) + 1
+
+
+def _short(s: str, n: int = 24) -> str:
+    return s if len(s) <= n else s[:n] + "…"
