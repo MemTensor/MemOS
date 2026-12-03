@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
+from zoneinfo import ZoneInfoNotFoundError
 
 from memos.exceptions import MemOSError
+
+from .views import default_timezone
 
 
 _INJECTION_TAG = re.compile(
     r"<(memos_context|project_index)\b[^>]*>|</(memos_context|project_index)>", re.IGNORECASE
 )
-_TIMEZONE_OFFSET = re.compile(r"([+-])(\d{2}):(\d{2})")
 # RFC 3339 date-time (ISO 8601 profile): date, `T` / `t` / space, time to seconds, an optional
 # fraction of any precision (milli-, micro-, nanoseconds; beyond microseconds is truncated),
 # `Z`, ±hh:mm or ±hhmm; without an offset the time is naive (PROJECT_MEMORY_NAIVE_TZ).
@@ -128,15 +129,6 @@ def attachment_refs(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{key: item.get(key) for key in keys} for item in attachments]
 
 
-def _naive_zone() -> timezone:
-    offset = os.getenv("PROJECT_MEMORY_NAIVE_TZ", "+00:00").strip()
-    match = _TIMEZONE_OFFSET.fullmatch(offset)
-    if match is None or int(match[3]) >= 60:
-        raise ValueError("invalid configured UTC offset")
-    sign = -1 if match[1] == "-" else 1
-    return timezone(sign * timedelta(hours=int(match[2]), minutes=int(match[3])))
-
-
 def parse_chat_time(value: Any, now: datetime) -> datetime:
     """chat_time as a UTC datetime: an RFC 3339 date-time to seconds, with an optional
     fraction (milliseconds or finer; beyond microseconds is truncated), naive ones in
@@ -164,9 +156,9 @@ def parse_chat_time(value: Any, now: datetime) -> datetime:
                 zone = None
             parsed = datetime(year, month, day, hour, minute, second, micro, tzinfo=zone)
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=_naive_zone())
+            parsed = parsed.replace(tzinfo=default_timezone())
         return parsed.astimezone(timezone.utc)
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, ZoneInfoNotFoundError) as exc:
         raise AddRequestError(
             "INVALID_PARAM",
             "chat_time must be an RFC 3339 date-time such as 2026-11-19T10:00:00Z or "

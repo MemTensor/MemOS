@@ -140,6 +140,19 @@ def test_chat_time_accepts_rfc3339_date_times_and_stores_utc(monkeypatch, value,
 
 
 @pytest.mark.parametrize(
+    ("zone", "value", "expected"),
+    [
+        ("Asia/Shanghai", "2026-12-01T08:00:00", "2026-12-01T00:00:00+00:00"),
+        ("America/New_York", "2026-07-01T08:00:00", "2026-07-01T12:00:00+00:00"),
+    ],
+)
+def test_naive_chat_time_uses_the_deployed_time_zone(monkeypatch, zone, value, expected):
+    monkeypatch.setenv("PROJECT_MEMORY_NAIVE_TZ", zone)
+    (turn,) = _normalize([{"role": "user", "content": "Ship", "chat_time": value}])
+    assert turn[0]["chat_time"].isoformat() == expected
+
+
+@pytest.mark.parametrize(
     "value",
     [
         "昨天",
