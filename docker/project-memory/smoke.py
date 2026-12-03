@@ -246,13 +246,13 @@ def run_smoke(
                     {
                         "user_id": USER,
                         "space_ids": [space],
-                        "conversation_id": f"{run_id}:recall",
+                        "session_id": f"{run_id}:recall",
                         "include_memory_view": ["project"],
                         "query": expected["topic_name"],
                     },
                 )
                 require(
-                    any(t["id"] == expected["id"] for t in recalled["topic_detail_list"]),
+                    any(t["id"] == expected["id"] for t in recalled["project_mem"]["topics"]),
                     f"Search did not return the committed Topic in Space {space}",
                 )
             print("PASS committed Topics retrieved from another conversation in both Spaces")
