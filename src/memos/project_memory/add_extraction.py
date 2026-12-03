@@ -6,6 +6,7 @@ import json
 import re
 
 from datetime import datetime
+from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
@@ -632,36 +633,30 @@ def _verify_drafts(
     return list(valid.values()), notes
 
 
-def _windows(rows: list[dict], budget: int) -> list[list[dict]]:
-    """Split a long Episode into contiguous windows that each fit the input budget.
-
-    A handful of messages is kept in one call even when a long attachment makes it oversized:
-    ``_bounded_input`` trims that call instead, which keeps a request and its reply together.
-    """
-    if len(rows) <= 4:
-        return [rows]
+def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[dict]]:
+    """Cut the Episode at Turn boundaries. Oversized Turns are trimmed as one input."""
+    turns = [
+        list(group)
+        for _, group in groupby(
+            zip(messages, rows, strict=True),
+            key=lambda pair: pair[0].get("turn_id") or pair[0]["message_id"],
+        )
+    ]
+    turns.sort(key=lambda turn: time_key(turn[0][0].get("chat_time")))
     limit = max(256, budget * 2)
     windows: list[list[dict]] = []
     window: list[dict] = []
     size = 0
-    for row in rows:
-        unit = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+    for turn in turns:
+        inputs = [row for _, row in turn]
+        unit = len(json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))) - 2
         if window and size + unit > limit:
             windows.append(window)
             window, size = [], 0
-        window.append(row)
+        window.extend(inputs)
         size += unit
     if window:
         windows.append(window)
-    # An Agent or tool row that opens a window should stay with the member row before it.
-    i = 1
-    while i < len(windows):
-        while windows[i] and windows[i][0]["role"] != "user":
-            windows[i - 1].append(windows[i].pop(0))
-        if not windows[i]:
-            windows.pop(i)
-        else:
-            i += 1
     return windows
 
 
@@ -703,7 +698,7 @@ def extract_episode(
     agent_notes = experience_notes(messages) if "experience" in enabled else []
     prior = _input_rows(previous_messages, [])
     current = _input_rows(messages, anchors, agent_notes)
-    windows = _windows(current, input_budget)
+    windows = _windows(current, messages, input_budget)
     prompt = fill(
         extraction_prompt(enabled),
         {
@@ -714,12 +709,11 @@ def extract_episode(
         },
     )
     choices, aliases = _anchor_choices(anchors) if enabled & _CITING else ([], {})
-    base_inputs: dict[str, Any] = {
-        "previous_summary": cut_at_sentence(
-            str((episode.get("previous") or {}).get("episode_summary") or ""),
-            LIMITS.episode_summary,
-        )[0],
-    }
+    previous_summary = cut_at_sentence(
+        str((episode.get("previous") or {}).get("episode_summary") or ""),
+        LIMITS.episode_summary,
+    )[0]
+    base_inputs: dict[str, Any] = {}
     if choices:
         base_inputs["anchors"] = choices
     if agent_notes:
@@ -745,6 +739,8 @@ def extract_episode(
             if message_id not in truncations:
                 truncations.append(message_id)
         model_inputs = {**base_inputs, "prior": window_prior, "episode": window}
+        if index == 1:
+            model_inputs["previous_summary"] = previous_summary
         if len(windows) > 1:
             meta: dict[str, Any] = {"index": index, "total": len(windows)}
             if carry is not None:
