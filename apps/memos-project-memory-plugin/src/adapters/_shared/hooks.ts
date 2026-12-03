@@ -12,7 +12,7 @@ import { compactUploadMessage } from './message-content.ts';
 import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
 import { createIdentity, createOccurredAt, requestCreateContext, type CreateContextRequest, type CreateCallContext } from './create-context.ts';
-import { antigravityUserIdentity, readAntigravityIdentity } from '../antigravity-cli/identity.ts';
+import { userIdentity, readUserIdentity } from './user-identity.ts';
 
 const standardEvents = ['SessionStart','UserPromptSubmit','PostToolUse','Stop','SessionEnd','PreCompact'];
 export const hookEvents: Record<string,string[]> = {
@@ -25,6 +25,7 @@ export const hookEvents: Record<string,string[]> = {
  'trae':['SessionStart','UserPromptSubmit','PostToolUse','Stop','Notification'],
  'antigravity-cli':['SessionStart','PreInvocation','PostInvocation','PostToolUse','Stop'],
  'devin-cli':[...standardEvents.filter(x=>x!=='PreCompact'),'PostCompaction'], 'deepagents-dcode':[...standardEvents,'SubagentStop'],
+ 'qwenwork-cn':['SessionStart','UserPromptSubmit','PreToolUse','PostToolUse','PostToolUseFailure','Stop','SessionEnd'],
  'workbuddy':[...standardEvents,'PostToolUseFailure','SubagentStop'], 'codebuddy-cli':[...standardEvents,'PostCompact'],
 };
 const eventName = (raw: Record<string,unknown>, fallback?: string): string => textField(raw,'hook_event_name','hookEventName') ?? fallback ?? '';
@@ -99,7 +100,18 @@ export async function normalizeHook(agentType:string,input:unknown,options:{even
  // Antigravity invokes this hook for each model request. Only an actual source user record establishes a turn.
  if (agentType==='antigravity-cli'&&name==='PreInvocation') {
    const user=records.findLast(record=>normalizeTaskTrace(agentType,record)?.message?.role==='user');
-   if (user) { event.event='turn-start';event.turnKey=antigravityUserIdentity(user.raw)?.nativeTurnId??user.sourceId; }
+   if (user) { event.event='turn-start';event.turnKey=userIdentity(user.raw)?.nativeTurnId??user.sourceId; }
+ }
+ if(agentType==='qwenwork-cn') {
+   if(records.some(record=>object(record.raw).sessionId!==nativeSessionId))throw new Error('QwenWork transcript session mismatch');
+   if(isPrompt(name)) {
+     const user=records.findLast(record=>normalizeTaskTrace(agentType,record)?.message?.role==='user');
+     const identity=user&&userIdentity(user.raw,agentType);
+     if(!identity||nativeTurnId&&nativeTurnId!==identity.nativeTurnId)throw new Error('QwenWork current submission identity unavailable');
+     event.nativeTurnId=identity.nativeTurnId;delete event.turnKey;
+   }
+   // The host writes each task record before invoking the command. Never synthesize a second copy.
+   event.records=records;return event;
  }
  attributeTranscriptTurns(records, event, agentType==='antigravity-cli'&&name==='PreInvocation');
  const prompt=textField(raw,'submitted_prompt','prompt');
@@ -188,9 +200,21 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
 }
 
 export async function processHook(agentType:string,input:unknown,options:{event?:string;env?:NodeJS.ProcessEnv;request?:((event:AgentEvent)=>Promise<EventResult>) & {activation?:typeof import('./client.ts').isMemoryActive;createContext?:CreateContextRequest};emit?:(output:unknown)=>void;markDelivered?:(sessionId:string,identity?:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>Promise<void>}={}):Promise<unknown> {
- const receipt=observed(object(input));
  const name=eventName(object(input),options.event), env=options.env??process.env;
  const identity=hookIdentity(agentType,input,env);
+ const createRequest=options.request?options.request.createContext:requestCreateContext;
+ if(agentType==='qwenwork-cn'&&!isStart(name)&&normalizedName(name)!=='sessionend') {
+   const raw=object(input);
+   const path=textField(raw,'transcript_path','transcriptPath');
+   const user=path?await readUserIdentity(path.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path,identity.nativeSessionId,agentType).catch(()=>undefined):undefined;
+   if(!user) {
+     // A failed new submission must not leave the preceding launcher's authorization current.
+     if(isPrompt(name))await createRequest?.({agentType,...identity,event:'turn-end'}).catch(()=>undefined);
+     throw new Error('QwenWork current submission identity unavailable');
+   }
+   input={...raw,turn_id:user.nativeTurnId,timestamp:isPrompt(name)?user.occurredAt:raw.timestamp};
+ }
+ const receipt=observed(object(input));
  // Claude owns this session-scoped file and sources it before later Bash calls.
  // Persist the stable host identity, not a token that becomes stale next turn.
  if(agentType==='claude-code'&&isStart(name)&&env.CLAUDE_ENV_FILE){
@@ -202,7 +226,7 @@ export async function processHook(agentType:string,input:unknown,options:{event?
  const submissionKey=isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(rawInput.timestamp??receipt.occurredAt??new Date().toISOString())}`:undefined;
  let metadata=createIdentity({agentType,...identity,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',
   nativeTurnId,turnKey:submissionKey,occurredAt:createOccurredAt(receipt)});
- const createRequest=options.request?options.request.createContext:requestCreateContext;
+
  let creation:CreateCallContext|undefined;
  if(createRequest) {
   try{
@@ -210,7 +234,7 @@ export async function processHook(agentType:string,input:unknown,options:{event?
     if(nativeTurnId)metadata={...metadata,event:'turn-start'};
     else {
      const path=textField(rawInput,'transcript_path','transcriptPath');
-     const user=path?await readAntigravityIdentity(path.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path,identity.nativeSessionId).catch(()=>undefined):undefined;
+     const user=path?await readUserIdentity(path.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path,identity.nativeSessionId).catch(()=>undefined):undefined;
      if(user)metadata={...metadata,event:'turn-start',nativeTurnId:user.nativeTurnId,occurredAt:user.occurredAt??metadata.occurredAt};
      else metadata={...metadata,event:'turn-end'};
     }

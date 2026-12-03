@@ -37,6 +37,12 @@ try {
  const settings=JSON.parse(await readFile(join(home,'.claude/settings.json'),'utf8'));
  assert.ok(JSON.stringify(settings).includes('dist/adapters/claude-code/index.js'));assert.ok(!JSON.stringify(settings).includes('/src/'));
  await uninstallAdapter('claude-code',{home,cwd:root});
+ const qwenwork=await installAdapter('qwenwork-cn',{home,cwd:root,skillDirectory:join(home,'.qwenworkcn/identities','a'.repeat(64),'skills')});
+ assert.equal(qwenwork.files.filter(path=>path.endsWith('/SKILL.md')).length,5);
+ const qwenSettings=JSON.parse(await readFile(join(home,'.qwenworkcn/settings.json'),'utf8'));
+ assert.match(qwenSettings.hooks.UserPromptSubmit[0].hooks[0].command,/dist\/adapters\/qwenwork-cn\/index\.js/);
+ await import(pathToFileURL(join(pkg,'dist/adapters/qwenwork-cn/index.js')));
+ await uninstallAdapter('qwenwork-cn',{home,cwd:root,skillDirectory:join(home,'.qwenworkcn/identities','a'.repeat(64),'skills')});
  await installAdapter('opencode-v1',{home,cwd:root});
  const wrapper=await readFile(join(home,'.config/opencode/plugins/memos-project-memory.js'),'utf8');assert.match(wrapper,/dist\/adapters\/opencode-v1\/extension\/index.js/);
  await import(pathToFileURL(join(home,'.config/opencode/plugins/memos-project-memory.js')));

@@ -162,7 +162,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
             return json(await installer.listAgents());
         const match = path.match(/^\/api\/adapters\/([^/]+)\/(install|repair|uninstall)$/);
         if (match && method === 'POST')
-            return json(await service.changeAdapter(decodeURIComponent(match[1]!), match[2] === 'uninstall'));
+            return json(await service.changeAdapter(decodeURIComponent(match[1]!), match[2] === 'uninstall', body.skillDirectory));
     }
     return json({ error: 'Not found' }, 404);
 }

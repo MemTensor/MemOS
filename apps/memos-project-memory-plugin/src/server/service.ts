@@ -1,3 +1,4 @@
+import { qwenworkRecords } from '../adapters/qwenwork-cn/capture.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { ClaudeCapture } from '../adapters/claude-code/capture.ts';
 import { CursorCapture } from '../adapters/cursor-cli/capture.ts';
@@ -220,8 +221,8 @@ export class PluginService {
             }
         } finally { await sessions.return(undefined); }
     }
-    async changeAdapter(id: string, uninstall: boolean) {
-        const result = await (uninstall ? uninstallAdapter : installAdapter)(id, { home: this.home });
+    async changeAdapter(id: string, uninstall: boolean, skillDirectory?: string) {
+        const result = await (uninstall ? uninstallAdapter : installAdapter)(id, { home: this.home, skillDirectory });
         if (id === 'doubao-work') await this.doubao.configure();
         return result;
     }
@@ -476,6 +477,10 @@ export class PluginService {
             return { ...context, overview, identifiers: ids, overviewDelivered: !!session.overviewDelivered || this.store.hostContextDelivered(session.agentType, session.nativeSessionId), context: [overview, ids].filter(Boolean).join('\n\n') };
         }
         if (!event.agentType || !event.nativeSessionId || !event.cwd) throw new Error('缺少可靠会话身份或工作目录');
+        if (event.agentType === 'qwenwork-cn') {
+            event.records = qwenworkRecords(this.store, event);
+            if (event.event === 'turn-end' && event.nativeTurnId) this.store.creation.observe({ ...event, occurredAt: this.store.memory.recordTime(event.raw) });
+        }
         const turnKey = event.nativeTurnId ?? event.turnKey;
         if (event.event === 'turn-start' && !turnKey?.trim()) throw new Error('需要可靠的用户轮边界');
         const known = this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
