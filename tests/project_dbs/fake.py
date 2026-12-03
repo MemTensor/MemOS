@@ -13,10 +13,13 @@ from datetime import datetime, timedelta, timezone
 
 from memos.project_dbs.base import MAX_DOMAINS_PER_SPACE, BaseProjectDB
 from memos.project_dbs.exceptions import (
+    DomainAlreadyExistsError,
     DomainInUseError,
     DomainLimitExceededError,
     DomainNotFoundError,
+    DomainRenameConflictError,
     EntryNotFoundError,
+    ProjectDBError,
     SpaceClearedError,
     SpaceNotFoundError,
     TopicNotFoundError,
@@ -34,7 +37,6 @@ from memos.project_dbs.item import (
     Topic,
     TopicChangeResult,
 )
-from memos.project_dbs.postgres import rename_conflict
 from memos.project_dbs.postgres_rows import ENTRY_TYPES, TOPIC_FIELDS
 from memos.project_dbs.postgres_writer import (
     anchor_keys,
@@ -652,3 +654,20 @@ class FakeProjectDB(BaseProjectDB):
 
     def split_episode(self, cur, current_episode, new_episodes, new_jobs):
         raise NotImplementedError
+
+
+def rename_conflict(names: dict[str, str], updates: list[DomainUpdate]) -> ProjectDBError:
+    """The error for an update_domains batch that hit the unique name of the space, from the
+    space's current domains (domain_id -> name, read after the failed write rolled back): the
+    first item in request order whose new name is the current name of another domain or the
+    new name of an earlier item. DomainAlreadyExistsError if no item matches (the domains
+    changed in between)."""
+    taken: set[str] = set()
+    for item in updates:
+        old, new = names.get(item.domain_id), item.new_domain
+        if old is None or new is None:
+            continue
+        if new in taken or any(n == new and i != item.domain_id for i, n in names.items()):
+            return DomainRenameConflictError(f"Domain rename conflict: {old} -> {new}", old, new)
+        taken.add(new)
+    return DomainAlreadyExistsError("Domain rename conflicts with an existing name")
