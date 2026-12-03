@@ -247,16 +247,16 @@ def test_add_jobs_layout(cur):
     cur.execute(
         """SELECT column_name, data_type, column_default FROM information_schema.columns
            WHERE table_schema = %s AND table_name = 'add_jobs'
-             AND column_name IN ('stage', 'outcome', 'attempt', 'domain_ids', 'lease_token')
+             AND column_name IN ('stage', 'outcome', 'attempt', 'domain_ids', 'lease_token', 'stage_events')
            ORDER BY column_name""",
         (S,),
     )
     assert [(r[0], r[1]) for r in cur.fetchall()] == [
         ("attempt", "integer"),
-        ("domain_ids", "ARRAY"),
         ("lease_token", "text"),
         ("outcome", "text"),
         ("stage", "smallint"),
+        ("stage_events", "jsonb"),
     ]
     cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = 'add_jobs'",
                 (S,))  # fmt: skip
@@ -273,13 +273,47 @@ def test_add_jobs_layout(cur):
     )
     cur.execute(
         f"""INSERT INTO {S}.add_jobs (episode_id, project_id, space_id, conversation_key,
-                previous_episode_id, user_id, task_ids, domain_ids, stage, accept_time)
-            VALUES ('e1', 'p', 'sp', 'c', NULL, 'u', '{{t}}', '{{dm}}', 5, now()),
-                   ('e2', 'p', 'sp', 'c', 'e1', 'u', '{{t}}', '{{dm}}', 0, now())"""
+                previous_episode_id, user_id, task_ids, stage, accept_time)
+            VALUES ('e1', 'p', 'sp', 'c', NULL, 'u', '{{t}}', 5, now()),
+                   ('e2', 'p', 'sp', 'c', 'e1', 'u', '{{t}}', 0, now())"""
     )
     cur.execute(f"DELETE FROM {S}.episodes WHERE id = 'e1'")
     cur.execute(f"SELECT episode_id, previous_episode_id, stage FROM {S}.add_jobs")
     assert cur.fetchall() == [("e2", None, 0)]
+
+
+def test_existing_job_events_migrate_in_order(cur):
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    cur.execute(
+        f"""ALTER TABLE {S}.add_jobs DROP COLUMN stage_events, ADD COLUMN domain_ids TEXT[];
+            CREATE TABLE {S}.add_episode_events (
+                id BIGSERIAL PRIMARY KEY, episode_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                event TEXT NOT NULL, at TIMESTAMPTZ NOT NULL, stage TEXT, attempt INT,
+                detail JSONB NOT NULL
+            );
+            INSERT INTO {S}.episodes (id, space_id, conversation_key, message_seq_start,
+                    message_seq_end, first_chat_time, last_chat_time)
+            VALUES ('e', 'sp', 'c', 1, 1, now(), now());
+            INSERT INTO {S}.add_jobs (episode_id, project_id, space_id, conversation_key,
+                    user_id, task_ids, accept_time)
+            VALUES ('e', 'p', 'sp', 'c', 'u', '{{t}}', now());
+            INSERT INTO {S}.add_episode_events
+                    (episode_id, project_id, event, at, stage, attempt, detail)
+            VALUES ('e', 'p', 'claimed', now(), 'segment', 0, '{{"token": "first"}}'),
+                   ('e', 'p', 'opened', now() - INTERVAL '5 seconds', 'episode_open', NULL, '{{}}'),
+                   ('e', 'p', 'stage_done', now(), 'segment', 0, '{{"run_ms": 10}}')"""
+    )
+    ddl = render_ddl(DIM, "simple", schema=S)
+    assert install_schema(cur, ddl, schema=S) == "upgraded"
+    cur.execute(f"SELECT stage_events FROM {S}.add_jobs WHERE episode_id = 'e'")
+    events = cur.fetchone()[0]
+    assert [event["event"] for event in events] == ["opened", "claimed", "stage_done"]
+    assert events[1]["detail"] == {"token": "first"}
+    assert events[2]["detail"] == {"run_ms": 10}
+    cur.execute("SELECT to_regclass(%s)", (f"{S}.add_episode_events",))
+    assert cur.fetchone() == (None,)
+    assert install_schema(cur, ddl, schema=S) == "current"
 
 
 def test_an_old_add_jobs_layout_is_left_alone(cur):

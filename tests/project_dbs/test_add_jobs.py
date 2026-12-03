@@ -44,9 +44,9 @@ def add_job(pg_db, space_id, stage, *, previous=None, conversation="c", accept="
         )
         cur.execute(
             f"""INSERT INTO project_memory.add_jobs (episode_id, project_id, space_id,
-                   conversation_key, previous_episode_id, user_id, task_ids, domain_ids, stage,
+                   conversation_key, previous_episode_id, user_id, task_ids, stage,
                    accept_time, close_due_time)
-                VALUES (%s, 'p', %s, %s, %s, 'u', '{{t}}', '{{d}}', %s, {accept}, %s)""",
+                VALUES (%s, 'p', %s, %s, %s, 'u', '{{t}}', %s, {accept}, %s)""",
             (episode_id, space_id, conversation, previous, int(stage), close_due),
         )
     return episode_id
@@ -73,6 +73,9 @@ def test_claim_takes_the_oldest_and_sets_a_lease(pg_db, space):
     add_job(pg_db, space, AddStage.SEGMENT)  # another stage
     job = claim(pg_db, AddStage.EXTRACT)
     assert (job.episode_id, job.stage) == (older, AddStage.EXTRACT)
+    [event] = job.stage_events
+    assert event.event == "claimed"
+    assert event.detail == {"label": "extract", "token": job.lease_token}
     assert job.lease_token and job.lease_until is not None
     assert claim(pg_db, AddStage.EXTRACT).episode_id == newer  # older is leased
     assert claim(pg_db, AddStage.EXTRACT) is None

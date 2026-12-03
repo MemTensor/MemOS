@@ -79,8 +79,11 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
         assert status["memory_views"]["project"]["memory_ids"] == [topic["id"]]
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
-            """SELECT event, stage, detail->>'outcome' AS outcome FROM add_episode_events
-               WHERE episode_id = %s AND event IN ('claimed', 'finished') ORDER BY at, id""",
+            """SELECT value->>'event' AS event, value->>'stage' AS stage,
+                      value->'detail'->>'outcome' AS outcome
+               FROM add_jobs CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+               WHERE episode_id = %s AND value->>'event' IN ('claimed', 'finished')
+               ORDER BY ordinality""",
             (second,),
         )
         assert [(r["event"], r["stage"], r["outcome"]) for r in cursor.fetchall()] == [

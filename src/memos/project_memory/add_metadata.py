@@ -83,6 +83,14 @@ def _claim(store: PostgresAddStore) -> _Claim | None:
         return _Claim(topic, generation, token, pending, episodes, accepted_at)
 
 
+def _lock_event_jobs(cur: Any, episode_ids: list[str]) -> None:
+    cur.execute(
+        """SELECT episode_id FROM add_jobs WHERE episode_id = ANY(%s)
+           ORDER BY episode_id FOR UPDATE""",
+        (episode_ids,),
+    )
+
+
 def _record(
     cur: Any, claim: _Claim, applied: bool, ms: int, usage: list[dict], warnings: list[str]
 ) -> None:
@@ -240,7 +248,8 @@ class MetadataWorker:
     ) -> None:
         topic = claim.topic
         with self.store.transaction() as cur:
-            # Match the lock order of Add and Space clear. No database lock spans a model call.
+            # Stage workers lock a job before touching its Space or Topic.
+            _lock_event_jobs(cur, claim.pending)
             cur.execute(
                 "SELECT project_id, clear_time FROM spaces WHERE id=%s FOR UPDATE",
                 (topic["space_id"],),
@@ -295,6 +304,7 @@ class MetadataWorker:
 
     def _backoff(self, claim: _Claim, start: float, usage: list[dict]) -> None:
         with self.store.transaction() as cur:
+            _lock_event_jobs(cur, claim.pending)
             cur.execute(
                 """UPDATE topics SET extra=jsonb_set(extra, '{metadata_lease,until}',
                                           to_jsonb(clock_timestamp() + interval '15 seconds'))
@@ -303,8 +313,10 @@ class MetadataWorker:
             )
             # A lost commit reply can arrive after _finish has written both text and metrics.
             cur.execute(
-                """SELECT 1 FROM add_episode_events WHERE episode_id=ANY(%s)
-                             AND event='metadata_done' AND detail->>'token'=%s LIMIT 1""",
+                """SELECT 1 FROM add_jobs WHERE episode_id = ANY(%s)
+                       AND stage_events @> jsonb_build_array(jsonb_build_object(
+                           'event', 'metadata_done', 'detail',
+                           jsonb_build_object('token', %s::text))) LIMIT 1""",
                 (claim.pending, claim.token),
             )
             if cur.fetchone() is None:
