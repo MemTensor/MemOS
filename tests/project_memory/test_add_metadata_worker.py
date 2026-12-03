@@ -99,7 +99,12 @@ def test_worker_recovers_publishes_and_retains_unmerged_context(metadata_db):
     assert row["extra"]["topic_embedding_model_id"] == "overview"
     assert row["embedding_model_id"] == "fixture"
     with store.transaction(readonly=True) as cur:
-        cur.execute("SELECT detail FROM add_episode_events WHERE event='metadata_done'")
+        cur.execute(
+            """SELECT value->'detail' AS detail
+               FROM add_jobs CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+               WHERE value->>'event' = 'metadata_done'
+               ORDER BY value->>'at', episode_id, ordinality"""
+        )
         detail = cur.fetchone()["detail"]
         assert detail["applied"] and detail["usage"][0]["total_tokens"] == 5
     _attach(store, space, topic, "new", "Deploy", 2, ["new"], ["pending", "new"])
@@ -128,7 +133,12 @@ def test_new_generation_wins_even_if_old_worker_finishes_last(metadata_db):
     (updated,) = store.read_topics(space)
     assert updated["topic_summary"] == "Latest update" and updated["metadata_writes"] == 1
     with store.transaction(readonly=True) as cur:
-        cur.execute("SELECT detail FROM add_episode_events WHERE event='metadata_done'")
+        cur.execute(
+            """SELECT value->'detail' AS detail
+               FROM add_jobs CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+               WHERE value->>'event' = 'metadata_done'
+               ORDER BY value->>'at', episode_id, ordinality"""
+        )
         costs = [r["detail"] for r in cur]
         assert len(costs) == 3 and sum(item["applied"] for item in costs) == 2
         assert sum(r["total_tokens"] for item in costs for r in item["usage"]) == 5
@@ -234,7 +244,12 @@ def test_failed_metadata_write_rolls_back_and_recovery_retries_only_the_side_tas
     (updated,) = store.read_topics(space)
     assert updated["topic_summary"] == "Rehearsal" and updated["metadata_writes"] == 1
     with store.transaction(readonly=True) as cur:
-        cur.execute("SELECT detail FROM add_episode_events WHERE event='metadata_done' ORDER BY id")
+        cur.execute(
+            """SELECT value->'detail' AS detail
+               FROM add_jobs CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+               WHERE value->>'event' = 'metadata_done'
+               ORDER BY value->>'at', episode_id, ordinality"""
+        )
         failed, success = [r["detail"] for r in cur]
         assert failed["warnings"] == ["METADATA_RETRY"] and not failed["applied"]
         assert success["applied"]

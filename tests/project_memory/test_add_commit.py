@@ -74,8 +74,8 @@ def episode(store, eid, draft, *, start=1):
         )
         cursor.execute(
             """INSERT INTO add_jobs(episode_id, project_id, space_id, conversation_key, user_id,
-                          task_ids, domain_ids, stage, accept_time, drafts, organize_result)
-               VALUES (%s,'project','space',%s,'user','{task}','{}',4,now(),%s,%s)""",
+                          task_ids, stage, accept_time, drafts, organize_result)
+               VALUES (%s,'project','space',%s,'user','{task}',4,now(),%s,%s)""",
             (
                 eid,
                 eid,

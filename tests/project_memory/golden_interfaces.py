@@ -1194,7 +1194,7 @@ TURNS = [
 ]
 
 
-# add_jobs stores the stage as a number and the candidate domains by id (project_dbs layout).
+# add_jobs stores the stage as a number.
 ADD_STAGES = {"episode_open": 0, "extracting": 1, "organizing": 3, "awaiting_merge": 4,
               "committing": 4, "done": 5}  # fmt: skip
 
@@ -1202,8 +1202,6 @@ ADD_STAGES = {"episode_open": 0, "extracting": 1, "organizing": 3, "awaiting_mer
 def seed(cursor: Any) -> None:
     """Insert the fixed rows; every timestamp is given explicitly."""
     from psycopg2.extras import Json
-
-    domain_ids = {(row[1], row[2]): row[0] for row in DOMAINS}
 
     cursor.executemany(
         """INSERT INTO spaces (id, project_id, space_name, instructions, create_time, update_time,
@@ -1273,13 +1271,12 @@ def seed(cursor: Any) -> None:
     )
     cursor.executemany(
         """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
-               task_ids, domain_ids, stage, outcome, accept_time, close_due_time, organize_result,
+               task_ids, stage, outcome, accept_time, close_due_time, organize_result,
                topic_ids, update_time)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         [
             (
                 *row[:6],
-                [domain_ids[(row[2], name)] for name in row[6]],
                 ADD_STAGES[row[7]],
                 *row[8:11],
                 Json(row[11]),

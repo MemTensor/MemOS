@@ -138,6 +138,51 @@ def migrate_legacy_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> dict[s
     return counts
 
 
+def upgrade_add_jobs(cursor: Any, schema: str = SCHEMA) -> bool:
+    """Move the separate Episode event log onto its jobs under the schema init lock."""
+    with tuple_cursor(cursor) as cur:
+        columns = _columns(cur, schema, "add_jobs")
+        if "organize_result" not in columns:
+            # Very old queue layouts are retained for offline import.
+            return False
+        changed = "stage_events" not in columns or bool({"domains", "domain_ids"} & columns)
+        if changed:
+            cur.execute(
+                f"""ALTER TABLE {schema}.add_jobs
+                    ADD COLUMN IF NOT EXISTS stage_events JSONB NOT NULL DEFAULT '[]'::JSONB
+                      CHECK (jsonb_typeof(stage_events) = 'array'),
+                    DROP COLUMN IF EXISTS domains,
+                    DROP COLUMN IF EXISTS domain_ids"""
+            )
+        if not _exists(cur, schema, "add_episode_events"):
+            return changed
+
+        # Include only events for a job in the same project. Very old Episodes that
+        # were migrated without a job retain their events in a legacy backup.
+        cur.execute(
+            f"""WITH copied AS (
+                    DELETE FROM {schema}.add_episode_events e USING {schema}.add_jobs j
+                    WHERE e.episode_id = j.episode_id AND e.project_id = j.project_id
+                    RETURNING e.*
+                ), batches AS (
+                    SELECT episode_id, jsonb_agg(jsonb_build_object(
+                        'event', event, 'at', at, 'stage', stage, 'attempt', attempt,
+                        'detail', detail) ORDER BY at, id) AS events
+                    FROM copied GROUP BY episode_id
+                )
+                UPDATE {schema}.add_jobs j SET stage_events = b.events || j.stage_events
+                FROM batches b WHERE j.episode_id = b.episode_id"""
+        )
+        cur.execute(f"SELECT 1 FROM {schema}.add_episode_events LIMIT 1")
+        if cur.fetchone():
+            cur.execute(
+                f"ALTER TABLE {schema}.add_episode_events RENAME TO legacy_add_episode_events_v1"
+            )
+        else:
+            cur.execute(f"DROP TABLE {schema}.add_episode_events")
+        return True
+
+
 def _check_dimension(cur: Any, ddl: str, schema: str) -> None:
     cur.execute(
         "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "

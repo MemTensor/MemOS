@@ -646,10 +646,10 @@ class FakeProjectDB(BaseProjectDB):
     def fail_job(self, job, error):
         raise NotImplementedError
 
-    def close_due_episodes(self, limit=100):
+    def close_due_episodes(self, limit=100, *, cur=None):
         raise NotImplementedError
 
-    def close_open_episodes(self, space_id, conversation_key=None):
+    def close_open_episodes(self, space_id, conversation_key=None, *, cur=None):
         raise NotImplementedError
 
     def split_episode(self, cur, current_episode, new_episodes, new_jobs):

@@ -105,8 +105,8 @@ def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, sp
     status = AddAcceptance(add_store, db=project_db).status("task", "member")
     assert status["status"] == "completed"
     with add_store.transaction(readonly=True) as cur:
-        cur.execute("SELECT event, stage, detail FROM add_episode_events ORDER BY at, id")
-        events = cur.fetchall()
+        cur.execute("SELECT stage_events FROM add_jobs WHERE episode_id = %s", (episode_id,))
+        events = cur.fetchone()["stage_events"]
     assert [(row["event"], row["stage"]) for row in events] == [
         ("opened", "episode_open"),
         ("turn", "episode_open"),
@@ -114,12 +114,12 @@ def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, sp
         ("claimed", "segment"),
         ("stage_done", "segment"),
         ("claimed", "extract"),
-        ("finished", "done"),
         ("stage_done", "extract"),
+        ("finished", "done"),
     ]
     assert events[1]["detail"]["chars"] == len("We decided to keep weekly reviews.")
     assert events[2]["detail"] == {"reason": "no_conversation"}
-    done = events[-1]["detail"]
+    done = events[-2]["detail"]
     assert done["next_stage"] == "done" and done["outcome"] == "skipped"
     assert done["usage"][0]["total_tokens"] == 42 and done["run_ms"] >= 0
     assert events[-2]["detail"]["outcome"] == "skipped"
