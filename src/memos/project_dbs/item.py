@@ -204,16 +204,14 @@ class TimeRange(StrictModel):  # all bounds must be timezone-aware
 
 
 class TopicFilter(StrictModel):
-    """One AND group: create_time and update_time must both match.
+    """Time predicates for topics (first/last chat) or entries (creation/modification).
 
-    Storage takes list[TopicFilter]; groups are ORed. The handler expands the external
-    and/or expression into that list, e.g. {"and": [A, {"or": [B, C]}]} -> [A and B, A and C].
-    Only create_time and update_time exist this phase; other fields are rejected by the handler.
-    For topics they compare the conversation times: create_time the first_chat_time and
-    update_time the last_chat_time. In list_entries they compare the entry's create_time /
-    update_time.
+    Direct bounds and all_of children are ANDed. At least one any_of child must match
+    when supplied. The outer storage list remains an OR of filters.
     """
 
+    all_of: list["TopicFilter"] | None = None
+    any_of: list["TopicFilter"] | None = None
     create_time: TimeRange | None = None
     update_time: TimeRange | None = None
 

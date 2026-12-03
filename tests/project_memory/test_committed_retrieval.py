@@ -153,7 +153,7 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
     }
     topic_id = _commit(store, space, "e1", "连接池大小改为 16", basis)
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为")
-    assert hit.data["id"] == topic_id and hit.data["domain"] == "开发"
+    assert hit.data["id"] == topic_id and "domain" not in hit.data
     assert "rank_time" not in hit.data  # no ranking key any more
     (timeline,) = hit.entries
     assert timeline.group == "timelines" and timeline.data["content"] == "连接池大小改为 16"
@@ -180,12 +180,12 @@ def test_clear_rename_delete_follow_the_add_space(setup):
         "topic_summary": "",
         "topic_description": "",
     }
-    _commit(store, space, "a1", "月报归档到 archive 目录", basis)
+    topic_id = _commit(store, space, "a1", "月报归档到 archive 目录", basis)
 
     (domain,) = project_db.list_domains(space)
     project_db.update_domains(space, [DomainUpdate(domain_id=domain.id, new_domain="研发")])
     (hit,) = _recall(retrieval, tenant, space, "月报归档到")
-    assert hit.data["domain"] == "研发"
+    assert hit.data["id"] == topic_id
     retrieval.validate(Scope(tenant, (space,), ("研发",)))
 
     _commit(store, space, "a2", "月报保留十二个月", {**basis, "id": "topic-b", "domain": "研发"})

@@ -1,3 +1,4 @@
+import { projectSearchGroups } from '../cloud/protocol.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { uploadValidationError } from '../adapters/_shared/message-content.ts';
 import { ClaudeCapture } from '../adapters/claude-code/capture.ts';
@@ -640,14 +641,18 @@ export class PluginService {
             if (!binding?.spaceIds.length || binding.connectionId !== connectionIdentity(this.config.value))
                 throw new Error('无可用空间关联或连接已变更');
             const data = await this.cloud.call<{
-                topic_detail_list: Record<string, unknown>[];
+                project_mem?: Record<typeof projectSearchGroups[number], Record<string, unknown>[]>;
+                topic_detail_list?: Record<string, unknown>[];
             }>('search/memory', { user_id: this.config.value.userId, conversation_id: session.id, query: input.query, space_ids: binding.spaceIds, include_memory_view: ['project'] }, this.cloudContext(session, { conversationId: input.conversationId }));
             if (verifyDoubao && !await verifyDoubao()) return fail('CONTEXT_MISSING', '豆包当前轮已变更');
             const current = this.store.binding(session.objectId);
             if (this.store.memory.forSession(session)?.enabledAt !== scope.enabledAt) return fail('UNAVAILABLE', '当前 Agent 与项目绑定已变更');
             if (current?.connectionId !== binding.connectionId || JSON.stringify(current.spaceIds) !== JSON.stringify(binding.spaceIds))
                 throw new Error('检索期间空间关联已变更');
-            const content = topicContent(data.topic_detail_list);
+            const hits = data.project_mem;
+            const content = topicContent(hits ? projectSearchGroups.flatMap(group =>
+                hits[group].map(hit => ({ topic_summary: hit.content, topic_description: hit.topic_description }))
+            ) : data.topic_detail_list ?? []);
             this.store.recall(session.id, input.conversationId, 'search', input.query, content, 'returned');
             return { ok: true, status: content ? 'FOUND' : 'EMPTY', data: { content }, error: null };
         }

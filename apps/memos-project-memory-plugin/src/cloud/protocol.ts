@@ -8,12 +8,23 @@ export interface PreparedRequest {
     body?: string;
 }
 
+export const projectSearchGroups = ['topics', 'decisions', 'experiences', 'timelines', 'episodes', 'messages'] as const;
+
 const algorithmPaths: Record<string, string> = {
     'create/space': 'create_space', 'get/space': 'get_space', 'list/domains': 'list_domains',
     'add/message': 'add', 'get/status': 'scheduler/status', 'search/memory': 'search', 'get/memory': 'get_memory',
 };
 function object(value: unknown): Record<string, any> {
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
+}
+
+function algorithmTimeFilter(condition: unknown): unknown {
+    if (!condition || typeof condition !== 'object' || Array.isArray(condition)) return condition;
+    return Object.fromEntries(Object.entries(condition).map(([field, value]) => {
+        if ((field === 'and' || field === 'or') && Array.isArray(value)) return [field, value.map(algorithmTimeFilter)];
+        const key = field === 'create_time' ? 'created_at' : field === 'update_time' ? 'updated_at' : field;
+        return [key, value];
+    }));
 }
 
 /** Canonical business input stays unchanged; only the selected transport is projected. */
@@ -38,7 +49,7 @@ export function requestBody(config: CloudConnection, endpoint: string, body: unk
             return id === undefined ? { ...rest } : { ...rest, message_id: id };
         });
     }
-    if (endpoint === 'get/memory' && input.size !== undefined) { result.page_size = input.size; delete result.size; }
+    if (endpoint === 'get/memory' && (input.space_id || input.topic_id) && input.filter) result.filter = algorithmTimeFilter(input.filter);
     return result;
 }
 
@@ -85,7 +96,17 @@ export function responseData(config: CloudConnection, endpoint: string, body: un
 export function validateResponse(endpoint: string, body: unknown, data: Record<string, any>): void {
     if (endpoint === 'search/memory' && Array.isArray(data.degraded) && data.degraded.includes('project'))
         throw new Error('项目记忆检索通道暂不可用');
-    if (['get/memory', 'search/memory'].includes(endpoint) && !Array.isArray(data.topic_detail_list)) throw new Error('MemOS ' + endpoint + ' 响应缺少主题列表');
+    if (endpoint === 'get/memory') {
+        const list = object(body).topic_id ? 'entry_detail_list' : 'topic_detail_list';
+        if (!Array.isArray(data[list])) throw new Error('MemOS get/memory 响应缺少 ' + list);
+    }
+    if (endpoint === 'search/memory') {
+        if (data.project_mem !== undefined) {
+            for (const group of projectSearchGroups) {
+                if (!Array.isArray(object(data.project_mem)[group])) throw new Error('MemOS search/memory 响应缺少 ' + group);
+            }
+        } else if (!Array.isArray(data.topic_detail_list)) throw new Error('MemOS search/memory 响应缺少项目记忆');
+    }
     if (endpoint === 'list/domains' && (!Array.isArray(data.domains) || data.domains.length > 20 || data.domains.some((value: unknown) => {
         const item = object(value); return typeof item.domain !== 'string' || !item.domain.trim();
     }))) throw new Error('MemOS list/domains 响应领域列表格式无效');
