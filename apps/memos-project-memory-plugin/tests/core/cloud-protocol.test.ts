@@ -57,7 +57,7 @@ test('algorithm project queries retain size, translate time filters and accept g
   f.respond({ total: 0, entry_detail_list: [] });
   await f.client.call('get/memory', { topic_id: 't', type: 'experience', size: 10, filter });
   assert.deepEqual(f.calls[0]!.body, { topic_id: 't', type: 'experience', size: 10,
-    filter: { and: [{ create_at: { gte: '2026-11-30' } }, { update_at: { lt: '2026-12-01' } }] } });
+    filter: { and: [{ created_at: { gte: '2026-11-30' } }, { updated_at: { lt: '2026-12-01' } }] } });
   const project_mem = { topics: [], decisions: [], experiences: [], timelines: [], episodes: [],
     messages: [{ conversation_id: 'c1', message_id: 'm1', content: 'confirmed', relativity: 0.9 }] };
   f.respond({ project_mem });
