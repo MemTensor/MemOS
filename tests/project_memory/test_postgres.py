@@ -474,6 +474,49 @@ def test_lexical_survives_unavailable_or_wrong_dimension_embedding(client, servi
     assert not data["messages"]
 
 
+@pytest.mark.parametrize("embedding", [None, lambda _: Vector(model="fixture", values=[1, 0])])
+def test_search_reads_open_episode_chunks_without_working_embeddings(client, service, embedding):
+    service.embed = embedding
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE messages SET content='前缀𠮷 release plan'
+            WHERE project_id='tenant' AND conversation_key='builder' AND message_id='u';
+            UPDATE messages SET attachments='[{"part_index":0,"type":"file","status":"done",
+                "text":"Archive lanternstamp"}]'
+            WHERE project_id='tenant' AND conversation_key='builder' AND message_id='t';
+            INSERT INTO add_jobs
+                (episode_id,project_id,space_id,conversation_key,user_id,task_ids,accept_time)
+            VALUES ('ep','tenant','A','builder','author',ARRAY['job'],now());
+            INSERT INTO message_chunks
+                (id,project_id,conversation_key,chunk_seq,chunk_kind,message_seq_start,
+                 message_seq_end,source_refs,content,token_count,embedding,embed_status)
+            VALUES ('source-release','tenant','builder',1,'dialog',1,2,
+                '[{"message_id":"u","source_path":"/content","start":2,"end":16},
+                  {"message_id":"t","source_path":"/content","start":0,"end":21}]',
+                E'𠮷 release plan\nverbose output ERR409',7,'[1,0,0]','done'),
+                ('source-attachment','tenant','builder',2,'attachment',2,2,
+                '[{"message_id":"t","source_path":"/attachments/0/text","start":8,"end":20}]',
+                'lanternstamp',1,NULL,'skipped');
+        """)
+
+    response = search(client, space_ids=["A", "B"])
+    assert response.status_code == 200
+    messages = response.json()["data"]["project_mem"]["messages"]
+    assert {hit["message_id"]: hit["content"] for hit in messages} == {
+        "u": "𠮷 release plan",
+        "t": "verbose output ERR409",
+    }
+    for query, content in (("ERR409", "verbose output ERR409"), ("lanternstamp", "lanternstamp")):
+        response = search(client, query=query, memory_limit_number=1)
+        assert response.status_code == 200
+        [hit] = response.json()["data"]["project_mem"]["messages"]
+        assert (hit["message_id"], hit["content"]) == ("t", content)
+    for excluded in ("B", "C"):
+        response = search(client, space_ids=excluded)
+        assert response.status_code == 200
+        assert response.json()["data"]["project_mem"]["messages"] == []
+
+
 def test_tenant_clear_and_partial_scope(client, service):
     assert search(client, space_ids=["A", "C"]).status_code == 200
     assert search(client, space_ids=["A", "missing"]).status_code == 404
