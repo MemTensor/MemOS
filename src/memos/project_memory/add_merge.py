@@ -171,8 +171,13 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
 def _prepare_decision(
     hub: ModelHub, snapshot: dict, episode: dict, item: dict, *, timeline: bool = True
 ) -> None:
-    """Merge one decision draft (single user): add it, reaffirm the same conclusion (later
-    time, one more source) or revise it (the old conclusion and its sources go to history)."""
+    """Merge one decision draft: add it, join an existing conclusion, record a disagreement,
+    rewrite the current conclusion, or resolve the disagreements.
+
+    A project memory holds conversations uploaded by many users. Conclusions that disagree —
+    across users or within one user over time — are kept as conflict rows instead of being
+    overwritten.
+    """
     topic_id = snapshot["id"]
     draft = _decision_draft(item)
     candidates = {
@@ -188,12 +193,15 @@ def _prepare_decision(
     chosen = candidates.get(plan.decision_id or "")
     if (
         chosen is not None
-        and plan.action == decision.OP_REVISE
+        and plan.model_action == decision.OP_REWRITE
         and not _same_object(hub, draft, chosen)
     ):
-        plan.decision_id = None
-        plan.action = decision.OP_ADD
-        plan.guarded.append("新决策和那条决策的对象不同：按新增，不改定")
+        plan = decision.Plan(
+            action=decision.OP_ADD,
+            model_action=plan.model_action,
+            reason=plan.reason,
+            guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
+        )
     conversation = episode.get("conversation_id") or ""
     target = candidates.get(plan.decision_id or "")
     if target is None:
@@ -213,23 +221,35 @@ def _prepare_decision(
             }
         )
         return
-    if plan.action == decision.OP_SKIP:
-        return  # an older statement arriving late never overrides the newer conclusion
     index = next(i for i, row in enumerate(snapshot["decisions"]) if row["id"] == target.id)
     stored = snapshot["decisions"][index]
-    memory = decision.apply(target, plan, draft, conversation)
+    memory, plan = decision.apply(target, plan, draft, conversation)
+    if memory is None:
+        return  # the speaker already backs that conclusion; nothing changes
     statement = draft_source(draft, episode)
     cited = list(item.get("citations") or [])
-    if plan.action == decision.OP_REAFFIRM:
+    if plan.action in (decision.OP_JOIN, decision.OP_RESOLVE) and plan.same_as in (None, "current"):
+        # An additional statement backs the current conclusion.
         sources = _with_source(stored.get("sources") or [], statement)
         citations = list(dict.fromkeys([*(stored.get("citations") or []), *cited]))
+    elif plan.action == decision.OP_CONFLICT:
+        # The current conclusion and its sources stay; the new statement is stored on the
+        # conflict row.
+        sources = list(stored.get("sources") or [])
+        citations = list(stored.get("citations") or [])
     else:
-        # The revised conclusion's sources and citations start over; the old conclusion went
-        # to history with its sources.
+        # The current conclusion changed: its sources and citations start over; the old
+        # conclusion went to history with its sources (or, for a resolution, the adopted
+        # item brought its own).
         sources, citations = [statement], cited
-        if timeline:
+        adopted = plan.merge_with or (plan.same_as if plan.same_as not in (None, "current") else "")
+        if adopted:
+            sources = _with_source(
+                [{**memory.source.to_json(), "episode_id": episode["id"]}], statement
+            )
+        if timeline and memory.content != target.content:
             record = {
-                "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:rewrite"),
+                "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:{plan.action}"),
                 "content": _revision_text(draft.name, target.content, memory.content),
                 "episode_id": episode["id"],
                 "time": item.get("chat_time"),
