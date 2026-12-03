@@ -14,6 +14,7 @@ from typing import Any
 
 from .add_acceptance import AcceptanceSettings
 from .add_entry_fields import experience_version
+from .add_ingestion import message_fingerprint
 from .add_layout import import_topics
 from .add_legacy import LegacyArchive, read_legacy_postgres, read_legacy_sqlite
 from .add_legacy_episodes import rebuild_legacy_trajectories, recorded_time
@@ -195,7 +196,7 @@ def plan_migration(
 
 # Insert order; topics (and their entries) go through add_layout.import_topics.
 _TABLES = ("spaces", "topics", "messages", "episodes", "add_jobs")
-_JSON_COLUMNS = {"tool_calls", "experience_notes", "organize_result"}
+_JSON_COLUMNS = {"tool_calls", "organize_result"}
 
 
 def _insert_rows(cursor: Any, table: str, rows: list[dict[str, Any]]) -> None:
@@ -236,11 +237,11 @@ def apply_migration(store: PostgresAddStore, plan: MigrationPlan) -> None:
                 _insert_rows(cursor, table, getattr(plan, table))
         for source in plan.messages:
             cursor.execute(
-                """SELECT content_sha256 FROM messages WHERE project_id = %s AND
-                   conversation_key = %s AND message_id = %s""",
+                """SELECT role, content, tool_calls, tool_call_id, attachments FROM messages
+                   WHERE project_id = %s AND conversation_key = %s AND message_id = %s""",
                 (project_id, source["conversation_key"], source["message_id"]),
             )
-            if cursor.fetchone()["content_sha256"] != source["content_sha256"]:
+            if message_fingerprint(cursor.fetchone()) != message_fingerprint(source):
                 raise ValueError("Migration source digest verification failed")
 
 

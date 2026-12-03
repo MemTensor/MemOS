@@ -165,18 +165,12 @@ def task_at(task_ranges: dict[str, list[int]], seq: int) -> str | None:
 
 
 def turn_starts(messages: list[dict[str, Any]]) -> list[int]:
-    """Indexes where a Turn starts: a user message (or the first message) begins a Turn and the
-    following non-user messages belong to it; system messages never start one."""
-    starts: list[int] = []
-    has_content = False
-    for index, message in enumerate(messages):
-        if not starts:
-            starts.append(index)
-        elif message["role"] == "user" and has_content:
-            starts.append(index)
-            has_content = False
-        has_content = has_content or message["role"] != "system"
-    return starts
+    """Start a new Turn when the next message comes from a different accepted request."""
+    return [
+        index
+        for index, message in enumerate(messages)
+        if index == 0 or message["task_id"] != messages[index - 1]["task_id"]
+    ]
 
 
 def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict]:
@@ -447,11 +441,11 @@ class PostgresAddStore:
                                AND m.conversation_key = e.conversation_key
                                AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
                                AND m.role = 'user') AS turn_count,
-                           ARRAY(SELECT DISTINCT m.role_id FROM messages m
-                             WHERE m.project_id = j.project_id
-                               AND m.conversation_key = e.conversation_key
-                               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                               AND m.role = 'user' AND m.role_id IS NOT NULL) AS speaker_ids,
+                           ARRAY(
+                               SELECT DISTINCT owner.value->>'user_id'
+                               FROM jsonb_each(j.organize_result->'task_owners') owner
+                               WHERE owner.value->>'user_id' IS NOT NULL
+                           ) AS speaker_ids,
                            (SELECT m.agent_id FROM messages m
                              WHERE m.project_id = j.project_id
                                AND m.conversation_key = e.conversation_key
@@ -517,7 +511,9 @@ def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[st
     episode["turns"] = episode_turns(episode["messages"])
     episode["speaker_ids"] = list(
         dict.fromkeys(
-            m["role_id"] for m in episode["messages"] if m["role"] == "user" and m["role_id"]
+            m["origin_user_id"]
+            for m in episode["messages"]
+            if m["role"] == "user" and m["origin_user_id"]
         )
     )
     episode["agent_id"] = next((m["agent_id"] for m in episode["messages"] if m["agent_id"]), None)

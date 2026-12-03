@@ -91,7 +91,8 @@ def retire_domains(cur: Any, schema: str) -> bool:
 def upgrade_spec_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> bool:
     """Bring an install of an earlier spec revision up to date: messages.msg_seq became
     message_seq, messages.attachments was added, and the turns and message_chunks tables were
-    added (`ddl` is idempotent and creates them). Returns whether anything changed."""
+    added. Retired speaker, note, chunk map and digest fields are removed from messages.
+    Returns whether anything changed."""
     changed = False
     with tuple_cursor(cursor) as cur:
         columns = _columns(cur, schema, "messages")
@@ -103,6 +104,11 @@ def upgrade_spec_layout(cursor: Any, ddl: str, schema: str = SCHEMA) -> bool:
                 f"""ALTER TABLE {schema}.messages ADD COLUMN attachments JSONB NOT NULL
                     DEFAULT '[]'::JSONB CHECK (jsonb_typeof(attachments) = 'array')"""
             )
+            changed = True
+        retired = {"role_id", "role_name", "experience_notes", "chunk_map", "content_sha256"}
+        if obsolete := retired & columns:
+            drops = ", ".join(f"DROP COLUMN {name}" for name in sorted(obsolete))
+            cur.execute(f"ALTER TABLE {schema}.messages {drops}")
             changed = True
         if not _exists(cur, schema, "turns") or not _exists(cur, schema, "message_chunks"):
             cur.execute(ddl)
@@ -376,16 +382,15 @@ def _experience_extra(extra: dict, content: str) -> tuple[dict, int]:
 def _migrate_messages(cur: Any, schema: str) -> int:
     cur.execute(
         f"""INSERT INTO {schema}.messages (project_id, conversation_key, message_id, message_seq,
-                role, role_id, role_name, agent_id, content, tool_calls, tool_call_id,
-                chat_time, accept_time, task_id, experience_notes, content_sha256)
+                role, agent_id, content, tool_calls, tool_call_id,
+                chat_time, accept_time, task_id)
             SELECT project_id, conversation_key, message_id,
                 row_number() OVER (PARTITION BY project_id, conversation_key
                                    ORDER BY turn_seq, msg_seq, accepted_at, message_id),
-                role, COALESCE(role_id, CASE WHEN role = 'user' THEN user_id END), role_name,
+                role,
                 CASE jsonb_typeof(agent_id) WHEN 'string' THEN agent_id #>> '{{}}'
                                             WHEN 'array' THEN agent_id->>0 END,
-                content, tool_calls, tool_call_id, chat_time, accepted_at, task_id,
-                experience_notes, content_sha256
+                content, tool_calls, tool_call_id, chat_time, accepted_at, task_id
             FROM {schema}.{legacy_name("messages")}"""
     )
     return cur.rowcount

@@ -30,7 +30,7 @@ from memos.project_dbs.item import AddOutcome, AddStage
 
 from .add_boundary import AcceptanceSettings as AcceptanceSettings
 from .add_ingestion import AddRequestError as AddRequestError
-from .add_ingestion import normalize_turns, turn_source
+from .add_ingestion import message_fingerprint, normalize_turns, turn_source
 from .add_metrics import task_metrics
 from .add_store import json_value, record_event, stage_name
 
@@ -223,10 +223,10 @@ class AddAcceptance:
     def _project(scopes: list[dict[str, Any]], requested: str | None) -> str:
         """The project the Spaces belong to; a request naming another project sees no Space."""
         projects = {scope["project_id"] for scope in scopes}
-        if requested is not None and projects != {requested}:
-            raise AddRequestError("SPACE_NOT_FOUND", "Project memory Space was not found", 404)
         if len(projects) != 1:
             raise AddRequestError("INVALID_PARAM", "space_ids must belong to one project")
+        if requested is not None and projects != {requested}:
+            raise AddRequestError("SPACE_NOT_FOUND", "Project memory Space was not found", 404)
         return projects.pop()
 
     @staticmethod
@@ -236,7 +236,8 @@ class AddAcceptance:
         """Messages of this request already stored, checked against their content: a Turn is
         stored whole, with its messages in consecutive seqs, or not at all."""
         cursor.execute(
-            """SELECT message_id, message_seq, content_sha256 FROM messages
+            """SELECT message_id, message_seq, task_id, role, content, tool_calls,
+                      tool_call_id, attachments FROM messages
                WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s::text[])""",
             (
                 ctx.project_id,
@@ -248,7 +249,9 @@ class AddAcceptance:
         for turn in turns:
             found = [message for message in turn if message["message_id"] in stored]
             for message in found:
-                if stored[message["message_id"]]["content_sha256"] != message["content_sha256"]:
+                if message_fingerprint(stored[message["message_id"]]) != message_fingerprint(
+                    message
+                ):
                     raise AddRequestError(
                         "MESSAGE_ID_CONFLICT",
                         f"message {message['message_id']} conflicts with stored source",
@@ -256,6 +259,10 @@ class AddAcceptance:
                     )
             if not found:
                 continue
+            if len({stored[message["message_id"]]["task_id"] for message in found}) > 1:
+                raise AddRequestError(
+                    "TASK_REPLAY_CONFLICT", "replay spans multiple accepted requests", 409
+                )
             seqs = [stored.get(message["message_id"], {}).get("message_seq") for message in turn]
             first = seqs[0]
             if first is None or seqs != list(range(first, first + len(turn))):
@@ -263,6 +270,21 @@ class AddAcceptance:
                     "MESSAGE_ID_CONFLICT",
                     f"Turn {turn_source(turn)['message_id']} conflicts with stored source",
                     409,
+                )
+            cursor.execute(
+                """SELECT 1 FROM messages WHERE project_id = %s AND conversation_key = %s
+                   AND task_id = %s AND (message_seq < %s OR message_seq > %s) LIMIT 1""",
+                (
+                    ctx.project_id,
+                    ctx.conversation_key,
+                    stored[turn[0]["message_id"]]["task_id"],
+                    first,
+                    seqs[-1],
+                ),
+            )
+            if cursor.fetchone() is not None:
+                raise AddRequestError(
+                    "TASK_REPLAY_CONFLICT", "replay omits messages from the original request", 409
                 )
         return stored
 
@@ -380,13 +402,12 @@ class AddAcceptance:
                     continue
                 seq += 1
                 row["message_seq"] = seq
-                # role_id, role_name and experience_notes stay NULL: the speaker is the caller.
                 cursor.execute(
                     """INSERT INTO messages (
                         project_id, conversation_key, message_id, message_seq, role, agent_id,
                         content, tool_calls, tool_call_id, attachments, chat_time, accept_time,
-                        task_id, content_sha256
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        task_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         ctx.project_id,
                         ctx.conversation_key,
@@ -401,7 +422,6 @@ class AddAcceptance:
                         message["chat_time"],
                         ctx.now,
                         ctx.task_id,
-                        message["content_sha256"],
                     ),
                 )
             out.append(_Turn(rows))
@@ -445,7 +465,7 @@ class AddAcceptance:
                 count, size = 0, 0
             else:
                 self._extend(cursor, ctx, episode, turn)
-            count += 1
+            count += sum(message["role"] == "user" for message in turn.messages)
             size += turn.chars
             self._turn_event(cursor, ctx, episode["id"], turn)
             reason = self.settings.after_turn(

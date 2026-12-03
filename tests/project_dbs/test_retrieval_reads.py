@@ -69,10 +69,10 @@ def world(pg_db):
         for project, conv, mid, seq, role, content, tool_calls, call_id in messages:
             cur.execute(
                 """INSERT INTO project_memory.messages (project_id, conversation_key,
-                       message_id, message_seq, role, role_id, role_name, agent_id, content,
-                       tool_calls, tool_call_id, chat_time, accept_time, task_id, content_sha256)
-                   VALUES (%s, %s, %s, %s, %s, 'alice', 'Alice', 'codex', %s, %s::jsonb, %s,
-                           now() + %s * interval '1 minute', now(), 'task1', 'sha')""",
+                       message_id, message_seq, role, agent_id, content,
+                       tool_calls, tool_call_id, chat_time, accept_time, task_id)
+                   VALUES (%s, %s, %s, %s, %s, 'codex', %s, %s::jsonb, %s,
+                           now() + %s * interval '1 minute', now(), 'task1')""",
                 (project, conv, mid, seq, role, content, tool_calls, call_id, seq),
             )
         episodes = [  # id, space, conv, start, end, topic, summary, embedding, create_time
@@ -243,9 +243,9 @@ def test_reads_follow_a_custom_schema(pg_db, scratch_schema):
             cur.execute(
                 f"""INSERT INTO {schema}.spaces (id, project_id, space_name) VALUES ('s', 'p', 'n');
                     INSERT INTO {schema}.messages (project_id, conversation_key, message_id,
-                        message_seq, role, content, chat_time, accept_time, task_id, content_sha256)
-                    VALUES ('p', 'c', 'm1', 1, 'user', 'rollback', now(), now(), 't', 'h'),
-                           ('p', 'c', 'm2', 2, 'assistant', 'done', now(), now(), 't', 'h');
+                        message_seq, role, content, chat_time, accept_time, task_id)
+                    VALUES ('p', 'c', 'm1', 1, 'user', 'rollback', now(), now(), 't'),
+                           ('p', 'c', 'm2', 2, 'assistant', 'done', now(), now(), 't');
                     INSERT INTO {schema}.episodes (id, space_id, conversation_key,
                         message_seq_start, message_seq_end, episode_summary, first_chat_time,
                         last_chat_time, embedding)

@@ -62,8 +62,8 @@ def episode(store, eid, draft, *, start=1):
     with store.transaction() as cursor:
         cursor.execute(
             """INSERT INTO messages(project_id, conversation_key, message_id, message_seq, role,
-                          content, chat_time, accept_time, task_id, content_sha256)
-               VALUES ('project',%s,%s,%s,'user','池大小设为 16',now(),now(),'task','fixture')""",
+                          content, chat_time, accept_time, task_id)
+               VALUES ('project',%s,%s,%s,'user','池大小设为 16',now(),now(),'task')""",
             (eid, eid, start),
         )
         cursor.execute(
@@ -194,6 +194,7 @@ def test_commit_accepts_extracted_quote_with_source_whitespace(store, project_db
         )
     (episode_id,) = acceptance.close_open("space")
     current = store.load_episode(episode_id)
+    assert len(current["turns"]) == (2 if separate_tasks else 1)
     writer = SimpleNamespace(
         write=lambda *_args: {
             "episode_summary": "Connection pool updated",
@@ -335,10 +336,9 @@ def test_commit_checks_the_original_assistant_proposal(store, role, same_convers
         conversation = "adopted" if same_conversation else "other"
         cursor.execute(
             """INSERT INTO messages(project_id, conversation_key, message_id, message_seq, role,
-                          content, chat_time, accept_time, task_id, content_sha256)
+                          content, chat_time, accept_time, task_id)
                VALUES ('project',%s,'proposal',%s,%s,'Propose 16',
-                       now() - interval '5 minutes', now() - interval '5 minutes', 'earlier',
-                       'fixture')""",
+                       now() - interval '5 minutes', now() - interval '5 minutes', 'earlier')""",
             (conversation, proposal_seq, role),
         )
         low, high = sorted((2, proposal_seq))

@@ -329,18 +329,14 @@ class Message(BaseModel):  # one messages row: a raw message shared by all space
     message_id: str  # caller message id, generated on acceptance when missing
     message_seq: int  # order within the conversation, from 1, assigned on acceptance
     role: Literal["user", "assistant", "tool", "system"]
-    role_id: str | None = None  # retired multi-member field; Add leaves it NULL
-    role_name: str | None = None  # retired multi-member field; Add leaves it NULL
     agent_id: str | None = None  # the request's info.related_id
     content: str  # text parts joined, stored in full; images and files are attachments
     tool_calls: list[JsonPart] | None = None
     tool_call_id: str | None = None
-    experience_notes: list[JsonPart] | None = None
     attachments: list[MessageAttachment] = Field(default_factory=list)  # image and file parts
     chat_time: AwareDatetime
     accept_time: AwareDatetime  # first acceptance time
     task_id: str  # task that first accepted it
-    content_sha256: str  # source hash with attachment references, without their parse results
 
 
 class Turn(BaseModel):  # one turns row: a question-and-answer skeleton for retrieval
