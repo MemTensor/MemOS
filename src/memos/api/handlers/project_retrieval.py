@@ -19,6 +19,7 @@ from memos.api.product_models import (
 )
 from memos.exceptions import ConfigurationError
 from memos.log import get_logger
+from memos.project_memory.filters import search_filters
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval
 from memos.project_memory.store import (
@@ -184,6 +185,12 @@ async def search_project(
     scope = Scope(None, tuple(spaces))
     service = _service(request)
     personal_views = [v for v in views if v in PERSONAL_GROUPS]
+    # One request filter serves every view: personal memory reads it per cube, project
+    # memory reads the `project` group or the global condition. Validate before recall.
+    try:
+        filters = search_filters(req.filter) if "project" in views else None
+    except ValueError as exc:
+        raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     try:
         data = await service.search(
             scope,
@@ -193,6 +200,7 @@ async def search_project(
             limit,
             partial(_personal_search, personal_handler, req, personal_views, limit),
             threshold=req.relativity,
+            filters=filters,
         )
     except MissingSpaceError as exc:
         raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
