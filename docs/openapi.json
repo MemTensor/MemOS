@@ -1291,164 +1291,8 @@
         "tags": [
           "Project Memory"
         ],
-        "summary": "Delete a space with all its topics, instructions and domains",
+        "summary": "Delete a space with all its topics and instructions",
         "operationId": "delete_space_product_delete_space_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SpaceIdRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/product/create_domains": {
-      "post": {
-        "tags": [
-          "Project Memory"
-        ],
-        "summary": "Register domains (whole batch validated); returns the new ones",
-        "operationId": "create_domains_product_create_domains_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateDomainsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/product/update_domains": {
-      "post": {
-        "tags": [
-          "Project Memory"
-        ],
-        "summary": "Rename / re-describe domains; renames sync to topics",
-        "operationId": "update_domains_product_update_domains_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateDomainsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/product/delete_domains": {
-      "post": {
-        "tags": [
-          "Project Memory"
-        ],
-        "summary": "Delete domains not referenced by any topic",
-        "operationId": "delete_domains_product_delete_domains_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DeleteDomainsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/product/list_domains": {
-      "post": {
-        "tags": [
-          "Project Memory"
-        ],
-        "summary": "Full domain list of a space",
-        "operationId": "list_domains_product_list_domains_post",
         "requestBody": {
           "content": {
             "application/json": {
@@ -4016,27 +3860,6 @@
         "title": "CreateCubeResponseData",
         "description": "Data model for cube creation response."
       },
-      "CreateDomainsRequest": {
-        "properties": {
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
-          "domains": {
-            "items": {
-              "$ref": "#/components/schemas/DomainItem"
-            },
-            "type": "array",
-            "title": "Domains"
-          }
-        },
-        "type": "object",
-        "required": [
-          "space_id",
-          "domains"
-        ],
-        "title": "CreateDomainsRequest"
-      },
       "CreateSpaceRequest": {
         "properties": {
           "project_id": {
@@ -4052,20 +3875,6 @@
             "type": "string",
             "title": "Instructions",
             "default": ""
-          },
-          "domains": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/DomainItem"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Domains"
           }
         },
         "type": "object",
@@ -4092,28 +3901,6 @@
           "name"
         ],
         "title": "Custom"
-      },
-      "DeleteDomainsRequest": {
-        "properties": {
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
-          "domain_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Domain Ids",
-            "description": "待删除的领域 ID；已不存在的忽略"
-          }
-        },
-        "type": "object",
-        "required": [
-          "space_id",
-          "domain_ids"
-        ],
-        "title": "DeleteDomainsRequest"
       },
       "DeleteMemoryByRecordIdRequest": {
         "properties": {
@@ -4335,61 +4122,6 @@
         ],
         "title": "DeleteMemoryResponse",
         "description": "Response model for deleting memories."
-      },
-      "DomainItem": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name"
-          },
-          "description": {
-            "type": "string",
-            "title": "Description",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "name"
-        ],
-        "title": "DomainItem"
-      },
-      "DomainUpdateItem": {
-        "properties": {
-          "domain_id": {
-            "type": "string",
-            "title": "Domain Id",
-            "description": "领域 ID（create_domains / list_domains 返回）"
-          },
-          "new_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "New Name",
-            "description": "改成的名称；不改名不传"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          }
-        },
-        "type": "object",
-        "required": [
-          "domain_id"
-        ],
-        "title": "DomainUpdateItem"
       },
       "ExistMemCubeIdRequest": {
         "properties": {
@@ -6239,27 +5971,6 @@
         "type": "object",
         "title": "TaskSummary",
         "description": "Aggregated counts of tasks by status."
-      },
-      "UpdateDomainsRequest": {
-        "properties": {
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
-          "domains": {
-            "items": {
-              "$ref": "#/components/schemas/DomainUpdateItem"
-            },
-            "type": "array",
-            "title": "Domains"
-          }
-        },
-        "type": "object",
-        "required": [
-          "space_id",
-          "domains"
-        ],
-        "title": "UpdateDomainsRequest"
       },
       "UpdateSpaceRequest": {
         "properties": {
