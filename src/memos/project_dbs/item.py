@@ -393,7 +393,6 @@ class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episod
     # of this Episode start only after the previous one finished that stage (no join to claim)
     user_id: str  # caller of the first message
     task_ids: list[str]  # every Task with messages in this Episode; get/status looks up by it
-    domain_ids: list[str]  # candidate domains given on acceptance; ids survive renames
     stage: AddStage = AddStage.EPISODE_OPEN
     outcome: AddOutcome = AddOutcome.PENDING
     attempt: int = 0  # failures in the current stage; reset when the stage advances,
@@ -409,6 +408,7 @@ class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episod
     # maintained by the algorithm, not parsed by storage
     topic_ids: list[str] = Field(default_factory=list)  # commit receipt; get/status memory_ids
     error: JsonPart | None = None  # latest error (PipelineError); final when outcome = failed
+    stage_events: list[JsonPart] = Field(default_factory=list)  # Episode lifecycle and usage
     update_time: AwareDatetime  # latest conditional update
 
 

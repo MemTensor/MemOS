@@ -113,7 +113,7 @@ def test_one_request_is_one_turn_and_a_switch_splits(add_store, project_db, spac
     assert (second["message_seq_start"], second["message_seq_end"], second["stage"]) == (5, 8, 2)
     assert second["previous_episode_id"] == second["ep_prev"] == episode_id
     assert first["task_ids"] == ["t1"] and second["task_ids"] == ["t2", "t3"]
-    assert second["user_id"] == "user-t2" and second["domain_ids"] == []
+    assert second["user_id"] == "user-t2"
     assert first["organize_result"]["task_ranges"] == {"t1": [1, 4]}
     assert second["organize_result"]["task_ranges"] == {"t2": [5, 6], "t3": [7, 8]}
     assert set(second["organize_result"]["task_owners"]) == {"t2", "t3"}
@@ -127,8 +127,9 @@ def test_one_request_is_one_turn_and_a_switch_splits(add_store, project_db, spac
     assert acceptance.status("t2", "user-t2")["status"] == "in_progress"
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
-            """SELECT episode_id, event, stage, detail FROM add_episode_events
-               ORDER BY episode_id, at, id"""
+            """SELECT episode_id, value->>'event' AS event, value->'detail' AS detail
+               FROM add_jobs CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+               ORDER BY episode_id, ordinality"""
         )
         events = cursor.fetchall()
     by_episode = {}
@@ -190,9 +191,10 @@ def test_continuation_outage_is_retried_then_assumes_continuity(add_store, proje
     assert [t["embedded"] for t in _turns(add_store)] == [False, False]
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
-            """SELECT detail->>'next_stage' AS next, detail->>'error' AS error
-               FROM add_episode_events WHERE episode_id = %s AND event = 'stage_done'
-               ORDER BY at, id""",
+            """SELECT value->'detail'->>'next_stage' AS next, value->'detail'->>'error' AS error
+               FROM add_jobs CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+               WHERE episode_id = %s AND value->>'event' = 'stage_done'
+               ORDER BY ordinality""",
             (second,),
         )
         assert [(r["next"], r["error"]) for r in cursor.fetchall()] == [

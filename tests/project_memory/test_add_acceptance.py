@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from memos.project_dbs.item import AddStage
 from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance, AddRequestError
 from tests.project_memory import test_add_store
 
@@ -16,7 +17,7 @@ add_store = test_add_store.add_store
 def _jobs(store):
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
-            """SELECT j.episode_id, j.stage, j.domain_ids, j.previous_episode_id,
+            """SELECT j.episode_id, j.stage, j.previous_episode_id,
                       j.close_due_time, e.previous_episode_id AS episode_previous
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
                ORDER BY e.message_seq_start, j.space_id"""
@@ -95,6 +96,30 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert job["previous_episode_id"] == job["episode_previous"] == reopened["previous"]["id"]
 
 
+@pytest.mark.parametrize("due", [True, False], ids=["timer", "flush"])
+def test_segment_claim_waits_for_the_close_event(add_store, project_db, monkeypatch, due):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store, db=project_db)
+    accept.accept(_request("task-a", "message-a"))
+    if due:
+        with add_store.transaction() as cursor:
+            cursor.execute("UPDATE add_jobs SET close_due_time = now() - interval '1 second'")
+    close_method = "close_due_episodes" if due else "close_open_episodes"
+    close = getattr(project_db, close_method)
+
+    def claim_after_storage_close(*args, **kwargs):
+        result = close(*args, **kwargs)
+        assert project_db.claim_job(AddStage.SEGMENT, timedelta(minutes=5)) is None
+        return result
+
+    monkeypatch.setattr(project_db, close_method, claim_after_storage_close)
+    closed = accept.close_due() if due else accept.close_open("space-a")
+    job = project_db.claim_job(AddStage.SEGMENT, timedelta(minutes=5))
+    assert closed == [job.episode_id]
+    assert [event.event for event in job.stage_events] == ["opened", "turn", "closed", "claimed"]
+    assert job.organize_result.close["reason"] == "idle"
+
+
 def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_db):
     """Jobs open at stage 0 with no domains; closing moves them to stage 1 (SEGMENT)."""
     with add_store.transaction() as cursor:
@@ -108,7 +133,7 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
     first.domains = ["not-registered"]  # ignored
     assert accept.accept(first).closed_episode_ids == []
     (job,) = _jobs(add_store)
-    assert (job["stage"], job["domain_ids"], job["previous_episode_id"]) == (0, [], None)
+    assert (job["stage"], job["previous_episode_id"]) == (0, None)
     assert job["close_due_time"] is not None
     (closed,) = accept.accept(_request("t2", "m2", spaces=["bare"])).closed_episode_ids
     (job,) = _jobs(add_store)

@@ -284,8 +284,6 @@ def rebuild_legacy_trajectories(
                 "previous_episode_id": prior,
                 "user_id": episode["user_id"],
                 "task_ids": list(task_ranges),
-                # Domains play no part in Add.
-                "domain_ids": [],
                 "stage": int(AddStage.EPISODE_OPEN if episode["open"] else AddStage.DONE),
                 "outcome": episode["outcome"],
                 "accept_time": episode["accept_time"],
