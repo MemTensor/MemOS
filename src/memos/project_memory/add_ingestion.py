@@ -22,11 +22,12 @@ _INJECTION_TAG = re.compile(
     r"<(memos_context|project_index)\b[^>]*>|</(memos_context|project_index)>", re.IGNORECASE
 )
 _TIMEZONE_OFFSET = re.compile(r"([+-])(\d{2}):(\d{2})")
-# RFC 3339 date-time (ISO 8601 profile): date, `T` / `t` / space, time with seconds, optional
-# fraction, `Z` or ±hh:mm; without an offset the time is naive (PROJECT_MEMORY_NAIVE_TZ).
+# RFC 3339 date-time (ISO 8601 profile): date, `T` / `t` / space, time to seconds, an optional
+# fraction of any precision (milli-, micro-, nanoseconds; beyond microseconds is truncated),
+# `Z`, ±hh:mm or ±hhmm; without an offset the time is naive (PROJECT_MEMORY_NAIVE_TZ).
 _DATE_TIME = re.compile(
-    r"(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
-    r"(?:([Zz])|([+-])(\d{2}):(\d{2}))?"
+    r"(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:[.,](\d+))?"
+    r"(?:([Zz])|([+-])(\d{2}):?(\d{2}))?"
 )
 
 
@@ -141,7 +142,8 @@ def _naive_zone() -> timezone:
 
 
 def parse_chat_time(value: Any, now: datetime) -> datetime:
-    """chat_time as a UTC datetime: an RFC 3339 date-time, naive ones in
+    """chat_time as a UTC datetime: an RFC 3339 date-time to seconds, with an optional
+    fraction (milliseconds or finer; beyond microseconds is truncated), naive ones in
     PROJECT_MEMORY_NAIVE_TZ; missing means the acceptance time. Anything else (a date, a
     relative phrase such as "昨天", a number) is 422 INVALID_PARAM."""
     if value is None or value == "":
@@ -171,7 +173,8 @@ def parse_chat_time(value: Any, now: datetime) -> datetime:
     except (TypeError, ValueError, OverflowError) as exc:
         raise AddRequestError(
             "INVALID_PARAM",
-            "chat_time must be an ISO 8601 (RFC 3339) date-time such as 2026-11-19T10:00:00Z",
+            "chat_time must be an RFC 3339 date-time such as 2026-11-19T10:00:00Z or "
+            "2026-11-19T10:00:00.123Z",
         ) from exc
 
 
