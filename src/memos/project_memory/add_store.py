@@ -1,6 +1,6 @@
 """Shared PostgreSQL storage for project memory and its Add stages.
 
-Add reads and writes the shared tables of `memos.project_dbs` (spaces, domains, topics,
+Add reads and writes the shared tables of `memos.project_dbs` (spaces, topics,
 project_entries, messages, message_chunks, episodes, add_jobs) plus its own
 `add_episode_events`; message_chunks goes through the project_dbs storage methods. An Episode
 is a `messages.message_seq` range of one conversation in one Space (`episodes`); its progress
@@ -38,7 +38,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from memos.project_dbs.item import AddStage
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
@@ -91,26 +90,6 @@ def add_cursor(cursor: Any, schema: str) -> Iterator[Any]:
     with cursor.connection.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(sql.SQL("SET LOCAL search_path TO {}, public").format(sql.Identifier(schema)))
         yield cur
-
-
-def default_domain(cursor: Any, space_id: str) -> str:
-    """The domain new Topics of a Space are filed under: Add does not classify by domain, but
-    topics.domain_id is required. The Space's earliest registered domain, else a `default`
-    domain created in the caller's transaction."""
-    cursor.execute(
-        """SELECT domain FROM domains WHERE space_id = %s
-           ORDER BY create_time, id LIMIT 1""",
-        (space_id,),
-    )
-    row = cursor.fetchone()
-    if row is not None:
-        return row["domain"]
-    cursor.execute(
-        """INSERT INTO domains (id, space_id, domain, description)
-           VALUES (%s, %s, 'default', '') ON CONFLICT (space_id, domain) DO NOTHING""",
-        (str(uuid4()), space_id),
-    )
-    return "default"
 
 
 def json_value(value: Any) -> Any:
@@ -415,7 +394,7 @@ class PostgresAddStore:
     def read_topics(
         self, space_id: str, *, topic_ids: Sequence[str] | None = None
     ) -> list[dict[str, Any]]:
-        """A Space's Topics (all domains: Add does not classify by domain)."""
+        """A Space's Topics."""
         with self.transaction(readonly=True) as cursor:
             return load_topics(
                 cursor,

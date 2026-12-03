@@ -173,8 +173,10 @@ def _snapshot(topic, entries=None):
 
 def _in_scope(scope, topic):
     """Whether a topic read by id lies in the scope (spaces, domain names)."""
-    return (scope.spaces is None or topic.space_id in scope.spaces) and (
-        not scope.domains or topic.domain in scope.domains
+    return (
+        (scope.spaces is None or topic.space_id in scope.spaces)
+        and not scope.domains
+        and scope.domain_ids is None
     )
 
 
@@ -288,8 +290,10 @@ class RetrievalStore:
     def validate(self, scope: Scope) -> Scope:
         if not scope.spaces:
             raise MissingSpaceError
+        if scope.domains or scope.domain_ids is not None:
+            raise UnknownDomainError("Domain filters are no longer supported")
         try:
-            spaces = self.db.assert_spaces(list(scope.spaces), list(scope.domains))
+            spaces = self.db.assert_spaces(list(scope.spaces))
         except SpaceNotFoundError as exc:
             raise MissingSpaceError from exc
         except DomainNotFoundError as exc:
