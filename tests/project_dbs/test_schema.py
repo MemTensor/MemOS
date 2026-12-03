@@ -18,12 +18,11 @@ def cur(pg_conn, scratch_schema):
         c.execute(ddl)
         c.execute(ddl)  # idempotent
         c.execute(f"INSERT INTO {S}.spaces (id, project_id, space_name) VALUES ('sp', 'p', 'n')")
-        c.execute(f"INSERT INTO {S}.domains (id, space_id, domain) VALUES ('dm', 'sp', 'dev')")
         for topic in ("t1", "t2"):
             c.execute(
-                f"""INSERT INTO {S}.topics (id, space_id, domain_id, topic_name, topic_summary,
+                f"""INSERT INTO {S}.topics (id, space_id, topic_name, topic_summary,
                         topic_description, first_chat_time, last_chat_time)
-                    VALUES (%s, 'sp', 'dm', 'n', 's', 'd', now(), now())""",
+                    VALUES (%s, 'sp', 'n', 's', 'd', now(), now())""",
                 (topic,),
             )
         yield c
@@ -54,7 +53,6 @@ def test_tables_and_defaults(cur):
     )
     assert [r[0] for r in cur.fetchall()] == [
         "add_jobs",
-        "domains",
         "episodes",
         "message_chunks",
         "messages",
@@ -78,8 +76,8 @@ def test_topic_chat_times_have_no_default(cur, column):
     violates(
         cur,
         "NotNullViolation",
-        f"""INSERT INTO {S}.topics (id, space_id, domain_id, topic_name, topic_summary,
-                topic_description, {column}) VALUES ('t3', 'sp', 'dm', 'n', 's', 'd', now())""",
+        f"""INSERT INTO {S}.topics (id, space_id, topic_name, topic_summary,
+                topic_description, {column}) VALUES ('t3', 'sp', 'n', 's', 'd', now())""",
     )
 
 
@@ -225,20 +223,17 @@ def test_existing_install_gets_the_previous_episode_index(cur):
     assert install_schema(cur, ddl, schema=S) == "current"
 
 
-def test_existing_install_moves_to_the_conversation_time_indexes(cur):
-    """Installs from before the switch to conversation-time ordering get the new list
-    indexes and lose the modification-time ones they replace."""
+def test_existing_install_builds_the_revised_topic_and_entry_indexes(cur):
     from memos.project_dbs.postgres import install_schema, render_ddl
 
-    cur.execute(f"DROP INDEX {S}.idx_topics_space_last_chat, {S}.idx_entries_topic_chat")
+    cur.execute(f"DROP INDEX {S}.idx_topics_space_updated, {S}.idx_entries_topic")
     cur.execute(
-        f"""CREATE INDEX idx_topics_space_updated ON {S}.topics (space_id, update_time DESC, id);
-            CREATE INDEX idx_entries_topic ON {S}.project_entries
-                (topic_id, entry_type, status, update_time DESC, id)"""
+        f"""CREATE INDEX idx_entries_topic_chat ON {S}.project_entries
+                (topic_id, entry_type, status, chat_time DESC, id)"""
     )
     assert install_schema(cur, render_ddl(DIM, "simple", schema=S), schema=S) == "updated"
-    for name, present in (("idx_topics_space_last_chat", True), ("idx_entries_topic_chat", True),
-                          ("idx_topics_space_updated", False), ("idx_entries_topic", False)):  # fmt: skip
+    for name, present in (("idx_topics_space_last_chat", True), ("idx_entries_topic_chat", False),
+                          ("idx_topics_space_updated", True), ("idx_entries_topic", True)):  # fmt: skip
         cur.execute("SELECT to_regclass(%s)", (f"{S}.{name}",))
         assert (cur.fetchone()[0] is not None) == present, name
 

@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from memos.project_dbs.exceptions import (
-    DomainNotFoundError,
     EntryNotFoundError,
     SpaceClearedError,
     SpaceNotFoundError,
@@ -140,9 +139,8 @@ def test_create_then_get_full_topic(db, space):
     )
     assert re.fullmatch(r"topic_[0-9a-f]{32}", topic_id)
     topic = detail(db, topic_id)
-    assert (topic.space_id, topic.domain, topic.topic_name, topic.version) == (
+    assert (topic.space_id, topic.topic_name, topic.version) == (
         space.id,
-        "开发",
         "存储选型",
         1,
     )
@@ -174,19 +172,6 @@ def test_get_topics_detail_keeps_order_and_skips_unknown(db, space):
     assert db.get_topics_detail(None, []) == []
     (header,) = db.get_topics_detail(None, [a], with_entries=False)
     assert header.topic_name == "a" and header.decisions == []
-
-
-def test_create_with_unknown_domain_rolls_back(db, space):
-    with pytest.raises(DomainNotFoundError):
-        db.apply_changes(
-            None,
-            TopicChangeSet(
-                space_id=space.id,
-                accept_time=now(),
-                creates=[topic_create(name="ok"), topic_create(name="x", domain="不存在")],
-            ),
-        )
-    assert db.list_topics(space.id).total == 0
 
 
 def test_get_entry_returns_decision_for_child_ids(db, space):
@@ -244,7 +229,6 @@ def test_update_fields_entries_and_sources(db, space):
         space,
         topic_id=topic_id,
         expected_version=1,
-        domain="运维",
         topic_summary="新摘要",
         last_chat_time=at(90),
         upsert_entries=[
@@ -256,8 +240,7 @@ def test_update_fields_entries_and_sources(db, space):
     )
     assert [(r.topic_id, r.operation) for r in results] == [(topic_id, "UPDATE")]
     topic = detail(db, topic_id)
-    assert (topic.domain, topic.topic_summary, topic.topic_description, topic.version) == (
-        "运维",
+    assert (topic.topic_summary, topic.topic_description, topic.version) == (
         "新摘要",
         "描述",
         2,
@@ -321,7 +304,6 @@ def test_version_conflict_rolls_back_whole_batch(db, space):
     ("kwargs", "error"),
     [
         ({"topic_id": "topic_missing", "expected_version": 1}, TopicNotFoundError),
-        ({"expected_version": 1, "domain": "不存在"}, DomainNotFoundError),
         ({"expected_version": 1, "upsert_entries": [decision(id="missing")]}, EntryNotFoundError),
     ],
 )
@@ -489,7 +471,7 @@ def test_clear_space_rejects_older_tasks(db, space):
     assert db.list_topics(space.id).total == 0
     cleared = db.assert_spaces([space.id])[0].clear_time
     assert cleared is not None
-    assert [d.domain for d in db.list_domains(space.id)]  # domains kept
+    assert db.get_space(space.id) is not None
     # before and equal are both rejected (stamps derive from the DB clock, not the host's)
     for accept_time in (cleared - timedelta(seconds=1), cleared):
         with pytest.raises(SpaceClearedError):
