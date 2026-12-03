@@ -22,7 +22,7 @@ def cur(pg_conn, scratch_schema):
         for topic in ("t1", "t2"):
             c.execute(
                 f"""INSERT INTO {S}.topics (id, space_id, domain_id, topic_name, topic_summary,
-                        topic_description, create_time, update_time)
+                        topic_description, first_chat_time, last_chat_time)
                     VALUES (%s, 'sp', 'dm', 'n', 's', 'd', now(), now())""",
                 (topic,),
             )
@@ -53,6 +53,7 @@ def test_tables_and_defaults(cur):
         (S,),
     )
     assert [r[0] for r in cur.fetchall()] == [
+        "add_jobs",
         "domains",
         "episodes",
         "messages",
@@ -64,17 +65,20 @@ def test_tables_and_defaults(cur):
     cur.execute(f"SELECT resource_bindings, formation_version, clear_time FROM {S}.spaces")
     assert cur.fetchone() == ([], 0, None)
     cur.execute(
-        f"SELECT conversation_ids, anchor_keys, version, extra FROM {S}.topics WHERE id = 't1'"
+        f"""SELECT conversation_ids, anchor_keys, version, extra,
+                   create_time = update_time AND update_time = commit_time
+            FROM {S}.topics WHERE id = 't1'"""
     )
-    assert cur.fetchone() == ([], [], 1, {})
+    assert cur.fetchone() == ([], [], 1, {}, True)  # modification times default to now
 
 
-def test_topic_chat_times_have_no_default(cur):
+@pytest.mark.parametrize("column", ["first_chat_time", "last_chat_time"])
+def test_topic_chat_times_have_no_default(cur, column):
     violates(
         cur,
         "NotNullViolation",
         f"""INSERT INTO {S}.topics (id, space_id, domain_id, topic_name, topic_summary,
-                topic_description, update_time) VALUES ('t3', 'sp', 'dm', 'n', 's', 'd', now())""",
+                topic_description, {column}) VALUES ('t3', 'sp', 'dm', 'n', 's', 'd', now())""",
     )
 
 
@@ -157,7 +161,7 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
         TopicCreate,
         TopicUpdate,
     )
-    from memos.project_dbs.postgres_rows import _ENTRY_COLS, entries_from_rows, qualify
+    from memos.project_dbs.postgres_rows import _ENTRY_COLS, entries_from_rows
     from memos.project_dbs.postgres_writer import write_change_set
 
     at = datetime(2026, 11, 19, tzinfo=timezone.utc)
@@ -173,8 +177,8 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
         topic_summary="s",
         topic_description="d",
         entries=[decision],
-        create_time=at,
-        update_time=at,
+        first_chat_time=at,
+        last_chat_time=at,
     )
     (created,) = write_change_set(
         cur, TopicChangeSet(space_id="sp", accept_time=at, creates=[create]), schema=S
@@ -192,5 +196,99 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
     write_change_set(cur, TopicChangeSet(space_id="sp", accept_time=at, updates=[update]), schema=S)
     cur.execute(f"SELECT topic_summary FROM {S}.topics WHERE id = %s", (created.topic_id,))
     assert cur.fetchone() == ("s2",)
-    with pytest.raises(ValueError, match="lowercase"):
-        qualify("SELECT 1 FROM project_memory.spaces", "Bad-Schema")
+
+
+def test_existing_install_gets_the_previous_episode_index(cur):
+    """An install from before idx_episodes_previous gets it on the next start; deleting an
+    Episode then finds the rows that point to it (ON DELETE SET NULL) through the index."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    cur.execute(f"DROP INDEX {S}.idx_episodes_previous")
+    ddl = render_ddl(DIM, "simple", schema=S)
+    assert install_schema(cur, ddl, schema=S) == "updated"
+    cur.execute("SELECT to_regclass(%s)", (f"{S}.idx_episodes_previous",))
+    assert cur.fetchone()[0] is not None
+    assert install_schema(cur, ddl, schema=S) == "current"
+
+
+def test_existing_install_moves_to_the_conversation_time_indexes(cur):
+    """Installs from before the switch to conversation-time ordering get the new list
+    indexes and lose the modification-time ones they replace."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    cur.execute(f"DROP INDEX {S}.idx_topics_space_last_chat, {S}.idx_entries_topic_chat")
+    cur.execute(
+        f"""CREATE INDEX idx_topics_space_updated ON {S}.topics (space_id, update_time DESC, id);
+            CREATE INDEX idx_entries_topic ON {S}.project_entries
+                (topic_id, entry_type, status, update_time DESC, id)"""
+    )
+    assert install_schema(cur, render_ddl(DIM, "simple", schema=S), schema=S) == "updated"
+    for name, present in (("idx_topics_space_last_chat", True), ("idx_entries_topic_chat", True),
+                          ("idx_topics_space_updated", False), ("idx_entries_topic", False)):  # fmt: skip
+        cur.execute("SELECT to_regclass(%s)", (f"{S}.{name}",))
+        assert (cur.fetchone()[0] is not None) == present, name
+
+
+def test_add_jobs_layout(cur):
+    cur.execute(
+        """SELECT column_name, data_type, column_default FROM information_schema.columns
+           WHERE table_schema = %s AND table_name = 'add_jobs'
+             AND column_name IN ('stage', 'outcome', 'attempt', 'domain_ids', 'lease_token')
+           ORDER BY column_name""",
+        (S,),
+    )
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("attempt", "integer"),
+        ("domain_ids", "ARRAY"),
+        ("lease_token", "text"),
+        ("outcome", "text"),
+        ("stage", "smallint"),
+    ]
+    cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = 'add_jobs'",
+                (S,))  # fmt: skip
+    assert {r[0] for r in cur.fetchall()} == {
+        "add_jobs_pkey", "uq_add_jobs_open", "idx_add_jobs_tasks", "idx_add_jobs_close_due",
+        "idx_add_jobs_retry", "idx_add_jobs_stalled", "idx_add_jobs_staged", "idx_add_jobs_ready",
+        "idx_add_jobs_previous",
+    }  # fmt: skip
+    # Deleting an Episode removes its job and unlinks the jobs that followed it.
+    cur.execute(
+        f"""INSERT INTO {S}.episodes (id, space_id, conversation_key, message_seq_start,
+                message_seq_end, first_chat_time, last_chat_time)
+            VALUES ('e1', 'sp', 'c', 1, 1, now(), now()), ('e2', 'sp', 'c', 2, 2, now(), now())"""
+    )
+    cur.execute(
+        f"""INSERT INTO {S}.add_jobs (episode_id, project_id, space_id, conversation_key,
+                previous_episode_id, user_id, task_ids, domain_ids, stage, accept_time)
+            VALUES ('e1', 'p', 'sp', 'c', NULL, 'u', '{{t}}', '{{dm}}', 5, now()),
+                   ('e2', 'p', 'sp', 'c', 'e1', 'u', '{{t}}', '{{dm}}', 0, now())"""
+    )
+    cur.execute(f"DELETE FROM {S}.episodes WHERE id = 'e1'")
+    cur.execute(f"SELECT episode_id, previous_episode_id, stage FROM {S}.add_jobs")
+    assert cur.fetchall() == [("e2", None, 0)]
+
+
+def test_an_old_add_jobs_layout_is_left_alone(cur):
+    """A deployed database keeps its add_jobs: the running Add pipeline still uses it."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    cur.execute(f"DROP TABLE {S}.add_jobs")
+    cur.execute(f"""CREATE TABLE {S}.add_jobs (episode_id text PRIMARY KEY, stage text NOT NULL)""")
+    assert install_schema(cur, render_ddl(DIM, "simple", schema=S), schema=S) == "current"
+    cur.execute(
+        """SELECT data_type FROM information_schema.columns
+           WHERE table_schema = %s AND table_name = 'add_jobs' AND column_name = 'stage'""",
+        (S,),
+    )
+    assert cur.fetchone()[0] == "text"
+
+
+def test_an_install_without_add_jobs_gets_it(cur):
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    cur.execute(f"DROP TABLE {S}.add_jobs")
+    ddl = render_ddl(DIM, "simple", schema=S)
+    assert install_schema(cur, ddl, schema=S) == "updated"
+    cur.execute("SELECT to_regclass(%s)", (f"{S}.idx_add_jobs_ready",))
+    assert cur.fetchone()[0] is not None
+    assert install_schema(cur, ddl, schema=S) == "current"

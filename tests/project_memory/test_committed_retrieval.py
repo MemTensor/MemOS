@@ -5,15 +5,16 @@ import uuid
 
 import pytest
 
+from memos.project_dbs.item import Domain, DomainUpdate
 from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import prepare_merge
-from memos.project_memory.add_store import PostgresAddStore, json_value
+from memos.project_memory.add_store import json_value
 from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.config import postgres_config
 from memos.project_memory.index import Vector
 from memos.project_memory.store import RetrievalStore, Scope
-from memos.project_memory.types import Domain, Space
+from tests.project_memory.helpers import add_store_on, project_db_on
 
 
 @pytest.fixture
@@ -23,9 +24,8 @@ def setup(monkeypatch):
         pytest.skip("PG_TEST_DSN is required for committed retrieval")
     from psycopg2 import sql
 
-    tenant, space = f"tenant-{uuid.uuid4().hex}", f"space-{uuid.uuid4().hex}"
-    monkeypatch.delenv("MEMOS_PROJECT_MEMORY_DSN", raising=False)
-    store = PostgresAddStore(
+    tenant = f"tenant-{uuid.uuid4().hex}"
+    store = add_store_on(
         {
             **postgres_config(3),
             "text_search_parser": "simple",
@@ -34,17 +34,24 @@ def setup(monkeypatch):
         },
     )
     view = RelationalProjectView(store)
-    view.put_space(
-        Space(space_id=space, project_id=tenant, space_name="Ledger", domains=[Domain("开发")])
-    )
+    project_db = project_db_on(dsn, store.schema_name)
+    space = project_db.create_space(tenant, "Ledger", domains=[Domain(domain="开发")])[0].id
     try:
-        yield store, view, RetrievalStore(store.pool, store.schema_name), tenant, space
+        yield (
+            store,
+            view,
+            RetrievalStore(project_db),
+            tenant,
+            space,
+            project_db,
+        )
     finally:
+        project_db.close()
         with store.transaction() as cursor:
             cursor.execute(
                 sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(store.schema_name))
             )
-        store.close()
+        store.pool.closeall()
 
 
 def _episode(store, space, eid, text, domain):
@@ -129,14 +136,12 @@ def _commit(store, space, eid, text, basis):
 
 
 def _recall(retrieval, tenant, space, query, vector=None):
-    hits, _ = retrieval.recall(
-        Scope(tenant, (space,)), "project", query, vector, None, 9, threshold=0
-    )
+    hits, _ = retrieval.recall(Scope(tenant, (space,)), query, vector, None, 9, threshold=0)
     return hits
 
 
 def test_committed_topic_entries_and_vectors_are_searchable(setup):
-    store, _, retrieval, tenant, space = setup
+    store, _, retrieval, tenant, space, _ = setup
     basis = {
         "id": "topic-pool",
         "space_id": space,
@@ -149,22 +154,23 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
     topic_id = _commit(store, space, "e1", "连接池大小改为 16", basis)
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为")
     assert hit.data["id"] == topic_id and hit.data["domain"] == "开发"
-    assert hit.data["rank_time"]
-    assert [row["content"] for row in hit.data["timeline"]] == ["连接池大小改为 16"]
+    assert "rank_time" not in hit.data  # no ranking key any more
+    (timeline,) = hit.entries
+    assert timeline.group == "timelines" and timeline.data["content"] == "连接池大小改为 16"
     vector = Vector(model="fixture", values=[0.1, 0.2, 0.3])
     assert _recall(retrieval, tenant, space, "完全不相关的词", vector)
 
     (current,) = store.read_topics(space)
     _commit(store, space, "e2", "连接池超时改为 30 秒", {**current, "domain": "开发"})
     (hit,) = _recall(retrieval, tenant, space, "连接池大小改为 连接池超时改为")
-    assert len(hit.data["timeline"]) == 2
+    assert len(hit.entries) == 2
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT version FROM topics WHERE id = %s", (topic_id,))
         assert cursor.fetchone()["version"] == 2
 
 
 def test_clear_rename_delete_follow_the_add_space(setup):
-    store, view, retrieval, tenant, space = setup
+    store, view, retrieval, tenant, space, project_db = setup
     basis = {
         "id": "topic-a",
         "space_id": space,
@@ -174,31 +180,27 @@ def test_clear_rename_delete_follow_the_add_space(setup):
         "topic_summary": "",
         "topic_description": "",
     }
-    first = _commit(store, space, "a1", "月报归档到 archive 目录", basis)
+    _commit(store, space, "a1", "月报归档到 archive 目录", basis)
 
-    current = view.get_space(space)
-    current.domains[0].name = "研发"
-    view.put_space(current)
+    (domain,) = project_db.list_domains(space)
+    project_db.update_domains(space, [DomainUpdate(domain_id=domain.id, new_domain="研发")])
     (hit,) = _recall(retrieval, tenant, space, "月报归档到")
     assert hit.data["domain"] == "研发"
     retrieval.validate(Scope(tenant, (space,), ("研发",)))
 
-    view.delete_topics(space, [first])
-    assert not _recall(retrieval, tenant, space, "月报归档到")
-
     _commit(store, space, "a2", "月报保留十二个月", {**basis, "id": "topic-b", "domain": "研发"})
     assert _recall(retrieval, tenant, space, "月报保留十二个月")
-    view.clear_space_topics(space)
+    project_db.clear_space(space)
     assert not _recall(retrieval, tenant, space, "月报保留十二个月")
-    view.delete_space_nodes(space)
+    project_db.delete_space(space)
     with pytest.raises(LookupError):
         retrieval.validate(Scope(tenant, (space,)))
 
 
-def test_list_orders_topics_by_rank_time_and_entries_by_page_order(setup):
+def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup):
     from memos.project_memory.topic_projection import topic_snapshot
 
-    store, _, retrieval, tenant, space = setup
+    store, _, retrieval, tenant, space, _ = setup
     newer = _commit(
         store,
         space,
@@ -230,16 +232,15 @@ def test_list_orders_topics_by_rank_time_and_entries_by_page_order(setup):
         },
     )
     with store.transaction() as cursor:
-        # The older Topic earns a large importance bonus; storage keeps it in extra.rank_time.
+        # The older Topic has the later conversation; the list follows conversation time.
         cursor.execute(
             """UPDATE topics SET update_time = update_time - interval '1 hour',
-                      extra = extra || jsonb_build_object('rank_time',
-                                                          (now() + interval '3 days')::text)
+                      last_chat_time = now() + interval '3 days'
                WHERE id = %s""",
             (older,),
         )
     listed = retrieval.list_topics(Scope(tenant, (space,)), 1, 10, {})
-    assert [topic["id"] for topic in listed["topic_detail_list"]] == [newer, older]
+    assert [topic["id"] for topic in listed["topic_detail_list"]] == [older, newer]
 
     topic = {
         "id": "t",

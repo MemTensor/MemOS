@@ -5,7 +5,6 @@
 --   CREATE EXTENSION IF NOT EXISTS btree_gist;   -- episodes 区间不重叠约束
 --   CREATE EXTENSION IF NOT EXISTS zhparser;     -- 使用 zhparser 分词时
 -- 向量维度（规范为 1024）与中文分词配置两处占位符由 PostgresProjectDB 按配置替换
--- add_jobs 由 Add 插件的存储创建，不在本文件
 
 CREATE SCHEMA IF NOT EXISTS project_memory;
 
@@ -54,14 +53,16 @@ CREATE TABLE IF NOT EXISTS project_memory.topics (
     sources             JSONB NOT NULL DEFAULT '[]'::JSONB,     -- 来源会话数组：{conversation_id, user_id, agent_id}，只用于展示
     conversation_ids    TEXT[] NOT NULL DEFAULT '{}',           -- 由 sources 派生：非空 conversation_id，与 sources 同次写入
 
-    extra               JSONB NOT NULL DEFAULT '{}'::JSONB,     -- 预留字段；存储层写 rank_time / rank（见 ranking.py）
+    extra               JSONB NOT NULL DEFAULT '{}'::JSONB,     -- 预留字段；Add 写入自己的字段（committed_at 等）
     embedding           vector({embedding_dimension}),          -- 主题检索向量
     version             BIGINT NOT NULL DEFAULT 1,              -- 乐观锁：主题或其条目每次变更加 1（update_decision 只加条目版本，见 base.py）
     search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- 名称 + 摘要 + 描述的全文索引，数据库自动维护
         to_tsvector('project_memory.zh', topic_name || ' ' || topic_summary || ' ' || topic_description)
     ) STORED,
-    create_time         TIMESTAMPTZ NOT NULL,                   -- 第一个 Episode 第一条消息的 chat_time（会话时间）
-    update_time         TIMESTAMPTZ NOT NULL,                   -- 最近一个 Episode 最后一条消息的 chat_time（会话时间）
+    first_chat_time     TIMESTAMPTZ NOT NULL,                   -- 第一个 Episode 第一条消息的 chat_time（会话时间）
+    last_chat_time      TIMESTAMPTZ NOT NULL,                   -- 最近一个 Episode 最后一条消息的 chat_time（会话时间）
+    create_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 建行的服务器时间
+    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次写主题的服务器时间，每次写入刷新
     commit_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次提交的服务器时间
 
     anchors             JSONB NOT NULL DEFAULT '[]'::JSONB,     -- 关联的锚点，结构待算法确定【尚未对齐】
@@ -71,8 +72,8 @@ CREATE TABLE IF NOT EXISTS project_memory.topics (
     FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,  -- 删除空间时级联删除主题
     FOREIGN KEY (space_id, domain_id) REFERENCES project_memory.domains (space_id, id)  -- 领域被引用时禁止删除
 );
--- 空间内按更新时间分页
-CREATE INDEX IF NOT EXISTS idx_topics_space_updated     ON project_memory.topics (space_id, update_time DESC, id);
+-- 空间内按会话时间（last_chat_time）分页
+CREATE INDEX IF NOT EXISTS idx_topics_space_last_chat   ON project_memory.topics (space_id, last_chat_time DESC, id);
 -- 空间内按领域筛选、检查领域引用
 CREATE INDEX IF NOT EXISTS idx_topics_space_domain      ON project_memory.topics (space_id, domain_id);
 -- 同会话召回、search 的 conversation_id 优先（conversation_ids @> ARRAY[:conversation_id]）
@@ -112,8 +113,8 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     CHECK (status <> 2 OR entry_type = 'decision'),                                 -- 只有决策有冲突项
     CHECK ((entry_type = 'decision' AND status <> 0) = (parent_decision_id IS NOT NULL))  -- 决策的旧结论、冲突项必须挂到所属决策
 );
--- 按主题读取当前条目，并按发生时间排序
-CREATE INDEX IF NOT EXISTS idx_entries_topic      ON project_memory.project_entries (topic_id, entry_type, status, chat_time);
+-- 按主题读取当前条目，并按 chat_time 排序
+CREATE INDEX IF NOT EXISTS idx_entries_topic_chat ON project_memory.project_entries (topic_id, entry_type, status, chat_time DESC, id);
 -- 读取一条决策的旧结论与冲突项
 CREATE INDEX IF NOT EXISTS idx_entries_parent     ON project_memory.project_entries (parent_decision_id, status, chat_time) WHERE parent_decision_id IS NOT NULL;
 -- 空间内按类型、状态筛选
@@ -183,6 +184,8 @@ CREATE TABLE IF NOT EXISTS project_memory.episodes (
 CREATE INDEX IF NOT EXISTS idx_episodes_conversation ON project_memory.episodes (space_id, conversation_key, create_time DESC);
 -- 按主题列出归入的 Episode
 CREATE INDEX IF NOT EXISTS idx_episodes_topic        ON project_memory.episodes (topic_id);
+-- 删除 Episode 时外键 previous_episode_id（ON DELETE SET NULL）查找引用它的行；没有它清空、删除空间要逐行全表扫描
+CREATE INDEX IF NOT EXISTS idx_episodes_previous     ON project_memory.episodes (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
 -- 摘要全文检索
 CREATE INDEX IF NOT EXISTS idx_episodes_search_tsv   ON project_memory.episodes USING gin (search_tsv);
 -- 摘要向量检索
@@ -200,3 +203,47 @@ CREATE TABLE IF NOT EXISTS project_memory.turns (
     PRIMARY KEY (project_id, conversation_key, turn_id)
 );
 CREATE INDEX IF NOT EXISTS idx_turns_embedding ON project_memory.turns USING hnsw (embedding vector_cosine_ops);
+
+-- Add 任务：一个 Episode 一行，记录它在 Add 各阶段（0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束）的处理状态，与 Episode 同时建行
+CREATE TABLE IF NOT EXISTS project_memory.add_jobs (
+    episode_id          TEXT PRIMARY KEY,                       -- 关联 episodes.id
+    project_id          TEXT NOT NULL,                          -- 租户；get/status 过滤
+    space_id            TEXT NOT NULL,                          -- 所属空间
+    conversation_key    TEXT NOT NULL,                          -- 同 messages
+    previous_episode_id TEXT,                                   -- 同 episodes.previous_episode_id 冗余一份，领取时过门不用 join episodes
+    user_id             TEXT NOT NULL,                          -- 第一条消息的调用方
+    task_ids            TEXT[] NOT NULL,                        -- 消息落在本 Episode 的全部 Task；get/status 按它查
+    domain_ids          TEXT[] NOT NULL,                        -- 受理时的候选领域 ID；改名不受影响
+    stage               SMALLINT NOT NULL DEFAULT 0,            -- 0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束；只增不减
+    outcome             TEXT NOT NULL DEFAULT 'pending',        -- pending / committed / staged / skipped / failed
+    attempt             INT NOT NULL DEFAULT 0,                 -- 本步失败次数，推进到下一步清零；满 3 次 outcome = failed
+    lease_token         TEXT,                                   -- 当前处理者标识；推进、失败时核对
+    lease_until         TIMESTAMPTZ,                            -- 租约到期时间，过期后可被重新领取
+    accept_time         TIMESTAMPTZ NOT NULL,                   -- 第一条消息的受理时间；领取顺序，提交时作为 TopicChangeSet.accept_time
+    close_due_time      TIMESTAMPTZ,                            -- 积累中的关闭截止；关闭后为空
+    next_retry_time     TIMESTAMPTZ,                            -- 可重试错误后的重投时间（保留，暂不使用）
+    drafts              JSONB NOT NULL DEFAULT '[]'::JSONB,     -- S2 的 Draft 数组，存储层不解析
+    organize_result     JSONB,                                  -- 各阶段交接的处理数据，结构由算法维护，存储层不解析
+    topic_ids           TEXT[] NOT NULL DEFAULT '{}',           -- 提交回执：写入或新建的主题；get/status 的 memory_ids
+    error               JSONB,                                  -- 最近一次错误（PipelineError）；outcome = failed 时为最终错误
+    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次更新时间
+
+    FOREIGN KEY (episode_id) REFERENCES project_memory.episodes (id) ON DELETE CASCADE,            -- Episode 删除时级联删除
+    FOREIGN KEY (previous_episode_id) REFERENCES project_memory.episodes (id) ON DELETE SET NULL
+);
+-- 同 Space、同会话同时只有一个积累中的 Episode
+CREATE UNIQUE INDEX IF NOT EXISTS uq_add_jobs_open        ON project_memory.add_jobs (space_id, conversation_key) WHERE stage = 0;
+-- get/status：按 Task 找 Episode
+CREATE INDEX IF NOT EXISTS idx_add_jobs_tasks             ON project_memory.add_jobs USING gin (task_ids);
+-- 定时关段：到期的积累中 Episode
+CREATE INDEX IF NOT EXISTS idx_add_jobs_close_due         ON project_memory.add_jobs (close_due_time) WHERE stage = 0;
+-- 到期重投
+CREATE INDEX IF NOT EXISTS idx_add_jobs_retry             ON project_memory.add_jobs (next_retry_time) WHERE next_retry_time IS NOT NULL;
+-- 停滞在中间阶段的 Episode
+CREATE INDEX IF NOT EXISTS idx_add_jobs_stalled           ON project_memory.add_jobs (update_time) WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
+-- 列出 Default Topic 中的 Episode
+CREATE INDEX IF NOT EXISTS idx_add_jobs_staged            ON project_memory.add_jobs (space_id, update_time) WHERE outcome = 'staged';
+-- worker 领取：领取 SQL 里 stage 写成常量（每个线程池一份），用绑定参数时通用执行计划用不上这个部分索引；失败的任务不进索引
+CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
+-- 删除 Episode 时外键 previous_episode_id（ON DELETE SET NULL）查找引用它的行
+CREATE INDEX IF NOT EXISTS idx_add_jobs_previous          ON project_memory.add_jobs (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
