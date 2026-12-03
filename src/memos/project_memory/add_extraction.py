@@ -40,6 +40,10 @@ episode_summary 开头先写成员本段要交付的具体对象（功能、接�
 闲聊或没可保留的事实输出空数组。prior 只帮助理解，不能为新结论授权。
 drafts 每项给出 kind、content、message_id、quote、origin，可附 source_path（默认 /content）。
 消息的 attachments 是图片描述或文件解析文本：引用其中内容时 source_path 写该项给出的 /attachments/<i>/text，quote 取自该文本。
+整段 Episode 很长时会分窗口处理：window 给出 index（从 1 开始）、total 和上一个窗口留下的 carry；
+running_summary 是前面窗口已经写好的整段摘要。window 只说明怎么读这一段，不当作新事实。
+分窗口时，episode_summary 要在 running_summary 的基础上补上这一窗口的内容；
+每个窗口结束时输出 carry，列出后续窗口仍需知道的未解决事项和必要说明（没有就不输出）。
 """
 _CITING = frozenset({"decision", "experience"})  # the entry types that carry citations
 _LIMIT_ORDER = ("decision", "timeline", "experience")
@@ -631,6 +635,39 @@ def _verify_drafts(
     return list(valid.values()), notes
 
 
+def _windows(rows: list[dict], budget: int) -> list[list[dict]]:
+    """Split a long Episode into contiguous windows that each fit the input budget.
+
+    A handful of messages is kept in one call even when a long attachment makes it oversized:
+    ``_bounded_input`` trims that call instead, which keeps a request and its reply together.
+    """
+    if len(rows) <= 4:
+        return [rows]
+    limit = max(256, budget * 2)
+    windows: list[list[dict]] = []
+    window: list[dict] = []
+    size = 0
+    for row in rows:
+        unit = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+        if window and size + unit > limit:
+            windows.append(window)
+            window, size = [], 0
+        window.append(row)
+        size += unit
+    if window:
+        windows.append(window)
+    # An Agent or tool row that opens a window should stay with the member row before it.
+    i = 1
+    while i < len(windows):
+        while windows[i] and windows[i][0]["role"] != "user":
+            windows[i - 1].append(windows[i].pop(0))
+        if not windows[i]:
+            windows.pop(i)
+        else:
+            i += 1
+    return windows
+
+
 def extract_episode(
     hub: ModelHub,
     episode: dict,
@@ -644,6 +681,10 @@ def extract_episode(
 
     Only the enabled entry types (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given)
     are asked for; a draft of another type is dropped with a `kind_disabled` note.
+
+    A long Episode is processed in contiguous windows. Each window receives the `carry` left by
+    the previous one — the unresolved items and explanations the next window still needs — and
+    returns its own `carry`. No tool is called and no message is read back.
     """
     enabled = enabled_entry_types(entry_types)
     messages = [msg for msg in messages if msg["role"] != "system"]
@@ -665,27 +706,7 @@ def extract_episode(
     agent_notes = experience_notes(messages) if "experience" in enabled else []
     prior = _input_rows(previous_messages, [])
     current = _input_rows(messages, anchors, agent_notes)
-    result["input_truncations"] = _bounded_input(prior, current, input_budget)
-    if result["input_truncations"]:
-        logger.info(
-            "Project Episode extraction compressed %d messages", len(result["input_truncations"])
-        )
-    model_inputs: dict[str, Any] = {
-        "prior": prior,
-        "episode": current,
-        "previous_summary": cut_at_sentence(
-            str((episode.get("previous") or {}).get("episode_summary") or ""),
-            LIMITS.episode_summary,
-        )[0],
-    }
-    choices, aliases = _anchor_choices(anchors) if enabled & _CITING else ([], {})
-    if choices:
-        model_inputs["anchors"] = choices
-    if agent_notes:
-        model_inputs["experience_notes"] = [
-            {"id": note["id"], "message_id": note["message_id"], "text": note["text"]}
-            for note in agent_notes
-        ]
+    windows = _windows(current, input_budget)
     prompt = fill(
         extraction_prompt(enabled),
         {
@@ -695,62 +716,110 @@ def extract_episode(
             "{experience_limit}": str(LIMITS.experience),
         },
     )
+    choices, aliases = _anchor_choices(anchors) if enabled & _CITING else ([], {})
+    base_inputs: dict[str, Any] = {
+        "previous_summary": cut_at_sentence(
+            str((episode.get("previous") or {}).get("episode_summary") or ""),
+            LIMITS.episode_summary,
+        )[0],
+    }
+    if choices:
+        base_inputs["anchors"] = choices
+    if agent_notes:
+        base_inputs["experience_notes"] = [
+            {"id": note["id"], "message_id": note["message_id"], "text": note["text"]}
+            for note in agent_notes
+        ]
     sources = messages + previous_messages
     corpus = "\n".join(
         [row.get("content") or "" for row in sources]
         + [item["text"] for row in sources for item in _attachment_inputs(row)]
     )
+
     drafts: list[dict] = []
     notes: list[dict] = []
     dropped = 0
     summary = ""
-    summary_error = None
-    feedback: dict[str, Any] = {}
-    for _ in range(_EXTRACTION_ATTEMPTS):
-        inputs = {**model_inputs, "validation_errors": feedback} if feedback else model_inputs
-        output = hub.write("episode.extract", prompt, inputs)
-        candidate, raw_drafts = output.get("episode_summary"), output.get("drafts")
-        if not isinstance(candidate, str) or not isinstance(raw_drafts, list):
-            raise ModelError("Episode extraction requires episode_summary and drafts")
+    carry: Any = None
+    truncations: list[str] = []
+    for index, window in enumerate(windows, start=1):
+        window_prior = prior if index == 1 else []
+        for message_id in _bounded_input(window_prior, window, input_budget):
+            if message_id not in truncations:
+                truncations.append(message_id)
+        model_inputs = {**base_inputs, "prior": window_prior, "episode": window}
+        if len(windows) > 1:
+            meta: dict[str, Any] = {"index": index, "total": len(windows)}
+            if carry is not None:
+                meta["carry"] = carry
+            model_inputs["window"] = meta
+            if summary:
+                model_inputs["running_summary"] = summary
 
-        # A repair only replaces the part of the result that has yet to pass validation.
-        if not drafts and raw_drafts:
-            drafts, notes = _verify_drafts(
-                raw_drafts,
-                episode,
-                messages,
-                previous_messages,
-                anchors,
-                enabled,
-                agent_notes,
-                aliases,
-            )
-            # A disabled type is the deployment's choice, not a draft to repair.
-            disabled = sum(note["reason"] == DISABLED_NOTE for note in notes)
-            dropped = len(raw_drafts) - len(drafts) - disabled
-        if not summary:
-            candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
-            if missing := unwitnessed_tokens(candidate, corpus):
-                summary_error = {
-                    "reason": "summary_unwitnessed_tokens",
-                    "unwitnessed": sorted(missing)[:8],
-                }
-            elif candidate:
-                summary, summary_error = candidate, None
-            elif drafts or dropped or summary_error:
-                summary_error = {"reason": "summary_empty"}
+        window_drafts: list[dict] = []
+        window_notes: list[dict] = []
+        window_dropped = 0
+        window_summary = ""
+        window_carry = carry
+        summary_error = None
+        feedback: dict[str, Any] = {}
+        for _ in range(_EXTRACTION_ATTEMPTS):
+            inputs = {**model_inputs, "validation_errors": feedback} if feedback else model_inputs
+            output = hub.write("episode.extract", prompt, inputs)
+            candidate, raw_drafts = output.get("episode_summary"), output.get("drafts")
+            if not isinstance(candidate, str) or not isinstance(raw_drafts, list):
+                raise ModelError("Episode extraction requires episode_summary and drafts")
 
-        feedback = {}
+            # A repair only replaces the part of the result that has yet to pass validation.
+            if not window_drafts and raw_drafts:
+                window_drafts, window_notes = _verify_drafts(
+                    raw_drafts,
+                    episode,
+                    messages,
+                    previous_messages,
+                    anchors,
+                    enabled,
+                    agent_notes,
+                    aliases,
+                )
+                # A disabled type is the deployment's choice, not a draft to repair.
+                disabled = sum(note["reason"] == DISABLED_NOTE for note in window_notes)
+                window_dropped = len(raw_drafts) - len(window_drafts) - disabled
+            if not window_summary:
+                candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
+                if missing := unwitnessed_tokens(candidate, corpus):
+                    summary_error = {
+                        "reason": "summary_unwitnessed_tokens",
+                        "unwitnessed": sorted(missing)[:8],
+                    }
+                elif candidate:
+                    window_summary, summary_error = candidate, None
+                elif window_drafts or window_dropped or summary_error:
+                    summary_error = {"reason": "summary_empty"}
+            if "carry" in output:
+                window_carry = output.get("carry")
+
+            feedback = {}
+            if summary_error:
+                feedback["summary"] = summary_error
+            if window_dropped and not window_drafts:
+                feedback["drafts"] = [
+                    {"reason": note["reason"], "message_id": note["message_id"]}
+                    for note in window_notes
+                    if note["reason"] != DISABLED_NOTE
+                ][:8]
+            if not feedback:
+                break
+
         if summary_error:
-            feedback["summary"] = summary_error
-        if dropped and not drafts:
-            feedback["drafts"] = [
-                {"reason": note["reason"], "message_id": note["message_id"]}
-                for note in notes
-                if note["reason"] != DISABLED_NOTE
-            ][:8]
-        if not feedback:
-            break
+            window_notes.append(summary_error)
+        if window_summary:
+            summary = window_summary
+        if len(windows) > 1:
+            carry = window_carry
+        drafts.extend(window_drafts)
+        notes.extend(window_notes)
+        dropped += window_dropped
 
     if dropped:
         logger.warning(
@@ -758,14 +827,13 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    if summary_error:
-        notes.append(summary_error)
     _witness_validations(drafts, messages)
     result.update(
         episode_summary=summary if drafts else "",
         drafts=drafts,
         dropped_drafts=dropped,
         draft_notes=notes,
+        input_truncations=truncations,
     )
     if drafts:
         result["extract_status"] = "drafted"

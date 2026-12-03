@@ -694,3 +694,31 @@ def test_unparsed_attachments_are_not_sent_and_long_ones_are_trimmed_first():
     assert agent["content"] == "收到，按规范改。"  # the attachment gave way before the reply
     assert member["content"] == "按附件里的规范做。"
     assert "ask" in result["input_truncations"]
+
+
+def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
+    body = "x" * 200
+    messages = [row(f"m{i}", "user", body, role_id="alice") for i in range(1, 6)]
+    first = {
+        "episode_summary": "先按 x 做",
+        "drafts": [
+            {"kind": "decision", "content": "先按 X 做", "message_id": "m1", "quote": body[:40]}
+        ],
+        "carry": {"unresolved": ["是否采用 x"]},
+    }
+    second = {
+        "episode_summary": "先按 x 做，再看后续",
+        "drafts": [
+            {"kind": "decision", "content": "再看后续", "message_id": "m5", "quote": body[:40]}
+        ],
+    }
+    writer = Writer(first, second)
+
+    result = extract_episode(writer, {"id": "episode"}, messages, input_budget=400)
+
+    assert len(writer.calls) == 2
+    assert writer.calls[0][1]["window"] == {"index": 1, "total": 2}
+    assert writer.calls[1][1]["window"]["carry"] == {"unresolved": ["是否采用 x"]}
+    assert writer.calls[1][1]["running_summary"] == "先按 x 做"
+    assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
+    assert result["episode_summary"] == "先按 x 做，再看后续"
