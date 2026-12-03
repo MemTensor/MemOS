@@ -652,6 +652,7 @@
           "Server API"
         ],
         "summary": "Get memories for user",
+        "description": "Page project topics by space_id (topic_detail_list), or entries by topic_id and type\n(entry_detail_list). Each project page includes total. Also supports personal memory lists.",
         "operationId": "get_memories_product_get_memory_post",
         "requestBody": {
           "content": {
@@ -704,7 +705,7 @@
           "Server API"
         ],
         "summary": "Get memory by id",
-        "description": "Read a project topic or component, or an existing personal memory.",
+        "description": "Read a project topic, decision, experience, or timeline entry directly in data by ID.\n\nPersonal memory IDs continue to use the personal memory lookup.",
         "operationId": "get_memory_by_id_product_get_memory__memory_id__get",
         "parameters": [
           {
@@ -5032,10 +5033,6 @@
             "type": "string",
             "title": "Space Id"
           },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
           "create_time": {
             "type": "string",
             "title": "Create Time"
@@ -5079,7 +5076,6 @@
           "relativity",
           "id",
           "space_id",
-          "domain",
           "create_time",
           "user_ids",
           "sources",
@@ -5106,10 +5102,6 @@
           "space_id": {
             "type": "string",
             "title": "Space Id"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
           },
           "create_time": {
             "type": "string",
@@ -5140,7 +5132,6 @@
           "relativity",
           "id",
           "space_id",
-          "domain",
           "create_time",
           "user_ids",
           "sources",
@@ -5187,7 +5178,8 @@
                 "type": "null"
               }
             ],
-            "title": "Filter"
+            "title": "Filter",
+            "description": "Filter by create_at or update_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
           }
         },
         "additionalProperties": false,
@@ -5265,10 +5257,6 @@
             "type": "string",
             "title": "Space Id"
           },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
           "create_time": {
             "type": "string",
             "title": "Create Time"
@@ -5323,7 +5311,6 @@
           "relativity",
           "id",
           "space_id",
-          "domain",
           "create_time",
           "user_ids",
           "sources",
@@ -5402,7 +5389,8 @@
                 "type": "null"
               }
             ],
-            "title": "Filter"
+            "title": "Filter",
+            "description": "Filter by create_at or update_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
           }
         },
         "additionalProperties": false,
@@ -5700,10 +5688,6 @@
             "type": "string",
             "title": "Space Id"
           },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
           "create_time": {
             "type": "string",
             "title": "Create Time"
@@ -5722,6 +5706,10 @@
             "type": "array",
             "title": "Sources"
           },
+          "update_time": {
+            "type": "string",
+            "title": "Update Time"
+          },
           "topic_name": {
             "type": "string",
             "title": "Topic Name"
@@ -5737,10 +5725,10 @@
           "relativity",
           "id",
           "space_id",
-          "domain",
           "create_time",
           "user_ids",
           "sources",
+          "update_time",
           "topic_name",
           "topic_description"
         ],
