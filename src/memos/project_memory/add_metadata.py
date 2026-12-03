@@ -83,12 +83,18 @@ def _claim(store: PostgresAddStore) -> _Claim | None:
         return _Claim(topic, generation, token, pending, episodes, accepted_at)
 
 
-def _lock_event_jobs(cur: Any, episode_ids: list[str]) -> None:
+def _lock_metadata_scope(cur: Any, claim: _Claim) -> dict | None:
+    """Take the Space gate before job and Topic rows, as stage commits do."""
+    cur.execute(
+        "SELECT clear_time FROM spaces WHERE id=%s FOR KEY SHARE", (claim.topic["space_id"],)
+    )
+    space = cur.fetchone()
     cur.execute(
         """SELECT episode_id FROM add_jobs WHERE episode_id = ANY(%s)
            ORDER BY episode_id FOR UPDATE""",
-        (episode_ids,),
+        (claim.pending,),
     )
+    return space
 
 
 def _record(
@@ -248,13 +254,7 @@ class MetadataWorker:
     ) -> None:
         topic = claim.topic
         with self.store.transaction() as cur:
-            # Stage workers lock a job before touching its Space or Topic.
-            _lock_event_jobs(cur, claim.pending)
-            cur.execute(
-                "SELECT project_id, clear_time FROM spaces WHERE id=%s FOR UPDATE",
-                (topic["space_id"],),
-            )
-            space = cur.fetchone()
+            space = _lock_metadata_scope(cur, claim)
             eligible = (
                 space
                 and metadata
@@ -304,7 +304,7 @@ class MetadataWorker:
 
     def _backoff(self, claim: _Claim, start: float, usage: list[dict]) -> None:
         with self.store.transaction() as cur:
-            _lock_event_jobs(cur, claim.pending)
+            _lock_metadata_scope(cur, claim)
             cur.execute(
                 """UPDATE topics SET extra=jsonb_set(extra, '{metadata_lease,until}',
                                           to_jsonb(clock_timestamp() + interval '15 seconds'))
