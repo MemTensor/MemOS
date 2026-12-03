@@ -1,9 +1,9 @@
 """Shared PostgreSQL storage for project memory and its Add stages.
 
 Add reads and writes the shared tables of `memos.project_dbs` (spaces, topics,
-project_entries, messages, message_chunks, episodes, add_jobs) plus its own
-`add_episode_events`; message_chunks goes through the project_dbs storage methods. An Episode
-is a `messages.message_seq` range of one conversation in one Space (`episodes`); its progress
+project_entries, messages, message_chunks, episodes, add_jobs); message_chunks goes through
+the project_dbs storage methods. An Episode is a `messages.message_seq` range of one
+conversation in one Space (`episodes`); its progress
 through the stages (0 open, 1 segment, 2 extract, 3 topics, 4 entries, 5 done) is its
 `add_jobs` row, claimed and advanced by the Add queue (`add_queue`). `load_episode` /
 `read_staged` return one dict per Episode joining both rows, with Add's state from
@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from memos.project_dbs.item import AddStage
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
 
-from .add_layout import ADD_TABLES, aware_time, load_topics
+from .add_layout import aware_time, load_topics
 
 
 if TYPE_CHECKING:
@@ -76,7 +76,7 @@ EPISODE_FROM = "episodes e JOIN add_jobs j ON j.episode_id = e.id"
 
 
 def stage_name(stage: int) -> str:
-    """The name an add_jobs stage is recorded under in add_episode_events.stage."""
+    """The name of an Add stage in its job's events."""
     return AddStage(stage).name.lower()
 
 
@@ -232,14 +232,14 @@ def record_event(
 ) -> None:
     """Append one Episode lifecycle event in the caller's transaction (database clock if no time).
 
-    Without a project the Episode's own project is used; the store serves every project.
+    If supplied, the project must match the Episode's project.
     """
     cursor.execute(
-        """INSERT INTO add_episode_events (project_id, episode_id, event, at, stage, attempt, detail)
-           SELECT COALESCE(%s, j.project_id), j.episode_id, %s, COALESCE(%s, clock_timestamp()),
-                  %s, %s, %s
-           FROM add_jobs j WHERE j.episode_id = %s""",
-        (project_id, event, at, stage, attempt, json_value(detail or {}), episode_id),
+        """UPDATE add_jobs SET stage_events = stage_events || jsonb_build_object(
+                   'event', %s::text, 'at', COALESCE(%s::timestamptz, clock_timestamp()),
+                   'stage', %s::text, 'attempt', %s::int, 'detail', %s::jsonb)
+           WHERE episode_id = %s AND (%s::text IS NULL OR project_id = %s)""",
+        (event, at, stage, attempt, json_value(detail or {}), episode_id, project_id, project_id),
     )
 
 
@@ -295,9 +295,10 @@ class PostgresAddStore:
             self._install(cursor, sql)
 
     def _install(self, cursor: Any, sql: Any) -> None:
-        """Create the Add-owned tables that are missing. The shared tables (spaces ... turns,
-        add_jobs) are not created here: the database is built beforehand, or by
-        memos.project_dbs with PROJECT_DB_AUTO_INIT=true."""
+        """Check the shared schema and migrate legacy Add-only Formation state.
+
+        The database is built beforehand or by memos.project_dbs with PROJECT_DB_AUTO_INIT=true.
+        """
         cursor.execute(
             """SELECT 1 FROM pg_ts_config c JOIN pg_namespace n ON n.oid = c.cfgnamespace
                WHERE c.cfgname = 'zh' AND n.nspname = %s""",
@@ -335,8 +336,6 @@ class PostgresAddStore:
                 f"{self.schema_name}.topics stores {installed['atttypmod']}-dimension vectors; "
                 f"the embedder is configured for {self.dim}"
             )
-        if not present("add_episode_events"):
-            cursor.execute(ADD_TABLES)
         if present("add_space_state"):
             # Formation state now lives on spaces (resource_bindings, last_formation_time,
             # formation_version); copy what the layout migration has not, then drop the table.

@@ -257,8 +257,13 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
         )
     episode_ids = [episode["id"] for episode in episodes]
     cursor.execute(
-        """SELECT episode_id, event, at, stage, attempt, detail FROM add_episode_events
-           WHERE project_id = %s AND episode_id = ANY(%s::text[]) ORDER BY episode_id, at, id""",
+        """SELECT j.episode_id, events.value->>'event' AS event,
+                  (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
+                  (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
+           FROM add_jobs j
+           CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
+           WHERE j.project_id = %s AND j.episode_id = ANY(%s::text[])
+           ORDER BY j.episode_id, at, events.ordinality""",
         (project_id, episode_ids),
     )
     events: dict[str, list[dict]] = defaultdict(list)

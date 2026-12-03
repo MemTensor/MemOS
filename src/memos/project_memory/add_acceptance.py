@@ -545,12 +545,11 @@ class AddAcceptance:
             },
         }
         close_due = self._close_due(ctx, ctx.now)
-        # Domains play no part in Add: domain_ids stays empty.
         cursor.execute(
             f"""INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key,
-                                      previous_episode_id, user_id, task_ids, domain_ids, stage,
+                                      previous_episode_id, user_id, task_ids, stage,
                                       accept_time, close_due_time, organize_result, update_time)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, '{{}}', {OPEN}, %s, %s, %s, %s)""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s, {OPEN}, %s, %s, %s, %s)""",
             (
                 episode_id,
                 ctx.project_id,
@@ -653,58 +652,38 @@ class AddAcceptance:
 
     def close_due(self, limit: int = 100) -> list[str]:
         """Close the open Episodes whose idle or maximum wait has passed (database clock)."""
-        reasons = self._mark_closing(
-            f"""SELECT episode_id FROM add_jobs
-                WHERE stage = {OPEN} AND close_due_time <= now()
-                ORDER BY close_due_time, episode_id LIMIT %s""",
-            [limit],
-            None,
-        )
-        closed = self._require_db().close_due_episodes(limit)
-        self._closed_events(closed, reasons)
-        return closed
+        with self.store.transaction() as cursor:
+            closed = self._require_db().close_due_episodes(limit, cur=cursor)
+            self._record_closures(cursor, closed)
+            return closed
 
     def close_open(self, space_id: str, conversation_id: str | None = None) -> list[str]:
         """Close a Space's open Episodes now, as if they had gone idle (flush)."""
-        reasons = self._mark_closing(
-            f"""SELECT episode_id FROM add_jobs
-                WHERE stage = {OPEN} AND space_id = %s
-                  AND (%s::text IS NULL OR conversation_key = %s)""",
-            [space_id, conversation_id, conversation_id],
-            "idle",
-        )
-        closed = self._require_db().close_open_episodes(space_id, conversation_id)
-        self._closed_events(closed, reasons)
-        return closed
-
-    def _mark_closing(self, chosen: str, params: list[Any], reason: str | None) -> dict[str, str]:
-        """Write why the chosen open Episodes close (`organize_result.close`) before the
-        storage closes them, so the job S1 claims carries it. Every close writes the key, so one
-        left on an Episode that stayed open is replaced when it does close. Rows acceptance
-        holds are skipped; the storage skips them too."""
         with self.store.transaction() as cursor:
-            now = self._now(cursor)
-            cursor.execute(
-                f"""WITH chosen AS ({chosen} FOR UPDATE SKIP LOCKED)
-                    UPDATE add_jobs j SET organize_result =
-                        COALESCE(j.organize_result, '{{}}'::jsonb) || jsonb_build_object('close',
-                            jsonb_build_object('reason', COALESCE(%s::text,
-                                CASE WHEN j.accept_time + %s * interval '1 second' <= %s
-                                     THEN 'max_wait' ELSE 'idle' END),
-                            'at', %s::text))
-                    FROM chosen WHERE j.episode_id = chosen.episode_id
-                    RETURNING j.episode_id, j.organize_result->'close'->>'reason' AS reason""",
-                [*params, reason, self.settings.wait_seconds, now, now.isoformat()],
-            )
-            return {row["episode_id"]: row["reason"] for row in cursor.fetchall()}
+            closed = self._require_db().close_open_episodes(space_id, conversation_id, cur=cursor)
+            self._record_closures(cursor, closed, reason="idle")
+            return closed
 
-    def _closed_events(self, episode_ids: list[str], reasons: dict[str, str]) -> None:
+    def _record_closures(
+        self, cursor: Any, episode_ids: list[str], *, reason: str | None = None
+    ) -> None:
+        """Commit the close reason and event with the stage change, before S1 can claim."""
         if not episode_ids:
             return
-        with self.store.transaction() as cursor:
-            now = self._now(cursor)
-            for episode_id in episode_ids:
-                _closed_event(cursor, episode_id, reasons.get(episode_id, "idle"), now)
+        now = self._now(cursor)
+        cursor.execute(
+            """UPDATE add_jobs SET organize_result =
+                   COALESCE(organize_result, '{}'::jsonb) || jsonb_build_object('close',
+                       jsonb_build_object('reason', COALESCE(%s::text,
+                           CASE WHEN accept_time + %s * interval '1 second' <= %s
+                                THEN 'max_wait' ELSE 'idle' END),
+                           'at', %s::text))
+               WHERE episode_id = ANY(%s)
+               RETURNING episode_id, organize_result->'close'->>'reason' AS reason""",
+            (reason, self.settings.wait_seconds, now, now.isoformat(), episode_ids),
+        )
+        for row in cursor.fetchall():
+            _closed_event(cursor, row["episode_id"], row["reason"], now)
 
     def status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
         """get/status of a Task from its jobs (`get_task_jobs`), for the caller who sent it."""

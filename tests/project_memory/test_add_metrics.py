@@ -14,7 +14,6 @@ from memos.llms.usage import CHAT, record_usage
 from memos.project_memory.add_metrics import allocate, attribute, episode_timeline
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
-from memos.project_memory.add_store import PostgresAddStore
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory.helpers import add_store_on, drain
 
@@ -294,7 +293,7 @@ def test_space_clear_removes_the_adds_it_cleared(store, project_db):
     # The Episode, its job and its events are deleted with the space's memory.
     assert runtime.status(task, "member") is None
     with store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT count(*) AS n FROM add_episode_events")
+        cursor.execute("SELECT count(*) AS n FROM add_jobs")
         assert cursor.fetchone()["n"] == 0
 
 
@@ -312,17 +311,6 @@ def test_embedding_backends_without_usage_make_the_bill_incomplete(store, projec
         runtime.embedder(["text"])
     assert meter.summary()[0]["model"] == "local-embed"
     assert meter.summary()[0]["calls_without_usage"] == 1
-
-
-def test_upgrade_installs_the_event_table_on_an_existing_schema(store):
-    with store.transaction() as cur:
-        cur.execute("DROP TABLE add_episode_events")
-    upgraded = PostgresAddStore(
-        {"schema_name": store.schema_name, "embedding_dimension": 3}, pool=store.pool
-    )
-    with upgraded.transaction(readonly=True) as cur:
-        cur.execute("SELECT to_regclass('add_episode_events') IS NOT NULL AS present")
-        assert cur.fetchone()["present"]
 
 
 def test_late_metadata_cost_counts_without_extending_entry_latency():

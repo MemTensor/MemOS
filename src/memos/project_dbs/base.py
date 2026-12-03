@@ -588,22 +588,26 @@ class BaseProjectDB(ABC):
         """
 
     @abstractmethod
-    def close_due_episodes(self, limit: int = 100) -> list[str]:
+    def close_due_episodes(self, limit: int = 100, *, cur: Any | None = None) -> list[str]:
         """Close accumulating Episodes whose close_due_time has passed (stage 0 -> 1).
 
         Args:
             limit: Most Episodes closed per call.
+            cur: Cursor of transaction(), or None for a transaction of its own.
 
         Returns:
             Ids of the closed Episodes.
         """
 
     @abstractmethod
-    def close_open_episodes(self, space_id: str, conversation_key: str | None = None) -> list[str]:
+    def close_open_episodes(
+        self, space_id: str, conversation_key: str | None = None, *, cur: Any | None = None
+    ) -> list[str]:
         """flush: close the accumulating Episodes of a space now (stage 0 -> 1).
 
         Args:
             conversation_key: Only this conversation.
+            cur: Cursor of transaction(), or None for a transaction of its own.
 
         Returns:
             Ids of the closed Episodes.

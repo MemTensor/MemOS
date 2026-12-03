@@ -178,7 +178,7 @@ def check_migrated(cur, s: str) -> None:
     assert {r[0] for r in tables} == {
         "spaces", "domains", "topics", "project_entries", "messages", "message_chunks", "turns",
         "episodes",
-        "add_jobs", "add_space_state", "add_episode_events",
+        "add_jobs", "add_space_state", "legacy_add_episode_events_v1",
         "legacy_messages_v1", "legacy_episodes_v1", "legacy_episode_turns_v1",
     }  # fmt: skip
     # spaces
@@ -285,12 +285,12 @@ def check_migrated(cur, s: str) -> None:
          T + timedelta(minutes=5), True, T + timedelta(minutes=5)),
     ]  # fmt: skip
     assert fetch(cur, f"SELECT count(*) FROM {s}.legacy_episodes_v1") == [(3,)]  # e_empty kept
-    # Add's event table now references the new episodes
+    # Old events without jobs are retained in the backup.
     assert fetch(
         cur,
         """SELECT confrelid::regclass::text FROM pg_constraint
            WHERE conrelid = to_regclass(%s) AND contype = 'f'""",
-        (f"{s}.add_episode_events",),
+        (f"{s}.legacy_add_episode_events_v1",),
     ) == [(f"{s}.episodes",)]
     # new constraints hold on migrated data
     cur.execute("SAVEPOINT c")

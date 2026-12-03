@@ -236,7 +236,6 @@ class SegmentStep(AddStep):
                     previous_episode_id=previous_id,
                     user_id=owner.get("user_id") or job.user_id,
                     task_ids=tasks,
-                    domain_ids=[],
                     stage=AddStage.EXTRACT,
                     accept_time=aware_time(owner.get("accepted_at"), job.accept_time),
                     organize_result=segment_data,
@@ -269,14 +268,26 @@ class SegmentStep(AddStep):
             record_event(cur, job.project_id, new.episode_id, "opened", opened or new.accept_time,
                          stage=stage_name(AddStage.EPISODE_OPEN),
                          detail={"split_from": job.episode_id})  # fmt: skip
+            # The Turns' input sizes weigh the usage of the Episode that now holds them.
+            cur.execute(
+                """WITH moved AS (
+                       SELECT value, ordinality FROM add_jobs
+                       CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+                       WHERE episode_id = %s AND value->>'event' = 'turn'
+                         AND value->'detail'->>'turn_id' = ANY(%s::text[])
+                   ), retained AS (
+                       UPDATE add_jobs SET stage_events = COALESCE((
+                           SELECT jsonb_agg(value ORDER BY ordinality)
+                           FROM jsonb_array_elements(stage_events) WITH ORDINALITY
+                           WHERE ordinality NOT IN (SELECT ordinality FROM moved)
+                       ), '[]'::jsonb) WHERE episode_id = %s
+                   )
+                   UPDATE add_jobs SET stage_events = stage_events || COALESCE((
+                       SELECT jsonb_agg(value ORDER BY ordinality) FROM moved
+                   ), '[]'::jsonb) WHERE episode_id = %s""",
+                (job.episode_id, messages, job.episode_id, new.episode_id),
+            )
             record_event(cur, job.project_id, new.episode_id, "closed",
                          aware_time(close.get("at")) or datetime.now(new.accept_time.tzinfo),
                          stage=stage_name(AddStage.SEGMENT),
                          detail={"reason": close.get("reason")})  # fmt: skip
-            # The Turns' input sizes weigh the usage of the Episode that now holds them.
-            cur.execute(
-                """UPDATE add_episode_events SET episode_id = %s
-                   WHERE episode_id = %s AND event = 'turn'
-                     AND detail->>'turn_id' = ANY(%s::text[])""",
-                (new.episode_id, job.episode_id, messages),
-            )

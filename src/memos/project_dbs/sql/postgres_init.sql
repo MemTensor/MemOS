@@ -235,7 +235,6 @@ CREATE TABLE IF NOT EXISTS project_memory.add_jobs (
     previous_episode_id TEXT,                                   -- 同 episodes.previous_episode_id 冗余一份，领取时过门不用 join episodes
     user_id             TEXT NOT NULL,                          -- 第一条消息的调用方
     task_ids            TEXT[] NOT NULL,                        -- 消息落在本 Episode 的全部 Task；get/status 按它查
-    domain_ids          TEXT[] NOT NULL,                        -- 受理时的候选领域 ID；改名不受影响
     stage               SMALLINT NOT NULL DEFAULT 0,            -- 0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束；只增不减
     outcome             TEXT NOT NULL DEFAULT 'pending',        -- pending / committed / staged / skipped / failed
     attempt             INT NOT NULL DEFAULT 0,                 -- 本步失败次数，推进到下一步清零；满 3 次 outcome = failed
@@ -247,6 +246,7 @@ CREATE TABLE IF NOT EXISTS project_memory.add_jobs (
     drafts              JSONB NOT NULL DEFAULT '[]'::JSONB,     -- S2 的 Draft 数组，存储层不解析
     organize_result     JSONB,                                  -- 各阶段交接的处理数据，结构由算法维护，存储层不解析
     topic_ids           TEXT[] NOT NULL DEFAULT '{}',           -- 提交回执：写入或新建的主题；get/status 的 memory_ids
+    stage_events        JSONB NOT NULL DEFAULT '[]'::JSONB CHECK (jsonb_typeof(stage_events) = 'array'),
     error               JSONB,                                  -- 最近一次错误（PipelineError）；outcome = failed 时为最终错误
     update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次更新时间
 

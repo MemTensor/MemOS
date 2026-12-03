@@ -199,13 +199,6 @@ class AddStep(BaseStep):
     ) -> None:
         stage = stage_name(job.stage)
         token = job.lease_token
-        record_event(cur, job.project_id, job.episode_id, "claimed", job.update_time,
-                     stage=stage, attempt=job.attempt,
-                     detail={"label": stage, "token": token})  # fmt: skip
-        if finished:
-            record_event(cur, job.project_id, job.episode_id, "finished", stage=next_stage,
-                         attempt=job.attempt,
-                         detail={"outcome": outcome, "reason": reason})  # fmt: skip
         record_event(
             cur,
             job.project_id,
@@ -225,6 +218,10 @@ class AddStep(BaseStep):
                 "usage": usage,
             },
         )
+        if finished:
+            record_event(cur, job.project_id, job.episode_id, "finished", stage=next_stage,
+                         attempt=job.attempt,
+                         detail={"outcome": outcome, "reason": reason})  # fmt: skip
 
     def _record_done(self, cur: Any, job: AddJob, result: AddResult) -> None:
         outcome = AddOutcome(job.outcome).value
