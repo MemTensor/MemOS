@@ -1,6 +1,6 @@
 import uuid
 
-from typing import Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
@@ -944,6 +944,14 @@ class AddStatusRequest(BaseRequest):
     session_id: str | None = Field(None, description="Session ID")
 
 
+ProjectTimeFilter = Annotated[
+    dict[str, Any] | None,
+    Field(
+        description="Filter by created_at or updated_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
+    ),
+]
+
+
 class ProjectListRequest(BaseRequest):
     model_config = {"extra": "forbid"}
 
@@ -954,7 +962,7 @@ class ProjectListRequest(BaseRequest):
     agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
     size: int = Field(10, ge=1, le=50)
-    filter: dict[str, Any] | None = None
+    filter: ProjectTimeFilter = None
 
 
 class ProjectEntryListRequest(BaseRequest):
@@ -967,7 +975,7 @@ class ProjectEntryListRequest(BaseRequest):
     agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
     size: int = Field(10, ge=1, le=50)
-    filter: dict[str, Any] | None = None
+    filter: ProjectTimeFilter = None
 
 
 class ProjectMessagesRequest(BaseRequest):
@@ -1117,13 +1125,13 @@ class ProjectRankedHit(BaseModel):
 class ProjectStructuredHit(ProjectRankedHit):
     id: str
     space_id: str
-    domain: str
     create_time: str
     user_ids: list[str]
     sources: list[ProjectSearchSource]
 
 
 class ProjectTopicHit(ProjectStructuredHit):
+    update_time: str
     topic_name: str
     topic_description: str
 

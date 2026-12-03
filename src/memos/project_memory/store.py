@@ -11,7 +11,7 @@ from memos.project_dbs.exceptions import (
     QueryAbortedError,
     SpaceNotFoundError,
 )
-from memos.project_dbs.item import Decision, Experience, TimeRange, TopicFilter
+from memos.project_dbs.item import Decision, Experience
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.index import Vector
@@ -20,7 +20,7 @@ from memos.project_memory.views import (
     ENTRY_FIELDS,
     budget,
     entry_view,
-    parse_topic_filters,
+    parse_time_filter,
     topic_detail,
 )
 
@@ -179,7 +179,7 @@ def _in_scope(scope, topic):
 
 
 def _header(snapshot):
-    return {k: v for k, v in snapshot.items() if k not in ENTRY_FIELDS.values()}
+    return {k: v for k, v in snapshot.items() if k != "domain" and k not in ENTRY_FIELDS.values()}
 
 
 def _items(snapshot):
@@ -191,7 +191,6 @@ def _component(header, item):
         **item,
         "topic_id": header["id"],
         "space_id": header["space_id"],
-        "domain": header["domain"],
         "topic_name": header["topic_name"],
     }
 
@@ -217,7 +216,6 @@ def _search_entry(entry, topic, score: float) -> dict:
         "id": entry.id,
         "topic_id": topic.id,
         "space_id": topic.space_id,
-        "domain": topic.domain,
         "relativity": score,
     }
     extra = entry.extra
@@ -355,14 +353,17 @@ class RetrievalStore:
             data = {
                 "id": tid,
                 "space_id": topic.space_id,
-                "domain": topic.domain,
                 "topic_name": topic.topic_name,
                 "topic_description": topic.topic_description,
                 "content": topic.topic_summary,
                 "create_time": topic.create_time.isoformat(),
+                "update_time": topic.update_time.isoformat(),
                 "user_ids": sorted({user for source in topic.sources for user in source.user_id}),
                 "relativity": -score,
-                "sources": [_search_source(source.conversation_id) for source in topic.sources],
+                "sources": [
+                    _search_source(source.conversation_id, getattr(source, "message_id", None))
+                    for source in topic.sources
+                ],
             }
             related = tuple(
                 Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
@@ -468,16 +469,7 @@ class RetrievalStore:
 
     def list_topics(self, scope: Scope, page: int, size: int, filters: dict) -> dict:
         scope = self.validate(scope)
-        # related_id is still validated but does not filter for now.
-        _, bounds = parse_topic_filters(filters)
-        ranges = defaultdict(dict)
-        for field, op, bound in bounds:
-            ranges[field][op] = bound
-        groups = (
-            [TopicFilter(**{field: TimeRange(**ops) for field, ops in ranges.items()})]
-            if ranges
-            else None
-        )
+        groups = [parse_time_filter(filters)] if filters else None
         (space,) = scope.spaces
         listed = self.db.list_topics(space, groups, page, size, preview_size=5)
         return {
@@ -493,12 +485,13 @@ class RetrievalStore:
         }
 
     def list_entries(
-        self, scope: Scope, topic: str, kind: str, page: int, size: int
+        self, scope: Scope, topic: str, kind: str, page: int, size: int, filters: dict | None = None
     ) -> dict | None:
+        groups = [parse_time_filter(filters)] if filters else None
         topics = self.db.get_topics_detail(None, [topic], with_entries=False)
         if not topics or not _in_scope(scope, topics[0]):
             return None
-        listed = self.db.list_entries(topic, kind, page=page, size=size)
+        listed = self.db.list_entries(topic, kind, filters=groups, page=page, size=size)
         items = []
         if listed.items:
             snap = _snapshot(topics[0], listed.items)
