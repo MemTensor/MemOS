@@ -230,7 +230,7 @@ def _draft(
         "episode_id": episode["id"],
         "turn_ids": [str(member.get("turn_id") or member["message_id"])],
         "message_ids": [str(row["message_id"])],
-        "user_id": member.get("origin_user_id") or member.get("user_id") or author,
+        "user_id": member.get("origin_user_id") or member.get("user_id"),
         "agent_id": member.get("agent_id"),
         "conversation_id": episode.get("conversation_id"),
     }
