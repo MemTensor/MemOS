@@ -420,12 +420,12 @@ def test_delete_memory_by_topic_ids_and_by_space(http):
 
     response = post(http, "delete_memory", memory_ids=["topic_b", "topic_a", "topic_gone"])
     assert response.status_code == 200
-    assert response.json()["data"] is None
+    assert response.json()["data"] == {"status": "success"}
     assert topic_ids(http) == ["topic_keep"]
 
     cleared = post(http, "delete_memory", space_id=first)
     assert cleared.status_code == 200
-    assert cleared.json()["data"] is None
+    assert cleared.json()["data"] == {"status": "success"}
     assert topic_ids(http) == []
     # Clearing keeps the space and its domains.
     assert [
@@ -554,13 +554,15 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
         return response.json()
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="task-1")
+    open_task(
+        http, space_id, task_id="task-1", stage=5, outcome="committed", topic_ids=["topic_shared"]
+    )
     # Personal memory has nothing for the task (core 404): the project status alone.
     core["task-1", "member"] = HTTPException(404, "not found")
     (task,) = status("task-1")["data"]
     assert task["task_id"] == "task-1" and task["status"] == "completed"
     project = task["memory_views"]["project"]
-    assert project == {"memory_ids": [], "open_episode_messages": 1}
+    assert task["memory_views"] == {"project": {"memory_ids": ["topic_shared"]}}
     assert seen[-1]["prefer_running"] is True
 
     # The same add also wrote personal memory that is still running: the merged task runs.
@@ -617,13 +619,8 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         response = status(task_id="pm_task-1", **params)
         assert response.status_code == 200, (params, response.text)
         (task,) = response.json()["data"]
-        assert task["task_id"] == "pm_task-1" and task["status"] == "completed"
-        assert task["memory_views"] == {
-            "added": 0,
-            "updated": 0,
-            "deleted": 0,
-            "project": {"memory_ids": [], "open_episode_messages": 1},  # no metrics
-        }
+        assert task["task_id"] == "pm_task-1" and task["status"] == "in_progress"
+        assert task["memory_views"] == {"project": {"memory_ids": []}}
 
     # An unknown task: 404. No task_id: 422.
     assert status(task_id="missing").status_code == 404
@@ -632,7 +629,7 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
 
 def test_scheduler_status_aggregates_the_task_episodes(http):
     """A Task spread over Episodes: any Episode still running makes the Task run; otherwise a
-    failed one makes it fail and its error is returned; memory_ids are unioned."""
+    failed one makes it fail; memory_ids are unioned."""
 
     def status(task_id):
         response = http.client.get("/product/scheduler/status", params={"task_id": task_id})
@@ -660,8 +657,7 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
     assert failed["status"] == "failed"
     project = failed["memory_views"]["project"]
     assert project["memory_ids"] == ["topic_kept", "topic_second"]
-    assert project["error"] == {"code": "EXTRACT_FAILED", "message": "model unavailable"}
-    assert failed["memory_views"]["updated"] == 2
+    assert failed["memory_views"] == {"project": {"memory_ids": ["topic_kept", "topic_second"]}}
 
     open_task(http, space_id, task_id="staged", stage=5, outcome="staged", conversation="e")
     assert status("staged")["status"] == "completed"
