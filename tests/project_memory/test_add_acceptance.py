@@ -18,8 +18,7 @@ add_store = test_add_store.add_store
 def _jobs(store):
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
-            """SELECT j.episode_id, j.stage, j.previous_episode_id,
-                      j.close_due_time, e.previous_episode_id AS episode_previous
+            """SELECT j.episode_id, j.stage, e.previous_episode_id, j.close_due_time
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
                ORDER BY e.message_seq_start, j.space_id"""
         )
@@ -88,7 +87,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert [m["origin_task_id"] for m in reopened["previous"]["messages"]] == ["task-a"]
     assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (2, 1)
     (job,) = [row for row in _jobs(add_store) if row["episode_id"] == episode_id]
-    assert job["previous_episode_id"] == job["episode_previous"] == reopened["previous"]["id"]
+    assert job["previous_episode_id"] == reopened["previous"]["id"]
 
 
 @pytest.mark.parametrize("due", [True, False], ids=["timer", "flush"])
@@ -349,7 +348,10 @@ def test_project_comes_from_the_spaces(add_store):
     accept.accept(unnamed)
     accept.accept(_request("task-a", "message-a"))
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT project_id, space_id FROM add_jobs ORDER BY space_id")
+        cursor.execute(
+            """SELECT s.project_id, j.space_id FROM add_jobs j JOIN spaces s ON s.id = j.space_id
+               ORDER BY j.space_id"""
+        )
         assert [(row["project_id"], row["space_id"]) for row in cursor.fetchall()] == [
             ("project-a", "space-a"),
             ("project-x", "space-x"),
