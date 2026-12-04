@@ -117,7 +117,6 @@ def open_task(
     http,
     space_id,
     *,
-    project_id="project-a",
     user_id="member",
     task_id="task",
     stage=0,
@@ -137,13 +136,12 @@ def open_task(
             (episode_id, space_id, conversation, seq[0], seq[1]),
         )
         cursor.execute(
-            """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key,
+            """INSERT INTO add_jobs (episode_id, space_id, conversation_key,
                    user_id, task_ids, stage, outcome, accept_time, topic_ids,
                    organize_result, error)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now(), %s, %s, %s)""",
+               VALUES (%s, %s, %s, %s, %s, %s, %s, now(), %s, %s, %s)""",
             (
                 episode_id,
-                project_id,
                 space_id,
                 conversation,
                 user_id,
@@ -398,7 +396,7 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         return http.client.get("/product/scheduler/status", params=params)
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="pm_task-1", project_id="project-a", user_id="member")
+    open_task(http, space_id, task_id="pm_task-1", user_id="member")
     for params in ({}, {"user_id": ""}):
         response = status(task_id="pm_task-1", **params)
         assert response.status_code == 200, (params, response.text)

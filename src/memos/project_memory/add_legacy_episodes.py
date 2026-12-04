@@ -278,10 +278,8 @@ def rebuild_legacy_trajectories(
         jobs.append(
             {
                 "episode_id": episode["id"],
-                "project_id": episode["project_id"],
                 "space_id": episode["space_id"],
                 "conversation_key": episode["conversation_key"],
-                "previous_episode_id": prior,
                 "user_id": episode["user_id"],
                 "task_ids": list(task_ranges),
                 "stage": int(AddStage.EPISODE_OPEN if episode["open"] else AddStage.DONE),

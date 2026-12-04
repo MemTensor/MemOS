@@ -228,10 +228,8 @@ class SegmentStep(AddStep):
             jobs.append(
                 AddJob(
                     episode_id=episode_id,
-                    project_id=job.project_id,
                     space_id=job.space_id,
                     conversation_key=job.conversation_key,
-                    previous_episode_id=previous_id,
                     user_id=owner.get("user_id") or job.user_id,
                     task_ids=tasks,
                     stage=AddStage.EXTRACT,
@@ -257,7 +255,7 @@ class SegmentStep(AddStep):
             opened = aware_time((data["task_owners"].get(new.task_ids[0]) or {}).get(
                 "accepted_at")) if new.task_ids else None  # fmt: skip
             close = data["close"]
-            record_event(cur, job.project_id, new.episode_id, "opened", opened or new.accept_time,
+            record_event(cur, None, new.episode_id, "opened", opened or new.accept_time,
                          stage=stage_name(AddStage.EPISODE_OPEN),
                          detail={"split_from": job.episode_id})  # fmt: skip
             # The Turns' input sizes weigh the usage of the Episode that now holds them.
@@ -279,7 +277,7 @@ class SegmentStep(AddStep):
                    ), '[]'::jsonb) WHERE episode_id = %s""",
                 (job.episode_id, messages, job.episode_id, new.episode_id),
             )
-            record_event(cur, job.project_id, new.episode_id, "closed",
+            record_event(cur, None, new.episode_id, "closed",
                          aware_time(close.get("at")) or datetime.now(new.accept_time.tzinfo),
                          stage=stage_name(AddStage.SEGMENT),
                          detail={"reason": close.get("reason")})  # fmt: skip

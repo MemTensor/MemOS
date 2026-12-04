@@ -60,6 +60,7 @@ from memos.project_dbs.item import (
 from memos.project_dbs.postgres_migration import (
     is_legacy_layout,
     migrate_legacy_layout,
+    retire_add_job_columns,
     retire_domains,
     upgrade_add_jobs,
     upgrade_spec_layout,
@@ -159,6 +160,7 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
         if is_legacy_layout(cur, schema):
             migrate_legacy_layout(cur, ddl, schema)
             upgrade_add_jobs(cur, schema)
+            retire_add_job_columns(cur, schema)
             return "migrated"
         upgraded = upgrade_spec_layout(cur, ddl, schema)
         upgraded = retire_domains(cur, schema) or upgraded
@@ -177,6 +179,7 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
         if missing:
             cur.execute(ddl)
         upgraded = upgrade_add_jobs(cur, schema) or upgraded
+        upgraded = retire_add_job_columns(cur, schema) or upgraded
         if upgraded or missing:
             # Superseded by the revised entry index.
             cur.execute(f"DROP INDEX IF EXISTS {schema}.idx_entries_topic_chat")
@@ -1471,7 +1474,9 @@ class PostgresProjectDB(BaseProjectDB):
         gate = ""
         failed = f"'{AddOutcome.FAILED.value}'"  # a literal too: it matches the index predicate
         if stage != AddStage.EXTRACT:
-            gate = f"""LEFT JOIN {self.schema}.add_jobs p ON p.episode_id = j.previous_episode_id
+            # The previous Episode is the one episodes.previous_episode_id names.
+            gate = f"""JOIN {self.schema}.episodes e ON e.id = j.episode_id
+                LEFT JOIN {self.schema}.add_jobs p ON p.episode_id = e.previous_episode_id
                 WHERE (p.episode_id IS NULL OR p.stage > {int(stage)}) AND"""
         token = uuid.uuid4().hex  # an expired holder can never match a later claim
         label = stage.name.lower()
@@ -1646,18 +1651,16 @@ class PostgresProjectDB(BaseProjectDB):
                 execute_values(
                     cur,
                     f"""INSERT INTO {self.schema}.add_jobs (stage, user_id, task_ids, outcome,
-                                drafts, organize_result, topic_ids, episode_id, project_id, space_id,
-                                conversation_key, previous_episode_id, accept_time, stage_events)
+                                drafts, organize_result, topic_ids, episode_id, space_id,
+                                conversation_key, accept_time, stage_events)
                             VALUES %s""",
                     [
                         (
                             int(AddStage.EXTRACT),
                             *values,
                             j.episode_id,
-                            j.project_id,
                             j.space_id,
                             j.conversation_key,
-                            j.previous_episode_id,
                             j.accept_time,
                             _json([event.model_dump(mode="json") for event in j.stage_events]),
                         )
@@ -1665,16 +1668,14 @@ class PostgresProjectDB(BaseProjectDB):
                     ],  # fmt: skip
                     page_size=len(rows),
                 )
-                # 4. Jobs and Episodes that followed the current one now follow the last new
-                # Episode. Job rows before Episode rows, the order every job write uses. The new
-                # Episodes are excluded: the first one points at the current Episode on purpose.
-                for table, key in (("add_jobs", "episode_id"), ("episodes", "id")):
-                    touch = ", update_time = now()" if table == "add_jobs" else ""
-                    cur.execute(
-                        f"""UPDATE {self.schema}.{table} SET previous_episode_id = %s{touch}
-                                WHERE previous_episode_id = %s AND NOT ({key} = ANY(%s))""",
-                        (new_ids[-1], current_episode.id, new_ids),
-                    )
+                # 4. Episodes that followed the current one now follow the last new Episode
+                # (their jobs' claim gates read episodes.previous_episode_id). The new Episodes
+                # are excluded: the first one points at the current Episode on purpose.
+                cur.execute(
+                    f"""UPDATE {self.schema}.episodes SET previous_episode_id = %s
+                            WHERE previous_episode_id = %s AND NOT (id = ANY(%s))""",
+                    (new_ids[-1], current_episode.id, new_ids),
+                )
             except (ExclusionViolation, CheckViolation) as e:
                 # A range overlaps another Episode, or ends before it starts. The transaction
                 # is aborted; the caller's `with transaction()` rolls the whole stage back.

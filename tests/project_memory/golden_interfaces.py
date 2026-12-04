@@ -1270,13 +1270,14 @@ def seed(cursor: Any) -> None:
         EPISODES,
     )
     cursor.executemany(
-        """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
+        """INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id,
                task_ids, stage, outcome, accept_time, close_due_time, organize_result,
                topic_ids, update_time)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
         [
             (
-                *row[:6],
+                row[0],
+                *row[2:6],
                 ADD_STAGES[row[7]],
                 *row[8:11],
                 Json(row[11]),

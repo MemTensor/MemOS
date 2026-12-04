@@ -420,3 +420,42 @@ def test_install_without_message_chunks_gets_the_table(pg_conn, scratch_schema):
         assert install_schema(cur, ddl, schema=s) == "current"
         cur.execute("SELECT to_regclass(%s)", (f"{s}.idx_chunks_pending",))
         assert cur.fetchone()[0] is not None
+
+
+def test_add_jobs_copies_of_the_tenant_and_previous_episode_are_dropped(pg_conn, scratch_schema):
+    """An install whose add_jobs still copies spaces.project_id and episodes.previous_episode_id
+    loses both columns (with their foreign key and index); the rows stay."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    s = scratch_schema("pm_job_copies_test")
+    ddl = render_ddl(DIM, "simple", schema=s)
+    with pg_conn.cursor() as cur:
+        cur.execute(ddl)
+        cur.execute(
+            f"""ALTER TABLE {s}.add_jobs ADD COLUMN project_id TEXT NOT NULL DEFAULT 'p',
+                    ADD COLUMN previous_episode_id TEXT
+                        REFERENCES {s}.episodes (id) ON DELETE SET NULL;
+                CREATE INDEX idx_add_jobs_previous ON {s}.add_jobs (previous_episode_id)
+                    WHERE previous_episode_id IS NOT NULL;
+                INSERT INTO {s}.spaces (id, project_id, space_name) VALUES ('sp', 'p', 'n');
+                INSERT INTO {s}.episodes (id, space_id, conversation_key, message_seq_start,
+                        message_seq_end, first_chat_time, last_chat_time)
+                VALUES ('e1', 'sp', 'c', 1, 1, now(), now()), ('e2', 'sp', 'c', 2, 2, now(), now());
+                INSERT INTO {s}.add_jobs (episode_id, project_id, space_id, conversation_key,
+                        previous_episode_id, user_id, task_ids, stage, accept_time)
+                VALUES ('e1', 'p', 'sp', 'c', NULL, 'u', '{{t}}', 5, now()),
+                       ('e2', 'p', 'sp', 'c', 'e1', 'u', '{{t}}', 3, now())"""
+        )
+        assert install_schema(cur, ddl, schema=s) == "upgraded"
+        assert install_schema(cur, ddl, schema=s) == "current"
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = 'add_jobs' "
+            "AND column_name IN ('project_id', 'previous_episode_id')",
+            (s,),
+        )
+        assert cur.fetchall() == []
+        cur.execute("SELECT to_regclass(%s)", (f"{s}.idx_add_jobs_previous",))
+        assert cur.fetchone() == (None,)
+        cur.execute(f"SELECT episode_id, stage FROM {s}.add_jobs ORDER BY episode_id")
+        assert cur.fetchall() == [("e1", 5), ("e2", 3)]

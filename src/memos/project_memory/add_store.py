@@ -70,10 +70,13 @@ KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::
 
 EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
        e.previous_episode_id, e.topic_id, e.episode_summary, e.first_chat_time, e.last_chat_time,
-       e.create_time, j.project_id, j.user_id, j.task_ids, j.stage, j.outcome,
+       e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage, j.outcome,
        j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
        j.organize_result, j.topic_ids, j.error, j.update_time"""
-EPISODE_FROM = "episodes e JOIN add_jobs j ON j.episode_id = e.id"
+# The tenant of an Episode is the project of its Space.
+EPISODE_FROM = (
+    "episodes e JOIN add_jobs j ON j.episode_id = e.id JOIN spaces sp ON sp.id = e.space_id"
+)
 
 
 def stage_name(stage: int) -> str:
@@ -238,13 +241,14 @@ def record_event(
 ) -> None:
     """Append one Episode lifecycle event in the caller's transaction (database clock if no time).
 
-    If supplied, the project must match the Episode's project.
+    If supplied, the project must match the project of the Episode's Space.
     """
     cursor.execute(
-        """UPDATE add_jobs SET stage_events = stage_events || jsonb_build_object(
+        """UPDATE add_jobs j SET stage_events = j.stage_events || jsonb_build_object(
                    'event', %s::text, 'at', COALESCE(%s::timestamptz, clock_timestamp()),
                    'stage', %s::text, 'attempt', %s::int, 'detail', %s::jsonb)
-           WHERE episode_id = %s AND (%s::text IS NULL OR project_id = %s)""",
+           WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
+               SELECT 1 FROM spaces s WHERE s.id = j.space_id AND s.project_id = %s))""",
         (event, at, stage, attempt, json_value(detail or {}), episode_id, project_id, project_id),
     )
 
@@ -442,7 +446,7 @@ class PostgresAddStore:
             cursor.execute(
                 f"""SELECT {EPISODE_COLUMNS},
                            (SELECT COUNT(*) FROM messages m
-                             WHERE m.project_id = j.project_id
+                             WHERE m.project_id = sp.project_id
                                AND m.conversation_key = e.conversation_key
                                AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
                                AND m.role = 'user') AS turn_count,
@@ -452,7 +456,7 @@ class PostgresAddStore:
                                WHERE owner.value->>'user_id' IS NOT NULL
                            ) AS speaker_ids,
                            (SELECT m.agent_id FROM messages m
-                             WHERE m.project_id = j.project_id
+                             WHERE m.project_id = sp.project_id
                                AND m.conversation_key = e.conversation_key
                                AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
                                AND m.agent_id IS NOT NULL ORDER BY m.message_seq LIMIT 1) AS agent_id,
@@ -490,9 +494,9 @@ def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[st
     """One Episode view with its messages (annotated, message_seq order, each with its
     `attachments` and their parse state) and Turns; `lock` takes the add_jobs row FOR UPDATE."""
     cursor.execute(
-        f"""SELECT {EPISODE_COLUMNS}, s.instructions, s.resource_bindings,
-                   s.clear_time AS cleared_at, tp.topic_name
-            FROM {EPISODE_FROM} JOIN spaces s ON s.id = e.space_id
+        f"""SELECT {EPISODE_COLUMNS}, sp.instructions, sp.resource_bindings,
+                   sp.clear_time AS cleared_at, tp.topic_name
+            FROM {EPISODE_FROM}
               LEFT JOIN topics tp ON tp.id = e.topic_id
             WHERE e.id = %s {"FOR UPDATE OF j" if lock else ""}""",
         (episode_id,),

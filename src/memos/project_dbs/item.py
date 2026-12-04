@@ -434,11 +434,8 @@ class AddOutcome(str, Enum):  # add_jobs.outcome (TEXT)
 
 class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episode, created with it
     episode_id: str  # primary key, references episodes.id (cascade delete)
-    project_id: str
-    space_id: str
+    space_id: str  # the tenant is spaces.project_id of this space
     conversation_key: str
-    previous_episode_id: str | None = None  # copy of episodes.previous_episode_id: S1/S3/S4
-    # of this Episode start only after the previous one finished that stage (no join to claim)
     user_id: str  # caller of the first message
     task_ids: list[str]  # every Task with messages in this Episode; get/status looks up by it
     stage: AddStage = AddStage.EPISODE_OPEN

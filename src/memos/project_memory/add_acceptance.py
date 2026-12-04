@@ -309,7 +309,8 @@ class AddAcceptance:
                       j.organize_result->'task_ranges' AS task_ranges,
                       j.organize_result->'task_owners' AS task_owners
                FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
-               WHERE j.project_id = %s AND e.conversation_key = %s
+                 JOIN spaces s ON s.id = e.space_id
+               WHERE s.project_id = %s AND e.conversation_key = %s
                  AND e.space_id = ANY(%s::text[])
                  AND int8range(e.message_seq_start, e.message_seq_end, '[]')
                      && int8range(%s, %s, '[]')""",
@@ -342,10 +343,11 @@ class AddAcceptance:
         """The original Task when this request replays one exactly; a Task id already used
         for other messages is a conflict."""
         cursor.execute(
-            """SELECT space_id, conversation_key,
-                      organize_result->'task_ranges'->%s AS task_range,
-                      organize_result->'task_owners'->%s->>'user_id' AS user_id
-               FROM add_jobs WHERE project_id = %s AND task_ids @> ARRAY[%s]::text[]""",
+            """SELECT j.space_id, j.conversation_key,
+                      j.organize_result->'task_ranges'->%s AS task_range,
+                      j.organize_result->'task_owners'->%s->>'user_id' AS user_id
+               FROM add_jobs j JOIN spaces s ON s.id = j.space_id
+               WHERE s.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]""",
             (ctx.task_id, ctx.task_id, ctx.project_id, ctx.task_id),
         )
         previous = cursor.fetchall()
@@ -440,9 +442,9 @@ class AddAcceptance:
             f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
                        e.message_seq_start, e.message_seq_end
                 FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-                WHERE j.project_id = %s AND j.space_id = %s AND j.conversation_key = %s
+                WHERE j.space_id = %s AND j.conversation_key = %s
                   AND j.stage = {OPEN} FOR UPDATE OF j""",
-            (ctx.project_id, space["id"], ctx.conversation_key),
+            (space["id"], ctx.conversation_key),
         )
         episode = cursor.fetchone()
         closed = []
@@ -508,7 +510,7 @@ class AddAcceptance:
         episode_id = str(uuid4())
         times = [message["chat_time"] for message in turn.messages]
         # reopen: the latest closed Episode of this Space and conversation (a clear deletes the
-        # Episodes from before it). The job keeps a copy for the S1 / S3 / S4 claim gates.
+        # Episodes from before it); the S1 / S3 / S4 claim gates of the job follow it.
         cursor.execute(
             f"""INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
                                       message_seq_end, previous_episode_id, first_chat_time,
@@ -520,8 +522,7 @@ class AddAcceptance:
                        AND j.stage <> {OPEN}
                        AND e.message_seq_end < %s AND %s
                      ORDER BY e.message_seq_end DESC LIMIT 1
-                ), %s, %s, %s)
-                RETURNING previous_episode_id""",
+                ), %s, %s, %s)""",
             (
                 episode_id,
                 space["id"],
@@ -537,7 +538,6 @@ class AddAcceptance:
                 ctx.now,
             ),
         )
-        previous = cursor.fetchone()["previous_episode_id"]
         organize = {
             "task_ranges": {ctx.task_id: [turn.start, turn.end]},
             "task_owners": {
@@ -546,16 +546,14 @@ class AddAcceptance:
         }
         close_due = self._close_due(ctx, ctx.now)
         cursor.execute(
-            f"""INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key,
-                                      previous_episode_id, user_id, task_ids, stage,
-                                      accept_time, close_due_time, organize_result, update_time)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, {OPEN}, %s, %s, %s, %s)""",
+            f"""INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+                                      stage, accept_time, close_due_time, organize_result,
+                                      update_time)
+                VALUES (%s, %s, %s, %s, %s, {OPEN}, %s, %s, %s, %s)""",
             (
                 episode_id,
-                ctx.project_id,
                 space["id"],
                 ctx.conversation_key,
-                previous,
                 ctx.user_id,
                 [ctx.task_id],
                 ctx.now,
@@ -695,7 +693,9 @@ class AddAcceptance:
         if not jobs:
             return None
         with self.store.transaction(readonly=True) as cursor:
-            metrics = task_metrics(cursor, jobs[0].project_id, task_id, user_id)
+            cursor.execute("SELECT project_id FROM spaces WHERE id = %s", (jobs[0].space_id,))
+            space = cursor.fetchone()
+            metrics = task_metrics(cursor, space and space["project_id"], task_id, user_id)
         status = "completed"
         if any(job.outcome == AddOutcome.PENDING and job.stage != OPEN for job in jobs):
             status = "in_progress"
