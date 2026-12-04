@@ -198,10 +198,10 @@ def check_migrated(cur, s: str) -> None:
     ) = rows
     assert (t1, t2) == ("topic_old1", "topic_old2")
     assert sources == [
-        {"user_id": ["alice"], "agent_id": "codex", "agent_ids": ["codex", "cc"],
+        {"user_ids": ["alice"], "agent_id": "codex", "agent_ids": ["codex", "cc"],
          "conversation_id": "c1"},
-        {"user_id": ["bob"], "agent_id": None, "conversation_id": "c2"},
-        {"user_id": ["alice"], "agent_id": "codex"},
+        {"user_ids": ["bob"], "agent_id": None, "conversation_id": "c2"},
+        {"user_ids": ["alice"], "agent_id": "codex"},
     ]  # fmt: skip
     assert ids == ["c1", "c2"] and ids2 == []
     assert commit_time == datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
@@ -317,7 +317,7 @@ def test_init_migrates_the_project_memory_schema(pg_db, pg_conn, monkeypatch):
         assert [h.content for h in d.history] == ["Export weekly.", "Export monthly."]
         assert [c.content for c in d.conflicts] == ["Export hourly."]
         assert [e.id for e in topic.experiences] == ["x_ok"]  # x_low retired
-        assert topic.sources[0].user_id == ["alice"] and topic.sources[0].agent_id == "codex"
+        assert topic.sources[0].user_ids == ["alice"] and topic.sources[0].agent_id == "codex"
         assert store.get_entry(d.conflicts[0].id).id == "d1"
         assert store.get_entry("x_low") is None  # retired: not read by id
         page = store.list_topics("sp")

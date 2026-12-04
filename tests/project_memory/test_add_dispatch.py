@@ -43,8 +43,8 @@ def test_recovery_fences_expired_work_and_duplicate_messages(database):
         )
         cur.execute(
             """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
-                 task_ids, domains, stage, accept_time, organize_result)
-               VALUES ('ep', 'sample', 's', 'conv', 'member', '{task}', '{}', 'extracting', %s,
+                 task_ids, domain_ids, stage, accept_time, organize_result)
+               VALUES ('ep', 'sample', 's', 'conv', 'member', '{task}', '{}', 1, %s,
                        '{"close": {"reason": "idle"}}')""",
             (now,),
         )
@@ -97,8 +97,8 @@ def test_retry_waits_in_its_stage_until_the_retry_time(database):
         )
         cur.execute(
             """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
-                 task_ids, domains, stage, accept_time)
-               VALUES ('ep', 'sample', 's', 'conv', 'member', '{task}', '{}', 'extracting', %s)""",
+                 task_ids, domain_ids, stage, accept_time)
+               VALUES ('ep', 'sample', 's', 'conv', 'member', '{task}', '{}', 1, %s)""",
             (now,),
         )
     dispatch = EpisodeDispatch(database, lease_seconds=60)

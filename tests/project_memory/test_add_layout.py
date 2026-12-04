@@ -136,11 +136,13 @@ def test_entries_round_trip_with_storage_ids_and_chat_time_order(store):
     (topic,) = store.read_topics("space")
     assert topic["id"] == created.topic_id
     assert topic["first_chat_time"].isoformat() == TOPIC["first_chat_time"]
-    assert topic["sources"] == [{"conversation_id": "c", "user_id": ["alice"], "agent_id": "codex"}]
+    assert topic["sources"] == [
+        {"conversation_id": "c", "user_ids": ["alice"], "agent_id": "codex"}
+    ]
     assert "path:src/export.py" in topic["anchor_keys"]
     (decision,) = topic["decisions"]
     assert decision["id"] != "placeholder-decision"
-    assert decision["source"]["message_id"] == "m"
+    assert decision["sources"][0]["message_id"] == "m"
     assert decision["category"] == "共同约定"
     assert decision["_member_stance_times"] == {"alice": "2026-11-19T01:00:00+00:00"}
     (old,) = decision["history"]
