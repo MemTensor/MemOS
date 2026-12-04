@@ -16,8 +16,10 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 this Episode; per-Task ownership for status, metrics, witnesses and replays;
 - task_owners   {task_id: {"user_id", "accepted_at"}}: the caller and acceptance time of each;
 - close         {"reason", "at"}: why and when the Episode was closed;
-- extraction    {"at", "status", "anchors", "anchor_keys"}: the extraction result besides the
-                drafts (add_jobs.drafts) and the summary (episodes.episode_summary);
+- anchors       the Episode's resource anchors, besides the drafts (add_jobs.drafts) and the
+                summary (episodes.episode_summary); anchor_keys are derived on read;
+- extract       {"at", "status", "windows_done", "carry", "draft_notes"}: S2's extraction
+                report, null when the Episode had no window to process;
 - boundary      {"starts", "continues_previous", "judged", "reasons"}: S1's boundary judgment
                 ("switch": true on an Episode split off at a work switch);
 - receipt       {"commit_key", "outcome", "topic_ids", "created_topic_ids", "warnings"}: the
@@ -44,6 +46,7 @@ from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_memory.types import as_list
 
+from .add_evidence import anchor_keys
 from .add_layout import aware_time, load_topics
 
 
@@ -56,7 +59,8 @@ PERSISTENT_KEYS = (
     "task_ranges",
     "task_owners",
     "close",
-    "extraction",
+    "anchors",
+    "extract",
     "boundary",
     "receipt",
     "lanes",
@@ -129,12 +133,13 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     data = dict(row.get("organize_result") or {})
     kept = {key: data.pop(key) for key in PERSISTENT_KEYS if key in data}
     close = kept.get("close") or {}
-    extraction = kept.get("extraction") or {}
+    extract = kept.get("extract") or {}
+    anchors = kept.get("anchors") or []
     receipt = kept.get("receipt") or {}
     staged = kept.get("staged") or {}
     if row["stage"] == AddStage.EPISODE_OPEN:
         state = "open"
-    elif extraction.get("at"):
+    elif extract.get("at"):
         state = "extracted"
     else:
         state = "closed"
@@ -153,11 +158,11 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "task_owners": kept.get("task_owners") or {},
         "close_reason": close.get("reason"),
         "closed_at": _parsed(close.get("at")),
-        "extracted_at": _parsed(extraction.get("at")),
-        "extract_status": extraction.get("status"),
-        "anchors": extraction.get("anchors") or [],
-        "anchor_keys": extraction.get("anchor_keys") or [],
-        "draft_notes": extraction.get("draft_notes") or [],
+        "extracted_at": _parsed(extract.get("at")),
+        "extract_status": extract.get("status"),
+        "anchors": anchors,
+        "anchor_keys": anchor_keys(anchors),
+        "draft_notes": extract.get("draft_notes") or [],
         "boundary": kept.get("boundary"),
         "attached_plan": kept.get("attached_plan"),
         "commit_key": receipt.get("commit_key"),

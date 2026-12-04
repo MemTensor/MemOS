@@ -84,6 +84,13 @@ def test_extraction_writes_drafts_and_the_summary_vector(add_store, project_db, 
     assert (episode["stage"], episode["outcome"]) == (3, "pending")
     assert [draft["quote"] for draft in episode["drafts"]] == ["run checks"]
     assert episode["extract_status"] == "drafted" and episode["extracted_at"] is not None
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT organize_result FROM add_jobs WHERE episode_id = %s", (episode_id,))
+        organize = cur.fetchone()["organize_result"]
+    assert "extraction" not in organize
+    assert organize["anchors"] == []
+    assert organize["extract"]["status"] == "drafted"
+    assert organize["extract"]["windows_done"] == 1
 
 
 def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, space):

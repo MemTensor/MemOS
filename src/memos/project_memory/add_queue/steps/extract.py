@@ -59,14 +59,20 @@ class ExtractStep(AddStep):
             warnings.append("EVIDENCE_EMBEDDING_UNAVAILABLE")
             vector = None
         notes = result.get("draft_notes") or []
-        data["extraction"] = {
-            "at": self.ctx.clock().isoformat(),
-            "status": result["extract_status"],
-            "anchors": result["anchors"],
-            "anchor_keys": result["anchor_keys"],
-            # Dropped or rewritten drafts and why, so a review can see what extraction lost.
-            "draft_notes": notes,
-        }
+        data["anchors"] = result["anchors"]
+        # No window (no messages) leaves nothing to record about windowing.
+        data["extract"] = (
+            {
+                "at": self.ctx.clock().isoformat(),
+                "status": result["extract_status"],
+                "windows_done": result["windows_done"],
+                "carry": result["carry"],
+                # Dropped or rewritten drafts and why, so a review can see what was lost.
+                "draft_notes": notes,
+            }
+            if result["windows_done"]
+            else None
+        )
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))
         job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]

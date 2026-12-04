@@ -236,7 +236,7 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
                   (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
                   (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
                       AS accepted_at,
-                  j.organize_result ? 'extraction' AS extracted,
+                  j.organize_result ? 'extract' AS extracted,
                   COALESCE(t.extra->'metadata_pending' ? e.id, false) AS metadata_pending
            FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
            JOIN spaces s ON s.id = j.space_id
