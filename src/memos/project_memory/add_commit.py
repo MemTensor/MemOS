@@ -31,7 +31,7 @@ from memos.project_dbs.exceptions import (
     TopicNotFoundError,
 )
 from memos.project_dbs.exceptions import VersionConflictError as StorageVersionConflict
-from memos.project_dbs.item import TopicChangeSet, TopicUpdate
+from memos.project_dbs.item import AddOutcome, AddStage, TopicChangeSet, TopicUpdate
 from memos.project_dbs.postgres_writer import experience_content, write_change_set
 
 from .add_evidence import message_witnesses, text_at
@@ -380,14 +380,29 @@ def _staged_episodes(cursor: Any, changes: dict, episode: dict | None = None) ->
 
 
 def _set_staged(
-    cursor: Any, episode_id: str, staged: dict, outcome: str, topic_id: str | None, now: Any
+    cursor: Any, episode_id: str, staged: dict, end: AddOutcome, topic_id: str | None, now: Any
 ) -> None:
+    """Record a staging decision as the columns add_outcome derives from: a moved Episode
+    carries its Topic as receipt (committed); an archived or long-unassigned one loses its
+    Drafts, so it reads skipped instead of staged, and Formation no longer lists it."""
+    end = AddOutcome(end)
+    if end == AddOutcome.COMMITTED and not topic_id:
+        raise ValueError("A moved Episode needs its Topic")
+    drops_drafts = ", drafts = '[]'::JSONB" if end == AddOutcome.SKIPPED else ""
     cursor.execute(
-        f"""UPDATE add_jobs SET outcome = %s, update_time = %s,
+        f"""UPDATE add_jobs SET update_time = %s{drops_drafts},
+                  topic_ids = CASE WHEN %s::text IS NULL THEN topic_ids ELSE ARRAY[%s::text] END,
                   organize_result = {KEEP_PERSISTENT}
                       || jsonb_build_object('staged', %s::jsonb)
             WHERE episode_id = %s""",
-        (outcome, now, list(PERSISTENT_KEYS), json_value(staged), episode_id),
+        (
+            now,
+            topic_id if end == AddOutcome.COMMITTED else None,
+            topic_id if end == AddOutcome.COMMITTED else None,
+            list(PERSISTENT_KEYS),
+            json_value(staged),
+            episode_id,
+        ),
     )
     if topic_id:
         cursor.execute("UPDATE episodes SET topic_id = %s WHERE id = %s", (topic_id, episode_id))
@@ -401,9 +416,9 @@ def _write_staged_updates(
     now: Any,
     skip: str | None = None,
 ) -> None:
-    """Moved Episodes leave the Default Topic for their Topic (outcome committed, the task
-    receipt unchanged); archived and long-unassigned ones end skipped; the rest stay staged
-    with their attempt count."""
+    """Moved Episodes leave the Default Topic for their Topic (committed: the Topic is their
+    receipt); archived and long-unassigned ones end skipped; the rest stay staged with their
+    attempt count."""
     for update in changes["staged_updates"]:
         if update["episode_id"] == skip:
             continue
@@ -416,8 +431,11 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
-        outcome = {"active": "staged", "moved": "committed"}.get(update["status"], "skipped")
-        _set_staged(cursor, update["episode_id"], staged, outcome, target, now)
+        end = {
+            "active": AddOutcome.STAGED,
+            "moved": AddOutcome.COMMITTED,
+        }.get(update["status"], AddOutcome.SKIPPED)
+        _set_staged(cursor, update["episode_id"], staged, end, target, now)
 
 
 def _finalize_episode(
@@ -448,14 +466,16 @@ def _finalize_episode(
         }
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
             receipt["outcome"] = "skipped"
-    # The stage itself is the queue's (advance_job); this is the receipt.
+    # The stage itself is the queue's (advance_job); this is the receipt. The outcome is
+    # derived from the columns: Topic ids mean committed; an Episode left in the Default Topic
+    # is staged with its Drafts, or skipped when it was archived and lost them.
+    drops_drafts = ", drafts = '[]'::JSONB" if receipt["outcome"] == "skipped" else ""
     cursor.execute(
-        f"""UPDATE add_jobs SET outcome = %s, topic_ids = %s,
+        f"""UPDATE add_jobs SET topic_ids = %s{drops_drafts},
                   next_retry_time = NULL, update_time = %s,
                   organize_result = {KEEP_PERSISTENT} || %s::jsonb
             WHERE episode_id = %s""",
         (
-            receipt["outcome"],
             linked,
             now,
             [k for k in PERSISTENT_KEYS if k != "attached_plan"],
@@ -472,13 +492,14 @@ def _finalize_episode(
 
 def _receipt_moved(cursor: Any, changes: dict, ids: dict[str, str], now: Any, skip: str | None):
     """Staged Episodes a Formation moved into Topics: once their entries are committed, their
-    jobs carry the Topic as receipt (outcome committed, topic_ids)."""
+    jobs carry the Topic as receipt (topic_ids; the derived outcome is committed)."""
     for edit in changes["topics"]:
         moved = [eid for eid in edit["episode_ids"] if eid != skip]
         if moved:
             cursor.execute(
-                """UPDATE add_jobs SET outcome = 'committed', topic_ids = %s, update_time = %s
-                   WHERE episode_id = ANY(%s::text[]) AND outcome IN ('staged', 'committed')""",
+                f"""UPDATE add_jobs SET topic_ids = %s, update_time = %s
+                    WHERE episode_id = ANY(%s::text[])
+                      AND stage = {int(AddStage.DONE)}""",
                 ([ids[edit["topic"]["id"]]], now, moved),
             )
 

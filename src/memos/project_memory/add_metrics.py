@@ -18,7 +18,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from memos.llms.usage import COUNTERS, merge_usage
-from memos.project_dbs.item import AddStage
+from memos.project_dbs.item import AddStage, add_outcome
 
 
 if TYPE_CHECKING:
@@ -230,7 +230,7 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
     The Task's Episodes are the add_jobs rows listing it; each Turn's Task and size come from
     its `turn` event. Episodes without Turn events split equally among their Tasks."""
     cursor.execute(
-        """SELECT j.episode_id AS id, j.space_id, j.stage, j.outcome, j.task_ids,
+        """SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
                   j.update_time AS updated_at, e.create_time AS opened_at,
                   j.organize_result->'close'->>'reason' AS close_reason,
                   (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
@@ -249,6 +249,10 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
     episodes = cursor.fetchall()
     for episode in episodes:
         stage = episode["stage"]
+        # Not a column any more: derived from the stage, Topic ids and drafts.
+        episode["outcome"] = add_outcome(
+            stage, episode.pop("topic_ids"), episode.pop("drafts")
+        ).value
         episode["state"] = (
             "open"
             if stage == AddStage.EPISODE_OPEN

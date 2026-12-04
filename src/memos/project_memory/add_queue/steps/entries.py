@@ -4,8 +4,9 @@ S3 attached the Episode (and any staged Episodes its Formation moved) to Topics 
 plan in organize_result.attached_plan. S4 reloads the Topics' current entries
 (`refresh_attached_plan`), merges the Drafts with the decision / experience models
 (`prepare_merge`), embeds the projection (`index_changeset`) and commits it with
-`commit_changeset` in the stage transaction: the entries, the receipt (outcome committed with
-the Topic ids, or staged), and the receipts of the moved Episodes.
+`commit_changeset` in the stage transaction: the entries, the receipt (the Topic ids make the
+derived outcome committed; without them the Episode stays staged), and the receipts of the
+moved Episodes.
 
 The commit goes through the writer's entry lanes: other Episodes committing to the same Topic
 in the meantime (new timeline, experiences or decisions, its sources and anchors) are no
@@ -21,7 +22,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from memos.project_dbs.item import AddJob, AddOutcome, AddStage
+from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_attachment import refresh_attached_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_index import index_changeset
@@ -56,14 +57,11 @@ class EntryStep(AddStep):
             self.ctx.dim,
             model_id=self.ctx.embedding_model_id,
         )
-        linked = list(changeset["linked_topic_ids"])
-        job.outcome = AddOutcome.COMMITTED if linked else AddOutcome.STAGED
-        job.topic_ids = linked
+        job.topic_ids = list(changeset["linked_topic_ids"])
         return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         receipt = commit_changeset(
             cur, job.episode_id, result.data["changeset"], key=commit_key(job)
         )
-        job.outcome = AddOutcome(receipt["outcome"])
         job.topic_ids = list(receipt["topic_ids"])

@@ -162,7 +162,6 @@ def _episode_rows(
             last_received + timedelta(seconds=settings.idle_seconds),
             opened + timedelta(seconds=settings.wait_seconds),
         ),
-        outcome="pending" if closed is None else ("committed" if topic else "skipped"),
         topic_id=topic["id"] if topic else None,
     )
     return episode, messages, message_owner
@@ -282,8 +281,9 @@ def rebuild_legacy_trajectories(
                 "conversation_key": episode["conversation_key"],
                 "user_id": episode["user_id"],
                 "task_ids": list(task_ranges),
+                # The outcome is derived: an open Episode is pending, a finished one is
+                # committed with its Topic or skipped without one.
                 "stage": int(AddStage.EPISODE_OPEN if episode["open"] else AddStage.DONE),
-                "outcome": episode["outcome"],
                 "accept_time": episode["accept_time"],
                 "close_due_time": episode["close_due_time"],
                 "organize_result": organize,

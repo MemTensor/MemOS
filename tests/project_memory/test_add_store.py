@@ -77,7 +77,7 @@ def test_reads_follow_the_space_across_projects(add_store):
 
 
 @pytest.mark.parametrize("moved", [False, True], ids=["committed", "moved"])
-def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
+def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_topic(
     add_store, project_db, moved
 ):
     with add_store.transaction() as cursor:
@@ -112,36 +112,35 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
     prior_topics = [] if moved else ["prior-topic"]
     with add_store.transaction() as cursor:
 
-        def finish(episode_id, outcome, topic_ids, staged=None, summary=None):
+        def finish(episode_id, topic_ids, staged=None, summary=None):
             result = {"extraction": {"at": "2026-11-19T00:00:00+00:00"}}
             if staged:
                 result["staged"] = {"status": staged, "at": "2026-11-19T00:00:00+00:00"}
+            # The outcome is derived: Topic ids mean committed; a staged Episode keeps drafts.
             cursor.execute(
-                """UPDATE add_jobs SET stage = 5, outcome = %s, topic_ids = %s,
+                """UPDATE add_jobs SET stage = 5, topic_ids = %s,
+                          drafts = CASE WHEN %s THEN '[{"kind": "decision"}]'::JSONB
+                                        ELSE '[]'::JSONB END,
                           organize_result = organize_result || %s WHERE episode_id = %s""",
-                (outcome, topic_ids, json_value(result), episode_id),
+                (topic_ids, bool(staged), json_value(result), episode_id),
             )
             cursor.execute(
                 "UPDATE episodes SET topic_id = %s, episode_summary = %s WHERE id = %s",
                 (topic_ids[0] if topic_ids else None, summary, episode_id),
             )
 
-        finish(older_id, "committed", ["older-topic"])
-        finish(
-            prior_id,
-            "staged" if moved else "committed",
-            prior_topics,
-            staged="active" if moved else None,
-        )
-        finish(staged_id, "staged", [], staged="active", summary="Follow-up notes")
+        finish(older_id, ["older-topic"])
+        finish(prior_id, prior_topics, staged="active" if moved else None)
+        finish(staged_id, [], staged="active", summary="Follow-up notes")
     original_status = task_status(add_store, project_db, "original-task")
     assert original_status["memory_views"]["project"]["memory_ids"] == prior_topics
     if moved:
         # Formation moves the prior Episode: outcome committed, its Topic set, receipt kept.
         with add_store.transaction() as cursor:
             cursor.execute(
-                """UPDATE add_jobs SET outcome = 'committed', organize_result = organize_result
-                          || '{"staged": {"status": "moved", "moved_to": "prior-topic"}}'
+                """UPDATE add_jobs SET topic_ids = ARRAY['prior-topic'],
+                          organize_result = organize_result
+                              || '{"staged": {"status": "moved", "moved_to": "prior-topic"}}'
                    WHERE episode_id = %s""",
                 (prior_id,),
             )
@@ -181,10 +180,13 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
     (assignment,) = plan["assignments"]
     assert assignment["topic"]["id"] == "prior-topic"
     assert [episode["id"] for episode in assignment["episodes"]] == [staged_id]
-    # The move changes the Episode's outcome, not the Task's receipt.
+    # Moving the Episode files it: the derived outcome becomes committed because its Topic
+    # ids are the receipt (a committed Episode always has them). The Task's status stays.
     after = task_status(add_store, project_db, "original-task")
     assert after["status"] == original_status["status"]
-    assert after["memory_views"]["project"]["memory_ids"] == prior_topics
+    assert after["memory_views"]["project"]["memory_ids"] == (
+        ["prior-topic"] if moved else prior_topics
+    )
 
 
 def test_an_installed_zh_configuration_is_used_without_zhparser():
