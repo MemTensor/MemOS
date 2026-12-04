@@ -271,9 +271,10 @@ def test_experience_requires_a_card_and_bounds_confidence():
 
 
 def test_source_and_space_shapes():
-    assert Source().model_dump() == {"conversation_id": None, "user_id": [], "agent_id": None}
+    assert Source().model_dump() == {"conversation_id": None, "user_ids": [], "agent_id": None}
     with pytest.raises(ValidationError):
-        Source(user_id="u1")
+        Source(user_ids="u1")
+    assert Source(user_id="u1").user_ids == ["u1"]
     space = Space(id="s", project_id="p", space_name="n", create_time=NOW, update_time=NOW)
     assert space.clear_time is None
 
@@ -282,7 +283,7 @@ def test_conflict_card_carries_id_and_source():
     card = ConflictCard(
         id="c1", content="C", chat_time=NOW, user_ids=["b"], source=EntrySource(message_id="m")
     )
-    assert card.model_dump()["source"]["message_id"] == "m"
+    assert card.model_dump()["sources"][0]["message_id"] == "m"
 
 
 def test_message_attachment_items():

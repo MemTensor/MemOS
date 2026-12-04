@@ -23,7 +23,7 @@ from .add_evidence import (
 from .add_limits import LIMITS, cut_at_sentence
 from .config import enabled_entry_types
 from .judge import ModelError, fill
-from .types import stable_uuid, time_key
+from .types import as_list, stable_uuid, time_key
 
 
 if TYPE_CHECKING:
@@ -441,7 +441,9 @@ def _draft(
         "episode_id": episode["id"],
         "turn_ids": [str(member.get("turn_id") or member["message_id"])],
         "message_ids": [str(row["message_id"])],
-        "user_id": member.get("origin_user_id") or member.get("user_id") or author,
+        "user_ids": row.get(
+            "submitter_ids", as_list(member.get("origin_user_id") or member.get("user_id"))
+        ),
         "agent_id": member.get("agent_id"),
         "conversation_id": episode.get("conversation_id"),
     }
@@ -466,7 +468,7 @@ def _draft(
         "episode_id": episode["id"],
         "origin_task_id": owner,
         "origin": origin,
-        "source": source,
+        "sources": [source],
         "kind": kind,
         "content": content,
         "source_refs": [ref],

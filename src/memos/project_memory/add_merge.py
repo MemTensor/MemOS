@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
+from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.postgres_writer import merge_anchors, stable_entry_id
 
 from . import decision, experience
@@ -90,7 +91,29 @@ def _topic_decision(item: dict, episode: dict, topic_id: str) -> Decision:
     return Decision.from_node(item["id"], item["content"], {"project": payload})
 
 
-def _decision_draft(item: dict) -> DecisionDraft:
+def _submitters(draft: dict, message_id: str) -> list[str]:
+    """Submission identities belong to the quoted message, independently of its speaker."""
+    ids = []
+    for source in source_records(draft):
+        messages = source.get("message_ids") or as_list(source.get("message_id"))
+        if not messages or message_id in messages:
+            ids.extend(source_user_ids(source))
+    return list(dict.fromkeys(ids))
+
+
+def _timeline_sources(draft: dict, episode: dict) -> list[dict]:
+    return [
+        {
+            "conversation_id": episode.get("conversation_id"),
+            "episode_id": episode["id"],
+            "message_id": message_id,
+            "user_ids": _submitters(draft, message_id),
+        }
+        for message_id in dict.fromkeys(ref["message_id"] for ref in draft["source_refs"])
+    ]
+
+
+def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
     return DecisionDraft(
         message_id=item["source_refs"][0]["message_id"],
         quote=item["quote"],
@@ -102,6 +125,8 @@ def _decision_draft(item: dict) -> DecisionDraft:
         user_id=item["authors"][0],
         name=item.get("author_name") or item["authors"][0],
         time=_iso_utc(item.get("chat_time")),
+        submitter_ids=_submitters(item, item["source_refs"][0]["message_id"]),
+        episode_id=episode_id,
     )
 
 
@@ -115,6 +140,7 @@ def draft_source(draft: DecisionDraft, episode: dict) -> dict:
         "conversation_id": episode.get("conversation_id") or "",
         "message_id": draft.message_id,
         "quote": draft.quote,
+        "user_ids": list(draft.submitter_ids),
         "episode_id": episode["id"],
     }
 
@@ -157,7 +183,10 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
         return True
     state = {
         "new": {"content": draft.content, "quote": draft.quote},
-        "existing": {"content": target.content, "quote": target.source.quote or ""},
+        "existing": {
+            "content": target.content,
+            "quote": next((s.quote for s in target.sources if s.quote), ""),
+        },
     }
     try:
         answers = judge(
@@ -179,7 +208,7 @@ def _prepare_decision(
     overwritten.
     """
     topic_id = snapshot["id"]
-    draft = _decision_draft(item)
+    draft = _decision_draft(item, episode["id"])
     candidates = {
         row["id"]: _topic_decision(row, episode, topic_id) for row in snapshot["decisions"]
     }
@@ -211,12 +240,10 @@ def _prepare_decision(
             topic_id,
         )
         memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
-        source = {**memory.source.to_json(), "episode_id": episode["id"]}
         snapshot["decisions"].append(
             {
                 "id": memory.id,
                 **memory.to_project(),
-                "sources": [source],
                 "citations": list(item.get("citations") or []),
             }
         )
@@ -243,9 +270,13 @@ def _prepare_decision(
         sources, citations = [statement], cited
         adopted = plan.merge_with or (plan.same_as if plan.same_as not in (None, "current") else "")
         if adopted:
-            sources = _with_source(
-                [{**memory.source.to_json(), "episode_id": episode["id"]}], statement
-            )
+            adopted_sources = [
+                {**source.to_json(), "episode_id": source.episode_id or episode["id"]}
+                for source in memory.sources
+                if source.message_id != statement["message_id"]
+                or source.quote != statement["quote"]
+            ]
+            sources = _with_source(adopted_sources, statement)
         if timeline and memory.content != target.content:
             record = {
                 "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:{plan.action}"),
@@ -254,6 +285,7 @@ def _prepare_decision(
                 "time": item.get("chat_time"),
                 "user_ids": item["authors"],
                 "source_refs": item["source_refs"],
+                "sources": _timeline_sources(item, episode),
             }
             snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
     snapshot["decisions"][index] = {
@@ -389,7 +421,7 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
         "message_id": reference["message_id"],
         "chat_time": draft["chat_time"],
         "content": experience.redact(draft["quote"]),
-        "role_id": author,
+        "user_ids": _submitters(draft, reference["message_id"]),
         "role": "assistant" if draft.get("origin") == "delegated" else "user",
     }
     if draft.get("signal") == "agent_note" and signal == "none":
@@ -437,7 +469,7 @@ def _identity(row: dict, field: str) -> Any:
         if row.get("conversation_id"):
             return row["conversation_id"]
         return (
-            tuple(sorted(as_list(row.get("user_id")))),
+            tuple(sorted(source_user_ids(row))),
             tuple(sorted(as_list(row.get("agent_id")))),
         )
     if field == "anchors":
@@ -451,6 +483,8 @@ def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
     if field == "sources":
         sources: dict[Any, dict] = {}
         for row in (*items, *additions):
+            row = {**row, "user_ids": source_user_ids(row)}
+            row.pop("user_id", None)
             key = _identity(row, field)
             if key not in sources:
                 sources[key] = row
@@ -460,7 +494,7 @@ def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
                 **prior,
                 **{
                     name: list(dict.fromkeys([*as_list(prior.get(name)), *as_list(row.get(name))]))
-                    for name in ("user_id", "agent_id")
+                    for name in ("user_ids", "agent_id")
                 },
             }
         return list(sources.values())
@@ -500,6 +534,7 @@ def _apply_drafts(
                 "time": draft["chat_time"],
                 "user_ids": draft["authors"],
                 "source_refs": draft["source_refs"],
+                "sources": _timeline_sources(draft, episode),
             }
             topic["timeline"] = _extend(topic["timeline"], [item], "timeline")
     return [draft for _, draft in ordered]
@@ -546,7 +581,8 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
                 (
                     agent
                     for draft in episode["drafts"]
-                    for agent in as_list((draft.get("source") or {}).get("agent_id"))
+                    for source in source_records(draft)
+                    for agent in as_list(source.get("agent_id"))
                 ),
                 None,
             )
@@ -555,7 +591,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
                 [
                     {
                         "conversation_id": episode.get("conversation_id"),
-                        "user_id": speakers,
+                        "user_ids": speakers,
                         "agent_id": agent,
                     }
                 ],

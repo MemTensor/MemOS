@@ -105,7 +105,7 @@ def test_existing_decision_rewrite_retains_history_and_does_not_mutate_snapshot(
     assert proposed["decisions"][0]["history"][1]["content"] == "池大小设为 8"
     assert proposed["decisions"][0]["history"][1]["reason"] == (reason or "")
     assert proposed["decisions"][0]["reason"] == (reason or "")
-    assert proposed["decisions"][0]["source"]["message_id"] == "message"
+    assert proposed["decisions"][0]["sources"][0]["message_id"] == "message"
     assert change["kind"] == "modify"
     assert data == frozen
     assert writer.calls == ["dec.update"]
@@ -174,6 +174,7 @@ def test_m05_adds_experience_from_draft_with_evidence():
     draft = {
         "kind": "experience",
         "content": "池大小设为 16",
+        "source": {"user_id": "submitter"},
         "card": {"task_intent": "调整池", "principle": "池大小设为 16"},
     }
     writer = Writer()
@@ -181,6 +182,8 @@ def test_m05_adds_experience_from_draft_with_evidence():
     (experience,) = change["topics"][0]["topic"]["experiences"]
     assert experience["card"]["principle"] == "池大小设为 16"
     assert experience["sources"][0]["message_id"] == "message"
+    assert experience["sources"][0]["user_ids"] == ["submitter"]
+    assert "role_id" not in experience["sources"][0]
     assert experience["user_ids"] == ["user"]
     assert change["kind"] == "append"
     assert not writer.calls
@@ -197,7 +200,7 @@ def test_same_conversation_provenance_merges_members_additively():
     change = prepare_merge(Writer(), data)
     assert change["kind"] == "append"
     (source,) = change["topics"][0]["topic"]["sources"]
-    assert source["user_id"] == ["earlier", "user"]
+    assert source["user_ids"] == ["earlier", "user"]
     concurrent = {
         **topic,
         "version": 2,
@@ -205,7 +208,7 @@ def test_same_conversation_provenance_merges_members_additively():
     }
     rebased = rebase_append_only(change, [concurrent])
     (source,) = rebased["topics"][0]["topic"]["sources"]
-    assert source["user_id"] == ["concurrent", "earlier", "user"]
+    assert source["user_ids"] == ["concurrent", "earlier", "user"]
 
 
 def test_experience_update_preserves_migrated_topic_links():
@@ -427,8 +430,8 @@ def test_revising_moves_the_old_conclusion_and_its_sources_to_history():
     )
     assert [s["message_id"] for s in decision["sources"]] == ["alice-6"]
     (old,) = decision["history"]
-    assert (old["content"], old["source"]["message_id"]) == ("Export daily.", "alice-1")
-    assert old["change_source"]["message_id"] == "alice-6"
+    assert (old["content"], old["sources"][0]["message_id"]) == ("Export daily.", "alice-1")
+    assert old["change_sources"][0]["message_id"] == "alice-6"
     assert decision["conflicts"] == []
     (record,) = topic["timeline"]
     assert record["content"] == "Alice 将结论从「Export daily.」改为「Export weekly.」"
@@ -464,7 +467,7 @@ def test_decision_update_shows_the_original_quotes():
     decision = Decision(
         content="默认 true",
         user_ids=["alice"],
-        source=Source("conv", "m1", "Default to `true` everywhere."),
+        sources=[Source("conv", "m1", "Default to `true` everywhere.")],
     )
     inputs = update_inputs([draft], [decision], "bail")
     assert inputs["new"][0]["quote"] == "Default to `false` in CI."
@@ -496,11 +499,11 @@ def test_decision_update_shows_recent_history_only_for_matching():
     decision = Decision(
         content="金额放 meta 字段",
         user_ids=["alice"],
-        source=Source("conv", "m3", "Put amounts in meta."),
+        sources=[Source("conv", "m3", "Put amounts in meta.")],
         user_labels={"alice": "林工", "bob": "周工"},
     )
     decision.history = [
-        HistoryItem(i, f"旧结论 {i}", "t", ["bob"], Source("conv", f"m{i}", f"old {i}"))
+        HistoryItem(i, f"旧结论 {i}", "t", ["bob"], [Source("conv", f"m{i}", f"old {i}")])
         for i in (1, 2, 3)
     ]
     (row,) = update_inputs([draft], [decision], "journal")["decisions"]
@@ -676,7 +679,7 @@ def test_a_disagreement_from_another_member_is_kept_as_a_conflict():
     assert decision["user_ids"] == ["alice"]
     (conflict,) = decision["conflicts"]
     assert (conflict["content"], conflict["user_ids"]) == ("Export hourly.", ["bob"])
-    assert conflict["source"]["message_id"] == "bob-3"
+    assert conflict["sources"][0]["message_id"] == "bob-3"
     assert not topic["timeline"]
 
 
@@ -690,7 +693,6 @@ def test_joining_a_conflict_preserves_the_current_conclusions_sources():
     (conflict,) = after["conflicts"]
     assert conflict["user_ids"] == ["bob", "carol"]
     assert after["sources"] == before["sources"]
-    assert after["source"] == before["source"]
 
 
 def test_one_member_keeps_one_conflict_item_when_they_restate_it():
@@ -716,4 +718,4 @@ def test_resolving_a_disagreement_moves_the_other_options_to_history():
     assert decision["time"] == "2026-11-19T07:00:00+00:00"
     assert decision["conflicts"] == []
     assert [h["content"] for h in decision["history"]] == ["Export daily."]
-    assert decision["history"][0]["source"]["message_id"] == "alice-1"
+    assert decision["history"][0]["sources"][0]["message_id"] == "alice-1"
