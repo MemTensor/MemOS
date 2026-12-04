@@ -32,9 +32,9 @@ class RelationalProjectView:
                    SELECT episode_id, stage FROM add_jobs
                    WHERE space_id = %s AND outcome = 'pending' FOR UPDATE
                )
-               UPDATE add_jobs j SET stage = 'done', outcome = 'failed', close_due_time = NULL,
+               UPDATE add_jobs j SET stage = 5, outcome = 'failed', close_due_time = NULL,
                       next_retry_time = NULL, update_time = %s, error = %s,
-                      organize_result = CASE WHEN pending.stage = 'episode_open'
+                      organize_result = CASE WHEN pending.stage = 0
                           THEN COALESCE(j.organize_result, '{}'::jsonb) || jsonb_build_object(
                               'close', jsonb_build_object('reason', 'space_cleared',
                                                           'at', %s::text))
@@ -44,7 +44,7 @@ class RelationalProjectView:
             (space_id, now, json_value(error), now.isoformat()),
         )
         for row in cursor.fetchall():
-            if row["previous_stage"] == "episode_open":
+            if row["previous_stage"] == 0:
                 record_event(
                     cursor,
                     None,

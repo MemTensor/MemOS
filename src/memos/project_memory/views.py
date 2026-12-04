@@ -5,6 +5,7 @@ import os
 from datetime import datetime, time, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
 
+from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.item import TimeRange, TopicFilter
 
 
@@ -70,15 +71,21 @@ def time_key(row: dict) -> tuple:
         return 0, value
 
 
-def decision_source(source: dict) -> dict:
-    return {field: source.get(field) for field in ("conversation_id", "message_id", "quote")}
+def quote_sources(record: dict, field: str = "sources") -> list[dict]:
+    return [
+        {
+            **{key: source.get(key) for key in ("conversation_id", "message_id", "quote")},
+            "user_ids": source_user_ids(source),
+        }
+        for source in source_records(record, field)
+    ]
 
 
 def topic_sources(sources: list[dict]) -> list[dict]:
     return [
         {
             "conversation_id": source.get("conversation_id"),
-            "user_id": source["user_id"],
+            "user_ids": source_user_ids(source),
             "agent_id": source.get("agent_id"),
         }
         for source in sources
@@ -89,7 +96,6 @@ def experience_sources(sources: list[dict]) -> list[dict]:
     fields = (
         "message_id",
         "conversation_id",
-        "role_id",
         "chat_time",
         "content",
         "segment_id",
@@ -100,15 +106,21 @@ def experience_sources(sources: list[dict]) -> list[dict]:
         "role",
         "injected",
     )
-    return [{field: source[field] for field in fields if field in source} for source in sources]
+    return [
+        {
+            **{field: source[field] for field in fields if field in source},
+            "user_ids": source_user_ids(source),
+        }
+        for source in sources
+    ]
 
 
 def entry_view(kind: str, payload: dict, full: bool) -> dict:
     common = ("id", "content", "time", "user_ids")
     data = {k: payload[k] for k in common if k in payload}
+    if full and kind in ("decision", "timeline"):
+        data["sources"] = quote_sources(payload)
     if kind == "decision":
-        if full:
-            data["source"] = decision_source(payload.get("source") or {})
         for key in ("history", "conflicts"):
             versions = payload.get(key, [])
             if versions:
@@ -116,13 +128,11 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                 for version in sorted(versions, key=time_key):
                     item = {k: version[k] for k in ("content", "time", "user_ids")}
                     if full:
-                        item["source"] = decision_source(version.get("source") or {})
+                        item["sources"] = quote_sources(version)
                     if key == "history":
                         item["reason"] = version.get("reason") or None
                         if full:
-                            item["change_source"] = decision_source(
-                                version.get("change_source") or {}
-                            )
+                            item["change_sources"] = quote_sources(version, "change_sources")
                     rendered.append(item)
                 data[key] = rendered
     elif kind == "experience":

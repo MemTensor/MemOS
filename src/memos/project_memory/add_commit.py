@@ -306,7 +306,7 @@ def _finalize_episode(
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
             receipt["outcome"] = "skipped"
     cursor.execute(
-        f"""UPDATE add_jobs SET stage = 'done', outcome = %s, topic_ids = %s,
+        f"""UPDATE add_jobs SET stage = 5, outcome = %s, topic_ids = %s,
                   next_retry_time = NULL, update_time = %s,
                   organize_result = {KEEP_PERSISTENT} || %s::jsonb
             WHERE episode_id = %s""",

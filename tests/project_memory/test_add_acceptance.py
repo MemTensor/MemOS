@@ -44,12 +44,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     accept = AddAcceptance(add_store, clock=lambda: clock[0])
     first = _request("task-a", "message-a", spaces=["space-a", "space-b"])
     assert accept.accept(first).closed_episode_ids == []
-    assert (
-        task_status(add_store, project_db, "task-a")["memory_views"]["project"][
-            "open_episode_messages"
-        ]
-        == 1
-    )
+    assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
     assert task_status(add_store, project_db, "unknown-task") is None
 
     assert (
@@ -71,9 +66,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
 
     accept.accept(_request("task-b", "message-b"))
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute(
-            "SELECT episode_id FROM add_jobs WHERE space_id = 'space-a' AND stage = 'episode_open'"
-        )
+        cursor.execute("SELECT episode_id FROM add_jobs WHERE space_id = 'space-a' AND stage = 0")
         episode_id = cursor.fetchone()["episode_id"]
     reopened = add_store.load_episode(episode_id)
     assert reopened["owner_task_id"] == "task-b"
@@ -303,7 +296,9 @@ def test_closes_on_budgets_not_on_phrases(add_store):
     assert episode["close_reason"] == "domain_change"
     assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2"]
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT domains FROM add_jobs WHERE stage = 'episode_open'")
+        cursor.execute(
+            "SELECT ARRAY(SELECT domain FROM domains WHERE id = ANY(j.domain_ids) ORDER BY domain) AS domains FROM add_jobs j WHERE stage = 0"
+        )
         assert cursor.fetchone()["domains"] == ["operations"]
 
 
@@ -320,7 +315,7 @@ def test_interleaved_messages_of_another_space_split_the_range(add_store):
         cursor.execute(
             """SELECT e.message_seq_start, e.message_seq_end, e.previous_episode_id
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-               WHERE j.space_id = 'space-a' AND j.stage = 'episode_open'"""
+               WHERE j.space_id = 'space-a' AND j.stage = 0"""
         )
         assert cursor.fetchone() == {
             "message_seq_start": 3,
