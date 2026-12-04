@@ -742,47 +742,6 @@
         }
       }
     },
-    "/product/get_message": {
-      "post": {
-        "tags": [
-          "Server API"
-        ],
-        "summary": "Read project conversation messages",
-        "operationId": "get_project_messages_product_get_message_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProjectMessagesRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GetMemoryResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/product/get_memory_by_ids": {
       "post": {
         "tags": [
@@ -1710,7 +1669,7 @@
               }
             ],
             "title": "Info",
-            "description": "Additional metadata for the add request. All keys can be used as filters in search. Example: {'agent_id': 'xxxxxx', 'app_id': 'xxxx', 'source_type': 'web', 'source_url': 'https://www.baidu.com', 'source_content': '\u897f\u6e56\u662f\u676d\u5dde\u6700\u8457\u540d\u7684\u666f\u70b9'}."
+            "description": "Additional metadata for the add request. All keys can be used as filters in search. Example: {'agent_id': 'xxxxxx', 'app_id': 'xxxx', 'source_type': 'web', 'source_url': 'https://www.baidu.com', 'source_content': '西湖是杭州最著名的景点'}."
           },
           "messages": {
             "anyOf": [
@@ -4113,7 +4072,7 @@
           "project_id": {
             "type": "string",
             "title": "Project Id",
-            "description": "\u6240\u5c5e\u9879\u76ee\uff1b\u4e91\u7aef\u7531\u7f51\u5173\u9274\u6743\u540e\u586b\u5165"
+            "description": "所属项目；云端由网关鉴权后填入"
           },
           "space_name": {
             "type": "string",
@@ -4176,7 +4135,7 @@
             },
             "type": "array",
             "title": "Domain Ids",
-            "description": "\u5f85\u5220\u9664\u7684\u9886\u57df ID\uff1b\u5df2\u4e0d\u5b58\u5728\u7684\u5ffd\u7565"
+            "description": "待删除的领域 ID；已不存在的忽略"
           }
         },
         "type": "object",
@@ -4430,7 +4389,7 @@
           "domain_id": {
             "type": "string",
             "title": "Domain Id",
-            "description": "\u9886\u57df ID\uff08create_domains / list_domains \u8fd4\u56de\uff09"
+            "description": "领域 ID（create_domains / list_domains 返回）"
           },
           "new_name": {
             "anyOf": [
@@ -4442,7 +4401,7 @@
               }
             ],
             "title": "New Name",
-            "description": "\u6539\u6210\u7684\u540d\u79f0\uff1b\u4e0d\u6539\u540d\u4e0d\u4f20"
+            "description": "改成的名称；不改名不传"
           },
           "description": {
             "anyOf": [
@@ -4646,7 +4605,7 @@
               }
             ],
             "title": "Page Size",
-            "description": "Number of items per page. If None, exports all data without pagination."
+            "description": "Number of items per page. Also accepts size. If None, exports all data without pagination."
           }
         },
         "type": "object",
@@ -4789,7 +4748,7 @@
               }
             ],
             "title": "Page Size",
-            "description": "Number of items per page. If None, exports all data without pagination."
+            "description": "Number of items per page. Also accepts size. If None, exports all data without pagination."
           }
         },
         "type": "object",
@@ -5141,31 +5100,18 @@
       },
       "ProjectEntryListRequest": {
         "properties": {
-          "topic_id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Topic Id"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "decision",
-              "experience",
-              "timeline"
-            ],
-            "title": "Type"
-          },
           "page": {
             "type": "integer",
             "minimum": 1.0,
             "title": "Page",
             "default": 1
           },
-          "size": {
+          "page_size": {
             "type": "integer",
             "maximum": 50.0,
             "minimum": 1.0,
-            "title": "Size",
+            "title": "Page Size",
+            "description": "Number of items per page. Also accepts size. When both are provided, page_size takes precedence.",
             "default": 10
           },
           "filter": {
@@ -5180,6 +5126,20 @@
             ],
             "title": "Filter",
             "description": "Filter by created_at or updated_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
+          },
+          "topic_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Topic Id"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "decision",
+              "experience",
+              "timeline"
+            ],
+            "title": "Type"
           }
         },
         "additionalProperties": false,
@@ -5324,6 +5284,13 @@
       },
       "ProjectHistoryStatement": {
         "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
           "content": {
             "type": "string",
             "title": "Content"
@@ -5338,6 +5305,13 @@
             },
             "type": "array",
             "title": "User Ids"
+          },
+          "change_sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Change Sources"
           },
           "reason": {
             "anyOf": [
@@ -5362,21 +5336,18 @@
       },
       "ProjectListRequest": {
         "properties": {
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
           "page": {
             "type": "integer",
             "minimum": 1.0,
             "title": "Page",
             "default": 1
           },
-          "size": {
+          "page_size": {
             "type": "integer",
             "maximum": 50.0,
             "minimum": 1.0,
-            "title": "Size",
+            "title": "Page Size",
+            "description": "Number of items per page. Also accepts size. When both are provided, page_size takes precedence.",
             "default": 10
           },
           "filter": {
@@ -5391,6 +5362,10 @@
             ],
             "title": "Filter",
             "description": "Filter by created_at or updated_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
+          },
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
           }
         },
         "additionalProperties": false,
@@ -5456,6 +5431,19 @@
         ],
         "title": "ProjectMem"
       },
+      "ProjectMemoryViews": {
+        "properties": {
+          "project": {
+            "$ref": "#/components/schemas/ProjectTaskView"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "title": "ProjectMemoryViews"
+      },
       "ProjectMessageHit": {
         "properties": {
           "content": {
@@ -5489,55 +5477,6 @@
           "message_id"
         ],
         "title": "ProjectMessageHit"
-      },
-      "ProjectMessagesRequest": {
-        "properties": {
-          "conversation_id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Conversation Id"
-          },
-          "space_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Space Id"
-          },
-          "message_limit_number": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Message Limit Number"
-          },
-          "user_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "User Id"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "conversation_id"
-        ],
-        "title": "ProjectMessagesRequest"
       },
       "ProjectSearchData": {
         "properties": {
@@ -5616,6 +5555,14 @@
       },
       "ProjectSearchSource": {
         "properties": {
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids",
+            "description": "Member IDs for this evidence record"
+          },
           "episode_id": {
             "type": "string",
             "title": "Episode Id"
@@ -5644,6 +5591,13 @@
       },
       "ProjectStatement": {
         "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
           "content": {
             "type": "string",
             "title": "Content"
@@ -5667,6 +5621,47 @@
           "user_ids"
         ],
         "title": "ProjectStatement"
+      },
+      "ProjectTaskStatus": {
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "in_progress",
+              "completed",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "memory_views": {
+            "$ref": "#/components/schemas/ProjectMemoryViews"
+          }
+        },
+        "type": "object",
+        "required": [
+          "task_id",
+          "status",
+          "memory_views"
+        ],
+        "title": "ProjectTaskStatus"
+      },
+      "ProjectTaskView": {
+        "properties": {
+          "memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Memory Ids"
+          }
+        },
+        "type": "object",
+        "title": "ProjectTaskView",
+        "description": "任务在这个项目里留下的记忆视图（memory_views.project）。"
       },
       "ProjectTopicHit": {
         "properties": {
@@ -5978,7 +5973,14 @@
             "anyOf": [
               {
                 "items": {
-                  "$ref": "#/components/schemas/StatusResponseItem"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ProjectTaskStatus"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StatusResponseItem"
+                    }
+                  ]
                 },
                 "type": "array"
               },

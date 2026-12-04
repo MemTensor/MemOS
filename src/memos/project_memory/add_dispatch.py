@@ -35,6 +35,7 @@ from .add_store import (
     EPISODE_FROM,
     KEEP_PERSISTENT,
     PERSISTENT_KEYS,
+    STAGE_NUMBER,
     episode_view,
     json_value,
     record_event,
@@ -96,7 +97,7 @@ class EpisodeDispatch:
         with self.store.transaction(readonly=True) as cursor:
             cursor.execute(
                 f"""SELECT {EPISODE_COLUMNS} FROM {EPISODE_FROM}
-                    WHERE j.outcome = 'pending' AND j.stage <> 'episode_open'
+                    WHERE j.outcome = 'pending' AND j.stage <> 0
                       AND COALESCE(j.next_retry_time, '-infinity') <= %s
                       AND COALESCE((j.organize_result->'work'->>'until')::timestamptz,
                                    '-infinity') <= %s
@@ -145,6 +146,7 @@ class EpisodeDispatch:
                 attempt += 1  # A new processing round; later writes are fenced by it.
             if message.label == PROJECT_ADD_MERGE_RESULT_TASK_LABEL:
                 stage = "committing"
+            data["redis_stage"] = stage
             data.pop("dispatched_at", None)
             token = uuid4().hex
             data["work"] = {
@@ -157,7 +159,14 @@ class EpisodeDispatch:
                         organize_result = {KEEP_PERSISTENT} || %s::jsonb,
                         next_retry_time = NULL, update_time = %s
                     WHERE episode_id = %s""",
-                (stage, attempt, list(PERSISTENT_KEYS), json_value(data), now, episode_id),
+                (
+                    STAGE_NUMBER[stage],
+                    attempt,
+                    list(PERSISTENT_KEYS),
+                    json_value(data),
+                    now,
+                    episode_id,
+                ),
             )
             record_event(
                 cursor,
@@ -199,11 +208,15 @@ class EpisodeDispatch:
             if key not in ("work", "dispatched_at") and key not in PERSISTENT_KEYS
         }
         merged = {**transient, **(persist or {})}
+        merged["redis_stage"] = fields.get("stage", lease.stage)
         fields["update_time"] = now
         assignments = [sql.SQL("{} = %s").format(sql.Identifier(name)) for name in fields]
         assignments.append(sql.SQL("organize_result = " + KEEP_PERSISTENT + " || %s::jsonb"))
+        stored = dict(fields)
+        if "stage" in stored:
+            stored["stage"] = STAGE_NUMBER[stored["stage"]]
         values = [
-            json_value(value) if name in _JSON_FIELDS else value for name, value in fields.items()
+            json_value(value) if name in _JSON_FIELDS else value for name, value in stored.items()
         ]
         values += [list(PERSISTENT_KEYS), json_value(merged)]
         with self.store.transaction() as cursor:
@@ -213,7 +226,7 @@ class EpisodeDispatch:
                        AND stage = %s AND attempt = %s AND outcome = 'pending'
                        AND organize_result->'work'->>'token' = %s"""
                 ).format(sql.SQL(", ").join(assignments)),
-                (*values, lease.episode_id, lease.stage, lease.attempt, lease.token),
+                (*values, lease.episode_id, STAGE_NUMBER[lease.stage], lease.attempt, lease.token),
             )
             applied = cursor.rowcount == 1
             if applied and episode:
@@ -278,7 +291,12 @@ class EpisodeDispatch:
                           || jsonb_build_object('dispatched_at', %s::text)
                    WHERE episode_id = %s AND stage = %s AND attempt = %s
                      AND outcome = 'pending' AND organize_result->'work' IS NULL""",
-                (now.isoformat(), episode["id"], episode["stage"], episode["attempt"]),
+                (
+                    now.isoformat(),
+                    episode["id"],
+                    STAGE_NUMBER[episode["stage"]],
+                    episode["attempt"],
+                ),
             )
 
     def settle_boundary(
@@ -301,7 +319,7 @@ class EpisodeDispatch:
                    WHERE episode_id = %s AND stage = %s AND attempt = %s
                      AND outcome = 'pending' AND organize_result->'work'->>'token' = %s
                    FOR UPDATE""",
-                (lease.episode_id, lease.stage, lease.attempt, lease.token),
+                (lease.episode_id, STAGE_NUMBER[lease.stage], lease.attempt, lease.token),
             )
             row = cursor.fetchone()
             if row is None:
@@ -383,11 +401,11 @@ class EpisodeDispatch:
                 }
                 cursor.execute(
                     """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key,
-                           user_id, task_ids, domains, stage, accept_time, organize_result,
+                           user_id, task_ids, domain_ids, stage, accept_time, organize_result,
                            update_time)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, 'extracting', %s, %s, %s)""",
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s)""",
                     (sibling, episode["project_id"], episode["space_id"],
-                     episode["conversation_key"], user, tasks, episode["domains"],
+                     episode["conversation_key"], user, tasks, episode["domain_ids"],
                      episode["accept_time"], json_value(sibling_result), now),
                 )  # fmt: skip
                 moved = sorted({turn_ids[s] for s in range(start, end + 1) if s in turn_ids})

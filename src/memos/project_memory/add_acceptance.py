@@ -29,7 +29,7 @@ from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 
 from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
-from .add_store import json_value, record_event
+from .add_store import JOB_DOMAIN_NAMES, json_value, record_event
 
 
 if TYPE_CHECKING:
@@ -205,7 +205,9 @@ class AddAcceptance:
         cursor.execute(
             """SELECT s.id, s.project_id, s.resource_bindings,
                       ARRAY(SELECT domain FROM domains d WHERE d.space_id = s.id ORDER BY domain)
-                      AS domains
+                      AS domains,
+                      ARRAY(SELECT d.id FROM domains d WHERE d.space_id = s.id ORDER BY d.domain)
+                      AS domain_ids
                FROM spaces s WHERE s.id = ANY(%s::text[])
                ORDER BY s.id FOR SHARE OF s""",
             (spaces,),
@@ -222,7 +224,9 @@ class AddAcceptance:
                 raise AddRequestError(
                     "DOMAIN_NOT_REGISTERED", "Space does not contain every requested domain", 400
                 )
+            domain_ids = dict(zip(scope["domains"], scope["domain_ids"], strict=True))
             scope["domains"] = sorted(domains) if domains else scope["domains"]
+            scope["domain_ids"] = [domain_ids[name] for name in scope["domains"]]
         return scopes
 
     @staticmethod
@@ -289,7 +293,7 @@ class AddAcceptance:
         if not starts:
             return {}
         cursor.execute(
-            """SELECT e.space_id, e.message_seq_start, e.message_seq_end, j.domains, j.task_ids,
+            f"""SELECT e.space_id, e.message_seq_start, e.message_seq_end, {JOB_DOMAIN_NAMES} AS domains, j.task_ids,
                       j.organize_result->'task_ranges' AS task_ranges,
                       j.organize_result->'task_owners' AS task_owners
                FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
@@ -426,11 +430,11 @@ class AddAcceptance:
         self, cursor: Any, ctx: _Request, space: dict[str, Any], turns: list[_Turn]
     ) -> list[str]:
         cursor.execute(
-            """SELECT j.episode_id AS id, j.domains, j.accept_time, j.close_due_time,
+            f"""SELECT j.episode_id AS id, {JOB_DOMAIN_NAMES} AS domains, j.accept_time, j.close_due_time,
                       e.message_seq_start, e.message_seq_end
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
                WHERE j.project_id = %s AND j.space_id = %s AND j.conversation_key = %s
-                 AND j.stage = 'episode_open' FOR UPDATE OF j""",
+                 AND j.stage = 0 FOR UPDATE OF j""",
             (ctx.project_id, space["id"], ctx.conversation_key),
         )
         episode = cursor.fetchone()
@@ -513,7 +517,7 @@ class AddAcceptance:
                     SELECT e.id FROM episodes e
                       JOIN add_jobs j ON j.episode_id = e.id
                     WHERE e.space_id = %s AND e.conversation_key = %s
-                      AND j.stage <> 'episode_open'
+                      AND j.stage <> 0
                       AND e.message_seq_end < %s AND %s
                     ORDER BY e.message_seq_end DESC LIMIT 1
                ), %s, %s, %s)""",
@@ -541,9 +545,9 @@ class AddAcceptance:
         close_due = self._close_due(ctx, ctx.now)
         cursor.execute(
             """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
-                                     task_ids, domains, stage, accept_time, close_due_time,
+                                     task_ids, domain_ids, stage, accept_time, close_due_time,
                                      organize_result, update_time)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'episode_open', %s, %s, %s, %s)""",
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s)""",
             (
                 episode_id,
                 ctx.project_id,
@@ -551,7 +555,7 @@ class AddAcceptance:
                 ctx.conversation_key,
                 ctx.user_id,
                 [ctx.task_id],
-                space["domains"],
+                space["domain_ids"],
                 ctx.now,
                 close_due,
                 json_value(organize),
@@ -630,12 +634,12 @@ class AddAcceptance:
     @staticmethod
     def _close(cursor: Any, episode_id: str, reason: str, now: datetime) -> str:
         cursor.execute(
-            """UPDATE add_jobs SET stage = 'extracting', close_due_time = NULL,
+            """UPDATE add_jobs SET stage = 1, close_due_time = NULL,
                       organize_result = COALESCE(organize_result, '{}'::jsonb)
                           || jsonb_build_object('close',
                                  jsonb_build_object('reason', %s::text, 'at', %s::text)),
                       update_time = %s
-               WHERE episode_id = %s AND stage = 'episode_open'""",
+               WHERE episode_id = %s AND stage = 0""",
             (reason, now.isoformat(), now, episode_id),
         )
         if cursor.rowcount == 1:
@@ -655,7 +659,7 @@ class AddAcceptance:
             now = self._now(cursor)
             cursor.execute(
                 """SELECT episode_id AS id, accept_time, close_due_time FROM add_jobs
-                   WHERE stage = 'episode_open' AND close_due_time <= %s
+                   WHERE stage = 0 AND close_due_time <= %s
                    ORDER BY close_due_time, episode_id LIMIT %s FOR UPDATE SKIP LOCKED""",
                 (now, limit),
             )
@@ -672,7 +676,7 @@ class AddAcceptance:
             now = self._now(cursor)
             cursor.execute(
                 """SELECT episode_id FROM add_jobs
-                   WHERE space_id = %s AND stage = 'episode_open'
+                   WHERE space_id = %s AND stage = 0
                      AND (%s::text IS NULL OR conversation_key = %s)
                    ORDER BY accept_time, episode_id FOR UPDATE SKIP LOCKED""",
                 (space_id, conversation_id, conversation_id),

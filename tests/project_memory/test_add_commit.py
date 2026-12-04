@@ -61,8 +61,8 @@ def episode(store, eid, draft, *, start=1):
         )
         cursor.execute(
             """INSERT INTO add_jobs(episode_id, project_id, space_id, conversation_key, user_id,
-                          task_ids, domains, stage, attempt, accept_time, drafts, organize_result)
-               VALUES (%s,'project','space',%s,'user','{task}','{project}','committing',1,
+                          task_ids, domain_ids, stage, attempt, accept_time, drafts, organize_result)
+               VALUES (%s,'project','space',%s,'user','{task}','{domain}',4,1,
                        now(),%s,%s)""",
             (
                 eid,
@@ -197,8 +197,7 @@ def test_commit_accepts_extracted_quote_with_source_whitespace(store):
     (draft,) = extract_episode(writer, current, current["messages"])["drafts"]
     with store.transaction() as cursor:
         cursor.execute(
-            "UPDATE add_jobs SET stage = 'committing', attempt = 1, drafts = %s "
-            "WHERE episode_id = %s",
+            "UPDATE add_jobs SET stage = 4, attempt = 1, drafts = %s WHERE episode_id = %s",
             (json_value([draft]), episode_id),
         )
     edit = changeset(
@@ -420,8 +419,7 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
                 evidence["ref"] = ref
     with store.transaction() as cursor:
         cursor.execute(
-            "UPDATE add_jobs SET stage = 'committing', attempt = 1, drafts = %s "
-            "WHERE episode_id = %s",
+            "UPDATE add_jobs SET stage = 4, attempt = 1, drafts = %s WHERE episode_id = %s",
             (json_value([draft]), current_id),
         )
     prepared = changeset(

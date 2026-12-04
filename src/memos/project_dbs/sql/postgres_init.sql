@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近修改时间
     version             BIGINT NOT NULL DEFAULT 1,              -- 条目版本，每次修改加 1
     search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- content 的全文索引，数据库自动维护
-        to_tsvector('project_memory.zh', content)
+        to_tsvector('project_memory.zh', replace(content, '｜', ' '))
     ) STORED,
 
     FOREIGN KEY (space_id, topic_id)
