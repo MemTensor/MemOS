@@ -459,3 +459,69 @@ def test_add_jobs_copies_of_the_tenant_and_previous_episode_are_dropped(pg_conn,
         assert cur.fetchone() == (None,)
         cur.execute(f"SELECT episode_id, stage FROM {s}.add_jobs ORDER BY episode_id")
         assert cur.fetchall() == [("e1", 5), ("e2", 3)]
+
+
+def test_add_jobs_outcome_is_derived_from_stage(pg_conn, scratch_schema):
+    """An install that stored add_jobs.outcome loses the column: a failed job becomes stage 6,
+    keeping the stage it failed at in error.stage, and the claim indexes lose the outcome."""
+    import psycopg2
+
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    s = scratch_schema("pm_job_stage_test")
+    ddl = render_ddl(DIM, "simple", schema=s)
+    with pg_conn.cursor() as cur:
+        cur.execute(ddl)
+        cur.execute(
+            f"""ALTER TABLE {s}.add_jobs ADD COLUMN outcome TEXT NOT NULL DEFAULT 'pending';
+                DROP INDEX {s}.idx_add_jobs_ready;
+                DROP INDEX {s}.idx_add_jobs_staged;
+                CREATE INDEX idx_add_jobs_stalled ON {s}.add_jobs (update_time)
+                    WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
+                CREATE INDEX idx_add_jobs_staged ON {s}.add_jobs (space_id, update_time)
+                    WHERE outcome = 'staged';
+                CREATE INDEX idx_add_jobs_ready ON {s}.add_jobs (stage, accept_time, episode_id)
+                    WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
+                INSERT INTO {s}.spaces (id, project_id, space_name) VALUES ('sp', 'p', 'n');
+                INSERT INTO {s}.episodes (id, space_id, conversation_key, message_seq_start,
+                        message_seq_end, first_chat_time, last_chat_time)
+                VALUES ('e1', 'sp', 'c', 1, 1, now(), now()),
+                       ('e2', 'sp', 'c', 2, 2, now(), now()),
+                       ('e3', 'sp', 'c', 3, 3, now(), now());
+                INSERT INTO {s}.add_jobs (episode_id, space_id, conversation_key, user_id,
+                        task_ids, stage, outcome, error, accept_time)
+                VALUES ('e1', 'sp', 'c', 'u', '{{t}}', 2, 'pending', NULL, now()),
+                       ('e2', 'sp', 'c', 'u', '{{t}}', 3, 'failed',
+                        '{{"type": "ModelError"}}', now()),
+                       ('e3', 'sp', 'c', 'u', '{{t}}', 2, 'failed', NULL, now())"""
+        )
+        assert install_schema(cur, ddl, schema=s) == "upgraded"
+        assert install_schema(cur, ddl, schema=s) == "current"
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = %s AND table_name = 'add_jobs' AND column_name = 'outcome'",
+            (s,),
+        )
+        assert cur.fetchall() == []
+        cur.execute(f"SELECT episode_id, stage, error FROM {s}.add_jobs ORDER BY episode_id")
+        assert cur.fetchall() == [
+            ("e1", 2, None),
+            ("e2", 6, {"type": "ModelError", "stage": 3}),  # the failed error keeps its keys
+            ("e3", 6, {"stage": 2}),
+        ]
+        with pytest.raises(psycopg2.Error) as info:  # autocommit: nothing to roll back
+            cur.execute(f"UPDATE {s}.add_jobs SET stage = 7 WHERE episode_id = 'e1'")
+        assert type(info.value).__name__ == "CheckViolation"
+        cur.execute("SELECT to_regclass(%s)", (f"{s}.idx_add_jobs_stalled",))
+        assert cur.fetchone() == (None,)
+        cur.execute(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = %s "
+            "AND indexname IN ('idx_add_jobs_ready', 'idx_add_jobs_staged')",
+            (s,),
+        )
+        definitions = dict(cur.fetchall())
+        assert "outcome" not in definitions["idx_add_jobs_ready"]
+        assert "stage >= 1" in definitions["idx_add_jobs_ready"]  # both of the literals
+        assert "outcome" not in definitions["idx_add_jobs_staged"]
+        assert "stage = 5" in definitions["idx_add_jobs_staged"]
+        assert "drafts" in definitions["idx_add_jobs_staged"]

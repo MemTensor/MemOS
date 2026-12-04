@@ -48,9 +48,10 @@ def add_store(store):
 
 
 def commit(store, episode_id, changeset, *, key=None):
-    """S4's write: commit_changeset in a transaction of its own (the queue's lease is not
-    modelled here)."""
+    """S4's write: the queue's advance to DONE, then commit_changeset in its transaction (the
+    lease itself is not modelled here)."""
     with store.transaction() as cursor:
+        cursor.execute("UPDATE add_jobs SET stage = 5 WHERE episode_id = %s", (episode_id,))
         return commit_changeset(cursor, episode_id, changeset, key=key or f"{episode_id}:1")
 
 
@@ -150,7 +151,7 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
     committed = store.load_episode("one")
     assert committed["commit_key"] == "one:1" and committed["topic_id"] == topic["id"]
     # The receipt only: the stage is the queue's advance_job.
-    assert committed["outcome"] == "committed" and committed["stage"] == 4
+    assert committed["outcome"] == "committed" and committed["stage"] == 5
     assert topic["version"] == 1
     assert topic["first_chat_time"].isoformat() == "2026-11-19T03:00:00+00:00"
     with store.transaction(readonly=True) as cursor:
