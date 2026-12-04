@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from memos.project_dbs.item import AddJob, AddOutcome, AddStage, JsonPart
+from memos.project_dbs.item import AddJob, AddStage, JsonPart
 from memos.project_memory.add_attachments import ensure_attachments
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import extract_episode, jsonable
@@ -28,7 +28,7 @@ class ExtractStep(AddStep):
     """Extract the Drafts and the trajectory summary of the Episode.
 
     work: the Drafts go to job.drafts and the extraction notes to organize_result; the target
-    is ORGANIZE_TOPICS (stage 3), or DONE with outcome skipped when nothing was drafted.
+    is ORGANIZE_TOPICS (stage 3), or DONE when nothing was drafted (no drafts: skipped).
     write: update_episode with the summary and its vector.
     """
 
@@ -70,9 +70,7 @@ class ExtractStep(AddStep):
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))
         job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
-        target = AddStage.ORGANIZE_TOPICS
-        if not job.drafts:
-            target, job.outcome = AddStage.DONE, AddOutcome.SKIPPED
+        target = AddStage.ORGANIZE_TOPICS if job.drafts else AddStage.DONE
         return AddResult(target=target, data={"summary": summary, "embedding": vector})
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
