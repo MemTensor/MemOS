@@ -31,11 +31,11 @@ from memos.project_dbs.item import (
     EpisodeHit,
     EvidenceMessage,
     EvidenceTurn,
-    Message,
     MessageChunk,
     MessageHit,
     Page,
     SearchHit,
+    SourceMessage,
     Space,
     Topic,
     TopicChangeResult,
@@ -453,7 +453,7 @@ class BaseProjectDB(ABC):
         """
 
     @abstractmethod
-    def list_episode_messages(self, episode_id: str) -> list[Message]:
+    def list_episode_messages(self, episode_id: str) -> list[SourceMessage]:
         """List every message in the range of an Episode, by message_seq."""
 
     @abstractmethod
