@@ -3,6 +3,7 @@ import uuid
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     Field,
     ValidationInfo,
@@ -15,6 +16,7 @@ from pydantic.json_schema import SkipJsonSchema
 # Import message types from core types module
 from memos.api.project_fields import ProjectAddFields, ProjectSearchFields
 from memos.log import get_logger
+from memos.project_memory.types import ProjectTaskStatus
 from memos.types import MessageList, MessagesType, PermissionDict, SearchMode
 
 
@@ -998,39 +1000,38 @@ ProjectTimeFilter = Annotated[
 ]
 
 
-class ProjectListRequest(BaseRequest):
+class ProjectPageRequest(BaseRequest):
     model_config = {"extra": "forbid"}
 
-    space_id: str
     # Recognize conflicting scopes for the existing INVALID_PARAM response.
     mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
     page: int = Field(1, ge=1)
-    size: int = Field(10, ge=1, le=50)
+    page_size: int = Field(
+        10,
+        ge=1,
+        le=50,
+        validation_alias=AliasChoices("page_size", "size"),
+        description="Number of items per page. Also accepts size. When both are provided, page_size takes precedence.",
+    )
     filter: ProjectTimeFilter = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _prefer_page_size(cls, values: Any) -> Any:
+        if isinstance(values, dict) and "page_size" in values and "size" in values:
+            return {key: value for key, value in values.items() if key != "size"}
+        return values
 
-class ProjectEntryListRequest(BaseRequest):
-    model_config = {"extra": "forbid"}
 
+class ProjectListRequest(ProjectPageRequest):
+    space_id: str
+
+
+class ProjectEntryListRequest(ProjectPageRequest):
     topic_id: str = Field(min_length=1)
     type: Literal["decision", "experience", "timeline"]
-    mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
-    user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
-    agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
-    page: int = Field(1, ge=1)
-    size: int = Field(10, ge=1, le=50)
-    filter: ProjectTimeFilter = None
-
-
-class ProjectMessagesRequest(BaseRequest):
-    model_config = {"extra": "forbid"}
-
-    conversation_id: str = Field(min_length=1)
-    space_id: str | None = None
-    message_limit_number: int | None = Field(None, ge=1)
-    user_id: str | None = None
 
 
 class GetMemoryRequest(BaseRequest):
@@ -1050,7 +1051,9 @@ class GetMemoryRequest(BaseRequest):
         description="Page number (starts from 1). If None, exports all data without pagination.",
     )
     page_size: int | None = Field(
-        None, description="Number of items per page. If None, exports all data without pagination."
+        None,
+        validation_alias=AliasChoices("page_size", "size"),
+        description="Number of items per page. Also accepts size. If None, exports all data without pagination.",
     )
 
 
@@ -1158,6 +1161,9 @@ class GetCreateKnowledgebaseData(BaseModel):
 
 
 class ProjectSearchSource(BaseModel):
+    user_ids: list[str] = Field(
+        default_factory=list, description="Member IDs for this evidence record"
+    )
     episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     conversation_id: str | None
     message_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
@@ -1187,12 +1193,14 @@ class ProjectEntryHit(ProjectStructuredHit):
 
 
 class ProjectStatement(BaseModel):
+    sources: list[ProjectSearchSource] = Field(default_factory=list)
     content: str
     create_time: str
     user_ids: list[str]
 
 
 class ProjectHistoryStatement(ProjectStatement):
+    change_sources: list[ProjectSearchSource] = Field(default_factory=list)
     reason: str | None
 
 
@@ -1579,7 +1587,7 @@ class StatusResponseItem(BaseModel):
     )
 
 
-class StatusResponse(BaseResponse[list[StatusResponseItem]]):
+class StatusResponse(BaseResponse[list[ProjectTaskStatus | StatusResponseItem]]):
     """Response model for scheduler status operations."""
 
     message: str = "Memory get status successfully"

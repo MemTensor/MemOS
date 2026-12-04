@@ -195,12 +195,7 @@ def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]
     if isinstance(item, dict):
         core_views = item.get("memory_views", core_views)
     if isinstance(core_views, dict):
-        views = dict(core_views)
-        project_views = project_task.get("memory_views") or {}
-        for k in ("added", "updated", "deleted"):
-            views[k] = int(views.get(k) or 0) + int(project_views.get(k) or 0)
-        views["project"] = project_views.get("project")
-        out["memory_views"] = views
+        out["memory_views"] = {**core_views, "project": project_task["memory_views"]["project"]}
     return out
 
 

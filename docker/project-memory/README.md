@@ -30,13 +30,13 @@ python3 docker/project-memory/smoke.py \
   --base http://127.0.0.1:8000 --peer http://127.0.0.1:8001
 ```
 
-单实例冒烟可省略 `--peer`。脚本使用自带的合成轮次和请求内稳定的消息 ID，检查同一次 Add 写两个记忆集合、去重后的原文和开放消息计数、重复请求与冲突、归属校验、明确边界关段及同会话续写。每次运行创建独立的临时记忆集合，默认通过 API 删除，`--keep` 可保留供检查。`--scenario decision` 或 `--scenario experience` 可指定独立批次的样例类型。
+单实例冒烟可省略 `--peer`。脚本使用自带的合成轮次和请求内稳定的消息 ID，检查同一次 Add 写两个 Space、开放任务的状态、重复请求与冲突、未知任务查询、明确边界关段及同会话续写。每次运行创建独立的临时 Space，默认通过 API 删除，`--keep` 可保留供检查。`--scenario decision` 或 `--scenario experience` 可指定独立批次的样例类型。
 
 若要在少量样例中验证 Topic 正式提交，可在专用测试环境的 `.env` 设置 `PROJECT_MEMORY_FORMATION_COUNT=1` 并重新启动，随后冒烟时加 `--require-topic`。默认 Formation 在条件满足前允许返回暂存的成功回执。
 
 ## Add 耗时与 token 计量
 
-`/product/add` 异步返回只代表已受理。Episode 仍在积攒 Turn 时，任务状态也会是 `completed`，所以 Add 是否处理完要看 `GET /product/scheduler/status`（不带 `user_id`，带 `task_id` 和可选的 `project_id`）里 `status` 为 `completed` 且 `memory_views.project.open_episode_messages` 为 0。
+`/product/add` 异步返回只代表已受理。用 `task_id` 查询 `GET /product/scheduler/status`。Episode 仍在积攒 Turn 或整理中时，项目状态为 `in_progress`。任务完成后返回 `completed`，主题 ID 在 `memory_views.project.memory_ids` 中。
 
 耗时与用量不随状态返回，仅供开发与评测：由 `memos.project_memory.add_metrics.task_metrics` 从 `add_episode_events` 读出，字段如下。
 

@@ -52,12 +52,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     accept = AddAcceptance(add_store, clock=lambda: clock[0], db=project_db)
     first = _request("task-a", "message-a", spaces=["space-a", "space-b"])
     assert accept.accept(first).closed_episode_ids == []
-    assert (
-        task_status(add_store, project_db, "task-a")["memory_views"]["project"][
-            "open_episode_messages"
-        ]
-        == 1
-    )
+    assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
     assert task_status(add_store, project_db, "unknown-task") is None
 
     assert (

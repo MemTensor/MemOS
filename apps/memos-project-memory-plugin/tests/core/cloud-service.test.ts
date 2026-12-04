@@ -33,10 +33,11 @@ test('open episodes continue following the same task through completed, running 
     assert.equal(service.deliveries.historyPending(project.scopeId, [{ nativeSessionId: 'session', sourceId: 'user' }]), 0);
     progress = { status: 'running' }; await service.sync();
     assert.equal(service.store.row('SELECT processingStatus FROM batch_deliveries')!.processingStatus, 'running');
-    progress = { status: 'completed', memory_views: { project: { open_episode_messages: 0, memory_ids: ['topic'] } } };
+    progress = { status: 'completed', memory_views: { project: { memory_ids: ['topic'] } } };
     await service.sync();
     delivery = service.store.row('SELECT * FROM batch_deliveries')!;
     assert.equal(delivery.status, 'completed');
+    assert.equal(delivery.openEpisodeMessages, null);
     assert.deepEqual(JSON.parse(String(delivery.memoryIds)), ['topic']);
     await service.sync(); assert.equal(calls.filter(endpoint => endpoint === 'add/message').length, 1);
 });

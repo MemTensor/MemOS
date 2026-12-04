@@ -354,12 +354,12 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     (decision,) = topic_after["decisions"]
     assert decision["id"] == topic_before["decisions"][0]["id"]
     assert (decision["content"], decision["user_ids"]) == (original, ["owner"])
-    assert decision["source"]["message_id"] == "owner"
+    assert decision["sources"][0]["message_id"] == "owner"
     assert decision["history"] == []
     (dissent,) = decision["conflicts"]
     assert (dissent["content"], dissent["user_ids"]) == (conflict, ["member"])
-    assert dissent["source"]["message_id"] == "member"
-    assert dissent["source"]["quote"] == conflict
+    assert dissent["sources"][0]["message_id"] == "member"
+    assert dissent["sources"][0]["quote"] == conflict
     moved = store.load_episode(old["id"])
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]

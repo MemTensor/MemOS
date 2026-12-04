@@ -62,7 +62,7 @@ def _decision() -> Decision:
         content="A 方案",
         time="2026-10-29T10:00:00+08:00",
         user_ids=["user_b"],
-        source=Source("c", "m0", "A 方案"),
+        sources=[Source("c", "m0", "A 方案")],
         user_labels={"user_b": "用户B"},
     )
 
@@ -97,7 +97,7 @@ def test_another_users_different_conclusion_is_kept_as_a_conflict():
     after, _ = dec.apply(d, plan, other, "conv")
     assert (after.content, after.user_ids, after.history) == ("A 方案", ["user_b"], [])
     (conflict,) = after.conflicts
-    assert (conflict.content, conflict.user_ids, conflict.source.message_id) == (
+    assert (conflict.content, conflict.user_ids, conflict.sources[0].message_id) == (
         "B 方案", ["user_c"], "m2"
     )  # fmt: skip
     assert after.version == d.version + 1 and d.content == "A 方案", "输入不变"
@@ -126,6 +126,27 @@ def test_revising_to_the_same_text_is_a_join():
     same = _draft("A  方案")
     plan = dec.decide(same, {"decision_id": "d1", "action": "revise"}, {"d1": _decision()})
     assert (plan.action, plan.same_as) == ("join", "current") and plan.guarded
+
+
+def test_join_preserves_the_submitters_of_each_quote():
+    target = _decision()
+    target.sources[0].user_ids = ["first-submitter"]
+    draft = DecisionDraft(
+        "m-new",
+        "同意 A 方案",
+        target.content,
+        user_id="new-speaker",
+        submitter_ids=["submitter-1", "submitter-2"],
+        episode_id="new-episode",
+    )
+    updated, _ = dec.apply(target, dec.Plan(action=dec.OP_JOIN, same_as="current"), draft, "c")
+    assert [s.user_ids for s in updated.sources] == [
+        ["first-submitter"],
+        ["submitter-1", "submitter-2"],
+    ]
+    assert [s.message_id for s in updated.sources] == ["m0", "m-new"]
+    assert updated.sources[-1].episode_id == "new-episode"
+    assert "new-speaker" in updated.user_ids
 
 
 def test_complete_decision_update_requires_add_or_an_existing_decision():
@@ -167,7 +188,7 @@ def test_invariant_owner_not_empty():
 
 def test_sibling_rules_from_one_message_never_revise_each_other():
     d = _decision()
-    d.source = Source("conv", "m-sample", "留样 125 克，保存 48 小时。")
+    d.sources = [Source("conv", "m-sample", "留样 125 克，保存 48 小时。")]
     sibling = _draft("每道菜留样 125 克。", message="m-sample")
     row = {"decision_id": "d1", "action": "revise"}
     plan = dec.decide(sibling, row, {"d1": d})
