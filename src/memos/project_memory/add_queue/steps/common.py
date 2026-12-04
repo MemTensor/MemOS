@@ -52,10 +52,6 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _noop() -> None:
-    return None
-
-
 @dataclass(frozen=True)
 class StepContext:
     """Collaborators and limits shared by the steps of one process."""
@@ -68,7 +64,6 @@ class StepContext:
     formation_count: int = 10
     formation_interval: int = 7200
     clock: Callable[[], datetime] = _utcnow
-    wake_metadata: Callable[[], None] = _noop
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
 

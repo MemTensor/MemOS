@@ -1,4 +1,4 @@
-"""Stage 3 durably assigns Episodes before independent metadata and Entry processing.
+"""Stage 3 durably assigns Episodes before S4 merges their Entries.
 
 `attach_plan` writes in the caller's transaction: S3's stage transaction for an Episode's own
 plan (the queue's lease fences it), or a transaction of its own for a quiet Space's Formation
@@ -20,7 +20,6 @@ from .add_commit import (
     _fence,
     _staged_episodes,
     _write_staged_updates,
-    entry_version,
 )
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
@@ -160,15 +159,13 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
         else:
             ids[topic["id"]] = topic["id"]
 
+    # Only the target's presence is checked, not topics.version: other Episodes' S4 commits
+    # (entries, sources, a rewritten summary) do not invalidate an assignment.
     fresh = _snapshots(cur, space, list(ids))
     for assignment in plan["assignments"]:
         basis = assignment["topic"]
-        if basis["id"] in ids:
-            current = fresh.get(basis["id"])
-            if current is None:
-                raise VersionConflictError("Attachment target no longer in scope")
-            if entry_version(current) != entry_version(basis):
-                raise VersionConflictError("Topic changed before Stage 3 attachment")
+        if basis["id"] in ids and basis["id"] not in fresh:
+            raise VersionConflictError("Attachment target no longer in scope")
     if creates:
         change = TopicChangeSet(
             space_id=space,
@@ -182,19 +179,16 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
 
 def _bind(cur: Any, plan: dict, ids: dict, created: list[str]) -> None:
     space = plan["space_id"]
-    fresh = _snapshots(cur, space, list(ids.values()))
     for assignment in plan["assignments"]:
         basis = assignment["topic"]
         tid = ids[basis["id"]]
-        topic = fresh[tid]
         eids = [ep["id"] for ep in assignment["episodes"]]
-        extra = topic["extra"] or {}
-        marks = {"metadata_generation": (extra.get("metadata_generation") or 0) + 1}
-        for field in ("metadata_pending", "metadata_context"):
-            marks[field] = list(dict.fromkeys([*(extra.get(field) or []), *eids]))
         if tid in created:
-            marks.update(created_by_episode_id=eids[0], deliverable=basis.get("deliverable"))
-        mark_topics(cur, [tid], marks)
+            mark_topics(
+                cur,
+                [tid],
+                {"created_by_episode_id": eids[0], "deliverable": basis.get("deliverable")},
+            )
         cur.execute("UPDATE episodes SET topic_id = %s WHERE id = ANY(%s)", (tid, eids))
     snapshots = _snapshots(cur, space, list(ids.values()))
     for assignment in plan["assignments"]:
@@ -205,8 +199,8 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str]) -> None:
 
 
 def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
-    """Persist Episode ownership, metadata work, and the replayable Entry plan in the caller's
-    transaction (a dictionary cursor).
+    """Persist Episode ownership and the replayable Entry plan (with the Topic summaries and
+    descriptions S3 generated) in the caller's transaction (a dictionary cursor).
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
     Without it the plan is a quiet Space's Formation, owned by its first assigned Episode."""
