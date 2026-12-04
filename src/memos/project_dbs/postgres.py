@@ -44,11 +44,11 @@ from memos.project_dbs.item import (
     EpisodeHit,
     EvidenceMessage,
     EvidenceTurn,
-    Message,
     MessageChunk,
     MessageHit,
     Page,
     SearchHit,
+    SourceMessage,
     Space,
     Topic,
     TopicChangeResult,
@@ -243,7 +243,7 @@ def _chunk(row: tuple) -> MessageChunk:
 # A job fails for good at its third failure in one stage.
 MAX_JOB_ATTEMPTS = 3
 _JOB_FIELDS = tuple(AddJob.model_fields)
-_MESSAGE_MODEL_FIELDS = tuple(Message.model_fields)
+_MESSAGE_MODEL_FIELDS = tuple(SourceMessage.model_fields)
 
 
 def _job_values(job: AddJob) -> tuple:
@@ -1210,7 +1210,7 @@ class PostgresProjectDB(BaseProjectDB):
             found = {row[0]: _episode(row) for row in cur.fetchall()}
         return [found[i] for i in dict.fromkeys(episode_ids) if i in found]
 
-    def list_episode_messages(self, episode_id: str) -> list[Message]:
+    def list_episode_messages(self, episode_id: str) -> list[SourceMessage]:
         with self._tx() as cur:
             cur.execute(
                 f"""SELECT {", ".join(f"m.{name}" for name in _MESSAGE_MODEL_FIELDS)}
@@ -1224,7 +1224,8 @@ class PostgresProjectDB(BaseProjectDB):
             )
             rows = cur.fetchall()
         return [
-            Message.model_validate(dict(zip(_MESSAGE_MODEL_FIELDS, r, strict=True))) for r in rows
+            SourceMessage.model_validate(dict(zip(_MESSAGE_MODEL_FIELDS, r, strict=True)))
+            for r in rows
         ]
 
     def update_episode(
