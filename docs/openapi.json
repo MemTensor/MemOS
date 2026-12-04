@@ -742,47 +742,6 @@
         }
       }
     },
-    "/product/get_message": {
-      "post": {
-        "tags": [
-          "Server API"
-        ],
-        "summary": "Read project conversation messages",
-        "operationId": "get_project_messages_product_get_message_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ProjectMessagesRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GetMemoryResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/product/get_memory_by_ids": {
       "post": {
         "tags": [
@@ -4646,7 +4605,7 @@
               }
             ],
             "title": "Page Size",
-            "description": "Number of items per page. If None, exports all data without pagination."
+            "description": "Number of items per page. Also accepts size. If None, exports all data without pagination."
           }
         },
         "type": "object",
@@ -4789,7 +4748,7 @@
               }
             ],
             "title": "Page Size",
-            "description": "Number of items per page. If None, exports all data without pagination."
+            "description": "Number of items per page. Also accepts size. If None, exports all data without pagination."
           }
         },
         "type": "object",
@@ -5141,31 +5100,18 @@
       },
       "ProjectEntryListRequest": {
         "properties": {
-          "topic_id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Topic Id"
-          },
-          "type": {
-            "type": "string",
-            "enum": [
-              "decision",
-              "experience",
-              "timeline"
-            ],
-            "title": "Type"
-          },
           "page": {
             "type": "integer",
             "minimum": 1.0,
             "title": "Page",
             "default": 1
           },
-          "size": {
+          "page_size": {
             "type": "integer",
             "maximum": 50.0,
             "minimum": 1.0,
-            "title": "Size",
+            "title": "Page Size",
+            "description": "Number of items per page. Also accepts size. When both are provided, page_size takes precedence.",
             "default": 10
           },
           "filter": {
@@ -5180,6 +5126,20 @@
             ],
             "title": "Filter",
             "description": "Filter by created_at or updated_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
+          },
+          "topic_id": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Topic Id"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "decision",
+              "experience",
+              "timeline"
+            ],
+            "title": "Type"
           }
         },
         "additionalProperties": false,
@@ -5376,21 +5336,18 @@
       },
       "ProjectListRequest": {
         "properties": {
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
           "page": {
             "type": "integer",
             "minimum": 1.0,
             "title": "Page",
             "default": 1
           },
-          "size": {
+          "page_size": {
             "type": "integer",
             "maximum": 50.0,
             "minimum": 1.0,
-            "title": "Size",
+            "title": "Page Size",
+            "description": "Number of items per page. Also accepts size. When both are provided, page_size takes precedence.",
             "default": 10
           },
           "filter": {
@@ -5405,6 +5362,10 @@
             ],
             "title": "Filter",
             "description": "Filter by created_at or updated_at using ISO dates or timestamps. Supports eq, gt, gte, lt, lte and nested and/or conditions."
+          },
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
           }
         },
         "additionalProperties": false,
@@ -5470,6 +5431,19 @@
         ],
         "title": "ProjectMem"
       },
+      "ProjectMemoryViews": {
+        "properties": {
+          "project": {
+            "$ref": "#/components/schemas/ProjectTaskView"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "project"
+        ],
+        "title": "ProjectMemoryViews"
+      },
       "ProjectMessageHit": {
         "properties": {
           "content": {
@@ -5503,55 +5477,6 @@
           "message_id"
         ],
         "title": "ProjectMessageHit"
-      },
-      "ProjectMessagesRequest": {
-        "properties": {
-          "conversation_id": {
-            "type": "string",
-            "minLength": 1,
-            "title": "Conversation Id"
-          },
-          "space_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Space Id"
-          },
-          "message_limit_number": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 1.0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Message Limit Number"
-          },
-          "user_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "User Id"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "conversation_id"
-        ],
-        "title": "ProjectMessagesRequest"
       },
       "ProjectSearchData": {
         "properties": {
@@ -5696,6 +5621,47 @@
           "user_ids"
         ],
         "title": "ProjectStatement"
+      },
+      "ProjectTaskStatus": {
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "in_progress",
+              "completed",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "memory_views": {
+            "$ref": "#/components/schemas/ProjectMemoryViews"
+          }
+        },
+        "type": "object",
+        "required": [
+          "task_id",
+          "status",
+          "memory_views"
+        ],
+        "title": "ProjectTaskStatus"
+      },
+      "ProjectTaskView": {
+        "properties": {
+          "memory_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Memory Ids"
+          }
+        },
+        "type": "object",
+        "title": "ProjectTaskView",
+        "description": "任务在这个项目里留下的记忆视图（memory_views.project）。"
       },
       "ProjectTopicHit": {
         "properties": {
@@ -6007,7 +5973,14 @@
             "anyOf": [
               {
                 "items": {
-                  "$ref": "#/components/schemas/StatusResponseItem"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/ProjectTaskStatus"
+                    },
+                    {
+                      "$ref": "#/components/schemas/StatusResponseItem"
+                    }
+                  ]
                 },
                 "type": "array"
               },

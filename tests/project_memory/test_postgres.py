@@ -393,6 +393,31 @@ def test_decision_history_and_progress_keep_per_message_members(client, service)
         assert [s["user_ids"] for s in event["sources"]] == [["alice", "bob"], ["carol"]]
 
 
+@pytest.mark.parametrize("scope", [{"space_id": "A"}, {"topic_id": "topic_db", "type": "decision"}])
+def test_project_list_accepts_both_page_size_names(client, scope):
+    def page(**pagination):
+        response = client.post("/product/get_memory", json={**scope, **pagination})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    assert page(size=1) == page(page_size=1) == page(page_size=1, size=51)
+
+
+@pytest.mark.parametrize("key", ["size", "page_size"])
+def test_personal_list_accepts_page_size_and_keeps_metadata_filter(client, key):
+    condition = {"related_id": {"in": ["author"]}}
+    with patch(
+        "memos.api.handlers.memory_handler.handle_get_memories",
+        return_value=GetMemoryResponse(message="Personal lookup", data={}),
+    ) as handler:
+        response = client.post(
+            "/product/get_memory", json={"mem_cube_id": "cube", key: 3, "filter": condition}
+        )
+    assert response.status_code == 200, response.text
+    req = handler.call_args.kwargs["get_mem_req"]
+    assert req.page_size == 3 and req.filter == condition
+
+
 def test_final_detail_envelopes_and_space_pagination(client, service):
     schema = client.get("/openapi.json").json()
     paths = schema["paths"]
@@ -404,22 +429,17 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert set(models["ProjectListRequest"]["properties"]) == {
         "space_id",
         "page",
-        "size",
+        "page_size",
         "filter",
     }
     assert set(models["ProjectEntryListRequest"]["properties"]) == {
         "topic_id",
         "type",
         "page",
-        "size",
+        "page_size",
         "filter",
     }
-    assert set(models["ProjectMessagesRequest"]["properties"]) == {
-        "conversation_id",
-        "space_id",
-        "message_limit_number",
-        "user_id",
-    }
+    assert "/product/get_message" not in paths
     topic = client.get("/product/get_memory/topic_db").json()["data"]
     assert topic["id"] == "topic_db" and topic["sources"] == [
         {"user_ids": ["author"], "conversation_id": "builder", "agent_id": None}
@@ -458,7 +478,7 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     all_topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
     assert set(all_topics) == {"topic_detail_list", "total"}
     assert len(all_topics["topic_detail_list"]) == 10 and all_topics["total"] == 52
-    for params in ({"size": 51}, {"page_size": 10}):
+    for params in ({"size": 51}, {"page_size": 51}):
         assert (
             client.post("/product/get_memory", json={"space_id": "A", **params}).status_code == 422
         )
@@ -625,49 +645,11 @@ def test_read_and_list_contract(client):
     assert search(client, views=["trajectory"]).status_code == 400
 
 
-def test_conversation_message_read_is_scoped(client, published_windows):
-    msgs = client.post(
-        "/product/get_message",
-        json={"conversation_id": "builder", "space_id": "A", "message_limit_number": 2},
-    ).json()["data"]
-    tool, reply = msgs["message_detail_list"]
-    assert [tool["message_id"], reply["message_id"]] == ["t", "a"]
-    assert (tool["tool_name"], tool["tool_args"]) == ("build", "𠮷路径-ERR409")
-    assert (
-        client.post(
-            "/product/get_message", json={"space_id": "missing", "conversation_id": "builder"}
-        ).status_code
-        == 404
-    )
-
-
-def test_conversation_read_reports_cross_project_ambiguity(client, published_windows):
-    with sql(published_windows.store) as cur:
-        cur.execute("""INSERT INTO domains(id, space_id, domain) VALUES ('c', 'C', '开发');
-            INSERT INTO add_jobs(job_kind, project_id, conversation_key, accept_time, scope_ranges)
-            VALUES ('accept', 'other', 'builder', now(),
-                '[{"space_id":"C","domain_id":"c","first_seq":1,"last_seq":1}]')""")
-    response = client.post("/product/get_message", json={"conversation_id": "builder"})
-    assert response.status_code == 409
-    assert "reason" not in response.json()
-    response = client.post(
-        "/product/get_message", json={"conversation_id": "builder", "space_id": "C"}
-    )
-    assert [m["content"] for m in response.json()["data"]["message_detail_list"]] == [
-        "foreign release"
-    ]
-
-
 def test_conversation_reads_require_published_source_grants(client, service):
-    response = client.post(
-        "/product/get_message", json={"space_id": "A", "conversation_id": "builder"}
+    removed = client.post(
+        "/product/get_message", json={"conversation_id": "builder", "space_id": "A"}
     )
-    assert response.status_code == 500
-    assert response.json() == {
-        "code": 500,
-        "message": "Project source data is unavailable",
-        "data": None,
-    }
+    assert removed.status_code == 404
     scope = Scope("tenant", ("A",))
     with pytest.raises(EvidenceUnavailableError):
         service.store.read_message(scope, "builder", "u", "/content")
@@ -896,6 +878,8 @@ def test_entry_list_time_filter_and_direct_detail(client, kind):
         {"or": [{"domain": "dev"}]},
         {"and": "invalid"},
         {"updated_at": {"in": []}},
+        {"related_id": {"in": ["author"]}},
+        {"or": [{"created_at": "2019-01-01"}, {"related_id": "author"}]},
         {"and": [{"created_at": {"gte": "yesterday"}}]},
     ],
 )
