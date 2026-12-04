@@ -136,6 +136,7 @@ def test_m05_adds_experience_from_draft_with_evidence():
     draft = {
         "kind": "experience",
         "content": "池大小设为 16",
+        "source": {"user_id": "submitter"},
         "card": {"task_intent": "调整池", "principle": "池大小设为 16"},
     }
     writer = Writer()
@@ -143,6 +144,8 @@ def test_m05_adds_experience_from_draft_with_evidence():
     (experience,) = change["topics"][0]["topic"]["experiences"]
     assert experience["card"]["principle"] == "池大小设为 16"
     assert experience["sources"][0]["message_id"] == "message"
+    assert experience["sources"][0]["user_id"] == "submitter"
+    assert "role_id" not in experience["sources"][0]
     assert experience["user_ids"] == ["user"]
     assert change["kind"] == "append"
     assert not writer.calls

@@ -1,7 +1,7 @@
 """Scoped reads from the same PostgreSQL rows that Add commits."""
 
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -11,9 +11,10 @@ from memos.project_dbs.exceptions import (
     QueryAbortedError,
     SpaceNotFoundError,
 )
-from memos.project_dbs.item import Decision, Experience
+from memos.project_dbs.item import AnyEntry, Decision, Experience
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
+from memos.project_memory.add_store import task_at
 from memos.project_memory.index import Vector
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.views import (
@@ -283,6 +284,45 @@ class RetrievalStore:
             )
             yield evidence
 
+    def _fill_experience_submitters(self, space_id: str, entries: Iterable[AnyEntry]) -> None:
+        """Resolve older evidence without a stored submitter from its message's Add task."""
+        missing = [
+            source
+            for entry in entries
+            if isinstance(entry, Experience)
+            for source in entry.extra.sources
+            if not source.user_id
+            and source.message_id
+            and (source.episode_id or source.conversation_id)
+        ]
+        if not missing:
+            return
+        with self._evidence_cursor() as cur:
+            cur.execute(
+                """SELECT r.pos, m.msg_seq, m.task_id, j.organize_result->'task_ranges' AS ranges,
+                          j.organize_result->'task_owners' AS owners,
+                          CASE WHEN cardinality(j.task_ids) = 1 THEN j.user_id END AS sole_submitter
+                   FROM unnest(%s::text[], %s::text[], %s::text[]) WITH ORDINALITY
+                        AS r(episode_id, conversation_id, message_id, pos)
+                   JOIN episodes e ON e.space_id = %s
+                       AND (r.episode_id IS NULL OR r.episode_id = e.id)
+                       AND (r.conversation_id IS NULL OR r.conversation_id = e.conversation_key)
+                   JOIN add_jobs j ON j.episode_id = e.id
+                   JOIN messages m ON m.project_id = j.project_id
+                       AND m.conversation_key = e.conversation_key AND m.message_id = r.message_id
+                       AND m.msg_seq BETWEEN e.message_seq_start AND e.message_seq_end""",
+                (
+                    [s.episode_id for s in missing],
+                    [s.conversation_id for s in missing],
+                    [s.message_id for s in missing],
+                    space_id,
+                ),
+            )
+            for row in cur:
+                task = task_at(row["ranges"] or {}, row["msg_seq"]) or row["task_id"]
+                owner = (row["owners"] or {}).get(task) or {}
+                missing[row["pos"] - 1].user_id = owner.get("user_id") or row["sole_submitter"]
+
     def validate(self, scope: Scope) -> Scope:
         if not scope.spaces:
             raise MissingSpaceError
@@ -450,6 +490,7 @@ class RetrievalStore:
             if not topics or not _in_scope(scope, topics[0]):
                 return None
             topic = topics[0]
+            self._fill_experience_submitters(topic.space_id, topic.experiences)
             snap = _snapshot(topic)
             header = {**_header(snap), "space_id": topic.space_id}
             return {**topic_detail(header, topic.space_id, _items(snap), True), "kind": "topic"}
@@ -459,6 +500,7 @@ class RetrievalStore:
         topics = self.db.get_topics_detail(None, [entry.topic_id], with_entries=False)
         if not topics or not _in_scope(scope, topics[0]):
             return None
+        self._fill_experience_submitters(topics[0].space_id, [entry])
         snap = _snapshot(topics[0], [entry])
         header = {**_header(snap), "space_id": entry.space_id}
         result = next(((k, i) for k, i in _items(snap) if i["id"] == entry.id), None)
@@ -472,6 +514,7 @@ class RetrievalStore:
         groups = [parse_time_filter(filters)] if filters else None
         (space,) = scope.spaces
         listed = self.db.list_topics(space, groups, page, size, preview_size=5)
+        self._fill_experience_submitters(space, (e for t in listed.items for e in t.experiences))
         return {
             "total": listed.total,
             "topic_detail_list": [
@@ -494,6 +537,7 @@ class RetrievalStore:
         listed = self.db.list_entries(topic, kind, filters=groups, page=page, size=size)
         items = []
         if listed.items:
+            self._fill_experience_submitters(topics[0].space_id, listed.items)
             snap = _snapshot(topics[0], listed.items)
             by_id = {item["id"]: entry_view(kind, item, True) for item in snap[ENTRY_FIELDS[kind]]}
             items = [by_id[entry.id] for entry in listed.items]

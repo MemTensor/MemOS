@@ -89,7 +89,6 @@ def experience_sources(sources: list[dict]) -> list[dict]:
     fields = (
         "message_id",
         "conversation_id",
-        "role_id",
         "chat_time",
         "content",
         "segment_id",
@@ -100,7 +99,13 @@ def experience_sources(sources: list[dict]) -> list[dict]:
         "role",
         "injected",
     )
-    return [{field: source[field] for field in fields if field in source} for source in sources]
+    return [
+        {
+            **{field: source[field] for field in fields if field in source},
+            "user_id": source.get("user_id") or None,
+        }
+        for source in sources
+    ]
 
 
 def entry_view(kind: str, payload: dict, full: bool) -> dict:

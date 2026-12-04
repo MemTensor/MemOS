@@ -317,6 +317,51 @@ def test_search_topic_sources_preserve_known_message_ids(client, service):
     ]
 
 
+def test_experience_source_submitters_across_queries(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+          UPDATE project_entries SET extra = extra || '{"sources":[
+            {"conversation_id":"builder","message_id":"u","user_id":"stored","role_id":"speaker"},
+            {"episode_id":"ep","message_id":"a","role_id":"another-speaker"},
+            {"conversation_id":"builder","message_id":"t"},
+            {"conversation_id":"second","message_id":"u","role_id":"unknown-speaker"},
+            {"user_id":""}
+          ]}'::jsonb WHERE id='exp-1';
+          INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
+                                task_ids, domain_ids, stage, accept_time, organize_result)
+          VALUES ('ep','tenant','A','builder','first-caller','{job,space-job}','{dev}',5,now(),
+                  '{"task_owners":{"job":{"user_id":"first-caller"},"space-job":{"user_id":"message-submitter"}},
+                    "task_ranges":{"job":[1,2],"space-job":[3,3]}}');
+        """)
+    topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
+    entries = client.post(
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "experience"}
+    ).json()["data"]
+    for experience in (
+        topics["topic_detail_list"][0]["experiences"][0],
+        get(client, "topic_db").json()["data"]["experiences"][0],
+        entries["entry_detail_list"][0],
+        get(client, "exp-1").json()["data"],
+    ):
+        sources = experience["sources"]
+        assert [source["user_id"] for source in sources] == [
+            "stored",
+            "message-submitter",
+            "first-caller",
+            None,
+            None,
+        ]
+        assert all("role_id" not in source for source in sources)
+    (hit,) = search(client, "cache", relativity=0).json()["data"]["project_mem"]["experiences"]
+    assert hit["sources"] == [
+        {"conversation_id": "builder", "message_id": "u"},
+        {"conversation_id": None, "message_id": "a"},
+        {"conversation_id": "builder", "message_id": "t"},
+        {"conversation_id": "second", "message_id": "u"},
+        {"conversation_id": None},
+    ]
+
+
 def test_final_detail_envelopes_and_space_pagination(client, service):
     schema = client.get("/openapi.json").json()
     paths = schema["paths"]

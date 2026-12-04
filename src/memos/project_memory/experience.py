@@ -141,7 +141,6 @@ def _evidence(
         "message_id": last.id if last else "",
         "chat_time": last.chat_time if last else card.time,
         "content": (last.text[:200] if last else ""),
-        "role_id": ep.members[0].user_id if ep.members else "",
         "conversation_id": ep.conversation_id,
         "segment_id": ep.id,
         "quality_score": card.quality_score,
