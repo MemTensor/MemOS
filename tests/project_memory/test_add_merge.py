@@ -7,7 +7,6 @@ import pytest
 from memos.project_memory.add_merge import (
     prepare_merge,
     rebase_append_only,
-    refresh_metadata,
 )
 from memos.project_memory.judge import ModelError
 from tests.project_memory import test_add_store
@@ -136,38 +135,16 @@ def test_attached_merge_uses_durable_topic_and_passes_attachment_to_commit():
     plan["attachment"] = marker
     row = plan["assignments"][0]
     row["topic"]["topic_summary"] = "Already published"
-    row["metadata"] = {"topic_summary": "Stale metadata from a previous attempt"}
+    row["metadata"] = {"topic_summary": "Rewritten by stage3", "topic_description": "Progress"}
 
     change = prepare_merge(Writer(), plan)
 
     assert change["attachment"] == marker
     assert change["created_topic_ids"] == ["topic"]
-    assert change["topics"][0]["topic"]["topic_summary"] == "Already published"
+    # Stage 3 generated the overview of this attachment; stage 4 commits it as is.
+    assert change["topics"][0]["topic"]["topic_summary"] == "Rewritten by stage3"
+    assert change["topics"][0]["topic"]["topic_description"] == "Progress"
     assert change["topics"][0]["expected_version"] == 1
-
-
-def test_append_rebase_keeps_concurrent_entries_and_rewrites_metadata():
-    plan = plan_for({"kind": "timeline", "content": "池大小设为 16"})
-    change = prepare_merge(Writer(), plan)
-    assert change["kind"] == "append"
-    base = change["topics"][0]["topic"]
-    concurrent = {
-        **base,
-        "version": 2,
-        "timeline": [{"id": "another", "content": "Ready for release"}],
-    }
-    rebased = rebase_append_only(change, [concurrent])
-    assert rebased["topics"][0]["expected_version"] == 2
-    items = rebased["topics"][0]["topic"]["timeline"]
-    assert len(items) == 2 and items[0]["id"] == "another"
-    writer = Writer(
-        {"episode.metadata": {"summary": "已发布 99 台机器", "description": "后续扩大部署"}}
-    )
-    ready = refresh_metadata(writer, rebased, plan, [base | {"version": 2}])
-    assert writer.calls == ["episode.metadata", "episode.metadata"]
-    proposed = ready["topics"][0]["topic"]
-    assert "99" not in proposed["topic_summary"]
-    assert "后续" not in proposed["topic_description"]
 
 
 def test_m05_adds_experience_from_draft_with_evidence():

@@ -166,14 +166,9 @@ def _write_topics(
         )
         committed = {row["id"]: row for row in rows}
     creates = [edit for edit in edits if edit["expected_version"] is None]
-    attached = bool(changeset.get("attachment"))
-    # Attached plans commit their entries by lanes, without the Topic version fence.
-    lanes = attached
-    # An in-flight legacy merge can target a Topic whose next overview is already
-    # owned by the background worker. Only the worker may publish that Topic's text.
-    background_topics = {
-        tid for tid, row in committed.items() if attached or row["extra"].get("metadata_generation")
-    }
+    # Attached plans commit their entries by lanes, without the Topic version fence, and the
+    # summary and description S3 put in the plan.
+    lanes = bool(changeset.get("attachment"))
     change_set = TopicChangeSet(
         space_id=space,
         accept_time=aware_time(accept_time),
@@ -185,16 +180,7 @@ def _write_topics(
             )
             for edit in creates
         ],
-        updates=[
-            _update(
-                cursor,
-                committed,
-                edit,
-                attached=edit["topic"]["id"] in background_topics,
-                lanes=lanes,
-            )
-            for edit in updates
-        ],
+        updates=[_update(cursor, committed, edit, lanes=lanes) for edit in updates],
     )
     try:
         results = write_change_set(
@@ -217,32 +203,16 @@ def _write_topics(
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
             marks["deliverable"] = edit["topic"].get("deliverable")
-        if edit["topic"]["id"] in background_topics:
-            # A metadata worker can finish before or after this transaction. Its pending
-            # generation is independent; remove only the Episodes now represented by Entries.
-            base = committed[edit["topic"]["id"]]
-            merged = set(edit["episode_ids"])
-            marks["metadata_context"] = [
-                eid for eid in (base["extra"].get("metadata_context") or []) if eid not in merged
-            ]
-            marks["embedding_model_id"] = _entry_vector_model(cursor, edit, base)
-            if not attached:
-                # This old job never registered its drafts in Stage 3.
-                marks["metadata_generation"] = base["extra"]["metadata_generation"] + 1
-                marks["metadata_pending"] = list(
-                    dict.fromkeys(
-                        [*base["extra"].get("metadata_pending", []), *edit["episode_ids"]]
-                    )
-                )
+        if lanes and edit["expected_version"] is not None:
+            marks["embedding_model_id"] = _entry_vector_model(
+                cursor, edit, committed[edit["topic"]["id"]]
+            )
+            if vector is not None:
+                # The header vector was written with the entries, under the same model.
+                marks["topic_embedding_model_id"] = model
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return ids, created if created is not None else [ids[edit["topic"]["id"]] for edit in creates]
-
-
-def entry_version(topic: dict, version: int | None = None) -> int:
-    """Topic version with independent metadata-only writes subtracted."""
-    version = topic["version"] if version is None else version
-    return version - ((topic.get("extra") or {}).get("metadata_writes") or 0)
 
 
 def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
@@ -299,21 +269,15 @@ def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
             entry.embedding = vector_values(row["vector"])
 
 
-def _update(
-    cursor: Any, committed: dict, edit: dict, *, attached: bool, lanes: bool = False
-) -> TopicUpdate:
+def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) -> TopicUpdate:
     proposed = edit["topic"]
     base = committed.get(proposed["id"])
     if base is None:
         raise VersionConflictError("The target Topic no longer exists")
-    if not lanes:
-        expected, actual = edit["expected_version"], base["version"]
-        if attached:
-            expected, actual = entry_version(proposed, expected), entry_version(base)
-        if actual != expected:
-            raise VersionConflictError("A target Topic changed while preparing this Episode")
+    if not lanes and base["version"] != edit["expected_version"]:
+        raise VersionConflictError("A target Topic changed while preparing this Episode")
     vectors = edit.get("item_embeddings")
-    if attached and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
+    if lanes and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
         # Unknown model vectors cannot be published under the previous model name.
         vectors = None
     # Lanes diff against the snapshot the merge read: entries other commits added since are
@@ -322,14 +286,11 @@ def _update(
         edit.get("basis") or base if lanes else base,
         proposed,
         vectors=vectors,
-        embedding=None if attached else edit.get("embedding"),
+        embedding=edit.get("embedding"),
         keep_new_ids=lanes,
     )
-    if attached:
-        if not vectors:
-            _retain_vectors(cursor, update)
-        update.topic_summary = None
-        update.topic_description = None
+    if lanes and not vectors:
+        _retain_vectors(cursor, update)
     return update
 
 

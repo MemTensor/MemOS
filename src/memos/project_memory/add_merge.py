@@ -566,9 +566,8 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         proposed = deepcopy(basis)
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
-        if not attachment:
-            # In-flight plans from before independent attachment carry their prepared metadata.
-            proposed.update(assignment.get("metadata") or {})
+        # The summary and description S3 generated for this Topic (attach_metadata).
+        proposed.update(assignment.get("metadata") or {})
         episodes = assignment["episodes"]
         drafts = _apply_drafts(hub, proposed, episodes, enabled)
         episode_ids = [ep["id"] for ep in episodes]
@@ -820,30 +819,6 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
         assignment["metadata"], warning = topic_metadata(
             hub, assignment["topic"], assignment["episodes"], limits
         )
-        if warning:
-            warnings.append(warning)
-    return out
-
-
-def refresh_metadata(
-    hub: ModelHub,
-    changeset: dict,
-    plan: dict,
-    topics: list[dict],
-    limits: LengthSettings = LIMITS,
-) -> dict:
-    """After an append-only rebase, write the summary and description again from the Topics
-    as now published, with the same Episodes."""
-    by_id = {topic["id"]: topic for topic in topics}
-    episodes = {row["topic"]["id"]: row["episodes"] for row in plan.get("assignments") or []}
-    out = deepcopy(changeset)
-    warnings = out.setdefault("warnings", [])
-    for edit in out["topics"]:
-        topic_id = edit["topic"]["id"]
-        if topic_id not in by_id or topic_id not in episodes:
-            continue
-        metadata, warning = topic_metadata(hub, by_id[topic_id], episodes[topic_id], limits)
-        edit["topic"].update(metadata)
         if warning:
             warnings.append(warning)
     return out

@@ -132,6 +132,8 @@ def _lane_hub():
             return {"results": [{"n": 1, "decision_id": row["id"], "action": "reaffirm"}]}
         if scope == "exp.merge":
             return {"action": "add"}
+        if scope == "episode.metadata":
+            return {"summary": "Connection pool", "description": "Connection pool sizing"}
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
