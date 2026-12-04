@@ -111,7 +111,7 @@ def test_one_request_is_one_turn_and_a_switch_splits(add_store, project_db, spac
     assert first["episode_id"] == episode_id
     assert (first["message_seq_start"], first["message_seq_end"], first["stage"]) == (1, 4, 2)
     assert (second["message_seq_start"], second["message_seq_end"], second["stage"]) == (5, 8, 2)
-    assert second["previous_episode_id"] == second["ep_prev"] == episode_id
+    assert second["ep_prev"] == episode_id
     assert first["task_ids"] == ["t1"] and second["task_ids"] == ["t2", "t3"]
     assert second["user_id"] == "user-t2"
     assert first["organize_result"]["task_ranges"] == {"t1": [1, 4]}

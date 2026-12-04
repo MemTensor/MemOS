@@ -328,9 +328,9 @@ def test_experience_source_submitters_across_queries(client, service):
             {"conversation_id":"second","message_id":"u","role_id":"unknown-speaker"},
             {"user_id":""}
           ]}'::jsonb WHERE id='exp-1';
-          INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
+          INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id,
                                 task_ids, stage, accept_time, organize_result)
-          VALUES ('ep','tenant','A','builder','first-caller','{job,space-job}',5,now(),
+          VALUES ('ep','A','builder','first-caller','{job,space-job}',5,now(),
                   '{"task_owners":{"job":{"user_id":"first-caller"},"space-job":{"user_id":"message-submitter"}},
                     "task_ranges":{"job":[1,2],"space-job":[3,3]}}');
         """)
@@ -601,8 +601,8 @@ def test_search_reads_open_episode_chunks_without_working_embeddings(client, ser
                 "text":"Archive lanternstamp"}]'
             WHERE project_id='tenant' AND conversation_key='builder' AND message_id='t';
             INSERT INTO add_jobs
-                (episode_id,project_id,space_id,conversation_key,user_id,task_ids,accept_time)
-            VALUES ('ep','tenant','A','builder','author',ARRAY['job'],now());
+                (episode_id,space_id,conversation_key,user_id,task_ids,accept_time)
+            VALUES ('ep','A','builder','author',ARRAY['job'],now());
             INSERT INTO message_chunks
                 (id,project_id,conversation_key,chunk_seq,chunk_kind,message_seq_start,
                  message_seq_end,source_refs,content,token_count,embedding,embed_status)

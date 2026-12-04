@@ -46,11 +46,10 @@ def add_job(pg_db, space_id, stage, *, previous=None, conversation="c", accept="
             (episode_id, space_id, conversation, seq, seq, previous),
         )
         cur.execute(
-            f"""INSERT INTO project_memory.add_jobs (episode_id, project_id, space_id,
-                   conversation_key, previous_episode_id, user_id, task_ids, stage,
-                   accept_time, close_due_time)
-                VALUES (%s, 'p', %s, %s, %s, 'u', '{{t}}', %s, {accept}, %s)""",
-            (episode_id, space_id, conversation, previous, int(stage), close_due),
+            f"""INSERT INTO project_memory.add_jobs (episode_id, space_id, conversation_key,
+                   user_id, task_ids, stage, accept_time, close_due_time)
+                VALUES (%s, %s, %s, 'u', '{{t}}', %s, {accept}, %s)""",
+            (episode_id, space_id, conversation, int(stage), close_due),
         )
     return episode_id
 
@@ -215,13 +214,14 @@ def test_a_failed_previous_episode_blocks_its_successors(pg_db, space):
 def test_concurrent_claims_of_a_gated_stage_follow_the_chains(pg_db, space):
     """Four conversations, three Episodes each: every stage-3 claim takes an Episode whose
     previous one is already past stage 3, and each job is claimed once."""
-    chains = []
+    chains, previous_of = [], {}
     for conversation in "abcd":
         previous = None
         for _ in range(3):
-            previous = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, previous=previous,
-                               conversation=conversation)  # fmt: skip
-            chains.append(previous)
+            episode = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, previous=previous,
+                              conversation=conversation)  # fmt: skip
+            previous_of[episode], previous = previous, episode
+            chains.append(episode)
     done, errors, lock = [], [], threading.Lock()
 
     deadline = time.monotonic() + 20
@@ -235,7 +235,7 @@ def test_concurrent_claims_of_a_gated_stage_follow_the_chains(pg_db, space):
                         return
                 continue
             with lock:
-                if job.previous_episode_id and job.previous_episode_id not in done:
+                if previous_of[job.episode_id] and previous_of[job.episode_id] not in done:
                     errors.append(job.episode_id)
                 done.append(job.episode_id)
             pg_db.advance_job(None, job, AddStage.ORGANIZE_ENTRIES)

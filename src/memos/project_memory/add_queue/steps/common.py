@@ -201,7 +201,7 @@ class AddStep(BaseStep):
         token = job.lease_token
         record_event(
             cur,
-            job.project_id,
+            None,
             job.episode_id,
             "stage_done",
             stage=stage,
@@ -219,7 +219,7 @@ class AddStep(BaseStep):
             },
         )
         if finished:
-            record_event(cur, job.project_id, job.episode_id, "finished", stage=next_stage,
+            record_event(cur, None, job.episode_id, "finished", stage=next_stage,
                          attempt=job.attempt,
                          detail={"outcome": outcome, "reason": reason})  # fmt: skip
 
