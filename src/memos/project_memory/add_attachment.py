@@ -114,7 +114,7 @@ def _snapshots(cur: Any, space: str, ids: list[str]) -> dict:
     return {row["id"]: jsonable({k: v for k, v in row.items() if k != "embedding"}) for row in rows}
 
 
-def refresh_attached_plan(store: PostgresAddStore, plan: dict) -> dict:
+def refresh_topic_plan(store: PostgresAddStore, plan: dict) -> dict:
     """Reload the Entry baseline while keeping every Episode's durable Topic assignment."""
     out = deepcopy(plan)
     ids = [assignment["topic"]["id"] for assignment in out["assignments"]]
@@ -225,7 +225,7 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     _fence(scope, current["accept_time"])
     now = scope["commit_clock"]
     if carrier_id:
-        if existing := current["attached_plan"]:
+        if existing := current["topic_plan"]:
             return existing
         key = f"episode:{owner}"
     else:
@@ -247,7 +247,7 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
             cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id
         )
         _advance_formation(cur, space, now)
-    field = "attached_plan" if carrier_id else "formation_plan"
+    field = "topic_plan" if carrier_id else "formation_plan"
     cur.execute(
         """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
            WHERE episode_id = %s""",
