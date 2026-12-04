@@ -127,7 +127,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
             if staged:
                 result["staged"] = {"status": staged, "at": "2026-11-19T00:00:00+00:00"}
             cursor.execute(
-                """UPDATE add_jobs SET stage = 'done', outcome = %s, topic_ids = %s,
+                """UPDATE add_jobs SET stage = 5, outcome = %s, topic_ids = %s,
                           organize_result = organize_result || %s WHERE episode_id = %s""",
                 (outcome, topic_ids, json_value(result), episode_id),
             )

@@ -62,7 +62,7 @@ def _decision() -> Decision:
         content="A 方案",
         time="2026-10-29T10:00:00+08:00",
         user_ids=["user_b"],
-        source=Source("c", "m0", "A 方案"),
+        sources=[Source("c", "m0", "A 方案")],
         user_labels={"user_b": "用户B"},
     )
 
@@ -96,6 +96,27 @@ def test_decide_owner_rewrites_non_owner_conflicts_old_message_cannot_rewrite():
     assert dec.decide(relayed, row, {"d1": d}).action == "conflict"
 
 
+def test_join_preserves_the_submitters_of_each_quote():
+    target = _decision()
+    target.sources[0].user_ids = ["first-submitter"]
+    draft = DecisionDraft(
+        "m-new",
+        "同意 A 方案",
+        target.content,
+        user_id="new-speaker",
+        submitter_ids=["submitter-1", "submitter-2"],
+        episode_id="new-episode",
+    )
+    updated, _ = dec.apply(target, dec.Plan(action=dec.OP_JOIN, same_as="current"), draft, "c")
+    assert [s.user_ids for s in updated.sources] == [
+        ["first-submitter"],
+        ["submitter-1", "submitter-2"],
+    ]
+    assert [s.message_id for s in updated.sources] == ["m0", "m-new"]
+    assert updated.sources[-1].episode_id == "new-episode"
+    assert "new-speaker" in updated.user_ids
+
+
 def test_complete_decision_update_requires_explicit_option_comparison():
     target = _decision()
     draft = DecisionDraft("m", "q", target.content, user_id="user_b")
@@ -114,7 +135,7 @@ def test_complete_decision_update_requires_explicit_option_comparison():
 
 def test_resolve_needs_informed_on_every_item():
     d = _decision()
-    d.conflicts = [dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], Source())]
+    d.conflicts = [dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], [])]
     draft = DecisionDraft(
         "m",
         "q",
@@ -154,7 +175,7 @@ def test_resolve_needs_informed_on_every_item():
 
 def test_member_switching_item_moves_emptied_conflict_to_history():
     d = _decision()
-    d.conflicts = [dec.ConflictItem(1, "B 方案", "t1", ["user_c"], Source())]
+    d.conflicts = [dec.ConflictItem(1, "B 方案", "t1", ["user_c"], [])]
     draft = DecisionDraft(
         "m", "q", "A 方案", user_id="user_c", name="用户C", time="2026-10-31T10:00:00+08:00"
     )
@@ -172,7 +193,7 @@ def test_owner_switching_merges_into_that_item():
     """负责人是当前结论唯一的人，却改去支持某一项不一致结论：并入那一项，原结论进历史。"""
     d = _decision()
     d.user_ids = ["user_b"]
-    d.conflicts = [dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], Source())]
+    d.conflicts = [dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], [])]
     draft = DecisionDraft(
         "m", "q", "B 方案", user_id="user_b", name="用户B", time="2026-10-31T10:00:00+08:00"
     )
@@ -193,7 +214,7 @@ def test_invariant_owner_not_empty():
 
 def test_sibling_rules_from_one_message_never_rewrite_each_other():
     d = _decision()
-    d.source = Source("conv", "m-sample", "留样 125 克，保存 48 小时。")
+    d.sources = [Source("conv", "m-sample", "留样 125 克，保存 48 小时。")]
     sibling = DecisionDraft(
         "m-sample",
         "留样 125 克，保存 48 小时。",
