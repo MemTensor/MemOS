@@ -8,6 +8,8 @@ from collections import Counter
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
+from memos.project_dbs.evidence import source_records
+
 from .add_evidence import strong_anchor_keys, unwitnessed_tokens
 from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
@@ -277,7 +279,9 @@ def _decision_quotes(topic: dict) -> list[dict]:
     quotes = []
     for row in rows:
         for item in [row, *(row.get("conflicts") or [])]:
-            if quote := ((item.get("source") or {}).get("quote") or "").strip():
+            for source in source_records(item):
+                if not (quote := (source.get("quote") or "").strip()):
+                    continue
                 quotes.append({"decision_id": row.get("id"), "quote": _clip(quote)})
     return quotes[:6]
 
@@ -488,7 +492,8 @@ def _has_evidence(episodes: list[dict]) -> bool:
     turn_ids = {
         (d.get("episode_id"), turn)
         for d in drafts
-        for turn in (d.get("source") or {}).get("turn_ids", [])
+        for source in source_records(d)
+        for turn in source.get("turn_ids", [])
     }
     turn_count = sum(int(ep.get("turn_count") or len(ep.get("turns") or [])) for ep in episodes)
     decision = any(
@@ -504,7 +509,8 @@ def _has_evidence(episodes: list[dict]) -> bool:
         (d.get("episode_id"), message)
         for d in drafts
         if d["kind"] in ("timeline", "experience") and d.get("origin") == "delegated"
-        for message in (d.get("source") or {}).get("message_ids", [])
+        for source in source_records(d)
+        for message in source.get("message_ids", [])
     }
     return useful and (decision or max(turn_count, len(turn_ids)) >= 2 or len(results) >= 2)
 

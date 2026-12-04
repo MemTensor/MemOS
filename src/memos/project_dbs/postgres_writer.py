@@ -63,7 +63,7 @@ def tuple_cursor(cursor: Any) -> Generator[Any, None, None]:
 def merge_sources(existing: Iterable[dict], added: Iterable[Source]) -> list[dict]:
     """Append sources, one item per source conversation, first-seen order.
 
-    Items with a conversation_id merge by (conversation_id, agent_id), unioning user_id;
+    Items with a conversation_id merge by (conversation_id, agent_id), unioning user_ids;
     items without one merge only when member list and agent are the same."""
     merged: list[dict] = []
     index: dict[str, int] = {}
@@ -72,15 +72,15 @@ def merge_sources(existing: Iterable[dict], added: Iterable[Source]) -> list[dic
         if item["conversation_id"]:
             key = json.dumps([item["conversation_id"], item["agent_id"]])
         else:
-            key = json.dumps([None, item["agent_id"], sorted(item["user_id"])])
+            key = json.dumps([None, item["agent_id"], sorted(item["user_ids"])])
         if key not in index:
             index[key] = len(merged)
             merged.append(item)
             continue
         kept = merged[index[key]]
-        for user in item["user_id"]:
-            if user not in kept["user_id"]:
-                kept["user_id"].append(user)
+        for user in item["user_ids"]:
+            if user not in kept["user_ids"]:
+                kept["user_ids"].append(user)
         for name, value in item.items():
             kept.setdefault(name, value)
     return merged
@@ -445,9 +445,9 @@ SELECT t.id, t.last_chat_time,
         SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
             WHERE e.topic_id = t.id AND e.status = 0
         UNION ALL
-        SELECT jsonb_array_elements_text(CASE jsonb_typeof(s->'user_id')
-                WHEN 'array' THEN s->'user_id'
-                WHEN 'string' THEN jsonb_build_array(s->'user_id')
+        SELECT jsonb_array_elements_text(CASE jsonb_typeof(COALESCE(s->'user_ids', s->'user_id'))
+                WHEN 'array' THEN COALESCE(s->'user_ids', s->'user_id')
+                WHEN 'string' THEN jsonb_build_array(COALESCE(s->'user_ids', s->'user_id'))
                 ELSE '[]'::jsonb END)
             FROM jsonb_array_elements(t.sources) s) m
         WHERE m.u <> ''),

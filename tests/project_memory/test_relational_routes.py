@@ -782,3 +782,22 @@ def test_every_service_message_has_a_reason():
     ]
     assert [m for m in messages if not reason_of(m)] == []
     assert {reason_of(m) for m in messages} == {r for _, _, r in REASONS}
+
+
+@pytest.mark.parametrize(
+    ("members", "status"), [("alice", 200), (["alice"], 422), (["alice", "bob"], 422), ([], 422)]
+)
+def test_project_add_member_contract(http, members, status):
+    space = create(http)["space_id"]
+    response = http.client.post(
+        "/product/add",
+        json={
+            "allow_memory_view": ["project"],
+            "messages": [{"role": "user", "content": "Record this decision."}],
+            "user_id": members,
+            "project_id": "project-a",
+            "space_ids": [space],
+            "task_id": "evidence-members",
+        },
+    )
+    assert response.status_code == status, response.text

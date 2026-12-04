@@ -9,7 +9,7 @@ topics that need attention or matter to more people:
   +  6h x max(0, distinct members - 1)
   +  3h x max(0, distinct conversations - 1)
 
-Members are the union of user_ids over ACTIVE entries plus sources[].user_id; conversations
+Members are the union of user_ids over ACTIVE entries plus sources[].user_ids; conversations
 are topics.conversation_ids. Storage recomputes the key after every write that touches a
 topic and stores it in topics.extra.rank_time, with the breakdown in topics.extra.rank.
 Reads do not order by it (get/memory lists topics by update_time).

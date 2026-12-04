@@ -98,7 +98,9 @@ def decision_positions(decision: dict[str, Any]) -> dict[str, Any]:
     """Name the source message behind each position of a Decision: current, open, superseded."""
 
     def message(item: dict[str, Any]) -> str | None:
-        return (item.get("source") or {}).get("message_id")
+        from memos.project_dbs.evidence import source_records
+
+        return next((s["message_id"] for s in source_records(item) if s.get("message_id")), None)
 
     return {
         "decision_id": decision.get("id"),

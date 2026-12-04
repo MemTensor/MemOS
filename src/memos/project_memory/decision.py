@@ -68,7 +68,9 @@ def update_inputs(
                     "members": [dec.user_labels.get(u, u) for u in it.user_ids],
                     "time": it.time,
                     "text": it.content,
-                    "quote": cut_at_sentence(it.source.quote or "", LIMITS.quote)[0],
+                    "quote": cut_at_sentence(
+                        next((s.quote for s in it.sources if s.quote), ""), LIMITS.quote
+                    )[0],
                 }
             )
         olds.append({"id": dec.id, "topic": topic_name, "items": items})
@@ -160,7 +162,9 @@ def decide(draft: DecisionDraft, row: dict[str, Any], candidates: dict[str, Deci
         same_as = None
     plan.same_as = same_as
 
-    if same_as is None and dec.source.message_id and dec.source.message_id == draft.message_id:
+    if same_as is None and any(
+        s.message_id and s.message_id == draft.message_id for s in dec.sources
+    ):
         # One message stating several rules yields sibling decisions; a member does not revise
         # a rule with the next clause of the same sentence.
         plan.decision_id = None
@@ -224,7 +228,9 @@ def new_decision(draft: DecisionDraft, ep: Episode, topic_id: str) -> Decision:
         content=draft.content or "",
         time=draft.time,
         user_ids=[draft.user_id],
-        source=Source(ep.conversation_id, draft.message_id, draft.quote),
+        sources=[
+            Source(ep.conversation_id, draft.message_id, draft.quote, draft.submitter_ids, ep.id)
+        ],
         category=draft.category,
         reason=draft.change_reason or "",
         user_labels={draft.user_id: draft.name},
@@ -244,8 +250,10 @@ def apply(
     out = Decision.from_node(dec.id, dec.content, {"project": dec.to_project()})
     u = draft.user_id
     out.user_labels[u] = draft.name
-    src = Source(conversation_id, draft.message_id, draft.quote)
-    new_item = ConflictItem(0, draft.content or "", draft.time, [u], src)
+    source = Source(
+        conversation_id, draft.message_id, draft.quote, draft.submitter_ids, draft.episode_id
+    )
+    new_item = ConflictItem(0, draft.content or "", draft.time, [u], [source])
     before = {c.seq: c.content for c in out.conflicts}
     h0 = len(out.history)
 
@@ -256,9 +264,9 @@ def apply(
                 item.content,
                 item.time,
                 list(item.user_ids),
-                item.source,
+                item.sources,
                 reason,
-                src,
+                [source],
             )
         )
 
@@ -302,24 +310,26 @@ def apply(
         if out.item_of(u) == target:
             return None, plan
         move_out(target)
-        grp = out.user_ids if target == "current" else out.conflict(target).user_ids
-        grp.append(u)
+        supported = out if target == "current" else out.conflict(target)
+        supported.user_ids.append(u)
+        if source not in supported.sources:
+            supported.sources.append(source)
 
     elif action == OP_CONFLICT:
         mine = out.item_of(u)
         if mine and mine.startswith("c"):
             c = out.conflict(mine)  # 他已有自己独占的一项：更新那一项
             if len(c.user_ids) == 1:
-                c.content, c.time, c.source = new_item.content, new_item.time, src
+                c.content, c.time, c.sources = new_item.content, new_item.time, [source]
             else:
                 move_out(None)
                 out.conflicts.append(
-                    ConflictItem(_next_seq(out), new_item.content, new_item.time, [u], src)
+                    ConflictItem(_next_seq(out), new_item.content, new_item.time, [u], [source])
                 )
         else:
             move_out(None)
             out.conflicts.append(
-                ConflictItem(_next_seq(out), new_item.content, new_item.time, [u], src)
+                ConflictItem(_next_seq(out), new_item.content, new_item.time, [u], [source])
             )
 
     elif action == OP_REWRITE:
@@ -329,13 +339,13 @@ def apply(
             # 并入某一项不一致结论：它成为当前结论，原结论进历史，其余各项保留
             item = out.conflict(plan.merge_with)
             out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
-            out.content, out.time, out.source = item.content, item.time, item.source
+            out.content, out.time, out.sources = item.content, item.time, item.sources
             out.user_ids = list(item.user_ids) + ([u] if u not in item.user_ids else [])
         else:
-            out.content, out.time, out.source, out.user_ids = (
+            out.content, out.time, out.sources, out.user_ids = (
                 new_item.content,
                 new_item.time,
-                src,
+                [source],
                 [u],
             )
         move_out("current")
@@ -347,7 +357,7 @@ def apply(
         for key, it in out.items().items():
             if key != chosen_key:
                 to_history(it, reason)
-        out.content, out.source = chosen.content, chosen.source
+        out.content, out.sources = chosen.content, chosen.sources
         out.user_ids = list(chosen.user_ids) + ([u] if u not in chosen.user_ids else [])
         out.time = draft.time
         out.conflicts = []
@@ -355,6 +365,10 @@ def apply(
     else:
         raise ValueError(f"未知动作 {action}")
 
+    if (
+        action == OP_RESOLVE or (action == OP_REWRITE and plan.merge_with)
+    ) and source not in out.sources:
+        out.sources = [*out.sources, source]
     out.version += 1
     out.rev = dec.rev
     out.check()

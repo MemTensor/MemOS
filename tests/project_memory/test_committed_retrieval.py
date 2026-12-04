@@ -72,14 +72,15 @@ def _episode(store, space, eid, text, domain):
         )
         cursor.execute(
             """INSERT INTO add_jobs(episode_id, project_id, space_id, conversation_key, user_id,
-                          task_ids, domains, stage, attempt, accept_time, organize_result)
-               VALUES (%s,%s,%s,%s,'user','{task}',%s,'committing',1,now(),%s)""",
+                          task_ids, domain_ids, stage, attempt, accept_time, organize_result)
+               VALUES (%s,%s,%s,%s,'user','{task}',ARRAY(SELECT id FROM domains WHERE space_id=%s AND domain=%s),4,1,now(),%s)""",
             (
                 eid,
                 project_id,
                 space,
                 eid,
-                [domain],
+                space,
+                domain,
                 json_value(
                     {
                         "work": {"token": "t"},

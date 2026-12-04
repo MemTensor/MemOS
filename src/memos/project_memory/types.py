@@ -16,6 +16,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from memos.project_dbs.evidence import source_records, source_user_ids
+
 
 # ── memory_type ────────────────────────────────────────────────────────────
 
@@ -198,23 +200,24 @@ class Msg:
 
 @dataclass
 class Source:
-    """一项结论出自哪里：哪个会话、哪条消息、哪句原话。"""
-
     conversation_id: str = ""
     message_id: str = ""
     quote: str = ""
+    user_ids: list[str] = field(default_factory=list)
+    episode_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
-            "conversation_id": self.conversation_id,
-            "message_id": self.message_id,
-            "quote": self.quote,
-        }
+        return asdict(self)
 
     @classmethod
-    def from_json(cls, d: dict[str, Any] | None) -> Source:
-        d = d or {}
-        return cls(d.get("conversation_id", ""), d.get("message_id", ""), d.get("quote", ""))
+    def from_json(cls, data: dict[str, Any]) -> Source:
+        return cls(
+            data.get("conversation_id") or "",
+            data.get("message_id") or "",
+            data.get("quote") or "",
+            source_user_ids(data),
+            data.get("episode_id"),
+        )
 
 
 @dataclass
@@ -325,14 +328,7 @@ class Topic:
         return f"{self.name}\n{self.summary}\n{self.description}"
 
     def related_user_ids(self) -> set[str]:
-        out: set[str] = set()
-        for s in self.sources:
-            uid = s.get("user_id")
-            if isinstance(uid, list):
-                out.update(uid)
-            elif uid:
-                out.add(uid)
-        return out
+        return {user for source in self.sources for user in source_user_ids(source)}
 
     def related_agent_ids(self) -> set[str]:
         out: set[str] = set()
@@ -389,6 +385,8 @@ class DecisionDraft:
     user_id: str = ""
     name: str = ""
     time: str = ""
+    submitter_ids: list[str] = field(default_factory=list)
+    episode_id: str | None = None
 
 
 @dataclass
@@ -397,7 +395,7 @@ class ConflictItem:
     content: str
     time: str
     user_ids: list[str] = field(default_factory=list)
-    source: Source = field(default_factory=Source)
+    sources: list[Source] = field(default_factory=list)
     id: str | None = None  # stored child row; None until storage writes it
 
     def to_json(self) -> dict[str, Any]:
@@ -407,7 +405,7 @@ class ConflictItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
-            "source": self.source.to_json(),
+            "sources": [s.to_json() for s in self.sources],
         }
 
     @classmethod
@@ -417,7 +415,7 @@ class ConflictItem:
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            source=Source.from_json(d.get("source")),
+            sources=[Source.from_json(s) for s in source_records(d, "sources")],
             id=d.get("id"),
         )
 
@@ -428,9 +426,9 @@ class HistoryItem:
     content: str
     time: str
     user_ids: list[str] = field(default_factory=list)
-    source: Source = field(default_factory=Source)
+    sources: list[Source] = field(default_factory=list)
     reason: str = ""
-    change_source: Source = field(default_factory=Source)
+    change_sources: list[Source] = field(default_factory=list)
     id: str | None = None  # stored child row; None until storage writes it
 
     def to_json(self) -> dict[str, Any]:
@@ -440,9 +438,9 @@ class HistoryItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
-            "source": self.source.to_json(),
+            "sources": [s.to_json() for s in self.sources],
             "reason": self.reason,
-            "change_source": self.change_source.to_json(),
+            "change_sources": [s.to_json() for s in self.change_sources],
         }
 
     @classmethod
@@ -452,9 +450,9 @@ class HistoryItem:
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            source=Source.from_json(d.get("source")),
+            sources=[Source.from_json(s) for s in source_records(d, "sources")],
             reason=d.get("reason", "") or "",
-            change_source=Source.from_json(d.get("change_source")),
+            change_sources=[Source.from_json(s) for s in source_records(d, "change_sources")],
             id=d.get("id"),
         )
 
@@ -473,7 +471,7 @@ class Decision:
     content: str = ""
     time: str = ""
     user_ids: list[str] = field(default_factory=list)
-    source: Source = field(default_factory=Source)
+    sources: list[Source] = field(default_factory=list)
     conflicts: list[ConflictItem] = field(default_factory=list)
     history: list[HistoryItem] = field(default_factory=list)
     version: int = 1
@@ -485,7 +483,7 @@ class Decision:
     def items(self) -> dict[str, ConflictItem]:
         """在用的各项 I(D)：current、c1、c2……（给第二次调用、也给代码护栏用）。"""
         out = {
-            "current": ConflictItem(0, self.content, self.time, list(self.user_ids), self.source)
+            "current": ConflictItem(0, self.content, self.time, list(self.user_ids), self.sources)
         }
         for c in self.conflicts:
             out[f"c{c.seq}"] = c
@@ -522,7 +520,7 @@ class Decision:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
-            "source": self.source.to_json(),
+            "sources": [s.to_json() for s in self.sources],
             "conflicts": [c.to_json() for c in self.conflicts],
             "history": [h.to_json() for h in self.history],
             "version": self.version,
@@ -541,7 +539,7 @@ class Decision:
             content=d.get("content") or memory,
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            source=Source.from_json(d.get("source")),
+            sources=[Source.from_json(s) for s in source_records(d, "sources")],
             conflicts=[ConflictItem.from_json(c) for c in d.get("conflicts") or []],
             history=[HistoryItem.from_json(h) for h in d.get("history") or []],
             version=int(d.get("version", 1)),
@@ -673,7 +671,7 @@ class ExperienceCard:
             last_supported_at=info.get("last_supported_at", ""),
             merged_into=info.get("merged_into", ""),
             node_status=p.get("status", "activated"),
-            sources=list(p.get("sources") or []),
+            sources=source_records(p),
             history=list(p.get("history") or []),
         )
 
