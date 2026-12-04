@@ -1,8 +1,8 @@
 """S4 decisions and experiences: merge the Drafts of attached Episodes into their Topics.
 
 S3 attached the Episode (and any staged Episodes its Formation moved) to Topics and stored the
-plan in organize_result.attached_plan. S4 reloads the Topics' current entries
-(`refresh_attached_plan`), merges the Drafts with the decision / experience models
+plan in organize_result.topic_plan. S4 reloads the Topics' current entries
+(`refresh_topic_plan`), merges the Drafts with the decision / experience models
 (`prepare_merge`), embeds the projection (`index_changeset`) and commits it with
 `commit_changeset` in the stage transaction: the entries, the receipt (the Topic ids make the
 derived outcome committed; without them the Episode stays staged), and the receipts of the
@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import Any
 
 from memos.project_dbs.item import AddJob, AddStage
-from memos.project_memory.add_attachment import refresh_attached_plan
+from memos.project_memory.add_attachment import refresh_topic_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import prepare_merge
@@ -45,12 +45,12 @@ class EntryStep(AddStep):
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
-        plan = episode["attached_plan"]
+        plan = episode["topic_plan"]
         if not plan:
             raise EpisodeFenceError("The Episode has no attached Topics")
         # The overview is generated beside the entries, from the same attachment.
         self.ctx.wake_metadata()
-        plan = refresh_attached_plan(self.store, plan)
+        plan = refresh_topic_plan(self.store, plan)
         changeset = index_changeset(
             prepare_merge(self.ctx.hub, plan),
             self.ctx.embedder,

@@ -28,7 +28,7 @@ from memos.log import get_logger
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
-from .add_attachment import attach_formation, pending_formation_plans, refresh_attached_plan
+from .add_attachment import attach_formation, pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_chunks import SourceChunks
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
@@ -356,7 +356,7 @@ class EpisodeAddRuntime:
             self.metadata.wake()
         for _ in range(3):
             if plan.get("attachment"):
-                plan = refresh_attached_plan(self.store, plan)
+                plan = refresh_topic_plan(self.store, plan)
             changeset = index_changeset(
                 prepare_merge(self.hub, plan),
                 self.embedder,

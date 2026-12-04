@@ -31,7 +31,7 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 state; status active (staged), moved (committed: episodes.topic_id set and
                 add_jobs.topic_ids once its entries are committed), archived /
                 long_unassigned (skipped: its drafts are dropped);
-- attached_plan S3's Topic assignments (with the attachment key) that S4 merges into;
+- topic_plan S3's Topic assignments (with the attachment key) that S4 merges into;
 - last_error    the last retryable error (PipelineError shape); add_jobs.error is the final one;
 - warnings      warnings raised before the commit (e.g. BOUNDARY_MODEL_UNAVAILABLE).
 """
@@ -66,7 +66,7 @@ PERSISTENT_KEYS = (
     "lanes",
     "staged",
     "last_error",
-    "attached_plan",
+    "topic_plan",
     "warnings",
 )
 # organize_result reduced to its persistent keys; bind list(PERSISTENT_KEYS) as the parameter.
@@ -164,7 +164,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "anchor_keys": anchor_keys(anchors),
         "draft_notes": extract.get("draft_notes") or [],
         "boundary": kept.get("boundary"),
-        "attached_plan": kept.get("attached_plan"),
+        "topic_plan": kept.get("topic_plan"),
         "commit_key": receipt.get("commit_key"),
         "result": {**receipt, "topic_ids": list(row["topic_ids"] or [])},
         "created_topic_ids": receipt.get("created_topic_ids") or [],
