@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from memos.project_dbs.evidence import source_records, source_user_ids
 
@@ -689,14 +689,11 @@ class ProjectTaskView(BaseModel):
     """任务在这个项目里留下的记忆视图（memory_views.project）。"""
 
     memory_ids: list[str] = Field(default_factory=list)  # 提交回执里的主题
-    open_episode_messages: int = 0  # 仍在积累中的 Episode 里本任务的消息数（多 Space 去重）
-    error: dict[str, Any] | None = None  # failed 时的第一个错误
 
 
 class ProjectMemoryViews(BaseModel):
-    added: int = 0
-    updated: int = 0
-    deleted: int = 0
+    # A mixed task also carries the personal scheduler's original views.
+    model_config = ConfigDict(extra="allow")
     project: ProjectTaskView
 
 
