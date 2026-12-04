@@ -113,7 +113,7 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
     with add_store.transaction() as cursor:
 
         def finish(episode_id, topic_ids, staged=None, summary=None):
-            result = {"extraction": {"at": "2026-11-19T00:00:00+00:00"}}
+            result = {"extract": {"at": "2026-11-19T00:00:00+00:00", "windows_done": 1}}
             if staged:
                 result["staged"] = {"status": staged, "at": "2026-11-19T00:00:00+00:00"}
             # The outcome is derived: Topic ids mean committed; a staged Episode keeps drafts.

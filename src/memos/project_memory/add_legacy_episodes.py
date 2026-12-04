@@ -273,7 +273,7 @@ def rebuild_legacy_trajectories(
         organize = {"task_ranges": task_ranges, "task_owners": task_owners}
         if episode["closed_at"]:
             organize["close"] = {"reason": "legacy", "at": episode["closed_at"].isoformat()}
-            organize["extraction"] = {"at": episode["closed_at"].isoformat(), "status": "legacy"}
+            organize["extract"] = {"at": episode["closed_at"].isoformat(), "status": "legacy"}
         jobs.append(
             {
                 "episode_id": episode["id"],
