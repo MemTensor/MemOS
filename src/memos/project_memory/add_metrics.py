@@ -236,11 +236,9 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
                   (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
                   (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
                       AS accepted_at,
-                  j.organize_result ? 'extract' AS extracted,
-                  COALESCE(t.extra->'metadata_pending' ? e.id, false) AS metadata_pending
+                  j.organize_result ? 'extract' AS extracted
            FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
            JOIN spaces s ON s.id = j.space_id
-           LEFT JOIN topics t ON t.id = e.topic_id AND t.space_id = e.space_id
            WHERE s.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
              AND j.organize_result->'task_owners'->%s->>'user_id' = %s
            ORDER BY e.create_time, j.episode_id""",
@@ -314,7 +312,6 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
         task_usage.append(attribute(timeline["usage"], episode_weights).get(task_id, []))
         complete = complete and bool(
             timeline["_finished"]
-            and not episode["metadata_pending"]
             and not timeline["unfinished_stages"]
             and not any(
                 row["calls_without_usage"] or row["failed_calls"] for row in timeline["usage"]

@@ -84,9 +84,6 @@ def test_stage3_persists_real_ownership_once_before_entries(store):
     (topic,) = store.read_topics("space")
     assert topic["id"] == attached["assignments"][0]["topic"]["id"] != "placeholder"
     assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
-    assert topic["extra"]["metadata_generation"] == 1
-    assert topic["extra"]["metadata_pending"] == ["one"]
-    assert topic["extra"]["metadata_context"] == ["one"]
     assert topic["timeline"] == []
     current = store.load_episode("one")
     assert current["topic_id"] == topic["id"] and current["topic_plan"] == attached
@@ -106,20 +103,25 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-def test_entry_commit_keeps_independent_metadata_and_replays_once(store, standalone):
+def test_entry_commit_writes_the_stage3_overview_and_replays_once(store, standalone):
+    """S4 commits the summary and description S3 put in the plan with the entries, over a
+    header another Episode rewrote in the meantime, and a replay changes nothing."""
     from memos.project_memory.add_commit import commit_formation
     from memos.project_memory.add_merge import prepare_merge
 
     plan = make_plan(store, "one", standalone=standalone)
+    plan["assignments"][0]["metadata"] = {
+        "topic_summary": "连接池大小",
+        "topic_description": "连接池调为 16。",
+    }
     attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
+    assert attached["assignments"][0]["metadata"] == plan["assignments"][0]["metadata"]
     edit = prepare_merge(None, attached)
-    edit["attachment"] = attached["attachment"]
     old = attached["assignments"][0]["topic"]
-    # Simulate a metadata-only write after Stage 4 read its Entry baseline.
+    # Another Episode's S4 rewrote the header after this merge read its baseline.
     with store.transaction() as cur:
         cur.execute(
-            """UPDATE topics SET topic_summary = 'generated', topic_description = 'verified',
-               extra = extra || '{"metadata_writes":1,"metadata_pending":[]}'::jsonb,
+            """UPDATE topics SET topic_summary = 'earlier', topic_description = 'earlier',
                embedding = '[1,0,0]'::vector, version = version + 1 WHERE id = %s""",
             (old["id"],),
         )
@@ -137,12 +139,11 @@ def test_entry_commit_keeps_independent_metadata_and_replays_once(store, standal
     assert receipt["created_topic_ids"] == [old["id"]]
     (topic,) = store.read_topics("space")
     assert (topic["topic_summary"], topic["topic_description"], topic["embedding"]) == (
-        "generated",
-        "verified",
-        "[1,0,0]",
+        "连接池大小",
+        "连接池调为 16。",
+        "[0,1,0]",
     )
     assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
-    assert topic["extra"]["metadata_context"] == []
     assert pending_formation_plans(store) == []
     assert store.load_episode("one")["topic_plan"] is None
 
@@ -261,10 +262,10 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
         entries = {row["id"]: row["vector"] for row in cur.fetchall()}
         cur.execute("SELECT embedding::text AS vector, extra FROM topics WHERE id=%s", (old["id"],))
         topic = cur.fetchone()
-    # The overview keeps the legacy model; Entries switch model only with their vectors.
+    # Entries and the Topic header switch model only with their vectors, written together.
     entry_model = topic["extra"]["embedding_model_id"]
     overview_model = topic["extra"].get("topic_embedding_model_id", entry_model)
-    assert (overview_model, topic["vector"]) == ("legacy", "[1,0,0]")
     expected = ("next", "[0,1,0]") if mode == "new_model" else ("legacy", "[1,0,0]")
+    assert (overview_model, topic["vector"]) == expected
     assert (entry_model, entries[did]) == expected
     assert (entry_model, entries[old["timeline"][0]["id"]]) == expected

@@ -1,12 +1,12 @@
 """S4 decisions and experiences: merge the Drafts of attached Episodes into their Topics.
 
 S3 attached the Episode (and any staged Episodes its Formation moved) to Topics and stored the
-plan in organize_result.topic_plan. S4 reloads the Topics' current entries
-(`refresh_topic_plan`), merges the Drafts with the decision / experience models
-(`prepare_merge`), embeds the projection (`index_changeset`) and commits it with
-`commit_changeset` in the stage transaction: the entries, the receipt (the Topic ids make the
-derived outcome committed; without them the Episode stays staged), and the receipts of the
-moved Episodes.
+plan in organize_result.topic_plan, with the summary and description S3 generated for each
+Topic. S4 reloads the Topics' current entries (`refresh_topic_plan`), merges the Drafts with the
+decision / experience models (`prepare_merge`), embeds the projection and the Topic header
+(`index_changeset`) and commits it with `commit_changeset` in the stage transaction: the
+entries, the summary and description, the receipt (the Topic ids make the derived outcome
+committed; without them the Episode stays staged), and the receipts of the moved Episodes.
 
 The commit goes through the writer's entry lanes: other Episodes committing to the same Topic
 in the meantime (new timeline, experiences or decisions, its sources and anchors) are no
@@ -26,7 +26,7 @@ from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_attachment import refresh_topic_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import prepare_merge
+from memos.project_memory.add_merge import attach_metadata, prepare_merge
 
 from .common import AddResult, AddStep
 from .topics import commit_key
@@ -48,8 +48,9 @@ class EntryStep(AddStep):
         plan = episode["topic_plan"]
         if not plan:
             raise EpisodeFenceError("The Episode has no attached Topics")
-        # The overview is generated beside the entries, from the same attachment.
-        self.ctx.wake_metadata()
+        if any("metadata" not in assignment for assignment in plan["assignments"]):
+            # A plan S3 stored before it generated the summary (an earlier release).
+            plan = attach_metadata(self.ctx.hub, plan)
         plan = refresh_topic_plan(self.store, plan)
         changeset = index_changeset(
             prepare_merge(self.ctx.hub, plan),
