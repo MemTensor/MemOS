@@ -239,8 +239,9 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
                   j.organize_result ? 'extraction' AS extracted,
                   COALESCE(t.extra->'metadata_pending' ? e.id, false) AS metadata_pending
            FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+           JOIN spaces s ON s.id = j.space_id
            LEFT JOIN topics t ON t.id = e.topic_id AND t.space_id = e.space_id
-           WHERE j.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
+           WHERE s.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
              AND j.organize_result->'task_owners'->%s->>'user_id' = %s
            ORDER BY e.create_time, j.episode_id""",
         (task_id, project_id, task_id, task_id, user_id),
@@ -262,9 +263,9 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
                   (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
            FROM add_jobs j
            CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
-           WHERE j.project_id = %s AND j.episode_id = ANY(%s::text[])
+           WHERE j.episode_id = ANY(%s::text[])
            ORDER BY j.episode_id, at, events.ordinality""",
-        (project_id, episode_ids),
+        (episode_ids,),
     )
     events: dict[str, list[dict]] = defaultdict(list)
     sizes: dict[tuple[str, str], int] = {}

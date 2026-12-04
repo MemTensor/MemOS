@@ -157,12 +157,14 @@ def upgrade_add_jobs(cursor: Any, schema: str = SCHEMA) -> bool:
         if not _exists(cur, schema, "add_episode_events"):
             return changed
 
-        # Include only events for a job in the same project. Very old Episodes that
-        # were migrated without a job retain their events in a legacy backup.
+        # Include only events for a job in the same project (its Space's). Very old Episodes
+        # that were migrated without a job retain their events in a legacy backup.
         cur.execute(
             f"""WITH copied AS (
-                    DELETE FROM {schema}.add_episode_events e USING {schema}.add_jobs j
-                    WHERE e.episode_id = j.episode_id AND e.project_id = j.project_id
+                    DELETE FROM {schema}.add_episode_events e
+                    USING {schema}.add_jobs j, {schema}.spaces s
+                    WHERE e.episode_id = j.episode_id AND s.id = j.space_id
+                      AND e.project_id = s.project_id
                     RETURNING e.*
                 ), batches AS (
                     SELECT episode_id, jsonb_agg(jsonb_build_object(
@@ -180,6 +182,23 @@ def upgrade_add_jobs(cursor: Any, schema: str = SCHEMA) -> bool:
             )
         else:
             cur.execute(f"DROP TABLE {schema}.add_episode_events")
+        return True
+
+
+def retire_add_job_columns(cursor: Any, schema: str = SCHEMA) -> bool:
+    """Drop the add_jobs copies of other tables' columns, under the schema init lock: the
+    tenant is spaces.project_id (through space_id) and the claim gates read
+    episodes.previous_episode_id. Returns whether anything changed."""
+    with tuple_cursor(cursor) as cur:
+        columns = _columns(cur, schema, "add_jobs")
+        if "organize_result" not in columns:
+            return False  # a very old queue layout, retained for offline import
+        retired = sorted({"project_id", "previous_episode_id"} & columns)
+        if not retired:
+            return False
+        # Its foreign key and index go with previous_episode_id.
+        drops = ", ".join(f"DROP COLUMN {name}" for name in retired)
+        cur.execute(f"ALTER TABLE {schema}.add_jobs {drops}")
         return True
 
 
