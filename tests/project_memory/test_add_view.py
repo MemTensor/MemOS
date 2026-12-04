@@ -174,7 +174,7 @@ def test_clear_deletes_staged_episodes(add_store, project_db):
     ).closed_episode_ids
     with add_store.transaction() as cursor:
         cursor.execute(
-            """UPDATE add_jobs SET stage = 'done', outcome = 'staged',
+            """UPDATE add_jobs SET stage = 5, outcome = 'staged',
                       organize_result = organize_result || '{"staged": {"status": "active",
                                                                         "domain": "dev"}}'
                WHERE episode_id = %s""",

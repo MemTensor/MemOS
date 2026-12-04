@@ -99,7 +99,7 @@ def test_existing_decision_rewrite_retains_history_and_does_not_mutate_snapshot(
     assert proposed["decisions"][0]["history"][1]["content"] == "池大小设为 8"
     assert proposed["decisions"][0]["history"][1]["reason"] == (reason or "")
     assert proposed["decisions"][0]["reason"] == (reason or "")
-    assert proposed["decisions"][0]["source"]["message_id"] == "message"
+    assert proposed["decisions"][0]["sources"][0]["message_id"] == "message"
     assert change["kind"] == "modify"
     assert data == frozen
     assert writer.calls == ["dec.update"]
@@ -136,6 +136,7 @@ def test_m05_adds_experience_from_draft_with_evidence():
     draft = {
         "kind": "experience",
         "content": "池大小设为 16",
+        "source": {"user_id": "submitter"},
         "card": {"task_intent": "调整池", "principle": "池大小设为 16"},
     }
     writer = Writer()
@@ -143,6 +144,8 @@ def test_m05_adds_experience_from_draft_with_evidence():
     (experience,) = change["topics"][0]["topic"]["experiences"]
     assert experience["card"]["principle"] == "池大小设为 16"
     assert experience["sources"][0]["message_id"] == "message"
+    assert experience["sources"][0]["user_ids"] == ["submitter"]
+    assert "role_id" not in experience["sources"][0]
     assert experience["user_ids"] == ["user"]
     assert change["kind"] == "append"
     assert not writer.calls
@@ -159,7 +162,7 @@ def test_same_conversation_provenance_merges_members_additively():
     change = prepare_merge(Writer(), data)
     assert change["kind"] == "append"
     (source,) = change["topics"][0]["topic"]["sources"]
-    assert source["user_id"] == ["earlier", "user"]
+    assert source["user_ids"] == ["earlier", "user"]
     concurrent = {
         **topic,
         "version": 2,
@@ -167,7 +170,7 @@ def test_same_conversation_provenance_merges_members_additively():
     }
     rebased = rebase_append_only(change, [concurrent])
     (source,) = rebased["topics"][0]["topic"]["sources"]
-    assert source["user_id"] == ["concurrent", "earlier", "user"]
+    assert source["user_ids"] == ["concurrent", "earlier", "user"]
 
 
 def test_experience_update_preserves_migrated_topic_links():
@@ -548,10 +551,10 @@ def test_decision_update_shows_the_original_quotes():
     decision = Decision(
         content="默认 true",
         user_ids=["alice"],
-        source=Source("conv", "m1", "Default to `true` everywhere."),
+        sources=[Source("conv", "m1", "Default to `true` everywhere.")],
     )
     decision.conflicts.append(
-        ConflictItem(1, "默认 auto", None, ["carol"], Source("conv", "m3", "Use `auto`."))
+        ConflictItem(1, "默认 auto", None, ["carol"], [Source("conv", "m3", "Use `auto`.")])
     )
     inputs = update_inputs([draft], [decision], "bail")
     assert inputs["new"][0]["quote"] == "Default to `false` in CI."

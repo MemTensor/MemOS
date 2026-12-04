@@ -19,8 +19,8 @@ Topic times: `first_chat_time` / `last_chat_time` are the conversation times the
 works with; `create_time` / `update_time` are read only (modification times written by
 storage, used by the public read projection).
 
-Field mapping (spec item.py): entry `time` <-> `chat_time`; a decision's `source` is the first
-of `extra.sources`; experience evidence `content` / `segment_id` <-> `quote` / `episode_id`; a
+Field mapping (spec item.py): entry `time` <-> `chat_time`; decision evidence is stored in
+`extra.sources`; experience evidence `content` / `segment_id` <-> `quote` / `episode_id`; a
 retired experience (confidence below the floor) is stored ARCHIVED with its confidence clamped
 to the model's range. Keys the models do not declare stay in `extra` (JsonPart keeps them);
 Add's own entry counter (`version` in the dicts) is `extra.item_version`.
@@ -34,6 +34,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.item import (
     ConflictCard,
     Decision,
@@ -131,10 +132,6 @@ def current_schema(cursor: Any) -> str:
 
 
 # ---------- read: models -> Add dicts ----------
-def _source_dict(source: EntrySource | None) -> dict:
-    return source.model_dump(mode="json") if source is not None else {}
-
-
 def _decision_item(entry: Decision) -> dict:
     extra = entry.extra.model_dump(mode="json")
     sources = extra.pop("sources", [])
@@ -146,7 +143,6 @@ def _decision_item(entry: Decision) -> dict:
         "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
-        "source": sources[0] if sources else {},
         "sources": sources,
         "user_labels": labels,
         "version": version,
@@ -158,8 +154,8 @@ def _decision_item(entry: Decision) -> dict:
                 "time": _iso(card.chat_time),
                 "user_ids": list(card.user_ids),
                 "reason": card.reason or "",
-                "source": _source_dict(card.source),
-                "change_source": _source_dict(card.change_source),
+                "sources": [s.model_dump(mode="json") for s in card.sources],
+                "change_sources": [s.model_dump(mode="json") for s in card.change_sources],
             }
             for seq, card in enumerate(entry.history, 1)
         ],
@@ -170,7 +166,7 @@ def _decision_item(entry: Decision) -> dict:
                 "content": card.content,
                 "time": _iso(card.chat_time),
                 "user_ids": list(card.user_ids),
-                "source": _source_dict(card.source),
+                "sources": [s.model_dump(mode="json") for s in card.sources],
             }
             for seq, card in enumerate(entry.conflicts, 1)
         ],
@@ -284,23 +280,13 @@ def _entry_source(raw: Any) -> EntrySource | None:
         return None
     data = {key: value for key, value in raw.items() if key not in _SOURCE_KEYS}
     data.update({key: raw.get(key) or None for key in _SOURCE_KEYS})
-    if not any(data[key] for key in _SOURCE_KEYS):
+    if not any(data[key] for key in _SOURCE_KEYS) and not source_user_ids(data):
         return None
     return EntrySource.model_validate(data)
 
 
-def _decision_sources(item: dict) -> list[EntrySource]:
-    """`extra.sources`: the stored list while its first item is still the current source, else
-    the current source alone (a rewrite replaces them; a resolution sets them explicitly)."""
-    current = _entry_source(item.get("source"))
-    listed = [s for s in (_entry_source(raw) for raw in item.get("sources") or []) if s]
-    if listed and current and _same_quote(listed[0], current):
-        return listed
-    return [current] if current else []
-
-
-def _same_quote(left: EntrySource, right: EntrySource) -> bool:
-    return all(getattr(left, key) == getattr(right, key) for key in ("message_id", "quote"))
+def _entry_sources(record: dict, field: str = "sources") -> list[EntrySource]:
+    return [s for raw in source_records(record, field) if (s := _entry_source(raw)) is not None]
 
 
 def child_key(decision_id: str, kind: str, seq: int) -> str:
@@ -326,8 +312,8 @@ def _cards(
                 chat_time=aware_time(raw.get("time"), fallback),
                 user_ids=list(raw.get("user_ids") or []),
                 reason=raw.get("reason") or None,
-                source=_entry_source(raw.get("source")),
-                change_source=_entry_source(raw.get("change_source")),
+                sources=_entry_sources(raw, "sources"),
+                change_sources=_entry_sources(raw, "change_sources"),
                 # History is append-only: only a new child row takes a vector.
                 embedding=None if card_id else _vector(vectors, child_key(decision_id, "h", seq)),
             )
@@ -338,7 +324,7 @@ def _cards(
             content=raw.get("content") or "",
             chat_time=aware_time(raw.get("time"), fallback),
             user_ids=list(raw.get("user_ids") or []),
-            source=_entry_source(raw.get("source")),
+            sources=_entry_sources(raw, "sources"),
             # Conflicts are rewritten wholesale, so every item takes its vector.
             embedding=_vector(vectors, child_key(decision_id, "c", raw.get("seq") or seq)),
         )
@@ -367,7 +353,7 @@ _DECISION_KEYS = {
 def _decision_model(item: dict, fallback: datetime, vectors: dict, *, new: bool) -> Decision:
     extra = {key: value for key, value in item.items() if key not in _DECISION_KEYS}
     extra.update(
-        sources=_decision_sources(item),
+        sources=_entry_sources(item),
         user_labels=dict(item.get("user_labels") or {}),
         **{ITEM_VERSION: item.get("version") or 1},
     )
@@ -431,7 +417,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
         card=ExperienceCard.model_validate(card),
         exp_status=status if status in ("verified", "candidate", "failed_attempt") else "candidate",
         confidence=min(CONF_MAX, max(CONF_MIN, confidence)),
-        sources=[_evidence(raw) for raw in item.get("sources") or [] if isinstance(raw, dict)],
+        sources=[_evidence(raw) for raw in source_records(item)],
         **{ITEM_VERSION: item.get("version") or 1},
     )
     return Experience(
@@ -496,16 +482,20 @@ def _comparable(model: Any) -> str:
 
 
 def topic_sources(topic: dict) -> list[Source]:
-    """`sources` items: {conversation_id, user_id: [role ids], agent_id: first agent or None}."""
+    """`sources` items: {conversation_id, user_ids: [role ids], agent_id: first agent or None}."""
     sources = []
     for raw in topic.get("sources") or []:
         if not isinstance(raw, dict):
             continue
         agents = as_list(raw.get("agent_id"))
-        data = {k: v for k, v in raw.items() if k not in ("conversation_id", "user_id", "agent_id")}
+        data = {
+            k: v
+            for k, v in raw.items()
+            if k not in ("conversation_id", "user_ids", "user_id", "agent_id")
+        }
         data.update(
             conversation_id=raw.get("conversation_id") or None,
-            user_id=list(dict.fromkeys(as_list(raw.get("user_id")))),
+            user_ids=source_user_ids(raw),
             agent_id=agents[0] if agents else None,
         )
         sources.append(Source.model_validate(data))

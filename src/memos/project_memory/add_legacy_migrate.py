@@ -212,6 +212,11 @@ def plan_migration(
     plan.episodes, plan.messages, plan.add_jobs = rebuild_legacy_trajectories(
         archive.nodes, spaces, topics, project_id, AcceptanceSettings.from_env(), plan.exceptions
     )
+    from .add_store import STAGE_NUMBER
+
+    for job in plan.add_jobs:
+        job["stage"] = STAGE_NUMBER[job["stage"]]
+        job["domain_ids"] = [domains[(job["space_id"], name)] for name in job.pop("domains")]
     return plan
 
 
