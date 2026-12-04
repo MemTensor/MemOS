@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.item import AddStage
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
+from memos.project_memory.types import as_list
 
 from .add_layout import aware_time, load_topics
 
@@ -179,17 +180,22 @@ def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -
     bounds = [*turn_starts(out), len(out)]
     ranges = episode.get("task_ranges") or {}
     owners = episode.get("task_owners") or {}
-    fallback = (episode.get("task_ids") or [None])[0]
+    tasks = episode.get("task_ids") or []
+    sole_task = tasks[0] if len(tasks) == 1 else None
     for begin, end in pairwise(bounds):
         group = out[begin:end]
         source = next((m for m in group if m["role"] != "system"), group[0])
         for message in group:
-            task = task_at(ranges, message["message_seq"]) or fallback
+            task = task_at(ranges, message["message_seq"]) or message.get("task_id") or sole_task
             owner = owners.get(task) or {}
+            caller = owner.get("user_id") or (
+                episode.get("user_id") if sole_task and task == sole_task else None
+            )
             message.update(
                 turn_id=source["message_id"],
                 origin_task_id=task,
-                origin_user_id=owner.get("user_id") or episode.get("user_id"),
+                origin_user_id=caller,
+                submitter_ids=owner.get("member_ids") or as_list(caller),
                 accepted_at=message["accept_time"],
                 conversation_id=conversation_id_of(message["conversation_key"]),
             )

@@ -15,15 +15,12 @@ from memos.api.product_models import (
     APISearchRequest,
     ProjectEntryListRequest,
     ProjectListRequest,
-    ProjectMessagesRequest,
 )
 from memos.exceptions import ConfigurationError
 from memos.log import get_logger
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval
 from memos.project_memory.store import (
-    AmbiguousMemoryError,
-    EvidenceUnavailableError,
     Hit,
     MissingSpaceError,
     RetrievalStore,
@@ -230,7 +227,7 @@ async def list_project_entries(request: Request, req: ProjectEntryListRequest) -
             req.topic_id,
             req.type,
             req.page,
-            req.size,
+            req.page_size,
             req.filter,
         )
     except ValueError as exc:
@@ -249,7 +246,7 @@ async def list_project(request: Request, req: ProjectListRequest) -> dict:
             _service(request).store.list_topics,
             scope,
             req.page,
-            req.size,
+            req.page_size,
             req.filter or {},
         )
     except MissingSpaceError as exc:
@@ -257,26 +254,3 @@ async def list_project(request: Request, req: ProjectListRequest) -> dict:
     except ValueError as exc:
         raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     return {"code": 200, "message": "Memories retrieved successfully", "data": data}
-
-
-async def project_messages(request: Request, req: ProjectMessagesRequest) -> dict:
-    spaces = tuple(_names(req.space_id, "space_ids")) if req.space_id is not None else None
-    scope = Scope(None, spaces)
-    service = _service(request)
-    try:
-        msgs = await asyncio.to_thread(
-            service.store.messages,
-            scope,
-            req.conversation_id,
-            req.message_limit_number,
-            req.space_id is None,
-        )
-    except MissingSpaceError as exc:
-        raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
-    except EvidenceUnavailableError as exc:
-        raise HTTPException(500, "Project source data is unavailable") from exc
-    except AmbiguousMemoryError as exc:
-        raise HTTPException(
-            409, "Conversation ID exists in multiple tenants; supply space_id"
-        ) from exc
-    return {"code": 200, "message": "ok", "data": {"message_detail_list": msgs}}

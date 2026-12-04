@@ -83,7 +83,7 @@ def test_timeline_keeps_turn_attribution_when_the_quote_is_from_another_task():
 
     (draft,) = extract_episode(Writer(output), {"id": "episode"}, [member, reply])["drafts"]
 
-    assert draft["origin_task_id"] == draft["source"]["task_id"] == "request-task"
+    assert draft["origin_task_id"] == draft["sources"][0]["task_id"] == "request-task"
     assert draft["authors"] == ["alice"]
     assert draft["source_refs"][0]["message_id"] == "reply"
 

@@ -203,8 +203,9 @@ def test_search_memory_sends_updated_existing_request_fields(
     assert payload["context_format"] == "json"
 
 
+@pytest.mark.parametrize("key", ["size", "page_size"])
 def test_get_memory_can_scope_by_agent_and_include_updated_filters(
-    client: Any, posted_requests: list[dict]
+    key: str, client: Any, posted_requests: list[dict]
 ) -> None:
     memory_filter = {"and": [{"memory_type": "LongTermMemory"}]}
 
@@ -215,7 +216,7 @@ def test_get_memory_can_scope_by_agent_and_include_updated_filters(
         include_memory_view=["kb-1"],
         filter=memory_filter,
         page=2,
-        size=20,
+        **{key: 20},
     )
 
     payload = _json_payload(posted_requests[0])
