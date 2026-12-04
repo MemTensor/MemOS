@@ -246,14 +246,16 @@ def test_project_search_contract(client, service):
     assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
         "2021-05-03T00:00:00+00:00"
     )
-    assert topic["sources"] == [{"conversation_id": "builder"}]
+    assert topic["sources"] == [{"conversation_id": "builder", "user_ids": ["author"]}]
     (decision,) = project["decisions"]
     assert (decision["id"], decision["topic_id"], decision["content"]) == (
         "decision-1",
         "topic_db",
         "release now",
     )
-    assert decision["sources"] == [{"conversation_id": "builder", "message_id": "a"}]
+    assert decision["sources"] == [
+        {"conversation_id": "builder", "message_id": "a", "user_ids": []}
+    ]
     assert set(decision) == {
         "id",
         "topic_id",
@@ -306,14 +308,14 @@ def test_project_search_contract(client, service):
 def test_search_topic_sources_preserve_known_message_ids(client, service):
     with sql(service.store) as cur:
         cur.execute("""UPDATE topics SET sources='[
-            {"conversation_id":"builder","message_id":"m1"},
+            {"conversation_id":"builder","message_id":"m1","user_ids":["first","second"]},
             {"conversation_id":"builder","message_id":"m2"},
             {"conversation_id":null}]' WHERE id='topic_db'""")
     (topic,) = search(client).json()["data"]["project_mem"]["topics"]
     assert topic["sources"] == [
-        {"conversation_id": "builder", "message_id": "m1"},
-        {"conversation_id": "builder", "message_id": "m2"},
-        {"conversation_id": None},
+        {"conversation_id": "builder", "message_id": "m1", "user_ids": ["first", "second"]},
+        {"conversation_id": "builder", "message_id": "m2", "user_ids": []},
+        {"conversation_id": None, "user_ids": []},
     ]
 
 
@@ -344,22 +346,51 @@ def test_experience_source_submitters_across_queries(client, service):
         get(client, "exp-1").json()["data"],
     ):
         sources = experience["sources"]
-        assert [source["user_id"] for source in sources] == [
-            "stored",
-            "message-submitter",
-            "first-caller",
-            None,
-            None,
-        ]
-        assert all("role_id" not in source for source in sources)
+        expected = [["stored"], ["message-submitter"], ["first-caller"], [], []]
+        assert [source["user_ids"] for source in sources] == expected
+        assert all("role_id" not in source and "user_id" not in source for source in sources)
     (hit,) = search(client, "cache", relativity=0).json()["data"]["project_mem"]["experiences"]
-    assert hit["sources"] == [
+    assert [source["user_ids"] for source in hit["sources"]] == expected
+    assert [{k: v for k, v in source.items() if k != "user_ids"} for source in hit["sources"]] == [
         {"conversation_id": "builder", "message_id": "u"},
         {"conversation_id": None, "message_id": "a"},
         {"conversation_id": "builder", "message_id": "t"},
         {"conversation_id": "second", "message_id": "u"},
         {"conversation_id": None},
     ]
+
+
+def test_decision_history_and_progress_keep_per_message_members(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET extra =
+                '{"sources":[{"conversation_id":"builder","message_id":"a","user_ids":["alice","bob"]},
+                             {"conversation_id":"builder","message_id":"u","user_id":"carol"}]}'
+            WHERE id IN ('decision-1','event-1');
+            UPDATE project_entries SET extra =
+                '{"source":{"conversation_id":"builder","message_id":"u","user_id":"carol"},
+                  "change_source":{"conversation_id":"builder","message_id":"a","user_ids":["alice","bob"]}}'
+            WHERE id='old';
+        """)
+    topic = get(client, "topic_db").json()["data"]
+    ranked = search(client, "release", relativity=0).json()["data"]["project_mem"]
+    for decision in (
+        topic["decisions"][0],
+        get(client, "decision-1").json()["data"],
+        ranked["decisions"][0],
+    ):
+        assert "source" not in decision
+        assert [s["user_ids"] for s in decision["sources"]] == [["alice", "bob"], ["carol"]]
+        prior = decision["history"][0]
+        assert "change_source" not in prior
+        assert prior["sources"][0]["user_ids"] == ["carol"]
+        assert prior["change_sources"][0]["user_ids"] == ["alice", "bob"]
+    for event in (
+        topic["timeline"][0],
+        get(client, "event-1").json()["data"],
+        ranked["timelines"][0],
+    ):
+        assert [s["user_ids"] for s in event["sources"]] == [["alice", "bob"], ["carol"]]
 
 
 def test_final_detail_envelopes_and_space_pagination(client, service):
@@ -391,7 +422,7 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     }
     topic = client.get("/product/get_memory/topic_db").json()["data"]
     assert topic["id"] == "topic_db" and topic["sources"] == [
-        {"user_id": ["author"], "conversation_id": "builder", "agent_id": None}
+        {"user_ids": ["author"], "conversation_id": "builder", "agent_id": None}
     ]
     assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
         "2020-01-01T01:00:00+00:00"
@@ -414,7 +445,7 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     }
     item = client.get("/product/get_memory/old").json()["data"]
     assert item["id"] == "decision-1" and item["history"]
-    assert set(item["source"]) == {"conversation_id", "message_id", "quote"}
+    assert item["sources"] == [] and "source" not in item
     assert not {"user_labels", "domain", "item_type"} & item.keys()
     filtered = client.post(
         "/product/get_memory",

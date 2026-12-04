@@ -34,6 +34,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
+from memos.project_memory.types import as_list
 
 from .add_layout import ADD_TABLES, aware_time, load_topics
 
@@ -58,9 +59,29 @@ PERSISTENT_KEYS = (
 KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::jsonb)
     FROM jsonb_each(COALESCE(organize_result, '{}'::jsonb)) kv WHERE kv.key = ANY(%s::text[]))"""
 
-EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
+# The queue persists stable IDs. Model prompts and older snapshots use the current names.
+# Redis workers implement segmentation and extraction together. The final two
+# Redis deliveries share the database's entry stage and are fenced by the lease token.
+STAGE_NUMBER = {
+    "episode_open": 0,
+    "extracting": 1,
+    "organizing": 3,
+    "awaiting_merge": 4,
+    "committing": 4,
+    "done": 5,
+}
+JOB_STAGE_NAME = """CASE j.stage WHEN 0 THEN 'episode_open' WHEN 1 THEN 'extracting'
+                  WHEN 2 THEN 'extracting' WHEN 3 THEN 'organizing'
+                  WHEN 4 THEN COALESCE(j.organize_result->>'redis_stage', 'committing')
+                  WHEN 5 THEN 'done' END"""
+
+JOB_DOMAIN_NAMES = """ARRAY(SELECT d.domain FROM domains d
+                      WHERE d.space_id = j.space_id AND d.id = ANY(j.domain_ids)
+                      ORDER BY d.domain)"""
+
+EPISODE_COLUMNS = f"""e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
        e.previous_episode_id, e.topic_id, e.episode_summary, e.first_chat_time, e.last_chat_time,
-       e.create_time, j.project_id, j.user_id, j.task_ids, j.domains, j.stage, j.outcome,
+       e.create_time, j.project_id, j.user_id, j.task_ids, {JOB_DOMAIN_NAMES} AS domains, j.domain_ids, {JOB_STAGE_NAME} AS stage, j.outcome,
        j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
        j.organize_result, j.topic_ids, j.error, j.update_time"""
 EPISODE_FROM = "episodes e JOIN add_jobs j ON j.episode_id = e.id"
@@ -86,6 +107,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     """One Episode as the Add stages read it: the episodes and add_jobs columns plus the
     persistent organize_result keys lifted to the top level, under their historical names."""
     data = dict(row.get("organize_result") or {})
+    data.pop("redis_stage", None)
     kept = {key: data.pop(key) for key in PERSISTENT_KEYS if key in data}
     close = kept.get("close") or {}
     extraction = kept.get("extraction") or {}
@@ -158,17 +180,22 @@ def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -
     bounds = [*turn_starts(out), len(out)]
     ranges = episode.get("task_ranges") or {}
     owners = episode.get("task_owners") or {}
-    fallback = (episode.get("task_ids") or [None])[0]
+    tasks = episode.get("task_ids") or []
+    sole_task = tasks[0] if len(tasks) == 1 else None
     for begin, end in pairwise(bounds):
         group = out[begin:end]
         source = next((m for m in group if m["role"] != "system"), group[0])
         for message in group:
-            task = task_at(ranges, message["msg_seq"]) or fallback
+            task = task_at(ranges, message["msg_seq"]) or message.get("task_id") or sole_task
             owner = owners.get(task) or {}
+            caller = owner.get("user_id") or (
+                episode.get("user_id") if sole_task and task == sole_task else None
+            )
             message.update(
                 turn_id=source["message_id"],
                 origin_task_id=task,
-                origin_user_id=owner.get("user_id") or episode.get("user_id"),
+                origin_user_id=caller,
+                submitter_ids=owner.get("member_ids") or as_list(caller),
                 accepted_at=message["accept_time"],
                 conversation_id=conversation_id_of(message["conversation_key"]),
             )
@@ -409,7 +436,7 @@ class PostgresAddStore:
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
                 """SELECT episode_id FROM add_jobs
-                   WHERE space_id = %s AND outcome = 'pending' AND stage <> 'episode_open'
+                   WHERE space_id = %s AND outcome = 'pending' AND stage <> 0
                    ORDER BY episode_id""",
                 (space_id,),
             )

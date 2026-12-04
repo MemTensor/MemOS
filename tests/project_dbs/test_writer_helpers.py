@@ -23,10 +23,10 @@ def test_merge_sources_one_item_per_conversation():
         ],
     )
     assert merged == [
-        {"conversation_id": "c1", "user_id": ["a", "b"], "agent_id": None, "note": 1},
-        {"conversation_id": "c1", "user_id": ["c"], "agent_id": "codex"},
-        {"conversation_id": None, "user_id": ["a"], "agent_id": None},
-        {"conversation_id": None, "user_id": ["b"], "agent_id": None},
+        {"conversation_id": "c1", "user_ids": ["a", "b"], "agent_id": None, "note": 1},
+        {"conversation_id": "c1", "user_ids": ["c"], "agent_id": "codex"},
+        {"conversation_id": None, "user_ids": ["a"], "agent_id": None},
+        {"conversation_id": None, "user_ids": ["b"], "agent_id": None},
     ]
 
 

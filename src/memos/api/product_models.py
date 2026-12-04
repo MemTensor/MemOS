@@ -1112,6 +1112,9 @@ class GetCreateKnowledgebaseData(BaseModel):
 
 
 class ProjectSearchSource(BaseModel):
+    user_ids: list[str] = Field(
+        default_factory=list, description="Member IDs for this evidence record"
+    )
     episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     conversation_id: str | None
     message_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
@@ -1141,12 +1144,14 @@ class ProjectEntryHit(ProjectStructuredHit):
 
 
 class ProjectStatement(BaseModel):
+    sources: list[ProjectSearchSource] = Field(default_factory=list)
     content: str
     create_time: str
     user_ids: list[str]
 
 
 class ProjectHistoryStatement(ProjectStatement):
+    change_sources: list[ProjectSearchSource] = Field(default_factory=list)
     reason: str | None
 
 
