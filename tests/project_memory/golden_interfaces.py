@@ -1544,10 +1544,6 @@ def _list(name, auth="alpha", **body) -> Req:
     return _post(name, "get_memory", body, auth=auth)
 
 
-def _messages(name, auth="alpha", **body) -> Req:
-    return _post(name, "get_message", body, auth=auth)
-
-
 def _remember(alias: str) -> Callable[[dict, dict], None]:
     """Keep a created space's ID and its domain IDs by name for later requests."""
 
@@ -2111,72 +2107,6 @@ def _get_requests() -> list[Req]:
     ]
 
 
-def _message_requests() -> list[Req]:
-    return [
-        _messages("messages.space_alpha", conversation_id="conv-build", space_id="space-alpha"),
-        _messages("messages.space_ops_partial", conversation_id="conv-build", space_id="space-ops"),
-        _messages(
-            "messages.space_ops_after_clear", conversation_id="conv-ops", space_id="space-ops"
-        ),
-        _messages(
-            "messages.space_alpha_cache", conversation_id="conv-cache", space_id="space-alpha"
-        ),
-        _messages("messages.gateway_scope_multiple_spaces", conversation_id="conv-build"),
-        _messages(
-            "messages.limit_2",
-            conversation_id="conv-build",
-            space_id="space-alpha",
-            message_limit_number=2,
-        ),
-        _messages(
-            "messages.limit_over_total",
-            conversation_id="conv-build",
-            space_id="space-ops",
-            message_limit_number=99,
-        ),
-        _messages(
-            "messages.unknown_conversation", conversation_id="conv-nobody", space_id="space-alpha"
-        ),
-        _messages("messages.empty_space", conversation_id="conv-build", space_id="space-empty"),
-        _messages("messages.no_gateway_single_tenant", auth="none", conversation_id="conv-cache"),
-        _messages(
-            "messages.no_gateway_with_space",
-            auth="none",
-            conversation_id="conv-build",
-            space_id="space-beta",
-        ),
-        _messages("messages.beta_gateway", auth="beta", conversation_id="conv-build"),
-        _messages(
-            "messages.err.no_gateway_ambiguous_tenant", auth="none", conversation_id="conv-build"
-        ),
-        _messages(
-            "messages.err.missing_space_wide_gateway",
-            auth="wide",
-            conversation_id="conv-build",
-            space_id="space-missing",
-        ),
-        _messages(
-            "messages.err.wide_gateway_scope_has_missing", auth="wide", conversation_id="conv-build"
-        ),
-        _messages(
-            "messages.err.out_of_gateway_scope", conversation_id="conv-build", space_id="space-beta"
-        ),
-        _messages(
-            "messages.err.missing_space_no_gateway",
-            auth="none",
-            conversation_id="conv-build",
-            space_id="space-missing",
-        ),
-        _messages(
-            "messages.err.limit_zero",
-            conversation_id="conv-build",
-            space_id="space-alpha",
-            message_limit_number=0,
-        ),
-        _messages("messages.err.empty_conversation", conversation_id="", space_id="space-alpha"),
-    ]
-
-
 def _search_requests() -> list[Req]:
     return [
         _search("search.project.default"),
@@ -2381,12 +2311,6 @@ def _destructive_requests() -> list[Req]:
             "m-build-6",
             {"space_id": "space-ops", "kind": "message"},
         ),
-        _messages(
-            "delete.read.messages_alpha_after_clear",
-            conversation_id="conv-build",
-            space_id="space-alpha",
-        ),
-        _messages("delete.read.messages_gateway_after_clear", conversation_id="conv-build"),
         _list(
             "delete.read.entries_after_clear", topic_id="topic_release_pipeline", type="decision"
         ),
@@ -2407,7 +2331,6 @@ def _destructive_requests() -> list[Req]:
         _post("delete.space_row.ops", "delete_space", {"space_id": "space-ops"}),
         _post("delete.read.ops_space_gone", "get_space", {"space_id": "space-ops"}),
         _list("delete.read.ops_listing_gone", auth="none", space_id="space-ops"),
-        _messages("delete.read.messages_ops_gone", auth="none", conversation_id="conv-ops"),
         _get("delete.read.ops_topic_gone", "topic_oncall_rotation", auth="none"),
     ]
 
@@ -2418,7 +2341,6 @@ def requests() -> list[Req]:
         *_space_requests(),
         *_list_requests(),
         *_get_requests(),
-        *_message_requests(),
         *_search_requests(),
         *_destructive_requests(),
     ]

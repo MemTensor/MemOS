@@ -33,7 +33,6 @@ from memos.api.handlers.project_retrieval import (
     get_project,
     list_project,
     list_project_entries,
-    project_messages,
     search_project,
 )
 from memos.api.handlers.search_handler import SearchHandler
@@ -63,7 +62,6 @@ from memos.api.product_models import (
     MemoryResponse,
     ProjectEntryListRequest,
     ProjectListRequest,
-    ProjectMessagesRequest,
     ProjectSearchResponse,
     RecoverMemoryByRecordIdRequest,
     RecoverMemoryByRecordIdResponse,
@@ -78,6 +76,7 @@ from memos.api.product_models import (
 from memos.log import get_logger
 from memos.mem_scheduler.base_scheduler import BaseScheduler
 from memos.mem_scheduler.utils.status_tracker import TaskStatusTracker
+from memos.project_memory.types import ProjectTaskStatus
 
 
 logger = get_logger(__name__)
@@ -243,19 +242,6 @@ def scheduler_status(
     ),
 ):
     """Get scheduler running status."""
-    from fastapi.responses import JSONResponse
-
-    def project_response(project_task: dict) -> JSONResponse:
-        # Project task status carries memory_views which StatusResponseItem
-        # does not model; return as raw JSON to bypass response_model validation.
-        return JSONResponse(
-            content={
-                "code": 200,
-                "message": "Memory get status successfully",
-                "data": [project_task],
-            }
-        )
-
     if not task_id and not user_id:
         raise HTTPException(422, "user_id or task_id is required")
     # Project memory first: looked up by task_id; its project is checked by the gateway.
@@ -264,7 +250,7 @@ def scheduler_status(
         # Project memory only: an unknown task is a 404.
         if project_task is None:
             raise HTTPException(404, f"Task {task_id} not found")
-        return project_response(project_task)
+        return StatusResponse(data=[ProjectTaskStatus.model_validate(project_task)])
     if project_task is not None:
         # One add may carry both views: merge the task's personal status into the project part.
         # A core error (e.g. no personal part, a 404) leaves the project part alone.
@@ -278,7 +264,7 @@ def scheduler_status(
             project_task = project_view.merge_task_status(project_task, core)
         except Exception:
             pass
-        return project_response(project_task)
+        return StatusResponse(data=[ProjectTaskStatus.model_validate(project_task)])
     # Project memory does not know the task: the personal status answers alone, as before.
     return handlers.scheduler_handler.handle_scheduler_status(
         user_id=user_id,
@@ -495,13 +481,6 @@ async def get_memory_by_id(
     )
 
 
-@router.post(
-    "/get_message", summary="Read project conversation messages", response_model=GetMemoryResponse
-)
-async def get_project_messages(req: ProjectMessagesRequest, request: Request) -> dict:
-    return await project_messages(request, req)
-
-
 @router.post("/get_memory_by_ids", summary="Get memory by ids", response_model=GetMemoryResponse)
 def get_memory_by_ids(memory_ids: list[str]):
     return handlers.memory_handler.handle_get_memory_by_ids(
@@ -515,10 +494,10 @@ def get_memory_by_ids(memory_ids: list[str]):
 )
 def delete_memories(memory_req: DeleteMemoryRequest):
     if project_view.deletes_project_memory(memory_req):
-        # memory view `project`: clear a space or delete topics by ID; spaces and domains stay
+        project_view.delete_topics(memory_req)
         return DeleteMemoryResponse(
             message="Memories deleted successfully",
-            data=project_view.delete_topics(memory_req),
+            data={"status": "success"},
         )
     return handlers.memory_handler.handle_delete_memories(
         delete_mem_req=memory_req, naive_mem_cube=naive_mem_cube

@@ -730,10 +730,11 @@ export class PluginService {
                 try {
                     const data = await this.cloud.call<{ status: string; memory_views?: { project?: { open_episode_messages?: number; memory_ids?: string[] } } }>('get/status', { task_id: delivery.taskId, user_id: delivery.userId ?? this.config.value.userId }, this.deliveryContext(delivery));
                     const project = data.memory_views?.project;
-                    const accumulating = data.status === 'completed' && (project?.open_episode_messages === undefined || project.open_episode_messages > 0);
-                    this.deliveries.update(delivery, { processingStatus: accumulating ? project?.open_episode_messages === undefined ? 'unknown' : 'accumulating' : data.status,
-                        status: data.status === 'failed' ? 'processing-failed' : data.status === 'completed' && !accumulating ? 'completed' : 'accepted',
-                        ...(project?.open_episode_messages !== undefined ? { openEpisodeMessages: project.open_episode_messages } : {}),
+                    const awaitingDetails = data.status === 'completed' && project?.memory_ids === undefined && project?.open_episode_messages === undefined;
+                    const accumulating = data.status === 'completed' && (project?.open_episode_messages ?? 0) > 0;
+                    this.deliveries.update(delivery, { processingStatus: awaitingDetails ? 'unknown' : accumulating ? 'accumulating' : data.status,
+                        status: data.status === 'failed' ? 'processing-failed' : data.status === 'completed' && !awaitingDetails && !accumulating ? 'completed' : 'accepted',
+                        openEpisodeMessages: project?.open_episode_messages ?? null,
                         ...(project?.memory_ids !== undefined ? { memoryIds: project.memory_ids } : {}), error: null });
                 } catch (error) { this.deliveries.update(delivery, { error: this.error(error) }); }
             }
