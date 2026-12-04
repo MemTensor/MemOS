@@ -244,8 +244,9 @@ def test_a_deleted_topic_ends_the_job_failed_at_once(add_store, project_db, spac
         cursor.execute("DELETE FROM topics")
     assert drain(project_db, [EntryStep(project_db, ctx)]) == 1
     episode = add_store.load_episode(episode_id)
-    assert (episode["stage"], episode["outcome"]) == (5, "failed")
+    assert (episode["stage"], episode["outcome"]) == (6, "failed")
     assert episode["error"]["reason"] == "SPACE_CLEARED"
+    assert episode["error"]["stage"] == 4  # the stage it failed at, kept for the gates
     status = acceptance.status("t1", "member")
     assert status["status"] == "failed"
     assert status["memory_views"]["project"]["error"]["reason"] == "SPACE_CLEARED"

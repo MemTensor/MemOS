@@ -32,7 +32,6 @@ from memos.project_dbs.exceptions import (
 )
 from memos.project_dbs.item import (
     AddJob,
-    AddOutcome,
     AddStage,
     AnyEntry,
     ChunkHit,
@@ -61,6 +60,7 @@ from memos.project_dbs.postgres_migration import (
     is_legacy_layout,
     migrate_legacy_layout,
     retire_add_job_columns,
+    retire_add_outcome,
     retire_domains,
     upgrade_add_jobs,
     upgrade_spec_layout,
@@ -161,6 +161,7 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
             migrate_legacy_layout(cur, ddl, schema)
             upgrade_add_jobs(cur, schema)
             retire_add_job_columns(cur, schema)
+            retire_add_outcome(cur, schema)
             return "migrated"
         upgraded = upgrade_spec_layout(cur, ddl, schema)
         upgraded = retire_domains(cur, schema) or upgraded
@@ -180,6 +181,10 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
             cur.execute(ddl)
         upgraded = upgrade_add_jobs(cur, schema) or upgraded
         upgraded = retire_add_job_columns(cur, schema) or upgraded
+        if retire_add_outcome(cur, schema):
+            # The DDL recreates the claim indexes that went with the dropped outcome column.
+            cur.execute(ddl)
+            upgraded = True
         if upgraded or missing:
             # Superseded by the revised entry index.
             cur.execute(f"DROP INDEX IF EXISTS {schema}.idx_entries_topic_chat")
@@ -250,12 +255,10 @@ _MESSAGE_MODEL_FIELDS = tuple(Message.model_fields)
 
 
 def _job_values(job: AddJob) -> tuple:
-    """user_id, task_ids, outcome, drafts, organize_result, topic_ids of a job, as written."""
+    """user_id, task_ids, drafts, organize_result, topic_ids of a job, as written."""
     return (
         job.user_id,
         list(job.task_ids),
-        # Attribute assignment is not validated: an unknown value fails here, before writing.
-        AddOutcome(job.outcome).value,
         _json([d.model_dump(mode="json") for d in job.drafts]),
         _json(job.organize_result.model_dump(mode="json"))
         if job.organize_result is not None
@@ -1468,23 +1471,27 @@ class PostgresProjectDB(BaseProjectDB):
         if not AddStage.SEGMENT <= stage <= AddStage.ORGANIZE_ENTRIES:
             raise ValueError(f"Jobs are claimed in stages 1-4, not {stage}")
         # The stage is a literal, not a parameter, so the plan uses the partial claim index.
-        # A previous Episode that failed stays in its stage, so later Episodes of its
-        # conversation wait on it for good. An expired lease is claimed again without
-        # counting as a failure; SKIP LOCKED keeps concurrent claims on different jobs.
+        # A previous Episode that failed (stage 6) passed only the stages below the one it
+        # failed at, kept as an AddStage number in error.stage, so later Episodes of its
+        # conversation wait on it for good at the failed stage and above. An expired lease is
+        # claimed again without counting as a failure; SKIP LOCKED keeps claims apart.
         gate = ""
-        failed = f"'{AddOutcome.FAILED.value}'"  # a literal too: it matches the index predicate
         if stage != AddStage.EXTRACT:
             # The previous Episode is the one episodes.previous_episode_id names.
             gate = f"""JOIN {self.schema}.episodes e ON e.id = j.episode_id
                 LEFT JOIN {self.schema}.add_jobs p ON p.episode_id = e.previous_episode_id
-                WHERE (p.episode_id IS NULL OR p.stage > {int(stage)}) AND"""
+                WHERE (p.episode_id IS NULL
+                       OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
+                       OR (p.stage = {int(AddStage.FAILED)}
+                           AND COALESCE((p.error ->> 'stage')::int, 0) > {int(stage)}))
+                  AND"""
         token = uuid.uuid4().hex  # an expired holder can never match a later claim
         label = stage.name.lower()
         with self._tx() as cur:
             cur.execute(
                 f"""WITH claimable AS (
                         SELECT j.episode_id FROM {self.schema}.add_jobs j
-                        {gate or "WHERE"} j.stage = {int(stage)} AND j.outcome <> {failed}
+                        {gate or "WHERE"} j.stage = {int(stage)}
                           AND (j.lease_until IS NULL OR j.lease_until < now())
                         ORDER BY j.accept_time, j.episode_id
                         LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
@@ -1516,7 +1523,7 @@ class PostgresProjectDB(BaseProjectDB):
             # Check the lease before any business write and lock the job before its Episode.
             cur.execute(
                 f"""UPDATE {self.schema}.add_jobs
-                    SET stage = %s, user_id = %s, task_ids = %s, outcome = %s, drafts = %s,
+                    SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
                         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
                         lease_token = NULL, lease_until = NULL, update_time = now()
                     WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
@@ -1526,16 +1533,27 @@ class PostgresProjectDB(BaseProjectDB):
                 raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
 
     def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
+        """Record a failure of the claimed stage; the third one fails the job (stage 6).
+
+        The error keeps the failed stage under "stage" (an AddStage number), because a row in
+        stage 6 no longer shows how far it got, and the claim gates of the later Episodes in
+        the conversation need it.
+
+        Args:
+            job: The claimed job.
+            error: Error details to store.
+        """
+        error = {**error, "stage": int(job.stage)}
         with self._tx() as cur:
             cur.execute(
                 f"""UPDATE {self.schema}.add_jobs
                     SET attempt = attempt + 1,
-                        outcome = CASE WHEN attempt + 1 >= %s THEN %s ELSE outcome END,
+                        stage = CASE WHEN attempt + 1 >= %s THEN {int(AddStage.FAILED)}
+                                     ELSE stage END,
                         error = %s, lease_token = NULL, lease_until = NULL, update_time = now()
                     WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
                 (
                     MAX_JOB_ATTEMPTS,
-                    AddOutcome.FAILED.value,
                     _json(error),
                     job.episode_id,
                     int(job.stage),
@@ -1589,8 +1607,7 @@ class PostgresProjectDB(BaseProjectDB):
         new_episodes: list[Episode],
         new_jobs: list[AddJob],
     ) -> None:
-        # Checks first, so bad input writes nothing: one job per new Episode, in the same
-        # order, and every outcome a known AddOutcome (_job_values raises ValueError).
+        # Checks first, so bad input writes nothing: one job per new Episode, in the same order.
         if not new_episodes or [e.id for e in new_episodes] != [j.episode_id for j in new_jobs]:
             raise ValueError("new_episodes and new_jobs must name the same Episodes, in order")
         rows = [(*_job_values(j), j) for j in new_jobs]
@@ -1650,7 +1667,7 @@ class PostgresProjectDB(BaseProjectDB):
                 # The current job is not touched; the worker advances it with advance_job.
                 execute_values(
                     cur,
-                    f"""INSERT INTO {self.schema}.add_jobs (stage, user_id, task_ids, outcome,
+                    f"""INSERT INTO {self.schema}.add_jobs (stage, user_id, task_ids,
                                 drafts, organize_result, topic_ids, episode_id, space_id,
                                 conversation_key, accept_time, stage_events)
                             VALUES %s""",

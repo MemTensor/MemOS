@@ -21,13 +21,14 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
 - boundary      {"starts", "continues_previous", "judged", "reasons"}: S1's boundary judgment
                 ("switch": true on an Episode split off at a work switch);
 - receipt       {"commit_key", "outcome", "topic_ids", "created_topic_ids", "warnings"}: the
-                commit receipt; add_jobs.topic_ids holds the same topic ids;
+                commit receipt; add_jobs.topic_ids holds the same topic ids and the outcome
+                is derived from them (item.add_outcome), not stored;
 - lanes         {"decision" | "experience" | "timeline": "committed" | "skipped"}: S4's entry
                 lanes; a type switched off by PROJECT_MEMORY_ENTRY_TYPES is skipped;
 - staged        {"status", "reason", "at", "attempts", "moved_to"}: Default Topic
-                state; status active (outcome staged), moved (outcome committed,
-                episodes.topic_id set, add_jobs.topic_ids once its entries are committed),
-                archived / long_unassigned (outcome skipped);
+                state; status active (staged), moved (committed: episodes.topic_id set and
+                add_jobs.topic_ids once its entries are committed), archived /
+                long_unassigned (skipped: its drafts are dropped);
 - attached_plan S3's Topic assignments (with the attachment key) that S4 merges into;
 - last_error    the last retryable error (PipelineError shape); add_jobs.error is the final one;
 - warnings      warnings raised before the commit (e.g. BOUNDARY_MODEL_UNAVAILABLE).
@@ -39,7 +40,7 @@ from contextlib import contextmanager
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
-from memos.project_dbs.item import AddStage
+from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_memory.types import as_list
 
@@ -70,13 +71,23 @@ KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::
 
 EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
        e.previous_episode_id, e.topic_id, e.episode_summary, e.first_chat_time, e.last_chat_time,
-       e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage, j.outcome,
+       e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage,
        j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
        j.organize_result, j.topic_ids, j.error, j.update_time"""
 # The tenant of an Episode is the project of its Space.
 EPISODE_FROM = (
     "episodes e JOIN add_jobs j ON j.episode_id = e.id JOIN spaces sp ON sp.id = e.space_id"
 )
+
+
+def staged_jobs(alias: str = "") -> str:
+    """The SQL predicate of a job in the Default Topic, as item.add_outcome derives "staged":
+    finished, no Topic, drafts kept. `alias` qualifies the add_jobs columns."""
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"{prefix}stage = {int(AddStage.DONE)} AND {prefix}topic_ids = '{{}}' "
+        f"AND {prefix}drafts <> '[]'::JSONB"
+    )
 
 
 def stage_name(stage: int) -> str:
@@ -129,6 +140,8 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         state = "closed"
     return {
         **row,
+        # Not a column any more: the result of the stage, topic_ids and drafts.
+        "outcome": add_outcome(row["stage"], row["topic_ids"], row["drafts"]).value,
         "organize_result": data,
         "conversation_id": conversation_id_of(row["conversation_key"]),
         "state": state,
@@ -260,7 +273,7 @@ def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, A
     cursor.execute(
         f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
                    (SELECT COUNT(*) FROM add_jobs j
-                     WHERE j.space_id = s.id AND j.outcome = 'staged'
+                     WHERE j.space_id = s.id AND {staged_jobs("j")}
                        AND (s.last_formation_time IS NULL
                             OR j.update_time > s.last_formation_time))
                    AS staged_since_last_formation,
@@ -414,7 +427,7 @@ class PostgresAddStore:
         """Spaces that still hold staged Episodes awaiting Formation."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
-                "SELECT DISTINCT space_id FROM add_jobs WHERE outcome = 'staged' ORDER BY space_id"
+                f"SELECT DISTINCT space_id FROM add_jobs WHERE {staged_jobs()} ORDER BY space_id"
             )
             return [row["space_id"] for row in cursor.fetchall()]
 
@@ -422,7 +435,7 @@ class PostgresAddStore:
         """Staged Episodes of a Space, without the read_staged page limit."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
-                "SELECT COUNT(*) AS n FROM add_jobs WHERE space_id = %s AND outcome = 'staged'",
+                f"SELECT COUNT(*) AS n FROM add_jobs WHERE space_id = %s AND {staged_jobs()}",
                 (space_id,),
             )
             return int(cursor.fetchone()["n"])
@@ -432,8 +445,8 @@ class PostgresAddStore:
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
                 f"""SELECT episode_id FROM add_jobs
-                    WHERE space_id = %s AND outcome = 'pending'
-                      AND stage <> {int(AddStage.EPISODE_OPEN)}
+                    WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
+                                                   AND {int(AddStage.ORGANIZE_ENTRIES)}
                     ORDER BY episode_id""",
                 (space_id,),
             )
@@ -465,7 +478,7 @@ class PostgresAddStore:
                     FROM {EPISODE_FROM}
                       LEFT JOIN episodes p ON p.id = e.previous_episode_id
                       LEFT JOIN add_jobs pj ON pj.episode_id = p.id
-                    WHERE j.space_id = %s AND j.outcome = 'staged'
+                    WHERE j.space_id = %s AND {staged_jobs("j")}
                     ORDER BY e.last_chat_time DESC, e.id LIMIT %s""",
                 (space_id, limit),
             )

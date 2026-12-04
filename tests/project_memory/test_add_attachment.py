@@ -28,8 +28,8 @@ def make_plan(store, eid, *, standalone=False):
     test_add_commit.episode(store, eid, draft)
     with store.transaction() as cursor:
         cursor.execute(
-            "UPDATE add_jobs SET stage = %s, outcome = %s WHERE episode_id = %s",
-            (5 if standalone else 3, "staged" if standalone else "pending", eid),
+            "UPDATE add_jobs SET stage = %s WHERE episode_id = %s",
+            (5 if standalone else 3, eid),
         )
     ep = store.load_episode(eid)
     return jsonable(

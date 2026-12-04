@@ -33,7 +33,7 @@ from pydantic import ValidationError
 
 from memos.log import get_logger
 from memos.project_dbs.exceptions import ProjectDBError
-from memos.project_dbs.item import ExperienceExtra, ExperienceSource
+from memos.project_dbs.item import AddStage, ExperienceExtra, ExperienceSource
 from memos.project_dbs.postgres_rows import SCHEMA
 from memos.project_dbs.postgres_writer import refresh_topic_ranks, tuple_cursor
 
@@ -200,6 +200,41 @@ def retire_add_job_columns(cursor: Any, schema: str = SCHEMA) -> bool:
         drops = ", ".join(f"DROP COLUMN {name}" for name in retired)
         cur.execute(f"ALTER TABLE {schema}.add_jobs {drops}")
         return True
+
+
+def retire_add_outcome(cursor: Any, schema: str = SCHEMA) -> bool:
+    """Stop storing add_jobs.outcome: it is derived from stage, topic_ids and drafts, as in
+    item.add_outcome. A job that had failed moves to stage 6, and the stage it failed at goes
+    into error.stage (an AddStage number) so the claim gates of the Episodes that follow it in
+    the conversation still know which stages it passed. Dropping the column drops the indexes
+    that listed an outcome; the caller runs the DDL again to recreate them for the new
+    predicates. Returns whether anything changed."""
+    with tuple_cursor(cursor) as cur:
+        columns = _columns(cur, schema, "add_jobs")
+        if "organize_result" not in columns:
+            return False  # a very old queue layout, retained for offline import
+        changed = False
+        if "outcome" in columns:
+            cur.execute(
+                f"""UPDATE {schema}.add_jobs
+                    SET stage = {int(AddStage.FAILED)},
+                        error = COALESCE(error, '{{}}'::JSONB) || jsonb_build_object('stage', stage)
+                    WHERE outcome = 'failed'"""
+            )
+            cur.execute(f"ALTER TABLE {schema}.add_jobs DROP COLUMN outcome")
+            changed = True
+        cur.execute(
+            "SELECT 1 FROM pg_constraint WHERE conname = 'add_jobs_stage_check' "
+            "AND conrelid = %s::regclass",
+            (f"{schema}.add_jobs",),
+        )
+        if cur.fetchone() is None:
+            cur.execute(
+                f"""ALTER TABLE {schema}.add_jobs ADD CONSTRAINT add_jobs_stage_check
+                    CHECK (stage BETWEEN 0 AND {int(AddStage.FAILED)})"""
+            )
+            changed = True
+        return changed
 
 
 def _check_dimension(cur: Any, ddl: str, schema: str) -> None:

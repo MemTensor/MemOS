@@ -295,20 +295,19 @@ def _record(errors, fn, *args):
         errors.append(exc)
 
 
-def test_split_rejects_overlapping_ranges_and_bad_outcomes(pg_db, chain):
+def test_split_rejects_overlapping_ranges_and_mismatched_jobs(pg_db, chain):
     _, _, job, episode, successor = chain
     n1, current, segments, jobs = _two_way_split(job, episode)
     overlapping = [_segment(episode, 4, 7, episode.id, n1)]  # message 7 is the successor's
-    bad = [jobs[0].model_copy(update={"outcome": "nope"})]
     # An overlap aborts the transaction: the advance before it rolls back too.
     with pytest.raises(ValueError, match="ranges"):
         _segment_in_one_transaction(pg_db, job, current, overlapping, jobs)
     assert episode_row(pg_db, episode.id)[:2] == (1, 6)
     assert job_row(pg_db, episode.id)[:4] == (1, "pending", 0, job.lease_token)
     assert pg_db.get_episodes([n1]) == []
-    # A bad outcome is rejected before anything is written.
-    with pytest.raises(ValueError, match="nope"):
-        _segment_in_one_transaction(pg_db, job, current, segments, bad)
+    # The segment jobs must name the new Episodes, in order, before anything is written.
+    with pytest.raises(ValueError, match="same Episodes"):
+        _segment_in_one_transaction(pg_db, job, current, segments, [])
     assert job_row(pg_db, episode.id)[0] == 1
     # The lease is still held, so the valid split goes through.
     _segment_in_one_transaction(pg_db, job, current, segments, jobs)

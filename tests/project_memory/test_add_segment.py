@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from memos.project_dbs.item import AddStage
+from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import SegmentStep, StepContext
 from memos.project_memory.judge import Answer, ModelError
@@ -71,7 +71,10 @@ def _jobs(store):
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
                ORDER BY e.message_seq_start"""
         )
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+    for row in rows:  # not a column: derived the way item.add_outcome does
+        row["outcome"] = add_outcome(row["stage"], row["topic_ids"], row["drafts"]).value
+    return rows
 
 
 def _turns(store):

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
-from memos.project_dbs.item import AddOutcome, AddStage
+from memos.project_dbs.item import AddStage, add_status
 
 from .add_boundary import AcceptanceSettings as AcceptanceSettings
 from .add_ingestion import AddRequestError as AddRequestError
@@ -46,6 +46,8 @@ if TYPE_CHECKING:
 
 OPEN = int(AddStage.EPISODE_OPEN)
 SEGMENT = int(AddStage.SEGMENT)
+# 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
+_STATUS_PRIORITY = ("in_progress", "failed", "completed")
 
 
 @dataclass(frozen=True)
@@ -696,11 +698,7 @@ class AddAcceptance:
             cursor.execute("SELECT project_id FROM spaces WHERE id = %s", (jobs[0].space_id,))
             space = cursor.fetchone()
             metrics = task_metrics(cursor, space and space["project_id"], task_id, user_id)
-        status = "completed"
-        if any(job.outcome == AddOutcome.PENDING and job.stage != OPEN for job in jobs):
-            status = "in_progress"
-        elif any(job.outcome == AddOutcome.FAILED for job in jobs):
-            status = "failed"
+        status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)
         memory_ids = sorted({topic for job in jobs for topic in job.topic_ids})
         # A message accepted into several Spaces counts once.
         open_messages = {

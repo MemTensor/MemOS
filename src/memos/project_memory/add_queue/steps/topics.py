@@ -9,14 +9,14 @@ interval passed, runs Formation inline with this Episode as its carrier.
   new Topics and the metadata work are written by `attach_plan` in the stage transaction and
   the job goes to ORGANIZE_ENTRIES (stage 4) with the plan in organize_result.attached_plan.
 - Staged: the plan is committed at once (`commit_changeset`: the staging receipt, other
-  staged Episodes' Formation updates) and the job ends DONE with outcome staged.
+  staged Episodes' Formation updates) and the job ends DONE with its drafts (staged).
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from memos.project_dbs.item import AddJob, AddOutcome, AddStage
+from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
@@ -35,7 +35,7 @@ class TopicStep(AddStep):
     """Decide the topics of the Episode, update them and attach the timeline.
 
     work: recall and organize; the target is ORGANIZE_ENTRIES (stage 4) with the plan, or DONE
-    with outcome staged and the prepared staging change set.
+    with the prepared staging change set.
     write: attach_plan, or commit_changeset for a staged Episode.
     """
 
@@ -71,7 +71,6 @@ class TopicStep(AddStep):
         )
         if plan["assignments"]:
             return AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
-        job.outcome = AddOutcome.STAGED
         return AddResult(
             target=AddStage.DONE, data={"changeset": prepare_merge(self.ctx.hub, plan)}
         )
@@ -82,5 +81,4 @@ class TopicStep(AddStep):
             self.ctx.wake_metadata()
         elif changeset := result.data.get("changeset"):
             receipt = commit_changeset(cur, job.episode_id, changeset, key=commit_key(job))
-            job.outcome = AddOutcome(receipt["outcome"])
             job.topic_ids = list(receipt["topic_ids"])

@@ -170,7 +170,8 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
             assert time.monotonic() < deadline, "the Workers did not finish the Add"
             time.sleep(0.05)
         task = _add(runtime, "alice", "Open conversation.", run=False)["task_id"]
-        assert runtime.status(task, "alice")["status"] == "completed"  # still open
+        # Still open (stage 0): get/status reads the stage, so the Task is in progress.
+        assert runtime.status(task, "alice")["status"] == "in_progress"
         with store.transaction() as cur:
             cur.execute("UPDATE add_jobs SET close_due_time = now() WHERE stage = 0")
         deadline = time.monotonic() + 10
