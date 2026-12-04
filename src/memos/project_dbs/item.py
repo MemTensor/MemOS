@@ -371,7 +371,7 @@ class MessageChunk(BaseModel):  # one message_chunks row: a chunk of source text
     embedding: list[float] | None = Field(default=None, exclude=True)
 
 
-class Message(BaseModel):  # one messages row: a raw message shared by all spaces
+class SourceMessage(BaseModel):  # a whole message as acceptance received it
     project_id: str
     conversation_key: str  # the conversation id, or task:{task_id} without one
     message_id: str  # caller message id, generated on acceptance when missing
@@ -382,6 +382,38 @@ class Message(BaseModel):  # one messages row: a raw message shared by all space
     tool_calls: list[JsonPart] | None = None
     tool_call_id: str | None = None
     attachments: list[MessageAttachment] = Field(default_factory=list)  # image and file parts
+    chat_time: AwareDatetime
+    accept_time: AwareDatetime  # first acceptance time
+    task_id: str  # task that first accepted it
+
+
+class Message(BaseModel):  # one messages row: one fragment of one field of a message
+    id: str  # row id
+    project_id: str
+    conversation_key: str  # the conversation id, or task:{task_id} without one
+    message_id: str  # caller message id, generated on acceptance when missing; same on every row
+    message_seq: int  # order of the message within the conversation, from 1, set on acceptance
+    turn_seq: int  # order of its turn within the conversation, from 1: every user message and
+    # the first message of every request opens one
+    chunk_seq: int = 0  # order of the row within the conversation, from 1; set on insert
+    role: Literal["user", "assistant", "tool"]
+    agent_id: str | None = None  # the request's info.related_id
+    tool_name: str | None = None  # the call's tool, on argument rows and tool replies
+    tool_call_id: str | None = None
+    chunk_kind: Literal["dialog", "tool", "code", "attachment"]
+    prefix: str = ""  # template prefix: time, role, tool or path, heading path
+    source_path: str  # /content, /tool_calls/<i>/function/arguments or /attachments/<i>/text
+    source_start: int  # code-point half-open range [source_start, source_end) of the field
+    source_end: int
+    content: str  # the field's slice; closed injected blocks were removed on acceptance
+    token_count: int
+    attachment: MessageAttachment | None = None  # attachment rows only
+    embed_status: Literal["pending", "done", "failed", "skipped"] = "pending"  # skipped: full text
+    embed_attempt: int = 0
+    embedding: list[float] | None = Field(default=None, exclude=True)
+    turn_embed_status: Literal["pending", "done", "failed"] = "pending"
+    turn_embed_attempt: int = 0
+    turn_embedding: list[float] | None = Field(default=None, exclude=True)  # same in a turn
     chat_time: AwareDatetime
     accept_time: AwareDatetime  # first acceptance time
     task_id: str  # task that first accepted it

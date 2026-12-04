@@ -17,9 +17,9 @@ from memos.project_dbs.item import (
     ExperienceCard,
     ExperienceExtra,
     JsonPart,
-    Message,
     MessageAttachment,
     Source,
+    SourceMessage,
     Space,
     Topic,
     TopicChangeSet,
@@ -299,10 +299,12 @@ def test_message_attachment_items():
     for bad in ({"type": "audio"}, {"status": "parsing"}):
         with pytest.raises(ValidationError):
             MessageAttachment.model_validate({"part_index": 0, "type": "image", **bad})
-    message = Message(
+    message = SourceMessage(
         project_id="p", conversation_key="c", message_id="m", message_seq=1, role="user",
         content="", chat_time=NOW, accept_time=NOW, task_id="t",
         attachments=[image],
     )  # fmt: skip
     assert message.attachments == [image]
-    assert Message.model_validate({**message.model_dump(), "attachments": []}).attachments == []
+    assert (
+        SourceMessage.model_validate({**message.model_dump(), "attachments": []}).attachments == []
+    )
