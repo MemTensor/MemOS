@@ -59,6 +59,7 @@ from memos.project_dbs.item import (
 from memos.project_dbs.postgres_migration import (
     is_legacy_layout,
     migrate_legacy_layout,
+    rename_organize_result_keys,
     retire_add_job_columns,
     retire_add_outcome,
     retire_domains,
@@ -162,6 +163,7 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
             upgrade_add_jobs(cur, schema)
             retire_add_job_columns(cur, schema)
             retire_add_outcome(cur, schema)
+            rename_organize_result_keys(cur, schema)
             return "migrated"
         upgraded = upgrade_spec_layout(cur, ddl, schema)
         upgraded = retire_domains(cur, schema) or upgraded
@@ -181,6 +183,7 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
             cur.execute(ddl)
         upgraded = upgrade_add_jobs(cur, schema) or upgraded
         upgraded = retire_add_job_columns(cur, schema) or upgraded
+        upgraded = rename_organize_result_keys(cur, schema) or upgraded
         if retire_add_outcome(cur, schema):
             # The DDL recreates the claim indexes that went with the dropped outcome column.
             cur.execute(ddl)

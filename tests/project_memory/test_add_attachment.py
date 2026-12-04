@@ -89,7 +89,7 @@ def test_stage3_persists_real_ownership_once_before_entries(store):
     assert topic["extra"]["metadata_context"] == ["one"]
     assert topic["timeline"] == []
     current = store.load_episode("one")
-    assert current["topic_id"] == topic["id"] and current["attached_plan"] == attached
+    assert current["topic_id"] == topic["id"] and current["topic_plan"] == attached
     assert current["outcome"] == "pending"
 
 
@@ -144,7 +144,7 @@ def test_entry_commit_keeps_independent_metadata_and_replays_once(store, standal
     assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
     assert topic["extra"]["metadata_context"] == []
     assert pending_formation_plans(store) == []
-    assert store.load_episode("one")["attached_plan"] is None
+    assert store.load_episode("one")["topic_plan"] is None
 
 
 def test_entry_commit_is_not_fenced_by_the_topic_version(store):

@@ -121,7 +121,7 @@ def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space
         "pending",
         topic["id"],
     )
-    attached = carrier["attached_plan"]
+    attached = carrier["topic_plan"]
     assert [a["topic"]["id"] for a in attached["assignments"]] == [topic["id"]]
     assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
     moved = add_store.load_episode(first)

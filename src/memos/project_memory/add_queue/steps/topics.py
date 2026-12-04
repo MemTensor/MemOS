@@ -7,7 +7,7 @@ interval passed, runs Formation inline with this Episode as its carrier.
 
 - Assigned (the plan has assignments, this Episode's or Formation's): the Topic ownership,
   new Topics and the metadata work are written by `attach_plan` in the stage transaction and
-  the job goes to ORGANIZE_ENTRIES (stage 4) with the plan in organize_result.attached_plan.
+  the job goes to ORGANIZE_ENTRIES (stage 4) with the plan in organize_result.topic_plan.
 - Staged: the plan is committed at once (`commit_changeset`: the staging receipt, other
   staged Episodes' Formation updates) and the job ends DONE with its drafts (staged).
 """
@@ -45,7 +45,7 @@ class TopicStep(AddStep):
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
-        if episode["attached_plan"]:
+        if episode["topic_plan"]:
             # Attached already (a job left by the previous runtime): go on to the entries.
             return AddResult(target=AddStage.ORGANIZE_ENTRIES)
         space = self.store.read_space(job.space_id)

@@ -478,7 +478,7 @@ def _finalize_episode(
         (
             linked,
             now,
-            [k for k in PERSISTENT_KEYS if k != "attached_plan"],
+            [k for k in PERSISTENT_KEYS if k != "topic_plan"],
             json_value(persist),
             episode["id"],
         ),
@@ -547,7 +547,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         raise VersionConflictError("Default Topic Formation changed during preparation")
 
     if attached:
-        scoped = _bound_episodes(cursor, changeset, current["attached_plan"])
+        scoped = _bound_episodes(cursor, changeset, current["topic_plan"])
         scoped.setdefault(current["id"], current)
     else:
         scoped = _staged_episodes(cursor, changeset, current)

@@ -237,6 +237,31 @@ def retire_add_outcome(cursor: Any, schema: str = SCHEMA) -> bool:
         return changed
 
 
+def rename_organize_result_keys(cursor: Any, schema: str = SCHEMA) -> bool:
+    """Move the organize_result keys of jobs written before the table spec to their spec
+    names, so in-flight jobs keep their S2 result and S3 plan: extraction splits into anchors
+    and extract (anchor_keys are derived on read), attached_plan becomes topic_plan. Returns
+    whether any row changed."""
+    with tuple_cursor(cursor) as cur:
+        columns = _columns(cur, schema, "add_jobs")
+        if "organize_result" not in columns:
+            return False  # a very old queue layout, retained for offline import
+        cur.execute(
+            f"""UPDATE {schema}.add_jobs
+                SET organize_result = (organize_result - 'extraction' - 'attached_plan')
+                    || CASE WHEN organize_result ? 'extraction' THEN jsonb_build_object(
+                           'anchors', COALESCE(organize_result->'extraction'->'anchors',
+                                               '[]'::JSONB),
+                           'extract', (organize_result->'extraction') - 'anchors' - 'anchor_keys')
+                       ELSE '{{}}'::JSONB END
+                    || CASE WHEN organize_result ? 'attached_plan'
+                       THEN jsonb_build_object('topic_plan', organize_result->'attached_plan')
+                       ELSE '{{}}'::JSONB END
+                WHERE organize_result ?| ARRAY['extraction', 'attached_plan']"""
+        )
+        return cur.rowcount > 0
+
+
 def _check_dimension(cur: Any, ddl: str, schema: str) -> None:
     cur.execute(
         "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "

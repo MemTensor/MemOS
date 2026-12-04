@@ -525,3 +525,47 @@ def test_add_jobs_outcome_is_derived_from_stage(pg_conn, scratch_schema):
         assert "outcome" not in definitions["idx_add_jobs_staged"]
         assert "stage = 5" in definitions["idx_add_jobs_staged"]
         assert "drafts" in definitions["idx_add_jobs_staged"]
+
+
+def test_organize_result_keys_move_to_their_spec_names(pg_conn, scratch_schema):
+    """Jobs written before the table spec keep their S2 result and S3 plan: extraction splits
+    into anchors and extract, attached_plan becomes topic_plan; other keys are untouched."""
+    from memos.project_dbs.postgres import install_schema, render_ddl
+
+    s = scratch_schema("pm_organize_keys_test")
+    ddl = render_ddl(DIM, "simple", schema=s)
+    anchor = {"anchor_id": "a1", "path": "src/a.py", "change_kind": "edit"}
+    old = {
+        "close": {"reason": "idle"},
+        "extraction": {"at": "t0", "status": "ok", "anchors": [anchor], "anchor_keys": ["k"]},
+        "attached_plan": {"assignments": [], "attachment": {"key": "episode:e1"}},
+    }
+    with pg_conn.cursor() as cur:
+        cur.execute(ddl)
+        cur.execute(
+            f"""INSERT INTO {s}.spaces (id, project_id, space_name) VALUES ('sp', 'p', 'n');
+                INSERT INTO {s}.episodes (id, space_id, conversation_key, message_seq_start,
+                        message_seq_end, first_chat_time, last_chat_time)
+                VALUES ('e1', 'sp', 'c', 1, 1, now(), now()),
+                       ('e2', 'sp', 'c', 2, 2, now(), now());
+                INSERT INTO {s}.add_jobs (episode_id, space_id, conversation_key, user_id,
+                        task_ids, stage, organize_result, accept_time)
+                VALUES ('e1', 'sp', 'c', 'u', '{{t}}', 4, %s, now()),
+                       ('e2', 'sp', 'c', 'u', '{{t}}', 1, '{{"close": {{"reason": "idle"}}}}', now())""",
+            (json.dumps(old),),
+        )
+        assert install_schema(cur, ddl, schema=s) == "upgraded"
+        assert install_schema(cur, ddl, schema=s) == "current"
+        cur.execute(f"SELECT episode_id, organize_result FROM {s}.add_jobs ORDER BY episode_id")
+        assert cur.fetchall() == [
+            (
+                "e1",
+                {
+                    "close": {"reason": "idle"},
+                    "anchors": [anchor],
+                    "extract": {"at": "t0", "status": "ok"},
+                    "topic_plan": old["attached_plan"],
+                },
+            ),
+            ("e2", {"close": {"reason": "idle"}}),
+        ]

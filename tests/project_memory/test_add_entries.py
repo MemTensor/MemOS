@@ -69,7 +69,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     assert (carrier["stage"], carrier["outcome"], carrier["topic_ids"]) == (
         5, "committed", [topic["id"]]
     )  # fmt: skip
-    assert carrier["attached_plan"] is None and carrier["commit_key"].startswith(f"{second}:")
+    assert carrier["topic_plan"] is None and carrier["commit_key"].startswith(f"{second}:")
     # The Episode Formation moved gets the Topic as its receipt with the entries.
     moved = add_store.load_episode(first)
     assert (moved["stage"], moved["outcome"], moved["topic_ids"]) == (5, "committed", [topic["id"]])
