@@ -82,7 +82,8 @@ def episode(store, eid, draft, *, start=1):
                     {
                         "task_ranges": {"task": [start, start]},
                         "task_owners": {"task": {"user_id": "user"}},
-                        "extraction": {"at": "2026-11-19T00:00:00+00:00"},
+                        "extract": {"at": "2026-11-19T00:00:00+00:00", "windows_done": 1},
+                        "anchors": [],
                     }
                 ),
             ),
