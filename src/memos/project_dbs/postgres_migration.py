@@ -7,7 +7,7 @@ migrate_legacy_layout runs in the caller's transaction (install_schema, under th
 * spaces: cleared_at -> clear_time; resource_bindings / last_formation_time /
   formation_version added and copied from Add's add_space_state when present (that table
   is left to Add).
-* topics: sources normalised to the Source shape (user_id list, agent_id string; an agent
+* topics: sources normalised to the Source shape (user_ids list, agent_id string; an agent
   list keeps its first item and the full list under agent_ids); conversation_ids derived;
   commit_time from extra.committed_at, else update_time; first_chat_time / last_chat_time
   added and filled from the old chat-time columns create_time / update_time, which keep
@@ -232,10 +232,10 @@ def _migrate_spaces(cur: Any, schema: str) -> None:
         )
 
 
-# Source items: user_id as a list, agent_id as a string (an agent list keeps its first item).
-_NORMALISED_SOURCE = """(x.s - 'user_id' - 'agent_id') || jsonb_build_object(
-    'user_id', CASE jsonb_typeof(x.s->'user_id') WHEN 'array' THEN x.s->'user_id'
-                    WHEN 'string' THEN jsonb_build_array(x.s->'user_id') ELSE '[]'::jsonb END,
+# Source items: user_ids as a list, agent_id as a string (an agent list keeps its first item).
+_NORMALISED_SOURCE = """(x.s - 'user_ids' - 'user_id' - 'agent_id') || jsonb_build_object(
+    'user_ids', CASE jsonb_typeof(COALESCE(x.s->'user_ids', x.s->'user_id')) WHEN 'array' THEN COALESCE(x.s->'user_ids', x.s->'user_id')
+                    WHEN 'string' THEN jsonb_build_array(COALESCE(x.s->'user_ids', x.s->'user_id')) ELSE '[]'::jsonb END,
     'agent_id', CASE jsonb_typeof(x.s->'agent_id') WHEN 'array' THEN x.s->'agent_id'->0
                      ELSE x.s->'agent_id' END)
  || CASE WHEN jsonb_typeof(x.s->'agent_id') = 'array'
@@ -377,6 +377,12 @@ def _decision_extra(extra: dict) -> dict:
 def _experience_source(raw: Any) -> dict:
     """One evidence item in the ExperienceSource shape; unusable values move to legacy_*."""
     source = dict(raw) if isinstance(raw, dict) else {"legacy_value": raw}
+    if "user_id" in source:
+        old_members = source.pop("user_id")
+        if "user_ids" not in source:
+            source["user_ids"] = (
+                [old_members] if isinstance(old_members, str) and old_members else old_members or []
+            )
     if source.get("segment_id") and not source.get("episode_id"):
         source["episode_id"] = source["segment_id"]
     for field in ExperienceSource.model_fields:
@@ -415,6 +421,9 @@ def _experience_extra(extra: dict, content: str) -> tuple[dict, int]:
     anchors = card.get("anchors")
     card["anchors"] = [str(a) for a in anchors] if isinstance(anchors, list) else []
     extra["card"] = card
+    if "source" in extra:
+        legacy = extra.pop("source")
+        extra.setdefault("sources", [legacy] if isinstance(legacy, dict) and legacy else [])
     sources = extra.get("sources")
     extra["sources"] = [_experience_source(s) for s in sources] if isinstance(sources, list) else []
     try:
