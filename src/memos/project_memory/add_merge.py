@@ -367,7 +367,7 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
         "message_id": reference["message_id"],
         "chat_time": draft["chat_time"],
         "content": experience.redact(draft["quote"]),
-        "role_id": author,
+        "user_id": (draft.get("source") or {}).get("user_id"),
         "role": "assistant" if draft.get("origin") == "delegated" else "user",
     }
     scratch = _ExperienceSnapshot(cards, evidence)
