@@ -180,6 +180,55 @@ def test_a_version_conflict_retries_with_an_attempt(pg_db, space):  # noqa: F811
     assert error["type"] == "VersionConflictError"
 
 
+def test_a_concurrent_formation_reclaims_s3_without_an_attempt():
+    from memos.project_memory.add_commit import VersionConflictError
+    from memos.project_memory.add_queue.steps import topics as topics_module
+    from memos.project_memory.add_queue.steps.common import AddResult, RetryLaterError
+
+    step = TopicStep(Mock(), Mock())
+    job = SimpleNamespace(episode_id="ep", lease_token="tok", topic_ids=[])
+    with patch.object(
+        topics_module, "commit_changeset", side_effect=VersionConflictError("moved on")
+    ):
+        stale_formation = AddResult(
+            AddStage.DONE, data={"changeset": {"formation": {"version": 1}}}
+        )
+        with pytest.raises(RetryLaterError) as retry:
+            step.write(None, None, job, stale_formation)
+        assert retry.value.count_attempt is False
+        assert retry.value.delay > timedelta(0)
+        # An Episode's own staging (no Formation) still surfaces the conflict as a failure.
+        own_staging = AddResult(AddStage.DONE, data={"changeset": {"formation": None}})
+        with pytest.raises(VersionConflictError):
+            step.write(None, None, job, own_staging)
+
+
+def test_s2_waits_for_pending_attachments():
+    from datetime import timedelta as delay
+
+    from pytest import raises
+
+    from memos.project_memory.add_queue.steps import extract as extract_module
+    from memos.project_memory.add_queue.steps.common import RetryLaterError
+
+    parser = SimpleNamespace(claim_seconds=120)
+    step = ExtractStep(Mock(), SimpleNamespace(attachments=parser, store=Mock()))
+    job = SimpleNamespace(episode_id="ep")
+    with (
+        patch.object(extract_module, "ensure_attachments", return_value=2),
+        raises(RetryLaterError) as retry,
+    ):
+        step.work(job)
+    assert retry.value.count_attempt is False
+    assert retry.value.delay == delay(seconds=30)
+    from memos.project_memory.add_commit import EpisodeFenceError
+
+    with patch.object(extract_module, "ensure_attachments", return_value=0):
+        step.ctx.store.load_episode = Mock(return_value=None)
+        with raises(EpisodeFenceError):  # nothing pending: extraction goes on
+            step.work(job)
+
+
 def test_a_lost_lease_drops_the_result(pg_db, space):  # noqa: F811
     episode = add_job(pg_db, space, AddStage.EXTRACT)
     job = claim(pg_db)

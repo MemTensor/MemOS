@@ -16,6 +16,9 @@ interval passed, runs Formation inline with this Episode as its carrier.
 
 from __future__ import annotations
 
+import random
+
+from datetime import timedelta
 from typing import Any
 
 from memos.project_dbs.item import AddJob, AddStage
@@ -23,9 +26,9 @@ from memos.project_memory.add_algorithm import organize_episode, recall_candidat
 from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_index import ranked_topics
-from memos.project_memory.add_merge import attach_metadata, prepare_merge
+from memos.project_memory.add_merge import VersionConflictError, attach_metadata, prepare_merge
 
-from .common import AddResult, AddStep
+from .common import AddResult, AddStep, RetryLaterError
 
 
 def commit_key(job: AddJob) -> str:
@@ -82,5 +85,17 @@ class TopicStep(AddStep):
         if plan := result.data.get("plan"):
             attach_plan(cur, plan, carrier_id=job.episode_id)
         elif changeset := result.data.get("changeset"):
-            receipt = commit_changeset(cur, job.episode_id, changeset, key=commit_key(job))
+            try:
+                receipt = commit_changeset(cur, job.episode_id, changeset, key=commit_key(job))
+            except VersionConflictError as exc:
+                if not changeset.get("formation"):
+                    raise
+                # A concurrent Formation moved the Space on: this plan's staging base is
+                # stale. Discard it and re-claim after the Formation settles; the Episode
+                # loses no attempt because nothing about its own work was wrong.
+                raise RetryLaterError(
+                    timedelta(seconds=random.uniform(1, 5)),
+                    count_attempt=False,
+                    reason=str(exc),
+                ) from exc
             job.topic_ids = list(receipt["topic_ids"])
