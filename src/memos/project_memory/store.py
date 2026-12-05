@@ -208,14 +208,19 @@ def _search_entry(entry, topic, score: float) -> dict:
                 {
                     **_search_statement(card),
                     "reason": card.reason or None,
-                    "sources": [_search_source(s) for s in card.sources],
-                    "change_sources": [_search_source(s) for s in card.change_sources],
+                    "sources": [_search_source(card.source)] if card.source else [],
+                    "change_sources": [_search_source(card.change_source)]
+                    if card.change_source
+                    else [],
                 }
                 for card in entry.history
             ]
         if entry.conflicts:
             data["conflicts"] = [
-                {**_search_statement(card), "sources": [_search_source(s) for s in card.sources]}
+                {
+                    **_search_statement(card),
+                    "sources": [_search_source(card.source)] if card.source else [],
+                }
                 for card in entry.conflicts
             ]
     elif isinstance(entry, Experience):
@@ -294,9 +299,11 @@ class RetrievalStore:
             sources = list(entry.extra.sources)
             if isinstance(entry, Decision):
                 for child in (*entry.history, *entry.conflicts):
-                    sources.extend(child.sources)
+                    if child.source:
+                        sources.append(child.source)
                 for child in entry.history:
-                    sources.extend(child.change_sources)
+                    if child.change_source:
+                        sources.append(child.change_source)
             missing.extend(
                 (entry.space_id, source)
                 for source in sources

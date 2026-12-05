@@ -365,17 +365,20 @@ class ConflictItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
+            # The child row carries one source; the list is kept for the in-memory snapshot.
+            "source": self.sources[0].to_json() if self.sources else None,
             "sources": [s.to_json() for s in self.sources],
         }
 
     @classmethod
     def from_json(cls, d: dict[str, Any]) -> ConflictItem:
+        records = source_records(d, "sources") or source_records(d, "source")
         return cls(
             seq=int(d.get("seq", 0)),
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            sources=[Source.from_json(s) for s in source_records(d, "sources")],
+            sources=[Source.from_json(s) for s in records],
             id=d.get("id"),
         )
 
@@ -398,21 +401,27 @@ class HistoryItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
+            # The child row carries one source and one change source; the lists stay in the
+            # in-memory snapshot.
+            "source": self.sources[0].to_json() if self.sources else None,
             "sources": [s.to_json() for s in self.sources],
             "reason": self.reason,
+            "change_source": self.change_sources[0].to_json() if self.change_sources else None,
             "change_sources": [s.to_json() for s in self.change_sources],
         }
 
     @classmethod
     def from_json(cls, d: dict[str, Any]) -> HistoryItem:
+        sources = source_records(d, "sources") or source_records(d, "source")
+        changes = source_records(d, "change_sources") or source_records(d, "change_source")
         return cls(
             seq=int(d.get("seq", 0)),
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            sources=[Source.from_json(s) for s in source_records(d, "sources")],
+            sources=[Source.from_json(s) for s in sources],
             reason=d.get("reason", "") or "",
-            change_sources=[Source.from_json(s) for s in source_records(d, "change_sources")],
+            change_sources=[Source.from_json(s) for s in changes],
             id=d.get("id"),
         )
 
@@ -480,6 +489,7 @@ class Decision:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
+            "source": self.sources[0].to_json() if self.sources else None,
             "sources": [s.to_json() for s in self.sources],
             "conflicts": [c.to_json() for c in self.conflicts],
             "history": [h.to_json() for h in self.history],
@@ -492,6 +502,7 @@ class Decision:
     @classmethod
     def from_node(cls, node_id: str, memory: str, p: dict[str, Any]) -> Decision:
         d = p.get("project") or {}
+        records = source_records(d, "sources") or source_records(d, "source")
         return cls(
             id=node_id,
             space_id=d.get("space_id", ""),
@@ -499,7 +510,7 @@ class Decision:
             content=d.get("content") or memory,
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            sources=[Source.from_json(s) for s in source_records(d, "sources")],
+            sources=[Source.from_json(s) for s in records],
             conflicts=[ConflictItem.from_json(c) for c in d.get("conflicts") or []],
             history=[HistoryItem.from_json(h) for h in d.get("history") or []],
             version=int(d.get("version", 1)),
