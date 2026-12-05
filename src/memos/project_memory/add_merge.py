@@ -704,9 +704,14 @@ def _metadata_text(topic: dict, limit: int, enabled: frozenset[str]) -> list[str
     updates = sorted(
         _entries(topic, "timeline", "timeline", enabled), key=lambda row: time_key(row.get("time"))
     )
+    explanations = [str(item.get("content") or "") for item in decisions] + [
+        str(archived.get("content") or "")
+        for item in decisions
+        for archived in item.get("history") or []
+    ]
     return _within(
         [
-            *(str(item.get("content") or "") for item in decisions),
+            *explanations,
             *experiences,
             *(row["content"] for row in updates[-5:]),
         ],
