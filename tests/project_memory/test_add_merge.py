@@ -73,14 +73,14 @@ def test_existing_decision_rewrite_retains_history_and_does_not_mutate_snapshot(
         "content": "池大小设为 8",
         "time": "2026-11-19T01:00:00Z",
         "user_ids": ["user"],
-        "source": {},
+        "sources": [],
         "reason": "旧服务共用连接池",
         "history": [
             {
                 "content": "池大小设为 4",
                 "time": "2026-11-19T00:00:00Z",
                 "user_ids": ["user"],
-                "source": {},
+                "sources": [],
                 "reason": "已有变更依据",
             }
         ],
@@ -174,7 +174,7 @@ def test_m05_adds_experience_from_draft_with_evidence():
     draft = {
         "kind": "experience",
         "content": "池大小设为 16",
-        "source": {"user_id": "submitter"},
+        "sources": [{"user_ids": ["submitter"]}],
         "card": {"task_intent": "调整池", "principle": "池大小设为 16"},
     }
     writer = Writer()
@@ -196,7 +196,7 @@ def test_m05_adds_experience_from_draft_with_evidence():
 def test_same_conversation_provenance_merges_members_additively():
     data = plan_for({"kind": "timeline", "content": "池大小设为 16"})
     topic = data["assignments"][0]["topic"]
-    topic["sources"] = [{"conversation_id": "session", "user_id": "earlier", "agent_id": "cli"}]
+    topic["sources"] = [{"conversation_id": "session", "user_ids": ["earlier"], "agent_id": "cli"}]
     change = prepare_merge(Writer(), data)
     assert change["kind"] == "append"
     (source,) = change["topics"][0]["topic"]["sources"]
@@ -204,23 +204,11 @@ def test_same_conversation_provenance_merges_members_additively():
     concurrent = {
         **topic,
         "version": 2,
-        "sources": [{"conversation_id": "session", "user_id": "concurrent"}],
+        "sources": [{"conversation_id": "session", "user_ids": ["concurrent"]}],
     }
     rebased = rebase_append_only(change, [concurrent])
     (source,) = rebased["topics"][0]["topic"]["sources"]
     assert source["user_ids"] == ["concurrent", "earlier", "user"]
-
-
-def test_experience_update_preserves_migrated_topic_links():
-    data = plan_for({"kind": "experience", "content": "池大小设为 16"})
-    data["assignments"][0]["topic"]["experiences"] = [
-        {"id": "old", "card": {"principle": "池大小设为 16"}, "legacy_topic_ids": ["secondary"]},
-    ]
-    writer = Writer({"exp.merge": {"action": "confirm", "target_id": "old"}})
-    change = prepare_merge(writer, data)
-    (row,) = change["topics"][0]["topic"]["experiences"]
-    assert row["id"] == "old"
-    assert row["legacy_topic_ids"] == ["secondary"]
 
 
 def test_experience_confidence_follows_confirm_and_update():
@@ -294,7 +282,7 @@ def plan_with_disagreement(draft):
             "content": "Export daily.",
             "time": "2026-11-19T01:00:00Z",
             "user_ids": ["owner"],
-            "source": {},
+            "sources": [],
             "history": [],
             "conflicts": [
                 {
@@ -302,7 +290,7 @@ def plan_with_disagreement(draft):
                     "content": "Export hourly.",
                     "time": "2026-11-19T04:00:00Z",
                     "user_ids": ["dissenter"],
-                    "source": {},
+                    "sources": [],
                 }
             ],
         }
@@ -619,7 +607,7 @@ def _shift_conflict(same):
         "content": "早班 6 点发车，晚到 10 分钟这班就取消。",
         "time": "2026-10-22T01:00:00Z",
         "user_ids": ["zhao"],
-        "source": {"quote": "早班 6 点发车，晚到 10 分钟这班就取消。"},
+        "sources": [{"quote": "早班 6 点发车，晚到 10 分钟这班就取消。"}],
         "history": [],
         "conflicts": [],
     }

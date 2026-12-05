@@ -41,7 +41,6 @@ def make_plan(store, eid, *, standalone=False):
                     "topic": {
                         "id": "placeholder",
                         "space_id": "space",
-                        "domain": "project",
                         "topic_name": "Connection pool",
                         "version": None,
                     },
@@ -168,7 +167,7 @@ def test_entry_commit_is_not_fenced_by_the_topic_version(store):
 
 
 @pytest.mark.parametrize("mode", ["disabled", "unavailable", "new_model"])
-def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
+def test_attached_entries_keep_their_vector_provenance(setup, mode):
     from unittest.mock import Mock
 
     from memos.project_memory.add_index import index_changeset
@@ -177,12 +176,11 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
 
     store, _, _, tenant, space, _ = setup
     eid, text = "first", "池大小设为 16"
-    _episode(store, space, eid, text, "开发")
+    _episode(store, space, eid, text)
     initial = {
         "id": "pending",
         "topic_name": "数据库连接配置",
         "space_id": space,
-        "domain": "开发",
         "version": None,
         "topic_summary": "",
         "topic_description": "",
@@ -234,7 +232,7 @@ def test_attached_entries_keep_legacy_vector_provenance(setup, mode):
     (old,) = store.read_topics(space)
     did = old["decisions"][0]["id"]
     eid = "second"
-    _episode(store, space, eid, text, "开发")
+    _episode(store, space, eid, text)
     with store.transaction() as cur:
         cur.execute("UPDATE add_jobs SET stage=3 WHERE episode_id=%s", (eid,))
     attached = attach(store, plan_for(eid, old, "reviewer"), eid)

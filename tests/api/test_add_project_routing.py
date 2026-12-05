@@ -13,20 +13,19 @@ from memos.project_memory.add_ingestion import normalize_turns
 
 
 @pytest.mark.parametrize(
-    ("views", "duplicate", "runs_personal"),
+    ("views", "runs_personal"),
     [
-        (["project"], False, False),
-        (["text_mem", "project"], False, True),
-        (["text_mem", "project"], True, True),
+        (["project"], False),
+        (["text_mem", "project"], True),
     ],
 )
-def test_project_add_routes_in_handler(monkeypatch, views, duplicate, runs_personal):
+def test_project_add_routes_in_handler(monkeypatch, views, runs_personal):
     project = {
         "success": True,
         "status": "running",
         "task_id": "shared-task",
     }
-    provider = Mock(return_value={**project, "_duplicate": duplicate})
+    provider = Mock(return_value=project)
     monkeypatch.setitem(_hooks, H.PROJECT_MEMORY_ACCEPT, [provider])
     monkeypatch.delitem(_hooks, "add.intercept", raising=False)
     monkeypatch.delitem(_hooks, "add.after", raising=False)

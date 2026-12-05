@@ -37,7 +37,6 @@ def _seed(store, space):
     basis = {
         "id": "placeholder",
         "space_id": space,
-        "domain": "开发",
         "version": None,
         "topic_name": "Release",
         "topic_summary": "",
@@ -47,7 +46,7 @@ def _seed(store, space):
 
 
 def _attach(store, space, topic, eid, content, generation, pending, context=()):
-    _episode(store, space, eid, content, "开发")
+    _episode(store, space, eid, content)
     with store.transaction() as cur:
         cur.execute(
             "UPDATE episodes SET topic_id = %s, episode_summary = %s WHERE id = %s",

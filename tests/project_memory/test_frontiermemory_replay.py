@@ -103,9 +103,9 @@ def test_decision_positions_name_current_conflicting_and_superseded_sources():
     decision = {
         "id": "d1",
         "user_ids": ["bob"],
-        "source": {"message_id": "m3"},
-        "conflicts": [{"source": {"message_id": "m2"}}, {"source": {}}],
-        "history": [{"source": {"message_id": "m1"}}],
+        "sources": [{"message_id": "m3"}],
+        "conflicts": [{"sources": [{"message_id": "m2"}]}, {"sources": []}],
+        "history": [{"sources": [{"message_id": "m1"}]}],
     }
     assert decision_positions(decision) == {
         "decision_id": "d1",
