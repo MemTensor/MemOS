@@ -97,6 +97,19 @@ class ExtractStep(AddStep):
             vector = summary_vector(self.ctx.embedder, summary, self.ctx.dim)
         except ModelError:
             if not last_attempt(job):
+                # The summary could not be stored with its vector: discard the window
+                # checkpoint (and its drafts) so the retry extracts the Episode again
+                # instead of completing on results it could not publish.
+                job.drafts = []
+                if isinstance(data.get("extract"), dict):
+                    data["extract"] = {
+                        **data["extract"],
+                        "status": "skipped",
+                        "windows_done": 0,
+                        "carry": None,
+                        "episode_summary": "",
+                    }
+                set_organize_result(job, jsonable(data))
                 raise
             # On the last try the Episode keeps its summary without a vector.
             warnings.append("EVIDENCE_EMBEDDING_UNAVAILABLE")
