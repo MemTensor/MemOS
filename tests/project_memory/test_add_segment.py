@@ -148,7 +148,7 @@ def test_each_user_message_opens_a_turn_and_a_switch_splits(add_store, project_d
     assert first["lease_token"] is None and first["attempt"] == 0
 
     # Each Task's status follows its own Episode; Turn sizes moved with the Turns.
-    assert acceptance.status("t2", "user-t2")["status"] == "in_progress"
+    assert acceptance.status("t2", "user-t2")["status"] == "running"
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
             """SELECT episode_id, value->>'event' AS event, value->'detail' AS detail

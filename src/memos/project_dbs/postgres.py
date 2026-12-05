@@ -1447,7 +1447,8 @@ class PostgresProjectDB(BaseProjectDB):
                         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
                         lease_token = NULL, lease_until = NULL, next_retry_time = NULL,
                         update_time = now()
-                    WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
+                    WHERE episode_id = %s AND stage = %s AND lease_token = %s
+                      AND lease_until > now()""",
                 (int(target_stage), *values, job.episode_id, int(job.stage), job.lease_token),
             )
             if cur.rowcount == 0:
@@ -1473,7 +1474,8 @@ class PostgresProjectDB(BaseProjectDB):
                                      ELSE stage END,
                         error = %s, lease_token = NULL, lease_until = NULL,
                         next_retry_time = NULL, update_time = now()
-                    WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
+                    WHERE episode_id = %s AND stage = %s AND lease_token = %s
+                      AND lease_until > now()""",
                 (
                     MAX_JOB_ATTEMPTS,
                     _json(error),
@@ -1489,26 +1491,32 @@ class PostgresProjectDB(BaseProjectDB):
         self,
         job: AddJob,
         delay: timedelta,
-        error: dict[str, Any],
+        error: dict[str, Any] | None,
         *,
         count_attempt: bool = True,
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
-        error = {**error, "stage": int(job.stage)}
+        stored_error = {**error, "stage": int(job.stage)} if error else None
         with self._tx() as cur:
             cur.execute(
                 f"""UPDATE {self.schema}.add_jobs
                     SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,
                         stage = CASE WHEN %s AND attempt + 1 >= %s
                                      THEN {int(AddStage.FAILED)} ELSE stage END,
-                        error = %s, lease_token = NULL, lease_until = NULL,
+                        error = %s, drafts = %s, organize_result = %s,
+                        lease_token = NULL, lease_until = NULL,
                         next_retry_time = now() + %s, update_time = now()
-                    WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
+                    WHERE episode_id = %s AND stage = %s AND lease_token = %s
+                      AND lease_until > now()""",
                 (
                     count_attempt,
                     count_attempt,
                     MAX_JOB_ATTEMPTS,
-                    _json(error),
+                    _json(stored_error) if stored_error else None,
+                    _json([draft.model_dump(mode="json") for draft in job.drafts]),
+                    _json(job.organize_result.model_dump(mode="json"))
+                    if job.organize_result
+                    else None,
                     delay,
                     job.episode_id,
                     int(job.stage),

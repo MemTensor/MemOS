@@ -60,20 +60,56 @@ class ExtractStep(AddStep):
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
         previous = episode.get("previous") or {}
+        data = organize_result(job)
+        # An interrupted run resumes at the first window its checkpoint has not completed;
+        # the drafts it kept are the ones already verified.
+        checkpoint = {
+            **(data.get("extract") or {}),
+            "drafts": [part.model_dump(mode="json") for part in job.drafts],
+        }
+
+        def persist(state: dict[str, Any]) -> None:
+            job.drafts = [JsonPart.model_validate(draft) for draft in state["drafts"]]
+            data["extract"] = {
+                "at": self.ctx.clock().isoformat(),
+                "status": "drafted" if state["drafts"] else "skipped",
+                "windows_done": state["windows_done"],
+                "carry": state["carry"],
+                "episode_summary": state["episode_summary"],
+                "draft_notes": state["draft_notes"],
+                "input_truncations": state["input_truncations"],
+                "dropped_drafts": state["dropped_drafts"],
+            }
+            set_organize_result(job, jsonable(data))
+
         result = extract_episode(
             self.ctx.hub,
             episode,
             episode["messages"],
             previous.get("messages"),
             input_budget=self.ctx.input_budget,
+            checkpoint=checkpoint,
+            on_window=persist,
         )
-        data = organize_result(job)
         warnings = list(data.get("warnings") or [])
         summary = result["episode_summary"] or None
         try:
             vector = summary_vector(self.ctx.embedder, summary, self.ctx.dim)
         except ModelError:
             if not last_attempt(job):
+                # The summary could not be stored with its vector: discard the window
+                # checkpoint (and its drafts) so the retry extracts the Episode again
+                # instead of completing on results it could not publish.
+                job.drafts = []
+                if isinstance(data.get("extract"), dict):
+                    data["extract"] = {
+                        **data["extract"],
+                        "status": "skipped",
+                        "windows_done": 0,
+                        "carry": None,
+                        "episode_summary": "",
+                    }
+                set_organize_result(job, jsonable(data))
                 raise
             # On the last try the Episode keeps its summary without a vector.
             warnings.append("EVIDENCE_EMBEDDING_UNAVAILABLE")

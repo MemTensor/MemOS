@@ -74,7 +74,7 @@ PERSISTENT_KEYS = (
 KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::jsonb)
     FROM jsonb_each(COALESCE(organize_result, '{}'::jsonb)) kv WHERE kv.key = ANY(%s::text[]))"""
 
-EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
+EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end, e.content,
        e.previous_episode_id, e.topic_id, e.episode_summary, e.first_chat_time, e.last_chat_time,
        e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage,
        j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,

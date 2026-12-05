@@ -142,7 +142,7 @@ def test_accepted_messages_wait_in_add_jobs_for_a_worker(store, project_db):
     # The project item of the Add response: no memory_view key (the caller asked for it).
     assert set(accepted) == {"success", "task_id", "status"}
     assert runtime.status(accepted["task_id"], "other") is None
-    assert runtime.status(accepted["task_id"], "member")["status"] == "in_progress"
+    assert runtime.status(accepted["task_id"], "member")["status"] == "running"
     (job,) = project_db.get_task_jobs(accepted["task_id"])
     assert (int(job.stage), job.outcome.value) == (1, "pending")  # closed: no conversation id
     assert store.load_episode(job.episode_id)["messages"][0]["content"] == "We use the new API."
@@ -170,8 +170,8 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
             assert time.monotonic() < deadline, "the Workers did not finish the Add"
             time.sleep(0.05)
         task = _add(runtime, "alice", "Open conversation.", run=False)["task_id"]
-        # Still open (stage 0): get/status reads the stage, so the Task is in progress.
-        assert runtime.status(task, "alice")["status"] == "in_progress"
+        # Still open (stage 0): get/status reads the stage, so the Task is completed until S1.
+        assert runtime.status(task, "alice")["status"] == "completed"
         with store.transaction() as cur:
             cur.execute("UPDATE add_jobs SET close_due_time = now() WHERE stage = 0")
         deadline = time.monotonic() + 10
@@ -381,7 +381,7 @@ def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, p
     ]  # fmt: skip
     (assignment,) = carriers[0]["topic_plan"]["assignments"]
     assert assignment["metadata"]["topic_summary"] == "Connection pool"
-    assert runtime.status(task, "alice")["status"] == "in_progress"
+    assert runtime.status(task, "alice")["status"] == "running"
     drain(project_db, [s4])
     assert runtime.status(task, "alice")["status"] == "completed"
     (topic,) = store.read_topics("test")

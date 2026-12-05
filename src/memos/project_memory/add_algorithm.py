@@ -737,6 +737,9 @@ def organize_episode(
         "staging": None,
         "staged_updates": [],
         "formation": None,
+        # The snapshot the plan read; attaching after a Formation moved the Space on
+        # discards it and organizes the Episode again.
+        "snapshot": {"formation_version": int(space.get("formation_version") or 0)},
         "warnings": [],
     }
     if choice := _choose_topic(hub, episode, candidates):
@@ -803,6 +806,7 @@ def organize_staged(
         "staging": None,
         "staged_updates": [],
         "formation": None,
+        "snapshot": {"formation_version": int(space.get("formation_version") or 0)},
         "warnings": [],
     }
     if staged:

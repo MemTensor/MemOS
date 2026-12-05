@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.exceptions import SpaceNotFoundError
-from memos.project_dbs.item import add_status
+from memos.project_dbs.item import AddStage, add_status
 
+from .add_metrics import task_metrics
 from .types import Space
 
 
@@ -92,7 +93,21 @@ class ProjectMemoryService:
             return None
         status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)
         memory_ids = sorted({topic for job in jobs for topic in job.topic_ids or []})
-        project: dict[str, Any] = {"memory_ids": memory_ids}
+        # A message accepted into several Spaces counts once.
+        open_messages = {
+            (job.conversation_key, seq)
+            for job in jobs
+            if job.stage == AddStage.EPISODE_OPEN and (span := _task_range(job, task_id))
+            for seq in range(span[0], span[1] + 1)
+        }
+        with self.store.transaction(readonly=True) as cursor:
+            metrics = task_metrics(cursor, None, task_id, None)
+        project: dict[str, Any] = {
+            "memory_ids": memory_ids,
+            "open_episode_messages": len(open_messages),
+            # Timing and attributed model usage; completed_at stays null while an Episode is open.
+            "metrics": metrics,
+        }
         if status == "failed":
             # Synchronous Add replay uses the stored error; the status API only exposes IDs.
             error = next((job.error for job in jobs if job.error), None)
@@ -117,4 +132,10 @@ def _space_name(space_name: str) -> str:
 # ═════════════════════════════════ 任务状态读取 ══════════════════════════════
 
 # 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
-_STATUS_PRIORITY = ("in_progress", "failed", "completed")
+_STATUS_PRIORITY = ("running", "failed", "completed")
+
+
+def _task_range(job: Any, task_id: str) -> list[int] | None:
+    """The Task's message_seq range in this Episode (organize_result.task_ranges)."""
+    organize = job.organize_result.model_dump(mode="json") if job.organize_result else {}
+    return (organize.get("task_ranges") or {}).get(task_id)

@@ -33,6 +33,8 @@ _QUALIFIED_SYMBOL = re.compile(r"`([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)+)\(\)`")
 # (the new text first: it is what a later reader finds in the repository).
 _LINE_ARGS = ("line", "start_line", "line_number", "lineno", "offset")
 _SNIPPET_ARGS = ("new_string", "new_str", "content", "file_text", "old_string", "old_str")
+# Tool argument names that carry a shell command; paths in it are observed evidence too.
+_COMMAND_ARGS = ("command", "cmd", "script", "shell_command")
 # A branch or commit seen in the conversation (git status, checkout and log output).
 _REF = re.compile(
     r"\bOn branch (?P<branch>[\w./-]+)"
@@ -274,6 +276,22 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
                 path = match[1]
                 kind = "test" if path.startswith(("test/", "tests/")) else "file"
                 observation = _observation(row, pointer, match, 1, kind, _tool_action(name))
+                observations.append({**observation, **hints})
+            # A path a shell command names is observed evidence too (git diff -- src/cache.py).
+            commands = [
+                value
+                for key, value in parsed.items()
+                if key in _COMMAND_ARGS and isinstance(value, str)
+            ]
+            seen = {match[1] for match in _TOOL_PATH.finditer(arguments)}
+            for match in _FILE.finditer(arguments):
+                text = match[0]
+                if text in seen or not any(text in command for command in commands):
+                    continue
+                seen.add(text)
+                path = text.removeprefix("./")
+                kind = "test" if path.startswith(("test/", "tests/")) else "file"
+                observation = _observation(row, pointer, match, 0, kind, _tool_action(name))
                 observations.append({**observation, **hints})
         for observation in observations[found:]:
             observation["observed_ref"] = refs[position]
