@@ -190,6 +190,59 @@ def test_the_third_failure_fails_the_job(pg_db, space):
         pg_db.fail_job(job, {"reason": "again"})
 
 
+def make_claimable(pg_db, episode_id):
+    """Clear the retry delay so the next claim finds the job (the clock is the server's)."""
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET next_retry_time = NULL WHERE episode_id = %s",
+            (episode_id,),
+        )
+
+
+def next_retry(pg_db, episode_id):
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT next_retry_time > now() FROM project_memory.add_jobs WHERE episode_id = %s",
+            (episode_id,),
+        )
+        [delayed] = cur.fetchone()
+    return delayed
+
+
+def test_a_retry_releases_the_lease_and_delays_the_claim(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    job = claim(pg_db, AddStage.EXTRACT)
+    pg_db.retry_job(job, timedelta(minutes=1), {"reason": "MODEL_UNAVAILABLE"})
+    stage, outcome, attempt, token, leased, error, *_ = job_row(pg_db, episode)
+    assert (stage, attempt, token, leased, outcome) == (2, 1, None, False, "pending")
+    assert error == {"reason": "MODEL_UNAVAILABLE", "stage": 2}
+    assert next_retry(pg_db, episode)
+    assert claim(pg_db, AddStage.EXTRACT) is None  # not claimable before next_retry_time
+    make_claimable(pg_db, episode)
+    assert claim(pg_db, AddStage.EXTRACT).episode_id == episode
+
+
+def test_a_retry_without_counting_keeps_the_attempt(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    job = claim(pg_db, AddStage.EXTRACT)
+    pg_db.retry_job(job, timedelta(minutes=1), {"reason": "PENDING"}, count_attempt=False)
+    stage, _, attempt, token, leased, error, *_ = job_row(pg_db, episode)
+    assert (stage, attempt, token, leased) == (2, 0, None, False)
+    assert error == {"reason": "PENDING", "stage": 2}
+
+
+def test_the_third_retry_fails_the_job(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    for attempt in (1, 2, 3):
+        job = claim(pg_db, AddStage.EXTRACT)
+        pg_db.retry_job(job, timedelta(minutes=1), {"reason": "MODEL_UNAVAILABLE"})
+        stage, _, count, token, leased, error, *_ = job_row(pg_db, episode)
+        assert (stage, count, token, leased) == (6 if attempt == 3 else 2, attempt, None, False)
+        assert error["stage"] == 2
+        make_claimable(pg_db, episode)
+    assert claim(pg_db, AddStage.EXTRACT) is None
+
+
 def test_close_due_episodes_moves_only_due_ones_to_segmenting(pg_db, space):
     due = add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation="a",
                   close_due="2000-01-01T00:00:00Z")  # fmt: skip

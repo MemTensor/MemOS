@@ -572,6 +572,28 @@ class BaseProjectDB(ABC):
         """
 
     @abstractmethod
+    def retry_job(
+        self,
+        job: AddJob,
+        delay: timedelta,
+        error: dict[str, Any],
+        *,
+        count_attempt: bool = True,
+    ) -> None:
+        """Release a claimed job and make it claimable again after `delay`.
+
+        The job keeps its stage (work is redone from what it persisted), and its lease is
+        cleared at once. With `count_attempt` the retry counts as a failed attempt, and the
+        third one marks the job failed.
+
+        Args:
+            job: The claimed job.
+            delay: Time before the job may be claimed again (add_jobs.next_retry_time).
+            error: Error details to store.
+            count_attempt: Whether this retry counts toward the three attempts.
+        """
+
+    @abstractmethod
     def close_due_episodes(self, limit: int = 100, *, cur: Any | None = None) -> list[str]:
         """Close accumulating Episodes whose close_due_time has passed (stage 0 -> 1).
 

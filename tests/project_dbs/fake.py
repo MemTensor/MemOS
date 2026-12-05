@@ -543,6 +543,9 @@ class FakeProjectDB(BaseProjectDB):
     def fail_job(self, job, error):
         raise NotImplementedError
 
+    def retry_job(self, job, delay, error, *, count_attempt=True):
+        raise NotImplementedError
+
     def close_due_episodes(self, limit=100, *, cur=None):
         raise NotImplementedError
 
