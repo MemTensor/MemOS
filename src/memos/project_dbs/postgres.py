@@ -23,7 +23,6 @@ from memos.log import get_logger
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import (
     AmbiguousConversationError,
-    DomainNotFoundError,
     LeaseLostError,
     ProjectDBError,
     QueryAbortedError,
@@ -35,17 +34,15 @@ from memos.project_dbs.item import (
     AddOutcome,
     AddStage,
     AnyEntry,
-    ChunkHit,
     ConversationMessage,
-    Domain,
     EntryHit,
     EntryStatus,
     Episode,
     EpisodeHit,
     EvidenceMessage,
-    EvidenceTurn,
-    MessageChunk,
+    Message,
     MessageHit,
+    MessageRowHit,
     Page,
     SearchHit,
     SourceMessage,
@@ -54,16 +51,8 @@ from memos.project_dbs.item import (
     TopicChangeResult,
     TopicChangeSet,
     TopicFilter,
-    Turn,
-    TurnHit,
 )
-from memos.project_dbs.postgres_migration import (
-    is_legacy_layout,
-    migrate_legacy_layout,
-    retire_domains,
-    upgrade_add_jobs,
-    upgrade_spec_layout,
-)
+from memos.project_dbs.message_rows import rebuild_messages
 from memos.project_dbs.postgres_rows import (
     _ENTRY_COLS,
     _TOPIC_COLS,
@@ -89,8 +78,6 @@ __all__ = [
     "_TOPIC_COLS",
     "PostgresProjectDB",
     "install_schema",
-    "is_legacy_layout",
-    "migrate_legacy_layout",
     "render_ddl",
     "required_extensions",
     "write_change_set",
@@ -145,64 +132,30 @@ def render_ddl(
 
 
 def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
-    """Create the schema when project_entries is missing and migrate a legacy layout in
-    place (see postgres_migration); a current install is left untouched so a restart needs
-    no DDL privileges. Run in one transaction under _INIT_LOCK_KEY.
-    An install of an earlier spec revision is upgraded in place (upgrade_spec_layout) and an
-    install missing a later index gets it. Returns "created", "migrated", "upgraded",
-    "updated" (indexes only) or "current"."""
+    """Create the schema when project_entries is missing; a current install is left untouched so
+    a restart needs no DDL privileges. Run in one transaction under _INIT_LOCK_KEY. Returns
+    "created" or "current"."""
     with tuple_cursor(cursor) as cur:
         cur.execute("SELECT to_regclass(%s)", (f"{schema}.project_entries",))
         if cur.fetchone()[0] is None:
             cur.execute(ddl)
             return "created"
-        if is_legacy_layout(cur, schema):
-            migrate_legacy_layout(cur, ddl, schema)
-            upgrade_add_jobs(cur, schema)
-            return "migrated"
-        upgraded = upgrade_spec_layout(cur, ddl, schema)
-        upgraded = retire_domains(cur, schema) or upgraded
-        # Indexes added after the first install; the DDL is IF NOT EXISTS throughout.
-        missing = []
-        for added in (
-            "idx_episodes_previous",
-            "idx_topics_space_last_chat",
-            "idx_topics_space_updated",
-            "idx_entries_topic",
-            "add_jobs",
-        ):
-            cur.execute("SELECT to_regclass(%s)", (f"{schema}.{added}",))
-            if cur.fetchone()[0] is None:
-                missing.append(added)
-        if missing:
-            cur.execute(ddl)
-        upgraded = upgrade_add_jobs(cur, schema) or upgraded
-        if upgraded or missing:
-            # Superseded by the revised entry index.
-            cur.execute(f"DROP INDEX IF EXISTS {schema}.idx_entries_topic_chat")
-            return "upgraded" if upgraded else "updated"
     return "current"
 
 
-# ---------- rows of the retrieval reads: Episodes, messages, Turns ----------
+# ---------- rows of the retrieval reads: Episodes, messages ----------
 _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
-                   "previous_episode_id", "topic_id", "episode_summary", "first_chat_time",
-                   "last_chat_time", "create_time")  # fmt: skip
-_MESSAGE_FIELDS = ("message_id", "conversation_key", "space_id", "episode_id", "topic_id",
-                   "content", "role", "agent_id", "tool_calls",
-                   "tool_call_id", "chat_time", "task_id", "message_seq", "attachments")  # fmt: skip
-_CONVERSATION_FIELDS = ("message_id", "role", "content", "chat_time",
-                        "tool_calls", "tool_call_id", "message_seq")  # fmt: skip
+                   "previous_episode_id", "topic_id", "episode_summary", "content",
+                   "first_chat_time", "last_chat_time", "create_time")  # fmt: skip
 _EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
-# The Episode columns come from the Episode the message or Turn is read through.
-_MESSAGE_COLS = (
-    "m.message_id, m.conversation_key, e.space_id, e.id, e.topic_id, m.content, m.role, "
-    "m.agent_id, m.tool_calls, m.tool_call_id, m.chat_time, m.task_id, m.message_seq, m.attachments"
+# The columns of a messages row a Message takes; its two vectors are written and read on their own.
+_ROW_FIELDS = tuple(
+    name for name in Message.model_fields if name not in ("embedding", "turn_embedding")
 )
-_TURN_COLS = (
-    "u.turn_id, u.conversation_key, u.project_id, u.message_ids, u.content, e.space_id, e.id, "
-    "e.topic_id"
-)
+_ROW_COLS = ", ".join(f"m.{name}" for name in _ROW_FIELDS)
+# A row read through the first Episode visible in the given spaces.
+_HIT_COLS = f"{_ROW_COLS}, e.id AS episode_id, e.space_id, e.topic_id"
+_HIT_FIELDS = (*_ROW_FIELDS, "episode_id", "space_id", "topic_id")
 # Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
 # Parameters: the text search configuration, the query text.
 _ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::tsquery"
@@ -217,33 +170,82 @@ def _episode(row: tuple) -> Episode:
     return Episode.model_validate(dict(zip(_EPISODE_FIELDS, row, strict=True)))
 
 
-def _message(row: tuple) -> dict:
-    return dict(zip(_MESSAGE_FIELDS, row, strict=True))
+def _row(row: tuple) -> Message:
+    return Message.model_validate(dict(zip(_ROW_FIELDS, row, strict=True)))
 
 
-def _turn(row: tuple) -> dict:
-    turn_id, conversation_key, project_id, ids, content, space_id, episode_id, topic_id = row
+def _hit(row: tuple) -> MessageRowHit:
+    return MessageRowHit(row=_row(row[: len(_ROW_FIELDS)]), score=row[-1], **_hit_tail(row))
+
+
+def _hit_tail(row: tuple) -> dict:
+    tail = _HIT_FIELDS[len(_ROW_FIELDS) :]
+    return dict(zip(tail, row[len(_ROW_FIELDS) : -1], strict=True))
+
+
+def _evidence(rows: list[tuple], tail: tuple[str, ...]) -> list[dict]:
+    """Whole messages from rows read with extra columns after _ROW_FIELDS (the Episode a
+    message is read through, a score): one dict per message, in the order of its first row."""
+    width = len(_ROW_FIELDS)
+    extra: dict[tuple, tuple] = {}
+    whole = []
+    for row in rows:
+        values = dict(zip(_ROW_FIELDS, row[:width], strict=True))
+        key = (values["project_id"], values["conversation_key"], values["message_seq"])
+        extra.setdefault(key, row[width:])
+        whole.append(values)
+    out = []
+    for message in rebuild_messages(whole):
+        key = (message["project_id"], message["conversation_key"], message["message_seq"])
+        out.append({**message, **dict(zip(tail, extra[key], strict=True))})
+    return out
+
+
+def _row_values(row: Message) -> dict[str, Any]:
+    """One row's insertable values (its vectors are written later, never here)."""
+    values = row.model_dump(mode="json")
     return {
-        "turn": Turn(project_id=project_id, conversation_key=conversation_key, turn_id=turn_id,
-                     message_ids=list(ids), content=content),
-        "space_id": space_id,
-        "episode_id": episode_id,
-        "topic_id": topic_id,
-    }  # fmt: skip
+        name: _json(values[name])
+        if name == "attachment" and values[name] is not None
+        else values[name]
+        for name in _ROW_FIELDS
+    }
 
 
-_CHUNK_FIELDS = tuple(name for name in MessageChunk.model_fields if name != "embedding")
-_CHUNK_COLS = ", ".join(f"k.{name}" for name in _CHUNK_FIELDS)
+def insert_message_rows(cur: Any, rows: list[Message], schema: str = "") -> list[Message]:
+    """Insert messages rows; every conversation's rows take the next chunk_seq values in the
+    order given. `schema` prefixes the names when the caller's search_path does not name it.
 
-
-def _chunk(row: tuple) -> MessageChunk:
-    return MessageChunk.model_validate(dict(zip(_CHUNK_FIELDS, row, strict=True)))
+    The caller holds the conversation's lock (acceptance does), so the seqs are not raced.
+    """
+    if not rows:
+        return []
+    table = f"{schema}.messages" if schema else "messages"
+    last: dict[tuple[str, str], int] = {}
+    out: list[Message] = []
+    for row in rows:
+        key = (row.project_id, row.conversation_key)
+        if key not in last:
+            cur.execute(
+                f"""SELECT COALESCE(MAX(chunk_seq), 0) AS last FROM {table}
+                    WHERE project_id = %s AND conversation_key = %s""",
+                key,
+            )
+            found = cur.fetchone()
+            # A dictionary cursor (Add) or a tuple cursor (storage).
+            last[key] = found["last"] if isinstance(found, dict) else found[0]
+        last[key] += 1
+        values = {**_row_values(row), "chunk_seq": last[key]}
+        columns = ", ".join(values)
+        marks = ", ".join(["%s"] * len(values))
+        cur.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(values.values()))
+        out.append(row.model_copy(update={"chunk_seq": last[key]}))
+    return out
 
 
 # A job fails for good at its third failure in one stage.
 MAX_JOB_ATTEMPTS = 3
 _JOB_FIELDS = tuple(AddJob.model_fields)
-_MESSAGE_MODEL_FIELDS = tuple(SourceMessage.model_fields)
 
 
 def _job_values(job: AddJob) -> tuple:
@@ -409,8 +411,7 @@ class PostgresProjectDB(BaseProjectDB):
         project_id: str,
         space_name: str,
         instructions: str | None = None,
-        domains: list[Domain] | None = None,
-    ) -> tuple[Space, list[Domain]]:
+    ) -> Space:
         space_id = str(uuid.uuid4())
         with self._tx() as cur:
             cur.execute(
@@ -418,10 +419,9 @@ class PostgresProjectDB(BaseProjectDB):
                     VALUES (%s, %s, %s, %s) RETURNING {self._SPACE_COLS}""",
                 (space_id, project_id, space_name, instructions or None),
             )
-            space = self._space(cur.fetchone())
-        return space, []
+            return self._space(cur.fetchone())
 
-    def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
+    def assert_spaces(self, space_ids: list[str]) -> list[Space]:
         ordered = list(dict.fromkeys(space_ids))
         if not ordered:
             return []
@@ -434,8 +434,6 @@ class PostgresProjectDB(BaseProjectDB):
         missing = [space for space in ordered if space not in found]
         if missing:
             raise SpaceNotFoundError(f"Space not found: {missing}")
-        if domains:
-            raise DomainNotFoundError("Domain filters are no longer supported")
         return [found[space_id] for space_id in ordered]
 
     def update_space(
@@ -664,14 +662,11 @@ class PostgresProjectDB(BaseProjectDB):
     @staticmethod
     def _topic_scope(
         space_ids: list[str],
-        domains: list[str] | None,
         filters: list[TopicFilter] | None,
     ) -> tuple[str, list[Any]]:
         """Restrict Topics to the requested spaces and time filters."""
         params: list[Any] = [list(space_ids)]
         where = "t.space_id = ANY(%s)"
-        if domains:
-            raise DomainNotFoundError("Domain filters are no longer supported")
         where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         return where, params
 
@@ -679,13 +674,10 @@ class PostgresProjectDB(BaseProjectDB):
         self,
         alias: str,
         space_ids: list[str],
-        domains: list[str] | None,
         filters: list[TopicFilter] | None,
     ) -> tuple[str, str, list[Any]]:
         """Restrict Entries to the requested spaces and Topic time fields."""
         joins, where, params = "", f"{alias}.space_id = ANY(%s)", [list(space_ids)]
-        if domains:
-            raise DomainNotFoundError("Domain filters are no longer supported")
         if filters:
             joins = f" JOIN {self.schema}.topics t ON t.id = {alias}.topic_id"
         where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
@@ -701,7 +693,6 @@ class PostgresProjectDB(BaseProjectDB):
         cur: Any | None,
         space_ids: list[str],
         query: str | list[float],
-        domains: list[str] | None,
         filters: list[TopicFilter] | None,
         top_k: int,
         conversation_id: str | None,
@@ -716,7 +707,7 @@ class PostgresProjectDB(BaseProjectDB):
             terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
             terms_params = [self._ts_config, query]
             match, order = "t.search_tsv @@ q.value", "DESC"
-        where, params = self._topic_scope(space_ids, domains, filters)
+        where, params = self._topic_scope(space_ids, filters)
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
@@ -742,23 +733,19 @@ class PostgresProjectDB(BaseProjectDB):
         cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         conversation_id: str | None = None,
     ) -> list[SearchHit]:
         if not space_ids or top_k <= 0:
             return []
-        return self._search_topics(
-            cur, space_ids, query_vec, domains, filters, top_k, conversation_id
-        )
+        return self._search_topics(cur, space_ids, query_vec, filters, top_k, conversation_id)
 
     def search_topics_by_fulltext(
         self,
         cur: Any | None,
         space_ids: list[str],
         query_text: str,
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         conversation_id: str | None = None,
@@ -766,14 +753,13 @@ class PostgresProjectDB(BaseProjectDB):
         text = query_text.strip()
         if not space_ids or not text or top_k <= 0:
             return []
-        return self._search_topics(cur, space_ids, text, domains, filters, top_k, conversation_id)
+        return self._search_topics(cur, space_ids, text, filters, top_k, conversation_id)
 
     def _search_entries(
         self,
         cur: Any | None,
         query: str | list[float],
         space_ids: list[str],
-        domains: list[str] | None,
         filters: list[TopicFilter] | None,
         top_k: int | None,
         per_topic: int,
@@ -796,7 +782,7 @@ class PostgresProjectDB(BaseProjectDB):
             terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
             terms_params = [self._ts_config, query]
             condition, order = "x.search_tsv @@ q.value", "DESC"
-        joins, where, scope_params = self._entry_scope("x", space_ids, domains, filters)
+        joins, where, scope_params = self._entry_scope("x", space_ids, filters)
         if topic_ids is not None:
             where += " AND x.topic_id = ANY(%s)"
             scope_params.append(list(topic_ids))
@@ -864,7 +850,6 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str],
         query_vec: list[float],
         *,
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
@@ -875,7 +860,7 @@ class PostgresProjectDB(BaseProjectDB):
         if self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
         return self._search_entries(
-            cur, query_vec, space_ids, domains, filters, top_k, per_topic, topic_ids,
+            cur, query_vec, space_ids, filters, top_k, per_topic, topic_ids,
             entry_types, conversation_id,
         )  # fmt: skip
 
@@ -885,7 +870,6 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str],
         query_text: str,
         *,
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
@@ -897,7 +881,7 @@ class PostgresProjectDB(BaseProjectDB):
         if not text or self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
         return self._search_entries(
-            cur, text, space_ids, domains, filters, top_k, per_topic, topic_ids, entry_types,
+            cur, text, space_ids, filters, top_k, per_topic, topic_ids, entry_types,
             conversation_id,
         )  # fmt: skip
 
@@ -905,57 +889,36 @@ class PostgresProjectDB(BaseProjectDB):
     # A message or Turn is read through the first Episode visible in the given spaces, ordered
     # by space id and Episode id. clear_space deletes a space's Episodes, so no
     # Episode from before a clear is left to hide.
-    def _visible(
-        self, space_ids: list[str] | None, domains: list[str] | None = None
-    ) -> tuple[str, list[Any]]:
+    def _visible(self, space_ids: list[str] | None) -> tuple[str, list[Any]]:
         """Conditions on an Episode `e` joined with its space `s`."""
         where = "TRUE"
         params: list[Any] = []
         if space_ids is not None:
             where += " AND e.space_id = ANY(%s)"
             params.append(list(space_ids))
-        if domains:
-            raise DomainNotFoundError("Domain filters are no longer supported")
         return where, params
 
-    def _covering_episode(
-        self, alias: str, space_ids: list[str] | None, domains: list[str] | None
-    ) -> tuple[str, list[Any]]:
+    def _covering_episode(self, alias: str, space_ids: list[str] | None) -> tuple[str, list[Any]]:
         """LATERAL join on `e`: the first visible Episode of the same project and conversation
-        that covers message `m` (its message_seq) or Turn `u` (both of its ends)."""
-        if alias == "m":
-            covers = "m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"
-        else:
-            covers = (
-                "first_msg.message_seq >= e.message_seq_start "
-                "AND last_msg.message_seq <= e.message_seq_end"
-            )
-        visible, params = self._visible(space_ids, domains)
+        whose message range covers row `m` (its message_seq)."""
+        visible, params = self._visible(space_ids)
         return (
             f"""JOIN LATERAL (
                 SELECT e.id, e.space_id, e.topic_id
                 FROM {self.schema}.episodes e JOIN {self.schema}.spaces s ON s.id = e.space_id
                 WHERE s.project_id = {alias}.project_id
-                  AND e.conversation_key = {alias}.conversation_key AND {covers} AND {visible}
+                  AND e.conversation_key = {alias}.conversation_key
+                  AND {alias}.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                  AND {visible}
                 ORDER BY e.space_id, e.id LIMIT 1) e ON true""",
             params,
         )
-
-    def _turn_ends(self) -> str:
-        """The first and the last message of Turn `u` (turns store only their message ids)."""
-        return f"""JOIN {self.schema}.messages first_msg
-                ON (first_msg.project_id, first_msg.conversation_key, first_msg.message_id) =
-                   (u.project_id, u.conversation_key, u.message_ids[1])
-            JOIN {self.schema}.messages last_msg
-                ON (last_msg.project_id, last_msg.conversation_key, last_msg.message_id) =
-                   (u.project_id, u.conversation_key, u.message_ids[cardinality(u.message_ids)])"""
 
     def _search_episodes(
         self,
         cur: Any | None,
         space_ids: list[str] | None,
         query: str | list[float],
-        domains: list[str] | None,
         top_k: int,
     ) -> list[EpisodeHit]:
         semantic = not isinstance(query, str)
@@ -966,7 +929,7 @@ class PostgresProjectDB(BaseProjectDB):
             measure, head = "ts_rank_cd(e.search_tsv, q.value)", [self._ts_config, query]
             terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
             match, order = "e.search_tsv @@ q.value", "DESC"
-        visible, params = self._visible(space_ids, domains)
+        visible, params = self._visible(space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_EPISODE_COLS}, {measure} AS measure
@@ -987,92 +950,156 @@ class PostgresProjectDB(BaseProjectDB):
         cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
-        domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[EpisodeHit]:
         if not query_text.strip() or top_k <= 0:
             return []
-        return self._search_episodes(cur, space_ids, query_text, domains, top_k)
+        return self._search_episodes(cur, space_ids, query_text, top_k)
 
     def search_episodes_by_embedding(
         self,
         cur: Any | None,
         space_ids: list[str] | None,
         query_vec: list[float],
-        domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[EpisodeHit]:
         if top_k <= 0:
             return []
-        return self._search_episodes(cur, space_ids, query_vec, domains, top_k)
+        return self._search_episodes(cur, space_ids, query_vec, top_k)
 
-    def search_messages_by_fulltext(
+    def search_message_rows_by_fulltext(
         self,
         cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
-        domains: list[str] | None = None,
         top_k: int = 20,
-    ) -> list[MessageHit]:
+    ) -> list[MessageRowHit]:
+        """Rows matching any query term, each through one visible Episode."""
         if not query_text.strip() or top_k <= 0:
             return []
-        covering, params = self._covering_episode("m", space_ids, domains)
+        if space_ids is not None and not space_ids:
+            return []
+        covering, params = self._covering_episode("m", space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""SELECT {_MESSAGE_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
+                f"""SELECT {_HIT_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
                     FROM {self.schema}.messages m
                     CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
                     {covering}
-                    WHERE m.role <> 'system' AND m.search_tsv @@ q.value
-                    ORDER BY measure DESC, m.message_id, e.space_id, m.conversation_key
+                    WHERE m.search_tsv @@ q.value
+                    ORDER BY measure DESC, m.conversation_key, m.chunk_seq
                     LIMIT %s""",
                 [self._ts_config, query_text, *params, top_k],
             )
             rows = cur.fetchall()
-        return [MessageHit(**_message(row[:-1]), score=row[-1]) for row in rows]
+        return [_hit(row) for row in rows]
+
+    def search_message_rows_by_embedding(
+        self,
+        cur: Any | None,
+        space_ids: list[str] | None,
+        query_vec: list[float],
+        top_k: int = 20,
+    ) -> list[MessageRowHit]:
+        """Rows with a vector, each through one visible Episode, nearest first."""
+        if top_k <= 0:
+            return []
+        if space_ids is not None and not space_ids:
+            return []
+        covering, params = self._covering_episode("m", space_ids)
+        with self._cursor(cur) as cur:
+            cur.execute(
+                f"""SELECT {_HIT_COLS}, 1 - (m.embedding <=> %s::vector) AS measure
+                    FROM {self.schema}.messages m {covering}
+                    WHERE m.embedding IS NOT NULL
+                    ORDER BY m.embedding <=> %s::vector, m.conversation_key, m.chunk_seq
+                    LIMIT %s""",
+                [_vector_text(query_vec), *params, _vector_text(query_vec), top_k],
+            )
+            rows = cur.fetchall()
+        return [_hit(row) for row in rows]
 
     def search_turns_by_embedding(
         self,
         cur: Any | None,
         space_ids: list[str] | None,
         query_vec: list[float],
-        domains: list[str] | None = None,
         top_k: int = 20,
-    ) -> list[TurnHit]:
+    ) -> list[MessageRowHit]:
+        """Turns with a vector, nearest first, one hit per turn_seq (its best row)."""
         if top_k <= 0:
             return []
-        covering, params = self._covering_episode("u", space_ids, domains)
-        projects, project_params = "", []
-        if space_ids is not None:
-            # Implied by the covering Episode; it skips the Turns of other projects early.
-            projects = f""" AND u.project_id IN (
-                SELECT project_id FROM {self.schema}.spaces WHERE id = ANY(%s))"""
-            project_params = [list(space_ids)]
+        if space_ids is not None and not space_ids:
+            return []
+        covering, params = self._covering_episode("m", space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""SELECT {_TURN_COLS}, u.embedding <=> %s::vector AS measure
-                    FROM {self.schema}.turns u {self._turn_ends()}
-                    {covering}
-                    WHERE u.embedding IS NOT NULL{projects}
-                    ORDER BY measure, u.turn_id, e.space_id, u.conversation_key LIMIT %s""",
-                [_vector_text(query_vec), *params, *project_params, top_k],
+                f"""WITH hit AS (
+                        SELECT DISTINCT ON (m.project_id, m.conversation_key, m.turn_seq)
+                               {_HIT_COLS}, 1 - (m.turn_embedding <=> %s::vector) AS measure
+                        FROM {self.schema}.messages m {covering}
+                        WHERE m.turn_embedding IS NOT NULL
+                        ORDER BY m.project_id, m.conversation_key, m.turn_seq,
+                                 m.turn_embedding <=> %s::vector)
+                    SELECT * FROM hit ORDER BY measure DESC, conversation_key, turn_seq
+                    LIMIT %s""",
+                [_vector_text(query_vec), *params, _vector_text(query_vec), top_k],
             )
             rows = cur.fetchall()
-        return [TurnHit(**_turn(row[:-1]), score=1 - row[-1]) for row in rows]
+        return [_hit(row) for row in rows]
+
+    # Thin reads of whole messages for retrieval (their interface predates the rows layout):
+    # the visible rows of a message are joined back into it; a message's rows share its
+    # message_seq, so they are read through the same Episode.
+    def search_messages_by_fulltext(
+        self,
+        cur: Any | None,
+        space_ids: list[str] | None,
+        query_text: str,
+        top_k: int = 20,
+    ) -> list[MessageHit]:
+        if not query_text.strip() or top_k <= 0:
+            return []
+        covering, params = self._covering_episode("m", space_ids)
+        with self._cursor(cur) as cur:
+            cur.execute(
+                f"""WITH hit AS (
+                        SELECT m.project_id, m.conversation_key, m.message_seq, m.message_id,
+                               e.space_id, e.id AS episode_id, e.topic_id,
+                               max(ts_rank_cd(m.search_tsv, q.value)) AS measure
+                        FROM {self.schema}.messages m
+                        CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
+                        {covering}
+                        WHERE m.search_tsv @@ q.value
+                        GROUP BY 1, 2, 3, 4, 5, 6, 7
+                        ORDER BY measure DESC, m.message_id, e.space_id, m.conversation_key
+                        LIMIT %s)
+                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_id, hit.measure
+                    FROM hit JOIN {self.schema}.messages m
+                      ON (m.project_id, m.conversation_key, m.message_seq) =
+                         (hit.project_id, hit.conversation_key, hit.message_seq)
+                    ORDER BY hit.measure DESC, hit.message_id, hit.space_id,
+                             hit.conversation_key, m.chunk_seq""",
+                [self._ts_config, query_text, *params, top_k],
+            )
+            rows = cur.fetchall()
+        return [
+            MessageHit.model_validate(m)
+            for m in _evidence(rows, ("space_id", "episode_id", "topic_id", "score"))
+        ]
 
     def get_messages_by_ids(
         self,
         cur: Any | None,
         space_ids: list[str] | None,
-        domains: list[str] | None,
         pairs: list[tuple[str, str]],
     ) -> list[EvidenceMessage]:
         if not pairs:
             return []
-        visible, params = self._visible(space_ids, domains)
+        visible, params = self._visible(space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""SELECT {_MESSAGE_COLS}
+                f"""SELECT {_ROW_COLS}, e.space_id, e.id, e.topic_id, hit.n
                     FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY
                         AS hit(episode_id, message_id, n)
                     JOIN {self.schema}.episodes e ON e.id = hit.episode_id
@@ -1081,15 +1108,96 @@ class PostgresProjectDB(BaseProjectDB):
                         AND m.conversation_key = e.conversation_key
                         AND m.message_id = hit.message_id
                         AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                    WHERE m.role <> 'system' AND {visible}
-                    ORDER BY hit.n""",
+                    WHERE {visible}
+                    ORDER BY hit.n, m.message_seq, m.chunk_seq""",
                 [[p[0] for p in pairs], [p[1] for p in pairs], *params],
             )
-            return [EvidenceMessage(**_message(row)) for row in cur.fetchall()]
+            rows = cur.fetchall()
+        return [
+            EvidenceMessage.model_validate(m)
+            for m in _evidence(rows, ("space_id", "episode_id", "topic_id", "n"))
+        ]
 
-    # Episodes of one space and conversation do not overlap, and a space belongs to one
-    # project: an Episode or message id matches at most one row per (space, conversation).
-    # A Turn whose message_ids are out of order can lie in several Episodes (find_turn).
+    def find_message(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+    ) -> list[EvidenceMessage]:
+        """A message id repeats when it was delivered twice: each (space, conversation)
+        reads its latest occurrence."""
+        visible, params = self._visible(space_ids)
+        if conversation_key is not None:
+            visible += " AND m.conversation_key = %s"
+            params.append(conversation_key)
+        with self._tx() as cur:
+            cur.execute(
+                f"""WITH hit AS (
+                        SELECT DISTINCT ON (e.space_id, m.conversation_key)
+                               m.project_id, m.conversation_key, m.message_seq,
+                               e.space_id, e.id AS episode_id, e.topic_id
+                        FROM {self.schema}.messages m
+                        JOIN {self.schema}.episodes e
+                            ON e.conversation_key = m.conversation_key
+                            AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                        JOIN {self.schema}.spaces s
+                            ON s.id = e.space_id AND s.project_id = m.project_id
+                        WHERE m.message_id = %s AND {visible}
+                        ORDER BY e.space_id, m.conversation_key, m.message_seq DESC
+                        LIMIT 2)
+                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_id
+                    FROM hit JOIN {self.schema}.messages m
+                      ON (m.project_id, m.conversation_key, m.message_seq) =
+                         (hit.project_id, hit.conversation_key, hit.message_seq)
+                    ORDER BY hit.space_id, hit.conversation_key, m.chunk_seq""",
+                [memory_id, *params],
+            )
+            rows = cur.fetchall()
+        return [
+            EvidenceMessage.model_validate(m)
+            for m in _evidence(rows, ("space_id", "episode_id", "topic_id"))
+        ]
+
+    def list_conversation_messages(
+        self,
+        conversation_key: str,
+        space_ids: list[str] | None,
+        limit: int | None,
+    ) -> list[ConversationMessage]:
+        visible, params = self._visible(space_ids)
+        covered = f"""SELECT 1 FROM {self.schema}.episodes e
+            JOIN {self.schema}.spaces s ON s.id = e.space_id
+            WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
+              AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
+        with self._tx() as cur:
+            # One statement: the number of projects the visible messages belong to, and the
+            # rows of the page of messages; a single row of NULLs when the page is empty.
+            cur.execute(
+                f"""WITH visible AS (
+                        SELECT DISTINCT m.project_id, m.conversation_key, m.message_seq
+                        FROM {self.schema}.messages m
+                        WHERE m.conversation_key = %s AND EXISTS ({covered})),
+                    page AS (
+                        SELECT * FROM visible ORDER BY message_seq DESC LIMIT %s)
+                    SELECT n.projects, {_ROW_COLS}
+                    FROM (SELECT count(DISTINCT project_id) AS projects FROM visible) n
+                    LEFT JOIN page ON true
+                    LEFT JOIN {self.schema}.messages m
+                      ON (m.project_id, m.conversation_key, m.message_seq) =
+                         (page.project_id, page.conversation_key, page.message_seq)
+                    ORDER BY m.message_seq, m.chunk_seq""",
+                [conversation_key, *params, limit],
+            )
+            rows = cur.fetchall()
+        if rows[0][0] > 1:
+            raise AmbiguousConversationError(
+                f"Conversation {conversation_key} is visible in more than one project"
+            )
+        return [
+            ConversationMessage.model_validate(m)
+            for m in _evidence([row[1:] for row in rows if row[1] is not None], ())
+        ]
+
     def find_episode(
         self,
         memory_id: str,
@@ -1109,95 +1217,6 @@ class PostgresProjectDB(BaseProjectDB):
             )
             return [_episode(row) for row in cur.fetchall()]
 
-    def find_message(
-        self,
-        memory_id: str,
-        space_ids: list[str] | None,
-        conversation_key: str | None = None,
-    ) -> list[EvidenceMessage]:
-        visible, params = self._visible(space_ids)
-        if conversation_key is not None:
-            visible += " AND m.conversation_key = %s"
-            params.append(conversation_key)
-        with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {_MESSAGE_COLS} FROM {self.schema}.messages m
-                    JOIN {self.schema}.episodes e ON e.conversation_key = m.conversation_key
-                        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                    JOIN {self.schema}.spaces s
-                        ON s.id = e.space_id AND s.project_id = m.project_id
-                    WHERE m.message_id = %s AND m.role <> 'system' AND {visible}
-                    ORDER BY e.space_id, m.conversation_key LIMIT 2""",
-                [memory_id, *params],
-            )
-            return [EvidenceMessage(**_message(row)) for row in cur.fetchall()]
-
-    def find_turn(
-        self,
-        memory_id: str,
-        space_ids: list[str] | None,
-        conversation_key: str | None = None,
-    ) -> list[EvidenceTurn]:
-        visible, params = self._visible(space_ids)
-        if conversation_key is not None:
-            visible += " AND u.conversation_key = %s"
-            params.append(conversation_key)
-        with self._tx() as cur:
-            cur.execute(
-                f"""SELECT DISTINCT ON (e.space_id, u.conversation_key) {_TURN_COLS}
-                    FROM {self.schema}.turns u {self._turn_ends()}
-                    JOIN {self.schema}.episodes e ON e.conversation_key = u.conversation_key
-                        AND first_msg.message_seq >= e.message_seq_start
-                        AND last_msg.message_seq <= e.message_seq_end
-                    JOIN {self.schema}.spaces s
-                        ON s.id = e.space_id AND s.project_id = u.project_id
-                    WHERE u.turn_id = %s AND {visible}
-                    ORDER BY e.space_id, u.conversation_key, e.id LIMIT 2""",
-                [memory_id, *params],
-            )
-            return [EvidenceTurn(**_turn(row)) for row in cur.fetchall()]
-
-    def list_conversation_messages(
-        self,
-        conversation_key: str,
-        space_ids: list[str] | None,
-        limit: int | None,
-    ) -> list[ConversationMessage]:
-        visible, params = self._visible(space_ids)
-        covered = f"""SELECT 1 FROM {self.schema}.episodes e
-            JOIN {self.schema}.spaces s ON s.id = e.space_id
-            WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
-              AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
-        fields = ", ".join(f"page.{name}" for name in _CONVERSATION_FIELDS)
-        with self._tx() as cur:
-            # One statement: the number of projects the visible messages (any role) belong
-            # to, joined with the page; a single row of NULLs when the page is empty.
-            cur.execute(
-                f"""WITH visible AS (
-                        SELECT m.* FROM {self.schema}.messages m
-                        WHERE m.conversation_key = %s AND EXISTS ({covered})),
-                    page AS (
-                        SELECT * FROM visible WHERE role IN ('user', 'assistant', 'tool')
-                        ORDER BY message_seq DESC LIMIT %s)
-                    SELECT n.projects, {fields}
-                    FROM (SELECT count(DISTINCT project_id) AS projects FROM visible) n
-                    LEFT JOIN page ON true
-                    ORDER BY page.message_seq""",
-                [conversation_key, *params, limit],
-            )
-            rows = cur.fetchall()
-        if rows[0][0] > 1:
-            raise AmbiguousConversationError(
-                f"Conversation {conversation_key} is visible in more than one project"
-            )
-        return [
-            ConversationMessage.model_validate(
-                dict(zip(_CONVERSATION_FIELDS, row[1:], strict=True))
-            )
-            for row in rows
-            if row[1] is not None
-        ]
-
     # ---------- Add: Episodes, messages, Turns ----------
     def get_episodes(self, episode_ids: list[str]) -> list[Episode]:
         if not episode_ids:
@@ -1211,22 +1230,20 @@ class PostgresProjectDB(BaseProjectDB):
         return [found[i] for i in dict.fromkeys(episode_ids) if i in found]
 
     def list_episode_messages(self, episode_id: str) -> list[SourceMessage]:
+        """The Episode's messages, rebuilt whole from the rows of their fields."""
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT {", ".join(f"m.{name}" for name in _MESSAGE_MODEL_FIELDS)}
+                f"""SELECT {_ROW_COLS}
                     FROM {self.schema}.episodes e
                     JOIN {self.schema}.spaces s ON s.id = e.space_id
                     JOIN {self.schema}.messages m ON m.project_id = s.project_id
                         AND m.conversation_key = e.conversation_key
                         AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                    WHERE e.id = %s ORDER BY m.message_seq""",
+                    WHERE e.id = %s ORDER BY m.message_seq, m.chunk_seq""",
                 (episode_id,),
             )
-            rows = cur.fetchall()
-        return [
-            SourceMessage.model_validate(dict(zip(_MESSAGE_MODEL_FIELDS, r, strict=True)))
-            for r in rows
-        ]
+            rows = [dict(zip(_ROW_FIELDS, row, strict=True)) for row in cur.fetchall()]
+        return [SourceMessage.model_validate(m) for m in rebuild_messages(rows)]
 
     def update_episode(
         self,
@@ -1242,190 +1259,110 @@ class PostgresProjectDB(BaseProjectDB):
                 (summary, _vector_text(embedding) if embedding is not None else None, episode_id),
             )
 
-    def upsert_turns(self, cur: Any | None, turns: list[Turn]) -> None:
-        if not turns:
-            return
-        keys = [(t.project_id, t.conversation_key, t.turn_id) for t in turns]
-        if len(set(keys)) != len(keys):
-            raise ValueError("upsert_turns takes each Turn once")
-        if any(not t.message_ids for t in turns):
-            raise ValueError("A Turn needs at least one message id")
-        from psycopg2.extras import execute_values
-
+    # ---------- Add: message rows and their vectors ----------
+    def insert_messages(self, cur: Any | None, rows: list[Message]) -> list[Message]:
         with self._cursor(cur) as cur:
-            # A Turn read before is replaced only by a longer one that still covers it.
-            execute_values(
-                # One page: the whole batch in one statement.
-                cur,
-                f"""INSERT INTO {self.schema}.turns AS t
-                        (project_id, conversation_key, turn_id, message_ids, content, embedding)
-                    VALUES %s
-                    ON CONFLICT (project_id, conversation_key, turn_id) DO UPDATE
-                    SET message_ids = EXCLUDED.message_ids, content = EXCLUDED.content,
-                        embedding = EXCLUDED.embedding
-                    WHERE t.message_ids <@ EXCLUDED.message_ids""",
-                [
-                    (
-                        t.project_id,
-                        t.conversation_key,
-                        t.turn_id,
-                        list(t.message_ids),
-                        t.content,
-                        _vector_text(t.embedding) if t.embedding is not None else None,
-                    )
-                    for t in turns
-                ],  # fmt: skip
-                template="(%s, %s, %s, %s, %s, %s::vector)",
-                page_size=len(turns),
-            )
+            for key in sorted({(row.project_id, row.conversation_key) for row in rows}):
+                self._lock_add_conversation(cur, key)
+            return insert_message_rows(cur, rows, self.schema)
 
-    # ---------- Add: message chunks ----------
-    def insert_chunks(self, cur: Any | None, chunks: list[MessageChunk]) -> list[MessageChunk]:
-        if not chunks:
-            return []
-        from psycopg2.extras import execute_values
-
-        out = [chunk.model_copy() for chunk in chunks]
-        with self._cursor(cur) as cur:
-            last: dict[tuple[str, str], int] = {}
-            for key in sorted({(c.project_id, c.conversation_key) for c in out}):
-                # chunk_seq is per conversation: writers of one conversation take turns.
-                lock = json.dumps([self.schema, "chunks", *key])
-                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock,))
-                cur.execute(
-                    f"""SELECT COALESCE(MAX(chunk_seq), 0) FROM {self.schema}.message_chunks
-                        WHERE project_id = %s AND conversation_key = %s""",
-                    key,
-                )
-                last[key] = cur.fetchone()[0]
-            for chunk in out:
-                key = (chunk.project_id, chunk.conversation_key)
-                last[key] += 1
-                chunk.chunk_seq = last[key]
-            execute_values(
-                cur,
-                f"""INSERT INTO {self.schema}.message_chunks (id, project_id, conversation_key,
-                        chunk_seq, chunk_kind, prefix, message_seq_start, message_seq_end,
-                        source_refs, content, token_count, embedding, embed_status,
-                        embed_attempt)
-                    VALUES %s""",
-                [
-                    (
-                        c.id,
-                        c.project_id,
-                        c.conversation_key,
-                        c.chunk_seq,
-                        c.chunk_kind,
-                        c.prefix,
-                        c.message_seq_start,
-                        c.message_seq_end,
-                        _json([ref.model_dump() for ref in c.source_refs]),
-                        c.content,
-                        c.token_count,
-                        _vector_text(c.embedding) if c.embedding is not None else None,
-                        c.embed_status,
-                        c.embed_attempt,
-                    )
-                    for c in out
-                ],  # fmt: skip
-                template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector, %s, %s)",
-                page_size=len(out),
-            )
-        return out
-
-    def list_pending_chunks(self, limit: int = 100, max_attempts: int = 3) -> list[MessageChunk]:
+    def list_pending_message_vectors(
+        self, limit: int = 100, max_attempts: int = 3
+    ) -> list[Message]:
+        """Rows waiting for their own vector: pending, or failed fewer than max_attempts times;
+        least recently updated first. Skipped rows never get one."""
         with self._tx() as cur:
             cur.execute(
-                f"""SELECT {_CHUNK_COLS} FROM {self.schema}.message_chunks k
-                    WHERE k.embed_status IN ('pending', 'failed')
-                      AND (k.embed_status = 'pending' OR k.embed_attempt < %s)
-                    ORDER BY k.update_time, k.id LIMIT %s""",
+                f"""SELECT {_ROW_COLS} FROM {self.schema}.messages m
+                    WHERE m.embed_status IN ('pending', 'failed') AND m.embed_attempt < %s
+                    ORDER BY m.update_time, m.id LIMIT %s""",
                 (max_attempts, limit),
             )
-            return [_chunk(row) for row in cur.fetchall()]
+            return [_row(row) for row in cur.fetchall()]
 
-    def set_chunk_embeddings(self, cur: Any | None, results: dict[str, list[float] | None]) -> None:
+    def set_message_vectors(self, cur: Any | None, results: dict[str, list[float] | None]) -> None:
+        """Record one row-vector attempt per row id: a vector marks it done, None failed."""
         if not results:
             return
-        from psycopg2.extras import execute_values
-
         with self._cursor(cur) as cur:
-            execute_values(
-                cur,
-                f"""UPDATE {self.schema}.message_chunks k
-                    SET embedding = v.embedding::vector,
-                        embed_status = CASE WHEN v.embedding IS NULL THEN 'failed'
-                                            ELSE 'done' END,
-                        embed_attempt = k.embed_attempt + 1, update_time = clock_timestamp()
-                    FROM (VALUES %s) AS v(id, embedding)
-                    WHERE k.id = v.id AND k.embed_status IN ('pending', 'failed')""",
-                [
-                    (chunk_id, _vector_text(vector) if vector is not None else None)
-                    for chunk_id, vector in results.items()
-                ],
-                template="(%s, %s::text)",
-                page_size=len(results),
-            )
+            for row_id, vector in results.items():
+                cur.execute(
+                    f"""UPDATE {self.schema}.messages
+                        SET embedding = %s::vector, embed_status = %s,
+                            embed_attempt = embed_attempt + 1, update_time = clock_timestamp()
+                        WHERE id = %s AND embed_status IN ('pending', 'failed')""",
+                    (
+                        _vector_text(vector) if vector is not None else None,
+                        "done" if vector is not None else "failed",
+                        row_id,
+                    ),
+                )
 
-    def _search_chunks(
-        self, cur: Any | None, space_ids: list[str], query: str | list[float], top_k: int
-    ) -> list[ChunkHit]:
-        semantic = not isinstance(query, str)
-        if semantic:
-            measure, terms, head = "k.embedding <=> %s::vector", "", [_vector_text(query)]
-            match, order = "k.embedding IS NOT NULL", "ASC"
-        else:
-            measure, head = "ts_rank_cd(k.search_tsv, q.value)", [self._ts_config, query]
-            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
-            match, order = "k.search_tsv @@ q.value", "DESC"
-        with self._cursor(cur) as cur:
+    def list_pending_turns(
+        self, limit: int = 100, max_attempts: int = 3
+    ) -> list[tuple[str, str, int]]:
+        """Turns waiting for a turn vector: (project_id, conversation_key, turn_seq), least
+        recently updated first."""
+        with self._tx() as cur:
             cur.execute(
-                f"""SELECT {_CHUNK_COLS}, e.space_id, e.id, {measure} AS measure
-                    FROM {self.schema}.message_chunks k{terms}
-                    JOIN LATERAL (
-                        SELECT e.id, e.space_id
-                        FROM {self.schema}.episodes e
-                        JOIN {self.schema}.spaces s ON s.id = e.space_id
-                        WHERE s.project_id = k.project_id
-                          AND e.conversation_key = k.conversation_key
-                          AND k.message_seq_start >= e.message_seq_start
-                          AND k.message_seq_end <= e.message_seq_end
-                          AND e.space_id = ANY(%s)
-                        ORDER BY e.space_id, e.id LIMIT 1) e ON true
-                    WHERE {match} AND k.project_id IN (
-                        SELECT project_id FROM {self.schema}.spaces WHERE id = ANY(%s))
-                    ORDER BY measure {order}, k.id LIMIT %s""",
-                [*head, list(space_ids), list(space_ids), top_k],
+                f"""SELECT m.project_id, m.conversation_key, m.turn_seq
+                    FROM {self.schema}.messages m
+                    WHERE m.turn_embed_status IN ('pending', 'failed')
+                      AND m.turn_embed_attempt < %s
+                    GROUP BY m.project_id, m.conversation_key, m.turn_seq
+                    ORDER BY min(m.update_time), m.project_id, m.conversation_key, m.turn_seq
+                    LIMIT %s""",
+                (max_attempts, limit),
             )
-            rows = cur.fetchall()
-        width = len(_CHUNK_FIELDS)
-        return [
-            ChunkHit(
-                chunk=_chunk(row[:width]),
-                space_id=row[width],
-                episode_id=row[width + 1],
-                score=1 - row[-1] if semantic else row[-1],
+            return [(row[0], row[1], row[2]) for row in cur.fetchall()]
+
+    def set_turn_vectors(
+        self,
+        cur: Any | None,
+        results: dict[tuple[str, str, int], list[float] | None],
+        max_attempts: int = 3,
+    ) -> None:
+        """Write one turn vector to every row of the turn (one attempt per row)."""
+        if not results:
+            return
+        with self._cursor(cur) as cur:
+            for (project_id, conversation_key, turn_seq), vector in results.items():
+                cur.execute(
+                    f"""UPDATE {self.schema}.messages
+                        SET turn_embedding = %s::vector, turn_embed_status = %s,
+                            turn_embed_attempt = turn_embed_attempt + 1,
+                            update_time = clock_timestamp()
+                        WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
+                          AND turn_embed_status IN ('pending', 'failed')
+                          AND turn_embed_attempt < %s""",
+                    (
+                        _vector_text(vector) if vector is not None else None,
+                        "done" if vector is not None else "failed",
+                        project_id,
+                        conversation_key,
+                        turn_seq,
+                        max_attempts,
+                    ),
+                )
+
+    def list_turn_messages(
+        self, project_id: str, conversation_key: str, turn_seq: int
+    ) -> list[SourceMessage]:
+        """The messages of one turn, rebuilt whole (the input of its vector)."""
+        with self._tx() as cur:
+            cur.execute(
+                f"""SELECT {_ROW_COLS} FROM {self.schema}.messages m
+                    WHERE m.project_id = %s AND m.conversation_key = %s AND m.turn_seq = %s
+                    ORDER BY m.message_seq, m.chunk_seq""",
+                (project_id, conversation_key, turn_seq),
             )
-            for row in rows
-        ]
-
-    def search_chunks_by_embedding(
-        self, cur: Any | None, space_ids: list[str], query_vec: list[float], top_k: int = 20
-    ) -> list[ChunkHit]:
-        if not space_ids or top_k <= 0:
-            return []
-        return self._search_chunks(cur, space_ids, query_vec, top_k)
-
-    def search_chunks_by_fulltext(
-        self, cur: Any | None, space_ids: list[str], query_text: str, top_k: int = 20
-    ) -> list[ChunkHit]:
-        if not space_ids or not query_text.strip() or top_k <= 0:
-            return []
-        return self._search_chunks(cur, space_ids, query_text, top_k)
+            rows = [dict(zip(_ROW_FIELDS, row, strict=True)) for row in cur.fetchall()]
+        return [SourceMessage.model_validate(m) for m in rebuild_messages(rows)]
 
     def delete_messages(
         self, cur: Any | None, project_id: str, conversation_key: str, message_ids: list[str]
     ) -> int:
+        """Delete every row of these messages; returns how many messages it removed."""
         if not message_ids:
             return 0
         with self._cursor(cur) as cur:
@@ -1435,17 +1372,7 @@ class PostgresProjectDB(BaseProjectDB):
                     RETURNING message_seq""",
                 (project_id, conversation_key, list(message_ids)),
             )
-            seqs = [row[0] for row in cur.fetchall()]
-            if seqs:
-                cur.execute(
-                    f"""DELETE FROM {self.schema}.message_chunks
-                        WHERE project_id = %s AND conversation_key = %s
-                          AND EXISTS (SELECT 1 FROM unnest(%s::bigint[]) AS gone(seq)
-                                      WHERE gone.seq BETWEEN message_seq_start
-                                                         AND message_seq_end)""",
-                    (project_id, conversation_key, seqs),
-                )
-        return len(seqs)
+            return len({row[0] for row in cur.fetchall()})
 
     # ---------- Add jobs ----------
     def _job(self, row: tuple) -> AddJob:
