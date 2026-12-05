@@ -54,10 +54,10 @@ def world(pg_db):
                 ],
             ),
         )
-        if updated != NOW:  # filters compare the topic conversation time
+        if updated != NOW:  # Search compares the topic row timestamps.
             with pg_db._tx() as cur:
                 cur.execute(
-                    "UPDATE project_memory.topics SET last_chat_time = %s WHERE id = %s",
+                    "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
                     (updated, result.topic_id),
                 )
         return result.topic_id

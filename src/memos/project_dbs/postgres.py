@@ -56,8 +56,10 @@ from memos.project_dbs.postgres_rows import (
     _ENTRY_COLS,
     _TOPIC_COLS,
     ENTRY_TIME_COLUMNS,
+    MESSAGE_TIME_COLUMNS,
     RECENT_ORDER,
     SCHEMA,
+    SEARCH_TOPIC_TIME_COLUMNS,
     TOPIC_ORDER,
     TOPIC_TIME_COLUMNS,
     attach_entries,
@@ -664,7 +666,7 @@ class PostgresProjectDB(BaseProjectDB):
         """Restrict Topics to the requested spaces and time filters."""
         params: list[Any] = [list(space_ids)]
         where = "t.space_id = ANY(%s)"
-        where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+        where += filters_sql(filters, params, SEARCH_TOPIC_TIME_COLUMNS)
         return where, params
 
     def _entry_scope(
@@ -673,11 +675,17 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str],
         filters: list[TopicFilter] | None,
     ) -> tuple[str, str, list[Any]]:
-        """Restrict Entries to the requested spaces and Topic time fields."""
+        """Keep both the returned topic and entry inside the requested time window."""
         joins, where, params = "", f"{alias}.space_id = ANY(%s)", [list(space_ids)]
         if filters:
-            joins = f" JOIN {self.schema}.topics t ON t.id = {alias}.topic_id"
-        where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+            # A history or conflict hit is returned as its parent decision.
+            joins = (
+                f" JOIN {self.schema}.topics t ON t.id = {alias}.topic_id"
+                f" JOIN {self.schema}.project_entries e"
+                f" ON e.id = COALESCE({alias}.parent_decision_id, {alias}.id)"
+            )
+            where += filters_sql(filters, params, SEARCH_TOPIC_TIME_COLUMNS)
+            where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
         return joins, where, params
 
     # TODO(perf): the vector searches order by distance plus tie-breakers (ids), so the HNSW
@@ -970,6 +978,8 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         query_text: str,
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[MessageRowHit]:
         """Rows matching any query term, each through one visible Episode."""
         if not query_text.strip() or top_k <= 0:
@@ -977,13 +987,14 @@ class PostgresProjectDB(BaseProjectDB):
         if space_ids is not None and not space_ids:
             return []
         covering, params = self._covering_episode("m", space_ids)
+        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_HIT_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
                     FROM {self.schema}.messages m
                     CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
                     {covering}
-                    WHERE m.search_tsv @@ q.value
+                    WHERE m.search_tsv @@ q.value{time_clause}
                     ORDER BY measure DESC, m.conversation_key, m.chunk_seq
                     LIMIT %s""",
                 [self._ts_config, query_text, *params, top_k],
@@ -997,6 +1008,8 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         query_vec: list[float],
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[MessageRowHit]:
         """Rows with a vector, each through one visible Episode, nearest first."""
         if top_k <= 0:
@@ -1004,11 +1017,12 @@ class PostgresProjectDB(BaseProjectDB):
         if space_ids is not None and not space_ids:
             return []
         covering, params = self._covering_episode("m", space_ids)
+        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_HIT_COLS}, 1 - (m.embedding <=> %s::vector) AS measure
                     FROM {self.schema}.messages m {covering}
-                    WHERE m.embedding IS NOT NULL
+                    WHERE m.embedding IS NOT NULL{time_clause}
                     ORDER BY m.embedding <=> %s::vector, m.conversation_key, m.chunk_seq
                     LIMIT %s""",
                 [_vector_text(query_vec), *params, _vector_text(query_vec), top_k],

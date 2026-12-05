@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
-from memos.project_dbs.item import AnyEntry, Decision, Experience
+from memos.project_dbs.item import AnyEntry, Decision, Experience, TopicFilter
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import task_at
@@ -90,13 +90,20 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
     query = params["vector"] if semantic else params["query"]
     if kind == "topic":
         search = db.search_topics_by_embedding if semantic else db.search_topics_by_fulltext
-        hits = search(cur, spaces, query, top_k=params["k"], conversation_id=session)
+        hits = search(
+            cur,
+            spaces,
+            query,
+            filters=params["filters"],
+            top_k=params["k"],
+            conversation_id=session,
+        )
         return [_topic_row(hit, semantic) for hit in hits]
     if kind == "entry":
         search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
         hits = search(
             cur, spaces, query, top_k=params["entry_candidates"], per_topic=6,
-            entry_types=params["entry_types"], conversation_id=session,
+            entry_types=params["entry_types"], conversation_id=session, filters=params["filters"],
         )  # fmt: skip
         return [_entry_row(hit, semantic) for hit in hits]
     raise ValueError(f"Unknown recall lane {kind}")
@@ -150,6 +157,8 @@ def _snapshot(topic, entries=None):
     }
     for entry in _entries(topic) if entries is None else entries:
         item = entry_item(entry)
+        if entry.entry_type == "decision":
+            item["update_time"] = entry.update_time.isoformat()
         if entry.entry_type == "experience":
             item.update(content=entry.content, version=entry.version)
         row[ENTRY_FIELDS[entry.entry_type]].append(item)
@@ -361,11 +370,13 @@ class RetrievalStore:
         session: str | None,
         limit: int,
         threshold: float = 0.45,
+        filters: list[TopicFilter] | None = None,
     ) -> tuple[list[Hit], bool]:
         params = {
             "spaces": list(scope.spaces or ()),
             "k": max(10, limit * 2),
             "entry_candidates": max(60, limit * 12),
+            "filters": filters,
             "query": query,
             "session": session,
             "vector": vector.values if vector else None,
@@ -437,18 +448,26 @@ class RetrievalStore:
         return hits, partial
 
     def search_messages(
-        self, scope: Scope, query: str, vector: Vector | None, limit: int, threshold: float
+        self,
+        scope: Scope,
+        query: str,
+        vector: Vector | None,
+        limit: int,
+        threshold: float,
+        filters: list[TopicFilter] | None = None,
     ) -> list[dict]:
         spaces = list(scope.spaces or ())
         top_k = max(10, limit * 2)
         with self.db.transaction(budget(240)) as cur:
-            lexical = self.db.search_message_rows_by_fulltext(cur, spaces, query, top_k=top_k)
+            lexical = self.db.search_message_rows_by_fulltext(
+                cur, spaces, query, top_k=top_k, filters=filters
+            )
             semantic = []
             if vector is not None:
                 try:
                     with self.db.savepoint(cur, budget(75)):
                         semantic = self.db.search_message_rows_by_embedding(
-                            cur, spaces, vector.values, top_k=top_k
+                            cur, spaces, vector.values, top_k=top_k, filters=filters
                         )
                 except QueryAbortedError:
                     pass  # The text index also covers rows without an embedding.
@@ -523,7 +542,11 @@ class RetrievalStore:
             topic = topics[0]
             self._fill_submitters(_entries(topic))
             snap = _snapshot(topic)
-            header = {**_header(snap), "space_id": topic.space_id}
+            header = {
+                **_header(snap),
+                "space_id": topic.space_id,
+                "update_time": topic.update_time.isoformat(),
+            }
             return {**topic_detail(header, topic.space_id, _items(snap), True), "kind": "topic"}
         entry = self.db.get_entry(memory_id)
         if entry is None:

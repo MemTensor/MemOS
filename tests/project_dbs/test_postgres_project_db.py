@@ -50,10 +50,10 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
                 ],
             ),
         )
-        if name.endswith("older"):  # filters compare the conversation time
+        if name.endswith("older"):  # Search compares the topic row timestamps.
             with pg_db._tx() as cur:
                 cur.execute(
-                    "UPDATE project_memory.topics SET last_chat_time = %s WHERE id = %s",
+                    "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
                     (old, result.topic_id),
                 )
         return result.topic_id
