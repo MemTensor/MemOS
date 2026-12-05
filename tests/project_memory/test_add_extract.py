@@ -71,11 +71,11 @@ def test_extraction_writes_drafts_and_the_summary_vector(add_store, project_db, 
     )
     assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 2
     with add_store.transaction(readonly=True) as cur:
-        cur.execute("SELECT turn_id, message_ids, content, embedding::text FROM turns")
-        (turn,) = cur.fetchall()
-        assert turn["turn_id"] == "q" and turn["message_ids"] == ["q", "c", "t", "a"]
-        assert turn["content"] == "成员：run checks\nAgent：all green\n工具：check"
-        assert turn["embedding"] == "[1,0,0]"
+        # One turn: every row of the request carries turn_seq 1 (S1 writes no turn rows; the
+        # turn vector comes from the acceptance fast path, not run here).
+        cur.execute("SELECT DISTINCT message_id, turn_seq FROM messages ORDER BY message_id")
+        assert [(r["message_id"], r["turn_seq"]) for r in cur.fetchall()] == [
+            ("a", 1), ("c", 1), ("q", 1), ("t", 1)]  # fmt: skip
         cur.execute("SELECT episode_summary, embedding::text FROM episodes")
         assert cur.fetchall() == [
             {"episode_summary": "run checks, all green", "embedding": "[1,0,0]"}
@@ -143,11 +143,11 @@ def test_dropped_drafts_are_kept_with_the_episode(add_store, project_db, space):
 
 
 def test_a_summary_vector_failure_is_retried(add_store, project_db, space):
-    """The Turn vector is best effort; the summary vector fails the stage, whose retry
-    extracts again and writes the summary once with its vector."""
+    """The summary vector fails the stage, whose retry extracts again and writes the summary
+    once with its vector."""
     hub = _draft_writer("verify release", "v", "verify release")
     down = ConnectionError("provider unavailable")
-    embed = Mock(side_effect=[down, down, [[0, 1, 0]]])
+    embed = Mock(side_effect=[down, [[0, 1, 0]]])
     episode_id = _accept(
         add_store,
         project_db,
@@ -156,10 +156,8 @@ def test_a_summary_vector_failure_is_retried(add_store, project_db, space):
     )
     assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 3
     with add_store.transaction(readonly=True) as cur:
-        cur.execute("SELECT content, embedding FROM turns")
-        assert cur.fetchall() == [
-            {"content": "成员：verify release\nAgent：release verified", "embedding": None}
-        ]
+        cur.execute("SELECT DISTINCT turn_embed_status FROM messages")
+        assert cur.fetchall() == [{"turn_embed_status": "pending"}]  # S1 embeds nothing
         cur.execute("SELECT episode_summary, embedding::text FROM episodes")
         assert cur.fetchone() == {"episode_summary": "verify release", "embedding": "[0,1,0]"}
     assert hub.write.call_count == 2

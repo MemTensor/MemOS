@@ -50,12 +50,26 @@ def _accept(store, *parts, task="t1", text="Look at this chart", session=None):
 
 
 def _attachments(store, message_id="t1-m"):
+    """The message's attachments and text, rebuilt from its rows."""
+    from memos.project_dbs.message_rows import ROW_COLUMNS, rebuild_messages
+
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
-            "SELECT attachments, content FROM messages WHERE message_id = %s", (message_id,)
+            f"""SELECT {", ".join(ROW_COLUMNS)} FROM messages WHERE message_id = %s
+                ORDER BY chunk_seq""",
+            (message_id,),
         )
-        row = cursor.fetchone()
-    return row["attachments"], row["content"]
+        (message,) = rebuild_messages(cursor.fetchall())
+    return message["attachments"], message["content"]
+
+
+def _placeholder_id(store, message_id="t1-m", index=0):
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT id FROM messages WHERE message_id = %s AND source_path = %s""",
+            (message_id, f"/attachments/{index}/text"),
+        )
+        return cursor.fetchone()["id"]
 
 
 def _parser(store, image=None, file=None, **kwargs):
@@ -75,18 +89,17 @@ def _parser(store, image=None, file=None, **kwargs):
 def test_pending_attachments_are_parsed_and_written_back(add_store):
     accepted = _accept(add_store, IMAGE, FILE)
     before, content = _attachments(add_store)
-    parsed = []
-    parser, calls = _parser(add_store, on_parsed=lambda *key: parsed.append(key))
+    parser, calls = _parser(add_store)
     assert parser.parse_messages("project", "task:t1", ["t1-m"]) == 2
     after, content_after = _attachments(add_store)
     assert content_after == content
     image, file = after
-    assert (image["status"], image["text"], image["attempt"], image["error"]) == (
+    assert (image["status"], image["text"], image["attempt"]) == (
         "done",
         "A bar chart of p95 latency",
         1,
-        None,
     )
+    assert image.get("error") is None
     assert (file["status"], file["text"], file["locations"]) == (
         "done",
         "# Spec\nUse the queue.",
@@ -98,7 +111,6 @@ def test_pending_attachments_are_parsed_and_written_back(add_store):
         ("image", "https://cdn.example/chart.png", "Look at this chart"),
         ("file", "https://files.example/spec.md", "s.md"),
     ]
-    assert parsed == [("project", "task:t1", "t1-m")]
     assert accepted.task_id == "t1"
     # Nothing is pending any more.
     assert parser.parse_messages("project", "task:t1", ["t1-m"]) == 0
@@ -126,14 +138,14 @@ def test_write_back_is_conditional_on_the_claimed_attempt(add_store):
     _accept(add_store, IMAGE)
     clock = [datetime(2026, 11, 19, tzinfo=timezone.utc)]
     first, _ = _parser(add_store, clock=lambda: clock[0], claim_seconds=60)
-    key = ("project", "task:t1", "t1-m", 0)
-    assert first.claim(*key, attempt=0) == 1
+    row_id = _placeholder_id(add_store)
+    assert first.claim(row_id, attempt=0) == 1
     second, calls = _parser(add_store, clock=lambda: clock[0], claim_seconds=60)
     assert second.parse_messages("project", "task:t1", ["t1-m"]) == 0  # in flight
     assert calls == []
     clock[0] += timedelta(seconds=61)
     assert second.parse_messages("project", "task:t1", ["t1-m"]) == 1  # stale: taken over
-    assert not first.finish(*key, attempt=1, fields={"status": "done", "text": "late"})
+    assert not first.finish(row_id, attempt=1, fields={"status": "done", "text": "late"})
     (item,), _ = _attachments(add_store)
     assert (item["status"], item["text"], item["attempt"]) == (
         "done",
@@ -264,13 +276,12 @@ def test_a_last_attempt_that_died_ends_failed(add_store):
     _accept(add_store, IMAGE)
     clock = [datetime(2026, 11, 19, tzinfo=timezone.utc)]
     parser, calls = _parser(add_store, clock=lambda: clock[0], claim_seconds=60)
+    row_id = _placeholder_id(add_store)
     with add_store.transaction() as cursor:
-        cursor.execute(
-            """UPDATE messages SET attachments = jsonb_set(attachments, '{0,attempt}', '3')"""
-        )
-    assert parser.claim("project", "task:t1", "t1-m", 0, attempt=3) == 4
+        cursor.execute("""UPDATE messages SET attachment = attachment || '{"attempt": 3}'::jsonb""")
+    assert parser.claim(row_id, attempt=3) == 4
     clock[0] += timedelta(seconds=61)
     assert parser.parse_messages("project", "task:t1", ["t1-m"]) == 0
     (item,), _ = _attachments(add_store)
-    assert (item["status"], item["error"]) == ("failed", "parse attempts exhausted")
+    assert (item["status"], item["error"]) == ("failed", "exhausted")
     assert calls == []
