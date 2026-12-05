@@ -501,6 +501,17 @@ def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
     return list(out.values())
 
 
+def _timeline_refs(row: dict) -> tuple:
+    """The original SourceRefs that identify one timeline statement across drafts."""
+    return tuple(
+        sorted(
+            (str(ref.get("message_id")), ref.get("source_path"), ref.get("start"), ref.get("end"))
+            for ref in row.get("source_refs") or []
+            if isinstance(ref, dict)
+        )
+    )
+
+
 def _apply_drafts(
     hub: ModelHub, topic: dict, episodes: list[dict], enabled: frozenset[str]
 ) -> list[dict]:
@@ -521,6 +532,11 @@ def _apply_drafts(
         elif draft["kind"] == "experience":
             _prepare_experience(hub, topic, episode, draft)
         elif draft["kind"] == "timeline":
+            # The same original statement, extracted again under another draft id, is one
+            # timeline entry.
+            refs = _timeline_refs(draft)
+            if refs and any(_timeline_refs(row) == refs for row in topic.get("timeline") or []):
+                continue
             item = {
                 "id": stable_entry_id("timeline", f"{topic['id']}:{draft['draft_id']}"),
                 "content": draft["content"],
