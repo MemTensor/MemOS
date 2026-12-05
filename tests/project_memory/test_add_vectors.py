@@ -1,5 +1,5 @@
-"""The source-chunk fast path: chunks and vectors written right after acceptance, the timer's
-backfill of pending vectors, and chunks of attachment text parsed later (PostgreSQL)."""
+"""The row-vector fast path: row and turn vectors written right after acceptance, the timer's
+backfill of pending vectors, and the rows of attachment text parsed later (PostgreSQL)."""
 
 import json
 
@@ -50,68 +50,78 @@ TURN = (
 )  # fmt: skip
 
 
-def _chunks(store):
+def _rows(store):
     with store.transaction(readonly=True) as cur:
         cur.execute(
-            """SELECT chunk_seq, chunk_kind, prefix, content, embed_status, embed_attempt,
-                      embedding IS NOT NULL AS embedded, source_refs
-               FROM message_chunks ORDER BY chunk_seq"""
+            """SELECT chunk_seq, message_id, chunk_kind, source_path, prefix, content,
+                      embed_status, embed_attempt, embedding IS NOT NULL AS embedded,
+                      turn_embedding IS NOT NULL AS turn_embedded
+               FROM messages ORDER BY chunk_seq"""
         )
         return cur.fetchall()
 
 
-def test_chunks_and_vectors_are_written_before_the_add_returns(store, project_db):
+def test_row_and_turn_vectors_are_written_before_the_add_returns(store, project_db):
     embedder = Embedder()
     runtime = _runtime(store, project_db, embedder)
     accepted = runtime.accept(_request(*TURN))
     assert accepted["status"] == "running"
-    rows = _chunks(store)
-    assert [(r["chunk_seq"], r["chunk_kind"]) for r in rows] == [
-        (1, "dialog"),
-        (2, "tool"),
-        (3, "dialog"),
+    rows = _rows(store)
+    # A dialog row per user/assistant message, a tool row for the reply and one full-text-only
+    # row for the call's arguments.
+    assert [(r["chunk_kind"], r["embed_status"]) for r in rows] == [
+        ("dialog", "done"),
+        ("tool", "done"),
+        ("tool", "skipped"),
+        ("dialog", "done"),
     ]
-    assert all(r["embed_status"] == "done" and r["embedded"] and r["embed_attempt"] == 1
-               for r in rows)  # fmt: skip
+    assert all(r["embedded"] and r["embed_attempt"] == 1 for r in rows if r["embedded"])
+    # The turn's vector is written to every row of the turn.
+    assert all(r["turn_embedded"] for r in rows)
     assert rows[1]["prefix"].endswith("| tool | tool=bash cmd=pytest -q")
-    assert len(embedder.calls) == 1  # one batch, prefix with content
+    # One batch of the three pending rows, then the closed turn's vector.
+    assert [len(call) for call in embedder.calls] == [3, 1]
     assert embedder.calls[0][1].startswith(rows[1]["prefix"])
     # The open Episode makes them readable in its Space right away.
-    hits = project_db.search_chunks_by_fulltext(None, ["test"], "pool")
-    assert {h.chunk.content for h in hits} >= {"Why does the pool time out?"}
-    # A replay stores nothing new and chunks nothing again.
+    hits = project_db.search_message_rows_by_fulltext(None, ["test"], "pool")
+    assert {h.row.content for h in hits} >= {"Why does the pool time out?"}
+    # A re-delivered message is stored again as new rows.
     runtime.accept(_request(*TURN))
-    assert len(_chunks(store)) == 3
+    assert len(_rows(store)) == 8
 
 
-def test_a_failed_batch_falls_back_to_one_call_per_chunk(store, project_db):
+def test_a_failed_batch_falls_back_to_one_call_per_row(store, project_db):
     embedder = Embedder(batch_fails=True)
     _runtime(store, project_db, embedder).accept(_request(*TURN))
-    assert [r["embed_status"] for r in _chunks(store)] == ["done"] * 3
-    assert [len(call) for call in embedder.calls] == [3, 1, 1, 1]
+    assert [r["embed_status"] for r in _rows(store)] == ["done", "done", "skipped", "done"]
+    assert [len(call) for call in embedder.calls] == [3, 1, 1, 1, 1]
 
 
-def test_embedding_outage_leaves_chunks_pending_for_the_timer(store, project_db):
+def test_embedding_outage_leaves_rows_pending_for_the_timer(store, project_db):
     embedder = Embedder(down=True)
     runtime = _runtime(store, project_db, embedder)
     assert runtime.accept(_request(*TURN))["success"]
-    assert {(r["embed_status"], r["embed_attempt"]) for r in _chunks(store)} == {("pending", 1)}
+    rows = _rows(store)
+    assert [r["embed_status"] for r in rows] == ["failed", "failed", "skipped", "failed"]
+    assert all(r["embed_attempt"] == 1 for r in rows if r["embed_status"] != "skipped")
     embedder.down = False
     # One pass of the queue timer: closing, Formation, and the vector backfill.
     runtime._stopped.wait = lambda _seconds: runtime._stopped.set()
     runtime._run_timer()
-    assert {(r["embed_status"], r["embed_attempt"]) for r in _chunks(store)} == {("done", 2)}
-    assert runtime.chunks.backfill() == 0
+    rows = _rows(store)
+    assert [r["embed_status"] for r in rows] == ["done", "done", "skipped", "done"]
+    assert all(r["embed_attempt"] == 2 for r in rows if r["embed_status"] != "skipped")
+    assert runtime.vectors.backfill() == 0
 
 
-def test_without_an_embedder_chunks_wait_and_the_add_still_succeeds(store, project_db):
+def test_without_an_embedder_rows_wait_and_the_add_still_succeeds(store, project_db):
     runtime = _runtime(store, project_db, None)
     assert runtime.accept(_request(*TURN))["success"]
-    assert {r["embed_status"] for r in _chunks(store)} == {"pending"}
-    assert runtime.chunks.backfill() == 0
+    assert {r["embed_status"] for r in _rows(store)} == {"pending", "skipped"}
+    assert runtime.vectors.backfill() == 0
 
 
-def test_attachment_text_is_chunked_when_parsed_and_inline_text_at_once(store, project_db):
+def test_attachment_text_becomes_rows_when_parsed(store, project_db):
     runtime = _runtime(store, project_db, Embedder(),
                        image_parser=lambda url, context: "A chart of pool waits by hour")  # fmt: skip
     message = {
@@ -125,22 +135,16 @@ def test_attachment_text_is_chunked_when_parsed_and_inline_text_at_once(store, p
     }
     runtime.accept(_request(message))
     runtime.attachments.close(wait=True)
-    rows = _chunks(store)
-    paths = [r["source_refs"][0]["source_path"] for r in rows]
-    assert paths == ["/content", "/attachments/0/text", "/attachments/1/text"]
+    rows = _rows(store)
+    assert [r["source_path"] for r in rows] == [
+        "/content",
+        "/attachments/0/text",
+        "/attachments/1/text",
+    ]
     assert rows[1]["prefix"].endswith("| user | pool.md | Pool")
     assert rows[2]["content"] == "A chart of pool waits by hour"
-    assert {r["embed_status"] for r in rows} == {"done"}
-    # Chunked once: another completion of the same message adds nothing.
-    assert runtime.chunks.write_attachments(*_key(store, "with-files")) == []
-    assert len(_chunks(store)) == 3
-
-
-def _key(store, message_id):
-    with store.transaction(readonly=True) as cur:
-        cur.execute(
-            "SELECT project_id, conversation_key FROM messages WHERE message_id = %s",
-            (message_id,),
-        )
-        row = cur.fetchone()
-    return row["project_id"], row["conversation_key"], message_id
+    # The parse text is not part of the turn vector: the rows copy the turn's existing one.
+    assert all(r["turn_embedded"] for r in rows)
+    # Parsed once: another completion of the same message adds nothing.
+    runtime.attachments.close(wait=True)
+    assert len(_rows(store)) == 3

@@ -6,13 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance
+from memos.project_memory.add_acceptance import AddAcceptance, CloseRules
 from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError, commit_changeset
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.add_index import index_changeset, ranked_topics
 from memos.project_memory.add_merge import VersionConflictError, prepare_merge
 from memos.project_memory.add_store import json_value
-from tests.project_memory.helpers import add_store_on
+from tests.project_memory.helpers import add_store_on, insert_message
 
 
 @pytest.fixture
@@ -57,12 +57,7 @@ def commit(store, episode_id, changeset, *, key=None):
 def episode(store, eid, draft, *, start=1):
     """An Episode at S4 over one member message at message_seq `start` of conversation eid."""
     with store.transaction() as cursor:
-        cursor.execute(
-            """INSERT INTO messages(project_id, conversation_key, message_id, message_seq, role,
-                          content, chat_time, accept_time, task_id)
-               VALUES ('project',%s,%s,%s,'user','池大小设为 16',now(),now(),'task')""",
-            (eid, eid, start),
-        )
+        insert_message(cursor, "project", eid, eid, start, "user", "池大小设为 16")
         cursor.execute(
             """INSERT INTO episodes(id, space_id, conversation_key, message_seq_start,
                           message_seq_end, first_chat_time, last_chat_time)
@@ -126,7 +121,6 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
     basis = {
         "id": "topic",
         "space_id": "space",
-        "domain": "project",
         "version": None,
         "topic_name": "Connection pool",
         "topic_summary": "",
@@ -165,7 +159,7 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
 @pytest.mark.parametrize("separate_tasks", [False, True])
 def test_commit_accepts_extracted_quote_with_source_whitespace(store, project_db, separate_tasks):
     source_quote = "Updated the\u00a0connection pool."
-    acceptance = AddAcceptance(store, AcceptanceSettings(), db=project_db)
+    acceptance = AddAcceptance(store, CloseRules(), db=project_db)
     messages = [
         {"message_id": "request", "role": "user", "content": "Update the pool."},
         {"message_id": "result", "role": "assistant", "content": f"Done. {source_quote}"},
@@ -221,7 +215,6 @@ def test_commit_accepts_extracted_quote_with_source_whitespace(store, project_db
         {
             "id": "topic",
             "space_id": "space",
-            "domain": "project",
             "version": None,
             "topic_name": "Connection pool",
             "topic_summary": "",
@@ -237,7 +230,6 @@ def test_version_conflict_rolls_back_entire_episode_change(store):
     original = {
         "id": "topic",
         "space_id": "space",
-        "domain": "project",
         "version": None,
         "topic_name": "Connection pool",
         "topic_summary": "",
@@ -265,7 +257,6 @@ def test_vector_index_uses_same_commit_and_ignores_domains(store):
     basis = {
         "id": "topic",
         "space_id": "space",
-        "domain": "project",
         "version": None,
         "topic_name": "Connection pool",
         "topic_summary": "",
@@ -331,13 +322,11 @@ def test_commit_checks_the_original_assistant_proposal(store, role, same_convers
     episode(store, "adopted", draft, start=2)
     with store.transaction() as cursor:
         conversation = "adopted" if same_conversation else "other"
-        cursor.execute(
-            """INSERT INTO messages(project_id, conversation_key, message_id, message_seq, role,
-                          content, chat_time, accept_time, task_id)
-               VALUES ('project',%s,'proposal',%s,%s,'Propose 16',
-                       now() - interval '5 minutes', now() - interval '5 minutes', 'earlier')""",
-            (conversation, proposal_seq, role),
-        )
+        cursor.execute("SELECT now() - interval '5 minutes' AS earlier")
+        earlier = cursor.fetchone()["earlier"]
+        insert_message(cursor, "project", conversation, "proposal", proposal_seq, role,
+                       "Propose 16", chat_time=earlier, accept_time=earlier,
+                       task_id="earlier")  # fmt: skip
         low, high = sorted((2, proposal_seq))
         cursor.execute(
             """UPDATE episodes SET message_seq_start = %s, message_seq_end = %s
@@ -372,7 +361,7 @@ def test_commit_checks_the_original_assistant_proposal(store, role, same_convers
 @pytest.mark.parametrize("proposal_id", ["earlier-proposal", "later-proposal"])
 def test_commit_checks_adoption_in_conversation_order_across_episodes(store, proposal_id):
     now = datetime(2026, 11, 19, tzinfo=timezone.utc)
-    acceptance = AddAcceptance(store, AcceptanceSettings(max_turns=1), clock=lambda: now)
+    acceptance = AddAcceptance(store, CloseRules(max_turns=1), clock=lambda: now)
     proposal = "建议把池大小设为 16。"
     authorization = "同意，按这个方案执行。"
     (earlier_id,) = acceptance.accept(
@@ -443,7 +432,6 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
         {
             "id": "topic",
             "space_id": "space",
-            "domain": "project",
             "version": None,
             "topic_name": "Connection pool",
             "topic_description": "",
@@ -469,7 +457,6 @@ def test_pre_upgrade_changeset_preserves_new_background_summary(store):
         "version": None,
         "topic_name": "Pool",
         "space_id": "space",
-        "domain": "project",
     }
     commit(store, "first", changeset("first", first, basis))
     (previous,) = store.read_topics("space")
