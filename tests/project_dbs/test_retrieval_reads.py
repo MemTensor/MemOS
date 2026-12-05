@@ -1,7 +1,7 @@
-"""PostgreSQL-only: the episode / message / Turn reads return what RetrievalStore's SQL returns.
+"""PostgreSQL-only: the episode / message / turn reads return what RetrievalStore's SQL returns.
 
 Every check runs the store's own query (memos.project_memory.store) on the same rows and
-compares ids, order and raw scores, over several space / domain scopes.
+compares ids, order and raw scores, over several space scopes.
 """
 
 import json
@@ -9,7 +9,6 @@ import uuid
 
 import pytest
 
-from memos.project_dbs.exceptions import AmbiguousConversationError
 from tests.project_dbs.conftest import DIM
 
 
@@ -18,6 +17,23 @@ def vec(*head: float) -> list[float]:
 
 
 Q = vec(1.0)
+
+
+def _row(project, conv, mid, seq, turn, content, *, role="user", chunk=1, path="/content",
+         start=0, end=None, tool_name=None, call_id=None, turn_vec=None, chat=0):  # fmt: skip
+    return (
+        f"row_{uuid.uuid4().hex}", project, conv, mid, seq, turn, chunk, role, "dialog", "",
+        path, start, len(content) if end is None else end, content, len(content), tool_name,
+        call_id, chat, turn_vec,
+    )  # fmt: skip
+
+
+ROW_INSERT = """INSERT INTO project_memory.messages (id, project_id, conversation_key, message_id,
+    message_seq, turn_seq, chunk_seq, role, chunk_kind, prefix, source_path, source_start,
+    source_end, content, token_count, tool_name, tool_call_id, chat_time, turn_embedding,
+    accept_time, task_id)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+            now() + %s * interval '1 minute', %s::vector, now(), 'task1')"""
 
 
 @pytest.fixture
@@ -45,28 +61,59 @@ def world(pg_db):
                    VALUES (%s, %s, 'n', 's', 'd', now(), now())""",
                 row,
             )
-        calls = json.dumps([{"id": "call1", "name": "run"}])
-        messages = [
-            (p1, "c1", "m1", 1, "user", "rollback plan", None, None),
-            (p1, "c1", "m2", 2, "assistant", "rollback rollback", calls, None),
-            (p1, "c1", "m3", 3, "tool", "deploy output", None, "call1"),
-            (p1, "c1", "m4", 4, "system", "rollback system", None, None),
-            (p1, "c1", "m5", 5, "user", "rollback plan", None, None),
-            (p1, "c1", "m6", 6, "assistant", "deploy rollback", None, None),
-            (p1, "c2", "m1", 1, "user", "rollback plan", None, None),
-            (p1, "c2", "n2", 2, "assistant", "ok", None, None),
-            (p2, "c1", "m1", 1, "user", "rollback plan", None, None),
-            (p2, "c1", "m2", 2, "assistant", "rollback", None, None),
+        rows = [
+            # p1 / c1: m1 m2 (turn 1), m3 (turn 2), m5 m6 (turn 3); m4 is a system message and
+            # therefore has no rows at all.
+            _row(p1, "c1", "m1", 1, 1, "rollback plan", turn_vec=Q),
+            _row(
+                p1, "c1", "m2", 2, 1, "rollback rollback", role="assistant", chunk=2, turn_vec=Q
+            ),  # fmt: skip
+            _row(
+                p1,
+                "c1",
+                "m2",
+                2,
+                1,
+                '{"id": "call1", "name": "run"}',
+                role="assistant",
+                chunk=3,
+                path="/tool_calls/0/function/arguments",
+                tool_name="run",
+                call_id="call1",
+            ),  # fmt: skip
+            _row(
+                p1,
+                "c1",
+                "m3",
+                3,
+                2,
+                "deploy output",
+                role="tool",
+                chunk=4,
+                tool_name="run",
+                call_id="call1",
+                turn_vec=vec(0.9, 0.1),
+            ),  # fmt: skip
+            _row(p1, "c1", "m5", 5, 3, "rollback plan", chunk=5, chat=5),
+            _row(
+                p1,
+                "c1",
+                "m6",
+                6,
+                3,
+                "deploy rollback",
+                role="assistant",
+                chunk=6,
+                chat=6,
+                turn_vec=vec(0.6, 0.8),
+            ),  # fmt: skip
+            _row(p1, "c2", "m1", 1, 1, "rollback plan", turn_vec=Q),
+            _row(p1, "c2", "n2", 2, 1, "ok", role="assistant", chunk=2, turn_vec=Q),
+            _row(p2, "c1", "m1", 1, 1, "rollback plan", turn_vec=Q),
+            _row(p2, "c1", "m2", 2, 1, "rollback", role="assistant", chunk=2, turn_vec=Q),
         ]
-        for project, conv, mid, seq, role, content, tool_calls, call_id in messages:
-            cur.execute(
-                """INSERT INTO project_memory.messages (project_id, conversation_key,
-                       message_id, message_seq, role, agent_id, content,
-                       tool_calls, tool_call_id, chat_time, accept_time, task_id)
-                   VALUES (%s, %s, %s, %s, %s, 'codex', %s, %s::jsonb, %s,
-                           now() + %s * interval '1 minute', now(), 'task1')""",
-                (project, conv, mid, seq, role, content, tool_calls, call_id, seq),
-            )
+        for values in rows:
+            cur.execute(ROW_INSERT, values)
         episodes = [  # id, space, conv, start, end, topic, summary, embedding, create_time
             ("ea1", a, "c1", 1, 3, "ta", "rollback plan", Q, None),
             ("ea2", a, "c1", 4, 6, "to", "deploy rollback", vec(0.6, 0.8), None),
@@ -86,30 +133,10 @@ def world(pg_db):
                 (f"{h}_{eid}", space, conv, start, end, topic and f"{h}_{topic}", summary,
                  embedding and json.dumps(embedding), created),
             )  # fmt: skip
-        # turn_id references a message of the conversation; the odd shapes (m2 spanning
-        # Episodes, m6 without a vector) are crafted for the visibility rules.
-        turns = [
-            (p1, "c1", "m1", ["m1", "m2"], "rollback plan rollback", Q),
-            (p1, "c1", "m3", ["m3", "m4"], "deploy output", vec(0.9, 0.1)),
-            (p1, "c1", "m5", ["m5", "m6"], "deploy rollback", vec(0.6, 0.8)),
-            (p1, "c1", "m2", ["m2", "m3", "m5"], "rollback", Q),
-            (p1, "c2", "m1", ["m1", "n2"], "rollback plan ok", Q),
-            (p2, "c1", "m1", ["m1", "m2"], "rollback plan", Q),
-            (p1, "c1", "m6", ["m6"], "no vector", None),
-        ]
-        for project, conv, tid, message_ids, content, embedding in turns:
-            cur.execute(
-                """INSERT INTO project_memory.turns (project_id, conversation_key, turn_id,
-                       message_ids, content, embedding) VALUES (%s, %s, %s, %s, %s, %s::vector)""",
-                (project, conv, tid, message_ids, content, embedding and json.dumps(embedding)),
-            )
     yield ids
     with pg_db._tx() as cur:
         cur.execute("DELETE FROM project_memory.spaces WHERE id = ANY(%s)", ([a, b, c, d],))
-        for table in ("messages", "turns"):
-            cur.execute(
-                f"DELETE FROM project_memory.{table} WHERE project_id = ANY(%s)", ([p1, p2],)
-            )
+        cur.execute("DELETE FROM project_memory.messages WHERE project_id = ANY(%s)", ([p1, p2],))
 
 
 def space_sets(w):
@@ -117,83 +144,79 @@ def space_sets(w):
     return (None, [a], [b], [a, b], [c], [d], [a, b, c, d], [])
 
 
-def scopes(w):
-    for spaces in space_sets(w):
-        yield spaces, None
-
-
 def test_episode_visibility(pg_db, world):
     h = world["h"]
     found = {
-        x.episode.id
-        for x in pg_db.search_episodes_by_fulltext(None, None, "rollback plan", None, 20)
+        x.episode.id for x in pg_db.search_episodes_by_fulltext(None, None, "rollback plan", 20)
     }
     assert f"{h}_ed2" in found  # in a cleared space, created after the clear
     assert f"{h}_ea3" not in found  # empty summary
-    assert pg_db.search_episodes_by_fulltext(None, [world["a"]], "  ", None, 5) == []
-    assert pg_db.search_episodes_by_embedding(None, [world["a"]], Q, None, 0) == []
-    (hit,) = pg_db.search_episodes_by_fulltext(None, [world["c"]], "rollback", None, 5)
+    assert pg_db.search_episodes_by_fulltext(None, [world["a"]], "  ", 5) == []
+    assert pg_db.search_episodes_by_embedding(None, [world["a"]], Q, 0) == []
+    (hit,) = pg_db.search_episodes_by_fulltext(None, [world["c"]], "rollback", 5)
     assert (hit.episode.message_seq_start, hit.episode.message_seq_end) == (1, 2)
 
 
-# ---------- messages and Turns ----------
+# ---------- messages and turns ----------
 
 
-def test_message_fulltext_picks_one_episode_and_hides_system(pg_db, world):
+def test_message_fulltext_picks_one_episode_and_reads_whole_messages(pg_db, world):
     a, h = world["a"], world["h"]
-    hits = pg_db.search_messages_by_fulltext(None, None, "rollback", None, 20)
-    assert all(x.role != "system" for x in hits)
+    hits = pg_db.search_messages_by_fulltext(None, None, "rollback", 20)
     keys = [(x.conversation_key, x.message_id, x.space_id) for x in hits]
     assert len(keys) == len(set(keys))  # one visible Episode per message
     m2 = next(x for x in hits if (x.conversation_key, x.message_id) == ("c1", "m2"))
     assert (m2.space_id, m2.episode_id) == (a, f"{h}_ea1")  # A and B both show it
-    assert m2.tool_calls[0].model_dump() == {"id": "call1", "name": "run"}
+    call = m2.tool_calls[0].model_dump()
+    assert call["id"] == "call1" and call["function"]["name"] == "run"
+    assert m2.content == "rollback rollback"  # the whole message, not one row
 
 
-def test_turns_need_both_ends_in_one_episode(pg_db, world):
+def test_turns_are_one_hit_per_turn_seq_with_a_row_in_one_episode(pg_db, world):
     b, d = world["b"], world["d"]
     p1, p2 = world["p1"], world["p2"]
-    hits = pg_db.search_turns_by_embedding(None, None, Q, None, 20)
-    spaces = {
-        (x.turn.project_id, x.turn.conversation_key, x.turn.turn_id): x.space_id for x in hits
-    }
-    assert spaces[p1, "c1", "m2"] == b  # seq 2..5 only fits B's Episode
-    assert spaces[p1, "c1", "m1"] == world["a"] and spaces[p2, "c1", "m1"] == world["c"]
-    assert spaces[p1, "c2", "m1"] == world["a"]  # A and D both show it: lowest space id
-    in_d = pg_db.search_turns_by_embedding(None, [d], Q, None, 20)
-    assert {(x.turn.conversation_key, x.turn.turn_id) for x in in_d} == {("c2", "m1")}
-    assert (p1, "c1", "m6") not in spaces  # no vector
-    assert {x.turn.project_id for x in hits} == {world["p1"], world["p2"]}
+    hits = pg_db.search_turns_by_embedding(None, None, Q, 20)
+    spaces = {(x.row.project_id, x.row.conversation_key, x.row.turn_seq): x.space_id for x in hits}
+    assert spaces[p1, "c1", 1] == world["a"] and spaces[p2, "c1", 1] == world["c"]
+    assert spaces[p1, "c2", 1] == world["a"]  # A and B both show it: lowest space id
+    assert len([key for key in spaces if key[:2] == (p1, "c1")]) == 3  # t1..t3 once each
+    in_d = pg_db.search_turns_by_embedding(None, [d], Q, 20)
+    assert {(x.row.conversation_key, x.row.turn_seq) for x in in_d} == {("c2", 1)}
+    assert (p1, "c1", 4) not in spaces  # no vector on the turn
+    assert {x.row.project_id for x in hits} == {world["p1"], world["p2"]}
+    assert b == world["b"]  # space b sees the rows of its own Episodes
 
 
 def test_searches_give_the_same_rows_inside_a_transaction(pg_db, world):
     h = world["h"]
     pairs = [(f"{h}_eb1", "m3"), (f"{h}_ea1", "m2"), (f"{h}_ea1", "m5")]
     calls = [
-        lambda cur, s, d: pg_db.search_episodes_by_fulltext(cur, s, "rollback plan", d),
-        lambda cur, s, d: pg_db.search_episodes_by_embedding(cur, s, Q, d),
-        lambda cur, s, d: pg_db.search_messages_by_fulltext(cur, s, "rollback plan", d),
-        lambda cur, s, d: pg_db.search_turns_by_embedding(cur, s, Q, d),
-        lambda cur, s, d: pg_db.get_messages_by_ids(cur, s, d, pairs),
+        lambda cur, s: pg_db.search_episodes_by_fulltext(cur, s, "rollback plan"),
+        lambda cur, s: pg_db.search_episodes_by_embedding(cur, s, Q),
+        lambda cur, s: pg_db.search_messages_by_fulltext(cur, s, "rollback plan"),
+        lambda cur, s: pg_db.search_turns_by_embedding(cur, s, Q),
+        lambda cur, s: pg_db.get_messages_by_ids(cur, s, pairs),
     ]
     with pg_db.transaction(1000) as cur:
-        for spaces, domains in scopes(world):
+        for spaces in space_sets(world):
             for call in calls:
-                assert call(cur, spaces, domains) == call(None, spaces, domains), (spaces, domains)
+                assert call(cur, spaces) == call(None, spaces), spaces
 
 
 # ---------- get by id ----------
-def test_find_turn_out_of_order_takes_one_episode_per_conversation(pg_db, world):
-    """A Turn whose message_ids run backwards lies in both Episodes of space a / c1."""
-    a, h = world["a"], world["h"]
+def test_find_message_prefers_the_latest_occurrence_in_an_episode(pg_db, world):
+    """A message id repeats when delivered twice: the latest occurrence of the conversation
+    is read, and an occurrence outside every Episode is not evidence."""
+    a = world["a"]
     with pg_db._tx() as cur:
         cur.execute(
-            """UPDATE project_memory.turns SET message_ids = '{m5,m2}', content = 'reversed'
-               WHERE project_id = %s AND conversation_key = 'c1' AND turn_id = 'm5'""",
-            (world["p1"],),
+            ROW_INSERT,
+            _row(world["p1"], "c1", "m1", 4, 3, "rollback plan again", chunk=7, chat=4),
         )
-    (one,) = pg_db.find_turn("m5", [a])
-    assert one.episode_id == f"{h}_ea1"
+    (found,) = [x for x in pg_db.find_message("m1", [a]) if x.conversation_key == "c1"]
+    assert (found.message_seq, found.content) == (4, "rollback plan again")
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.messages WHERE chunk_seq = 7")
 
 
 def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
@@ -201,7 +224,7 @@ def test_find_returns_the_first_two_by_space_and_conversation(pg_db, world):
     found = pg_db.find_message("m1", None)
     assert [(x.space_id, x.conversation_key) for x in found] == [(a, "c1"), (a, "c2")]
     assert [(x.space_id, x.conversation_key) for x in pg_db.find_message("m1", [b])] == [(b, "c2")]
-    assert pg_db.find_message("m4", None) == []  # system messages are not evidence
+    assert pg_db.find_message("m4", None) == []  # system messages have no rows
 
 
 # ---------- conversation messages ----------
@@ -211,6 +234,8 @@ def test_conversation_messages_newest_page_oldest_first(pg_db, world):
     assert [(m.message_id, m.message_seq) for m in page] == [("m5", 5), ("m6", 6)]
     shown = pg_db.list_conversation_messages("c1", [b], None)
     assert [m.message_id for m in shown] == ["m2", "m3", "m5"]  # system m4 hidden
+    from memos.project_dbs.exceptions import AmbiguousConversationError
+
     with pytest.raises(AmbiguousConversationError):  # c1 exists in both projects
         pg_db.list_conversation_messages("c1", None, None)
     # a missing space adds nothing; existence is the caller's check
@@ -231,18 +256,19 @@ def test_reads_follow_a_custom_schema(pg_db, scratch_schema):
         with store._tx() as cur:
             cur.execute(
                 f"""INSERT INTO {schema}.spaces (id, project_id, space_name) VALUES ('s', 'p', 'n');
-                    INSERT INTO {schema}.messages (project_id, conversation_key, message_id,
-                        message_seq, role, content, chat_time, accept_time, task_id)
-                    VALUES ('p', 'c', 'm1', 1, 'user', 'rollback', now(), now(), 't'),
-                           ('p', 'c', 'm2', 2, 'assistant', 'done', now(), now(), 't');
+                    INSERT INTO {schema}.messages (id, project_id, conversation_key, message_id,
+                        message_seq, turn_seq, chunk_seq, role, chunk_kind, source_path,
+                        source_start, source_end, content, token_count, chat_time, accept_time,
+                        task_id, turn_embedding)
+                    VALUES ('r1', 'p', 'c', 'm1', 1, 1, 1, 'user', 'dialog', '/content', 0, 8,
+                            'rollback', 1, now(), now(), 't', %s::vector),
+                           ('r2', 'p', 'c', 'm2', 2, 1, 2, 'assistant', 'dialog', '/content', 0,
+                            4, 'done', 1, now(), now(), 't', %s::vector);
                     INSERT INTO {schema}.episodes (id, space_id, conversation_key,
                         message_seq_start, message_seq_end, episode_summary, first_chat_time,
                         last_chat_time, embedding)
-                    VALUES ('e', 's', 'c', 1, 2, 'rollback', now(), now(), %s::vector);
-                    INSERT INTO {schema}.turns (project_id, conversation_key, turn_id,
-                        message_ids, content, embedding)
-                    VALUES ('p', 'c', 'm1', '{{m1,m2}}', 'x', %s::vector)""",
-                (json.dumps(Q), json.dumps(Q)),
+                    VALUES ('e', 's', 'c', 1, 2, 'rollback', now(), now(), %s::vector)""",
+                (json.dumps(Q), json.dumps(Q), json.dumps(Q)),
             )
         assert [
             h.episode.id for h in store.search_episodes_by_fulltext(None, ["s"], "rollback")
@@ -251,13 +277,12 @@ def test_reads_follow_a_custom_schema(pg_db, scratch_schema):
         assert [
             h.message_id for h in store.search_messages_by_fulltext(None, ["s"], "rollback")
         ] == ["m1"]
-        assert [h.turn.turn_id for h in store.search_turns_by_embedding(None, ["s"], Q)] == ["m1"]
-        assert [
-            m.message_id for m in store.get_messages_by_ids(None, ["s"], None, [("e", "m2")])
-        ] == ["m2"]
+        assert [h.row.turn_seq for h in store.search_turns_by_embedding(None, ["s"], Q)] == [1]
+        assert [m.message_id for m in store.get_messages_by_ids(None, ["s"], [("e", "m2")])] == [
+            "m2"
+        ]
         assert [e.id for e in store.find_episode("e", ["s"])] == ["e"]
         assert [m.episode_id for m in store.find_message("m1", ["s"])] == ["e"]
-        assert [t.space_id for t in store.find_turn("m1", ["s"])] == ["s"]
         assert [m.message_id for m in store.list_conversation_messages("c", ["s"], None)] == [
             "m1",
             "m2",

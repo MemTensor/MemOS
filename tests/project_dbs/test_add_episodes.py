@@ -1,4 +1,4 @@
-"""PostgreSQL-only: the Episode, message and Turn methods of the Add pipeline, and splitting."""
+"""PostgreSQL-only: the Episode, message and turn-vector methods of Add, and splitting."""
 
 import threading
 import time
@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from memos.project_dbs.exceptions import LeaseLostError
-from memos.project_dbs.item import AddStage, JsonPart, Turn
+from memos.project_dbs.item import AddStage, JsonPart
 from tests.project_dbs.conftest import DIM
 from tests.project_dbs.test_add_jobs import LEASE, add_job, job_row
 
@@ -26,22 +26,27 @@ def no_other_jobs(pg_db):
 @pytest.fixture
 def space(pg_db):
     project = f"p_{uuid.uuid4().hex}"
-    space, _ = pg_db.create_space(project, "s")
+    space = pg_db.create_space(project, "s")
     yield project, space.id
     with pg_db._tx() as cur:
         cur.execute("DELETE FROM project_memory.messages WHERE project_id = %s", (project,))
-        cur.execute("DELETE FROM project_memory.turns WHERE project_id = %s", (project,))
     pg_db.delete_space(space.id)
 
 
-def add_messages(pg_db, project, conversation, seqs, *, role="user"):
+def add_messages(pg_db, project, conversation, seqs, *, role="user", turn=None):
+    """One /content row per message_seq; rows are the only message storage."""
     with pg_db._tx() as cur:
         for seq in seqs:
             cur.execute(
-                """INSERT INTO project_memory.messages (project_id, conversation_key, message_id,
-                       message_seq, role, content, chat_time, accept_time, task_id)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, now(), 't')""",
-                (project, conversation, f"m{seq}", seq, role, f"text {seq}",
+                """INSERT INTO project_memory.messages (id, project_id, conversation_key,
+                       message_id, message_seq, turn_seq, chunk_seq, role, chunk_kind, prefix,
+                       source_path, source_start, source_end, content, token_count, chat_time,
+                       accept_time, task_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'dialog', %s, '/content', 0, %s, %s,
+                           %s, %s, now(), 't')""",
+                (f"row_{uuid.uuid4().hex}", project, conversation, f"m{seq}", seq,
+                 turn if turn is not None else seq, seq, role, f"{role} {seq}",
+                 len(f"text {seq}"), f"text {seq}", len(f"text {seq}"),
                  T0 + timedelta(minutes=seq)),
             )  # fmt: skip
 
@@ -96,31 +101,44 @@ def test_update_episode_writes_and_clears_the_summary(pg_db, space):
     pg_db.update_episode(None, "ep_missing", "x", None)  # nothing happens
 
 
-def test_upsert_turns_replaces_only_with_a_covering_turn(pg_db, space):
+def test_turn_vectors_are_written_to_every_row_of_their_turn(pg_db, space):
     project, _ = space
     vec = [1.0] + [0.0] * (DIM - 1)
-    add_messages(pg_db, project, "c", [1])  # a Turn's id is its first message (foreign key)
+    add_messages(pg_db, project, "c", [1, 2], role="user", turn=1)
+    add_messages(pg_db, project, "c", [3], role="assistant", turn=1)
+    add_messages(pg_db, project, "c", [4], role="user", turn=2)
+    assert pg_db.list_pending_turns() == [(project, "c", 1), (project, "c", 2)]
+    assert [m.message_id for m in pg_db.list_turn_messages(project, "c", 1)] == ["m1", "m2", "m3"]
 
-    def turn(msg_ids, content):
-        return Turn(project_id=project, conversation_key="c", turn_id="m1", message_ids=msg_ids,
-                    content=content, embedding=vec)  # fmt: skip
+    pg_db.set_turn_vectors(None, {(project, "c", 1): vec})
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT turn_seq, turn_embed_status, turn_embedding IS NOT NULL,
+                      turn_embed_attempt FROM project_memory.messages
+               WHERE project_id = %s ORDER BY message_seq""",
+            (project,),
+        )
+        assert cur.fetchall() == [(1, "done", True, 1), (1, "done", True, 1),
+                                  (1, "done", True, 1), (2, "pending", False, 0)]  # fmt: skip
+    assert pg_db.list_pending_turns() == [(project, "c", 2)]
 
-    def stored():
+
+def test_failed_turn_vectors_are_retried_until_the_last_attempt(pg_db, space):
+    project, _ = space
+    add_messages(pg_db, project, "c", [1, 2], role="user", turn=1)
+    for attempt in (1, 2):
+        pg_db.set_turn_vectors(None, {(project, "c", 1): None})
         with pg_db._tx() as cur:
             cur.execute(
-                """SELECT message_ids, content, embedding IS NOT NULL FROM project_memory.turns
-                   WHERE project_id = %s AND turn_id = 'm1'""",
+                """SELECT DISTINCT turn_embed_status, turn_embed_attempt
+                   FROM project_memory.messages WHERE project_id = %s""",
                 (project,),
             )
-            return cur.fetchone()
-
-    pg_db.upsert_turns(None, [turn(["m1", "m2"], "q a")])
-    assert stored() == (["m1", "m2"], "q a", True)
-    pg_db.upsert_turns(None, [turn(["m1", "m2", "m3"], "q a b")])  # the Turn grew
-    assert stored() == (["m1", "m2", "m3"], "q a b", True)
-    pg_db.upsert_turns(None, [turn(["m1"], "q")])  # a shorter one does not replace it
-    assert stored() == (["m1", "m2", "m3"], "q a b", True)
-    pg_db.upsert_turns(None, [])
+            assert cur.fetchall() == [("failed", attempt)]
+        assert pg_db.list_pending_turns() == [(project, "c", 1)]  # still retryable
+    pg_db.set_turn_vectors(None, {(project, "c", 1): None})
+    assert pg_db.list_pending_turns() == []  # failed for good at the third attempt
+    pg_db.set_turn_vectors(None, {})  # nothing to do
 
 
 @pytest.fixture
@@ -222,30 +240,6 @@ def test_stage_writes_roll_back_with_the_advance(pg_db, chain):
         raise RuntimeError("the stage failed after writing")
     assert job_row(pg_db, episode.id)[:4] == (1, "pending", 0, job.lease_token)
     assert episode_row(pg_db, episode.id)[3] is None
-
-
-def test_upsert_turns_batches_and_rejects_bad_input(pg_db, space):
-    project, _ = space
-    vec = [1.0] + [0.0] * (DIM - 1)
-    add_messages(pg_db, project, "c", range(150))
-    turns = [Turn(project_id=project, conversation_key="c", turn_id=f"m{i}", message_ids=[f"m{i}"],
-                  content=f"t{i}", embedding=vec) for i in range(150)]  # fmt: skip
-    pg_db.upsert_turns(None, turns)  # more than one execute_values page
-    with pg_db._tx() as cur:
-        cur.execute("SELECT count(*) FROM project_memory.turns WHERE project_id = %s", (project,))
-        assert cur.fetchone()[0] == 150
-    pg_db.upsert_turns(None, [turns[0].model_copy(update={"embedding": None})])  # same message_ids
-    with pg_db._tx() as cur:
-        cur.execute(
-            """SELECT embedding IS NULL FROM project_memory.turns
-               WHERE project_id = %s AND turn_id = 'm0'""",
-            (project,),
-        )
-        assert cur.fetchone()[0] is True  # documented: None clears the vector
-    with pytest.raises(ValueError, match="once"):
-        pg_db.upsert_turns(None, [turns[1], turns[1]])
-    with pytest.raises(ValueError, match="message id"):
-        pg_db.upsert_turns(None, [turns[2].model_copy(update={"message_ids": []})])
 
 
 def _two_way_split(job, episode):
