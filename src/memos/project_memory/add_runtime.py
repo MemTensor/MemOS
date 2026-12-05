@@ -7,7 +7,7 @@ closes due Episodes (`close_due_episodes`) and runs Formation for quiet Spaces w
 Episodes waited past the interval; `flush` closes a Space's open Episodes now, waits for
 in-flight stages and forces Formation (dev and eval).
 
-The queue, the timer and the metadata worker run only in processes with
+The queue and the timer run only in processes with
 PROJECT_MEMORY_ADD_WORKER on (the default). Quiet-Space Formation runs one at a time per Space
 in this process; Formations in other processes are fenced by the Space's formation_version at
 commit.
@@ -28,12 +28,11 @@ from memos.log import get_logger
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
-from .add_attachment import attach_formation, pending_formation_plans, refresh_attached_plan
+from .add_attachment import attach_formation, pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
-from .add_merge import VersionConflictError, prepare_merge
-from .add_metadata import MetadataWorker
+from .add_merge import VersionConflictError, attach_metadata, prepare_merge
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_vectors import SourceVectors
@@ -96,7 +95,6 @@ class EpisodeAddRuntime:
         self.settings = settings or RuntimeSettings.from_env()
         self.now = clock or (lambda: datetime.now(timezone.utc))
         self.embedder = self._metered(embedder, embedding_model_id) if embedder else None
-        self.metadata = MetadataWorker(store, hub, self.embedder, embedding_model_id)
         self.embedding_model_id = embedding_model_id
         self.acceptance = AddAcceptance(store, clock=self.now, db=db)
         # Row vectors and turn vectors: written right after acceptance; the timer retries
@@ -114,7 +112,6 @@ class EpisodeAddRuntime:
             formation_count=self.settings.formation_count,
             formation_interval=self.settings.formation_interval,
             clock=lambda: self.now(),
-            wake_metadata=self.metadata.wake,
             attachments=self.attachments,
         )
         self.steps = [
@@ -192,7 +189,7 @@ class EpisodeAddRuntime:
 
     # ---------- background ----------
     def start(self) -> None:
-        """Start the queue's Workers, the timer and the metadata worker, unless
+        """Start the queue's Workers and the timer, unless
         PROJECT_MEMORY_ADD_WORKER is off in this process."""
         if not self.queue.settings.worker:
             logger.info("Project Add background work is off in this process")
@@ -200,7 +197,6 @@ class EpisodeAddRuntime:
         if self._thread is not None:
             return
         self._stopped.clear()
-        self.metadata.start()
         self.queue.start()
         self._thread = threading.Thread(
             target=self._run_timer, name="project-add-timer", daemon=True
@@ -217,7 +213,6 @@ class EpisodeAddRuntime:
         if self._formation_thread:
             self._formation_thread.join(timeout=5)
             self._formation_thread = None
-        self.metadata.stop()
 
     def _run_timer(self) -> None:
         # Every process with workers runs it: closing skips rows another process holds.
@@ -335,7 +330,8 @@ class EpisodeAddRuntime:
                 self._back_off(space_id)
                 return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
             if plan["assignments"]:
-                plan = attach_formation(self.store, plan)
+                # The summary and description of each Topic, committed with the entries.
+                plan = attach_formation(self.store, attach_metadata(self.hub, plan))
             return self._complete_formation(plan)
         except VersionConflictError:
             self._back_off(space_id, self.settings.scan_seconds * 5)
@@ -349,11 +345,9 @@ class EpisodeAddRuntime:
     def _complete_formation(self, plan: dict) -> dict[str, Any]:
         """Commit a Formation's Entries, resuming persisted assignments after a restart."""
         outcome = {"space_id": plan["space_id"], "ran": False}
-        if plan.get("attachment"):
-            self.metadata.wake()
         for _ in range(3):
             if plan.get("attachment"):
-                plan = refresh_attached_plan(self.store, plan)
+                plan = refresh_topic_plan(self.store, plan)
             changeset = index_changeset(
                 prepare_merge(self.hub, plan),
                 self.embedder,

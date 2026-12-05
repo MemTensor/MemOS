@@ -64,6 +64,8 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
                          "independently_deliverable": True,
                          "affects_existing_decisions": False}]  # fmt: skip
             return {"clusters": clusters if cluster else []}
+        if scope == "episode.metadata":
+            return {"summary": "Connection pool", "description": "Connection pool sizing"}
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -105,9 +107,8 @@ def test_an_unassigned_episode_is_staged(add_store, project_db, space):
 
 def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space):
     hub = hub_for()
-    wake = Mock()
     acceptance = AddAcceptance(add_store, db=project_db)
-    steps = _steps(project_db, add_store, hub, formation_count=2, wake_metadata=wake)
+    steps = _steps(project_db, add_store, hub, formation_count=2)
     first = _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
     drain(project_db, steps)
     second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
@@ -121,15 +122,19 @@ def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space
         "pending",
         topic["id"],
     )
-    attached = carrier["attached_plan"]
+    attached = carrier["topic_plan"]
     assert [a["topic"]["id"] for a in attached["assignments"]] == [topic["id"]]
     assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
     moved = add_store.load_episode(first)
     assert (moved["outcome"], moved["topic_id"], moved["staged_status"]) == (
         "committed", topic["id"], "moved"
     )  # fmt: skip
-    assert set(topic["extra"]["metadata_pending"]) == {first, second}
-    wake.assert_called()
+    # S3 generated the summary and description into the plan; S4 commits them.
+    assert attached["assignments"][0]["metadata"] == {
+        "topic_summary": "Connection pool",
+        "topic_description": "Connection pool sizing",
+    }
+    assert topic["topic_summary"] == ""
     assert add_store.read_space("s")["formation_version"] == 1
 
 

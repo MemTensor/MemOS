@@ -205,32 +205,29 @@ CREATE INDEX IF NOT EXISTS idx_episodes_search_tsv   ON project_memory.episodes 
 -- 摘要向量检索
 CREATE INDEX IF NOT EXISTS idx_episodes_embedding    ON project_memory.episodes USING hnsw (embedding vector_cosine_ops);
 
--- Add 任务：一个 Episode 一行，记录它在 Add 各阶段（0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束）的处理状态，与 Episode 同时建行
+-- Add 任务：一个 Episode 一行，记录它在 Add 各阶段（0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束、6 失败）的处理状态，与 Episode 同时建行
 CREATE TABLE IF NOT EXISTS project_memory.add_jobs (
     episode_id          TEXT PRIMARY KEY,                       -- 关联 episodes.id
-    project_id          TEXT NOT NULL,                          -- 租户；get/status 过滤
-    space_id            TEXT NOT NULL,                          -- 所属空间
+    space_id            TEXT NOT NULL,                          -- 所属空间；租户经它关联 spaces.project_id 取得
     conversation_key    TEXT NOT NULL,                          -- 同 messages
-    previous_episode_id TEXT,                                   -- 同 episodes.previous_episode_id 冗余一份，领取时过门不用 join episodes
     user_id             TEXT NOT NULL,                          -- 第一条消息的调用方
     task_ids            TEXT[] NOT NULL,                        -- 消息落在本 Episode 的全部 Task；get/status 按它查
-    stage               SMALLINT NOT NULL DEFAULT 0,            -- 0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束；只增不减
-    outcome             TEXT NOT NULL DEFAULT 'pending',        -- pending / committed / staged / skipped / failed
-    attempt             INT NOT NULL DEFAULT 0,                 -- 本步失败次数，推进到下一步清零；满 3 次 outcome = failed
+    stage               SMALLINT NOT NULL DEFAULT 0,            -- 0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束、6 失败；0-5 只增不减
+    attempt             INT NOT NULL DEFAULT 0,                 -- 本步失败次数，推进到下一步清零；满 3 次 stage 记为 6
     lease_token         TEXT,                                   -- 当前处理者标识；推进、失败时核对
     lease_until         TIMESTAMPTZ,                            -- 租约到期时间，过期后可被重新领取
     accept_time         TIMESTAMPTZ NOT NULL,                   -- 第一条消息的受理时间；领取顺序，提交时作为 TopicChangeSet.accept_time
     close_due_time      TIMESTAMPTZ,                            -- 积累中的关闭截止；关闭后为空
-    next_retry_time     TIMESTAMPTZ,                            -- 可重试错误后的重投时间（保留，暂不使用）
+    next_retry_time     TIMESTAMPTZ,                            -- 可重试情况下的重投时间；为空表示随时可领
     drafts              JSONB NOT NULL DEFAULT '[]'::JSONB,     -- S2 的 Draft 数组，存储层不解析
     organize_result     JSONB,                                  -- 各阶段交接的处理数据，结构由算法维护，存储层不解析
     topic_ids           TEXT[] NOT NULL DEFAULT '{}',           -- 提交回执：写入或新建的主题；get/status 的 memory_ids
     stage_events        JSONB NOT NULL DEFAULT '[]'::JSONB CHECK (jsonb_typeof(stage_events) = 'array'),
-    error               JSONB,                                  -- 最近一次错误（PipelineError）；outcome = failed 时为最终错误
+    error               JSONB,                                  -- 最近一次错误（PipelineError）；stage = 6 时为最终错误
     update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次更新时间
 
-    FOREIGN KEY (episode_id) REFERENCES project_memory.episodes (id) ON DELETE CASCADE,            -- Episode 删除时级联删除
-    FOREIGN KEY (previous_episode_id) REFERENCES project_memory.episodes (id) ON DELETE SET NULL
+    CONSTRAINT add_jobs_stage_check CHECK (stage BETWEEN 0 AND 6),
+    FOREIGN KEY (episode_id) REFERENCES project_memory.episodes (id) ON DELETE CASCADE            -- Episode 删除时级联删除
 );
 -- 同 Space、同会话同时只有一个积累中的 Episode
 CREATE UNIQUE INDEX IF NOT EXISTS uq_add_jobs_open        ON project_memory.add_jobs (space_id, conversation_key) WHERE stage = 0;
@@ -240,11 +237,8 @@ CREATE INDEX IF NOT EXISTS idx_add_jobs_tasks             ON project_memory.add_
 CREATE INDEX IF NOT EXISTS idx_add_jobs_close_due         ON project_memory.add_jobs (close_due_time) WHERE stage = 0;
 -- 到期重投
 CREATE INDEX IF NOT EXISTS idx_add_jobs_retry             ON project_memory.add_jobs (next_retry_time) WHERE next_retry_time IS NOT NULL;
--- 停滞在中间阶段的 Episode
-CREATE INDEX IF NOT EXISTS idx_add_jobs_stalled           ON project_memory.add_jobs (update_time) WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
--- 列出 Default Topic 中的 Episode
-CREATE INDEX IF NOT EXISTS idx_add_jobs_staged            ON project_memory.add_jobs (space_id, update_time) WHERE outcome = 'staged';
--- worker 领取：领取 SQL 里 stage 写成常量（每个线程池一份），用绑定参数时通用执行计划用不上这个部分索引；失败的任务不进索引
-CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
--- 删除 Episode 时外键 previous_episode_id（ON DELETE SET NULL）查找引用它的行
-CREATE INDEX IF NOT EXISTS idx_add_jobs_previous          ON project_memory.add_jobs (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
+-- 列出 Default Topic 中暂存的 Episode（已结束、没有归入主题、有 draft）
+CREATE INDEX IF NOT EXISTS idx_add_jobs_staged            ON project_memory.add_jobs (space_id, accept_time) WHERE stage = 5 AND topic_ids = '{}' AND drafts <> '[]'::JSONB;
+-- worker 领取：领取 SQL 里 stage 写成常量（每个线程池一份），用绑定参数时通用执行计划用不上这个部分索引。
+-- stage 1、3、4 的门经 episodes.previous_episode_id 找前一 Episode 的 job
+CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4;

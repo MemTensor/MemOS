@@ -317,7 +317,8 @@ class RetrievalStore:
                        AND (r.episode_id IS NULL OR r.episode_id = e.id)
                        AND (r.conversation_id IS NULL OR r.conversation_id = e.conversation_key)
                    JOIN add_jobs j ON j.episode_id = e.id
-                   JOIN messages m ON m.project_id = j.project_id
+                   JOIN spaces s ON s.id = e.space_id
+                   JOIN messages m ON m.project_id = s.project_id
                        AND m.conversation_key = e.conversation_key AND m.message_id = r.message_id
                        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end""",
                 (

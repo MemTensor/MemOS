@@ -333,9 +333,9 @@ def test_experience_source_submitters_across_queries(client, service):
             {"conversation_id":"second","message_id":"u","role_id":"unknown-speaker"},
             {"user_ids":[]}
           ]}'::jsonb WHERE id='exp-1';
-          INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
+          INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id,
                                 task_ids, stage, accept_time, organize_result)
-          VALUES ('ep','tenant','A','builder','first-caller','{job,space-job}',5,now(),
+          VALUES ('ep','A','builder','first-caller','{job,space-job}',5,now(),
                   '{"task_owners":{"job":{"user_id":"first-caller"},"space-job":{"user_id":"message-submitter"}},
                     "task_ranges":{"job":[1,2],"space-job":[3,3]}}');
         """)
@@ -548,8 +548,8 @@ def test_search_reads_open_episode_rows_without_working_embeddings(client, servi
             UPDATE messages SET content='前缀𠮷 release plan', source_end=16
             WHERE project_id='tenant' AND conversation_key='builder' AND message_id='u';
             INSERT INTO add_jobs
-                (episode_id,project_id,space_id,conversation_key,user_id,task_ids,accept_time)
-            VALUES ('ep','tenant','A','builder','author',ARRAY['job'],now());
+                (episode_id,space_id,conversation_key,user_id,task_ids,accept_time)
+            VALUES ('ep','A','builder','author',ARRAY['job'],now());
             INSERT INTO messages
                 (id,project_id,conversation_key,message_id,message_seq,turn_seq,chunk_seq,role,
                  tool_name,tool_call_id,chunk_kind,prefix,source_path,source_start,source_end,

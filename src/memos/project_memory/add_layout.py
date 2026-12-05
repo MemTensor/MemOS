@@ -227,7 +227,6 @@ def load_topics(
             "anchors": anchors,
             # Add's recall keys (path:, symbol:, api:, anchor:), derived from the anchors.
             "anchor_keys": anchor_keys(anchors),
-            "metadata_writes": int(extra.get("metadata_writes") or 0),
             **{key: extra.get(key) for key in TOPIC_EXTRA_FIELDS},
             **{field: [] for _, field in ENTRY_FIELDS},
         }

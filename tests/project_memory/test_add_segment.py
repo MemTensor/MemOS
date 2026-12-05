@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from memos.project_dbs.item import AddStage
+from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.message_rows import ROW_COLUMNS, rebuild_messages
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import SegmentStep, StepContext
@@ -73,7 +73,10 @@ def _jobs(store):
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
                ORDER BY e.message_seq_start"""
         )
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+    for row in rows:  # not a column: derived the way item.add_outcome does
+        row["outcome"] = add_outcome(row["stage"], row["topic_ids"], row["drafts"]).value
+    return rows
 
 
 def _turns(store):
@@ -132,7 +135,7 @@ def test_each_user_message_opens_a_turn_and_a_switch_splits(add_store, project_d
     assert first["episode_id"] == episode_id
     assert (first["message_seq_start"], first["message_seq_end"], first["stage"]) == (1, 4, 2)
     assert (second["message_seq_start"], second["message_seq_end"], second["stage"]) == (5, 8, 2)
-    assert second["previous_episode_id"] == second["ep_prev"] == episode_id
+    assert second["ep_prev"] == episode_id
     assert first["task_ids"] == ["t1"] and second["task_ids"] == ["t2", "t3"]
     assert second["user_id"] == "user-t2"
     assert first["organize_result"]["task_ranges"] == {"t1": [1, 4]}
