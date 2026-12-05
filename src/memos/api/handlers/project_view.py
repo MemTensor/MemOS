@@ -185,7 +185,9 @@ def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]
     )
     statuses = {project_task.get("status"), core_status}
     if statuses & {"running", "in_progress", "waiting"}:
-        merged = "in_progress"
+        # The response contract has one running word; personal memory's "in_progress" and
+        # "waiting" both read as running here.
+        merged = "running"
     elif statuses & {"failed", "cancelled"}:
         merged = "failed"
     else:

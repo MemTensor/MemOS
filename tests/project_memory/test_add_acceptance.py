@@ -72,7 +72,8 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
-    assert task_status(add_store, project_db, "task-a")["status"] == "completed"
+    # Closing the Episode queues its work: stage 1 is running until S1..S4 finish.
+    assert task_status(add_store, project_db, "task-a")["status"] == "running"
     assert {add_store.load_episode(eid)["close_reason"] for eid in due} == {"idle"}
     clock[0] += timedelta(minutes=15)
 
@@ -90,6 +91,30 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (3, 2)
     (job,) = [row for row in _jobs(add_store) if row["episode_id"] == episode_id]
     assert job["previous_episode_id"] == reopened["previous"]["id"]
+
+
+def test_status_counts_stored_messages_not_sequence_holes(add_store, project_db):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store, db=project_db)
+    accept.accept(
+        SimpleNamespace(
+            project_id="project-a",
+            task_id="task",
+            user_id="member-a",
+            space_ids=["space-a"],
+            session_id="chat",
+            messages=[
+                {"role": "user", "message_id": "ask", "content": "Ship the text"},
+                {"role": "system", "message_id": "system", "content": "Synthetic instruction."},
+                {"role": "assistant", "message_id": "reply", "content": "Shipped."},
+            ],
+        )
+    )
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT message_id FROM messages ORDER BY message_seq")
+        assert [row["message_id"] for row in cursor.fetchall()] == ["ask", "reply"]
+    project = task_status(add_store, project_db, "task")["memory_views"]["project"]
+    assert project["open_episode_messages"] == 2
 
 
 @pytest.mark.parametrize("due", [True, False], ids=["timer", "flush"])
