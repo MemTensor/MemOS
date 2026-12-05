@@ -23,13 +23,12 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.log import get_logger
-from memos.project_dbs.item import AddJob, AddStage, Turn
+from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_boundary import judge_continuation, judge_switch, unjudged
 from memos.project_memory.add_commit import EpisodeFenceError
-from memos.project_memory.add_index import _vectors
-from memos.project_memory.add_layout import aware_time, vector_values
+from memos.project_memory.add_layout import aware_time
 from memos.project_memory.add_store import record_event, stage_name
-from memos.project_memory.add_turns import EMBED_CHARS, request_turns, turn_skeleton
+from memos.project_memory.add_turns import group_turns, turn_skeleton
 from memos.project_memory.judge import ModelError
 
 from .common import (
@@ -82,8 +81,8 @@ def _ranges(task_ranges: dict[str, list[int]], start: int, end: int) -> dict[str
 class SegmentStep(AddStep):
     """Judge every Turn of the Episode with M02 and split it at work switches.
 
-    work: Turns, their vectors and the judgments; the target is EXTRACT (stage 2).
-    write: upsert_turns, and split_episode when the member switched work.
+    work: the turns and the judgments; the target is EXTRACT (stage 2).
+    write: split_episode when the member switched work.
     """
 
     stage = AddStage.SEGMENT
@@ -94,45 +93,18 @@ class SegmentStep(AddStep):
             raise EpisodeFenceError("The Episode no longer exists")
         data = organize_result(job)
         warnings = list(data.get("warnings") or [])
-        turns = request_turns(episode["messages"])
-        rows = self._turn_rows(episode, turns)
+        turns = group_turns(episode["messages"])
         texts = [turn_text(turn) for turn in turns]
         switch = judge_switch(self.ctx.hub, texts, None)
         data["boundary"] = self._continuation(job, episode, texts, warnings)
         if warnings:
             data["warnings"] = list(dict.fromkeys(warnings))
-        result = AddResult(target=AddStage.EXTRACT, data={"turns": rows})
+        result = AddResult(target=AddStage.EXTRACT, data={})
         segments = _segments(turns, switch.starts)
         if len(segments) > 1:
             result.data["split"] = self._split(job, episode, segments, data)
         set_organize_result(job, data)
         return result
-
-    def _turn_rows(self, episode: dict, turns: list[list[dict]]) -> list[Turn]:
-        rows = [
-            Turn(
-                project_id=episode["project_id"],
-                conversation_key=episode["conversation_key"],
-                turn_id=turn[0]["message_id"],
-                message_ids=[message["message_id"] for message in turn],
-                content=turn_skeleton(turn),
-            )
-            for turn in turns
-        ]
-        embedded = [row for row in rows if row.content]
-        if self.ctx.embedder is None or not embedded:
-            return rows
-        try:
-            vectors = _vectors(
-                self.ctx.embedder, [row.content[:EMBED_CHARS] for row in embedded], self.ctx.dim
-            )
-        except Exception as exc:
-            # Best effort: the Turns are kept without a vector.
-            logger.warning("Project memory Turn embedding unavailable (%s)", type(exc).__name__)
-            return rows
-        for row, vector in zip(embedded, vectors, strict=True):
-            row.embedding = vector_values(vector)
-        return rows
 
     def _continuation(
         self, job: AddJob, episode: dict, texts: list[dict[str, str]], warnings: list[str]
@@ -140,7 +112,7 @@ class SegmentStep(AddStep):
         previous = episode.get("previous")
         prior = None
         if previous:
-            last = request_turns(previous["messages"])[-1:]
+            last = group_turns(previous["messages"])[-1:]
             prior = {
                 # Before the previous Episode is extracted, its last Turn stands in.
                 "episode_summary": previous.get("episode_summary")
@@ -247,7 +219,6 @@ class SegmentStep(AddStep):
         return {"current": current, "episodes": episodes, "jobs": jobs, "turns": moved_turns}
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
-        self.db.upsert_turns(tx, result.data["turns"])
         split = result.data.get("split")
         if not split:
             return

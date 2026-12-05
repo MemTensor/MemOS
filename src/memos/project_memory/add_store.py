@@ -1,9 +1,9 @@
 """Shared PostgreSQL storage for project memory and its Add stages.
 
 Add reads and writes the shared tables of `memos.project_dbs` (spaces, topics,
-project_entries, messages, message_chunks, episodes, add_jobs); message_chunks goes through
-the project_dbs storage methods. An Episode is a `messages.message_seq` range of one
-conversation in one Space (`episodes`); its progress
+project_entries, messages, episodes, add_jobs); the messages rows go through the project_dbs
+storage methods and are rebuilt whole here with `message_rows`. An Episode is a
+`messages.message_seq` range of one conversation in one Space (`episodes`); its progress
 through the stages (0 open, 1 segment, 2 extract, 3 topics, 4 entries, 5 done) is its
 `add_jobs` row, claimed and advanced by the Add queue (`add_queue`). `load_episode` /
 `read_staged` return one dict per Episode joining both rows, with Add's state from
@@ -40,6 +40,7 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.item import AddStage
+from memos.project_dbs.message_rows import rebuild_messages
 from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_memory.types import as_list
 
@@ -166,11 +167,11 @@ def task_at(task_ranges: dict[str, list[int]], seq: int) -> str | None:
 
 
 def turn_starts(messages: list[dict[str, Any]]) -> list[int]:
-    """Start a new Turn when the next message comes from a different accepted request."""
+    """Start a new turn where messages.turn_seq changes."""
     return [
         index
         for index, message in enumerate(messages)
-        if index == 0 or message["task_id"] != messages[index - 1]["task_id"]
+        if index == 0 or message["turn_seq"] != messages[index - 1]["turn_seq"]
     ]
 
 
@@ -184,7 +185,7 @@ def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -
     sole_task = tasks[0] if len(tasks) == 1 else None
     for begin, end in pairwise(bounds):
         group = out[begin:end]
-        source = next((m for m in group if m["role"] != "system"), group[0])
+        source = group[0]
         for message in group:
             task = task_at(ranges, message["message_seq"]) or message.get("task_id") or sole_task
             owner = owners.get(task) or {}
@@ -342,17 +343,6 @@ class PostgresAddStore:
                 f"{self.schema_name}.topics stores {installed['atttypmod']}-dimension vectors; "
                 f"the embedder is configured for {self.dim}"
             )
-        if present("add_space_state"):
-            # Formation state now lives on spaces (resource_bindings, last_formation_time,
-            # formation_version); copy what the layout migration has not, then drop the table.
-            cursor.execute(
-                """UPDATE spaces s SET resource_bindings = st.resource_bindings,
-                          last_formation_time = st.last_formation_at,
-                          formation_version = st.formation_version
-                   FROM add_space_state st
-                   WHERE st.space_id = s.id AND s.formation_version < st.formation_version"""
-            )
-            cursor.execute("DROP TABLE add_space_state")
 
     @contextmanager
     def transaction(self, *, readonly: bool = False) -> Iterator[Any]:
@@ -441,7 +431,7 @@ class PostgresAddStore:
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
                 f"""SELECT {EPISODE_COLUMNS},
-                           (SELECT COUNT(*) FROM messages m
+                           (SELECT COUNT(DISTINCT m.message_seq) FROM messages m
                              WHERE m.project_id = j.project_id
                                AND m.conversation_key = e.conversation_key
                                AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
@@ -502,9 +492,12 @@ def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[st
         return None
     episode = episode_view(row)
     cursor.execute(
-        """SELECT * FROM messages
+        """SELECT project_id, conversation_key, message_id, message_seq, turn_seq, chunk_seq,
+                  role, agent_id, tool_name, tool_call_id, source_path, source_start,
+                  source_end, content, attachment, chat_time, accept_time, task_id
+           FROM messages
            WHERE project_id = %s AND conversation_key = %s AND message_seq BETWEEN %s AND %s
-           ORDER BY message_seq""",
+           ORDER BY message_seq, chunk_seq""",
         (
             episode["project_id"],
             episode["conversation_key"],
@@ -512,7 +505,7 @@ def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[st
             episode["message_seq_end"],
         ),
     )
-    episode["messages"] = annotate_messages(episode, cursor.fetchall())
+    episode["messages"] = annotate_messages(episode, rebuild_messages(cursor.fetchall()))
     episode["turns"] = episode_turns(episode["messages"])
     episode["speaker_ids"] = list(
         dict.fromkeys(

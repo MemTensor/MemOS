@@ -1,7 +1,8 @@
 """Parse the image and file attachments of accepted messages (Add 05).
 
-Acceptance registers every image or file part of a message in `messages.attachments`; http(s)
-and data:image;base64 images and file URLs wait there as `pending`. They are parsed:
+Acceptance registers every image or file part of a message as a placeholder `messages` row
+(`/attachments/<i>/text`, content '', an attachment JSON `pending`). http(s) and
+data:image;base64 images and file URLs wait there until parsed:
 
 - in the background right after the acceptance transaction commits (`submit`, a small thread
   pool; best effort), and
@@ -12,15 +13,17 @@ IMAGE_ANALYSIS_PROMPT and the message's surrounding text); files reuse `FileCont
 (`_handle_url`: a 30 s download, Markdown as is, other types through markitdown). Both are
 injectable callables, so tests and deployments can swap them.
 
-Each attempt is claimed and written back conditionally on the array element: a claim moves a
-pending element whose last attempt failed or went stale to the next attempt; the result is
-written only while the element is still pending at that attempt, so a parser that lost its
-claim cannot overwrite a newer one. A failure leaves the element pending with its error until
-the third attempt, which marks it failed. Parse results leave the original message text intact.
+Each attempt is claimed and written back conditionally on the row: a claim moves a pending
+attachment whose last attempt failed or went stale to the next attempt; the result is written
+only while the row is still pending at that attempt, so a parser that lost its claim cannot
+overwrite a newer one. A failure leaves the row pending with its error until the third attempt,
+which marks it failed. A parsed text replaces the placeholder row and its following chunks are
+inserted, copying the turn vector of the placeholder.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -32,7 +35,9 @@ from typing import TYPE_CHECKING, Any
 from memos.context.context import ContextThreadPoolExecutor
 from memos.exceptions import MemOSError
 from memos.log import get_logger
+from memos.project_dbs.item import Message
 
+from .add_rows import attachment_text_rows
 from .add_store import json_value
 
 
@@ -53,8 +58,17 @@ MAX_ATTEMPTS = 3
 CLAIM_SECONDS = 120  # an attempt older than this is taken over
 CONTEXT_CHARS = 2000  # surrounding text handed to the vision model
 _WAIT_STEP = 0.5
-_PENDING = '[{"status": "pending"}]'
 _IMAGE_ERROR_BACKGROUND = "Image processing encountered an error."
+
+
+ROW_COLUMNS = """id, project_id, conversation_key, message_id, message_seq, turn_seq, chunk_seq,
+    role, agent_id, tool_name, tool_call_id, chunk_kind, prefix, source_path, source_start,
+    source_end, content, token_count, attachment, chat_time, accept_time, task_id"""
+
+
+def as_message(row: dict[str, Any]) -> Message:
+    """One messages row as the model reads it."""
+    return Message.model_validate(row)
 
 
 class AttachmentParseError(MemOSError):
@@ -142,7 +156,6 @@ class AttachmentParser:
         *,
         image: ImageParse | None,
         file: FileParse | None,
-        on_parsed: Callable[[str, str, str], None] | None = None,
         threads: int = 2,
         claim_seconds: int = CLAIM_SECONDS,
         clock: Callable[[], datetime] | None = None,
@@ -150,9 +163,6 @@ class AttachmentParser:
         self.store = store
         self.image = image
         self.file = file
-        # Called once per message with (project_id, conversation_key, message_id) after
-        # parses of it were written, e.g. to chunk the new text.
-        self.on_parsed = on_parsed
         self.claim_seconds = claim_seconds
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._threads = threads
@@ -196,14 +206,14 @@ class AttachmentParser:
         """Parse the claimable pending attachments of these messages; returns how many."""
         with self.store.transaction(readonly=True) as cursor:
             cursor.execute(
-                f"""SELECT project_id, conversation_key, message_id, content, attachments
-                    FROM messages WHERE project_id = %s AND conversation_key = %s
-                      AND message_id = ANY(%s::text[]) AND attachments @> '{_PENDING}'
-                    ORDER BY message_seq""",
+                f"""SELECT {ROW_COLUMNS} FROM messages
+                    WHERE project_id = %s AND conversation_key = %s
+                      AND message_id = ANY(%s::text[]) AND attachment->>'status' = 'pending'
+                    ORDER BY message_seq, chunk_seq""",
                 (project_id, conversation_key, list(message_ids)),
             )
             rows = cursor.fetchall()
-        return sum(self._parse_row(row, retry=retry)[0] for row in rows)
+        return sum(self._parse_row(as_message(row), retry=retry)[0] for row in rows)
 
     def ensure_episode(self, episode_id: str) -> int:
         """Parse what an Episode's messages still wait for; wait for attempts in flight
@@ -213,60 +223,59 @@ class AttachmentParser:
         while True:
             with self.store.transaction(readonly=True) as cursor:
                 cursor.execute(
-                    f"""SELECT m.project_id, m.conversation_key, m.message_id, m.content,
-                               m.attachments
+                    f"""SELECT {", ".join(f"m.{name.strip()}" for name in ROW_COLUMNS.split(","))}
                         FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
                           JOIN messages m ON m.project_id = j.project_id
                            AND m.conversation_key = e.conversation_key
                            AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                        WHERE e.id = %s AND m.attachments @> '{_PENDING}'
-                        ORDER BY m.message_seq""",
+                        WHERE e.id = %s AND m.attachment->>'status' = 'pending'
+                        ORDER BY m.message_seq, m.chunk_seq""",
                     (episode_id,),
                 )
                 rows = cursor.fetchall()
             in_flight = 0
             for row in rows:
-                done, busy = self._parse_row(row, retry=True)
+                done, busy = self._parse_row(as_message(row), retry=True)
                 parsed += done
                 in_flight += busy
             if not in_flight or time.monotonic() >= deadline:
                 return parsed
             time.sleep(_WAIT_STEP)
 
-    def _parse_row(self, row: dict[str, Any], *, retry: bool) -> tuple[int, int]:
-        """(parsed, still in flight elsewhere) for one message's pending attachments."""
-        key = (row["project_id"], row["conversation_key"], row["message_id"])
-        context = (row["content"] or "")[:CONTEXT_CHARS]
+    def _surrounding(self, row: Message) -> str:
+        """The message's own text (its /content rows), handed to the vision model."""
+        with self.store.transaction(readonly=True) as cursor:
+            cursor.execute(
+                """SELECT content FROM messages
+                   WHERE project_id = %s AND conversation_key = %s AND message_seq = %s
+                     AND source_path = '/content' ORDER BY chunk_seq""",
+                (row.project_id, row.conversation_key, row.message_seq),
+            )
+            return "\n".join(found["content"] for found in cursor.fetchall())[:CONTEXT_CHARS]
+
+    def _parse_row(self, row: Message, *, retry: bool) -> tuple[int, int]:
+        """(parsed, still in flight elsewhere) for one attachment placeholder row."""
+        context = self._surrounding(row)
+        item = row.attachment.model_dump(mode="json") if row.attachment else {}
+        attempt = int(item.get("attempt") or 0)
         parsed = busy = 0
-        for position, item in enumerate(row["attachments"] or []):
-            if item.get("status") != "pending":
-                continue
-            attempt = int(item.get("attempt") or 0)
-            while (claimed := self.claim(*key, position, attempt=attempt)) is not None:
-                if claimed > MAX_ATTEMPTS:  # the last parser died before writing its result
-                    self.finish(
-                        *key,
-                        position,
-                        attempt=claimed,
-                        fields={"status": "failed", "error": "parse attempts exhausted"},
-                    )
-                    break
-                result = self._attempt(key, position, claimed, item, context)
-                if result is not None or not retry:
-                    parsed += int(bool(result))
-                    break
-                attempt = claimed
-            else:
-                busy += 1
-        if parsed and self.on_parsed is not None:
-            try:
-                self.on_parsed(*key)
-            except Exception as exc:
-                logger.warning("Project attachment follow-up failed (%s)", type(exc).__name__)
+        while (claimed := self.claim(row.id, attempt=attempt)) is not None:
+            if claimed > MAX_ATTEMPTS:  # the last parser died before writing its result
+                self.finish(
+                    row.id, attempt=claimed, fields={"status": "failed", "error": "exhausted"}
+                )
+                break
+            result = self._attempt(row, claimed, item, context)
+            if result is not None or not retry:
+                parsed += int(bool(result))
+                break
+            attempt = claimed
+        else:
+            busy += 1
         return parsed, busy
 
     def _attempt(
-        self, key: tuple[str, str, str], position: int, attempt: int, item: dict, context: str
+        self, row: Message, attempt: int, item: dict[str, Any], context: str
     ) -> bool | None:
         """Return None when this attempt wrote a retryable failure."""
         try:
@@ -284,45 +293,30 @@ class AttachmentParser:
             logger.warning(
                 "Project attachment parse attempt %s failed (%s)", attempt, type(exc).__name__
             )
-            saved = self.finish(
-                *key, position, attempt=attempt, fields={"status": status, "error": error}
-            )
+            saved = self.finish(row.id, attempt=attempt, fields={"status": status, "error": error})
             return None if saved and status == "pending" else False
         fields = {"status": "done", "text": text, "locations": locations, "error": None}
-        return self.finish(*key, position, attempt=attempt, fields=fields)
+        return self.finish(row.id, attempt=attempt, fields=fields, text=text, locations=locations)
 
     # ---------- conditional write-back ----------
-    def claim(
-        self,
-        project_id: str,
-        conversation_key: str,
-        message_id: str,
-        position: int,
-        *,
-        attempt: int,
-    ) -> int | None:
-        """Take the next attempt of a pending element; None while another attempt is in
-        flight (claimed less than claim_seconds ago and not failed) or the element moved on."""
+    def claim(self, row_id: str, *, attempt: int) -> int | None:
+        """Take the next attempt of a pending attachment row; None while another attempt is in
+        flight (claimed less than claim_seconds ago and not failed) or the row moved on."""
         now = self.clock()
         stale = now - timedelta(seconds=self.claim_seconds)
         with self.store.transaction() as cursor:
             cursor.execute(
-                """UPDATE messages SET attachments = jsonb_set(attachments, ARRAY[%(pos)s::text],
-                          (attachments->%(pos)s) || jsonb_build_object(
-                              'attempt', %(next)s, 'error', NULL, 'update_time', %(now)s::text))
-                   WHERE project_id = %(p)s AND conversation_key = %(c)s AND message_id = %(m)s
-                     AND attachments->%(pos)s->>'status' = 'pending'
-                     AND COALESCE((attachments->%(pos)s->>'attempt')::int, 0) = %(attempt)s
-                     AND (attachments->%(pos)s->>'error' IS NOT NULL
-                          OR attachments->%(pos)s->>'update_time' IS NULL
-                          OR (attachments->%(pos)s->>'update_time')::timestamptz <= %(stale)s)""",
+                """UPDATE messages SET attachment = attachment || jsonb_build_object(
+                              'attempt', %(next)s, 'error', NULL, 'update_time', %(now)s::text)
+                   WHERE id = %(id)s AND attachment->>'status' = 'pending'
+                     AND COALESCE((attachment->>'attempt')::int, 0) = %(attempt)s
+                     AND (attachment->>'error' IS NOT NULL
+                          OR attachment->>'update_time' IS NULL
+                          OR (attachment->>'update_time')::timestamptz <= %(stale)s)""",
                 {
-                    "pos": position,
                     "next": attempt + 1,
                     "now": now.isoformat(),
-                    "p": project_id,
-                    "c": conversation_key,
-                    "m": message_id,
+                    "id": row_id,
                     "attempt": attempt,
                     "stale": stale,
                 },
@@ -331,33 +325,87 @@ class AttachmentParser:
 
     def finish(
         self,
-        project_id: str,
-        conversation_key: str,
-        message_id: str,
-        position: int,
+        row_id: str,
         *,
         attempt: int,
         fields: dict[str, Any],
+        text: str | None = None,
+        locations: Sequence[dict[str, Any]] = (),
     ) -> bool:
-        """Write an attempt's result while the element is still pending at that attempt."""
+        """Write an attempt's result while the row is still pending at that attempt. A parsed
+        text replaces the placeholder row and appends its further chunks in the same
+        transaction, copying the turn vector of the placeholder."""
+        from memos.project_dbs.postgres import insert_message_rows
+
         values = {**fields, "update_time": self.clock().isoformat()}
         with self.store.transaction() as cursor:
             cursor.execute(
-                """UPDATE messages SET attachments = jsonb_set(attachments, ARRAY[%(pos)s::text],
-                          (attachments->%(pos)s) || %(values)s::jsonb)
-                   WHERE project_id = %(p)s AND conversation_key = %(c)s AND message_id = %(m)s
-                     AND attachments->%(pos)s->>'status' = 'pending'
-                     AND (attachments->%(pos)s->>'attempt')::int = %(attempt)s""",
-                {
-                    "pos": position,
-                    "values": json_value(values),
-                    "p": project_id,
-                    "c": conversation_key,
-                    "m": message_id,
-                    "attempt": attempt,
-                },
+                """UPDATE messages SET attachment = attachment || %(values)s::jsonb
+                   WHERE id = %(id)s AND attachment->>'status' = 'pending'
+                     AND (attachment->>'attempt')::int = %(attempt)s
+                   RETURNING """
+                + ROW_COLUMNS,
+                {"id": row_id, "values": json_value(values), "attempt": attempt},
             )
-            return cursor.rowcount == 1
+            row = cursor.fetchone()
+            if row is None:
+                return False
+            if text is not None:
+                self._write_text(cursor, row, text, locations, insert_message_rows)
+            return True
+
+    def _write_text(
+        self,
+        cursor: Any,
+        row: dict[str, Any],
+        text: str,
+        locations: Sequence[dict[str, Any]],
+        insert: Any,
+    ) -> None:
+        """Replace a placeholder row with the rows of its parsed text, further chunks appended."""
+        from .add_chunks import ChunkSettings
+
+        placeholder = as_message(row)
+        rows = attachment_text_rows(
+            placeholder, text, locations, settings=ChunkSettings.from_limits()
+        )
+        if not rows:
+            return
+        first = rows[0]
+        key = (first.project_id, first.conversation_key)
+        lock = json.dumps([self.store.schema_name, "conversation", key[1]])
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock,))
+        cursor.execute(
+            """UPDATE messages SET chunk_kind = %s, prefix = %s, source_path = %s,
+                      source_start = %s, source_end = %s, content = %s, token_count = %s,
+                      attachment = %s, embed_status = %s, embed_attempt = 0,
+                      update_time = clock_timestamp()
+               WHERE id = %s""",
+            (
+                first.chunk_kind,
+                first.prefix,
+                first.source_path,
+                first.source_start,
+                first.source_end,
+                first.content,
+                first.token_count,
+                json_value(first.attachment.model_dump(mode="json")),
+                first.embed_status,
+                first.id,
+            ),
+        )
+        inserted = insert(cursor, rows[1:])
+        if not inserted:
+            return
+        # The parse text is not part of the turn vector: copy the turn's existing vector.
+        cursor.execute(
+            """UPDATE messages m SET turn_embedding = p.turn_embedding,
+                      turn_embed_status = p.turn_embed_status,
+                      turn_embed_attempt = p.turn_embed_attempt
+               FROM messages p
+               WHERE p.id = %s AND m.id = ANY(%s::text[])""",
+            (first.id, [r.id for r in inserted]),
+        )
 
 
 def ensure_attachments(parser: AttachmentParser | None, episode_id: str) -> None:

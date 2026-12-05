@@ -103,10 +103,6 @@ class CloseRules:
         return None
 
 
-# Kept so older imports (acceptance, legacy migration) keep working.
-AcceptanceSettings = CloseRules
-
-
 @dataclass(frozen=True)
 class Boundary:
     """Where the member's work starts in an Episode, and whether it continues the previous one."""
