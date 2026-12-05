@@ -217,7 +217,9 @@ def decide(draft: DecisionDraft, row: dict[str, Any], candidates: dict[str, Deci
     # settlement ("就定这一项") lets them update the current conclusion (表结构例 2).
     settles = own or draft.final
     if same_as is not None:
-        action = OP_RESOLVE if model_action == OP_RESOLVE and dec.conflicts and late else OP_JOIN
+        # Only a settlement closes an open disagreement; plain support for an option joins it.
+        resolves = model_action == OP_RESOLVE and dec.conflicts and late and settles
+        action = OP_RESOLVE if resolves else OP_JOIN
     elif settles and late:
         action = OP_REWRITE
     elif own:

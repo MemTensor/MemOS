@@ -122,6 +122,8 @@ def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
         if item.get("category") in decision.CATEGORIES
         else "共同约定",
         change_reason=item.get("reason_quote"),
+        # An explicit settlement ("就定这一项"): lets another member's statement take effect.
+        final=bool(item.get("final")),
         user_id=item["authors"][0],
         name=item.get("author_name") or item["authors"][0],
         time=_iso_utc(item.get("chat_time")),
