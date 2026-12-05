@@ -52,7 +52,6 @@ class Decision(Entry):
 
 class Topic(BaseModel):
     id: str = Field(min_length=1)
-    domain: str
     topic_name: str
     topic_summary: str
     topic_description: str

@@ -1,0 +1,256 @@
+"""Stage 3 durably assigns Episodes before S4 merges their Entries.
+
+`attach_plan` writes in the caller's transaction: S3's stage transaction for an Episode's own
+plan (the queue's lease fences it), or a transaction of its own for a quiet Space's Formation
+(`attach_formation`)."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+from memos.project_dbs.item import TopicChangeSet
+from memos.project_dbs.postgres_writer import write_change_set
+
+from .add_commit import (
+    EpisodeFenceError,
+    _advance_formation,
+    _assert_witnesses,
+    _check_scope,
+    _fence,
+    _staged_episodes,
+    _write_staged_updates,
+)
+from .add_extraction import jsonable
+from .add_layout import current_schema, load_topics, mark_topics, topic_create
+from .add_merge import VersionConflictError
+from .add_store import PostgresAddStore, json_value, load_episode, read_space
+
+
+def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
+    """Keep only Episodes that still belong to the original Topic after deletion."""
+    assignments = plan["assignments"]
+    episode_ids = [ep["id"] for group in assignments for ep in group["episodes"]]
+    cur.execute(
+        """SELECT e.id, e.topic_id FROM episodes e
+           JOIN add_jobs j ON j.episode_id=e.id JOIN topics t ON t.id=e.topic_id
+           JOIN spaces s ON s.id=e.space_id
+           WHERE e.space_id=%s AND t.space_id=e.space_id AND e.id=ANY(%s)
+             AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)""",
+        (plan["space_id"], episode_ids),
+    )
+    bound = {row["id"]: row["topic_id"] for row in cur.fetchall()}
+    surviving = []
+    for assignment in assignments:
+        target = assignment["topic"]["id"]
+        episodes = [ep for ep in assignment["episodes"] if bound.get(ep["id"]) == target]
+        if episodes:
+            surviving.append({**assignment, "episodes": episodes})
+    return surviving
+
+
+def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
+    """Retire invalid work under the caller's Space lock, preserving other jobs and receipts."""
+    cur.execute(
+        """SELECT episode_id, organize_result->'formation_plan' AS plan FROM add_jobs
+           WHERE space_id=%s AND organize_result ? 'formation_plan'
+           ORDER BY episode_id FOR UPDATE""",
+        (space_id,),
+    )
+    pending = []
+    for row in cur.fetchall():
+        plan = row["plan"]
+        kept = _retain_bound_assignments(cur, plan)
+        if kept != plan["assignments"]:
+            targets = {a["topic"]["id"] for a in kept}
+            episodes = {ep["id"] for a in kept for ep in a["episodes"]}
+            plan["assignments"] = kept
+            plan["staged_updates"] = [
+                u
+                for u in plan["staged_updates"]
+                if not u.get("topic_id") or u["episode_id"] in episodes
+            ]
+            batch = plan["attachment"]
+            batch["created_topic_ids"] = [
+                tid for tid in batch["created_topic_ids"] if tid in targets
+            ]
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=(organize_result - 'formation_plan') || %s::jsonb
+                   WHERE episode_id=%s AND space_id=%s
+                     AND organize_result->'formation_plan'->'attachment'->>'key'=%s""",
+                (
+                    json_value({"formation_plan": plan} if kept else {}),
+                    row["episode_id"],
+                    space_id,
+                    batch["key"],
+                ),
+            )
+        if kept:
+            pending.append(plan)
+    return pending
+
+
+def pending_formation_plans(store: PostgresAddStore, space_id: str | None = None) -> list[dict]:
+    """Discover detached work, including invalidated targets deleted by other storage clients."""
+    if space_id is None:
+        with store.transaction(readonly=True) as cur:
+            cur.execute("""SELECT DISTINCT space_id FROM add_jobs
+                           WHERE organize_result ? 'formation_plan' ORDER BY space_id""")
+            spaces = [row["space_id"] for row in cur.fetchall()]
+        return [plan for space in spaces for plan in pending_formation_plans(store, space)]
+    with store.transaction() as cur:
+        cur.execute(
+            """SELECT id FROM spaces WHERE id=%s AND EXISTS(
+                   SELECT 1 FROM add_jobs WHERE space_id=%s AND organize_result ? 'formation_plan')
+               FOR UPDATE""",
+            (space_id, space_id),
+        )
+        return reconcile_formation_plans(cur, space_id) if cur.fetchone() else []
+
+
+def _snapshots(cur: Any, space: str, ids: list[str]) -> dict:
+    rows = load_topics(cur, "t.space_id = %s AND t.id = ANY(%s::text[])", (space, ids))
+    return {row["id"]: jsonable({k: v for k, v in row.items() if k != "embedding"}) for row in rows}
+
+
+def refresh_topic_plan(store: PostgresAddStore, plan: dict) -> dict:
+    """Reload the Entry baseline while keeping every Episode's durable Topic assignment."""
+    out = deepcopy(plan)
+    ids = [assignment["topic"]["id"] for assignment in out["assignments"]]
+    with store.transaction(readonly=True) as cur:
+        fresh = _snapshots(cur, out["space_id"], ids)
+    if fresh.keys() != set(ids):
+        raise EpisodeFenceError("An attached Topic no longer exists in this Space")
+    for assignment in out["assignments"]:
+        assignment["topic"] = fresh[assignment["topic"]["id"]]
+    return out
+
+
+def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str]]:
+    """Validate every assignment and allocate any new Topic ids in the same transaction."""
+    space = plan["space_id"]
+    ids, creates, seen = {}, [], set()
+    for assignment in plan["assignments"]:
+        topic = assignment["topic"]
+        batch = assignment["episodes"]
+        eids = [ep["id"] for ep in batch]
+        if any(eid in seen or eid not in episodes for eid in eids) or len(set(eids)) != len(eids):
+            raise EpisodeFenceError("Episode is outside the assignment or is assigned twice")
+        seen.update(eids)
+        _check_scope({"topic": topic, "episode_ids": eids}, space)
+        for ep in batch:
+            if ep["drafts"] != episodes[ep["id"]]["drafts"] or episodes[ep["id"]]["topic_id"]:
+                raise VersionConflictError("Episode drafts or Topic assignment changed")
+        if topic.get("version") is None:
+            starts = [episodes[eid]["first_chat_time"] for eid in eids]
+            ends = [episodes[eid]["last_chat_time"] for eid in eids]
+            creates.append(
+                (
+                    topic["id"],
+                    topic_create(
+                        {
+                            "topic_name": topic["topic_name"],
+                            "create_time": min(starts),
+                            "update_time": max(ends),
+                        }
+                    ),
+                )
+            )
+        else:
+            ids[topic["id"]] = topic["id"]
+
+    # Only the target's presence is checked, not topics.version: other Episodes' S4 commits
+    # (entries, sources, a rewritten summary) do not invalidate an assignment.
+    fresh = _snapshots(cur, space, list(ids))
+    for assignment in plan["assignments"]:
+        basis = assignment["topic"]
+        if basis["id"] in ids and basis["id"] not in fresh:
+            raise VersionConflictError("Attachment target no longer in scope")
+    if creates:
+        change = TopicChangeSet(
+            space_id=space,
+            accept_time=min(ep["accept_time"] for ep in episodes.values()),
+            creates=[value for _, value in creates],
+        )
+        results = write_change_set(cur, change, schema=current_schema(cur))
+        ids.update({key: row.topic_id for (key, _), row in zip(creates, results, strict=True)})
+    return ids, [ids[key] for key, _ in creates]
+
+
+def _bind(cur: Any, plan: dict, ids: dict, created: list[str]) -> None:
+    space = plan["space_id"]
+    for assignment in plan["assignments"]:
+        basis = assignment["topic"]
+        tid = ids[basis["id"]]
+        eids = [ep["id"] for ep in assignment["episodes"]]
+        if tid in created:
+            mark_topics(
+                cur,
+                [tid],
+                {"created_by_episode_id": eids[0], "deliverable": basis.get("deliverable")},
+            )
+        cur.execute("UPDATE episodes SET topic_id = %s WHERE id = ANY(%s)", (tid, eids))
+    snapshots = _snapshots(cur, space, list(ids.values()))
+    for assignment in plan["assignments"]:
+        assignment["topic"] = snapshots[ids[assignment["topic"]["id"]]]
+    for update in plan["staged_updates"]:
+        if update.get("topic_id"):
+            update["topic_id"] = ids[update["topic_id"]]
+
+
+def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
+    """Persist Episode ownership and the replayable Entry plan (with the Topic summaries and
+    descriptions S3 generated) in the caller's transaction (a dictionary cursor).
+
+    With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
+    Without it the plan is a quiet Space's Formation, owned by its first assigned Episode."""
+    if not plan["assignments"]:
+        return plan
+    if plan["episode_id"] != carrier_id:
+        raise EpisodeFenceError("Attachment carrier differs from the organizing Episode")
+    out = deepcopy(plan)
+    space = plan["space_id"]
+    formation = plan["formation"]
+    owner = carrier_id or plan["assignments"][0]["episodes"][0]["id"]
+    scope = read_space(cur, space, lock=True)
+    current = load_episode(cur, owner, lock=True)
+    if current is None or current["space_id"] != space:
+        raise EpisodeFenceError("Attachment owner no longer exists in the Space")
+    _fence(scope, current["accept_time"])
+    now = scope["commit_clock"]
+    if carrier_id:
+        if existing := current["topic_plan"]:
+            return existing
+        key = f"episode:{owner}"
+    else:
+        key = f"formation:{space}:{formation['version']}"
+        existing = current["organize_result"].get("formation_plan")
+        if existing and existing["attachment"]["key"] == key:
+            return existing
+    if formation and scope["formation_version"] != formation["version"]:
+        raise VersionConflictError("Default Topic Formation changed before assignment")
+    episodes = _staged_episodes(cur, out, current if carrier_id else None)
+    for ep in episodes.values():
+        _fence(scope, ep["accept_time"])
+        _assert_witnesses(cur, ep)
+    ids, created = _attach_topics(cur, out, episodes)
+    _bind(cur, out, ids, created)
+    out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
+    if formation:
+        _write_staged_updates(
+            cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id
+        )
+        _advance_formation(cur, space, now)
+    field = "topic_plan" if carrier_id else "formation_plan"
+    cur.execute(
+        """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
+           WHERE episode_id = %s""",
+        (json_value({field: out}), owner),
+    )
+    return out
+
+
+def attach_formation(store: PostgresAddStore, plan: dict) -> dict:
+    """attach_plan for a quiet Space's Formation, in a transaction of its own."""
+    with store.transaction() as cur:
+        return attach_plan(cur, plan)
