@@ -11,7 +11,6 @@ from memos.project_dbs.item import (
     ConflictCard,
     Decision,
     DecisionCard,
-    Domain,
     EntrySource,
     EntryStatus,
     Experience,
@@ -42,7 +41,7 @@ def _anchor(key, observation, **extra):
 
 @pytest.fixture
 def topic(pg_db):
-    space, _ = pg_db.create_space("lanes", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("lanes", "s")
     decision = Decision(
         content="采用方案A",
         chat_time=at(10),
@@ -58,7 +57,6 @@ def topic(pg_db):
             accept_time=datetime.now(timezone.utc),
             creates=[
                 TopicCreate(
-                    domain="开发",
                     topic_name="导出",
                     topic_summary="摘要",
                     topic_description="描述",
@@ -69,7 +67,7 @@ def topic(pg_db):
                         experience,
                         Timeline(content="完成评审", chat_time=at(30), user_ids=[]),
                     ],
-                    sources=[Source(conversation_id="c1", user_id=["alice"])],
+                    sources=[Source(conversation_id="c1", user_ids=["alice"])],
                     anchors=[_anchor("path:a.py", "o1")],
                 )  # fmt: skip
             ],
@@ -133,7 +131,7 @@ def test_the_header_merges_without_the_version_fence(pg_db, topic):
         space,
         _update(
             topic_id,
-            add_sources=[Source(conversation_id="c2", user_id=["bob"])],
+            add_sources=[Source(conversation_id="c2", user_ids=["bob"])],
             anchors=[_anchor("path:a.py", "o2", strength="strong"), _anchor("path:b.py", "o3")],
             last_chat_time=at(5),  # older than the stored one: never moves it back
             upsert_entries=[Timeline(content="新进展", chat_time=at(70), user_ids=[])],
@@ -199,7 +197,7 @@ def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
             "history": [
                 *stored.history,
                 DecisionCard(content="采用方案A", chat_time=at(10), user_ids=["alice"],
-                             change_source=EntrySource(message_id="m9", quote="改成 B")),
+                             change_sources=[EntrySource(message_id="m9", quote="改成 B")]),
             ],
         }
     )  # fmt: skip

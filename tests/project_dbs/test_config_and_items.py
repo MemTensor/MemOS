@@ -92,7 +92,6 @@ def test_topic_assembles_entries():
     topic = Topic(
         id="topic_1",
         space_id="space_1",
-        domain="开发",
         topic_name="存储选型",
         topic_summary="s",
         topic_description="d",
@@ -121,7 +120,6 @@ def test_change_set_parses_creates_updates_and_entry_union():
             "accept_time": NOW,
             "creates": [
                 {
-                    "domain": "开发",
                     "topic_name": "n",
                     "topic_summary": "s",
                     "topic_description": "d",
@@ -149,7 +147,7 @@ def test_change_set_parses_creates_updates_and_entry_union():
     )
     assert [e.entry_type for e in change_set.creates[0].entries] == ["timeline", "experience"]
     update = change_set.updates[0]
-    assert (update.domain, update.topic_description, update.upsert_entries) == (None, None, [])
+    assert (update.topic_description, update.upsert_entries) == (None, [])
     assert update.last_chat_time is None
 
 
@@ -245,7 +243,7 @@ def test_json_parts_keep_unknown_keys_and_strict_models_reject_them():
 
 
 def test_topic_create_requires_chat_times():
-    base = {"domain": "d", "topic_name": "n", "topic_summary": "s", "topic_description": "d"}
+    base = {"topic_name": "n", "topic_summary": "s", "topic_description": "d"}
     with pytest.raises(ValidationError):
         TopicCreate(**base)
     with pytest.raises(ValidationError):  # modification times are written by storage
@@ -274,14 +272,13 @@ def test_source_and_space_shapes():
     assert Source().model_dump() == {"conversation_id": None, "user_ids": [], "agent_id": None}
     with pytest.raises(ValidationError):
         Source(user_ids="u1")
-    assert Source(user_id="u1").user_ids == ["u1"]
     space = Space(id="s", project_id="p", space_name="n", create_time=NOW, update_time=NOW)
     assert space.clear_time is None
 
 
 def test_conflict_card_carries_id_and_source():
     card = ConflictCard(
-        id="c1", content="C", chat_time=NOW, user_ids=["b"], source=EntrySource(message_id="m")
+        id="c1", content="C", chat_time=NOW, user_ids=["b"], sources=[EntrySource(message_id="m")]
     )
     assert card.model_dump()["sources"][0]["message_id"] == "m"
 
