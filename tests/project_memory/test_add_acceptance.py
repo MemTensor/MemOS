@@ -173,6 +173,32 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
         assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 3]
 
 
+def test_a_request_without_a_conversation_id_closes_once_at_its_last_message(add_store, project_db):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store, db=project_db)
+    messages = []
+    for index in range(3):
+        messages.append({"role": "user", "message_id": f"u{index}", "content": f"Turn {index}"})
+        messages.append(
+            {"role": "assistant", "message_id": f"a{index}", "content": f"Reply {index}"}
+        )
+    receipt = accept.accept(
+        SimpleNamespace(
+            project_id="project-a",
+            task_id="task-a",
+            user_id="member-a",
+            space_ids=["space-a"],
+            session_id=None,
+            messages=messages,
+        )
+    )
+    (episode_id,) = receipt.closed_episode_ids
+    episode = add_store.load_episode(episode_id)
+    assert (episode["message_seq_start"], episode["message_seq_end"]) == (1, 6)
+    assert episode["close_reason"] == "no_conversation"
+    assert [job["episode_id"] for job in _jobs(add_store)] == [episode_id]
+
+
 def test_redelivery_with_changed_content_is_a_new_message_and_no_conversation_closes(
     add_store, project_db
 ):

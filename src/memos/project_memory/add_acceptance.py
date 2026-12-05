@@ -331,14 +331,14 @@ class AddAcceptance:
             count += 1
             size += turn.chars
             self._turn_event(cursor, ctx, episode["id"], turn)
-            reason = self.settings.after_turn(
-                turns=count,
-                characters=size,
-                has_conversation=bool(ctx.conversation_id),
-            )
+            reason = self.settings.after_turn(turns=count, characters=size)
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
+        if episode is not None and turns and not ctx.conversation_id:
+            # No conversation id: the request's last message closes the Episode, not every
+            # Turn of the batch (评审版: 处理到最后一条消息才关闭).
+            closed.append(self._close(cursor, episode["id"], "no_conversation", ctx.now))
         return closed
 
     @staticmethod
