@@ -80,6 +80,13 @@ def drain(db, steps, *, lease_seconds: int = 600, limit: int = 200) -> int:
     workers = sorted((Worker(db, step, 1, lease) for step in steps), key=lambda w: w.step.stage)
     runs = 0
     while runs < limit:
+        # The helper plays the clock forward: a retry that waits for next_retry_time is due
+        # on the next loop, as it would be once the delay passed.
+        with db._tx() as cur:
+            cur.execute(
+                f"UPDATE {db.schema}.add_jobs SET next_retry_time = NULL "
+                "WHERE next_retry_time IS NOT NULL"
+            )
         for worker in workers:
             job = db.claim_job(worker.step.stage, lease)
             if job is not None:
