@@ -499,6 +499,8 @@ class APISearchRequest(BaseRequest, ProjectSearchFields):
             '"and" / "or" conditions and comparison operators such as "gt" for fields '
             'like "id", "created_at", or other indexed metadata. Example: '
             '{"and": [{"id": "uuid-xxx"}, {"created_at": {"gt": "2024-01-01"}}]}'
+            " Project memory supports only created_at and updated_at with ISO dates or timestamps, "
+            "eq/gt/gte/lt/lte, and nested and/or conditions."
         ),
     )
 

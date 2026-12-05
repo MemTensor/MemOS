@@ -121,6 +121,8 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
     if full and kind in ("decision", "timeline"):
         data["sources"] = quote_sources(payload)
     if kind == "decision":
+        if "update_time" in payload:
+            data["update_time"] = payload["update_time"]
         for key in ("history", "conflicts"):
             versions = payload.get(key, [])
             if versions:
