@@ -1,0 +1,269 @@
+"""Real PostgreSQL tests for Stage 3 ownership and independent Entry publication."""
+
+import pytest
+
+from memos.project_memory.add_attachment import (
+    attach_formation,
+    attach_plan,
+    pending_formation_plans,
+)
+from memos.project_memory.add_commit import EpisodeFenceError
+from memos.project_memory.add_extraction import jsonable
+from tests.project_memory import test_add_commit, test_committed_retrieval
+from tests.project_memory.test_add_commit import commit
+
+
+store = test_add_commit.store
+setup = test_committed_retrieval.setup
+
+
+def attach(store, plan, carrier_id):
+    """S3's write: attach_plan for the carrier in a transaction of its own."""
+    with store.transaction() as cursor:
+        return attach_plan(cursor, plan, carrier_id=carrier_id)
+
+
+def make_plan(store, eid, *, standalone=False):
+    draft = test_add_commit.draft_for(eid)
+    test_add_commit.episode(store, eid, draft)
+    with store.transaction() as cursor:
+        cursor.execute(
+            "UPDATE add_jobs SET stage = %s WHERE episode_id = %s",
+            (5 if standalone else 3, eid),
+        )
+    ep = store.load_episode(eid)
+    return jsonable(
+        {
+            "space_id": "space",
+            "episode_id": None if standalone else eid,
+            "assignments": [
+                {
+                    "topic": {
+                        "id": "placeholder",
+                        "space_id": "space",
+                        "topic_name": "Connection pool",
+                        "version": None,
+                    },
+                    "episodes": [
+                        {
+                            "id": eid,
+                            "space_id": "space",
+                            "drafts": [draft],
+                            "first_chat_time": ep["first_chat_time"],
+                            "last_chat_time": ep["last_chat_time"],
+                        }
+                    ],
+                }
+            ],
+            "staging": None,
+            "staged_updates": [
+                {
+                    "episode_id": eid,
+                    "expected_updated_at": ep["updated_at"],
+                    "status": "moved",
+                    "topic_id": "placeholder",
+                    "attempts": 1,
+                }
+            ]
+            if standalone
+            else [],
+            "formation": {"version": 0} if standalone else None,
+            "warnings": [],
+        }
+    )
+
+
+def test_stage3_persists_real_ownership_once_before_entries(store):
+    plan = make_plan(store, "one")
+    with pytest.raises(EpisodeFenceError):
+        attach(store, plan, "other")  # only the organizing Episode carries its plan
+    assert not store.read_topics("space")
+    attached = attach(store, plan, "one")
+    assert attach(store, plan, "one") == attached
+    (topic,) = store.read_topics("space")
+    assert topic["id"] == attached["assignments"][0]["topic"]["id"] != "placeholder"
+    assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
+    assert topic["timeline"] == []
+    current = store.load_episode("one")
+    assert current["topic_id"] == topic["id"] and current["topic_plan"] == attached
+    assert current["outcome"] == "pending"
+
+
+def test_quiet_formation_attachment_survives_worker_loss(store):
+    plan = make_plan(store, "staged", standalone=True)
+    attached = attach_formation(store, plan)
+    assert pending_formation_plans(store, "space") == [attached]
+    assert attach_formation(store, plan) == attached
+    assert store.read_staged("space") == []
+    assert store.read_space("space")["formation_version"] == 1
+    assert (
+        store.load_episode("staged")["topic_id"] == attached["attachment"]["created_topic_ids"][0]
+    )
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_entry_commit_writes_the_stage3_overview_and_replays_once(store, standalone):
+    """S4 commits the summary and description S3 put in the plan with the entries, over a
+    header another Episode rewrote in the meantime, and a replay changes nothing."""
+    from memos.project_memory.add_commit import commit_formation
+    from memos.project_memory.add_merge import prepare_merge
+
+    plan = make_plan(store, "one", standalone=standalone)
+    plan["assignments"][0]["metadata"] = {
+        "topic_summary": "连接池大小",
+        "topic_description": "连接池调为 16。",
+    }
+    attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
+    assert attached["assignments"][0]["metadata"] == plan["assignments"][0]["metadata"]
+    edit = prepare_merge(None, attached)
+    old = attached["assignments"][0]["topic"]
+    # Another Episode's S4 rewrote the header after this merge read its baseline.
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE topics SET topic_summary = 'earlier', topic_description = 'earlier',
+               embedding = '[1,0,0]'::vector, version = version + 1 WHERE id = %s""",
+            (old["id"],),
+        )
+        if not standalone:
+            cur.execute("UPDATE add_jobs SET stage = 4 WHERE episode_id = 'one'")
+    edit["topics"][0]["embedding"] = [0, 1, 0]
+
+    def finish():
+        if standalone:
+            return commit_formation(store, edit)
+        return commit(store, "one", edit)
+
+    receipt = finish()
+    assert finish() == receipt
+    assert receipt["created_topic_ids"] == [old["id"]]
+    (topic,) = store.read_topics("space")
+    assert (topic["topic_summary"], topic["topic_description"], topic["embedding"]) == (
+        "连接池大小",
+        "连接池调为 16。",
+        "[0,1,0]",
+    )
+    assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
+    assert pending_formation_plans(store) == []
+    assert store.load_episode("one")["topic_plan"] is None
+
+
+def test_entry_commit_is_not_fenced_by_the_topic_version(store):
+    """Entry lanes: a Topic version bump (a header rewrite) between the merge and the commit is
+    no conflict, and the entry commit itself leaves topics.version alone."""
+    from memos.project_memory.add_merge import prepare_merge
+
+    plan = make_plan(store, "one")
+    attached = attach(store, plan, "one")
+    with store.transaction() as cur:
+        cur.execute("UPDATE topics SET version = version + 1")
+        cur.execute("UPDATE add_jobs SET stage = 4")
+        cur.execute("SELECT id, version FROM topics")
+        before = {row["id"]: row["version"] for row in cur.fetchall()}
+    edit = prepare_merge(None, attached)
+    edit["attachment"] = attached["attachment"]
+    assert commit(store, "one", edit)["topic_ids"] == attached["attachment"]["created_topic_ids"]
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id, version FROM topics")
+        assert {row["id"]: row["version"] for row in cur.fetchall()} == before
+
+
+@pytest.mark.parametrize("mode", ["disabled", "unavailable", "new_model"])
+def test_attached_entries_keep_their_vector_provenance(setup, mode):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_index import index_changeset
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_committed_retrieval import _episode
+
+    store, _, _, tenant, space, _ = setup
+    eid, text = "first", "池大小设为 16"
+    _episode(store, space, eid, text)
+    initial = {
+        "id": "pending",
+        "topic_name": "数据库连接配置",
+        "space_id": space,
+        "version": None,
+        "topic_summary": "",
+        "topic_description": "",
+    }
+
+    def plan_for(eid, basis, author):
+        draft = dict(
+            test_add_commit.draft_for(eid),
+            kind="decision",
+            authors=[author],
+        )
+        drafts = [draft]
+        if eid == "first":
+            drafts.append(dict(draft, kind="timeline", draft_id="unchanged"))
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET drafts=%s, organize_result=jsonb_set(
+                       organize_result, '{task_owners,task,user_id}', to_jsonb(%s::text))
+                   WHERE episode_id=%s""",
+                (test_add_commit.json_value(drafts), author, eid),
+            )
+        return jsonable(
+            {
+                "episode_id": eid,
+                "space_id": space,
+                "staged_updates": [],
+                "staging": None,
+                "formation": None,
+                "warnings": [],
+                "assignments": [
+                    {
+                        "topic": basis,
+                        "episodes": [
+                            {
+                                "id": eid,
+                                "space_id": space,
+                                "drafts": drafts,
+                            }
+                        ],
+                    }
+                ],
+            }
+        )
+
+    first = prepare_merge(None, plan_for(eid, initial, "owner"))
+    commit(
+        store, eid, index_changeset(first, lambda xs: [[1, 0, 0]] * len(xs), 3, model_id="legacy")
+    )
+    (old,) = store.read_topics(space)
+    did = old["decisions"][0]["id"]
+    eid = "second"
+    _episode(store, space, eid, text)
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=3 WHERE episode_id=%s", (eid,))
+    attached = attach(store, plan_for(eid, old, "reviewer"), eid)
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id=%s", (eid,))
+    hub = Mock()
+    hub.write.return_value = {
+        "results": [{"n": 1, "decision_id": did, "same_as": "current", "action": "join"}]
+    }
+    edit = prepare_merge(hub, attached)
+    # A reaffirmation updates provenance while the Decision's embedding input stays identical.
+    assert set(edit["topics"][0]["topic"]["decisions"][0]["user_ids"]) == {"owner", "reviewer"}
+    embed = {
+        "disabled": None,
+        "unavailable": Mock(side_effect=ValueError("offline")),
+        "new_model": lambda texts: [[0, 1, 0]] * len(texts),
+    }[mode]
+    commit(store, eid, index_changeset(edit, embed, 3, model_id="next"))
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT id, embedding::text AS vector FROM project_entries WHERE topic_id=%s",
+            (old["id"],),
+        )
+        entries = {row["id"]: row["vector"] for row in cur.fetchall()}
+        cur.execute("SELECT embedding::text AS vector, extra FROM topics WHERE id=%s", (old["id"],))
+        topic = cur.fetchone()
+    # Entries and the Topic header switch model only with their vectors, written together.
+    entry_model = topic["extra"]["embedding_model_id"]
+    overview_model = topic["extra"].get("topic_embedding_model_id", entry_model)
+    expected = ("next", "[0,1,0]") if mode == "new_model" else ("legacy", "[1,0,0]")
+    assert (overview_model, topic["vector"]) == expected
+    assert (entry_model, entries[did]) == expected
+    assert (entry_model, entries[old["timeline"][0]["id"]]) == expected

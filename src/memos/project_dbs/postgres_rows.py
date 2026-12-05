@@ -22,14 +22,13 @@ SCHEMA = "project_memory"  # the default schema; queries take the configured one
 
 
 _TOPIC_COLS = (
-    "t.id, t.space_id, d.domain, t.topic_name, t.topic_summary, t.topic_description, "
+    "t.id, t.space_id, t.topic_name, t.topic_summary, t.topic_description, "
     "t.sources, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time, t.version, "
     "t.anchors"
 )
 _TOPIC_NAMES = (
     "id",
     "space_id",
-    "domain",
     "topic_name",
     "topic_summary",
     "topic_description",

@@ -2,7 +2,8 @@
 
 The organize algorithm keeps working with one in-memory Topic dict per Topic: `decisions`,
 `experiences` and `timeline` lists of entry dicts plus the Add fields `committed_at`,
-`last_commit_key`, `created_by_episode_id` and `embedding_model_id` (kept in `topics.extra`).
+`last_commit_key`, `created_by_episode_id`, `embedding_model_id` and the `deliverable` Formation
+named it after (kept in `topics.extra`).
 This module is the adapter between that representation and the storage layer:
 
 - read: topic and entry rows are assembled into the item models of `memos.project_dbs.item`
@@ -23,13 +24,14 @@ Field mapping (spec item.py): entry `time` <-> `chat_time`; decision evidence is
 `extra.sources`; experience evidence `content` / `segment_id` <-> `quote` / `episode_id`; a
 retired experience (confidence below the floor) is stored ARCHIVED with its confidence clamped
 to the model's range. Keys the models do not declare stay in `extra` (JsonPart keeps them);
-Add's own entry counter (`version` in the dicts) is `extra.item_version`.
+Add's own entry counter (`version` in the dicts) is `extra.item_version`, while `row_version` is
+the row's `version` column as read: an entry-lane commit checks experience and decision rows
+against it.
 """
 
 from __future__ import annotations
 
 import json
-import uuid
 
 from datetime import datetime, timezone
 from typing import Any
@@ -52,16 +54,8 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.postgres_rows import _ENTRY_COLS, TOPIC_ORDER, entries_from_rows
 from memos.project_dbs.postgres_writer import (
-    _card_values,
-    _entry_values,
-    _insert_rows,
-    conversation_ids,
-    entry_status,
-    merge_sources,
-    refresh_topic_ranks,
     tuple_cursor,
 )
-from memos.project_dbs.postgres_writer import anchor_keys as storage_anchor_keys
 
 from .add_entry_fields import experience_retired, experience_status
 from .add_evidence import anchor_keys
@@ -75,26 +69,9 @@ TOPIC_EXTRA_FIELDS = (
     "last_commit_key",
     "created_by_episode_id",
     "embedding_model_id",
+    "deliverable",
 )
 ITEM_VERSION = "item_version"
-
-ADD_TABLES = """
--- add_jobs is created by memos.project_dbs (postgres_init.sql) in the reviewed layout.
--- One row per Episode lifecycle step: opened, turn, closed, published, claimed, stage_done,
--- finished. stage_done carries the stage's run time and provider-reported usage, so Add timing
--- and token cost can be derived per Episode and attributed to the Turns of each Add request.
-CREATE TABLE IF NOT EXISTS add_episode_events (
-  id          bigserial PRIMARY KEY,
-  project_id  text NOT NULL,
-  episode_id  text NOT NULL REFERENCES episodes (id) ON DELETE CASCADE,
-  event       text NOT NULL,
-  at          timestamptz NOT NULL,
-  stage       text,
-  attempt     int,
-  detail      jsonb NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS add_episode_events_episode ON add_episode_events (episode_id, at, id);
-"""
 
 
 # ---------- values ----------
@@ -146,6 +123,7 @@ def _decision_item(entry: Decision) -> dict:
         "sources": sources,
         "user_labels": labels,
         "version": version,
+        "row_version": entry.version,
         "history": [
             {
                 "id": card.id,
@@ -191,6 +169,7 @@ def _experience_item(entry: Experience) -> dict:
         "user_ids": list(entry.user_ids),
         "sources": [_experience_evidence(s) for s in extra.get("sources") or []],
         "version": version,
+        "row_version": entry.version,
     }
     if entry.status == EntryStatus.ARCHIVED:
         item["archived"] = True
@@ -204,6 +183,7 @@ def _timeline_item(entry: Timeline) -> dict:
         "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
+        "row_version": entry.version,
     }
 
 
@@ -216,19 +196,18 @@ def entry_item(entry: Any) -> dict:
     return _timeline_item(entry)
 
 
-_TOPIC_SELECT = """SELECT t.id, t.space_id, t.domain_id, d.domain, t.topic_name, t.topic_summary,
+_TOPIC_SELECT = """SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
        t.topic_description, t.sources, t.anchors, t.extra, t.embedding::text AS embedding,
        t.version, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time,
        t.commit_time
   FROM topics t
-  JOIN spaces s ON s.id = t.space_id
-  JOIN domains d ON d.space_id = t.space_id AND d.id = t.domain_id"""
+  JOIN spaces s ON s.id = t.space_id"""
 
 
 def load_topics(
     cursor: Any, where: str, params: tuple, *, entry_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Topics matching `where` (over `topics t`, `spaces s`, `domains d`) as Add dicts.
+    """Topics matching `where` (over `topics t`, `spaces s`) as Add dicts.
 
     Entries are the ACTIVE rows plus retired (ARCHIVED) experiences in chat-time order;
     decisions carry their history and conflicts. Retrieval can restrict entries to matched IDs.
@@ -338,12 +317,12 @@ _DECISION_KEYS = {
     "content",
     "time",
     "user_ids",
-    "source",
     "sources",
     "user_labels",
     "history",
     "conflicts",
     "version",
+    "row_version",
     "topic_id",
     "space_id",
     "rev",
@@ -379,11 +358,12 @@ _EXPERIENCE_KEYS = {
     "sources",
     "archived",
     "version",
+    "row_version",
     "content",
     "topic_id",
     "space_id",
 }
-_SIGNALS = {"test", "build", "review", "user", "none"}
+_SIGNALS = {"test", "build", "review", "user", "agent_note", "none"}
 _ACTIONS = {"add", "confirm", "update", "refute"}
 _CARD_TEXT = ("task_intent", "problem", "principle")
 _EVIDENCE_MAPPED = {"content", "segment_id", *_SOURCE_KEYS, "chat_time", "signal", "action"}
@@ -430,7 +410,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
     )
 
 
-_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "topic_id", "space_id"}
+_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "row_version", "topic_id", "space_id"}
 
 
 def _timeline_model(item: dict, fallback: datetime) -> Timeline:
@@ -470,6 +450,7 @@ def entry_model(
         model = _timeline_model(item, fallback)
     if not new:
         model.id = item.get("id")
+        model.version = int(item.get("row_version") or 1)
     model.embedding = _vector(vectors, item.get("id") or "")
     return model
 
@@ -529,7 +510,6 @@ def topic_create(
     """A new Topic from the proposed snapshot; every entry is new and gets a storage id."""
     fallback = _fallback_time(topic)
     return TopicCreate(
-        domain=topic["domain"],
         topic_name=topic["topic_name"],
         topic_summary=topic.get("topic_summary") or "",
         topic_description=topic.get("topic_description") or "",
@@ -552,11 +532,14 @@ def topic_update(
     *,
     vectors: dict[str, Any] | None = None,
     embedding: list[float] | str | None = None,
+    keep_new_ids: bool = False,
 ) -> TopicUpdate:
     """The change from the committed `base` snapshot to `proposed`, guarded by its version:
     entries whose id storage does not hold are new, entries that differ are replaced by id,
     ACTIVE entries no longer proposed are deleted; sources are appended (storage merges them);
-    header fields are sent only when they differ."""
+    header fields are sent only when they differ. Replaced entries carry the row version they
+    were read at; `keep_new_ids` keeps the ids Add gave new entries (entry lanes insert them
+    under those stable ids instead of generating new ones)."""
     fallback = _fallback_time(proposed)
     base_fallback = _fallback_time(base)
     upserts, keep = [], set()
@@ -565,7 +548,10 @@ def topic_update(
         for item in proposed.get(field) or []:
             current = stored.get(item.get("id"))
             if current is None:
-                upserts.append(entry_model(kind, item, fallback, vectors, new=True))
+                model = entry_model(kind, item, fallback, vectors, new=True)
+                if keep_new_ids:
+                    model.id = item.get("id") or None
+                upserts.append(model)
                 continue
             keep.add(item["id"])
             model = entry_model(kind, item, fallback, vectors)
@@ -591,7 +577,6 @@ def topic_update(
     return TopicUpdate(
         topic_id=base["id"],
         expected_version=int(base["version"]),
-        domain=changed("domain"),
         topic_summary=changed("topic_summary"),
         topic_description=changed("topic_description"),
         upsert_entries=upserts,
@@ -615,68 +600,3 @@ def mark_topics(cursor: Any, topic_ids: list[str], marks: dict[str, Any]) -> Non
            WHERE id = ANY(%s::text[])""",
         (Json({key: value for key, value in marks.items() if value is not None}), topic_ids),
     )
-
-
-def import_topics(cursor: Any, topics: list[dict]) -> None:
-    """Insert Topics with the ids they already have (legacy import), in the caller's transaction.
-
-    Organize writes go through `write_change_set`, which generates ids; an import keeps the
-    source ids that Tasks and clients already hold, so it converts the dicts with the same
-    models and row serialization as the writer and inserts them under their ids. Legacy dicts
-    carry their chat times as `create_time` / `update_time`; they fill the conversation times
-    and, as before the split, the stored create_time / update_time."""
-    if not topics:
-        return
-    with tuple_cursor(cursor) as cur:
-        schema = current_schema(cur)
-        for topic in topics:
-            sources = merge_sources([], topic_sources(topic))
-            anchors = [anchor.model_dump(mode="json") for anchor in topic_anchors(topic)]
-            fallback = _fallback_time(topic, "create_time", "update_time")
-            first = aware_time(topic.get("create_time"), fallback)
-            last = aware_time(topic.get("update_time"), fallback)
-            cur.execute(
-                """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                       topic_description, sources, conversation_ids, anchors, anchor_keys,
-                       first_chat_time, last_chat_time, create_time, update_time)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::jsonb, %s::text[],
-                           %s, %s, %s, %s)""",
-                (
-                    topic["id"],
-                    topic["space_id"],
-                    topic["domain_id"],
-                    topic["topic_name"],
-                    topic.get("topic_summary") or "",
-                    topic.get("topic_description") or "",
-                    json.dumps(sources),
-                    conversation_ids(sources),
-                    json.dumps(anchors),
-                    storage_anchor_keys(anchors),
-                    first,
-                    last,
-                    first,
-                    last,
-                ),
-            )
-            rows: list[tuple] = []
-            children: list[tuple] = []
-            for kind, field in ENTRY_FIELDS:
-                for item in topic.get(field) or []:
-                    model = entry_model(kind, item, fallback, new=True)
-                    entry_type, content, chat_time, users, extra, vector = _entry_values(model)
-                    rows.append(
-                        (item["id"], topic["id"], topic["space_id"], entry_type,
-                         entry_status(model), None, content, chat_time, users, extra, vector,
-                         fallback, fallback)
-                    )  # fmt: skip
-                    if kind != "decision":
-                        continue
-                    cards = [(EntryStatus.ARCHIVED, card) for card in model.history]
-                    cards += [(EntryStatus.CONFLICT, card) for card in model.conflicts]
-                    for status, card in cards:
-                        children.append(
-                            (str(uuid.uuid4()), topic["id"], topic["space_id"], "decision",
-                             int(status), item["id"], *_card_values(card), fallback, fallback)
-                        )  # fmt: skip
-            _insert_rows(cur, rows + children, schema)
-        refresh_topic_ranks(cur, [topic["id"] for topic in topics], schema)

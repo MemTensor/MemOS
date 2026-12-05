@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from memos.llms.usage import COUNTERS, merge_usage
+from memos.project_dbs.item import AddStage, add_outcome
 
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
     finished = None
     finished_estimated = False
     outcome = episode.get("outcome")
-    queue_ms = run_ms = retry_wait_ms = 0
+    queue_ms = run_ms = retry_wait_ms = metadata_run_ms = 0
     publishes = claims = retries = 0
     published_at = waiting_since = None
     stages: list[dict[str, Any]] = []
@@ -106,6 +107,10 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             if detail.get("next_stage") == "retry_wait" and detail.get("applied"):
                 retries += 1
                 waiting_since = at
+        elif kind == "metadata_done":
+            # Background work can finish on either side of the Entry commit.
+            usage.append(detail.get("usage") or [])
+            metadata_run_ms += int(detail.get("run_ms") or 0)
         elif kind == "finished":
             finished = at
             outcome = detail.get("outcome") or outcome
@@ -129,6 +134,7 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         "processing_ms": processing,
         "queue_ms": queue_ms,
         "run_ms": run_ms,
+        "metadata_run_ms": metadata_run_ms,
         "retry_wait_ms": retry_wait_ms,
         "other_ms": max(0, processing - queue_ms - run_ms - retry_wait_ms)
         if processing is not None
@@ -223,18 +229,17 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
 
     The Task's Episodes are the add_jobs rows listing it; each Turn's Task and size come from
     its `turn` event. Episodes without Turn events split equally among their Tasks."""
-    from .add_store import JOB_STAGE_NAME
-
     cursor.execute(
-        f"""SELECT j.episode_id AS id, j.space_id, {JOB_STAGE_NAME} AS stage, j.outcome, j.task_ids,
+        """SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
                   j.update_time AS updated_at, e.create_time AS opened_at,
                   j.organize_result->'close'->>'reason' AS close_reason,
                   (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
                   (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
                       AS accepted_at,
-                  j.organize_result ? 'extraction' AS extracted
+                  j.organize_result ? 'extract' AS extracted
            FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-           WHERE j.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
+           JOIN spaces s ON s.id = j.space_id
+           WHERE s.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
              AND j.organize_result->'task_owners'->%s->>'user_id' = %s
            ORDER BY e.create_time, j.episode_id""",
         (task_id, project_id, task_id, task_id, user_id),
@@ -242,14 +247,27 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
     episodes = cursor.fetchall()
     for episode in episodes:
         stage = episode["stage"]
+        # Not a column any more: derived from the stage, Topic ids and drafts.
+        episode["outcome"] = add_outcome(
+            stage, episode.pop("topic_ids"), episode.pop("drafts")
+        ).value
         episode["state"] = (
-            "open" if stage == "episode_open" else "extracted" if episode["extracted"] else "closed"
+            "open"
+            if stage == AddStage.EPISODE_OPEN
+            else "extracted"
+            if episode["extracted"]
+            else "closed"
         )
     episode_ids = [episode["id"] for episode in episodes]
     cursor.execute(
-        """SELECT episode_id, event, at, stage, attempt, detail FROM add_episode_events
-           WHERE project_id = %s AND episode_id = ANY(%s::text[]) ORDER BY episode_id, at, id""",
-        (project_id, episode_ids),
+        """SELECT j.episode_id, events.value->>'event' AS event,
+                  (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
+                  (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
+           FROM add_jobs j
+           CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
+           WHERE j.episode_id = ANY(%s::text[])
+           ORDER BY j.episode_id, at, events.ordinality""",
+        (episode_ids,),
     )
     events: dict[str, list[dict]] = defaultdict(list)
     sizes: dict[tuple[str, str], int] = {}

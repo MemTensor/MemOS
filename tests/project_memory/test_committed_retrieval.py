@@ -5,7 +5,6 @@ import uuid
 
 import pytest
 
-from memos.project_dbs.item import Domain, DomainUpdate
 from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import prepare_merge
@@ -14,7 +13,7 @@ from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.config import postgres_config
 from memos.project_memory.index import Vector
 from memos.project_memory.store import RetrievalStore, Scope
-from tests.project_memory.helpers import add_store_on, project_db_on
+from tests.project_memory.helpers import add_store_on, insert_message, project_db_on
 
 
 @pytest.fixture
@@ -35,7 +34,7 @@ def setup(monkeypatch):
     )
     view = RelationalProjectView(store)
     project_db = project_db_on(dsn, store.schema_name)
-    space = project_db.create_space(tenant, "Ledger", domains=[Domain(domain="开发")])[0].id
+    space = project_db.create_space(tenant, "Ledger").id
     try:
         yield (
             store,
@@ -54,16 +53,12 @@ def setup(monkeypatch):
         store.pool.closeall()
 
 
-def _episode(store, space, eid, text, domain):
+def _episode(store, space, eid, text):
+    """An Episode at S4 over one member message."""
     with store.transaction() as cursor:
         cursor.execute("SELECT project_id FROM spaces WHERE id = %s", (space,))
         project_id = cursor.fetchone()["project_id"]
-        cursor.execute(
-            """INSERT INTO messages(project_id, conversation_key, message_id, msg_seq, role,
-                          content, chat_time, accept_time, task_id, content_sha256)
-               VALUES (%s,%s,%s,1,'user',%s,now(),now(),'task','fixture')""",
-            (project_id, eid, eid, text),
-        )
+        insert_message(cursor, project_id, eid, eid, 1, "user", text)
         cursor.execute(
             """INSERT INTO episodes(id, space_id, conversation_key, message_seq_start,
                           message_seq_end, first_chat_time, last_chat_time)
@@ -71,19 +66,15 @@ def _episode(store, space, eid, text, domain):
             (eid, space, eid),
         )
         cursor.execute(
-            """INSERT INTO add_jobs(episode_id, project_id, space_id, conversation_key, user_id,
-                          task_ids, domain_ids, stage, attempt, accept_time, organize_result)
-               VALUES (%s,%s,%s,%s,'user','{task}',ARRAY(SELECT id FROM domains WHERE space_id=%s AND domain=%s),4,1,now(),%s)""",
+            """INSERT INTO add_jobs(episode_id, space_id, conversation_key, user_id,
+                          task_ids, stage, accept_time, organize_result)
+               VALUES (%s,%s,%s,'user','{task}',4,now(),%s)""",
             (
                 eid,
-                project_id,
                 space,
                 eid,
-                space,
-                domain,
                 json_value(
                     {
-                        "work": {"token": "t"},
                         "task_ranges": {"task": [1, 1]},
                         "task_owners": {"task": {"user_id": "user"}},
                     }
@@ -126,13 +117,14 @@ def _changeset(space, eid, text, basis):
 
 
 def _commit(store, space, eid, text, basis):
-    _episode(store, space, eid, text, basis["domain"])
+    _episode(store, space, eid, text)
 
     def embed(texts):
         return [[0.1, 0.2, 0.3] for _ in texts]
 
     edit = index_changeset(_changeset(space, eid, text, basis), embed, 3, model_id="fixture")
-    (topic_id,) = commit_changeset(store, eid, 1, edit, work_token="t")["topic_ids"]
+    with store.transaction() as cursor:
+        (topic_id,) = commit_changeset(cursor, eid, edit, key=f"{eid}:1")["topic_ids"]
     return topic_id
 
 
@@ -146,7 +138,6 @@ def test_committed_topic_entries_and_vectors_are_searchable(setup):
     basis = {
         "id": "topic-pool",
         "space_id": space,
-        "domain": "开发",
         "version": None,
         "topic_name": "连接池配置",
         "topic_summary": "",
@@ -175,7 +166,6 @@ def test_clear_rename_delete_follow_the_add_space(setup):
     basis = {
         "id": "topic-a",
         "space_id": space,
-        "domain": "开发",
         "version": None,
         "topic_name": "月报归档",
         "topic_summary": "",
@@ -183,13 +173,10 @@ def test_clear_rename_delete_follow_the_add_space(setup):
     }
     topic_id = _commit(store, space, "a1", "月报归档到 archive 目录", basis)
 
-    (domain,) = project_db.list_domains(space)
-    project_db.update_domains(space, [DomainUpdate(domain_id=domain.id, new_domain="研发")])
     (hit,) = _recall(retrieval, tenant, space, "月报归档到")
     assert hit.data["id"] == topic_id
-    retrieval.validate(Scope(tenant, (space,), ("研发",)))
 
-    _commit(store, space, "a2", "月报保留十二个月", {**basis, "id": "topic-b", "domain": "研发"})
+    _commit(store, space, "a2", "月报保留十二个月", {**basis, "id": "topic-b"})
     assert _recall(retrieval, tenant, space, "月报保留十二个月")
     project_db.clear_space(space)
     assert not _recall(retrieval, tenant, space, "月报保留十二个月")
@@ -210,7 +197,6 @@ def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup
         {
             "id": "placeholder-newer",
             "space_id": space,
-            "domain": "开发",
             "version": None,
             "topic_name": "日报归档",
             "topic_summary": "",
@@ -225,7 +211,6 @@ def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup
         {
             "id": "placeholder-older",
             "space_id": space,
-            "domain": "开发",
             "version": None,
             "topic_name": "周报归档",
             "topic_summary": "",
@@ -245,7 +230,6 @@ def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup
 
     topic = {
         "id": "t",
-        "domain": "开发",
         "topic_name": "n",
         "topic_summary": "",
         "topic_description": "",
