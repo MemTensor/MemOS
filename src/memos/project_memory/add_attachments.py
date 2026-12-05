@@ -242,6 +242,20 @@ class AttachmentParser:
                 return parsed
             time.sleep(_WAIT_STEP)
 
+    def pending_count(self, episode_id: str) -> int:
+        """How many of an Episode's attachments are still pending (not done or failed)."""
+        with self.store.transaction(readonly=True) as cursor:
+            cursor.execute(
+                """SELECT count(*) AS pending
+                   FROM episodes e JOIN spaces s ON s.id = e.space_id
+                     JOIN messages m ON m.project_id = s.project_id
+                      AND m.conversation_key = e.conversation_key
+                      AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+                   WHERE e.id = %s AND m.attachment->>'status' = 'pending'""",
+                (episode_id,),
+            )
+            return int(cursor.fetchone()["pending"])
+
     def _surrounding(self, row: Message) -> str:
         """The message's own text (its /content rows), handed to the vision model."""
         with self.store.transaction(readonly=True) as cursor:
@@ -408,12 +422,17 @@ class AttachmentParser:
         )
 
 
-def ensure_attachments(parser: AttachmentParser | None, episode_id: str) -> None:
+def ensure_attachments(parser: AttachmentParser | None, episode_id: str) -> int:
     """S2: parse what the Episode's messages still wait for before extraction reads them.
-    Best effort: extraction goes on with whatever is parsed."""
+
+    Returns how many stay pending afterwards (0 without a parser): S2 re-delivers the job
+    instead of extracting without them, until every attachment is done or failed."""
     if parser is None:
-        return
+        return 0
     try:
         parser.ensure_episode(episode_id)
+        return parser.pending_count(episode_id)
     except Exception as exc:
+        # Best effort: a parser or store that cannot answer never blocks the stage.
         logger.warning("Project attachments of an Episode stay pending (%s)", type(exc).__name__)
+        return 0
