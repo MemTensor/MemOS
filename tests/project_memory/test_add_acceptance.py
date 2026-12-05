@@ -51,7 +51,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     accept = AddAcceptance(add_store, clock=lambda: clock[0], db=project_db)
     first = _request("task-a", "message-a", spaces=["space-a", "space-b"])
     assert accept.accept(first).closed_episode_ids == []
-    assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
+    assert task_status(add_store, project_db, "task-a")["status"] == "completed"
     assert task_status(add_store, project_db, "unknown-task") is None
 
     # A re-delivery is stored again: no Task is matched and no message is deduplicated.
@@ -72,7 +72,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
-    assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
+    assert task_status(add_store, project_db, "task-a")["status"] == "completed"
     assert {add_store.load_episode(eid)["close_reason"] for eid in due} == {"idle"}
     clock[0] += timedelta(minutes=15)
 

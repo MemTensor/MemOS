@@ -184,7 +184,7 @@ def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]
         item.get("status") if isinstance(item, dict) else None
     )
     statuses = {project_task.get("status"), core_status}
-    if statuses & {"in_progress", "waiting"}:
+    if statuses & {"running", "in_progress", "waiting"}:
         merged = "in_progress"
     elif statuses & {"failed", "cancelled"}:
         merged = "failed"

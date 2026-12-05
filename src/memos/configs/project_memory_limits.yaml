@@ -10,7 +10,7 @@
 # experience 200) proved too small for long engineering work, so the defaults are larger.
 
 # Topic header
-topic_name: 30              # Formation names; set once, never rewritten
+topic_name: 20              # Formation names; set once, never rewritten
 topic_summary: 160          # the work's goal
 description_base: 800       # description room for a new Topic ...
 description_per_entry: 80   # ... plus this per current decision or experience ...

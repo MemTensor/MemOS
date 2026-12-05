@@ -112,6 +112,26 @@ def turn_skeleton(messages: list[dict[str, Any]]) -> str:
     return "\n".join(sections)
 
 
+def episode_content(turns: list[list[dict[str, Any]]]) -> str:
+    """The Episode's full skeleton: every Turn's `[turn N]` and its unclipped skeleton."""
+    return "\n".join(
+        f"[turn {turn[0]['turn_seq']}]\n{turn_skeleton(turn)}" for turn in turns if turn
+    )
+
+
+def last_turn_skeleton(content: str | None, messages: list[dict[str, Any]]) -> str:
+    """The last Turn of an Episode: its `[turn N]` block from `content`, else the skeleton."""
+    text = (content or "").strip()
+    if text:
+        marker = text.rfind("[turn ")
+        if marker >= 0:
+            line_end = text.find("\n", marker)
+            return text[line_end + 1 :].strip() if line_end >= 0 else text[marker:]
+        return text
+    turns = group_turns(messages)[-1:]
+    return turn_skeleton(turns[0]) if turns else ""
+
+
 def embed_mode(value: str | None = None) -> str:
     """`skeleton` (default) or `summary`; anything else is a configuration error."""
     mode = (value if value is not None else os.getenv("PROJECT_MEMORY_TURN_EMBED_MODE", "")).strip()

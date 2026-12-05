@@ -224,13 +224,24 @@ def _usage_summary(rows: list[dict[str, Any]], complete: bool, methods: set[str]
     }
 
 
-def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> dict[str, Any]:
+def task_metrics(
+    cursor: Any, project_id: str | None, task_id: str, user_id: str | None
+) -> dict[str, Any]:
     """Timing and attributed usage of one Add request, read in the caller's transaction.
 
     The Task's Episodes are the add_jobs rows listing it; each Turn's Task and size come from
-    its `turn` event. Episodes without Turn events split equally among their Tasks."""
+    its `turn` event. Episodes without Turn events split equally among their Tasks. A null
+    project_id or user_id skips that filter (the public status endpoint only knows the Task)."""
+    filters = ["j.task_ids @> ARRAY[%s]::text[]"]
+    params: list[Any] = [task_id]
+    if project_id is not None:
+        filters.append("s.project_id = %s")
+        params.append(project_id)
+    if user_id is not None:
+        filters.append("j.organize_result->'task_owners'->%s->>'user_id' = %s")
+        params.extend([task_id, user_id])
     cursor.execute(
-        """SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
+        f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
                   j.update_time AS updated_at, e.create_time AS opened_at,
                   j.organize_result->'close'->>'reason' AS close_reason,
                   (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
@@ -239,10 +250,9 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
                   j.organize_result ? 'extract' AS extracted
            FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
            JOIN spaces s ON s.id = j.space_id
-           WHERE s.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
-             AND j.organize_result->'task_owners'->%s->>'user_id' = %s
+           WHERE {" AND ".join(filters)}
            ORDER BY e.create_time, j.episode_id""",
-        (task_id, project_id, task_id, task_id, user_id),
+        (task_id, *params),
     )
     episodes = cursor.fetchall()
     for episode in episodes:

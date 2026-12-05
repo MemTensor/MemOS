@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 from memos.log import get_logger
 
-from .add_turns import turn_embed_text
+from .add_turns import EMBED_CHARS, embed_mode, turn_skeleton
 
 
 if TYPE_CHECKING:
@@ -28,10 +28,15 @@ if TYPE_CHECKING:
     from memos.project_dbs.item import Message
 
     from .add_store import PostgresAddStore
+    from .judge import ModelHub
 
 
 logger = get_logger(__name__)
 MAX_ATTEMPTS = 3
+_TURN_SUMMARY_PROMPT = (
+    "把下面一轮对话压缩成一段供检索的摘要，保留任务、结论、数字、代码和路径，"
+    '不要加入原文没有的信息。只输出 JSON：{"turn_summary": "..."}。\n{turn}'
+)
 
 
 class SourceVectors:
@@ -41,12 +46,14 @@ class SourceVectors:
         db: BaseProjectDB,
         embedder: Callable[[list[str]], list[list[float]]] | None,
         mode: str | None = None,
+        hub: ModelHub | None = None,
     ) -> None:
         self.store = store
         self.db = db
         self.embedder = embedder
-        # PROJECT_MEMORY_TURN_EMBED_MODE: skeleton (default) or summary, which falls back.
+        # PROJECT_MEMORY_TURN_EMBED_MODE: skeleton (default) or a model-written summary.
         self.mode = mode
+        self.hub = hub
 
     # ---------- fast path ----------
     def write(self, rows: Sequence[Message]) -> None:
@@ -69,10 +76,28 @@ class SourceVectors:
         texts = []
         for project_id, conversation_key, turn_seq in turns:
             messages = self.db.list_turn_messages(project_id, conversation_key, turn_seq)
-            texts.append(turn_embed_text([m.model_dump() for m in messages], self.mode))
+            texts.append(self._turn_text([m.model_dump() for m in messages]))
         results = self._vectors(texts)
         self.db.set_turn_vectors(None, dict(zip(turns, results, strict=True)), MAX_ATTEMPTS)
         return sum(vector is not None for vector in results)
+
+    def _turn_text(self, messages: list[dict]) -> str:
+        """The text a Turn's vector is made from: a model summary in `summary` mode, else the
+        rule skeleton (the default). A failed summary falls back to the skeleton."""
+        skeleton = turn_skeleton(messages)
+        if embed_mode(self.mode) == "summary" and self.hub is not None:
+            try:
+                result = self.hub.write(
+                    "turn.summary", _TURN_SUMMARY_PROMPT, placeholders={"{turn}": skeleton}
+                )
+                text = str(result.get("turn_summary") or result.get("summary") or "").strip()
+                if text:
+                    return text[:EMBED_CHARS]
+            except Exception as exc:
+                logger.warning(
+                    "Project turn summary failed (%s); using the skeleton", type(exc).__name__
+                )
+        return skeleton[:EMBED_CHARS]
 
     # ---------- background ----------
     def backfill(self, limit: int = 100) -> int:
