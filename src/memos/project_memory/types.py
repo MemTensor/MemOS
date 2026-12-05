@@ -660,6 +660,10 @@ class ProjectTaskView(BaseModel):
     """任务在这个项目里留下的记忆视图（memory_views.project）。"""
 
     memory_ids: list[str] = Field(default_factory=list)  # 提交回执里的主题
+    # Messages of this Task still waiting in an open Episode (0 once every Episode closed).
+    open_episode_messages: int = 0
+    metrics: dict[str, Any] | None = None  # timing and attributed model usage
+    error: dict[str, Any] | None = None  # the first failed Episode's error, when failed
 
 
 class ProjectMemoryViews(BaseModel):
