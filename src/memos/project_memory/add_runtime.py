@@ -30,13 +30,13 @@ from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
 from .add_attachment import attach_formation, pending_formation_plans, refresh_attached_plan
 from .add_attachments import AttachmentParser
-from .add_chunks import SourceChunks
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
 from .add_merge import VersionConflictError, prepare_merge
 from .add_metadata import MetadataWorker
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
+from .add_vectors import SourceVectors
 
 
 if TYPE_CHECKING:
@@ -99,14 +99,12 @@ class EpisodeAddRuntime:
         self.metadata = MetadataWorker(store, hub, self.embedder, embedding_model_id)
         self.embedding_model_id = embedding_model_id
         self.acceptance = AddAcceptance(store, clock=self.now, db=db)
-        # Source chunks and their vectors: written right after acceptance; the timer embeds
+        # Row vectors and turn vectors: written right after acceptance; the timer retries
         # what is still pending.
-        self.chunks = SourceChunks(store, db, self.embedder)
+        self.vectors = SourceVectors(store, db, self.embedder)
         # Images and files of accepted messages: parsed in the background after acceptance
-        # and, for any still pending, at the start of S2; their text is chunked when parsed.
-        self.attachments = AttachmentParser(
-            store, image=image_parser, file=file_parser, on_parsed=self.chunks.write_attachments
-        )
+        # and, for any still pending, at the start of S2; a parse rewrites its placeholder row.
+        self.attachments = AttachmentParser(store, image=image_parser, file=file_parser)
         self.context = StepContext(
             store,
             hub,
@@ -166,25 +164,24 @@ class EpisodeAddRuntime:
             "success": True,
             "task_id": accepted.task_id,
             "status": "running",
-            "_duplicate": accepted.duplicate,
         }
 
     def _after_commit(self, accepted: AcceptedAdd) -> None:
-        """Work that follows the committed acceptance and never fails the request: the new
-        messages' chunks and vectors (the fast path, before the Add returns), then their
-        pending attachments go to the background parser."""
-        if accepted.new_messages:
+        """Work that follows the committed acceptance and never fails the request: the rows'
+        vectors and the vectors of the turns the request closed (the fast path, before the Add
+        returns), then their pending attachments go to the background parser."""
+        if accepted.rows:
             try:
-                self.chunks.write_request(
-                    accepted.project_id, accepted.conversation_key, accepted.new_messages
-                )
+                self.vectors.write(accepted.rows)
             except Exception as exc:
-                logger.warning("Project source chunks were not written (%s)", type(exc).__name__)
-        pending = [
-            message["message_id"]
-            for message in accepted.new_messages
-            if any(item.get("status") == "pending" for item in message.get("attachments") or [])
-        ]
+                logger.warning("Project row vectors stay pending (%s)", type(exc).__name__)
+        pending = sorted(
+            {
+                row.message_id
+                for row in accepted.rows
+                if row.attachment is not None and row.attachment.status == "pending"
+            }
+        )
         try:
             self.attachments.submit(accepted.project_id, accepted.conversation_key, pending)
         except Exception as exc:
@@ -231,9 +228,9 @@ class EpisodeAddRuntime:
             except Exception as exc:
                 logger.warning("Project Add timer will retry (%s)", type(exc).__name__)
             try:
-                self.chunks.backfill()
+                self.vectors.backfill()
             except Exception as exc:
-                logger.warning("Project chunk vectors will retry (%s)", type(exc).__name__)
+                logger.warning("Project row vectors will retry (%s)", type(exc).__name__)
             self._stopped.wait(self.settings.scan_seconds)
 
     def _start_formation_scan(self) -> None:
