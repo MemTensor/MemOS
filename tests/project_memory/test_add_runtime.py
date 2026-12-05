@@ -138,9 +138,9 @@ def test_accepted_messages_wait_in_add_jobs_for_a_worker(store, project_db):
             messages=[{"role": "user", "content": "We use the new API."}],
         )
     )
-    assert accepted["status"] == "running" and accepted["_duplicate"] is False
+    assert accepted["status"] == "running"
     # The project item of the Add response: no memory_view key (the caller asked for it).
-    assert set(accepted) == {"success", "task_id", "status", "_duplicate"}
+    assert set(accepted) == {"success", "task_id", "status"}
     assert runtime.status(accepted["task_id"], "other") is None
     assert runtime.status(accepted["task_id"], "member")["status"] == "in_progress"
     (job,) = project_db.get_task_jobs(accepted["task_id"])
@@ -416,7 +416,9 @@ def _image_request(user="member"):
 
 def _image_status(store):
     with store.transaction(readonly=True) as cur:
-        cur.execute("SELECT attachments->0->>'status' AS status FROM messages")
+        cur.execute(
+            "SELECT attachment->>'status' AS status FROM messages WHERE attachment IS NOT NULL"
+        )
         return cur.fetchone()["status"]
 
 

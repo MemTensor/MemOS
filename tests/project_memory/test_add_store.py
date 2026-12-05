@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance
+from memos.project_memory.add_acceptance import AddAcceptance, CloseRules
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_store import PostgresAddStore, json_value
 from tests.project_memory.helpers import add_store_on, project_db_on, task_status
@@ -36,11 +36,9 @@ def test_schema_and_rollback(add_store):
         assert {row["tablename"] for row in cursor.fetchall()} == {
             "spaces",
             "topics",
-            "turns",
             "project_entries",
             "add_jobs",
             "messages",
-            "message_chunks",
             "episodes",
         }
 
@@ -91,7 +89,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
                       ('older-topic', 'space-a', 'Database logging', '', '', now(), now())"""
         )
 
-    acceptance = AddAcceptance(add_store, AcceptanceSettings(max_turns=1), db=project_db)
+    acceptance = AddAcceptance(add_store, CloseRules(max_turns=1), db=project_db)
 
     def accept(task_id):
         (eid,) = acceptance.accept(
