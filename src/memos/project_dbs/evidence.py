@@ -1,8 +1,8 @@
-"""Read project evidence written before or after the plural-field contract."""
+"""Read project evidence sources."""
 
 
 def source_records(record: dict, field: str = "sources") -> list[dict]:
-    value = record.get(field, record.get(field[:-1]))
+    value = record.get(field)
     if isinstance(value, dict):
         return [value] if any(value.values()) else []
     if not isinstance(value, list):
@@ -11,7 +11,7 @@ def source_records(record: dict, field: str = "sources") -> list[dict]:
 
 
 def source_user_ids(source: dict) -> list[str]:
-    value = source.get("user_ids", source.get("user_id"))
+    value = source.get("user_ids")
     if isinstance(value, str):
         return [value] if value else []
     if value is None:
