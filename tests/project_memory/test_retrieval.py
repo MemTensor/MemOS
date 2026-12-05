@@ -39,27 +39,34 @@ def test_time_budgets_scale_from_the_environment(monkeypatch):
     assert budget(0.10) == 0.4
 
 
-def test_skeleton_keeps_message_ids_and_omits_tool_output():
-    from memos.project_memory.add_turns import request_turns, turn_skeleton
+def test_skeleton_is_the_turn_vector_input():
+    from memos.project_memory.add_turns import group_turns, turn_skeleton
 
     messages = [
-        {"message_id": "u", "role": "user", "content": "inspect build"},
+        {"message_seq": 1, "turn_seq": 1, "role": "user", "content": "inspect build"},
         {
-            "message_id": "a",
+            "message_seq": 2,
+            "turn_seq": 1,
             "role": "assistant",
             "content": "checking",
-            "tool_calls": [{"function": {"name": "build", "arguments": "verbose args"}}],
+            "tool_calls": [{"id": "c", "function": {"name": "build", "arguments": "verbose args"}}],
         },
-        {"message_id": "t", "role": "tool", "content": "verbose output"},
-        {"message_id": "r", "role": "assistant", "content": "all tests passed"},
+        {
+            "message_seq": 3,
+            "turn_seq": 1,
+            "role": "tool",
+            "content": "verbose output",
+            "tool_call_id": "c",
+        },
+        {"message_seq": 4, "turn_seq": 1, "role": "assistant", "content": "all tests passed"},
     ]
     for message in messages:
         message["task_id"] = "task"
-    (turn,) = request_turns(messages)
-    assert [m["message_id"] for m in turn] == ["u", "a", "t", "r"]
+    (turn,) = group_turns(messages)
+    assert [m["message_seq"] for m in turn] == [1, 2, 3, 4]
     content = turn_skeleton(turn)
-    assert all(s in content for s in ("inspect build", "build", "all tests passed"))
-    assert "verbose" not in content and "checking" not in content
+    assert all(s in content for s in ("inspect build", "build", "checking", "all tests passed"))
+    assert "verbose args" in content and "verbose output" in content
 
 
 def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
