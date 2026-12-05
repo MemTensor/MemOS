@@ -117,4 +117,10 @@ def _space_name(space_name: str) -> str:
 # ═════════════════════════════════ 任务状态读取 ══════════════════════════════
 
 # 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
-_STATUS_PRIORITY = ("in_progress", "failed", "completed")
+_STATUS_PRIORITY = ("running", "failed", "completed")
+
+
+def _task_range(job: Any, task_id: str) -> list[int] | None:
+    """The Task's message_seq range in this Episode (organize_result.task_ranges)."""
+    organize = job.organize_result.model_dump(mode="json") if job.organize_result else {}
+    return (organize.get("task_ranges") or {}).get(task_id)

@@ -659,5 +659,5 @@ class ProjectMemoryViews(BaseModel):
 
 class ProjectTaskStatus(BaseModel):
     task_id: str
-    status: Literal["in_progress", "completed", "failed"]
+    status: Literal["running", "completed", "failed"]
     memory_views: ProjectMemoryViews

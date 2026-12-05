@@ -393,7 +393,7 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         response = status(task_id="pm_task-1", **params)
         assert response.status_code == 200, (params, response.text)
         (task,) = response.json()["data"]
-        assert task["task_id"] == "pm_task-1" and task["status"] == "in_progress"
+        assert task["task_id"] == "pm_task-1" and task["status"] == "completed"
         assert task["memory_views"] == {"project": {"memory_ids": []}}
 
     # An unknown task: 404. No task_id: 422.
@@ -413,7 +413,7 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
     space_id = create(http)["space_id"]
     open_task(http, space_id, task_id="running", stage=2, conversation="a")
     open_task(http, space_id, task_id="running", stage=6, conversation="b")
-    assert status("running")["status"] == "in_progress"  # running wins over failed
+    assert status("running")["status"] == "running"  # running wins over failed
 
     open_task(
         http,

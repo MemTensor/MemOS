@@ -389,12 +389,14 @@ def add_outcome(stage: AddStage | int, topic_ids: list[str] | None, drafts: list
 
 
 def add_status(stage: AddStage | int) -> str:
-    """The status get/status reports for a job, from its stage alone: failed at 6, completed at
-    5, in progress while 0-4 (the stage decides, not the Episode's outcome)."""
+    """The status get/status reports for a job, from its stage alone: failed at 6, running while
+    1-4, completed at 0 or 5 (the stage decides, not the Episode's outcome)."""
     stage = AddStage(stage)
     if stage == AddStage.FAILED:
         return "failed"
-    return "completed" if stage == AddStage.DONE else "in_progress"
+    if AddStage.SEGMENT <= stage <= AddStage.ORGANIZE_ENTRIES:
+        return "running"
+    return "completed"
 
 
 class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episode, created with it
