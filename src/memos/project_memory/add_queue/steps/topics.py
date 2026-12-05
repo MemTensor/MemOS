@@ -5,23 +5,25 @@ conversation); the previous Episode is no basis when S1 found the member switche
 `organize_episode` asks the assignment model and, when enough Episodes are staged or the
 interval passed, runs Formation inline with this Episode as its carrier.
 
-- Assigned (the plan has assignments, this Episode's or Formation's): the Topic ownership,
-  new Topics and the metadata work are written by `attach_plan` in the stage transaction and
-  the job goes to ORGANIZE_ENTRIES (stage 4) with the plan in organize_result.attached_plan.
+- Assigned (the plan has assignments, this Episode's or Formation's): each assigned Topic's
+  summary and description are generated here (`attach_metadata`) and kept in the plan; the
+  Topic ownership and new Topics are written by `attach_plan` in the stage transaction and the
+  job goes to ORGANIZE_ENTRIES (stage 4) with the plan in organize_result.topic_plan. S4
+  commits the summary and description with the entries.
 - Staged: the plan is committed at once (`commit_changeset`: the staging receipt, other
-  staged Episodes' Formation updates) and the job ends DONE with outcome staged.
+  staged Episodes' Formation updates) and the job ends DONE with its drafts (staged).
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from memos.project_dbs.item import AddJob, AddOutcome, AddStage
+from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_index import ranked_topics
-from memos.project_memory.add_merge import prepare_merge
+from memos.project_memory.add_merge import attach_metadata, prepare_merge
 
 from .common import AddResult, AddStep
 
@@ -35,7 +37,7 @@ class TopicStep(AddStep):
     """Decide the topics of the Episode, update them and attach the timeline.
 
     work: recall and organize; the target is ORGANIZE_ENTRIES (stage 4) with the plan, or DONE
-    with outcome staged and the prepared staging change set.
+    with the prepared staging change set.
     write: attach_plan, or commit_changeset for a staged Episode.
     """
 
@@ -45,7 +47,7 @@ class TopicStep(AddStep):
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
-        if episode["attached_plan"]:
+        if episode["topic_plan"]:
             # Attached already (a job left by the previous runtime): go on to the entries.
             return AddResult(target=AddStage.ORGANIZE_ENTRIES)
         space = self.store.read_space(job.space_id)
@@ -70,8 +72,8 @@ class TopicStep(AddStep):
             all_topics=topics,
         )
         if plan["assignments"]:
+            plan = attach_metadata(self.ctx.hub, plan)
             return AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
-        job.outcome = AddOutcome.STAGED
         return AddResult(
             target=AddStage.DONE, data={"changeset": prepare_merge(self.ctx.hub, plan)}
         )
@@ -79,8 +81,6 @@ class TopicStep(AddStep):
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if plan := result.data.get("plan"):
             attach_plan(cur, plan, carrier_id=job.episode_id)
-            self.ctx.wake_metadata()
         elif changeset := result.data.get("changeset"):
             receipt = commit_changeset(cur, job.episode_id, changeset, key=commit_key(job))
-            job.outcome = AddOutcome(receipt["outcome"])
             job.topic_ids = list(receipt["topic_ids"])

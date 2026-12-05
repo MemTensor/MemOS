@@ -117,17 +117,17 @@ def open_task(
     http,
     space_id,
     *,
-    project_id="project-a",
     user_id="member",
     task_id="task",
     stage=0,
-    outcome="pending",
     seq=(1, 1),
     topic_ids=(),
+    drafts=(),
     conversation="chat",
     error=None,
 ):
-    """Seed an Episode and its job for status aggregation cases."""
+    """Seed an Episode and its job for status aggregation cases. The outcome is derived from
+    the stage, the Topic ids and the drafts (item.add_outcome), so the defaults are pending."""
     episode_id = f"episode_{uuid.uuid4().hex}"
     with http.store.transaction() as cursor:
         cursor.execute(
@@ -137,20 +137,19 @@ def open_task(
             (episode_id, space_id, conversation, seq[0], seq[1]),
         )
         cursor.execute(
-            """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key,
-                   user_id, task_ids, stage, outcome, accept_time, topic_ids,
+            """INSERT INTO add_jobs (episode_id, space_id, conversation_key,
+                   user_id, task_ids, stage, accept_time, topic_ids, drafts,
                    organize_result, error)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now(), %s, %s, %s)""",
+               VALUES (%s, %s, %s, %s, %s, %s, now(), %s, %s, %s, %s)""",
             (
                 episode_id,
-                project_id,
                 space_id,
                 conversation,
                 user_id,
                 [task_id],
                 int(stage),
-                outcome,
                 list(topic_ids),
+                json_value(list(drafts)),
                 json_value(
                     {
                         "task_ranges": {task_id: list(seq)},
@@ -331,9 +330,7 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
         return response.json()
 
     space_id = create(http)["space_id"]
-    open_task(
-        http, space_id, task_id="task-1", stage=5, outcome="committed", topic_ids=["topic_shared"]
-    )
+    open_task(http, space_id, task_id="task-1", stage=5, topic_ids=["topic_shared"])
     # Personal memory has nothing for the task (core 404): the project status alone.
     core["task-1", "member"] = HTTPException(404, "not found")
     (task,) = status("task-1")["data"]
@@ -391,7 +388,7 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         return http.client.get("/product/scheduler/status", params=params)
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="pm_task-1", project_id="project-a", user_id="member")
+    open_task(http, space_id, task_id="pm_task-1", user_id="member")
     for params in ({}, {"user_id": ""}):
         response = status(task_id="pm_task-1", **params)
         assert response.status_code == 200, (params, response.text)
@@ -414,21 +411,20 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
         return response.json()["data"][0]
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="running", stage=2, outcome="pending", conversation="a")
-    open_task(http, space_id, task_id="running", stage=5, outcome="failed", conversation="b")
+    open_task(http, space_id, task_id="running", stage=2, conversation="a")
+    open_task(http, space_id, task_id="running", stage=6, conversation="b")
     assert status("running")["status"] == "in_progress"  # running wins over failed
 
     open_task(
         http,
         space_id,
         task_id="failed",
-        stage=5,
-        outcome="failed",
+        stage=6,
         conversation="c",
         topic_ids=["topic_kept"],
         error={"code": "EXTRACT_FAILED", "message": "model unavailable"},
     )
-    open_task(http, space_id, task_id="failed", stage=5, outcome="committed",
+    open_task(http, space_id, task_id="failed", stage=5,
               conversation="d", topic_ids=["topic_kept", "topic_second"])  # fmt: skip
     failed = status("failed")
     assert failed["status"] == "failed"
@@ -436,16 +432,17 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
     assert project["memory_ids"] == ["topic_kept", "topic_second"]
     assert failed["memory_views"] == {"project": {"memory_ids": ["topic_kept", "topic_second"]}}
 
-    open_task(http, space_id, task_id="staged", stage=5, outcome="staged", conversation="e")
+    open_task(http, space_id, task_id="staged", stage=5, conversation="e",
+              drafts=[{"kind": "decision"}])  # fmt: skip
     assert status("staged")["status"] == "completed"
     assert "error" not in status("staged")["memory_views"]["project"]
 
-    # A failure counts in any stage, an open Episode included; an empty error is not returned.
-    open_task(http, space_id, task_id="open-failed", stage=0, outcome="failed",
-              conversation="f", error={})  # fmt: skip
-    open_failed = status("open-failed")
-    assert open_failed["status"] == "failed"
-    assert "error" not in open_failed["memory_views"]["project"]
+    # Failed is a stage of its own (6), whatever stage it failed at; an empty error is not
+    # returned.
+    open_task(http, space_id, task_id="failed-at-open", stage=6, conversation="f", error={})  # fmt: skip
+    failed_at_open = status("failed-at-open")
+    assert failed_at_open["status"] == "failed"
+    assert "error" not in failed_at_open["memory_views"]["project"]
 
 
 def test_project_scope_is_checked_on_add_and_search(http):

@@ -170,7 +170,8 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
             assert time.monotonic() < deadline, "the Workers did not finish the Add"
             time.sleep(0.05)
         task = _add(runtime, "alice", "Open conversation.", run=False)["task_id"]
-        assert runtime.status(task, "alice")["status"] == "completed"  # still open
+        # Still open (stage 0): get/status reads the stage, so the Task is in progress.
+        assert runtime.status(task, "alice")["status"] == "in_progress"
         with store.transaction() as cur:
             cur.execute("UPDATE add_jobs SET close_due_time = now() WHERE stage = 0")
         deadline = time.monotonic() + 10
@@ -317,8 +318,8 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                       "affects_existing_decisions": False}
             )  # fmt: skip
             return {"clusters": [{"episode_ids": [eid], **assignment} for eid in pool]}
-        if scope == "topic.metadata":
-            return {"topic_summary": "Connection pool sizing", "topic_description": ""}
+        if scope == "episode.metadata":
+            return {"summary": "Connection pool", "description": "Connection pool sizing"}
         if scope == "dec.update":
             (target,) = inputs["decisions"]
             return {"results": [{"n": 1, "decision_id": target["id"], "same_as": None,
@@ -345,12 +346,10 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     )  # fmt: skip
     _drain(runtime)
 
-    from memos.project_memory.add_commit import entry_version
-
     (topic_after,) = store.read_topics("test")
     assert topic_after["id"] == topic_before["id"]
-    # Entry lanes: committing the entries leaves the Topic version alone.
-    assert entry_version(topic_after) == entry_version(topic_before)
+    # Entry lanes alone leave the version alone; the repeated overview bumps nothing either.
+    assert topic_after["version"] == topic_before["version"]
     (decision,) = topic_after["decisions"]
     assert decision["id"] == topic_before["decisions"][0]["id"]
     assert (decision["content"], decision["user_ids"]) == (original, ["owner"])
@@ -365,14 +364,9 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert moved["topic_ids"] == [topic_before["id"]]
 
 
-@pytest.mark.parametrize("metadata_first", [True, False], ids=["metadata-first", "entries-first"])
-def test_stage3_metadata_and_stage4_entries_publish_independently(
-    store, project_db, monkeypatch, metadata_first
-):
-    from memos.project_memory.add_metadata import MetadataWorker
-
-    # The overview is generated here, in the order under test, not by a woken thread.
-    monkeypatch.setattr(MetadataWorker, "wake", lambda self: None)
+def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, project_db):
+    """S3 generates the Topic summary and description into organize_result.topic_plan; the
+    Topic shows them only when S4 commits them together with the entries."""
     hub = _staging_hub()
     runtime = _runtime(store, project_db, hub, formation_count=1)
     task = _add(runtime, "alice", "Limit per-worker connections to eight.", run=False)["task_id"]
@@ -381,21 +375,17 @@ def test_stage3_metadata_and_stage4_entries_publish_independently(
     drain(project_db, [s1, s2, s3])
     (topic,) = store.read_topics("test")
     assert (topic["topic_summary"], topic["decisions"]) == ("", [])
-    assert topic["extra"]["metadata_pending"]
-    if metadata_first:
-        assert runtime.metadata.process_one()
-        (topic,) = store.read_topics("test")
-        assert topic["topic_summary"] == "Connection pool" and topic["decisions"] == []
-        assert runtime.status(task, "alice")["status"] == "in_progress"
+    carriers = [
+        ep for eid in store.unfinished_episode_ids("test")
+        if (ep := store.load_episode(eid))["topic_plan"]
+    ]  # fmt: skip
+    (assignment,) = carriers[0]["topic_plan"]["assignments"]
+    assert assignment["metadata"]["topic_summary"] == "Connection pool"
+    assert runtime.status(task, "alice")["status"] == "in_progress"
     drain(project_db, [s4])
     assert runtime.status(task, "alice")["status"] == "completed"
-    if not metadata_first:
-        (topic,) = store.read_topics("test")
-        assert topic["topic_summary"] == "" and len(topic["decisions"]) == 1
-        assert runtime.metadata.process_one()
     (topic,) = store.read_topics("test")
     assert topic["topic_summary"] == "Connection pool" and len(topic["decisions"]) == 1
-    assert not runtime.metadata.process_one()
 
 
 def _image_request(user="member"):
