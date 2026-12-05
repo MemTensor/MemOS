@@ -11,6 +11,7 @@ a vector and EVIDENCE_EMBEDDING_UNAVAILABLE is noted.
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
@@ -21,7 +22,18 @@ from memos.project_memory.add_index import summary_vector
 from memos.project_memory.add_layout import vector_values
 from memos.project_memory.judge import ModelError
 
-from .common import AddResult, AddStep, last_attempt, organize_result, set_organize_result
+from .common import (
+    AddResult,
+    AddStep,
+    RetryLaterError,
+    last_attempt,
+    organize_result,
+    set_organize_result,
+)
+
+
+# An Episode whose attachments are still parsing is re-delivered this long after S2.
+ATTACHMENT_RETRY_SECONDS = timedelta(seconds=30)
 
 
 class ExtractStep(AddStep):
@@ -35,7 +47,15 @@ class ExtractStep(AddStep):
     stage = AddStage.EXTRACT
 
     def work(self, job: AddJob) -> AddResult:
-        ensure_attachments(self.ctx.attachments, job.episode_id)
+        pending = ensure_attachments(self.ctx.attachments, job.episode_id)
+        if pending:
+            # Extraction reads the parsed text: re-deliver in ~30s until the Episode's
+            # attachments are done or failed, without consuming an attempt of this stage.
+            raise RetryLaterError(
+                ATTACHMENT_RETRY_SECONDS,
+                count_attempt=False,
+                reason=f"{pending} attachments still pending",
+            )
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
