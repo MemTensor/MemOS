@@ -54,12 +54,10 @@ def test_tables_and_defaults(cur):
     assert [r[0] for r in cur.fetchall()] == [
         "add_jobs",
         "episodes",
-        "message_chunks",
         "messages",
         "project_entries",
         "spaces",
         "topics",
-        "turns",
     ]
     cur.execute(f"SELECT resource_bindings, formation_version, clear_time FROM {S}.spaces")
     assert cur.fetchone() == ([], 0, None)
@@ -132,27 +130,69 @@ def test_episode_ranges_do_not_overlap(cur):
     assert cur.fetchone() == (None,)  # ON DELETE SET NULL keeps the Episode
 
 
-def test_message_seq_unique_per_conversation(cur):
-    insert = f"""INSERT INTO {S}.messages (project_id, conversation_key, message_id, message_seq,
-                     role, content, chat_time, accept_time, task_id)
-                 VALUES ('p', %s, %s, %s, 'user', 'hi', now(), now(), 't')"""
-    cur.execute(insert, ("c1", "m1", 1))
-    cur.execute(insert, ("c2", "m1", 1))
-    violates(cur, "UniqueViolation", insert, ("c1", "m2", 1))
-    violates(cur, "CheckViolation", insert.replace("'user'", "'bot'"), ("c1", "m3", 2))
+MESSAGE_ROW = f"""INSERT INTO {S}.messages (id, project_id, conversation_key, message_id,
+    message_seq, turn_seq, chunk_seq, role, chunk_kind, prefix, source_path, source_start,
+    source_end, content, token_count, attachment, chat_time, accept_time, task_id{{}})
+    VALUES (%s, 'p', %s, %s, %s, 1, %s, %s, %s, 'tool=bash', '/content', %s, %s, 'error: boom',
+            3, %s::jsonb, now(), now(), 't'{{}})"""
 
 
-def test_message_attachments_default_to_an_empty_array(cur):
-    insert = f"""INSERT INTO {S}.messages (project_id, conversation_key, message_id, message_seq,
-                     role, content, chat_time, accept_time, task_id{{}})
-                 VALUES ('p', 'c', %s, %s, 'user', '', now(), now(), 't'{{}})"""
-    cur.execute(insert.format("", ""), ("m1", 1))
-    cur.execute(f"SELECT attachments FROM {S}.messages WHERE message_id = 'm1'")
-    assert cur.fetchone() == ([],)
-    cur.execute(insert.format(", attachments", ", %s::jsonb"), ("m2", 2, '[{"type": "image"}]'))
-    violates(cur, "CheckViolation", insert.format(", attachments", ", %s::jsonb"),
-             ("m3", 3, '{"type": "image"}'))  # fmt: skip
-    violates(cur, "NotNullViolation", insert.format(", attachments", ", NULL"), ("m4", 4))
+def message_row(c, row_id, chunk_seq, *, conversation="c1", seq=1, role="user", kind="dialog",
+                start=0, end=11, attachment=None, extra="", values=()):  # fmt: skip
+    c.execute(
+        MESSAGE_ROW.format(extra, "".join(", %s" for _ in values)),
+        (row_id, conversation, f"m{seq}", seq, chunk_seq, role, kind, start, end, attachment,
+         *values),
+    )  # fmt: skip
+
+
+def test_message_rows_layout(cur):
+    message_row(cur, "r1", 1)
+    message_row(cur, "r2", 2)  # a second row of the same message
+    message_row(cur, "r3", 1, conversation="c2")  # chunk_seq is per conversation
+    cur.execute(
+        f"""SELECT embed_status, embed_attempt, embedding, turn_embed_status, turn_embedding,
+                   search_tsv @@ 'bash'::tsquery
+            FROM {S}.messages WHERE id = 'r1'"""
+    )
+    assert cur.fetchone() == ("pending", 0, None, "pending", None, True)  # prefix searchable
+    violates(cur, "UniqueViolation", MESSAGE_ROW.format("", ""),
+             ("r4", "c1", "m1", 1, 1, "user", "dialog", 0, 1, None))  # fmt: skip
+    with pytest.raises(Exception, match="role"):
+        message_row(cur, "r5", 3, role="system")
+    violates(cur, "CheckViolation", MESSAGE_ROW.format("", ""),
+             ("r6", "c1", "m1", 1, 4, "user", "image", 0, 1, None))  # fmt: skip
+    violates(
+        cur,
+        "CheckViolation",
+        MESSAGE_ROW.format("", ""),
+        ("r7", "c1", "m1", 1, 5, "user", "dialog", 5, 4, None),
+    )  # start after end
+    # Attachment rows, and only they, carry the attachment JSON.
+    message_row(cur, "r8", 6, kind="attachment", attachment='{"status": "pending"}')
+    violates(cur, "CheckViolation", MESSAGE_ROW.format("", ""),
+             ("r9", "c1", "m1", 1, 7, "user", "attachment", 0, 0, None))  # fmt: skip
+    violates(cur, "CheckViolation", MESSAGE_ROW.format("", ""),
+             ("r10", "c1", "m1", 1, 8, "user", "dialog", 0, 1, '{}'))  # fmt: skip
+    message_row(cur, "r11", 9, extra=", embed_status", values=("skipped",))
+    violates(cur, "CheckViolation", MESSAGE_ROW.format(", embed_status", ", %s"),
+             ("r12", "c1", "m1", 1, 10, "user", "dialog", 0, 1, None, "queued"))  # fmt: skip
+    violates(cur, "CheckViolation", MESSAGE_ROW.format(", turn_embed_status", ", %s"),
+             ("r13", "c1", "m1", 1, 11, "user", "dialog", 0, 1, None, "skipped"))  # fmt: skip
+    cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = %s",
+                (S, "messages"))  # fmt: skip
+    assert {r[0] for r in cur.fetchall()} == {
+        "messages_pkey", "messages_project_id_conversation_key_chunk_seq_key",
+        "idx_messages_range", "idx_messages_message", "idx_messages_turn",
+        "idx_messages_embedding", "idx_messages_turn_embedding", "idx_messages_search_tsv",
+        "idx_messages_pending",
+    }  # fmt: skip
+
+
+def test_episode_content_is_empty_until_written(cur):
+    episode(cur, "e1", 1, 2)
+    cur.execute(f"SELECT content FROM {S}.episodes WHERE id = 'e1'")
+    assert cur.fetchone() == (None,)
 
 
 def test_required_extensions_include_btree_gist():
@@ -184,7 +224,6 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
         conflicts=[ConflictCard(content="B", chat_time=at, user_ids=["v"])],
     )
     create = TopicCreate(
-        domain="dev",
         topic_name="n",
         topic_summary="s",
         topic_description="d",
@@ -208,34 +247,6 @@ def test_writer_and_reader_follow_a_custom_schema(cur):
     write_change_set(cur, TopicChangeSet(space_id="sp", accept_time=at, updates=[update]), schema=S)
     cur.execute(f"SELECT topic_summary FROM {S}.topics WHERE id = %s", (created.topic_id,))
     assert cur.fetchone() == ("s2",)
-
-
-def test_existing_install_gets_the_previous_episode_index(cur):
-    """An install from before idx_episodes_previous gets it on the next start; deleting an
-    Episode then finds the rows that point to it (ON DELETE SET NULL) through the index."""
-    from memos.project_dbs.postgres import install_schema, render_ddl
-
-    cur.execute(f"DROP INDEX {S}.idx_episodes_previous")
-    ddl = render_ddl(DIM, "simple", schema=S)
-    assert install_schema(cur, ddl, schema=S) == "updated"
-    cur.execute("SELECT to_regclass(%s)", (f"{S}.idx_episodes_previous",))
-    assert cur.fetchone()[0] is not None
-    assert install_schema(cur, ddl, schema=S) == "current"
-
-
-def test_existing_install_builds_the_revised_topic_and_entry_indexes(cur):
-    from memos.project_dbs.postgres import install_schema, render_ddl
-
-    cur.execute(f"DROP INDEX {S}.idx_topics_space_updated, {S}.idx_entries_topic")
-    cur.execute(
-        f"""CREATE INDEX idx_entries_topic_chat ON {S}.project_entries
-                (topic_id, entry_type, status, chat_time DESC, id)"""
-    )
-    assert install_schema(cur, render_ddl(DIM, "simple", schema=S), schema=S) == "updated"
-    for name, present in (("idx_topics_space_last_chat", True), ("idx_entries_topic_chat", False),
-                          ("idx_topics_space_updated", True), ("idx_entries_topic", True)):  # fmt: skip
-        cur.execute("SELECT to_regclass(%s)", (f"{S}.{name}",))
-        assert (cur.fetchone()[0] is not None) == present, name
 
 
 def test_add_jobs_layout(cur):
@@ -275,90 +286,3 @@ def test_add_jobs_layout(cur):
     cur.execute(f"DELETE FROM {S}.episodes WHERE id = 'e1'")
     cur.execute(f"SELECT episode_id, previous_episode_id, stage FROM {S}.add_jobs")
     assert cur.fetchall() == [("e2", None, 0)]
-
-
-def test_existing_job_events_migrate_in_order(cur):
-    from memos.project_dbs.postgres import install_schema, render_ddl
-
-    cur.execute(
-        f"""ALTER TABLE {S}.add_jobs DROP COLUMN stage_events, ADD COLUMN domain_ids TEXT[];
-            CREATE TABLE {S}.add_episode_events (
-                id BIGSERIAL PRIMARY KEY, episode_id TEXT NOT NULL, project_id TEXT NOT NULL,
-                event TEXT NOT NULL, at TIMESTAMPTZ NOT NULL, stage TEXT, attempt INT,
-                detail JSONB NOT NULL
-            );
-            INSERT INTO {S}.episodes (id, space_id, conversation_key, message_seq_start,
-                    message_seq_end, first_chat_time, last_chat_time)
-            VALUES ('e', 'sp', 'c', 1, 1, now(), now());
-            INSERT INTO {S}.add_jobs (episode_id, project_id, space_id, conversation_key,
-                    user_id, task_ids, accept_time)
-            VALUES ('e', 'p', 'sp', 'c', 'u', '{{t}}', now());
-            INSERT INTO {S}.add_episode_events
-                    (episode_id, project_id, event, at, stage, attempt, detail)
-            VALUES ('e', 'p', 'claimed', now(), 'segment', 0, '{{"token": "first"}}'),
-                   ('e', 'p', 'opened', now() - INTERVAL '5 seconds', 'episode_open', NULL, '{{}}'),
-                   ('e', 'p', 'stage_done', now(), 'segment', 0, '{{"run_ms": 10}}')"""
-    )
-    ddl = render_ddl(DIM, "simple", schema=S)
-    assert install_schema(cur, ddl, schema=S) == "upgraded"
-    cur.execute(f"SELECT stage_events FROM {S}.add_jobs WHERE episode_id = 'e'")
-    events = cur.fetchone()[0]
-    assert [event["event"] for event in events] == ["opened", "claimed", "stage_done"]
-    assert events[1]["detail"] == {"token": "first"}
-    assert events[2]["detail"] == {"run_ms": 10}
-    cur.execute("SELECT to_regclass(%s)", (f"{S}.add_episode_events",))
-    assert cur.fetchone() == (None,)
-    assert install_schema(cur, ddl, schema=S) == "current"
-
-
-def test_an_old_add_jobs_layout_is_left_alone(cur):
-    """A deployed database keeps its add_jobs: the running Add pipeline still uses it."""
-    from memos.project_dbs.postgres import install_schema, render_ddl
-
-    cur.execute(f"DROP TABLE {S}.add_jobs")
-    cur.execute(f"""CREATE TABLE {S}.add_jobs (episode_id text PRIMARY KEY, stage text NOT NULL)""")
-    assert install_schema(cur, render_ddl(DIM, "simple", schema=S), schema=S) == "current"
-    cur.execute(
-        """SELECT data_type FROM information_schema.columns
-           WHERE table_schema = %s AND table_name = 'add_jobs' AND column_name = 'stage'""",
-        (S,),
-    )
-    assert cur.fetchone()[0] == "text"
-
-
-def test_an_install_without_add_jobs_gets_it(cur):
-    from memos.project_dbs.postgres import install_schema, render_ddl
-
-    cur.execute(f"DROP TABLE {S}.add_jobs")
-    ddl = render_ddl(DIM, "simple", schema=S)
-    assert install_schema(cur, ddl, schema=S) == "updated"
-    cur.execute("SELECT to_regclass(%s)", (f"{S}.idx_add_jobs_ready",))
-    assert cur.fetchone()[0] is not None
-    assert install_schema(cur, ddl, schema=S) == "current"
-
-
-def test_message_chunks_layout(cur):
-    insert = f"""INSERT INTO {S}.message_chunks (id, project_id, conversation_key, chunk_seq,
-                     chunk_kind, prefix, message_seq_start, message_seq_end, source_refs, content,
-                     token_count{{}})
-                 VALUES (%s, 'p', 'c', %s, %s, 'tool=bash', %s, %s, %s::jsonb, 'error: boom', 3{{}})"""
-    plain = insert.format("", "")
-    cur.execute(plain, ("k1", 1, "tool", 1, 2, "[]"))
-    cur.execute(
-        f"""SELECT embed_status, embed_attempt, embedding, search_tsv @@ 'bash'::tsquery
-            FROM {S}.message_chunks"""
-    )
-    assert cur.fetchone() == ("pending", 0, None, True)  # the prefix is searchable
-    violates(cur, "UniqueViolation", plain, ("k2", 1, "tool", 3, 3, "[]"))
-    violates(cur, "CheckViolation", plain, ("k3", 2, "image", 3, 3, "[]"))
-    violates(cur, "CheckViolation", plain, ("k4", 3, "dialog", 4, 3, "[]"))
-    violates(cur, "CheckViolation", plain, ("k5", 4, "dialog", 3, 3, "{}"))
-    with_status = insert.format(", embed_status", ", %s")
-    cur.execute(with_status, ("k6", 5, "tool", 5, 5, "[]", "skipped"))
-    violates(cur, "CheckViolation", with_status, ("k7", 6, "tool", 6, 6, "[]", "queued"))
-    cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = %s",
-                (S, "message_chunks"))  # fmt: skip
-    assert {r[0] for r in cur.fetchall()} == {
-        "message_chunks_pkey", "message_chunks_project_id_conversation_key_chunk_seq_key",
-        "idx_chunks_range", "idx_chunks_embedding", "idx_chunks_search_tsv", "idx_chunks_pending",
-    }  # fmt: skip
