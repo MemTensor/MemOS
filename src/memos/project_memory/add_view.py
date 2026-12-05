@@ -6,7 +6,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from .add_store import json_value, record_event
+from memos.project_dbs.item import AddStage
+
+from .add_attachment import reconcile_formation_plans
+from .add_store import json_value, record_event, stage_name, staged_jobs
+
+
+OPEN = int(AddStage.EPISODE_OPEN)
+ORGANIZE_ENTRIES = int(AddStage.ORGANIZE_ENTRIES)
+FAILED = int(AddStage.FAILED)
 
 
 if TYPE_CHECKING:
@@ -19,7 +27,8 @@ class RelationalProjectView:
 
     def _clear_topics(self, cursor: Any, space_id: str, now: Any) -> list[str]:
         """Record clear_time, reset Formation, fail the unfinished Episodes, retire the staged
-        ones and delete the Topics (entries cascade, episodes.topic_id is set NULL)."""
+        ones and delete the Topics (entries cascade, episodes.topic_id is set NULL), then drop
+        the detached Formation work aimed at them."""
         cursor.execute(
             """UPDATE spaces SET clear_time = %s, last_formation_time = NULL,
                       formation_version = formation_version + 1
@@ -27,24 +36,28 @@ class RelationalProjectView:
             (now, space_id),
         )
         error = {"reason": "SPACE_CLEARED", "message": "Space was cleared"}
+        # A worker holding one of these jobs loses its lease: its advance finds the stage moved.
         cursor.execute(
-            """WITH pending AS (
-                   SELECT episode_id, stage FROM add_jobs
-                   WHERE space_id = %s AND outcome = 'pending' FOR UPDATE
-               )
-               UPDATE add_jobs j SET stage = 5, outcome = 'failed', close_due_time = NULL,
-                      next_retry_time = NULL, update_time = %s, error = %s,
-                      organize_result = CASE WHEN pending.stage = 0
-                          THEN COALESCE(j.organize_result, '{}'::jsonb) || jsonb_build_object(
-                              'close', jsonb_build_object('reason', 'space_cleared',
-                                                          'at', %s::text))
-                          ELSE j.organize_result END
-               FROM pending WHERE j.episode_id = pending.episode_id
-               RETURNING j.episode_id AS id, j.attempt, pending.stage AS previous_stage""",
+            f"""WITH pending AS (
+                    SELECT episode_id, stage FROM add_jobs
+                    WHERE space_id = %s AND stage BETWEEN {OPEN} AND {ORGANIZE_ENTRIES}
+                    FOR UPDATE
+                )
+                UPDATE add_jobs j SET stage = {FAILED}, close_due_time = NULL,
+                       next_retry_time = NULL, lease_token = NULL, lease_until = NULL,
+                       update_time = %s,
+                       error = %s::jsonb || jsonb_build_object('stage', pending.stage),
+                       organize_result = CASE WHEN pending.stage = {OPEN}
+                           THEN COALESCE(j.organize_result, '{{}}'::jsonb) || jsonb_build_object(
+                               'close', jsonb_build_object('reason', 'space_cleared',
+                                                           'at', %s::text))
+                           ELSE j.organize_result END
+                FROM pending WHERE j.episode_id = pending.episode_id
+                RETURNING j.episode_id AS id, j.attempt, pending.stage AS previous_stage""",
             (space_id, now, json_value(error), now.isoformat()),
         )
         for row in cursor.fetchall():
-            if row["previous_stage"] == 0:
+            if row["previous_stage"] == OPEN:
                 record_event(
                     cursor,
                     None,
@@ -59,19 +72,22 @@ class RelationalProjectView:
                 row["id"],
                 "finished",
                 now,
-                stage="done",
+                stage=stage_name(FAILED),
                 attempt=row["attempt"],
                 detail={"outcome": "failed", "reason": "SPACE_CLEARED"},
             )
+        # Archived staged Episodes lose their Drafts (skipped, not staged); Formation no
+        # longer lists them, and the Topics they waited for are being deleted.
         cursor.execute(
-            """UPDATE add_jobs SET outcome = 'skipped', update_time = %s,
-                      organize_result = jsonb_set(organize_result, '{staged,status}',
+            f"""UPDATE add_jobs SET drafts = '[]'::JSONB, update_time = %s,
+                      organize_result = jsonb_set(organize_result, '{{staged,status}}',
                                                   '"archived"'::jsonb)
-               WHERE space_id = %s AND outcome = 'staged'""",
+               WHERE space_id = %s AND {staged_jobs()}""",
             (now, space_id),
         )
         cursor.execute("DELETE FROM topics WHERE space_id = %s RETURNING id", (space_id,))
         removed = sorted(row["id"] for row in cursor.fetchall())
+        reconcile_formation_plans(cursor, space_id)
         return removed
 
     def clear_space_topics(self, space_id: str) -> list[str]:
@@ -86,12 +102,17 @@ class RelationalProjectView:
             return self._clear_topics(cursor, space_id, row["cleared_at"])
 
     def delete_topics_by_id(self, topic_ids: list[str]) -> list[str]:
-        """Delete topics by ID in whichever space they are; entries cascade. Unknown IDs are
-        ignored. Returns the deleted IDs."""
+        """Delete topics by ID in whichever space they are; entries cascade and detached
+        Formation work aimed at them is dropped. Unknown IDs are ignored. Returns the deleted
+        IDs."""
         if not topic_ids:
             return []
         with self.store.transaction() as cursor:
             cursor.execute(
-                "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id", (list(topic_ids),)
+                "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id, space_id",
+                (list(topic_ids),),
             )
-            return sorted(row["id"] for row in cursor.fetchall())
+            removed = cursor.fetchall()
+            for space_id in sorted({row["space_id"] for row in removed}):
+                reconcile_formation_plans(cursor, space_id)
+            return sorted(row["id"] for row in removed)

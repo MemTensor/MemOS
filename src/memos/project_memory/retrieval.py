@@ -146,10 +146,10 @@ class ProjectRetrieval:
 
         async def recall_evidence() -> None:
             vector = await shared_vector
-            if vector is None:
-                return
             evidence.extend(
-                await asyncio.to_thread(self.store.search_messages, scope, vector, limit, threshold)
+                await asyncio.to_thread(
+                    self.store.search_messages, scope, query, vector, limit, threshold
+                )
             )
 
         async def recall_personal() -> None:

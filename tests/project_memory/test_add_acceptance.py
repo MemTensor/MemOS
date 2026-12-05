@@ -6,12 +6,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance, AddRequestError
+from memos.project_dbs.item import AddStage
+from memos.project_memory.add_acceptance import AddAcceptance, AddRequestError, CloseRules
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import task_status
 
 
 add_store = test_add_store.add_store
+
+
+def _jobs(store):
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT j.episode_id, j.stage, e.previous_episode_id, j.close_due_time
+               FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+               ORDER BY e.message_seq_start, j.space_id"""
+        )
+        return cursor.fetchall()
 
 
 def _spaces(store, *names):
@@ -21,10 +32,6 @@ def _spaces(store, *names):
                 "INSERT INTO spaces (id, project_id, space_name) VALUES (%s, %s, %s)",
                 (name, "project-a", name),
             )
-            cursor.execute(
-                "INSERT INTO domains (id, space_id, domain) VALUES (%s, %s, 'development')",
-                (f"{name}-domain", name),
-            )
 
 
 def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="Ship the text"):
@@ -33,7 +40,7 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
         task_id=task_id,
         user_id="member-a",
         space_ids=spaces or ["space-a"],
-        conversation_id=conversation_id,
+        session_id=conversation_id,
         messages=[{"role": "user", "message_id": message_id, "content": text}],
     )
 
@@ -41,28 +48,33 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
 def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     _spaces(add_store, "space-a", "space-b")
     clock = [datetime(2026, 11, 19, 0, 0, tzinfo=timezone.utc)]
-    accept = AddAcceptance(add_store, clock=lambda: clock[0])
+    accept = AddAcceptance(add_store, clock=lambda: clock[0], db=project_db)
     first = _request("task-a", "message-a", spaces=["space-a", "space-b"])
     assert accept.accept(first).closed_episode_ids == []
     assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
     assert task_status(add_store, project_db, "unknown-task") is None
 
+    # A re-delivery is stored again: no Task is matched and no message is deduplicated.
     assert (
-        accept.accept(_request("replay", "message-a", spaces=first.space_ids)).task_id == "task-a"
+        accept.accept(_request("replay", "message-a", spaces=first.space_ids)).task_id == "replay"
     )
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 1
+        assert cursor.fetchone()["count"] == 2
         cursor.execute("SELECT COUNT(*) AS count FROM episodes")
         assert cursor.fetchone()["count"] == 2
-        cursor.execute("SELECT msg_seq FROM messages")
-        assert cursor.fetchone()["msg_seq"] == 1
+        cursor.execute("SELECT message_seq FROM messages ORDER BY message_seq")
+        assert [row["message_seq"] for row in cursor.fetchall()] == [1, 2]
 
-    clock[0] += timedelta(minutes=15)
+    # The storage closes due Episodes by the database clock.
+    with add_store.transaction() as cursor:
+        cursor.execute("UPDATE add_jobs SET close_due_time = now() - interval '1 second'")
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
     assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
+    assert {add_store.load_episode(eid)["close_reason"] for eid in due} == {"idle"}
+    clock[0] += timedelta(minutes=15)
 
     accept.accept(_request("task-b", "message-b"))
     with add_store.transaction(readonly=True) as cursor:
@@ -73,30 +85,92 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert reopened["previous"]["space_id"] == "space-a"
     assert reopened["previous"]["id"] in due
     assert [m["origin_task_id"] for m in reopened["messages"]] == ["task-b"]
-    assert [m["origin_task_id"] for m in reopened["previous"]["messages"]] == ["task-a"]
-    assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (2, 1)
+    assert [m["origin_task_id"] for m in reopened["previous"]["messages"]] == [
+        "task-a", "replay"]  # fmt: skip
+    assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (3, 2)
+    (job,) = [row for row in _jobs(add_store) if row["episode_id"] == episode_id]
+    assert job["previous_episode_id"] == reopened["previous"]["id"]
 
 
-def test_conflict_rolls_back_and_no_conversation_closes(add_store, project_db):
+@pytest.mark.parametrize("due", [True, False], ids=["timer", "flush"])
+def test_segment_claim_waits_for_the_close_event(add_store, project_db, monkeypatch, due):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store, db=project_db)
+    accept.accept(_request("task-a", "message-a"))
+    if due:
+        with add_store.transaction() as cursor:
+            cursor.execute("UPDATE add_jobs SET close_due_time = now() - interval '1 second'")
+    close_method = "close_due_episodes" if due else "close_open_episodes"
+    close = getattr(project_db, close_method)
+
+    def claim_after_storage_close(*args, **kwargs):
+        result = close(*args, **kwargs)
+        assert project_db.claim_job(AddStage.SEGMENT, timedelta(minutes=5)) is None
+        return result
+
+    monkeypatch.setattr(project_db, close_method, claim_after_storage_close)
+    closed = accept.close_due() if due else accept.close_open("space-a")
+    job = project_db.claim_job(AddStage.SEGMENT, timedelta(minutes=5))
+    assert closed == [job.episode_id]
+    assert [event.event for event in job.stage_events] == ["opened", "turn", "closed", "claimed"]
+    assert job.organize_result.close["reason"] == "idle"
+
+
+def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_db):
+    """Jobs open at stage 0 with no domains; closing moves them to stage 1 (SEGMENT)."""
+    with add_store.transaction() as cursor:
+        # A Space without domains: Add does not need any.
+        cursor.execute(
+            "INSERT INTO spaces (id, project_id, space_name) VALUES ('bare', 'project-a', 'B')"
+        )
+    accept = AddAcceptance(add_store, CloseRules(max_turns=2), db=project_db)
+    assert not hasattr(accept, "judge")
+    first = _request("t1", "m1", spaces=["bare"])
+    first.domains = ["not-registered"]  # ignored
+    assert accept.accept(first).closed_episode_ids == []
+    (job,) = _jobs(add_store)
+    assert (job["stage"], job["previous_episode_id"]) == (0, None)
+    assert job["close_due_time"] is not None
+    (closed,) = accept.accept(_request("t2", "m2", spaces=["bare"])).closed_episode_ids
+    (job,) = _jobs(add_store)
+    assert (job["episode_id"], job["stage"], job["close_due_time"]) == (closed, 1, None)
+    assert add_store.load_episode(closed)["close_reason"] == "turn_count"
+    accept.accept(_request("t3", "m3", spaces=["bare"]))
+    second = _jobs(add_store)[1]
+    assert (second["stage"], second["previous_episode_id"]) == (0, closed)
+    assert accept.close_open("bare") == [second["episode_id"]]
+    assert add_store.load_episode(second["episode_id"])["close_reason"] == "idle"
+    assert [row["stage"] for row in _jobs(add_store)] == [1, 1]
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 3
+        cursor.execute("SELECT turn_seq FROM messages ORDER BY message_seq")
+        assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 3]
+
+
+def test_redelivery_with_changed_content_is_a_new_message_and_no_conversation_closes(
+    add_store, project_db
+):
     _spaces(add_store, "space-a", "space-b")
-    accept = AddAcceptance(add_store)
+    accept = AddAcceptance(add_store, db=project_db)
     request = _request("task-a", "message-a", conversation_id=None)
     receipt = accept.accept(request)
     assert len(receipt.closed_episode_ids) == 1
     assert (
         add_store.load_episode(receipt.closed_episode_ids[0])["close_reason"] == "no_conversation"
     )
-    request.messages[0]["content"] = "Changed input"
-    with pytest.raises(AddRequestError, match="message-a") as error:
-        accept.accept(request)
-    assert error.value.reason == "MESSAGE_ID_CONFLICT"
+    changed = _request("task-a", "message-a", conversation_id=None, text="Changed input")
+    accept.accept(changed)  # no re-delivery dedup: stored as another message
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT content FROM messages ORDER BY message_seq")
+        assert [row["content"] for row in cursor.fetchall()] == ["Ship the text", "Changed input"]
     with pytest.raises(AddRequestError) as missing:
         accept.accept(_request("task-b", "message-b", spaces=["space-a", "missing"]))
     assert missing.value.reason == "SPACE_NOT_FOUND"
     assert task_status(add_store, project_db, "task-b") is None
 
 
-def test_concurrent_full_replay_uses_original_task(add_store):
+def test_concurrent_delivery_of_one_message_is_stored_twice(add_store):
     _spaces(add_store, "space-a", "space-b")
     accept = AddAcceptance(add_store)
     concurrent_requests = [
@@ -104,26 +178,24 @@ def test_concurrent_full_replay_uses_original_task(add_store):
     ]
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(accept.accept, concurrent_requests))
-    assert len({result.task_id for result in results}) == 1
-    assert sum(result.duplicate for result in results) == 1
+    assert {result.task_id for result in results} == {"task-a", "task-b"}
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 2
 
 
-def test_replay_uses_original_task_after_a_domain_is_added(add_store):
+def test_a_redelivery_gets_its_own_task(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     assert accept.accept(_request("original", "message-a")).task_id == "original"
-    with add_store.transaction() as cursor:
-        cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('new-domain', 'space-a', 'new-work')"
-        )
-    replay = accept.accept(_request("different-id", "message-a"))
-    assert replay.task_id == "original"
-    assert replay.duplicate
+    replay = _request("different-id", "message-a")
+    replay.domains = ["new-work"]  # domains play no part in Add
+    assert accept.accept(replay).task_id == "different-id"
 
 
-def test_closed_at_turn_count_and_mixed_task_replay_rejected(add_store):
+def test_closed_at_turn_count_and_a_mixed_task_redelivery_stores_again(add_store):
     _spaces(add_store, "space-a")
-    accept = AddAcceptance(add_store, AcceptanceSettings(max_turns=2))
+    accept = AddAcceptance(add_store, CloseRules(max_turns=2))
     first = _request("task-a", "message-a")
     second = _request("task-b", "message-b", text="Agree with that decision")
     assert accept.accept(first).closed_episode_ids == []
@@ -135,9 +207,27 @@ def test_closed_at_turn_count_and_mixed_task_replay_rejected(add_store):
     assert episode["task_ids"] == ["task-a", "task-b"]
     replay = _request("task-c", "unused")
     replay.messages = first.messages + second.messages
-    with pytest.raises(AddRequestError) as error:
-        accept.accept(replay)
-    assert error.value.reason == "TASK_REPLAY_CONFLICT"
+    assert accept.accept(replay).task_id == "task-c"  # both messages are stored again
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 4
+
+
+def test_same_source_text_can_be_a_new_message_and_a_redelivery_stores_again(add_store):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    original = _request("task-a", "message-a")
+    original.messages.append({"role": "assistant", "message_id": "reply", "content": "OK"})
+    accept.accept(original)
+    accept.accept(original)  # stored again: no re-delivery dedup
+    another = _request("task-b", "message-b")
+    accept.accept(another)
+    assert another.messages[0]["content"] == original.messages[0]["content"]
+    partial = _request("task-c", "message-a")
+    accept.accept(partial)
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 6
 
 
 def test_preserves_assistant_tool_link_and_full_original_output(add_store):
@@ -170,9 +260,9 @@ def test_preserves_assistant_tool_link_and_full_original_output(add_store):
     episode = add_store.load_episode(accept.accept(request).closed_episode_ids[0])
     _, call, output = episode["messages"]
     assert call["content"] == "调用工具"
-    assert not call["tool_calls"]
     assert output["message_id"] == "output-message"
-    assert output["tool_calls"] == [
+    assert output["tool_calls"] is None
+    assert call["tool_calls"] == [
         {
             "id": output["tool_call_id"],
             "type": "function",
@@ -182,7 +272,7 @@ def test_preserves_assistant_tool_link_and_full_original_output(add_store):
     assert output["content"] == raw_output
 
 
-def test_accepts_nul_in_tool_output_and_detects_changed_source(add_store):
+def test_accepts_nul_in_tool_output_and_stores_each_field_as_rows(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     request = _request("task-a", "message-a", conversation_id=None)
@@ -201,16 +291,17 @@ def test_accepts_nul_in_tool_output_and_detects_changed_source(add_store):
     assert saved["message_id"] == "output-message"
     assert saved["tool_call_id"] == "call"
     assert saved["content"] == r"prefix\x00suffix"
-    assert accept.accept(request).duplicate
-
-    output["content"] = saved["content"]
-    with pytest.raises(AddRequestError, match="output-message") as error:
-        accept.accept(request)
-    assert error.value.reason == "MESSAGE_ID_CONFLICT"
 
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 2
+        cursor.execute(
+            """SELECT role, source_path, tool_name, embed_status FROM messages
+               ORDER BY chunk_seq"""
+        )
+        assert [tuple(row.values()) for row in cursor.fetchall()] == [
+            ("user", "/content", None, "pending"),
+            ("assistant", "/tool_calls/0/function/arguments", "read", "skipped"),
+            ("tool", "/content", "read", "pending"),
+        ]
 
 
 def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
@@ -226,10 +317,12 @@ def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     }
     request.messages.insert(0, system)
     episode = add_store.load_episode(accept.accept(request).closed_episode_ids[0])
-    assert [row["role"] for row in episode["messages"]] == ["system", "user"]
-    assert [row["turn_id"] for row in episode["messages"]] == ["message-a", "message-a"]
+    # A system message stores no row and opens no turn, but takes a message_seq.
+    assert [row["role"] for row in episode["messages"]] == ["user"]
+    assert [row["message_seq"] for row in episode["messages"]] == [2]
+    assert [row["turn_id"] for row in episode["messages"]] == ["message-a"]
     assert episode["turns"][0]["turn_id"] == "message-a"
-    assert episode["messages"][0]["role_id"] is None
+    assert "role_id" not in episode["messages"][0]
     # Anchors come from extraction, which never reads the system context.
     writer = SimpleNamespace(write=lambda *_args: {"episode_summary": "", "drafts": []})
     result = extract_episode(writer, episode, episode["messages"])
@@ -238,7 +331,7 @@ def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     request.messages = [system]
     with pytest.raises(AddRequestError) as error:
         accept.accept(request)
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
 
 
 def test_project_comes_from_the_spaces(add_store):
@@ -248,14 +341,11 @@ def test_project_comes_from_the_spaces(add_store):
         cursor.execute(
             "INSERT INTO spaces (id, project_id, space_name) VALUES ('space-x', 'project-x', 'X')"
         )
-        cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('x-domain', 'space-x', 'development')"
-        )
     accept = AddAcceptance(add_store)
 
     with pytest.raises(AddRequestError) as error:
         accept.accept(_request("task-a", "message-a", spaces=["space-a", "space-x"]))
-    assert error.value.reason == "SPACE_NOT_FOUND"
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
     with pytest.raises(AddRequestError) as error:
         accept.accept(_request("task-a", "message-a", spaces=["space-x"]))
     assert error.value.reason == "SPACE_NOT_FOUND"
@@ -263,14 +353,17 @@ def test_project_comes_from_the_spaces(add_store):
     mixed.project_id = None
     with pytest.raises(AddRequestError) as error:
         accept.accept(mixed)
-    assert error.value.reason == "INVALID_PARAMS"
+    assert error.value.reason == "INVALID_PARAM"
 
     unnamed = _request("task-x", "message-a", spaces=["space-x"])
     unnamed.project_id = None
     accept.accept(unnamed)
     accept.accept(_request("task-a", "message-a"))
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT project_id, space_id FROM add_jobs ORDER BY space_id")
+        cursor.execute(
+            """SELECT s.project_id, j.space_id FROM add_jobs j JOIN spaces s ON s.id = j.space_id
+               ORDER BY j.space_id"""
+        )
         assert [(row["project_id"], row["space_id"]) for row in cursor.fetchall()] == [
             ("project-a", "space-a"),
             ("project-x", "space-x"),
@@ -279,27 +372,18 @@ def test_project_comes_from_the_spaces(add_store):
         assert [row["project_id"] for row in cursor.fetchall()] == ["project-a", "project-x"]
 
 
-def test_closes_on_budgets_not_on_phrases(add_store):
-    """A task-switch phrase no longer closes the Episode; budgets and the domain set do."""
+def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
+    """A task-switch phrase or another domain set does not close the Episode; budgets do."""
     _spaces(add_store, "space-a")
-    with add_store.transaction() as cursor:
-        cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('ops', 'space-a', 'operations')"
-        )
-    accept = AddAcceptance(add_store, AcceptanceSettings(max_turns=3))
+    accept = AddAcceptance(add_store, CloseRules(max_turns=3))
     assert accept.accept(_request("t1", "m1")).closed_episode_ids == []
     assert accept.accept(_request("t2", "m2", text="换个任务，看看发布")).closed_episode_ids == []
     request = _request("t3", "m3")
     request.domains = ["operations"]
     (closed,) = accept.accept(request).closed_episode_ids
     episode = add_store.load_episode(closed)
-    assert episode["close_reason"] == "domain_change"
-    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2"]
-    with add_store.transaction(readonly=True) as cursor:
-        cursor.execute(
-            "SELECT ARRAY(SELECT domain FROM domains WHERE id = ANY(j.domain_ids) ORDER BY domain) AS domains FROM add_jobs j WHERE stage = 0"
-        )
-        assert cursor.fetchone()["domains"] == ["operations"]
+    assert episode["close_reason"] == "turn_count"
+    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3"]
 
 
 def test_interleaved_messages_of_another_space_split_the_range(add_store):
@@ -324,19 +408,106 @@ def test_interleaved_messages_of_another_space_split_the_range(add_store):
         }
 
 
-def test_replayed_message_keeps_its_seq_and_agent_is_text(add_store):
+def test_a_redelivered_message_takes_a_new_seq_and_agent_is_info_related_id(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     request = _request("t1", "m1")
-    request.agent_id = ["codex", "helper"]
+    request.info = {"related_id": "codex", "app_id": "app"}
+    request.agent_id = "ignored"  # not a project field any more
     accept.accept(request)
     accept.accept(_request("t2", "m2"))
     replay = _request("t3", "m1")
-    replay.agent_id = ["codex", "helper"]
-    assert accept.accept(replay).duplicate
+    replay.info = {"related_id": "codex"}
+    accept.accept(replay)
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT message_id, msg_seq, agent_id FROM messages ORDER BY msg_seq")
+        cursor.execute(
+            "SELECT message_id, message_seq, agent_id FROM messages ORDER BY message_seq"
+        )
         assert cursor.fetchall() == [
-            {"message_id": "m1", "msg_seq": 1, "agent_id": "codex"},
-            {"message_id": "m2", "msg_seq": 2, "agent_id": None},
+            {"message_id": "m1", "message_seq": 1, "agent_id": "codex"},
+            {"message_id": "m2", "message_seq": 2, "agent_id": None},
+            {"message_id": "m1", "message_seq": 3, "agent_id": "codex"},
         ]
+
+
+@pytest.mark.parametrize("session_id", ["", "default_session", None])
+def test_session_id_is_the_conversation_and_default_session_is_none(add_store, session_id):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    request = _request("task-a", "message-a", conversation_id=session_id)
+    request.conversation_id = "not-a-project-field"
+    (closed,) = accept.accept(request).closed_episode_ids
+    episode = add_store.load_episode(closed)
+    assert episode["conversation_key"] == "task:task-a"
+    assert episode["close_reason"] == "no_conversation"
+    accept.accept(_request("task-b", "message-b", conversation_id="chat-1"))
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT conversation_key FROM messages ORDER BY conversation_key")
+        assert [row["conversation_key"] for row in cursor.fetchall()] == ["chat-1", "task:task-a"]
+
+
+def test_reserved_task_prefix_is_an_invalid_param(add_store):
+    _spaces(add_store, "space-a")
+    with pytest.raises(AddRequestError) as error:
+        AddAcceptance(add_store).accept(_request("t", "m", conversation_id="task:other"))
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
+
+
+def test_message_seq_follows_chat_time_and_late_messages_append(add_store):
+    """A request's new messages take seqs in chat_time order (ties: input order); a message
+    older than the conversation's end is still appended at the end, stored in UTC."""
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    request = _request("t1", "late-reply")
+    request.messages = [
+        {"role": "assistant", "message_id": "reply", "content": "Done",
+         "chat_time": "2026-11-19T10:05:00+08:00"},
+        {"role": "user", "message_id": "ask", "content": "Do it",
+         "chat_time": "2026-11-19T02:00:00Z"},
+        {"role": "assistant", "message_id": "same-time", "content": "Also",
+         "chat_time": "2026-11-19 10:05:00+08:00"},
+    ]  # fmt: skip
+    accept.accept(request)
+    older = _request("t2", "older")
+    older.messages[0]["chat_time"] = "2026-11-18T00:00:00Z"
+    accept.accept(older)
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            "SELECT message_id, message_seq, chat_time FROM messages ORDER BY message_seq"
+        )
+        rows = cursor.fetchall()
+    assert [(row["message_id"], row["message_seq"]) for row in rows] == [
+        ("ask", 1),
+        ("reply", 2),
+        ("same-time", 3),
+        ("older", 4),
+    ]
+    assert rows[1]["chat_time"] == datetime(2026, 11, 19, 2, 5, tzinfo=timezone.utc)
+
+
+def test_relative_chat_time_is_rejected_before_anything_is_stored(add_store):
+    _spaces(add_store, "space-a")
+    request = _request("t1", "m1")
+    request.messages[0]["chat_time"] = "昨天"
+    with pytest.raises(AddRequestError) as error:
+        AddAcceptance(add_store).accept(request)
+    assert (error.value.status_code, error.value.reason) == (422, "INVALID_PARAM")
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS n FROM messages")
+        assert cursor.fetchone()["n"] == 0
+
+
+def test_attachments_are_stored_and_loaded_with_the_episode(add_store):
+    _spaces(add_store, "space-a")
+    request = _request("t1", "m1", conversation_id=None)
+    request.messages[0]["content"] = [
+        {"type": "image_url", "image_url": {"url": "https://cdn.example/chart.png"}},
+        {"type": "file", "file": {"file_data": "# Notes", "filename": "notes.md"}},
+    ]
+    (closed,) = AddAcceptance(add_store).accept(request).closed_episode_ids
+    (message,) = add_store.load_episode(closed)["messages"]
+    assert message["content"] == ""
+    assert [(a["type"], a["status"]) for a in message["attachments"]] == [
+        ("image", "pending"),
+        ("file", "done"),
+    ]

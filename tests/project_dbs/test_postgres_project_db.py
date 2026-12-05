@@ -23,17 +23,16 @@ def _episode(pg_db, space_id, topic_id, start=1, end=1, conversation="c1"):
 def test_search_topics_recalls_and_filters_candidates(pg_db):
     from datetime import datetime, timedelta, timezone
 
-    from memos.project_dbs.item import Domain, TimeRange, TopicChangeSet, TopicCreate, TopicFilter
+    from memos.project_dbs.item import TimeRange, TopicChangeSet, TopicCreate, TopicFilter
 
     now = datetime.now(timezone.utc)
     old = now - timedelta(days=1)
     vector = [1.0, 0.0] + [0.0] * (pg_db.config.embedding_dimension - 2)
     other_vector = [0.0, 1.0, *vector[2:]]
-    domains = [Domain(domain="dev"), Domain(domain="ops")]
-    space, _ = pg_db.create_space("search-project", "search", domains=domains)
-    other_space, _ = pg_db.create_space("other-project", "other", domains=domains)
+    space = pg_db.create_space("search-project", "search")
+    other_space = pg_db.create_space("other-project", "other")
 
-    def create(space_id, name, embedding, domain="dev"):
+    def create(space_id, name, embedding):
         (result,) = pg_db.apply_changes(
             None,
             TopicChangeSet(
@@ -41,7 +40,6 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
                 accept_time=now,
                 creates=[
                     TopicCreate(
-                        domain=domain,
                         topic_name=name,
                         topic_summary="summary",
                         topic_description="description",
@@ -64,11 +62,10 @@ def test_search_topics_recalls_and_filters_candidates(pg_db):
     vector_only = create(space.id, "migration", other_vector)
     text_only = create(space.id, "rollback notes", None)
     create(space.id, "rollback older", vector)
-    create(space.id, "rollback operations", vector, domain="ops")
     create(other_space.id, "rollback unscoped", vector)
 
     filters = [TopicFilter(update_time=TimeRange(gte=now - timedelta(hours=1)))]
-    kwargs = {"domains": ["dev"], "filters": filters}
+    kwargs = {"filters": filters}
     hits = pg_db.search_topics_by_embedding(None, [space.id], vector, **kwargs)
     assert [hit.topic.id for hit in hits] == [both, vector_only]
     assert [hit.score for hit in hits] == pytest.approx([1.0, 0.0])
@@ -101,26 +98,23 @@ def test_init_creates_tables_and_is_idempotent(pg_db):
         )
         assert [r[0] for r in cur.fetchall()] == [
             "add_jobs",
-            "domains",
             "episodes",
             "messages",
             "project_entries",
             "spaces",
             "topics",
-            "turns",
         ]
 
 
 def test_delete_space_removes_topics_and_entries(pg_db):
-    from memos.project_dbs.item import Domain
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     topic_id = add_topic(pg_db, space.id, "开发")
     _episode(pg_db, space.id, topic_id)
     pg_db.delete_space(space.id)
     with pg_db._tx() as cur:
-        for table in ("spaces", "domains", "topics", "project_entries", "episodes"):
+        for table in ("spaces", "topics", "project_entries", "episodes"):
             column = "id" if table == "spaces" else "space_id"
             cur.execute(
                 f"SELECT count(*) FROM project_memory.{table} WHERE {column} = %s", (space.id,)
@@ -147,7 +141,7 @@ def test_factory_builds_postgres_backend(pg_db):
     store = ProjectDBFactory.from_config(factory)
     try:
         assert isinstance(store, PostgresProjectDB)
-        assert store.list_domains("missing") == []
+        assert store.get_space("missing") is None
     finally:
         store.close()
 
@@ -193,70 +187,24 @@ def test_lost_connection_fails_once_then_recovers(pg_db):
         with pg_db._tx() as cur:
             cur.execute("SELECT pg_terminate_backend(%s)", (pid,))
         with pytest.raises(psycopg2.Error):
-            store.list_domains("missing")  # the pooled connection is dead
-        assert store.list_domains("missing") == []  # the pool opened a new one
+            store.get_space("missing")  # the pooled connection is dead
+        assert store.get_space("missing") is None  # the pool opened a new one
     finally:
         store.close()
-
-
-def test_domain_cap_holds_under_concurrent_batches(pg_db):
-    import threading
-
-    from memos.project_dbs.exceptions import DomainLimitExceededError
-    from memos.project_dbs.item import Domain
-
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain=f"d{i}") for i in range(15)])
-    results = []
-
-    def register(i):
-        try:
-            pg_db.create_domains(space.id, [Domain(domain=f"t{i}_{j}") for j in range(3)])
-            results.append("ok")
-        except DomainLimitExceededError:
-            results.append("limit")
-
-    threads = [threading.Thread(target=register, args=(i,)) for i in range(6)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert sorted(results) == ["limit"] * 5 + ["ok"]
-    assert len(pg_db.list_domains(space.id)) == 18
-    pg_db.delete_space(space.id)
-
-
-def test_domain_writers_do_not_block_topic_inserts(pg_db):
-    import threading
-
-    from memos.project_dbs.item import Domain
-    from tests.project_dbs.conftest import add_topic
-
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
-    with pg_db._tx() as cur:
-        pg_db._lock_space(cur, space.id)  # what create_domains holds; apply_changes must not wait
-        inserted = threading.Event()
-        t = threading.Thread(target=lambda: (add_topic(pg_db, space.id, "开发"), inserted.set()))
-        t.start()
-        assert inserted.wait(5), "topic insert blocked by the domain-writer lock"
-    t.join()
-    pg_db.delete_space(space.id)
 
 
 def test_delete_space_waits_for_in_flight_topic_insert(pg_db):
     import threading
     import uuid
 
-    from memos.project_dbs.item import Domain
-
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
-    (domain,) = pg_db.list_domains(space.id)
+    space = pg_db.create_space("p", "s")
     done = threading.Event()
     with pg_db._tx() as cur:  # an organizer transaction that has inserted a topic
         cur.execute(
-            """INSERT INTO project_memory.topics (id, space_id, domain_id, topic_name,
+            """INSERT INTO project_memory.topics (id, space_id, topic_name,
                    topic_summary, topic_description, first_chat_time, last_chat_time)
-               VALUES (%s, %s, %s, 'n', 's', 'd', now(), now())""",
-            (str(uuid.uuid4()), space.id, domain.id),
+               VALUES (%s, %s, 'n', 's', 'd', now(), now())""",
+            (str(uuid.uuid4()), space.id),
         )
         t = threading.Thread(target=lambda: (pg_db.delete_space(space.id), done.set()))
         t.start()
@@ -271,9 +219,9 @@ def test_delete_space_waits_for_in_flight_topic_insert(pg_db):
 def test_init_tolerates_existing_text_search_config(pg_db):
     with pg_db._tx() as cur:  # tables gone, configuration left behind
         cur.execute(
-            "DROP TABLE project_memory.add_jobs, project_memory.turns, project_memory.episodes, "
+            "DROP TABLE project_memory.add_jobs, project_memory.episodes, "
             "project_memory.messages, project_memory.project_entries, project_memory.topics, "
-            "project_memory.domains, project_memory.spaces"
+            "project_memory.spaces"
         )
     pg_db._init_schema()
     with pg_db._tx() as cur:
@@ -284,10 +232,9 @@ def test_init_tolerates_existing_text_search_config(pg_db):
 def test_clear_space_waits_for_in_flight_write_back(pg_db):
     import threading
 
-    from memos.project_dbs.item import Domain
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     add_topic(pg_db, space.id, "开发")
     done = threading.Event()
     with pg_db._tx() as cur:  # what apply_changes holds while writing back
@@ -302,10 +249,9 @@ def test_clear_space_waits_for_in_flight_write_back(pg_db):
 
 
 def test_written_rows_have_embedding_and_search_tsv(pg_db):
-    from memos.project_dbs.item import Domain
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     topic_id = add_topic(pg_db, space.id, "开发")
     with pg_db._tx() as cur:
         cur.execute(
@@ -336,14 +282,13 @@ def test_embeddings_are_written_kept_and_replaced(pg_db):
         ConflictCard,
         Decision,
         DecisionCard,
-        Domain,
         TopicChangeSet,
         TopicCreate,
         TopicUpdate,
     )
 
     now = datetime.now(timezone.utc)
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     vec = [0.1] * DIM
     history = [DecisionCard(content="h", chat_time=now, user_ids=[], embedding=vec)]
     conflicts = [ConflictCard(content="c", chat_time=now, user_ids=[], embedding=vec)]
@@ -353,8 +298,7 @@ def test_embeddings_are_written_kept_and_replaced(pg_db):
             space_id=space.id,
             accept_time=now,
             creates=[
-                TopicCreate(
-                    domain="开发", topic_name="n", topic_summary="s", topic_description="d",
+                TopicCreate( topic_name="n", topic_summary="s", topic_description="d",
                     embedding=vec, first_chat_time=now, last_chat_time=now,
                     entries=[Decision(content="c", chat_time=now, user_ids=[], embedding=vec,
                                       history=history, conflicts=conflicts)],
@@ -402,10 +346,10 @@ def test_real_write_back_blocks_clear_space(pg_db, monkeypatch):
 
     from datetime import datetime, timezone
 
-    from memos.project_dbs.item import Domain, TopicChangeSet, TopicUpdate
+    from memos.project_dbs.item import TopicChangeSet, TopicUpdate
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     topic_id = add_topic(pg_db, space.id, "开发")
     from memos.project_dbs import postgres_writer
 
@@ -445,10 +389,10 @@ def test_task_accepted_while_clear_waits_is_rejected(pg_db, monkeypatch):
     from datetime import datetime, timezone
 
     from memos.project_dbs.exceptions import SpaceClearedError
-    from memos.project_dbs.item import Domain, TopicChangeSet, TopicCreate, TopicUpdate
+    from memos.project_dbs.item import TopicChangeSet, TopicCreate, TopicUpdate
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     topic_id = add_topic(pg_db, space.id, "开发")
     from memos.project_dbs import postgres_writer
 
@@ -482,7 +426,6 @@ def test_task_accepted_while_clear_waits_is_rejected(pg_db, monkeypatch):
         accept_time=datetime.now(timezone.utc),
         creates=[
             TopicCreate(
-                domain="开发",
                 topic_name="late",
                 topic_summary="s",
                 topic_description="d",
@@ -507,10 +450,10 @@ def test_opposite_order_updates_do_not_deadlock(pg_db, monkeypatch):
     from datetime import datetime, timezone
 
     from memos.project_dbs.exceptions import VersionConflictError
-    from memos.project_dbs.item import Domain, TopicChangeSet, TopicUpdate
+    from memos.project_dbs.item import TopicChangeSet, TopicUpdate
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     a, b = add_topic(pg_db, space.id, "开发"), add_topic(pg_db, space.id, "开发")
     from memos.project_dbs import postgres_writer
 
@@ -565,7 +508,6 @@ def test_derived_columns_and_topic_times_are_written(pg_db):
     from memos.project_dbs.item import (
         ConflictCard,
         Decision,
-        Domain,
         Source,
         TopicChangeSet,
         TopicCreate,
@@ -573,7 +515,7 @@ def test_derived_columns_and_topic_times_are_written(pg_db):
     )
 
     chat = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     conflict = ConflictCard(content="c", chat_time=chat, user_ids=["bob"])
     (created,) = pg_db.apply_changes(
         None,
@@ -582,15 +524,14 @@ def test_derived_columns_and_topic_times_are_written(pg_db):
             accept_time=datetime.now(timezone.utc),
             creates=[
                 TopicCreate(
-                    domain="开发",
                     topic_name="n",
                     topic_summary="s",
                     topic_description="d",
                     first_chat_time=chat,
                     last_chat_time=chat + timedelta(hours=1),
                     sources=[
-                        Source(conversation_id="c1", user_id=["alice"]),
-                        Source(user_id=["carol"]),
+                        Source(conversation_id="c1", user_ids=["alice"]),
+                        Source(user_ids=["carol"]),
                     ],
                     anchors=[{"key": "file:a.py", "x": 1}, {"path": "b.py"}],
                     entries=[Decision(content="d", chat_time=chat, user_ids=["alice"],
@@ -627,7 +568,7 @@ def test_derived_columns_and_topic_times_are_written(pg_db):
 
     apply_update(
         expected_version=1,
-        add_sources=[Source(conversation_id="c2", user_id=["dave"])],
+        add_sources=[Source(conversation_id="c2", user_ids=["dave"])],
         anchors=[{"key": "k"}],
     )
     ids, keys, commit_time2, extra, first2, last2, create_time2, update_time2 = _row(
@@ -657,16 +598,16 @@ def test_write_change_set_runs_in_the_callers_transaction(pg_db):
 
     from psycopg2.extras import RealDictCursor
 
-    from memos.project_dbs.item import Domain, TopicChangeSet, TopicCreate
+    from memos.project_dbs.item import TopicChangeSet, TopicCreate
     from memos.project_dbs.postgres import write_change_set
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     stamp = datetime(2026, 2, 2, tzinfo=timezone.utc)
     change_set = TopicChangeSet(
         space_id=space.id,
         accept_time=datetime.now(timezone.utc),
         creates=[
-            TopicCreate(domain="开发", topic_name="n", topic_summary="s", topic_description="d",
+            TopicCreate(topic_name="n", topic_summary="s", topic_description="d",
                         first_chat_time=stamp, last_chat_time=stamp)
         ],
     )  # fmt: skip
@@ -689,14 +630,13 @@ def test_reads_expose_active_entries_only(pg_db):
     from datetime import datetime, timezone
 
     from memos.project_dbs.item import (
-        Domain,
         Experience,
         TopicChangeSet,
         TopicCreate,
     )
 
     now = datetime.now(timezone.utc)
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     card = {"task_intent": "a", "problem": "b", "principle": "c"}
     (created,) = pg_db.apply_changes(
         None,
@@ -704,7 +644,7 @@ def test_reads_expose_active_entries_only(pg_db):
             space_id=space.id,
             accept_time=now,
             creates=[
-                TopicCreate(domain="开发", topic_name="n", topic_summary="s",
+                TopicCreate(topic_name="n", topic_summary="s",
                             topic_description="d", first_chat_time=now, last_chat_time=now,
                             entries=[Experience(content="", chat_time=now, user_ids=[],
                                                 extra={"card": card})])
@@ -722,10 +662,9 @@ def test_reads_expose_active_entries_only(pg_db):
 
 
 def test_deleting_topics_unfiles_episodes(pg_db):
-    from memos.project_dbs.item import Domain
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
     a, b = add_topic(pg_db, space.id, "开发"), add_topic(pg_db, space.id, "开发")
     ea, eb = _episode(pg_db, space.id, a, 1, 2), _episode(pg_db, space.id, b, 3, 4)
     sql = "SELECT topic_id FROM project_memory.episodes WHERE id = %s"
@@ -735,11 +674,10 @@ def test_deleting_topics_unfiles_episodes(pg_db):
 
 
 def test_clear_space_deletes_topics_and_episodes_and_resets_formation(pg_db):
-    from memos.project_dbs.item import Domain
     from tests.project_dbs.conftest import add_topic
 
-    space, _ = pg_db.create_space("p", "s", domains=[Domain(domain="开发")])
-    other, _ = pg_db.create_space("p", "o", domains=[Domain(domain="开发")])
+    space = pg_db.create_space("p", "s")
+    other = pg_db.create_space("p", "o")
     topic = add_topic(pg_db, space.id, "开发")
     filed, unfiled = _episode(pg_db, space.id, topic, 1, 2), _episode(pg_db, space.id, None, 3, 4)
     kept = _episode(pg_db, other.id, None, 1, 4)
@@ -750,15 +688,18 @@ def test_clear_space_deletes_topics_and_episodes_and_resets_formation(pg_db):
             (space.id,),
         )
         cur.execute(
-            """INSERT INTO project_memory.messages (project_id, conversation_key, message_id,
-                   msg_seq, role, content, chat_time, accept_time, task_id, content_sha256)
-               VALUES ('p', 'c1', 'm1', 1, 'user', 'x', now(), now(), 't', 'h')"""
+            """INSERT INTO project_memory.messages (id, project_id, conversation_key, message_id,
+                   message_seq, turn_seq, chunk_seq, role, chunk_kind, source_path,
+                   source_start, source_end, content, token_count, chat_time, accept_time,
+                   task_id)
+               VALUES ('row_m1', 'p', 'c1', 'm1', 1, 1, 1, 'user', 'dialog', '/content', 0, 1,
+                       'x', 1, now(), now(), 't')"""
         )
     assert pg_db.clear_space(space.id) is None
     sql = "SELECT count(*) FROM project_memory.episodes WHERE id = ANY(%s)"
     assert _row(pg_db, sql, ([filed, unfiled],)) == (0,)
     assert _row(pg_db, sql, ([kept],)) == (1,)  # other spaces are untouched
-    assert pg_db.list_topics(space.id).total == 0 and pg_db.list_domains(space.id)
+    assert pg_db.list_topics(space.id).total == 0 and pg_db.get_space(space.id) is not None
     assert _row(
         pg_db,
         """SELECT clear_time IS NOT NULL, last_formation_time, formation_version
@@ -781,21 +722,21 @@ def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
     """schema_name moves every table, query and the text search configuration."""
     from datetime import datetime, timezone
 
-    from memos.project_dbs.item import Decision, Domain, TopicChangeSet, TopicCreate
+    from memos.project_dbs.item import Decision, TopicChangeSet, TopicCreate
     from memos.project_dbs.postgres import PostgresProjectDB
 
     schema = scratch_schema("pm_custom_schema_test")
     store = PostgresProjectDB(_config(pg_db, schema_name=schema))
     try:
         now = datetime.now(timezone.utc)
-        space, _ = store.create_space("p", "s", domains=[Domain(domain="dev")])
+        space = store.create_space("p", "s")
         (created,) = store.apply_changes(
             None,
             TopicChangeSet(
                 space_id=space.id,
                 accept_time=now,
                 creates=[
-                    TopicCreate(domain="dev", topic_name="rollback", topic_summary="s",
+                    TopicCreate(topic_name="rollback", topic_summary="s",
                                 topic_description="d", first_chat_time=now, last_chat_time=now,
                                 embedding=[1.0] + [0.0] * (DIM - 1),
                                 entries=[Decision(content="rollback first", chat_time=now,
@@ -807,7 +748,7 @@ def test_custom_schema_name_is_used_everywhere(pg_db, scratch_schema):
         assert [t.id for t in store.list_topics(space.id).items] == [topic_id]
         (decision,) = store.list_entries(topic_id, "decision").items
         assert store.get_entry(decision.id).content == "rollback first"
-        assert store.assert_spaces([space.id], ["dev"])[0].id == space.id
+        assert store.assert_spaces([space.id])[0].id == space.id
         assert store.search_topics_by_fulltext(None, [space.id], "rollback")[0].topic.id == topic_id
         assert store.search_entries_by_fulltext(None, [space.id], "rollback", topic_ids=[topic_id])[
             0
