@@ -705,7 +705,7 @@
           "Server API"
         ],
         "summary": "Get memory by id",
-        "description": "Read a project topic, decision, experience, or timeline entry directly in data by ID.\n\nPersonal memory IDs continue to use the personal memory lookup.",
+        "description": "Read a project topic, decision, experience, or timeline entry directly in data by ID.\n\nProject topics and decisions include the stored modification timestamp in `update_time`.\nPersonal memory IDs continue to use the personal memory lookup.",
         "operationId": "get_memory_by_id_product_get_memory__memory_id__get",
         "parameters": [
           {
@@ -2215,7 +2215,7 @@
               }
             ],
             "title": "Filter",
-            "description": "Optional metadata filter applied to memory search results. Supports nested \"and\" / \"or\" conditions and comparison operators such as \"gt\" for fields like \"id\", \"created_at\", or other indexed metadata. Example: {\"and\": [{\"id\": \"uuid-xxx\"}, {\"created_at\": {\"gt\": \"2024-01-01\"}}]}"
+            "description": "Optional metadata filter applied to memory search results. Supports nested \"and\" / \"or\" conditions and comparison operators such as \"gt\" for fields like \"id\", \"created_at\", or other indexed metadata. Example: {\"and\": [{\"id\": \"uuid-xxx\"}, {\"created_at\": {\"gt\": \"2024-01-01\"}}]} Project memory supports only created_at and updated_at with ISO dates or timestamps, eq/gt/gte/lt/lte, and nested and/or conditions."
           },
           "internet_search": {
             "type": "boolean",

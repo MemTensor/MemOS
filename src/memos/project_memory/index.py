@@ -45,6 +45,7 @@ class Experience(Entry):
 
 
 class Decision(Entry):
+    update_time: str | None = None
     user_labels: dict[str, str] = Field(default_factory=dict)
     history: list[Statement] = Field(default_factory=list)
     conflicts: list[Statement] = Field(default_factory=list)
