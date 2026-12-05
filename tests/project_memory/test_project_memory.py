@@ -26,34 +26,6 @@ from memos.project_memory.types import (
 # ── 领域 ───────────────────────────────────────────────────────────────────
 
 
-def test_domains_stored_without_an_id_get_a_stable_one():
-    """加 domain_id 之前写入的领域：每次读到同一个 ID，写回后保存下来，改名也不变。"""
-    from memos.project_memory.types import Space
-
-    stored = {
-        "space_id": "space-1",
-        "space_name": "S",
-        "domains": [{"name": "代码开发", "description": "d"}, {"name": "产品设计"}],
-    }
-    first, again = Space.from_props(stored), Space.from_props(stored)
-    ids = [d.domain_id for d in first.domains]
-    assert all(ids) and len(set(ids)) == 2 and ids == [d.domain_id for d in again.domains]
-    assert Space.from_props({**stored, "space_id": "space-2"}).domains[0].domain_id != ids[0]
-
-    first.domains[0].name = "工程开发"
-    saved = first.to_props()
-    assert saved["domains"][0] == {"name": "工程开发", "description": "d", "domain_id": ids[0]}
-    assert [d.domain_id for d in Space.from_props(saved).domains] == ids
-    assert first.to_api()["domains"][1] == {
-        "domain_id": ids[1],
-        "name": "产品设计",
-        "description": "",
-    }
-
-
-# ── 决策 ───────────────────────────────────────────────────────────────────
-
-
 def _decision() -> Decision:
     return Decision(
         id="d1",
@@ -67,33 +39,65 @@ def _decision() -> Decision:
     )
 
 
-def test_decide_owner_rewrites_non_owner_conflicts_old_message_cannot_rewrite():
+def _draft(content="B 方案", message="m1", time="2026-10-30T10:00:00+08:00", **extra):
+    return DecisionDraft(message, "q", content, user_id="user_b", name="用户B", time=time, **extra)
+
+
+@pytest.mark.parametrize(
+    ("row", "action", "target"),
+    [
+        ({"decision_id": None, "action": "add"}, "add", None),
+        ({"decision_id": "d1", "action": "reaffirm"}, "join", "d1"),
+        ({"decision_id": "d1", "action": "revise"}, "rewrite", "d1"),
+        ({"decision_id": "d1", "action": "join"}, "join", "d1"),  # earlier vocabulary
+        ({"decision_id": "d1", "action": "rewrite"}, "rewrite", "d1"),
+        ({"decision_id": "d1", "action": "conflict"}, "rewrite", "d1"),
+        ({"decision_id": "d9", "action": "revise"}, "add", None),  # not recalled
+    ],
+)
+def test_decide_returns_the_guarded_action(row, action, target):
+    plan = dec.decide(_draft(), row, {"d1": _decision()})
+    assert (plan.action, plan.decision_id) == (action, target)
+
+
+def test_another_users_different_conclusion_is_kept_as_a_conflict():
     d = _decision()
-    owner = DecisionDraft(
-        "m1", "q", "B 方案", user_id="user_b", name="用户B", time="2026-10-30T10:00:00+08:00"
-    )
-    other = DecisionDraft(
-        "m2", "q", "B 方案", user_id="user_c", name="用户C", time="2026-10-30T10:00:00+08:00"
-    )
-    old = DecisionDraft(
-        "m3", "q", "B 方案", user_id="user_b", name="用户B", time="2026-10-28T10:00:00+08:00"
-    )
-    row = {"decision_id": "d1", "same_as": None, "action": "rewrite"}
-    assert dec.decide(owner, row, {"d1": d}).action == "rewrite"
-    assert dec.decide(other, row, {"d1": d}).action == "conflict"
-    p = dec.decide(old, row, {"d1": d})
-    assert p.action == "conflict" and p.guarded, "早于当前结论的话不能改写"
-    # Relaying that the owner agreed is not the owner's own change.
-    relayed = DecisionDraft(
-        "m4",
-        "q",
-        "B 方案",
-        user_id="user_c",
-        name="用户C",
-        time="2026-10-30T10:00:00+08:00",
-        approved_by=["用户B"],
-    )
-    assert dec.decide(relayed, row, {"d1": d}).action == "conflict"
+    other = DecisionDraft("m2", "改成 B", "B 方案", user_id="user_c", name="用户C",
+                          time="2026-10-30T10:00:00+08:00", change_reason="A 方案太慢")  # fmt: skip
+    plan = dec.decide(other, {"decision_id": "d1", "action": "revise"}, {"d1": d})
+    assert plan.action == "conflict" and plan.guarded
+    after, _ = dec.apply(d, plan, other, "conv")
+    assert (after.content, after.user_ids, after.history) == ("A 方案", ["user_b"], [])
+    (conflict,) = after.conflicts
+    assert (conflict.content, conflict.user_ids, conflict.sources[0].message_id) == (
+        "B 方案", ["user_c"], "m2"
+    )  # fmt: skip
+    assert after.version == d.version + 1 and d.content == "A 方案", "输入不变"
+
+
+def test_reaffirm_keeps_the_conclusion_and_takes_the_later_time():
+    d = _decision()
+    later_draft = _draft("A 方案", time="2026-10-31T10:00:00+08:00")
+    after, _ = dec.apply(d, dec.Plan(action="reaffirm", decision_id="d1"), later_draft, "c")
+    assert (after.content, after.history) == ("A 方案", [])
+    assert after.time == "2026-10-31T10:00:00+08:00"
+    earlier, _ = dec.apply(d, dec.Plan(action="reaffirm"), _draft("A 方案", time="2026-10-01"), "c")
+    assert earlier.time == d.time, "重申不把时间往回拨"
+    newcomer = DecisionDraft("m5", "q", "A 方案", user_id="user_c", name="用户C", time="")
+    joined, _ = dec.apply(d, dec.Plan(action="reaffirm"), newcomer, "c")
+    assert joined.user_ids == ["user_b", "user_c"]
+
+
+def test_a_late_older_statement_never_overrides_the_newer_conclusion():
+    old = _draft(time="2026-10-28T10:00:00+08:00")
+    plan = dec.decide(old, {"decision_id": "d1", "action": "revise"}, {"d1": _decision()})
+    assert plan.action == dec.OP_SKIP and plan.guarded
+
+
+def test_revising_to_the_same_text_is_a_join():
+    same = _draft("A  方案")
+    plan = dec.decide(same, {"decision_id": "d1", "action": "revise"}, {"d1": _decision()})
+    assert (plan.action, plan.same_as) == ("join", "current") and plan.guarded
 
 
 def test_join_preserves_the_submitters_of_each_quote():
@@ -117,92 +121,34 @@ def test_join_preserves_the_submitters_of_each_quote():
     assert "new-speaker" in updated.user_ids
 
 
-def test_complete_decision_update_requires_explicit_option_comparison():
+def test_complete_decision_update_requires_add_or_an_existing_decision():
     target = _decision()
-    draft = DecisionDraft("m", "q", target.content, user_id="user_b")
-    row = {"n": 1, "decision_id": target.id, "action": "join"}
     hub = Mock()
-    hub.write.return_value = {"results": [row]}
 
-    with pytest.raises(ModelError, match="same_as"):
-        dec.update(hub, [draft], [target], "Topic", require_complete=True)
+    def answer(**row):
+        hub.write.return_value = {"results": [{"n": 1, **row}]}
+        return dec.update(hub, [_draft()], [target], "Topic", require_complete=True)
 
-    row["same_as"] = None
-    assert dec.update(hub, [draft], [target], "Topic", require_complete=True) == [row]
-    row["same_as"] = "current"
-    assert dec.update(hub, [draft], [target], "Topic", require_complete=True) == [row]
-
-
-def test_resolve_needs_informed_on_every_item():
-    d = _decision()
-    d.conflicts = [dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], [])]
-    draft = DecisionDraft(
-        "m",
-        "q",
-        "B 方案",
-        final=True,
-        listed=["A 方案"],
-        user_id="user_b",
-        name="用户B",
-        time="2026-10-31T10:00:00+08:00",
-    )
-    partial = {
-        "decision_id": "d1",
-        "same_as": "c1",
-        "action": "resolve",
-        "informed": {"current": "A 方案"},
-    }
-    assert dec.decide(draft, partial, {"d1": d}).action == "join", "没把各项都说给他听，不拍板"
-    repeated = {**partial, "informed": {"current": "A 方案", "c1": "A 方案"}}
-    assert dec.decide(draft, repeated, {"d1": d}).action == "join"
-    draft.listed = ["A 方案", "A  方案"]
-    repeated = {**partial, "informed": {"current": "A 方案", "c1": "A  方案"}}
-    assert dec.decide(draft, repeated, {"d1": d}).action == "join"
-    malformed = {**partial, "informed": ["current", "c1"]}
-    assert dec.decide(draft, malformed, {"d1": d}).action == "join"
-    draft.listed = ["A 方案", "B 方案"]
-    full = {**partial, "informed": {"current": "A 方案", "c1": "B 方案"}}
-    plan = dec.decide(draft, full, {"d1": d})
-    assert plan.action == "resolve"
-    after, plan = dec.apply(d, plan, draft, "c")
-    assert (
-        after.content == "B 方案"
-        and after.conflicts == []
-        and [h.content for h in after.history] == ["A 方案"]
-    )
-    assert set(after.user_ids) == {"user_c", "user_b"}
+    assert answer(decision_id=None, action="add")[0]["action"] == "add"
+    assert answer(decision_id="d1", action="revise")[0]["action"] == "revise"
+    assert answer(decision_id="d1", action="conflict")[0]["action"] == "conflict"
+    assert answer(decision_id="d1", same_as="current", action="resolve")[0]["action"] == "resolve"
+    for bad in (
+        {"decision_id": None, "action": "revise"},
+        {"action": "add"},
+        {"decision_id": "d9", "action": "reaffirm"},
+        {"decision_id": "d1", "action": "add"},
+        {"decision_id": "d1", "same_as": "c9", "action": "join"},
+        {"decision_id": "d1", "action": "skip"},
+    ):
+        with pytest.raises(ModelError, match="Decision update"):
+            answer(**bad)
 
 
-def test_member_switching_item_moves_emptied_conflict_to_history():
-    d = _decision()
-    d.conflicts = [dec.ConflictItem(1, "B 方案", "t1", ["user_c"], [])]
-    draft = DecisionDraft(
-        "m", "q", "A 方案", user_id="user_c", name="用户C", time="2026-10-31T10:00:00+08:00"
-    )
-    plan = dec.decide(
-        draft, {"decision_id": "d1", "same_as": "current", "action": "join"}, {"d1": d}
-    )
-    after, plan = dec.apply(d, plan, draft, "c")
-    assert after.conflicts == [] and after.history[0].content == "B 方案", (
-        "被移空的不一致结论进历史，不凭空消失"
-    )
-    assert set(after.user_ids) == {"user_b", "user_c"}
-
-
-def test_owner_switching_merges_into_that_item():
-    """负责人是当前结论唯一的人，却改去支持某一项不一致结论：并入那一项，原结论进历史。"""
-    d = _decision()
-    d.user_ids = ["user_b"]
-    d.conflicts = [dec.ConflictItem(1, "B 方案", "2026-10-30T10:00:00+08:00", ["user_c"], [])]
-    draft = DecisionDraft(
-        "m", "q", "B 方案", user_id="user_b", name="用户B", time="2026-10-31T10:00:00+08:00"
-    )
-    plan = dec.decide(draft, {"decision_id": "d1", "same_as": "c1", "action": "join"}, {"d1": d})
-    assert plan.action == "join"
-    after, plan = dec.apply(d, plan, draft, "c")
-    assert after.content == "B 方案" and after.conflicts == []
-    assert set(after.user_ids) == {"user_b", "user_c"}
-    assert after.history[0].content == "A 方案"
+def test_decision_update_keeps_conflict_and_resolution_vocabulary():
+    for word in ("same_as", "conflict", "resolve", "rewrite", "join", "adopts"):
+        assert word in dec.DECISION_UPDATE
+    assert "不同用户" in dec.DECISION_UPDATE and "同一位用户" in dec.DECISION_UPDATE
 
 
 def test_invariant_owner_not_empty():
@@ -212,29 +158,14 @@ def test_invariant_owner_not_empty():
         d.check()
 
 
-def test_sibling_rules_from_one_message_never_rewrite_each_other():
+def test_sibling_rules_from_one_message_never_revise_each_other():
     d = _decision()
     d.sources = [Source("conv", "m-sample", "留样 125 克，保存 48 小时。")]
-    sibling = DecisionDraft(
-        "m-sample",
-        "留样 125 克，保存 48 小时。",
-        "每道菜留样 125 克。",
-        user_id="user_b",
-        name="用户B",
-        time="2026-10-30T10:00:00+08:00",
-    )
-    row = {"decision_id": "d1", "same_as": None, "action": "rewrite"}
+    sibling = _draft("每道菜留样 125 克。", message="m-sample")
+    row = {"decision_id": "d1", "action": "revise"}
     plan = dec.decide(sibling, row, {"d1": d})
     assert plan.action == "add" and plan.decision_id is None and plan.guarded
-    later = DecisionDraft(
-        "m-later",
-        "q",
-        "每道菜留样 150 克。",
-        user_id="user_b",
-        name="用户B",
-        time="2026-10-30T10:00:00+08:00",
-    )
-    assert dec.decide(later, row, {"d1": d}).action == "rewrite"
+    assert dec.decide(_draft("每道菜留样 150 克。", "m-later"), row, {"d1": d}).action == "rewrite"
 
 
 # ── 经验 ───────────────────────────────────────────────────────────────────

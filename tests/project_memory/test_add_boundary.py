@@ -1,9 +1,13 @@
 import pytest
 
 from memos.project_memory.add_boundary import (
-    boundary_questions,
-    judge_boundary,
-    parse_answers,
+    CloseRules,
+    continuation_questions,
+    judge_continuation,
+    judge_switch,
+    parse_continuation,
+    parse_switch,
+    switch_questions,
     unjudged,
 )
 from memos.project_memory.judge import Answer, ModelError
@@ -26,52 +30,126 @@ TURNS = [
     {"member": "重试间隔也加上指数退避", "agent": "已加上"},
     {"member": "另外看下税务规则里的起征点怎么算", "agent": "起征点为 5000"},
 ]
+PREVIOUS_TURN = {"member": "先看下导出接口的重试", "agent": "看过了"}
 PREVIOUS = {"episode_summary": "导出接口重试", "topic_name": "导出重试"}
 
 
-def test_a_single_turn_without_history_needs_no_call():
-    judge = Judge({})
-    boundary = judge_boundary(judge, TURNS[:1], None)
-    assert judge.calls == [] and boundary.starts == (0,) and not boundary.judged
+# ── work switch, judged per Turn at Add time ───────────────────────────────
 
 
-def test_questions_are_one_yes_no_per_turn_plus_continuation():
-    questions = boundary_questions(TURNS, PREVIOUS)
-    assert list(questions) == ["t1", "t2", "continues"]
+def test_one_question_per_new_turn():
+    questions = switch_questions(TURNS, PREVIOUS_TURN)
+    assert list(questions) == ["t0", "t1", "t2"]
     assert all(spec["type"] == "noul" for spec in questions.values())
-    assert "`rule`" in questions["t1"]["instructions"]
-    assert "continues" not in boundary_questions(TURNS, None)
+    assert "`rule`" in questions["t0"]["instructions"]
 
 
-def test_the_episode_splits_before_each_turn_answered_yes():
-    judge = Judge({"t1": "no", "t2": "yes", "continues": "yes"})
-    boundary = judge_boundary(judge, TURNS, PREVIOUS)
+def test_a_lone_turn_with_nothing_before_it_needs_no_call():
+    judge = Judge({})
+    assert judge_switch(judge, TURNS[:1], None).starts == ()
+    assert judge.calls == []
+
+
+def test_a_turn_answered_yes_starts_another_work():
+    judge = Judge({"t0": "no", "t1": "no", "t2": "yes"})
+    switch = judge_switch(judge, TURNS, PREVIOUS_TURN)
     scope, state, _ = judge.calls[0]
-    assert scope == "episode.boundary" and state["previous"]["topic_name"] == "导出重试"
-    assert boundary.starts == (0, 2) and boundary.split and boundary.continues_previous
+    assert scope == "episode.switch"
+    assert next(row["before"] for row in state["turns"])["member"] == PREVIOUS_TURN["member"]
+    assert switch.starts == (2,) and switch.judged
+
+
+def test_the_first_new_turn_is_compared_with_the_open_episode():
+    judge = Judge({"t0": "yes"})
+    assert judge_switch(judge, TURNS[:1], PREVIOUS_TURN).starts == (0,)
+
+
+@pytest.mark.parametrize("answer", ["no", "unsure"])
+def test_doubt_keeps_the_turn_in_its_episode(answer):
+    judge = Judge({"t0": answer, "t1": answer, "t2": answer})
+    assert judge_switch(judge, TURNS, PREVIOUS_TURN).starts == ()
+
+
+def test_an_outage_keeps_the_episode_together_and_does_not_fail_the_add():
+    judge = Judge(ModelError("judge down"))
+    assert judge_switch(judge, TURNS, PREVIOUS_TURN).starts == ()
+    assert judge_switch(None, TURNS, PREVIOUS_TURN).starts == ()
+
+
+def test_a_missing_switch_answer_raises_for_the_caller_to_fall_back():
+    with pytest.raises(ModelError):
+        parse_switch({"t0": Answer("t0", "no")}, TURNS, PREVIOUS_TURN)
+    with pytest.raises(ModelError):
+        parse_switch(None, TURNS, PREVIOUS_TURN)
+
+
+# ── continuation, asked at extraction ──────────────────────────────────────
+
+
+def test_continuation_is_one_question_about_the_first_turn():
+    questions = continuation_questions(PREVIOUS)
+    assert list(questions) == ["continues"]
+    assert "continues" not in continuation_questions(None)
 
 
 @pytest.mark.parametrize(
     ("continues", "expected"), [("yes", True), ("unsure", True), ("no", False)]
 )
-def test_unsure_never_splits_and_counts_as_continuing(continues, expected):
-    judge = Judge({"t1": "unsure", "t2": "unsure", "continues": continues})
-    boundary = judge_boundary(judge, TURNS, PREVIOUS)
+def test_unsure_counts_as_continuing(continues, expected):
+    judge = Judge({"continues": continues})
+    boundary = judge_continuation(judge, TURNS, PREVIOUS)
+    scope, state, questions = judge.calls[0]
+    assert scope == "episode.boundary" and list(questions) == ["continues"]
+    assert state["previous"]["topic_name"] == "导出重试"
+    assert state["turn"]["member"] == TURNS[0]["member"]
     assert boundary.starts == (0,) and boundary.continues_previous is expected
 
 
 def test_continuation_needs_a_previous_episode():
-    answers = {"t1": Answer("t1", "no"), "t2": Answer("t2", "no")}
-    assert not parse_answers(answers, TURNS, None).continues_previous
+    judge = Judge({})
+    bounding = judge_continuation(judge, TURNS, None)
+    assert judge.calls == [] and not bounding.continues_previous and not bounding.judged
+    assert not parse_continuation({}, None).continues_previous
 
 
-def test_missing_answers_raise_for_the_stage_to_retry():
+def test_missing_continuation_answer_raises_for_the_stage_to_retry():
     with pytest.raises(ModelError):
-        parse_answers({"t1": Answer("t1", "yes")}, TURNS, PREVIOUS)
+        parse_continuation({}, PREVIOUS)
     with pytest.raises(ModelError):
-        parse_answers(None, TURNS, PREVIOUS)
+        parse_continuation(None, PREVIOUS)
 
 
-def test_judge_outage_falls_back_to_one_segment_that_keeps_the_previous_topic():
+def test_judge_outage_falls_back_to_one_episode_that_keeps_the_previous_topic():
     assert unjudged(PREVIOUS).starts == (0,) and unjudged(PREVIOUS).continues_previous
     assert not unjudged(None).continues_previous
+
+
+# ── closure rules, all owned by M02 ───────────────────────────────────────
+
+
+def test_before_turn_closes_only_on_a_gap():
+    """A work switch is S1's (it splits the closed Episode); domains play no part in Add."""
+    rules = CloseRules()
+    assert rules.before_turn(contiguous=False) == "interleaved"
+    assert rules.before_turn() is None
+
+
+def test_after_turn_counts_turns_volume_and_a_missing_conversation():
+    rules = CloseRules(max_turns=2, max_characters=100)
+    assert rules.after_turn(turns=1, characters=99) is None
+    assert rules.after_turn(turns=2, characters=99) == "turn_count"
+    assert rules.after_turn(turns=1, characters=100) == "volume"
+    assert rules.after_turn(turns=1, characters=1, has_conversation=False) == "no_conversation"
+
+
+def test_due_reason_prefers_idle_over_max_wait():
+    from datetime import datetime, timedelta, timezone
+
+    rules = CloseRules(idle_seconds=60, wait_seconds=120)
+    accepted = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    due = rules.close_due(accepted, accepted + timedelta(seconds=10))
+    assert due == accepted + timedelta(seconds=70)
+    assert rules.due_reason(accepted, due, accepted + timedelta(seconds=69)) is None
+    assert rules.due_reason(accepted, due, accepted + timedelta(seconds=70)) == "idle"
+    assert rules.due_reason(accepted, due, accepted + timedelta(seconds=120)) == "max_wait"
+    assert rules.due_reason(accepted, None, accepted + timedelta(seconds=999)) is None

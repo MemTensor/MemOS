@@ -1,24 +1,11 @@
-from memos.project_dbs.item import EntrySource, ExperienceSource, Source
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.views import entry_view
-
-
-def test_legacy_source_models_emit_member_lists():
-    for cls in (EntrySource, ExperienceSource, Source):
-        for legacy, expected in [
-            (None, []),
-            ("alice", ["alice"]),
-            (["alice", "bob"], ["alice", "bob"]),
-        ]:
-            data = cls.model_validate({"user_id": legacy}).model_dump()
-            assert "user_id" not in data
-            assert data["user_ids"] == expected
 
 
 def test_decision_views_keep_each_quote_and_its_submitters():
     quotes = [
         {"message_id": "a", "user_ids": ["alice", "bob"]},
-        {"message_id": "b", "user_id": "c"},
+        {"message_id": "b", "user_ids": ["c"]},
     ]
     decision = {
         "id": "decision_x",
@@ -26,13 +13,12 @@ def test_decision_views_keep_each_quote_and_its_submitters():
         "user_ids": ["owner"],
         "content": "choice",
         "sources": quotes,
-        "history": [{"content": "previous", "source": quotes[0], "change_sources": quotes}],
+        "history": [{"content": "previous", "sources": quotes[:1], "change_sources": quotes}],
         "conflicts": [{"content": "other", "sources": quotes}],
     }
     topic = topic_snapshot(
         {
             "id": "topic_x",
-            "domain": "default",
             "topic_name": "name",
             "topic_summary": "",
             "topic_description": "",

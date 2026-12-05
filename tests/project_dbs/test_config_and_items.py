@@ -17,7 +17,9 @@ from memos.project_dbs.item import (
     ExperienceCard,
     ExperienceExtra,
     JsonPart,
+    MessageAttachment,
     Source,
+    SourceMessage,
     Space,
     Topic,
     TopicChangeSet,
@@ -80,7 +82,7 @@ def test_decision_defaults_and_embedding_excluded():
     dumped = d.model_dump()
     assert dumped["entry_type"] == "decision" and dumped["status"] == EntryStatus.ACTIVE == 0
     assert dumped["history"] == [] and dumped["conflicts"] == []
-    assert dumped["extra"] == {"sources": [], "user_labels": {}}
+    assert dumped["extra"] == {"citations": [], "sources": [], "user_labels": {}}
     assert "embedding" not in dumped
     card = DecisionCard(content="A", chat_time=NOW, user_ids=[], embedding=[0.1])
     assert "embedding" not in card.model_dump()
@@ -90,7 +92,6 @@ def test_topic_assembles_entries():
     topic = Topic(
         id="topic_1",
         space_id="space_1",
-        domain="开发",
         topic_name="存储选型",
         topic_summary="s",
         topic_description="d",
@@ -119,7 +120,6 @@ def test_change_set_parses_creates_updates_and_entry_union():
             "accept_time": NOW,
             "creates": [
                 {
-                    "domain": "开发",
                     "topic_name": "n",
                     "topic_summary": "s",
                     "topic_description": "d",
@@ -147,7 +147,7 @@ def test_change_set_parses_creates_updates_and_entry_union():
     )
     assert [e.entry_type for e in change_set.creates[0].entries] == ["timeline", "experience"]
     update = change_set.updates[0]
-    assert (update.domain, update.topic_description, update.upsert_entries) == (None, None, [])
+    assert (update.topic_description, update.upsert_entries) == (None, [])
     assert update.last_chat_time is None
 
 
@@ -171,6 +171,16 @@ def test_build_project_db_config_from_env(monkeypatch):
     monkeypatch.setenv("EMBEDDING_DIMENSION", "768")
     config = build_project_db_config().config
     assert (config.host, config.port, config.embedding_dimension) == ("pg", 5433, 768)
+
+
+def test_project_db_pool_defaults_to_twenty_connections(monkeypatch):
+    """The Add queue's worker threads share the project_db pool with the API."""
+    from memos.api.handlers.config_builders import build_project_db_config
+
+    monkeypatch.setenv("PROJECT_DB_HOST", "pg")
+    monkeypatch.delenv("PROJECT_DB_MAX_CONN", raising=False)
+    assert build_project_db_config().config.maxconn == 20
+    assert PostgresProjectDBConfig(host="h", user="u", password="p", db_name="d").maxconn == 20
 
 
 def test_config_rejects_minconn_above_maxconn():
@@ -233,7 +243,7 @@ def test_json_parts_keep_unknown_keys_and_strict_models_reject_them():
 
 
 def test_topic_create_requires_chat_times():
-    base = {"domain": "d", "topic_name": "n", "topic_summary": "s", "topic_description": "d"}
+    base = {"topic_name": "n", "topic_summary": "s", "topic_description": "d"}
     with pytest.raises(ValidationError):
         TopicCreate(**base)
     with pytest.raises(ValidationError):  # modification times are written by storage
@@ -262,13 +272,36 @@ def test_source_and_space_shapes():
     assert Source().model_dump() == {"conversation_id": None, "user_ids": [], "agent_id": None}
     with pytest.raises(ValidationError):
         Source(user_ids="u1")
-    assert Source(user_id="u1").user_ids == ["u1"]
     space = Space(id="s", project_id="p", space_name="n", create_time=NOW, update_time=NOW)
     assert space.clear_time is None
 
 
 def test_conflict_card_carries_id_and_source():
     card = ConflictCard(
-        id="c1", content="C", chat_time=NOW, user_ids=["b"], source=EntrySource(message_id="m")
+        id="c1", content="C", chat_time=NOW, user_ids=["b"], sources=[EntrySource(message_id="m")]
     )
     assert card.model_dump()["sources"][0]["message_id"] == "m"
+
+
+def test_message_attachment_items():
+    """messages.attachments: one item per image or file part, parsed in the background."""
+    image = MessageAttachment(part_index=1, type="image", url="https://x/a.png")
+    assert (image.status, image.attempt, image.text, image.locations) == ("pending", 0, None, [])
+    done = MessageAttachment.model_validate(
+        {"part_index": 0, "type": "file", "filename": "a.md", "inline_text": "# A",
+         "status": "done", "text": "# A", "locations": [{"page": 1, "start": 0}],
+         "update_time": NOW.isoformat()}
+    )  # fmt: skip
+    assert done.locations[0].model_dump() == {"page": 1, "start": 0}
+    for bad in ({"type": "audio"}, {"status": "parsing"}):
+        with pytest.raises(ValidationError):
+            MessageAttachment.model_validate({"part_index": 0, "type": "image", **bad})
+    message = SourceMessage(
+        project_id="p", conversation_key="c", message_id="m", message_seq=1, role="user",
+        content="", chat_time=NOW, accept_time=NOW, task_id="t",
+        attachments=[image],
+    )  # fmt: skip
+    assert message.attachments == [image]
+    assert (
+        SourceMessage.model_validate({**message.model_dump(), "attachments": []}).attachments == []
+    )

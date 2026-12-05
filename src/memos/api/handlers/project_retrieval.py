@@ -25,7 +25,6 @@ from memos.project_memory.store import (
     MissingSpaceError,
     RetrievalStore,
     Scope,
-    UnknownDomainError,
 )
 from memos.project_memory.views import budget
 
@@ -193,8 +192,6 @@ async def search_project(
         )
     except MissingSpaceError as exc:
         raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
-    except UnknownDomainError as exc:
-        raise ProjectReadError(400, "DOMAIN_NOT_REGISTERED", "Unregistered domain") from exc
     except Exception as exc:
         logger.warning("Project retrieval failed (%s)", type(exc).__name__)
         raise HTTPException(500, "Project retrieval unavailable") from exc

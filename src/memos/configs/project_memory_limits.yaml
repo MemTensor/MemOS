@@ -25,3 +25,13 @@ experience: 400             # experience content (task_intent｜problem｜princi
 episode_summary: 400        # the extraction's Episode summary
 quote: 400                  # each source quote shown to assignment, Formation and decision merge
 metadata_input: 8000        # current facts given to the summary/description writer
+
+# Source chunks (message_chunks), in tokens counted by count_tokens_text unless noted.
+# A chunk never crosses one Add request (a Turn) or a conversation.
+chunk_dialog_tokens: 1024      # adjacent short user / assistant messages merge up to this
+chunk_split_tokens: 2048       # longer prose is split at paragraphs into chunk_dialog_tokens windows
+chunk_overlap_percent: 12      # ... that overlap by this share of a window
+chunk_tool_tokens: 2048        # a long tool result is split at line breaks into windows of this
+chunk_code_chars: 2000         # code and diffs: pieces merge up to this many non-whitespace characters
+chunk_section_min_tokens: 512  # attachment Markdown: sections merge to at least this ...
+chunk_section_max_tokens: 1024 # ... and at most this, keeping code blocks and tables whole

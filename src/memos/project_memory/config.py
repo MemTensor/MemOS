@@ -20,7 +20,8 @@
 | PROJECT_MEMORY_LIMITS_FILE | 无 | 长度上限的 YAML/JSON 文件，只写要改的键；默认值见 memos/configs/project_memory_limits.yaml |
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
-| PROJECT_MEMORY_NAIVE_TZ | 见说明 | 没带时区的时间按这个时区理解：Add 受理的 chat_time 只认偏移写法（如 `+08:00`，默认 `+00:00`）；读取时的日期 filter 按时区名（默认 `Asia/Shanghai`） |
+| PROJECT_MEMORY_ENTRY_TYPES | decision,experience,timeline | 启用的条目类型（逗号分隔，至少一个）；关闭的类型不抽取、不合并、不提交，也不计入 Topic 新建条件和 summary 输入，用于消融实验 |
+| PROJECT_MEMORY_NAIVE_TZ | UTC | Add 的无时区 chat_time 和读取时的无时区日期筛选共用该配置，可用 `Asia/Shanghai` 等时区名或 `+08:00` 等 UTC 偏移 |
 """
 
 from __future__ import annotations
@@ -28,10 +29,17 @@ from __future__ import annotations
 import logging
 import os
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 logger = logging.getLogger(__name__)
+
+ENTRY_TYPE_NAMES = ("decision", "experience", "timeline")
+ENTRY_TYPES_ENV = "PROJECT_MEMORY_ENTRY_TYPES"
 
 
 def _env(name: str, *fallbacks: str, default: str | None = None) -> str | None:
@@ -138,3 +146,33 @@ def postgres_config(embedding_dimension: int | None = None) -> dict[str, Any]:
         .strip()
         .lower(),
     }
+
+
+# ---------- entry types ----------
+def _checked_types(names: Iterable[str]) -> frozenset[str]:
+    selected = frozenset(names)
+    if unknown := sorted(selected - set(ENTRY_TYPE_NAMES)):
+        raise ValueError(
+            f"{ENTRY_TYPES_ENV} has unknown entry types {unknown}; "
+            f"choose from {', '.join(ENTRY_TYPE_NAMES)}"
+        )
+    if not selected:
+        raise ValueError(f"{ENTRY_TYPES_ENV} must enable at least one entry type")
+    return selected
+
+
+def parse_entry_types(raw: str | None) -> frozenset[str]:
+    """The entry types `PROJECT_MEMORY_ENTRY_TYPES` enables: a comma list of decision,
+    experience and timeline (case and spaces ignored); unset or blank enables all three."""
+    if raw is None or not raw.strip():
+        return frozenset(ENTRY_TYPE_NAMES)
+    return _checked_types(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+# Read once: a deployment switches types with a restart, never per request.
+ENTRY_TYPES = parse_entry_types(os.getenv(ENTRY_TYPES_ENV))
+
+
+def enabled_entry_types(selected: Iterable[str] | None = None) -> frozenset[str]:
+    """`selected` checked, or the configured types when None (Add's default everywhere)."""
+    return ENTRY_TYPES if selected is None else _checked_types(selected)
