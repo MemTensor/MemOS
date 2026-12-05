@@ -400,11 +400,10 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
-        end = {
-            "active": AddOutcome.STAGED,
-            "moved": AddOutcome.COMMITTED,
-        }.get(update["status"], AddOutcome.SKIPPED)
-        _set_staged(cursor, update["episode_id"], staged, end, target, now)
+        # A moved Episode stays staged until the carrier's S4 commits its entries and writes
+        # the receipt; only then does its Topic become part of the Episode.
+        end = AddOutcome.STAGED if update["status"] in ("active", "moved") else AddOutcome.SKIPPED
+        _set_staged(cursor, update["episode_id"], staged, end, None, now)
 
 
 def _finalize_episode(
@@ -471,6 +470,10 @@ def _receipt_moved(cursor: Any, changes: dict, ids: dict[str, str], now: Any, sk
                       AND stage = {int(AddStage.DONE)}""",
                 ([ids[edit["topic"]["id"]]], now, moved),
             )
+            cursor.execute(
+                "UPDATE episodes SET topic_id = %s WHERE id = ANY(%s::text[]) AND topic_id IS NULL",
+                (ids[edit["topic"]["id"]], moved),
+            )
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
@@ -509,6 +512,10 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if current["commit_key"] == key:
         return current["result"]
     now = scope["commit_clock"]
+    if scope["clear_time"] is not None and scope["clear_time"] >= current["accept_time"]:
+        # The Space was cleared after this batch was accepted: nothing is published, and the
+        # batch completes rather than failing against memory it no longer belongs to.
+        return _finalize_episode(cursor, changeset, current, key, {}, [], now)
     _fence(scope, current["accept_time"])
     formation = changeset["formation"]
     attached = bool(changeset.get("attachment"))
