@@ -749,6 +749,18 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     assert writer.calls[1][1]["running_summary"] == "先按 x 做"
     assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
     assert result["episode_summary"] == "先按 x 做，再看后续"
+    assert result["windows_done"] == 2
+    assert result["carry"] == {"unresolved": ["是否采用 x"]}
+
+
+def test_an_episode_without_messages_has_no_window():
+    from unittest.mock import Mock
+
+    writer = Mock()
+    result = extract_episode(writer, {"id": "episode"}, [])
+
+    assert not writer.write.called
+    assert (result["windows_done"], result["carry"]) == (0, None)
 
 
 def test_extraction_windows_keep_a_multiple_user_request_intact():

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.exceptions import SpaceNotFoundError
-from memos.project_dbs.item import AddOutcome
+from memos.project_dbs.item import add_status
 
 from .types import Space
 
@@ -90,7 +90,7 @@ class ProjectMemoryService:
         jobs = self.project_db.get_task_jobs(task_id)
         if not jobs:
             return None
-        status = min((_OUTCOME_STATUS[job.outcome] for job in jobs), key=_STATUS_PRIORITY.index)
+        status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)
         memory_ids = sorted({topic for job in jobs for topic in job.topic_ids or []})
         project: dict[str, Any] = {"memory_ids": memory_ids}
         if status == "failed":
@@ -116,13 +116,5 @@ def _space_name(space_name: str) -> str:
 
 # ═════════════════════════════════ 任务状态读取 ══════════════════════════════
 
-# Open and queued Episodes remain in progress until their Add work finishes.
-_OUTCOME_STATUS = {
-    AddOutcome.PENDING: "in_progress",
-    AddOutcome.COMMITTED: "completed",
-    AddOutcome.STAGED: "completed",
-    AddOutcome.SKIPPED: "completed",
-    AddOutcome.FAILED: "failed",
-}
 # 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
 _STATUS_PRIORITY = ("in_progress", "failed", "completed")

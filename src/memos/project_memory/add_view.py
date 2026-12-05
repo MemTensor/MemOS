@@ -9,11 +9,12 @@ from typing import TYPE_CHECKING, Any
 from memos.project_dbs.item import AddStage
 
 from .add_attachment import reconcile_formation_plans
-from .add_store import json_value, record_event, stage_name
+from .add_store import json_value, record_event, stage_name, staged_jobs
 
 
 OPEN = int(AddStage.EPISODE_OPEN)
-DONE = int(AddStage.DONE)
+ORGANIZE_ENTRIES = int(AddStage.ORGANIZE_ENTRIES)
+FAILED = int(AddStage.FAILED)
 
 
 if TYPE_CHECKING:
@@ -39,11 +40,13 @@ class RelationalProjectView:
         cursor.execute(
             f"""WITH pending AS (
                     SELECT episode_id, stage FROM add_jobs
-                    WHERE space_id = %s AND outcome = 'pending' FOR UPDATE
+                    WHERE space_id = %s AND stage BETWEEN {OPEN} AND {ORGANIZE_ENTRIES}
+                    FOR UPDATE
                 )
-                UPDATE add_jobs j SET stage = {DONE}, outcome = 'failed', close_due_time = NULL,
+                UPDATE add_jobs j SET stage = {FAILED}, close_due_time = NULL,
                        next_retry_time = NULL, lease_token = NULL, lease_until = NULL,
-                       update_time = %s, error = %s,
+                       update_time = %s,
+                       error = %s::jsonb || jsonb_build_object('stage', pending.stage),
                        organize_result = CASE WHEN pending.stage = {OPEN}
                            THEN COALESCE(j.organize_result, '{{}}'::jsonb) || jsonb_build_object(
                                'close', jsonb_build_object('reason', 'space_cleared',
@@ -69,15 +72,17 @@ class RelationalProjectView:
                 row["id"],
                 "finished",
                 now,
-                stage=stage_name(DONE),
+                stage=stage_name(FAILED),
                 attempt=row["attempt"],
                 detail={"outcome": "failed", "reason": "SPACE_CLEARED"},
             )
+        # Archived staged Episodes lose their Drafts (skipped, not staged); Formation no
+        # longer lists them, and the Topics they waited for are being deleted.
         cursor.execute(
-            """UPDATE add_jobs SET outcome = 'skipped', update_time = %s,
-                      organize_result = jsonb_set(organize_result, '{staged,status}',
+            f"""UPDATE add_jobs SET drafts = '[]'::JSONB, update_time = %s,
+                      organize_result = jsonb_set(organize_result, '{{staged,status}}',
                                                   '"archived"'::jsonb)
-               WHERE space_id = %s AND outcome = 'staged'""",
+               WHERE space_id = %s AND {staged_jobs()}""",
             (now, space_id),
         )
         cursor.execute("DELETE FROM topics WHERE space_id = %s RETURNING id", (space_id,))

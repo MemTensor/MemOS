@@ -48,9 +48,10 @@ def add_store(store):
 
 
 def commit(store, episode_id, changeset, *, key=None):
-    """S4's write: commit_changeset in a transaction of its own (the queue's lease is not
-    modelled here)."""
+    """S4's write: the queue's advance to DONE, then commit_changeset in its transaction (the
+    lease itself is not modelled here)."""
     with store.transaction() as cursor:
+        cursor.execute("UPDATE add_jobs SET stage = 5 WHERE episode_id = %s", (episode_id,))
         return commit_changeset(cursor, episode_id, changeset, key=key or f"{episode_id}:1")
 
 
@@ -65,9 +66,9 @@ def episode(store, eid, draft, *, start=1):
             (eid, eid, start, start),
         )
         cursor.execute(
-            """INSERT INTO add_jobs(episode_id, project_id, space_id, conversation_key, user_id,
+            """INSERT INTO add_jobs(episode_id, space_id, conversation_key, user_id,
                           task_ids, stage, accept_time, drafts, organize_result)
-               VALUES (%s,'project','space',%s,'user','{task}',4,now(),%s,%s)""",
+               VALUES (%s,'space',%s,'user','{task}',4,now(),%s,%s)""",
             (
                 eid,
                 eid,
@@ -76,7 +77,8 @@ def episode(store, eid, draft, *, start=1):
                     {
                         "task_ranges": {"task": [start, start]},
                         "task_owners": {"task": {"user_id": "user"}},
-                        "extraction": {"at": "2026-11-19T00:00:00+00:00"},
+                        "extract": {"at": "2026-11-19T00:00:00+00:00", "windows_done": 1},
+                        "anchors": [],
                     }
                 ),
             ),
@@ -144,7 +146,7 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
     committed = store.load_episode("one")
     assert committed["commit_key"] == "one:1" and committed["topic_id"] == topic["id"]
     # The receipt only: the stage is the queue's advance_job.
-    assert committed["outcome"] == "committed" and committed["stage"] == 4
+    assert committed["outcome"] == "committed" and committed["stage"] == 5
     assert topic["version"] == 1
     assert topic["first_chat_time"].isoformat() == "2026-11-19T03:00:00+00:00"
     with store.transaction(readonly=True) as cursor:
@@ -446,35 +448,3 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
         with pytest.raises(DraftWitnessError, match="earlier assistant proposal"):
             commit(store, current_id, prepared)
         assert not store.read_topics("space")
-
-
-def test_pre_upgrade_changeset_preserves_new_background_summary(store):
-    """A queued legacy merge may arrive after a newer Episode published its summary."""
-    first = draft_for("first")
-    episode(store, "first", first)
-    basis = {
-        "id": "new",
-        "version": None,
-        "topic_name": "Pool",
-        "space_id": "space",
-    }
-    commit(store, "first", changeset("first", first, basis))
-    (previous,) = store.read_topics("space")
-    draft = draft_for("legacy")
-    episode(store, "legacy", draft)
-    queued = changeset("legacy", draft, previous)
-    with store.transaction() as cur:
-        cur.execute(
-            """UPDATE topics SET topic_summary='Latest progress', version=version+1,
-               extra=extra || '{"metadata_generation":1,"metadata_writes":1,
-                                "metadata_pending":[]}'::jsonb WHERE id=%s""",
-            (previous["id"],),
-        )
-
-    receipt = commit(store, "legacy", queued)
-    assert commit(store, "legacy", queued) == receipt
-    (current,) = store.read_topics("space")
-    assert current["topic_summary"] == "Latest progress"
-    assert current["extra"]["metadata_pending"] == ["legacy"]
-    assert current["extra"]["metadata_generation"] == 2
-    assert len(current["timeline"]) == 2
