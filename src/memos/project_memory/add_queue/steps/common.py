@@ -11,7 +11,10 @@ into the `run` / `save` contract of `BaseStep`:
 - an error that no retry can fix (`TERMINAL_ERRORS`: the Space was cleared or removed, a Draft
   lost its source witness) ends the job at once: stage FAILED (6) with the error, instead of
   three identical failures. In save the business writes are rolled back to the savepoint
-  first.
+  first;
+- `RetryLaterError` from work or write releases the lease instead of failing: the job is not
+  claimable before next_retry_time, and it counts as an attempt only when the step says so
+  (S3 lost its classification to a concurrent Formation: discard and re-claim, no attempt).
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ from __future__ import annotations
 import time
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from memos.llms.usage import meter_usage
@@ -50,6 +53,16 @@ _ERROR_CODES = {"SPACE_CLEARED": 40902, "INVALID_EVIDENCE": 42201}
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class RetryLaterError(Exception):
+    """Release the claimed job and re-deliver it after `delay` (add_jobs.next_retry_time)."""
+
+    def __init__(self, delay: timedelta, *, count_attempt: bool = True, reason: str = "") -> None:
+        super().__init__(reason or "retry later")
+        self.delay = delay
+        self.count_attempt = count_attempt
+        self.reason = reason
 
 
 @dataclass(frozen=True)

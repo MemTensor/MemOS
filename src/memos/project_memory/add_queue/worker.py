@@ -5,16 +5,19 @@ from __future__ import annotations
 import random
 import threading
 
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from memos.context.context import ContextThreadPoolExecutor
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_memory.add_commit import VersionConflictError
+from memos.project_memory.judge import ModelError
+
+from .steps.common import RetryLaterError
 
 
 if TYPE_CHECKING:
-    from datetime import timedelta
-
     from memos.project_dbs.base import BaseProjectDB
     from memos.project_dbs.item import AddJob
 
@@ -25,6 +28,10 @@ logger = get_logger(__name__)
 
 # Waiting when there is nothing to claim: about 1s (±20%, so threads do not poll in step).
 IDLE_SECONDS = 1.0
+# Model and embedding services: back off by attempts; S4 conflicts: a few random seconds so
+# Episodes that conflicted together do not read and conflict together again.
+MODEL_RETRY_SECONDS = 5
+CONFLICT_RETRY_SECONDS = (1, 5)
 
 
 class Worker:
@@ -92,11 +99,33 @@ class Worker:
                 self.step.save(tx, job, result)
         except LeaseLostError:
             logger.info("Project Add job %s was taken over; result dropped", job.episode_id)
+        except RetryLaterError as retry:
+            self._retry(job, retry.delay, retry.count_attempt, retry)
+        except VersionConflictError as e:
+            delay = timedelta(seconds=random.uniform(*CONFLICT_RETRY_SECONDS))
+            self._retry(job, delay, True, e)
+        except ModelError as e:
+            delay = timedelta(seconds=MODEL_RETRY_SECONDS * 2 ** max(0, job.attempt))
+            self._retry(job, delay, True, e)
         except Exception as e:
             # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
             logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
                            int(job.stage), type(e).__name__)  # fmt: skip
             self._fail(job, e)
+
+    def _retry(self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception) -> None:
+        try:
+            self.db.retry_job(
+                job,
+                delay,
+                {"type": type(error).__name__, "message": str(error)[:2000]},
+                count_attempt=count_attempt,
+            )
+        except LeaseLostError:
+            logger.info("Project Add job %s was taken over; retry dropped", job.episode_id)
+        except Exception as e:
+            logger.warning("Project Add job %s: recording the retry failed (%s)",
+                           job.episode_id, type(e).__name__)  # fmt: skip
 
     def _fail(self, job: AddJob, error: Exception) -> None:
         try:

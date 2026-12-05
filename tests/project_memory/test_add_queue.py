@@ -120,6 +120,66 @@ def test_the_third_failure_marks_the_job_failed(pg_db, space):  # noqa: F811
     assert claim(pg_db) is None  # a failed job is not claimed again
 
 
+class RetryingExtract(FakeExtract):
+    """S2 stand-in whose run raises the retry the caller chose."""
+
+    def __init__(self, db, error):
+        super().__init__(db)
+        self.error = error
+
+    def run(self, job):
+        raise self.error
+
+
+def retry_row(pg_db, episode_id):  # noqa: F811
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT stage, attempt, lease_token, error, next_retry_time > now()
+               FROM project_memory.add_jobs WHERE episode_id = %s""",
+            (episode_id,),
+        )
+        return cur.fetchone()
+
+
+def test_a_retry_later_waits_without_counting_an_attempt(pg_db, space):  # noqa: F811
+    from memos.project_memory.add_queue.steps.common import RetryLaterError
+
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    step = RetryingExtract(
+        pg_db, RetryLaterError(timedelta(minutes=1), count_attempt=False, reason="ct_jobs")
+    )
+    Worker(pg_db, step, 1, LEASE).run_job(claim(pg_db))
+
+    stage, attempt, token, error, delayed = retry_row(pg_db, episode)
+    assert (stage, attempt, token, delayed) == (2, 0, None, True)
+    assert error == {"type": "RetryLaterError", "message": "ct_jobs", "stage": 2}
+    assert claim(pg_db) is None  # not claimable before next_retry_time
+
+
+def test_a_model_error_retries_with_an_attempt(pg_db, space):  # noqa: F811
+    from memos.project_memory.judge import ModelError
+
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    Worker(pg_db, RetryingExtract(pg_db, ModelError("model down")), 1, LEASE).run_job(claim(pg_db))
+
+    stage, attempt, token, error, delayed = retry_row(pg_db, episode)
+    assert (stage, attempt, token, delayed) == (2, 1, None, True)
+    assert error["type"] == "ModelError"
+
+
+def test_a_version_conflict_retries_with_an_attempt(pg_db, space):  # noqa: F811
+    from memos.project_memory.add_commit import VersionConflictError
+
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    Worker(pg_db, RetryingExtract(pg_db, VersionConflictError("changed")), 1, LEASE).run_job(
+        claim(pg_db)
+    )
+
+    stage, attempt, token, error, delayed = retry_row(pg_db, episode)
+    assert (stage, attempt, token, delayed) == (2, 1, None, True)
+    assert error["type"] == "VersionConflictError"
+
+
 def test_a_lost_lease_drops_the_result(pg_db, space):  # noqa: F811
     episode = add_job(pg_db, space, AddStage.EXTRACT)
     job = claim(pg_db)
