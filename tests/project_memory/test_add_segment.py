@@ -9,8 +9,10 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_dbs.item import AddStage
+from memos.project_dbs.message_rows import ROW_COLUMNS, rebuild_messages
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import SegmentStep, StepContext
+from memos.project_memory.add_turns import turn_skeleton
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import drain
@@ -75,15 +77,32 @@ def _jobs(store):
 
 
 def _turns(store):
+    """The Turns of the messages rows: their first message id, messages and rule skeleton."""
+    columns = ", ".join(ROW_COLUMNS)
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
-            """SELECT turn_id, message_ids, content, embedding IS NOT NULL AS embedded
-               FROM turns ORDER BY turn_id"""
+            f"""SELECT {columns}, turn_embedding IS NOT NULL AS embedded
+                FROM messages ORDER BY conversation_key, turn_seq, message_seq, chunk_seq"""
         )
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+    grouped: dict[tuple[str, int], list[dict]] = {}
+    for row in rows:
+        grouped.setdefault((row["conversation_key"], row["turn_seq"]), []).append(row)
+    turns = []
+    for group in grouped.values():
+        messages = rebuild_messages(group)
+        turns.append(
+            {
+                "turn_id": messages[0]["message_id"],
+                "message_ids": [message["message_id"] for message in messages],
+                "content": turn_skeleton(messages),
+                "embedded": all(row["embedded"] for row in group),
+            }
+        )
+    return turns
 
 
-def test_one_request_is_one_turn_and_a_switch_splits(add_store, project_db, space):
+def test_each_user_message_opens_a_turn_and_a_switch_splits(add_store, project_db, space):
     calls = []
     acceptance = AddAcceptance(add_store, db=project_db)
     _accept(acceptance, "t1", "Fix the export.", "And its retry.")
@@ -91,21 +110,23 @@ def test_one_request_is_one_turn_and_a_switch_splits(add_store, project_db, spac
     _accept(acceptance, "t3", "Docs: add the index.")
     (episode_id,) = acceptance.close_open("s")
     step = SegmentStep(
-        project_db, StepContext(add_store, _judge({"t1"}, calls=calls), embedder=_embedder)
+        project_db, StepContext(add_store, _judge({"t2"}, calls=calls), embedder=_embedder)
     )
     assert drain(project_db, [step]) == 1
 
-    # Three requests, three Turns over every non-system message of each request.
+    # Every user message opens a Turn; the assistant messages continue it.
     turns = _turns(add_store)
     assert [(t["turn_id"], t["message_ids"]) for t in turns] == [
-        ("t1:0", ["t1:0", "t1:0:a", "t1:1", "t1:1:a"]),
+        ("t1:0", ["t1:0", "t1:0:a"]),
+        ("t1:1", ["t1:1", "t1:1:a"]),
         ("t2:0", ["t2:0", "t2:0:a"]),
         ("t3:0", ["t3:0", "t3:0:a"]),
     ]
-    assert turns[0]["content"].startswith("成员：Fix the export.\nAnd its retry.")
-    assert all(t["embedded"] for t in turns)
+    assert turns[0]["content"].startswith("成员：Fix the export.")
+    # Turn vectors belong to the fast path after acceptance, not to S1.
+    assert not any(t["embedded"] for t in turns)
     ((scope, state),) = calls  # no previous Episode: only the switch question
-    assert scope == "episode.switch" and len(state["turns"]) == 3
+    assert scope == "episode.switch" and len(state["turns"]) == 4
 
     first, second = _jobs(add_store)
     assert first["episode_id"] == episode_id

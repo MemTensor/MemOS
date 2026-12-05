@@ -98,3 +98,57 @@ def task_status(add_store, project_db, task_id):
 
     service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
     return service.task_status(task_id)
+
+
+def insert_message(
+    cursor,
+    project_id: str,
+    conversation_key: str,
+    message_id: str,
+    message_seq: int,
+    role: str,
+    content: str,
+    *,
+    turn_seq: int | None = None,
+    chat_time=None,
+    accept_time=None,
+    task_id: str = "task",
+    agent_id: str | None = None,
+    tool_calls: list | None = None,
+    tool_call_id: str | None = None,
+    attachments: list | None = None,
+    schema: str = "",
+) -> None:
+    """Store one message the way acceptance does: as the rows of its fields (Add 04).
+
+    Times default to the database clock; turn_seq defaults to message_seq.
+    """
+    from datetime import datetime, timezone
+
+    from memos.project_dbs.postgres import insert_message_rows
+    from memos.project_memory.add_rows import message_rows
+
+    if chat_time is None or accept_time is None:
+        cursor.execute("SELECT now() AS now")
+        row = cursor.fetchone()
+        now = row["now"] if isinstance(row, dict) else row[0]
+        chat_time = chat_time or now
+        accept_time = accept_time or now
+    message = {
+        "project_id": project_id,
+        "conversation_key": conversation_key,
+        "message_id": message_id,
+        "message_seq": message_seq,
+        "turn_seq": message_seq if turn_seq is None else turn_seq,
+        "role": role,
+        "agent_id": agent_id,
+        "content": content,
+        "tool_calls": tool_calls,
+        "tool_call_id": tool_call_id,
+        "attachments": attachments or [],
+        "chat_time": chat_time if chat_time.tzinfo else chat_time.replace(tzinfo=timezone.utc),
+        "accept_time": accept_time,
+        "task_id": task_id,
+    }
+    assert isinstance(message["chat_time"], datetime)
+    insert_message_rows(cursor, message_rows(message), schema)

@@ -39,7 +39,7 @@ def no_other_jobs(pg_db):  # noqa: F811
 
 @pytest.fixture
 def space(pg_db):  # noqa: F811
-    space, _ = pg_db.create_space(f"queue-{uuid.uuid4().hex}", "s")
+    space = pg_db.create_space(f"queue-{uuid.uuid4().hex}", "s")
     yield space.id
     pg_db.delete_space(space.id)
 

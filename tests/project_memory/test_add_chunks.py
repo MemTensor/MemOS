@@ -1,4 +1,7 @@
-"""Pure unit tests of the source chunker (Add 04): one request's messages -> message_chunks."""
+"""Pure unit tests of the chunk rules that split one message into its rows (Add 04).
+
+A message never merges with its neighbours: the rows of a field only cover that field.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +13,9 @@ from itertools import pairwise
 import pytest
 
 from memos.configs.project_memory_limits import load_limits
-from memos.project_memory.add_chunks import ChunkSettings, chunk_attachments, chunk_messages
+from memos.project_dbs.message_rows import join_field
+from memos.project_memory.add_chunks import ChunkSettings
+from memos.project_memory.add_rows import message_rows, rows_of_messages
 
 
 T0 = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
@@ -32,16 +37,22 @@ SMALL = ChunkSettings(
 )
 
 
-def msg(seq, role, content="", *, tool_calls=None, attachments=None, chat_time=None):
+def msg(seq, role, content="", *, turn=1, tool_calls=None, attachments=None, chat_time=None):
     return {
+        "project_id": "p",
+        "conversation_key": "c",
         "message_id": f"m{seq}",
         "message_seq": seq,
+        "turn_seq": turn,
         "role": role,
+        "agent_id": None,
         "content": content,
         "tool_calls": tool_calls,
         "tool_call_id": "call" if role == "tool" else None,
         "attachments": attachments or [],
         "chat_time": chat_time or T0 + timedelta(seconds=seq),
+        "accept_time": T0,
+        "task_id": "t",
     }
 
 
@@ -50,116 +61,113 @@ def call(name, **arguments):
              "function": {"name": name, "arguments": json.dumps(arguments)}}]  # fmt: skip
 
 
-def source(messages, ref):
-    message = next(m for m in messages if m["message_id"] == ref.message_id)
-    if ref.source_path == "/content":
-        return message["content"]
-    index = int(ref.source_path.split("/")[2])
-    return message["attachments"][index]["text"]
-
-
-def check_sources(messages, chunks):
-    """Every chunk is the newline-joined slices of its source_refs, in its message range."""
-    for chunk in chunks:
-        slices = [source(messages, ref)[ref.start : ref.end] for ref in chunk.source_refs]
-        assert chunk.content == "\n".join(slices)
-        seqs = [m["message_seq"] for m in messages
-                if m["message_id"] in {r.message_id for r in chunk.source_refs}]  # fmt: skip
-        assert (chunk.message_seq_start, chunk.message_seq_end) == (min(seqs), max(seqs))
-        assert chunk.token_count == words(chunk.content)
-        assert (chunk.project_id, chunk.conversation_key) == ("p", "c")
-
-
 def run(messages, settings=SMALL):
-    chunks = chunk_messages("p", "c", messages, settings, count=words)
-    check_sources(messages, chunks)
-    return chunks
+    return rows_of_messages(messages, settings=settings, count=words)
 
 
-def test_adjacent_short_dialog_messages_merge_up_to_the_budget():
+def field(rows):
+    return join_field([row.model_dump() for row in rows])
+
+
+def test_adjacent_short_messages_stay_in_their_own_rows():
     messages = [
         msg(1, "system", "You are a coding agent"),
         msg(2, "user", "Raise the pool to 20 connections"),
         msg(3, "assistant", "Done, the pool now has 20 connections"),
-        msg(4, "user", " ".join(["more"] * 15)),
     ]
-    first, second = run(messages)
-    assert [r.message_id for r in first.source_refs] == ["m2", "m3"]  # the system one is skipped
-    assert first.chunk_kind == "dialog" and first.embed_status == "pending"
-    assert first.prefix == "2026-11-19T10:00:02Z | user, assistant"
-    assert [r.message_id for r in second.source_refs] == ["m4"]
+    rows = run(messages)
+    assert [(r.message_seq, r.chunk_kind, r.embed_status) for r in rows] == [
+        (2, "dialog", "pending"),
+        (3, "dialog", "pending"),
+    ]
+    assert [r.prefix for r in rows] == [
+        "2026-11-19T10:00:02Z | user",
+        "2026-11-19T10:00:03Z | assistant",
+    ]
+    assert [r.content for r in rows] == [m["content"] for m in messages[1:]]
 
 
 def test_long_prose_is_split_at_paragraphs_with_overlap():
     paragraphs = [" ".join(f"p{i}w{j}" for j in range(8)) for i in range(12)]  # 96 words
     text = "\n\n".join(paragraphs)
-    chunks = run([msg(1, "assistant", text)])
-    assert len(chunks) > 3
-    for before, after in pairwise(chunks):
-        (a,), (b,) = before.source_refs, after.source_refs
+    rows = run([msg(1, "assistant", text)])
+    assert len(rows) > 3
+    for before, after in pairwise(rows):
         # Consecutive windows overlap by about 12% of the window (3 of 20 words), from a word
         # start; windows end at paragraph ends.
-        assert words(text[b.start : a.end]) == 3 and text[b.start - 1].isspace()
-        assert text[a.end : a.end + 2] in ("\n\n", "")
+        assert words(text[after.source_start : before.source_end]) == 3
+        assert text[after.source_start - 1].isspace()
+        assert text[before.source_end : before.source_end + 2] in ("\n\n", "")
         assert words(before.content) <= SMALL.dialog_tokens
-    assert chunks[0].source_refs[0].start == 0 and chunks[-1].source_refs[0].end == len(text)
-    # A message under the split size stays whole even above the merge budget.
+    assert (rows[0].source_start, rows[-1].source_end) == (0, len(text))
+    assert field(rows) == text
+    # A message under the split size stays whole even above the window budget.
     (whole,) = run([msg(1, "user", " ".join(["w"] * 30))])
     assert whole.token_count == 30
 
 
-def test_tool_calls_become_the_prefix_of_their_result():
+def test_a_tool_reply_names_the_call_it_answers():
     messages = [
         msg(1, "user", "Run the tests"),
-        msg(2, "tool", "3 passed", tool_calls=call("bash", command="pytest -q", cwd="/repo")),
-        msg(3, "tool", "", tool_calls=call("read_file", path="src/app.py")),  # no result
+        msg(2, "assistant", "", tool_calls=call("bash", command="pytest -q", cwd="/repo")),
+        msg(3, "tool", "3 passed"),
         msg(4, "assistant", "All green"),
     ]
-    user, tool, reply = run(messages)
-    assert (user.content, reply.content) == ("Run the tests", "All green")  # no merge across
+    rows = run(messages)
+    seqs = [r.message_seq for r in rows]
+    assert seqs == [1, 2, 3, 4]  # the arguments row of the assistant is skipped, still there
+    reply = rows[0]
+    assert reply.content == "Run the tests" and reply.chunk_kind == "dialog"
+    (tool,) = [r for r in rows if r.message_seq == 3]
     assert tool.chunk_kind == "tool" and tool.content == "3 passed"
-    assert tool.prefix == "2026-11-19T10:00:02Z | tool | tool=bash cmd=pytest -q"
-    path_prefix = run([msg(1, "tool", "x = 1", tool_calls=call("read", file_path="a/b.py"))])
-    assert path_prefix[0].prefix.endswith("tool=read path=a/b.py")
+    assert tool.tool_name == "bash" and tool.tool_call_id == "call"
+    assert tool.prefix == "2026-11-19T10:00:03Z | tool | tool=bash cmd=pytest -q"
+    assert rows[-1].content == "All green"
 
 
-def test_tool_chunk_uses_matching_call_without_changing_the_source_rows():
-    messages = [
-        msg(1, "assistant", tool_calls=call("read_file", path="src/app.py")),
-        msg(2, "tool", "source text"),
+def test_tool_call_arguments_keep_their_own_skipped_row():
+    messages = [msg(1, "assistant", "Checking", tool_calls=call("read", file_path="a/b.py"))]
+    rows = run(messages)
+    assert [(r.source_path, r.chunk_kind, r.embed_status) for r in rows] == [
+        ("/content", "dialog", "pending"),
+        ("/tool_calls/0/function/arguments", "tool", "skipped"),
     ]
-    (chunk,) = run(messages)
-    assert chunk.prefix.endswith("tool=read_file path=src/app.py")
-    assert chunk.source_refs[0].message_id == "m2"
-    assert messages[1]["tool_calls"] is None
+    args = rows[1]
+    assert args.tool_name == "read" and args.tool_call_id == "call"
+    assert args.content == json.dumps({"file_path": "a/b.py"})
+    assert args.prefix.endswith("assistant | tool=read path=a/b.py")
 
 
 def test_long_tool_output_windows_embed_only_ends_and_errors():
     lines = [f"line {i} ok" for i in range(60)]  # 3 words each, 180 words
     lines[25] = "ERROR: connection refused"
     output = "\n".join(lines)
-    chunks = run([msg(1, "tool", output, tool_calls=call("bash", cmd="make test"))])
-    assert len(chunks) >= 5
-    assert all(c.chunk_kind == "tool" and c.token_count <= SMALL.tool_tokens for c in chunks)
-    statuses = [c.embed_status for c in chunks]
-    error_window = next(i for i, c in enumerate(chunks) if "ERROR" in c.content)
+    messages = [msg(1, "assistant", tool_calls=call("bash", cmd="make test")),
+                msg(2, "tool", output)]  # fmt: skip
+    rows = [r for r in run(messages) if r.source_path == "/content" and r.role != "assistant"]
+    assert len(rows) >= 5
+    assert all(r.chunk_kind == "tool" and r.token_count <= SMALL.tool_tokens for r in rows)
+    statuses = [r.embed_status for r in rows]
+    error_window = next(i for i, r in enumerate(rows) if "ERROR" in r.content)
     assert statuses[0] == statuses[-1] == statuses[error_window] == "pending"
-    assert {s for i, s in enumerate(statuses) if i not in (0, error_window, len(chunks) - 1)} == {
+    assert {s for i, s in enumerate(statuses) if i not in (0, error_window, len(rows) - 1)} == {
         "skipped"
     }
-    assert all(c.content.endswith("ok") or "ERROR" in c.content for c in chunks)  # at line ends
+    assert all(
+        r.content.rstrip().endswith("ok") or "ERROR" in r.content for r in rows
+    )  # at line ends
+    assert field(rows) == output
 
 
-def test_identical_tool_outputs_are_chunked_once():
+def test_identical_tool_outputs_are_not_deduplicated():
     same = call("bash", cmd="git status")
-    chunks = run(
-        [
-            msg(1, "tool", "nothing to commit", tool_calls=same),
-            msg(2, "tool", "nothing to commit\n", tool_calls=same),
-            msg(3, "tool", "1 file changed", tool_calls=same),
-        ]
-    )
-    assert [c.source_refs[0].message_id for c in chunks] == ["m1", "m3"]
+    messages = [
+        msg(1, "tool", "nothing to commit", tool_calls=same),
+        msg(2, "tool", "nothing to commit\n", tool_calls=same),
+        msg(3, "tool", "1 file changed", tool_calls=same),
+    ]
+    rows = [r for r in run(messages) if r.source_path == "/content"]
+    assert [r.message_seq for r in rows] == [1, 2, 3]
 
 
 DIFF = """Here is the change.
@@ -185,26 +193,27 @@ def test_diffs_split_per_file_and_hunk_then_merge_small_pieces():
     (merged,) = run(
         [msg(1, "assistant", DIFF)], ChunkSettings(**{**vars(SMALL), "code_chars": 2000})
     )
-    assert merged.chunk_kind == "code" and merged.content == DIFF.rstrip("\n")
+    assert merged.chunk_kind == "code" and merged.content == DIFF
     assert "path=src/pool.py,README.md" in merged.prefix
     tight = ChunkSettings(**{**vars(SMALL), "code_chars": 80})
-    chunks = run([msg(1, "tool", DIFF, tool_calls=call("bash", cmd="git diff"))], tight)
-    assert len(chunks) > 2 and {c.chunk_kind for c in chunks} == {"code"}
-    for chunk in chunks:
-        assert len("".join(chunk.content.split())) <= 80
+    rows = run([msg(1, "assistant", DIFF)], tight)
+    assert len(rows) > 2 and {r.chunk_kind for r in rows} == {"code"}
+    for row in rows:
+        assert len("".join(row.content.split())) <= 80
         # Every piece starts at a file, a hunk or the preamble, never inside a hunk.
-        assert chunk.content.startswith(("Here is", "diff --git", "@@"))
-    assert "tool=bash cmd=git diff" in chunks[0].prefix
+        assert row.content.startswith(("Here is", "diff --git", "@@"))
+    assert field(rows) == DIFF
 
 
-def test_fenced_code_blocks_stay_whole_and_are_code_chunks():
+def test_fenced_code_blocks_stay_whole_and_are_code_rows():
     block = "```python\ndef size():\n    return 20\n```"
     text = f"Use this helper:\n\n{block}\n\nThen restart."
-    (chunk,) = run([msg(1, "assistant", text)])
-    assert chunk.chunk_kind == "code" and block in chunk.content
+    (row,) = run([msg(1, "assistant", text)])
+    assert row.chunk_kind == "code" and block in row.content
     tight = ChunkSettings(**{**vars(SMALL), "code_chars": 30})
-    chunks = run([msg(1, "assistant", text)], tight)
-    assert any(c.content == block for c in chunks)  # the block is never cut
+    rows = run([msg(1, "assistant", text)], tight)
+    assert any(r.content.strip() == block for r in rows)  # the block is never cut
+    assert field(rows) == text
 
 
 MARKDOWN = (
@@ -230,34 +239,51 @@ Short note.
 
 
 def test_attachment_markdown_splits_by_headings_and_keeps_tables_and_code():
-    attachment = {"type": "file", "filename": "design.md", "status": "done", "text": MARKDOWN}
-    image = {"type": "image", "status": "done", "url": "https://cdn/x.png",
+    attachment = {
+        "part_index": 1,
+        "type": "file",
+        "filename": "design.md",
+        "status": "done",
+        "text": MARKDOWN,
+    }
+    image = {"part_index": 3, "type": "image", "status": "done", "url": "https://cdn/x.png",
              "text": "A chart.\n\nIt shows p95 at 120 ms."}  # fmt: skip
-    pending = {"type": "image", "status": "pending", "url": "https://cdn/y.png"}
+    pending = {"part_index": 2, "type": "image", "status": "pending", "url": "https://cdn/y.png"}
     message = msg(3, "user", "See attached", attachments=[attachment, pending, image])
-    chunks = chunk_attachments("p", "c", message, SMALL, count=words)
-    check_sources([message], chunks)
-    assert {c.chunk_kind for c in chunks} == {"attachment"}
-    paths = [c.source_refs[0].source_path for c in chunks]
-    assert set(paths) == {"/attachments/0/text", "/attachments/2/text"}
-    files = [c for c in chunks if c.source_refs[0].source_path == "/attachments/0/text"]
-    assert any("| 1 | 2 |" in c.content and "|---|---|" in c.content for c in files)
-    assert any("```sql\nSELECT 1;\n```" in c.content for c in files)
+    rows = [r for r in message_rows(message, settings=SMALL, count=words) if r.source_path
+            != "/content"]  # fmt: skip
+    assert {r.chunk_kind for r in rows} == {"attachment"}
+    paths = [r.source_path for r in rows]
+    assert set(paths) == {"/attachments/0/text", "/attachments/1/text", "/attachments/2/text"}
+    files = [r for r in rows if r.source_path == "/attachments/0/text"]
+    assert any("| 1 | 2 |" in r.content and "|---|---|" in r.content for r in files)
+    assert any("```sql\nSELECT 1;\n```" in r.content for r in files)
     assert files[0].prefix == "2026-11-19T10:00:03Z | user | design.md | Design"
-    assert any(c.prefix.endswith("design.md | Design > Queue") for c in files)
-    (picture,) = [c for c in chunks if c.source_refs[0].source_path == "/attachments/2/text"]
-    assert picture.content == image["text"]  # one chunk per image description
-    # Only the given positions are chunked (e.g. those parsed just now).
-    only = chunk_attachments("p", "c", message, SMALL, count=words, positions=[2])
-    assert [c.source_refs[0].source_path for c in only] == ["/attachments/2/text"]
+    assert any(r.prefix.endswith("design.md | Design > Queue") for r in files)
+    assert field(files) == MARKDOWN
+    (placeholder,) = [r for r in rows if r.source_path == "/attachments/1/text"]
+    assert (placeholder.content, placeholder.embed_status) == ("", "skipped")
+    assert placeholder.attachment.status == "pending"
+    (picture,) = [r for r in rows if r.source_path == "/attachments/2/text"]
+    assert picture.content == image["text"]  # one row per image description
 
 
-def test_request_chunks_include_inline_file_text_and_never_cross_the_request():
-    attachment = {"type": "file", "status": "done", "text": "Short spec.", "filename": "s.txt"}
-    chunks = run([msg(5, "user", "Spec attached", attachments=[attachment]),
-                  msg(6, "assistant", "Read it")])  # fmt: skip
-    assert [c.chunk_kind for c in chunks] == ["dialog", "attachment"]
-    assert chunks[1].message_seq_start == chunks[1].message_seq_end == 5
+def test_inline_file_text_is_cut_on_arrival_and_never_crosses_the_message():
+    attachment = {
+        "part_index": 1,
+        "type": "file",
+        "status": "done",
+        "text": "Short spec.",
+        "filename": "s.txt",
+    }
+    rows = run([msg(5, "user", "Spec attached", attachments=[attachment]),
+                msg(6, "assistant", "Read it")])  # fmt: skip
+    assert [(r.message_seq, r.chunk_kind) for r in rows] == [
+        (5, "dialog"),
+        (5, "attachment"),
+        (6, "dialog"),
+    ]
+    assert rows[1].message_seq == 5 and rows[1].content == "Short spec."
 
 
 def test_chunk_sizes_come_from_project_memory_limits():

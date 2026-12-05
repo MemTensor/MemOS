@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from memos.project_dbs.item import AddStage
-from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance, AddRequestError
+from memos.project_memory.add_acceptance import AddAcceptance, AddRequestError, CloseRules
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import task_status
 
@@ -55,16 +55,17 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert task_status(add_store, project_db, "task-a")["status"] == "in_progress"
     assert task_status(add_store, project_db, "unknown-task") is None
 
+    # A re-delivery is stored again: no Task is matched and no message is deduplicated.
     assert (
-        accept.accept(_request("replay", "message-a", spaces=first.space_ids)).task_id == "task-a"
+        accept.accept(_request("replay", "message-a", spaces=first.space_ids)).task_id == "replay"
     )
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 1
+        assert cursor.fetchone()["count"] == 2
         cursor.execute("SELECT COUNT(*) AS count FROM episodes")
         assert cursor.fetchone()["count"] == 2
-        cursor.execute("SELECT message_seq FROM messages")
-        assert cursor.fetchone()["message_seq"] == 1
+        cursor.execute("SELECT message_seq FROM messages ORDER BY message_seq")
+        assert [row["message_seq"] for row in cursor.fetchall()] == [1, 2]
 
     # The storage closes due Episodes by the database clock.
     with add_store.transaction() as cursor:
@@ -85,8 +86,9 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert reopened["previous"]["space_id"] == "space-a"
     assert reopened["previous"]["id"] in due
     assert [m["origin_task_id"] for m in reopened["messages"]] == ["task-b"]
-    assert [m["origin_task_id"] for m in reopened["previous"]["messages"]] == ["task-a"]
-    assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (2, 1)
+    assert [m["origin_task_id"] for m in reopened["previous"]["messages"]] == [
+        "task-a", "replay"]  # fmt: skip
+    assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (3, 2)
     (job,) = [row for row in _jobs(add_store) if row["episode_id"] == episode_id]
     assert job["previous_episode_id"] == job["episode_previous"] == reopened["previous"]["id"]
 
@@ -122,7 +124,7 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
         cursor.execute(
             "INSERT INTO spaces (id, project_id, space_name) VALUES ('bare', 'project-a', 'B')"
         )
-    accept = AddAcceptance(add_store, AcceptanceSettings(max_turns=2), db=project_db)
+    accept = AddAcceptance(add_store, CloseRules(max_turns=2), db=project_db)
     assert not hasattr(accept, "judge")
     first = _request("t1", "m1", spaces=["bare"])
     first.domains = ["not-registered"]  # ignored
@@ -141,11 +143,15 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
     assert add_store.load_episode(second["episode_id"])["close_reason"] == "idle"
     assert [row["stage"] for row in _jobs(add_store)] == [1, 1]
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT COUNT(*) AS count FROM turns")
-        assert cursor.fetchone()["count"] == 0  # Turns are S1's
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 3
+        cursor.execute("SELECT turn_seq FROM messages ORDER BY message_seq")
+        assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 3]
 
 
-def test_conflict_rolls_back_and_no_conversation_closes(add_store, project_db):
+def test_redelivery_with_changed_content_is_a_new_message_and_no_conversation_closes(
+    add_store, project_db
+):
     _spaces(add_store, "space-a", "space-b")
     accept = AddAcceptance(add_store, db=project_db)
     request = _request("task-a", "message-a", conversation_id=None)
@@ -154,17 +160,18 @@ def test_conflict_rolls_back_and_no_conversation_closes(add_store, project_db):
     assert (
         add_store.load_episode(receipt.closed_episode_ids[0])["close_reason"] == "no_conversation"
     )
-    request.messages[0]["content"] = "Changed input"
-    with pytest.raises(AddRequestError, match="message-a") as error:
-        accept.accept(request)
-    assert error.value.reason == "MESSAGE_ID_CONFLICT"
+    changed = _request("task-a", "message-a", conversation_id=None, text="Changed input")
+    accept.accept(changed)  # no re-delivery dedup: stored as another message
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT content FROM messages ORDER BY message_seq")
+        assert [row["content"] for row in cursor.fetchall()] == ["Ship the text", "Changed input"]
     with pytest.raises(AddRequestError) as missing:
         accept.accept(_request("task-b", "message-b", spaces=["space-a", "missing"]))
     assert missing.value.reason == "SPACE_NOT_FOUND"
     assert task_status(add_store, project_db, "task-b") is None
 
 
-def test_concurrent_full_replay_uses_original_task(add_store):
+def test_concurrent_delivery_of_one_message_is_stored_twice(add_store):
     _spaces(add_store, "space-a", "space-b")
     accept = AddAcceptance(add_store)
     concurrent_requests = [
@@ -172,24 +179,24 @@ def test_concurrent_full_replay_uses_original_task(add_store):
     ]
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(accept.accept, concurrent_requests))
-    assert len({result.task_id for result in results}) == 1
-    assert sum(result.duplicate for result in results) == 1
+    assert {result.task_id for result in results} == {"task-a", "task-b"}
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 2
 
 
-def test_replay_uses_original_task_whatever_the_domains(add_store):
+def test_a_redelivery_gets_its_own_task(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     assert accept.accept(_request("original", "message-a")).task_id == "original"
     replay = _request("different-id", "message-a")
     replay.domains = ["new-work"]  # domains play no part in Add
-    replay = accept.accept(replay)
-    assert replay.task_id == "original"
-    assert replay.duplicate
+    assert accept.accept(replay).task_id == "different-id"
 
 
-def test_closed_at_turn_count_and_mixed_task_replay_rejected(add_store):
+def test_closed_at_turn_count_and_a_mixed_task_redelivery_stores_again(add_store):
     _spaces(add_store, "space-a")
-    accept = AddAcceptance(add_store, AcceptanceSettings(max_turns=2))
+    accept = AddAcceptance(add_store, CloseRules(max_turns=2))
     first = _request("task-a", "message-a")
     second = _request("task-b", "message-b", text="Agree with that decision")
     assert accept.accept(first).closed_episode_ids == []
@@ -201,25 +208,27 @@ def test_closed_at_turn_count_and_mixed_task_replay_rejected(add_store):
     assert episode["task_ids"] == ["task-a", "task-b"]
     replay = _request("task-c", "unused")
     replay.messages = first.messages + second.messages
-    with pytest.raises(AddRequestError) as error:
-        accept.accept(replay)
-    assert error.value.reason == "TASK_REPLAY_CONFLICT"
+    assert accept.accept(replay).task_id == "task-c"  # both messages are stored again
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 4
 
 
-def test_same_source_text_can_be_a_new_message_but_a_replay_cannot_omit_source_rows(add_store):
+def test_same_source_text_can_be_a_new_message_and_a_redelivery_stores_again(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     original = _request("task-a", "message-a")
     original.messages.append({"role": "assistant", "message_id": "reply", "content": "OK"})
     accept.accept(original)
-    assert accept.accept(original).duplicate
+    accept.accept(original)  # stored again: no re-delivery dedup
     another = _request("task-b", "message-b")
-    assert not accept.accept(another).duplicate
+    accept.accept(another)
     assert another.messages[0]["content"] == original.messages[0]["content"]
     partial = _request("task-c", "message-a")
-    with pytest.raises(AddRequestError) as error:
-        accept.accept(partial)
-    assert error.value.reason == "TASK_REPLAY_CONFLICT"
+    accept.accept(partial)
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        assert cursor.fetchone()["count"] == 6
 
 
 def test_preserves_assistant_tool_link_and_full_original_output(add_store):
@@ -264,7 +273,7 @@ def test_preserves_assistant_tool_link_and_full_original_output(add_store):
     assert output["content"] == raw_output
 
 
-def test_accepts_nul_in_tool_output_and_detects_changed_source(add_store):
+def test_accepts_nul_in_tool_output_and_stores_each_field_as_rows(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     request = _request("task-a", "message-a", conversation_id=None)
@@ -283,16 +292,17 @@ def test_accepts_nul_in_tool_output_and_detects_changed_source(add_store):
     assert saved["message_id"] == "output-message"
     assert saved["tool_call_id"] == "call"
     assert saved["content"] == r"prefix\x00suffix"
-    assert accept.accept(request).duplicate
-
-    output["content"] = saved["content"]
-    with pytest.raises(AddRequestError, match="output-message") as error:
-        accept.accept(request)
-    assert error.value.reason == "MESSAGE_ID_CONFLICT"
 
     with add_store.transaction(readonly=True) as cursor:
-        cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 3
+        cursor.execute(
+            """SELECT role, source_path, tool_name, embed_status FROM messages
+               ORDER BY chunk_seq"""
+        )
+        assert [tuple(row.values()) for row in cursor.fetchall()] == [
+            ("user", "/content", None, "pending"),
+            ("assistant", "/tool_calls/0/function/arguments", "read", "skipped"),
+            ("tool", "/content", "read", "pending"),
+        ]
 
 
 def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
@@ -308,8 +318,10 @@ def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     }
     request.messages.insert(0, system)
     episode = add_store.load_episode(accept.accept(request).closed_episode_ids[0])
-    assert [row["role"] for row in episode["messages"]] == ["system", "user"]
-    assert [row["turn_id"] for row in episode["messages"]] == ["message-a", "message-a"]
+    # A system message stores no row and opens no turn, but takes a message_seq.
+    assert [row["role"] for row in episode["messages"]] == ["user"]
+    assert [row["message_seq"] for row in episode["messages"]] == [2]
+    assert [row["turn_id"] for row in episode["messages"]] == ["message-a"]
     assert episode["turns"][0]["turn_id"] == "message-a"
     assert "role_id" not in episode["messages"][0]
     # Anchors come from extraction, which never reads the system context.
@@ -361,7 +373,7 @@ def test_project_comes_from_the_spaces(add_store):
 def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
     """A task-switch phrase or another domain set does not close the Episode; budgets do."""
     _spaces(add_store, "space-a")
-    accept = AddAcceptance(add_store, AcceptanceSettings(max_turns=3))
+    accept = AddAcceptance(add_store, CloseRules(max_turns=3))
     assert accept.accept(_request("t1", "m1")).closed_episode_ids == []
     assert accept.accept(_request("t2", "m2", text="换个任务，看看发布")).closed_episode_ids == []
     request = _request("t3", "m3")
@@ -394,7 +406,7 @@ def test_interleaved_messages_of_another_space_split_the_range(add_store):
         }
 
 
-def test_replayed_message_keeps_its_seq_and_agent_is_info_related_id(add_store):
+def test_a_redelivered_message_takes_a_new_seq_and_agent_is_info_related_id(add_store):
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     request = _request("t1", "m1")
@@ -404,7 +416,7 @@ def test_replayed_message_keeps_its_seq_and_agent_is_info_related_id(add_store):
     accept.accept(_request("t2", "m2"))
     replay = _request("t3", "m1")
     replay.info = {"related_id": "codex"}
-    assert accept.accept(replay).duplicate
+    accept.accept(replay)
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute(
             "SELECT message_id, message_seq, agent_id FROM messages ORDER BY message_seq"
@@ -412,6 +424,7 @@ def test_replayed_message_keeps_its_seq_and_agent_is_info_related_id(add_store):
         assert cursor.fetchall() == [
             {"message_id": "m1", "message_seq": 1, "agent_id": "codex"},
             {"message_id": "m2", "message_seq": 2, "agent_id": None},
+            {"message_id": "m1", "message_seq": 3, "agent_id": "codex"},
         ]
 
 
