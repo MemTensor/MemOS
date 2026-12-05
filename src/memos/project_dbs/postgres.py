@@ -1412,6 +1412,7 @@ class PostgresProjectDB(BaseProjectDB):
                         SELECT j.episode_id FROM {self.schema}.add_jobs j
                         {gate or "WHERE"} j.stage = {int(stage)}
                           AND (j.lease_until IS NULL OR j.lease_until < now())
+                          AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
                         ORDER BY j.accept_time, j.episode_id
                         LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
                     UPDATE {self.schema}.add_jobs j
@@ -1444,7 +1445,8 @@ class PostgresProjectDB(BaseProjectDB):
                 f"""UPDATE {self.schema}.add_jobs
                     SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
                         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
-                        lease_token = NULL, lease_until = NULL, update_time = now()
+                        lease_token = NULL, lease_until = NULL, next_retry_time = NULL,
+                        update_time = now()
                     WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
                 (int(target_stage), *values, job.episode_id, int(job.stage), job.lease_token),
             )
@@ -1469,11 +1471,45 @@ class PostgresProjectDB(BaseProjectDB):
                     SET attempt = attempt + 1,
                         stage = CASE WHEN attempt + 1 >= %s THEN {int(AddStage.FAILED)}
                                      ELSE stage END,
-                        error = %s, lease_token = NULL, lease_until = NULL, update_time = now()
+                        error = %s, lease_token = NULL, lease_until = NULL,
+                        next_retry_time = NULL, update_time = now()
                     WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
                 (
                     MAX_JOB_ATTEMPTS,
                     _json(error),
+                    job.episode_id,
+                    int(job.stage),
+                    job.lease_token,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
+
+    def retry_job(
+        self,
+        job: AddJob,
+        delay: timedelta,
+        error: dict[str, Any],
+        *,
+        count_attempt: bool = True,
+    ) -> None:
+        """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
+        error = {**error, "stage": int(job.stage)}
+        with self._tx() as cur:
+            cur.execute(
+                f"""UPDATE {self.schema}.add_jobs
+                    SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,
+                        stage = CASE WHEN %s AND attempt + 1 >= %s
+                                     THEN {int(AddStage.FAILED)} ELSE stage END,
+                        error = %s, lease_token = NULL, lease_until = NULL,
+                        next_retry_time = now() + %s, update_time = now()
+                    WHERE episode_id = %s AND stage = %s AND lease_token = %s""",
+                (
+                    count_attempt,
+                    count_attempt,
+                    MAX_JOB_ATTEMPTS,
+                    _json(error),
+                    delay,
                     job.episode_id,
                     int(job.stage),
                     job.lease_token,
