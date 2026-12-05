@@ -27,7 +27,7 @@ from .types import as_list, stable_uuid, time_key
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     from .judge import ModelHub
 
@@ -635,8 +635,18 @@ def _verify_drafts(
     return list(valid.values()), notes
 
 
+def _turn_order(message: dict) -> float:
+    """Stored message order when the row carries it, the chat time for rows that do not."""
+    seq = message.get("message_seq")
+    return float(seq) if seq is not None else time_key(message.get("chat_time"))
+
+
 def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[dict]]:
-    """Cut the Episode at Turn boundaries. Oversized Turns are trimmed as one input."""
+    """Cut the Episode at Turn boundaries, in stored message_seq order. A segment of at most
+    four messages stays one window even over budget (it is compressed instead); oversized
+    Turns are likewise trimmed as one input."""
+    if len(messages) <= 4:
+        return [rows]
     turns = [
         list(group)
         for _, group in groupby(
@@ -644,16 +654,21 @@ def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[d
             key=lambda pair: pair[0].get("turn_id") or pair[0]["message_id"],
         )
     ]
-    turns.sort(key=lambda turn: time_key(turn[0][0].get("chat_time")))
+    turns.sort(key=lambda turn: _turn_order(turn[0][0]))
     limit = max(256, budget * 2)
     windows: list[list[dict]] = []
     window: list[dict] = []
     size = 0
-    for turn in turns:
+    for index, turn in enumerate(turns):
         inputs = [row for _, row in turn]
         unit = len(json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))) - 2
         if window and size + unit > limit:
             windows.append(window)
+            # What is left after the cut stays one window when it is at most four messages:
+            # splitting it further costs more than compressing it.
+            rest = turns[index:]
+            if sum(len(part) for part in rest) <= 4:
+                return [*windows, [row for part in rest for _, row in part]]
             window, size = [], 0
         window.extend(inputs)
         size += unit
@@ -670,6 +685,8 @@ def extract_episode(
     *,
     input_budget: int = 12000,
     entry_types: Iterable[str] | None = None,
+    checkpoint: dict[str, Any] | None = None,
+    on_window: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict:
     """Extract drafts and retry failed evidence checks with model feedback.
 
@@ -679,7 +696,12 @@ def extract_episode(
     A long Episode is processed in contiguous windows. Each window receives the `carry` left by
     the previous one — the unresolved items and explanations the next window still needs — and
     returns its own `carry`. No tool is called and no message is read back.
+
+    `checkpoint` is the persisted `organize_result.extract` state of an interrupted run (plus
+    the drafts already kept): the windows before `windows_done` are not asked again, and
+    `on_window` receives the updated state after each window so the caller can persist it.
     """
+    saved = checkpoint or {}
     enabled = enabled_entry_types(entry_types)
     messages = [msg for msg in messages if msg["role"] != "system"]
     previous_messages = [msg for msg in previous_messages or [] if msg["role"] != "system"]
@@ -731,13 +753,17 @@ def extract_episode(
         + [item["text"] for row in sources for item in _attachment_inputs(row)]
     )
 
-    drafts: list[dict] = []
-    notes: list[dict] = []
-    dropped = 0
-    summary = ""
-    carry: Any = None
-    truncations: list[str] = []
+    drafts: list[dict] = list(saved.get("drafts") or [])
+    notes: list[dict] = list(saved.get("draft_notes") or [])
+    dropped = int(saved.get("dropped_drafts") or 0)
+    summary = str(saved.get("episode_summary") or "")
+    carry: Any = saved.get("carry")
+    truncations: list[str] = list(saved.get("input_truncations") or [])
+    done = int(saved.get("windows_done") or 0)
     for index, window in enumerate(windows, start=1):
+        # An interrupted run resumes at the window after the last completed one.
+        if index <= done:
+            continue
         window_prior = prior if index == 1 else []
         for message_id in _bounded_input(window_prior, window, input_budget):
             if message_id not in truncations:
@@ -817,6 +843,19 @@ def extract_episode(
         drafts.extend(window_drafts)
         notes.extend(window_notes)
         dropped += window_dropped
+        if on_window is not None:
+            # The caller persists the completed windows, so a later failure resumes here.
+            on_window(
+                {
+                    "windows_done": index,
+                    "carry": carry,
+                    "episode_summary": summary,
+                    "drafts": jsonable(drafts),
+                    "draft_notes": jsonable(notes),
+                    "input_truncations": list(truncations),
+                    "dropped_drafts": dropped,
+                }
+            )
 
     if dropped:
         logger.warning(

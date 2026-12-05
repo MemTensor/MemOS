@@ -60,14 +60,37 @@ class ExtractStep(AddStep):
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
         previous = episode.get("previous") or {}
+        data = organize_result(job)
+        # An interrupted run resumes at the first window its checkpoint has not completed;
+        # the drafts it kept are the ones already verified.
+        checkpoint = {
+            **(data.get("extract") or {}),
+            "drafts": [part.model_dump(mode="json") for part in job.drafts],
+        }
+
+        def persist(state: dict[str, Any]) -> None:
+            job.drafts = [JsonPart.model_validate(draft) for draft in state["drafts"]]
+            data["extract"] = {
+                "at": self.ctx.clock().isoformat(),
+                "status": "drafted" if state["drafts"] else "skipped",
+                "windows_done": state["windows_done"],
+                "carry": state["carry"],
+                "episode_summary": state["episode_summary"],
+                "draft_notes": state["draft_notes"],
+                "input_truncations": state["input_truncations"],
+                "dropped_drafts": state["dropped_drafts"],
+            }
+            set_organize_result(job, jsonable(data))
+
         result = extract_episode(
             self.ctx.hub,
             episode,
             episode["messages"],
             previous.get("messages"),
             input_budget=self.ctx.input_budget,
+            checkpoint=checkpoint,
+            on_window=persist,
         )
-        data = organize_result(job)
         warnings = list(data.get("warnings") or [])
         summary = result["episode_summary"] or None
         try:
