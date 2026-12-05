@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 # Import singleton decorator
 from memos.memos_tools.singleton import singleton_factory
 
+from .assetfeed import ASSETFEED_RERANK_MODEL, AssetFeedReranker
 from .cosine_local import CosineLocalReranker
 from .http_bge import HTTPBGEReranker
 from .http_bge_strategy import HTTPBGERerankerStrategy
@@ -44,6 +45,16 @@ class RerankerFactory:
                 timeout=int(c.get("timeout", 10)),
                 max_query_tokens=min(max(c.get("max_query_tokens", 8000), 100), 8000),
                 concate_len=min(max(c.get("concate_len", 1000), 4), 8000),
+                headers_extra=headers_extra,
+                rerank_source=c.get("rerank_source"),
+            )
+
+        if backend == "assetfeed":
+            return AssetFeedReranker(
+                reranker_url=c.get("url") or c.get("endpoint") or c.get("reranker_url"),
+                token=c.get("token") or c.get("api_key") or "",
+                model=c.get("model", ASSETFEED_RERANK_MODEL),
+                timeout=int(c.get("timeout", 10)),
                 headers_extra=headers_extra,
                 rerank_source=c.get("rerank_source"),
             )
