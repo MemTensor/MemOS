@@ -398,10 +398,12 @@ def apply(
             out.reason = draft.change_reason or ""
             if plan.absorb:
                 # The new conclusion already contains this item's stance: it is no longer a
-                # disagreement and does not go to history.
+                # disagreement, but the table keeps its row as history (status=1) beside the
+                # old current row.
                 item = out.conflict(plan.absorb)
                 out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
                 out.user_ids += [x for x in item.user_ids if x != u]
+                to_history(item, draft.change_reason or "当前结论已改写", keep_id=True)
                 absorbed.add(item.seq)
         # A rewrite resolves every remaining disagreement: those rows become history.
         for c in out.conflicts:
