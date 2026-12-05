@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
 from memos.project_dbs.exceptions import (
-    DomainNotFoundError,
     EntryNotFoundError,
     SpaceClearedError,
     SpaceNotFoundError,
@@ -169,8 +168,8 @@ def _write_topics(
     attached = bool(changeset.get("attachment"))
     # Attached plans commit their entries by lanes, without the Topic version fence.
     lanes = attached
-    # An in-flight legacy merge can target a Topic whose next overview is already
-    # owned by the background worker. Only the worker may publish that Topic's text.
+    # A merge can target a Topic whose next overview is already owned by the background
+    # worker. Only the worker may publish that Topic's text.
     background_topics = {
         tid for tid, row in committed.items() if attached or row["extra"].get("metadata_generation")
     }
@@ -202,7 +201,7 @@ def _write_topics(
         )
     except (SpaceClearedError, SpaceNotFoundError) as exc:
         raise EpisodeFenceError(str(exc)) from exc
-    except (StorageVersionConflict, TopicNotFoundError, DomainNotFoundError) as exc:
+    except (StorageVersionConflict, TopicNotFoundError) as exc:
         raise VersionConflictError(str(exc)) from exc
     except EntryNotFoundError as exc:
         raise VersionConflictError(str(exc)) from exc
@@ -261,8 +260,8 @@ def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
         (json_value(vectors), base["id"]),
     )
     if base.get("embedding") and "topic_embedding_model_id" not in base["extra"]:
-        # JSON null records a legacy root whose model is unknown; it must never inherit the
-        # newly selected Entry model in the search projection.
+        # The root vector's model is unknown; record it so it never inherits the newly
+        # selected Entry model in the search projection.
         cursor.execute(
             """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
                WHERE id = %s""",

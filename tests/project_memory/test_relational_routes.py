@@ -166,12 +166,10 @@ def open_task(
 def test_space_create_get_update_delete(http):
     space = create(http, instructions="先写测试")
     assert space["space_name"] == "Memmy" and space["instructions"] == "先写测试"
-    assert space["domains"] == []
     assert set(space) == {
         "space_id",
         "space_name",
         "instructions",
-        "domains",
         "create_time",
         "update_time",
     }
@@ -183,7 +181,6 @@ def test_space_create_get_update_delete(http):
         "space_name": "Memmy",
         "instructions": "先写测试",
     }
-    assert got["domains"] == space["domains"]
 
     response = post(http, "update_space", space_id=sid, space_name=" MemOS ")
     assert response.status_code == 200 and response.json()["data"] is None
@@ -304,11 +301,7 @@ def test_add_errors_carry_reason(http):
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
     response = add(http, None)
     assert response.status_code == 422 and response.json()["reason"] == "SCOPE_REQUIRED"
-    # Domains play no part in Add: a Space without domains, or a domain it lacks, is fine.
-    empty = create(http, "Empty")["space_id"]
-    assert add(http, empty).status_code == 200
     space_id = create(http)["space_id"]
-    assert add(http, space_id, domains="没有这个领域").status_code == 200
     assert add(http, space_id).status_code == 200
 
 
@@ -546,20 +539,11 @@ def test_delete_memory_routes_by_space_id_or_topic_ids(http, monkeypatch):
 def test_every_service_message_has_a_reason():
     messages = [
         "Space 不存在：x",
-        "领域未登记：['a']",
-        "同一批里领域重名：['a']",
-        "同一批里 domain_id 重复：['d1']",
-        "domain_id 不能为空",
-        "每个 Space 最多 20 个领域",
-        "领域改名冲突：a → b",
-        "领域仍被主题引用，不能删除：['a']",
         "project_id 不能为空",
         "space_name 不能为空",
-        "领域名称不能为空",
         "user_id and space_ids are required when using project memory",
         "space_ids accepts at most 20 spaces",
         "space_ids must not contain null or empty values",
-        "domains must not contain null or empty values",
     ]
     assert [m for m in messages if not reason_of(m)] == []
     assert {reason_of(m) for m in messages} == {r for _, _, r in REASONS}

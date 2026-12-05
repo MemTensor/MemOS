@@ -61,7 +61,7 @@ def episode(eid, **extra):
                 "kind": "decision",
                 "content": "secret draft content",
                 "origin": "member",
-                "source": {"turn_ids": [f"turn-{eid}"]},
+                "sources": [{"turn_ids": [f"turn-{eid}"]}],
             }
         ],
         **extra,
@@ -192,7 +192,6 @@ def test_formation_checks_evidence_and_transfers_prior_episodes():
                 "clusters": [
                     {
                         "episode_ids": ["new", "old"],
-                        "domain": "project",
                         "name": "Cache deployment",
                         "independently_deliverable": True,
                         "affects_existing_decisions": False,
@@ -298,14 +297,12 @@ def test_a_failed_attach_round_discards_the_whole_plan():
         "clusters": [
             {
                 "episode_ids": ["new"],
-                "domain": "project",
                 "name": "Cache deployment",
                 "independently_deliverable": True,
                 "affects_existing_decisions": False,
             },
             {
                 "episode_ids": ["old"],
-                "domain": "project",
                 "name": "Cache rollout",
                 "independently_deliverable": False,
                 "affects_existing_decisions": True,
@@ -337,7 +334,6 @@ def test_attach_after_rejection_uses_the_same_evidence_guards():
         "clusters": [
             {
                 "episode_ids": ["old"],
-                "domain": "project",
                 "name": "Cache rollout",
                 "independently_deliverable": False,
                 "affects_existing_decisions": True,
@@ -632,7 +628,7 @@ def _delegated(*messages):
             "kind": "timeline",
             "origin": "delegated",
             "episode_id": "one",
-            "source": {"turn_ids": ["turn-one"], "message_ids": [message]},
+            "sources": [{"turn_ids": ["turn-one"], "message_ids": [message]}],
         }
         for message in messages
     ]
@@ -657,13 +653,13 @@ def test_assignment_and_formation_read_verified_source_quotes():
         "kind": "decision",
         "quote": "Use `--safe-mode`, not `--safe`." + " filler" * 500,
         "origin": "member",
-        "source": {"turn_ids": ["turn-new"]},
+        "sources": [{"turn_ids": ["turn-new"]}],
     }
     current = episode("new", drafts=[quoted])
     decided = {
         "time": "2026-11-19T00:00:00+00:00",
-        "source": {"quote": "Expose `--safe`."},
-        "conflicts": [{"source": {"quote": "Call it `--safe-mode`."}}],
+        "sources": [{"quote": "Expose `--safe`."}],
+        "conflicts": [{"sources": [{"quote": "Call it `--safe-mode`."}]}],
     }
     topics = [topic(f"t{i}", "project", decisions=[{**decided, "id": f"d{i}"}]) for i in range(7)]
     inputs = _assignment_input(current, recall_candidates(current, topics))
@@ -863,7 +859,7 @@ def _rejected_formation(reason, fallback=()):
     existing = topic("ledger", "project", name="Cache rollout", deliverable="Cache rollout")
     drafts = None
     if reason == "insufficient_evidence":
-        drafts = [{"kind": "timeline", "origin": "delegated", "source": {"turn_ids": ["t"]}}]
+        drafts = [{"kind": "timeline", "origin": "delegated", "sources": [{"turn_ids": ["t"]}]}]
     # One timeline result between them is not enough work for a new Topic.
     new = episode("new", **({"drafts": drafts, "turn_count": 1} if drafts else {}))
     old = episode("old", staged_at=NOW - timedelta(hours=3), **({"drafts": []} if drafts else {}))

@@ -32,7 +32,7 @@ TOPIC = {
     "topic_description": "",
     "first_chat_time": "2026-11-18T01:00:00+00:00",
     "last_chat_time": "2026-11-19T05:00:00+00:00",
-    "sources": [{"conversation_id": "c", "user_id": ["alice"], "agent_id": ["codex", "other"]}],
+    "sources": [{"conversation_id": "c", "user_ids": ["alice"], "agent_id": ["codex", "other"]}],
     "anchors": [{"path": "src/export.py", "kind": "file"}],
     "decisions": [
         {
@@ -42,7 +42,7 @@ TOPIC = {
             "user_ids": ["alice"],
             "user_labels": {"alice": "Alice"},
             "category": "共同约定",
-            "source": {"conversation_id": "c", "message_id": "m", "quote": "Export daily."},
+            "sources": [{"conversation_id": "c", "message_id": "m", "quote": "Export daily."}],
             "history": [
                 {
                     "content": "Export weekly.",
@@ -57,7 +57,7 @@ TOPIC = {
                     "content": "Export hourly.",
                     "time": "2026-11-19T02:00:00+00:00",
                     "user_ids": ["bob"],
-                    "source": {"conversation_id": "c", "message_id": "m2", "quote": "Hourly."},
+                    "sources": [{"conversation_id": "c", "message_id": "m2", "quote": "Hourly."}],
                 }
             ],
             "_member_stance_times": {"alice": "2026-11-19T01:00:00+00:00"},
