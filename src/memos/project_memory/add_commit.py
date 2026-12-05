@@ -310,13 +310,22 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
         (changes["space_id"], list(targets)),
     )
     present = {row["id"] for row in cursor.fetchall()}
+    moved = {
+        update["episode_id"]
+        for update in changes.get("staged_updates") or []
+        if update.get("status") == "moved"
+    }
     scoped = {}
     for tid, eids in targets.items():
         if tid not in present:
             raise EpisodeFenceError("An attached Topic no longer exists in this Space")
         for eid in eids:
             ep = load_episode(cursor, eid, lock=True)
-            if ep is None or ep["space_id"] != changes["space_id"] or ep["topic_id"] != tid:
+            if ep is None or ep["space_id"] != changes["space_id"]:
+                raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
+            # A Formation moved a staged Episode: its Topic is bound here, with its entries
+            # and its receipt.
+            if ep["topic_id"] != tid and not (ep["topic_id"] is None and eid in moved):
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
             scoped[eid] = ep
     return scoped
@@ -511,11 +520,15 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         scoped.setdefault(current["id"], current)
     else:
         scoped = _staged_episodes(cursor, changeset, current)
+    # Formation merges several Episodes: the change set is as old as the earliest.
+    accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
+    if scope["clear_time"] is not None and scope["clear_time"] >= accepted:
+        # The Space was cleared after this batch was accepted: nothing is published, and the
+        # batch completes rather than retrying against memory it no longer belongs to.
+        return _finalize_episode(cursor, changeset, current, key, {}, [], now)
     for row in scoped.values():
         _fence(scope, row["accept_time"])
         _assert_witnesses(cursor, row)
-    # Formation merges several Episodes: the change set is as old as the earliest.
-    accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
     ids, created = _write_topics(cursor, changeset, scoped, accepted, key)
     if attached:
         _receipt_moved(cursor, changeset, ids, now, skip=current["id"])
