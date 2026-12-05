@@ -487,10 +487,14 @@ class FakeProjectDB(BaseProjectDB):
     def list_conversation_messages(self, conversation_key, space_ids, limit):
         raise NotImplementedError
 
-    def search_message_rows_by_fulltext(self, cur, space_ids, query_text, top_k=20):
+    def search_message_rows_by_fulltext(
+        self, cur, space_ids, query_text, top_k=20, *, filters=None
+    ):
         raise NotImplementedError
 
-    def search_message_rows_by_embedding(self, cur, space_ids, query_vec, top_k=20):
+    def search_message_rows_by_embedding(
+        self, cur, space_ids, query_vec, top_k=20, *, filters=None
+    ):
         raise NotImplementedError
 
     def search_turns_by_embedding(self, cur, space_ids, query_vec, top_k=20):
