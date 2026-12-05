@@ -177,7 +177,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
     return ids, [ids[key] for key, _ in creates]
 
 
-def _bind(cur: Any, plan: dict, ids: dict, created: list[str]) -> None:
+def _bind(cur: Any, plan: dict, ids: dict, created: list[str], carrier_id: str | None) -> None:
     space = plan["space_id"]
     for assignment in plan["assignments"]:
         basis = assignment["topic"]
@@ -189,13 +189,49 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str]) -> None:
                 [tid],
                 {"created_by_episode_id": eids[0], "deliverable": basis.get("deliverable")},
             )
-        cur.execute("UPDATE episodes SET topic_id = %s WHERE id = ANY(%s)", (tid, eids))
+        # Only the carrier takes its Topic here; Episodes a Formation moved stay staged until
+        # the carrier's S4 commits the entries (then their receipts are written too).
+        owned = [eid for eid in eids if carrier_id is None or eid == carrier_id]
+        if owned:
+            cur.execute("UPDATE episodes SET topic_id = %s WHERE id = ANY(%s)", (tid, owned))
     snapshots = _snapshots(cur, space, list(ids.values()))
     for assignment in plan["assignments"]:
         assignment["topic"] = snapshots[ids[assignment["topic"]["id"]]]
     for update in plan["staged_updates"]:
         if update.get("topic_id"):
             update["topic_id"] = ids[update["topic_id"]]
+
+
+def _plan_view(plan: dict) -> None:
+    """The reviewed `topic_plan` view: each group's destination and the Topic headers S3
+    generated, next to the assignments S4 replays."""
+    created = set((plan.get("attachment") or {}).get("created_topic_ids") or [])
+    groups: list[dict] = []
+    updates: dict[str, dict] = {}
+    for assignment in plan["assignments"]:
+        topic = assignment["topic"]
+        topic_id = topic["id"]
+        episodes = assignment["episodes"]
+        groups.append(
+            {
+                "topic_id": topic_id,
+                "topic_name": topic.get("topic_name"),
+                "created": topic_id in created,
+                "episode_ids": [ep["id"] for ep in episodes],
+                "drafts": [
+                    {"episode_id": ep["id"], "draft_id": draft.get("draft_id")}
+                    for ep in episodes
+                    for draft in ep.get("drafts") or []
+                ],
+            }
+        )
+        if metadata := assignment.get("metadata"):
+            updates[topic_id] = {
+                "topic_summary": metadata.get("topic_summary"),
+                "topic_description": metadata.get("topic_description"),
+            }
+    plan["groups"] = groups
+    plan["topic_updates"] = updates
 
 
 def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
@@ -229,13 +265,21 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
             return existing
     if formation and scope["formation_version"] != formation["version"]:
         raise VersionConflictError("Default Topic Formation changed before assignment")
+    snapshot = out.get("snapshot") or {}
+    if (
+        snapshot.get("formation_version") is not None
+        and scope["formation_version"] != snapshot["formation_version"]
+    ):
+        # Formation moved the Space on while S3 read and classified the Episode.
+        raise VersionConflictError("A Formation changed after this plan read the Space")
     episodes = _staged_episodes(cur, out, current if carrier_id else None)
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
         _assert_witnesses(cur, ep)
     ids, created = _attach_topics(cur, out, episodes)
-    _bind(cur, out, ids, created)
+    _bind(cur, out, ids, created, carrier_id)
     out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
+    _plan_view(out)
     if formation:
         _write_staged_updates(
             cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id

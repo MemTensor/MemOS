@@ -114,13 +114,14 @@ class Worker:
             self._fail(job, e)
 
     def _retry(self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception) -> None:
+        # A deferral that does not count as an attempt is not a failure: no error is stored.
+        detail = (
+            None
+            if isinstance(error, RetryLaterError) and not error.count_attempt
+            else {"type": type(error).__name__, "message": str(error)[:2000]}
+        )
         try:
-            self.db.retry_job(
-                job,
-                delay,
-                {"type": type(error).__name__, "message": str(error)[:2000]},
-                count_attempt=count_attempt,
-            )
+            self.db.retry_job(job, delay, detail, count_attempt=count_attempt)
         except LeaseLostError:
             logger.info("Project Add job %s was taken over; retry dropped", job.episode_id)
         except Exception as e:

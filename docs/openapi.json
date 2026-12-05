@@ -5300,7 +5300,7 @@
           "status": {
             "type": "string",
             "enum": [
-              "in_progress",
+              "running",
               "completed",
               "failed"
             ],

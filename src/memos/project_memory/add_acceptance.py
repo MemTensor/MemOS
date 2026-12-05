@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 OPEN = int(AddStage.EPISODE_OPEN)
 SEGMENT = int(AddStage.SEGMENT)
 # 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
-_STATUS_PRIORITY = ("in_progress", "failed", "completed")
+_STATUS_PRIORITY = ("running", "failed", "completed")
 
 
 @dataclass(frozen=True)

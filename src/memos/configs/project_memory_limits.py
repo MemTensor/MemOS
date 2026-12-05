@@ -74,7 +74,7 @@ def cut_at_sentence(text: str, limit: int) -> tuple[str, bool]:
 class LengthSettings:
     """Topic, entry and model-input sizes in 字; see project_memory_limits.yaml."""
 
-    topic_name: int = 30
+    topic_name: int = 20
     topic_summary: int = 160
     description_base: int = 800
     description_per_entry: int = 80

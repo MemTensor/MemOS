@@ -24,11 +24,20 @@ from uuid import uuid4
 
 from memos.log import get_logger
 from memos.project_dbs.item import AddJob, AddStage
-from memos.project_memory.add_boundary import judge_continuation, judge_switch, unjudged
+from memos.project_memory.add_boundary import (
+    Switch,
+    judge_continuation,
+    judge_switch,
+    unjudged,
+)
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_layout import aware_time
 from memos.project_memory.add_store import record_event, stage_name
-from memos.project_memory.add_turns import group_turns, turn_skeleton
+from memos.project_memory.add_turns import (
+    episode_content,
+    group_turns,
+    last_turn_skeleton,
+)
 from memos.project_memory.judge import ModelError
 
 from .common import (
@@ -95,16 +104,39 @@ class SegmentStep(AddStep):
         warnings = list(data.get("warnings") or [])
         turns = group_turns(episode["messages"])
         texts = [turn_text(turn) for turn in turns]
-        switch = judge_switch(self.ctx.hub, texts, None)
+        segmentation = dict(data.get("segmentation") or {})
+        switch, segmentation = self._switches(turns, texts, segmentation)
+        data["segmentation"] = segmentation
         data["boundary"] = self._continuation(job, episode, texts, warnings)
         if warnings:
             data["warnings"] = list(dict.fromkeys(warnings))
-        result = AddResult(target=AddStage.EXTRACT, data={})
         segments = _segments(turns, switch.starts)
+        contents = [episode_content(segment) for segment in segments]
+        result = AddResult(target=AddStage.EXTRACT, data={"content": contents[0]})
         if len(segments) > 1:
-            result.data["split"] = self._split(job, episode, segments, data)
+            result.data["split"] = self._split(job, episode, segments, contents, data)
         set_organize_result(job, data)
         return result
+
+    def _switches(
+        self, turns: list[list[dict]], texts: list[dict[str, str]], segmentation: dict
+    ) -> tuple[Any, dict]:
+        """Judge only the Turns the checkpoint has not judged yet; keep the progress."""
+        judged = {int(turn) for turn in segmentation.get("judged_turns") or []}
+        first = next(
+            (i for i, turn in enumerate(turns) if turn[0]["turn_seq"] not in judged),
+            len(turns),
+        )
+        if first >= len(turns):
+            return Switch(), segmentation
+        before = texts[first - 1] if first else None
+        switch = judge_switch(self.ctx.hub, texts[first:], before)
+        starts = tuple(first + start for start in switch.starts)
+        segmentation = {
+            **segmentation,
+            "judged_turns": sorted(judged | {turn[0]["turn_seq"] for turn in turns[first:]}),
+        }
+        return Switch(starts=starts, judged=switch.judged), segmentation
 
     def _continuation(
         self, job: AddJob, episode: dict, texts: list[dict[str, str]], warnings: list[str]
@@ -112,11 +144,10 @@ class SegmentStep(AddStep):
         previous = episode.get("previous")
         prior = None
         if previous:
-            last = group_turns(previous["messages"])[-1:]
             prior = {
                 # Before the previous Episode is extracted, its last Turn stands in.
                 "episode_summary": previous.get("episode_summary")
-                or (turn_skeleton(last[0]) if last else ""),
+                or last_turn_skeleton(previous.get("content"), previous["messages"]),
                 "topic_name": previous.get("topic_name"),
             }
         try:
@@ -136,7 +167,12 @@ class SegmentStep(AddStep):
         }
 
     def _split(
-        self, job: AddJob, episode: dict, segments: list[list[list[dict]]], data: dict
+        self,
+        job: AddJob,
+        episode: dict,
+        segments: list[list[list[dict]]],
+        contents: list[str],
+        data: dict,
     ) -> dict[str, Any]:
         """The current Episode shrunk to the first segment, and one Episode and job per later
         segment; narrows the current job to its segment."""
@@ -214,13 +250,24 @@ class SegmentStep(AddStep):
                 [m["message_id"] for m in messages if start <= m["message_seq"] <= end]
             )
             previous_id = episode_id
-        return {"current": current, "episodes": episodes, "jobs": jobs, "turns": moved_turns}
+        return {
+            "current": current,
+            "episodes": episodes,
+            "jobs": jobs,
+            "turns": moved_turns,
+            "contents": contents,
+        }
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
+        # S1 ends the first range that no longer moves: write every Turn's skeleton.
+        if (content := result.data.get("content")) is not None:
+            cur.execute("UPDATE episodes SET content = %s WHERE id = %s", (content, job.episode_id))
         split = result.data.get("split")
         if not split:
             return
         self.db.split_episode(tx, split["current"], split["episodes"], split["jobs"])
+        for new, segment_content in zip(split["episodes"], split["contents"][1:], strict=True):
+            cur.execute("UPDATE episodes SET content = %s WHERE id = %s", (segment_content, new.id))
         for new, messages in zip(split["jobs"], split["turns"], strict=True):
             data = organize_result(new)
             opened = aware_time((data["task_owners"].get(new.task_ids[0]) or {}).get(

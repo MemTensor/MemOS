@@ -25,6 +25,10 @@ class RelationalProjectView:
     def __init__(self, store: PostgresAddStore) -> None:
         self.store = store
 
+    def transaction(self, *, readonly: bool = False) -> Any:
+        """The Add store's transaction, for reads that join Add's rows with project_entries."""
+        return self.store.transaction(readonly=readonly)
+
     def _clear_topics(self, cursor: Any, space_id: str, now: Any) -> list[str]:
         """Record clear_time, reset Formation, fail the unfinished Episodes, retire the staged
         ones and delete the Topics (entries cascade, episodes.topic_id is set NULL), then drop

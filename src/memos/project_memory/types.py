@@ -365,17 +365,20 @@ class ConflictItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
+            # The child row carries one source; the list is kept for the in-memory snapshot.
+            "source": self.sources[0].to_json() if self.sources else None,
             "sources": [s.to_json() for s in self.sources],
         }
 
     @classmethod
     def from_json(cls, d: dict[str, Any]) -> ConflictItem:
+        records = source_records(d, "sources") or source_records(d, "source")
         return cls(
             seq=int(d.get("seq", 0)),
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            sources=[Source.from_json(s) for s in source_records(d, "sources")],
+            sources=[Source.from_json(s) for s in records],
             id=d.get("id"),
         )
 
@@ -398,21 +401,27 @@ class HistoryItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
+            # The child row carries one source and one change source; the lists stay in the
+            # in-memory snapshot.
+            "source": self.sources[0].to_json() if self.sources else None,
             "sources": [s.to_json() for s in self.sources],
             "reason": self.reason,
+            "change_source": self.change_sources[0].to_json() if self.change_sources else None,
             "change_sources": [s.to_json() for s in self.change_sources],
         }
 
     @classmethod
     def from_json(cls, d: dict[str, Any]) -> HistoryItem:
+        sources = source_records(d, "sources") or source_records(d, "source")
+        changes = source_records(d, "change_sources") or source_records(d, "change_source")
         return cls(
             seq=int(d.get("seq", 0)),
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            sources=[Source.from_json(s) for s in source_records(d, "sources")],
+            sources=[Source.from_json(s) for s in sources],
             reason=d.get("reason", "") or "",
-            change_sources=[Source.from_json(s) for s in source_records(d, "change_sources")],
+            change_sources=[Source.from_json(s) for s in changes],
             id=d.get("id"),
         )
 
@@ -480,6 +489,7 @@ class Decision:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
+            "source": self.sources[0].to_json() if self.sources else None,
             "sources": [s.to_json() for s in self.sources],
             "conflicts": [c.to_json() for c in self.conflicts],
             "history": [h.to_json() for h in self.history],
@@ -492,6 +502,7 @@ class Decision:
     @classmethod
     def from_node(cls, node_id: str, memory: str, p: dict[str, Any]) -> Decision:
         d = p.get("project") or {}
+        records = source_records(d, "sources") or source_records(d, "source")
         return cls(
             id=node_id,
             space_id=d.get("space_id", ""),
@@ -499,7 +510,7 @@ class Decision:
             content=d.get("content") or memory,
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            sources=[Source.from_json(s) for s in source_records(d, "sources")],
+            sources=[Source.from_json(s) for s in records],
             conflicts=[ConflictItem.from_json(c) for c in d.get("conflicts") or []],
             history=[HistoryItem.from_json(h) for h in d.get("history") or []],
             version=int(d.get("version", 1)),
@@ -649,6 +660,10 @@ class ProjectTaskView(BaseModel):
     """任务在这个项目里留下的记忆视图（memory_views.project）。"""
 
     memory_ids: list[str] = Field(default_factory=list)  # 提交回执里的主题
+    # Messages of this Task still waiting in an open Episode (0 once every Episode closed).
+    open_episode_messages: int = 0
+    metrics: dict[str, Any] | None = None  # timing and attributed model usage
+    error: dict[str, Any] | None = None  # the first failed Episode's error, when failed
 
 
 class ProjectMemoryViews(BaseModel):
@@ -659,5 +674,5 @@ class ProjectMemoryViews(BaseModel):
 
 class ProjectTaskStatus(BaseModel):
     task_id: str
-    status: Literal["in_progress", "completed", "failed"]
+    status: Literal["running", "completed", "failed"]
     memory_views: ProjectMemoryViews

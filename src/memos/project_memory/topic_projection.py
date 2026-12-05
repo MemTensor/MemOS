@@ -18,7 +18,8 @@ def _statement(item: dict, *keys: str) -> dict:
     data = {
         "content": item.get("content") or "",
         "time": _iso(item.get("time")),
-        "sources": source_records(item),
+        # The current decision lists its sources; a child row carries one.
+        "sources": source_records(item) or source_records(item, "source"),
         "user_ids": list(item.get("user_ids") or []),
     }
     data.update({key: item[key] for key in keys if item.get(key) is not None})
@@ -53,7 +54,11 @@ def topic_snapshot(row: dict) -> Topic:
             **_statement(item),
             "user_labels": item.get("user_labels") or {},
             "history": [
-                {**_statement(h, "reason"), "change_sources": source_records(h, "change_sources")}
+                {
+                    **_statement(h, "reason"),
+                    "change_sources": source_records(h, "change_source")
+                    or source_records(h, "change_sources"),
+                }
                 for h in item.get("history") or []
             ],
             "conflicts": [_statement(c) for c in item.get("conflicts") or []],

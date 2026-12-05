@@ -75,6 +75,13 @@ class TopicStep(AddStep):
             all_topics=topics,
         )
         if plan["assignments"]:
+            # A Space cleared while the plan was made settles the Episode without publishing.
+            current_space = self.store.read_space(job.space_id)
+            if current_space is None:
+                raise EpisodeFenceError("The Space was removed")
+            cleared = current_space.get("clear_time")
+            if cleared is not None and cleared >= episode["accept_time"]:
+                return AddResult(target=AddStage.DONE)
             plan = attach_metadata(self.ctx.hub, plan)
             return AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
         return AddResult(
@@ -83,7 +90,16 @@ class TopicStep(AddStep):
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if plan := result.data.get("plan"):
-            attach_plan(cur, plan, carrier_id=job.episode_id)
+            try:
+                attach_plan(cur, plan, carrier_id=job.episode_id)
+            except VersionConflictError as exc:
+                # A Formation moved the Space while the plan was made: discard it and
+                # organize the Episode again from what is now stored (no attempt spent).
+                raise RetryLaterError(
+                    timedelta(seconds=random.uniform(1, 5)),
+                    count_attempt=False,
+                    reason=str(exc),
+                ) from exc
         elif changeset := result.data.get("changeset"):
             try:
                 receipt = commit_changeset(cur, job.episode_id, changeset, key=commit_key(job))
