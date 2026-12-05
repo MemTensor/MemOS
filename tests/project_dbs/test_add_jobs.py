@@ -27,7 +27,7 @@ def no_other_jobs(pg_db):
 
 @pytest.fixture
 def space(pg_db):
-    space, _ = pg_db.create_space(f"jobs-{uuid.uuid4().hex}", "s")
+    space = pg_db.create_space(f"jobs-{uuid.uuid4().hex}", "s")
     yield space.id
     pg_db.delete_space(space.id)
 

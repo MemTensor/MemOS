@@ -20,7 +20,6 @@ from memos.project_dbs.item import (
     Decision,
     DecisionCard,
     DecisionExtra,
-    Domain,
     EntrySource,
     EntryStatus,
     Experience,
@@ -50,9 +49,7 @@ def now() -> datetime:
 
 @pytest.fixture
 def space(db):
-    return db.create_space(
-        f"project_{uuid.uuid4().hex}", "s", domains=[Domain(domain="开发"), Domain(domain="运维")]
-    )[0]
+    return db.create_space(f"project_{uuid.uuid4().hex}", "s")
 
 
 def decision(content="采用方案B", minute=10, users=("user_a",), **kw):
@@ -72,9 +69,8 @@ def timeline(content="完成评审", minute=30):
     return Timeline(content=content, chat_time=at(minute), user_ids=[])
 
 
-def topic_create(entries=(), sources=(), domain="开发", name="存储选型", updated=60, **kw):
+def topic_create(entries=(), sources=(), name="存储选型", updated=60, **kw):
     return TopicCreate(
-        domain=domain,
         topic_name=name,
         topic_summary="摘要",
         topic_description="描述",
@@ -120,7 +116,7 @@ def test_create_then_get_full_topic(db, space):
                 chat_time=at(5),
                 user_ids=["user_a"],
                 reason="改用B",
-                change_source=EntrySource(message_id="m7"),
+                change_sources=[EntrySource(message_id="m7")],
             )
         ],
         conflicts=[ConflictCard(content="方案C", chat_time=at(11), user_ids=["user_b"])],
@@ -131,10 +127,10 @@ def test_create_then_get_full_topic(db, space):
         space,
         entries=[full, experience(), timeline()],
         sources=[
-            Source(user_id=["u1"], conversation_id="c1"),
-            Source(user_id=["u2"], conversation_id="c1"),  # same conversation: users merge
-            Source(user_id=["u1"], agent_id="codex"),
-            Source(user_id=["u1"], agent_id="codex"),  # duplicate
+            Source(user_ids=["u1"], conversation_id="c1"),
+            Source(user_ids=["u2"], conversation_id="c1"),  # same conversation: users merge
+            Source(user_ids=["u1"], agent_id="codex"),
+            Source(user_ids=["u1"], agent_id="codex"),  # duplicate
         ],
     )
     assert re.fullmatch(r"topic_[0-9a-f]{32}", topic_id)
@@ -149,8 +145,8 @@ def test_create_then_get_full_topic(db, space):
     assert topic.create_time == topic.update_time == topic.decisions[0].create_time
     assert topic.create_time.tzinfo is not None
     assert topic.sources == [
-        Source(user_id=["u1", "u2"], conversation_id="c1"),
-        Source(user_id=["u1"], agent_id="codex"),
+        Source(user_ids=["u1", "u2"], conversation_id="c1"),
+        Source(user_ids=["u1"], agent_id="codex"),
     ]
     (d,) = topic.decisions
     assert d.id and d.version == 1 and d.create_time and d.update_time
@@ -221,7 +217,7 @@ def test_entry_ids_carry_their_type(db, space):
 # ---------- update ----------
 def test_update_fields_entries_and_sources(db, space):
     keep, replace, drop = decision("保留", 1), decision("旧结论", 2), decision("删除", 3)
-    topic_id = create(db, space, entries=[keep, replace, drop], sources=[Source(user_id=["u1"])])
+    topic_id = create(db, space, entries=[keep, replace, drop], sources=[Source(user_ids=["u1"])])
     by_content = {d.content: d for d in detail(db, topic_id).decisions}
 
     results = update(
@@ -236,7 +232,7 @@ def test_update_fields_entries_and_sources(db, space):
             timeline("新进展", 40),
         ],
         delete_entry_ids=[by_content["删除"].id],
-        add_sources=[Source(user_id=["u1"]), Source(user_id=["u2"], agent_id="codex")],
+        add_sources=[Source(user_ids=["u1"]), Source(user_ids=["u2"], agent_id="codex")],
     )
     assert [(r.topic_id, r.operation) for r in results] == [(topic_id, "UPDATE")]
     topic = detail(db, topic_id)
@@ -250,7 +246,7 @@ def test_update_fields_entries_and_sources(db, space):
     assert topic.update_time > created
     assert {d.content: d.version for d in topic.decisions} == {"保留": 1, "新结论": 2}
     assert [t.content for t in topic.timeline] == ["新进展"]
-    assert topic.sources == [Source(user_id=["u1"]), Source(user_id=["u2"], agent_id="codex")]
+    assert topic.sources == [Source(user_ids=["u1"]), Source(user_ids=["u2"], agent_id="codex")]
     before = topic.update_time
     update(db, space, topic_id=topic_id, expected_version=2, topic_summary="x")
     after = detail(db, topic_id)
@@ -315,7 +311,7 @@ def test_update_errors(db, space, kwargs, error):
 
 
 def test_update_cannot_touch_topic_of_another_space(db, space):
-    other, _ = db.create_space("p", "other", domains=[Domain(domain="开发")])
+    other = db.create_space("p", "other")
     foreign = create(db, other)
     with pytest.raises(TopicNotFoundError):
         update(db, space, topic_id=foreign, expected_version=1, topic_summary="x")

@@ -15,7 +15,7 @@ def _show(cur, name: str) -> str:
 
 @pytest.fixture
 def space(pg_db):
-    space, _ = pg_db.create_space(f"cur-{uuid.uuid4().hex}", "s")
+    space = pg_db.create_space(f"cur-{uuid.uuid4().hex}", "s")
     yield space.id
     pg_db.delete_space(space.id)
 

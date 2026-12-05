@@ -8,7 +8,6 @@ from memos.project_dbs.item import (
     ConflictCard,
     Decision,
     DecisionCard,
-    Domain,
     EntryStatus,
     Experience,
     Timeline,
@@ -34,11 +33,10 @@ Q = vec(1.0)  # the query vector
 @pytest.fixture
 def world(pg_db):
     """Three topics in one space plus a foreign space with a perfect match."""
-    domains = [Domain(domain="dev"), Domain(domain="ops")]
-    space, _ = pg_db.create_space("search-entries", "s", domains=domains)
-    other, _ = pg_db.create_space("search-entries", "o", domains=domains)
+    space = pg_db.create_space("search-entries", "s")
+    other = pg_db.create_space("search-entries", "o")
 
-    def create(space_id, name, entries, domain="dev", updated=NOW):
+    def create(space_id, name, entries, updated=NOW):
         (result,) = pg_db.apply_changes(
             None,
             TopicChangeSet(
@@ -46,7 +44,6 @@ def world(pg_db):
                 accept_time=NOW,
                 creates=[
                     TopicCreate(
-                        domain=domain,
                         topic_name=name,
                         topic_summary="s",
                         topic_description="d",
@@ -114,7 +111,7 @@ def world(pg_db):
         "retired",
         [Experience(content="", chat_time=NOW, user_ids=[], extra={"card": CARD}, embedding=Q)],
     )
-    ops = create(space.id, "ops", [decision("rollback ops", Q)], domain="ops")
+    ops = create(space.id, "ops", [decision("rollback ops", Q)])
     old = create(space.id, "old", [decision("rollback old", Q)], updated=NOW - timedelta(days=30))
     create(other.id, "foreign", [decision("rollback foreign", Q)])
     with pg_db._tx() as cur:
@@ -174,7 +171,7 @@ def tied(pg_db):
     source conversation each."""
     from memos.project_dbs.item import Source
 
-    space, _ = pg_db.create_space("search-tied", "s", domains=[Domain(domain="dev")])
+    space = pg_db.create_space("search-tied", "s")
 
     def decision(content, embedding, **kw):
         return Decision(content=content, chat_time=NOW, user_ids=[], embedding=embedding, **kw)
@@ -210,7 +207,7 @@ def tied(pg_db):
                 space_id=space.id,
                 accept_time=NOW,
                 creates=[
-                    TopicCreate(domain="dev", topic_name=f"t{i}", topic_summary="s",
+                    TopicCreate(topic_name=f"t{i}", topic_summary="s",
                                 topic_description="d", first_chat_time=NOW, last_chat_time=NOW,
                                 sources=[Source(conversation_id=f"c{i}")] if i < 2 else [],
                                 entries=entries)
