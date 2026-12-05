@@ -9,8 +9,8 @@ Conventions:
       and their own create_time / update_time.
     - filters: groups are ORed, conditions inside a group ANDed; None or [] means no
       filter. On topics they compare the conversation times.
-    - Retrieval reads see messages and Turns only through Episodes of the requested
-      spaces (None: any space; []: none). Nonempty legacy domain filters are rejected.
+    - Retrieval reads see messages rows only through Episodes of the requested
+      spaces (None: any space; []: none).
     - Scores are raw (ts_rank_cd, or 1 - cosine distance); thresholds are the caller's.
 """
 
@@ -23,16 +23,14 @@ from memos.project_dbs.item import (
     AddJob,
     AddStage,
     AnyEntry,
-    ChunkHit,
     ConversationMessage,
-    Domain,
     EntryHit,
     Episode,
     EpisodeHit,
     EvidenceMessage,
-    EvidenceTurn,
-    MessageChunk,
+    Message,
     MessageHit,
+    MessageRowHit,
     Page,
     SearchHit,
     SourceMessage,
@@ -41,12 +39,7 @@ from memos.project_dbs.item import (
     TopicChangeResult,
     TopicChangeSet,
     TopicFilter,
-    Turn,
-    TurnHit,
 )
-
-
-MAX_DOMAINS_PER_SPACE = 20
 
 
 class BaseProjectDB(ABC):
@@ -57,12 +50,11 @@ class BaseProjectDB(ABC):
         project_id: str,
         space_name: str,
         instructions: str | None = None,
-        domains: list[Domain] | None = None,
-    ) -> tuple[Space, list[Domain]]:
-        """Create a space. The legacy domain argument and second return value are obsolete."""
+    ) -> Space:
+        """Create a space."""
 
     @abstractmethod
-    def assert_spaces(self, space_ids: list[str], domains: list[str] | None = None) -> list[Space]:
+    def assert_spaces(self, space_ids: list[str]) -> list[Space]:
         """Check that spaces exist and return them in request order without duplicates."""
 
     @abstractmethod
@@ -188,7 +180,7 @@ class BaseProjectDB(ABC):
     def clear_space(self, space_id: str) -> None:
         """delete/memory by space_id: delete the topics and Episodes of a space.
 
-        The space, its domains, messages and Turns are kept. clear_time is recorded, and
+        The space and its messages are kept. clear_time is recorded, and
         write-backs of tasks accepted before it are rejected.
         """
 
@@ -227,7 +219,6 @@ class BaseProjectDB(ABC):
         cur: Any | None,
         space_ids: list[str],
         query_vec: list[float],
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         conversation_id: str | None = None,
@@ -248,7 +239,6 @@ class BaseProjectDB(ABC):
         cur: Any | None,
         space_ids: list[str],
         query_text: str,
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int = 20,
         conversation_id: str | None = None,
@@ -266,7 +256,6 @@ class BaseProjectDB(ABC):
         space_ids: list[str],
         query_vec: list[float],
         *,
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
@@ -296,7 +285,6 @@ class BaseProjectDB(ABC):
         space_ids: list[str],
         query_text: str,
         *,
-        domains: list[str] | None = None,
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
@@ -319,7 +307,6 @@ class BaseProjectDB(ABC):
         cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
-        domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[EpisodeHit]:
         """Visible Episodes whose summary matches any query term.
@@ -334,7 +321,6 @@ class BaseProjectDB(ABC):
         cur: Any | None,
         space_ids: list[str] | None,
         query_vec: list[float],
-        domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[EpisodeHit]:
         """Visible Episodes with a summary and a vector, nearest first.
@@ -349,7 +335,6 @@ class BaseProjectDB(ABC):
         cur: Any | None,
         space_ids: list[str] | None,
         query_text: str,
-        domains: list[str] | None = None,
         top_k: int = 20,
     ) -> list[MessageHit]:
         """Non-system messages matching any query term, each through one visible Episode.
@@ -359,48 +344,16 @@ class BaseProjectDB(ABC):
         """
 
     @abstractmethod
-    def search_turns_by_embedding(
-        self,
-        cur: Any | None,
-        space_ids: list[str] | None,
-        query_vec: list[float],
-        domains: list[str] | None = None,
-        top_k: int = 20,
-    ) -> list[TurnHit]:
-        """Turns with a vector inside one visible Episode, nearest first.
-
-        Returns:
-            At most top_k hits.
-        """
-
-    @abstractmethod
     def get_messages_by_ids(
         self,
         cur: Any | None,
         space_ids: list[str] | None,
-        domains: list[str] | None,
         pairs: list[tuple[str, str]],
     ) -> list[EvidenceMessage]:
         """Get non-system messages by (episode_id, message_id) through visible Episodes.
 
         Returns:
             The messages in the order of pairs; misses are skipped.
-        """
-
-    @abstractmethod
-    def find_episode(
-        self,
-        memory_id: str,
-        space_ids: list[str] | None,
-        conversation_key: str | None = None,
-    ) -> list[Episode]:
-        """Find the visible Episode with this id and a summary.
-
-        Args:
-            conversation_key: Only this conversation.
-
-        Returns:
-            At most 2 Episodes, one per (space, conversation); more than one is ambiguous.
         """
 
     @abstractmethod
@@ -411,15 +364,6 @@ class BaseProjectDB(ABC):
         conversation_key: str | None = None,
     ) -> list[EvidenceMessage]:
         """Like find_episode, for a non-system message id."""
-
-    @abstractmethod
-    def find_turn(
-        self,
-        memory_id: str,
-        space_ids: list[str] | None,
-        conversation_key: str | None = None,
-    ) -> list[EvidenceTurn]:
-        """Like find_episode, for a Turn id; both ends of the Turn lie inside the Episode."""
 
     @abstractmethod
     def list_conversation_messages(
@@ -437,6 +381,58 @@ class BaseProjectDB(ABC):
 
         Returns:
             The messages, oldest first.
+        """
+
+    @abstractmethod
+    def search_message_rows_by_fulltext(
+        self,
+        cur: Any | None,
+        space_ids: list[str] | None,
+        query_text: str,
+        top_k: int = 20,
+    ) -> list[MessageRowHit]:
+        """Rows whose prefix or content matches any query term, each through one visible
+        Episode.
+
+        Returns:
+            At most top_k hits by ts_rank_cd, best first; [] for blank text or no space.
+        """
+
+    @abstractmethod
+    def search_message_rows_by_embedding(
+        self,
+        cur: Any | None,
+        space_ids: list[str] | None,
+        query_vec: list[float],
+        top_k: int = 20,
+    ) -> list[MessageRowHit]:
+        """Rows with a vector inside one visible Episode, nearest first."""
+
+    @abstractmethod
+    def search_turns_by_embedding(
+        self,
+        cur: Any | None,
+        space_ids: list[str] | None,
+        query_vec: list[float],
+        top_k: int = 20,
+    ) -> list[MessageRowHit]:
+        """Turns with a vector inside one visible Episode, nearest first, at most one hit per
+        turn_seq (its best row)."""
+
+    @abstractmethod
+    def find_episode(
+        self,
+        memory_id: str,
+        space_ids: list[str] | None,
+        conversation_key: str | None = None,
+    ) -> list[Episode]:
+        """Find the visible Episode with this id and a summary.
+
+        Args:
+            conversation_key: Only this conversation.
+
+        Returns:
+            At most 2 Episodes, one per (space, conversation); more than one is ambiguous.
         """
 
     # ---------- lifecycle ----------
@@ -473,68 +469,56 @@ class BaseProjectDB(ABC):
         """
 
     @abstractmethod
-    def upsert_turns(self, cur: Any | None, turns: list[Turn]) -> None:
-        """S1: insert Turns, or replace existing ones, in one statement.
-
-        An existing Turn is replaced only when the new message_ids contain every stored one.
+    def insert_messages(self, cur: Any | None, rows: list[Message]) -> list[Message]:
+        """Insert messages rows, assigning each conversation's next chunk_seq values.
 
         Args:
             cur: Cursor of transaction(), or None for a transaction of its own.
-            turns: Distinct Turns, each with message ids.
-        """
-
-    # ---------- Add: message chunks ----------
-    # A chunk is readable in a space when its [message_seq_start, message_seq_end] lies inside
-    # one Episode of that space (open ones included), like a Turn; spaces share one copy.
-    @abstractmethod
-    def insert_chunks(self, cur: Any | None, chunks: list[MessageChunk]) -> list[MessageChunk]:
-        """Insert chunks, giving each conversation's next chunk_seq in the given order.
-
-        Embedding, embed_status and embed_attempt are written as given (the fast path embeds
-        before inserting; a chunk without a vector stays pending).
-
-        Args:
-            cur: Cursor of transaction(), or None for a transaction of its own.
+            rows: The rows in write order; their embedding columns are left empty.
 
         Returns:
-            The chunks with their chunk_seq.
+            The rows with their chunk_seq.
         """
 
     @abstractmethod
-    def list_pending_chunks(self, limit: int = 100, max_attempts: int = 3) -> list[MessageChunk]:
-        """Chunks waiting for a vector: pending, or failed fewer than max_attempts times;
-        least recently updated first. Skipped chunks never get one."""
+    def list_pending_message_vectors(
+        self, limit: int = 100, max_attempts: int = 3
+    ) -> list[Message]:
+        """Rows waiting for their own vector: pending, or failed fewer than max_attempts
+        times; least recently updated first. Skipped rows never get one."""
 
     @abstractmethod
-    def set_chunk_embeddings(self, cur: Any | None, results: dict[str, list[float] | None]) -> None:
-        """Record one embedding attempt per chunk id: a vector marks it done, None marks it
-        failed (retried by the backfill until max_attempts). Done and skipped chunks are not
-        touched.
-
-        Args:
-            cur: Cursor of transaction(), or None for a transaction of its own.
-        """
+    def set_message_vectors(self, cur: Any | None, results: dict[str, list[float] | None]) -> None:
+        """Record one row-vector attempt per row id: a vector marks it done, None marks it
+        failed (retried by the backfill until max_attempts)."""
 
     @abstractmethod
-    def search_chunks_by_embedding(
-        self, cur: Any | None, space_ids: list[str], query_vec: list[float], top_k: int = 20
-    ) -> list[ChunkHit]:
-        """Chunks with a vector readable in the spaces, nearest first, each through one
-        Episode (the first by space id, then Episode id)."""
+    def list_pending_turns(
+        self, limit: int = 100, max_attempts: int = 3
+    ) -> list[tuple[str, str, int]]:
+        """Turns waiting for a turn vector, as (project_id, conversation_key, turn_seq),
+        least recently updated first."""
 
     @abstractmethod
-    def search_chunks_by_fulltext(
-        self, cur: Any | None, space_ids: list[str], query_text: str, top_k: int = 20
-    ) -> list[ChunkHit]:
-        """Chunks readable in the spaces whose prefix or content matches any query term, by
-        ts_rank_cd; [] for blank text."""
+    def set_turn_vectors(
+        self,
+        cur: Any | None,
+        results: dict[tuple[str, str, int], list[float] | None],
+        max_attempts: int = 3,
+    ) -> None:
+        """Write one turn vector to every row of the turn, one attempt per row."""
+
+    @abstractmethod
+    def list_turn_messages(
+        self, project_id: str, conversation_key: str, turn_seq: int
+    ) -> list[SourceMessage]:
+        """The messages of one turn, rebuilt whole: the input of its vector."""
 
     @abstractmethod
     def delete_messages(
         self, cur: Any | None, project_id: str, conversation_key: str, message_ids: list[str]
     ) -> int:
-        """Delete messages of one conversation and, in the same transaction, every chunk whose
-        range covers one of them (chunks have no foreign key: one covers several messages).
+        """Delete every row of these messages of one conversation.
 
         Returns:
             The number of messages deleted.

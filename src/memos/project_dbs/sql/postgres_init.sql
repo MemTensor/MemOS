@@ -109,83 +109,61 @@ CREATE INDEX IF NOT EXISTS idx_entries_embedding  ON project_memory.project_entr
 -- 条目全文召回
 CREATE INDEX IF NOT EXISTS idx_entries_search_tsv ON project_memory.project_entries USING gin (search_tsv);
 
--- 原文：每条消息存一份，多个 Space 共用；由 Add 插件的存储读写
+-- 原文：一行保存一条消息某个字段的一个片段，多个 Space 共用一份；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.messages (
+    id                  TEXT PRIMARY KEY,                       -- 行 ID
     project_id          TEXT NOT NULL,                          -- 租户
     conversation_key    TEXT NOT NULL,                          -- 会话 ID；没传时为 task:{task_id}
     message_id          TEXT NOT NULL,                          -- 调用方消息 ID，缺省由受理生成
-    message_seq         BIGINT NOT NULL,                        -- 会话内序号，从 1 开始，受理时分配
-    role                TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
+    message_seq         BIGINT NOT NULL,                        -- 消息会话内序号，受理时分配
+    turn_seq            BIGINT NOT NULL,                        -- 会话内 turn 序号，受理时分配
+    chunk_seq           INT NOT NULL,                           -- 会话内行序号，按写入顺序分配
+    role                TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
     agent_id            TEXT,                                   -- 请求的 info.related_id；没传为空
-    content             TEXT NOT NULL,                          -- text 块拼接的正文，完整保存，不截断；图片、文件不进正文
-    tool_calls          JSONB,                                  -- 工具调用原样
-    tool_call_id        TEXT,                                   -- tool 消息对应的调用 ID
-    attachments         JSONB NOT NULL DEFAULT '[]'::JSONB CHECK (jsonb_typeof(attachments) = 'array'),  -- 图片和文件内容块及解析结果（item.py MessageAttachment）
-    chat_time           TIMESTAMPTZ NOT NULL,                   -- 消息发生时间，ISO 8601 标准时间，存为 UTC
+    tool_name           TEXT,                                   -- 工具名
+    tool_call_id        TEXT,                                   -- 工具调用 ID
+    chunk_kind          TEXT NOT NULL CHECK (chunk_kind IN ('dialog', 'tool', 'code', 'attachment')),
+    prefix              TEXT NOT NULL DEFAULT '',               -- 模板前缀：时间、role、工具名或路径
+    source_path         TEXT NOT NULL,                          -- /content、/tool_calls/<i>/function/arguments、/attachments/<i>/text
+    source_start        INT NOT NULL,                           -- 原字段码点区间起点（含）
+    source_end          INT NOT NULL,                           -- 原字段码点区间终点（不含）
+    content             TEXT NOT NULL,                          -- 片段正文：原字段切片；注入块已在受理时删除
+    token_count         INT NOT NULL,
+    attachment          JSONB,                                  -- 仅 attachment 行：附件元数据与解析状态
+    embedding           vector({embedding_dimension}),          -- 本行向量
+    embed_status        TEXT NOT NULL DEFAULT 'pending' CHECK (embed_status IN ('pending', 'done', 'failed', 'skipped')),
+    embed_attempt       INT NOT NULL DEFAULT 0,
+    turn_embedding      vector({embedding_dimension}),          -- 所属 turn 的向量，同 turn 各行相同
+    turn_embed_status   TEXT NOT NULL DEFAULT 'pending' CHECK (turn_embed_status IN ('pending', 'done', 'failed')),
+    turn_embed_attempt  INT NOT NULL DEFAULT 0,
+    chat_time           TIMESTAMPTZ NOT NULL,                   -- RFC 3339 日期时间，存为 UTC
     accept_time         TIMESTAMPTZ NOT NULL,                   -- 首次受理时间
     task_id             TEXT NOT NULL,                          -- 首次受理它的 Task
-    search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- content 的全文索引，数据库自动维护
-        to_tsvector('project_memory.zh', content)
-    ) STORED,
-
-    PRIMARY KEY (project_id, conversation_key, message_id),
-    UNIQUE (project_id, conversation_key, message_seq)          -- 也用于按会话顺序读回、按 Episode 区间取消息
-);
--- 原文全文检索
-CREATE INDEX IF NOT EXISTS idx_messages_search_tsv ON project_memory.messages USING gin (search_tsv);
-
--- 原文块：按片段类型切分的原文块，带模板前缀和检索向量；块不跨 turn 和会话，不对 messages 建外键
--- （一个块可覆盖同一 turn 的多条消息），删除消息时由存储层在同一事务删除覆盖它的块
-CREATE TABLE IF NOT EXISTS project_memory.message_chunks (
-    id                  TEXT PRIMARY KEY,                       -- 块 ID
-    project_id          TEXT NOT NULL,                          -- 租户
-    conversation_key    TEXT NOT NULL,                          -- 同 messages
-    chunk_seq           INT NOT NULL,                           -- 会话内块序号，从 1 开始，按写入顺序分配
-    chunk_kind          TEXT NOT NULL CHECK (chunk_kind IN ('dialog', 'tool', 'code', 'attachment')),
-    prefix              TEXT NOT NULL DEFAULT '',               -- 模板前缀：时间、role、工具名或路径、标题路径
-    message_seq_start   BIGINT NOT NULL,                        -- 来源消息序号区间（闭区间）
-    message_seq_end     BIGINT NOT NULL,
-    source_refs         JSONB NOT NULL CHECK (jsonb_typeof(source_refs) = 'array'),  -- [{message_id, source_path, start, end}]
-    content             TEXT NOT NULL,                          -- 块正文，已跳过注入块
-    token_count         INT NOT NULL,                           -- count_tokens_text 计的块正文长度
-    embedding           vector({embedding_dimension}),          -- 块向量
-    embed_status        TEXT NOT NULL DEFAULT 'pending' CHECK (embed_status IN ('pending', 'done', 'failed', 'skipped')),  -- skipped：只建全文索引
-    embed_attempt       INT NOT NULL DEFAULT 0,                 -- 向量生成尝试次数
     search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- 前缀加正文的全文索引，数据库自动维护
         to_tsvector('project_memory.zh', prefix || ' ' || content)
     ) STORED,
     create_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 补写向量时刷新
+    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     UNIQUE (project_id, conversation_key, chunk_seq),
-    CHECK (message_seq_start <= message_seq_end)
+    CHECK (source_start <= source_end),
+    CHECK ((chunk_kind = 'attachment') = (attachment IS NOT NULL))
 );
--- 按会话和消息序号区间判断 space 是否可读、按 Episode 区间取块
-CREATE INDEX IF NOT EXISTS idx_chunks_range      ON project_memory.message_chunks (project_id, conversation_key, message_seq_start, message_seq_end);
--- 块向量召回
-CREATE INDEX IF NOT EXISTS idx_chunks_embedding  ON project_memory.message_chunks USING hnsw (embedding vector_cosine_ops);
--- 块全文召回
-CREATE INDEX IF NOT EXISTS idx_chunks_search_tsv ON project_memory.message_chunks USING gin (search_tsv);
+-- 按会话和消息序号区间判断 space 是否可读、按 Episode 区间取行
+CREATE INDEX IF NOT EXISTS idx_messages_range          ON project_memory.messages (project_id, conversation_key, message_seq, chunk_seq);
+-- 按 message_id 和字段路径回读原字段
+CREATE INDEX IF NOT EXISTS idx_messages_message        ON project_memory.messages (project_id, conversation_key, message_id, source_path, source_start);
+-- 按 turn 取消息、数 Episode 内的 turn
+CREATE INDEX IF NOT EXISTS idx_messages_turn           ON project_memory.messages (project_id, conversation_key, turn_seq);
+-- 行向量召回
+CREATE INDEX IF NOT EXISTS idx_messages_embedding      ON project_memory.messages USING hnsw (embedding vector_cosine_ops);
+-- turn 向量召回（同一 turn 的各行向量相同，命中后按 turn_seq 去重）
+CREATE INDEX IF NOT EXISTS idx_messages_turn_embedding ON project_memory.messages USING hnsw (turn_embedding vector_cosine_ops);
+-- 原文全文检索
+CREATE INDEX IF NOT EXISTS idx_messages_search_tsv     ON project_memory.messages USING gin (search_tsv);
 -- 后台补齐向量
-CREATE INDEX IF NOT EXISTS idx_chunks_pending    ON project_memory.message_chunks (update_time) WHERE embed_status IN ('pending', 'failed');
-
--- 轮次：从一条成员原话到下一条成员原话之前的一轮，存问答骨架供按问题检索；由 Add 插件的存储读写
-CREATE TABLE IF NOT EXISTS project_memory.turns (
-    project_id          TEXT NOT NULL,                          -- 租户
-    conversation_key    TEXT NOT NULL,                          -- 同 messages
-    turn_id             TEXT NOT NULL,                          -- 本轮第一条消息的 message_id
-    message_ids         TEXT[] NOT NULL,                        -- 本次请求首次受理的非 system 消息，按 message_seq 排列
-    content             TEXT NOT NULL,                          -- 问答骨架：成员原话、最后一条 Agent 回复、用到的工具名
-    embedding           vector({embedding_dimension}),          -- 问答骨架的检索向量；受理不调模型，由 Add 后台补齐
-
-    PRIMARY KEY (project_id, conversation_key, turn_id),
-    FOREIGN KEY (project_id, conversation_key, turn_id)
-        REFERENCES project_memory.messages (project_id, conversation_key, message_id) ON DELETE CASCADE
-);
--- 按消息找所在轮次
-CREATE INDEX IF NOT EXISTS idx_turns_message_ids ON project_memory.turns USING gin (message_ids);
--- 问答骨架向量检索
-CREATE INDEX IF NOT EXISTS idx_turns_embedding   ON project_memory.turns USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS idx_messages_pending        ON project_memory.messages (update_time)
+    WHERE embed_status IN ('pending', 'failed') OR turn_embed_status IN ('pending', 'failed');
 
 -- Episode：一个 Space 内同一会话一段连续消息，messages.message_seq 的闭区间；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.episodes (
@@ -197,6 +175,7 @@ CREATE TABLE IF NOT EXISTS project_memory.episodes (
     previous_episode_id TEXT,                                   -- reopen 方案 B：同 Space、同会话的前一个 Episode
     topic_id            TEXT,                                   -- 归入的主题；为空表示未归入
     episode_summary     TEXT,                                   -- M02 轨迹摘要
+    content             TEXT,                                   -- 各 turn 的骨架，S1 写入（每个 turn 前加 [turn N]）；为空表示尚未写出
     first_chat_time     TIMESTAMPTZ NOT NULL,                   -- 第一条消息的 chat_time
     last_chat_time      TIMESTAMPTZ NOT NULL,                   -- 最后一条消息的 chat_time
     embedding           vector({embedding_dimension}),          -- 轨迹摘要向量
