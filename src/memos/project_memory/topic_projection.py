@@ -51,7 +51,7 @@ def topic_snapshot(row: dict) -> Topic:
     decisions = [
         {
             "id": item["id"],
-            **_statement(item),
+            **_statement(item, "update_time"),
             "user_labels": item.get("user_labels") or {},
             "history": [
                 {
