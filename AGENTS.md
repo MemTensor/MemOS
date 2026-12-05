@@ -88,7 +88,7 @@ Every provider follows the same three-piece pattern: `base.py` abstract class + 
 | Graph DB | `BaseGraphDB` | `GraphStoreFactory` | `neo4j` / `neo4j_community` / `nebular` / `polardb` / `postgres` |
 | Chunker | `BaseChunker` | `ChunkerFactory` | `sentence` / `markdown` / `simple` / `charactertext` |
 | Parser | `BaseParser` | `ParserFactory` | `markitdown` |
-| Reranker | `BaseReranker` | `RerankerFactory` | `cosine_local` / `http_bge` / `http_bge_strategy` / `concat` / `noop` |
+| Reranker | `BaseReranker` | `RerankerFactory` | `cosine_local` / `http_bge` / `assetfeed` / `http_bge_strategy` / `concat` / `noop` |
 | Memory | `BaseMemory` (+ `BaseTextMemory` / `BaseActMemory` / `BaseParaMemory`) | `MemoryFactory` | `naive_text` / `general_text` / `tree_text` / `simple_tree_text` / `pref_text` / `simple_pref_text` / `kv_cache` / `vllm_kv_cache` / `lora` |
 | Scheduler | `BaseScheduler` | `SchedulerFactory` | `general` / `optimized` |
 
