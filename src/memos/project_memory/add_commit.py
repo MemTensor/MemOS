@@ -485,6 +485,20 @@ def _advance_formation(cursor: Any, space: str, now: Any) -> None:
     )
 
 
+def _settled(changes: dict) -> dict:
+    """What a cleared Space publishes: nothing. The receipt carries no Topic, no lane and no
+    staging, and the batch completes on the clearance rather than retrying."""
+    return {
+        **changes,
+        "linked_topic_ids": [],
+        "created_topic_ids": [],
+        "warnings": [],
+        "lanes": [],
+        "staging": None,
+        "staged_updates": [],
+    }
+
+
 def _fence(scope: dict | None, accepted: Any) -> None:
     if scope is None:
         raise EpisodeFenceError("Space no longer exists")
@@ -515,7 +529,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if scope["clear_time"] is not None and scope["clear_time"] >= current["accept_time"]:
         # The Space was cleared after this batch was accepted: nothing is published, and the
         # batch completes rather than failing against memory it no longer belongs to.
-        return _finalize_episode(cursor, changeset, current, key, {}, [], now)
+        return _finalize_episode(cursor, _settled(changeset), current, key, {}, [], now)
     _fence(scope, current["accept_time"])
     formation = changeset["formation"]
     attached = bool(changeset.get("attachment"))
@@ -532,7 +546,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if scope["clear_time"] is not None and scope["clear_time"] >= accepted:
         # The Space was cleared after this batch was accepted: nothing is published, and the
         # batch completes rather than retrying against memory it no longer belongs to.
-        return _finalize_episode(cursor, changeset, current, key, {}, [], now)
+        return _finalize_episode(cursor, _settled(changeset), current, key, {}, [], now)
     for row in scoped.values():
         _fence(scope, row["accept_time"])
         _assert_witnesses(cursor, row)
