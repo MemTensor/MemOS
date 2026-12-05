@@ -673,7 +673,7 @@ def test_one_member_keeps_one_conflict_item_when_they_restate_it():
     assert conflict["user_ids"] == ["bob"]
 
 
-def test_resolving_a_disagreement_moves_the_other_options_to_history():
+def test_resolving_a_disagreement_archives_the_old_and_adopted_rows():
     topic = statement(None, "Export daily.", 1, "add")
     topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
     topic = statement(topic, "Export every hour.", 7, "resolve", same_as="c1")
@@ -682,5 +682,10 @@ def test_resolving_a_disagreement_moves_the_other_options_to_history():
     assert decision["user_ids"] == ["bob", "alice"]
     assert decision["time"] == "2026-11-19T07:00:00+00:00"
     assert decision["conflicts"] == []
-    assert [h["content"] for h in decision["history"]] == ["Export daily."]
-    assert decision["history"][0]["sources"][0]["message_id"] == "alice-1"
+    # 表结构：当前行原地改写，旧的当前结论另插一行，所有冲突行（含被采纳的那一项）
+    # 原地改为 history，补 reason、change_source。
+    assert [h["content"] for h in decision["history"]] == ["Export daily.", "Export hourly."]
+    assert decision["history"][0]["source"]["message_id"] == "alice-1"
+    assert decision["history"][1]["source"]["message_id"] == "bob-3"
+    assert decision["history"][1]["change_source"]["message_id"] == "alice-7"
+    assert decision["history"][1]["reason"] == decision["history"][0]["reason"]

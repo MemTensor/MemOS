@@ -120,6 +120,7 @@ def _decision_item(entry: Decision) -> dict:
         "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
+        "source": sources[0] if sources else None,
         "sources": sources,
         "user_labels": labels,
         "version": version,
@@ -132,8 +133,8 @@ def _decision_item(entry: Decision) -> dict:
                 "time": _iso(card.chat_time),
                 "user_ids": list(card.user_ids),
                 "reason": card.reason or "",
-                "sources": [s.model_dump(mode="json") for s in card.sources],
-                "change_sources": [s.model_dump(mode="json") for s in card.change_sources],
+                "source": _card_source(card.source),
+                "change_source": _card_source(card.change_source),
             }
             for seq, card in enumerate(entry.history, 1)
         ],
@@ -144,7 +145,7 @@ def _decision_item(entry: Decision) -> dict:
                 "content": card.content,
                 "time": _iso(card.chat_time),
                 "user_ids": list(card.user_ids),
-                "sources": [s.model_dump(mode="json") for s in card.sources],
+                "source": _card_source(card.source),
             }
             for seq, card in enumerate(entry.conflicts, 1)
         ],
@@ -268,6 +269,19 @@ def _entry_sources(record: dict, field: str = "sources") -> list[EntrySource]:
     return [s for raw in source_records(record, field) if (s := _entry_source(raw)) is not None]
 
 
+def _card_source(source: EntrySource | None) -> dict | None:
+    return source.model_dump(mode="json") if source is not None else None
+
+
+def _first_source(record: dict, *fields: str) -> EntrySource | None:
+    """The child row's single source: the reviewed shape, with the list fields accepted."""
+    for field in fields:
+        for raw in source_records(record, field):
+            if (source := _entry_source(raw)) is not None:
+                return source
+    return None
+
+
 def child_key(decision_id: str, kind: str, seq: int) -> str:
     """Key of a decision child row's vector in a changeset's `item_embeddings`."""
     return f"{decision_id}#{kind}{seq}"
@@ -291,8 +305,8 @@ def _cards(
                 chat_time=aware_time(raw.get("time"), fallback),
                 user_ids=list(raw.get("user_ids") or []),
                 reason=raw.get("reason") or None,
-                sources=_entry_sources(raw, "sources"),
-                change_sources=_entry_sources(raw, "change_sources"),
+                source=_first_source(raw, "source", "sources"),
+                change_source=_first_source(raw, "change_source", "change_sources"),
                 # History is append-only: only a new child row takes a vector.
                 embedding=None if card_id else _vector(vectors, child_key(decision_id, "h", seq)),
             )
@@ -303,7 +317,7 @@ def _cards(
             content=raw.get("content") or "",
             chat_time=aware_time(raw.get("time"), fallback),
             user_ids=list(raw.get("user_ids") or []),
-            sources=_entry_sources(raw, "sources"),
+            source=_first_source(raw, "source", "sources"),
             # Conflicts are rewritten wholesale, so every item takes its vector.
             embedding=_vector(vectors, child_key(decision_id, "c", raw.get("seq") or seq)),
         )
@@ -317,6 +331,7 @@ _DECISION_KEYS = {
     "content",
     "time",
     "user_ids",
+    "source",
     "sources",
     "user_labels",
     "history",
@@ -331,8 +346,11 @@ _DECISION_KEYS = {
 
 def _decision_model(item: dict, fallback: datetime, vectors: dict, *, new: bool) -> Decision:
     extra = {key: value for key, value in item.items() if key not in _DECISION_KEYS}
+    sources = _entry_sources(item)
+    if not sources and (source := _entry_source(item.get("source"))) is not None:
+        sources = [source]
     extra.update(
-        sources=_entry_sources(item),
+        sources=sources,
         user_labels=dict(item.get("user_labels") or {}),
         **{ITEM_VERSION: item.get("version") or 1},
     )

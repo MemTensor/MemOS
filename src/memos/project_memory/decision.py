@@ -213,9 +213,14 @@ def decide(draft: DecisionDraft, row: dict[str, Any], candidates: dict[str, Deci
 
     own = draft.user_id in dec.user_ids
     late = not (draft.time and dec.time and draft.time < dec.time)
+    # Another member's ordinary statement that differs stays a disagreement; only an explicit
+    # settlement ("就定这一项") lets them update the current conclusion (表结构例 2).
+    settles = own or draft.final
     if same_as is not None:
-        action = OP_RESOLVE if model_action == OP_RESOLVE and dec.conflicts and late else OP_JOIN
-    elif own and late:
+        # Only a settlement closes an open disagreement; plain support for an option joins it.
+        resolves = model_action == OP_RESOLVE and dec.conflicts and late and settles
+        action = OP_RESOLVE if resolves else OP_JOIN
+    elif settles and late:
         action = OP_REWRITE
     elif own:
         action = OP_SKIP
@@ -281,7 +286,9 @@ def apply(
     h0 = len(out.history)
     absorbed: set[int] = set()
 
-    def to_history(item: ConflictItem, reason: str) -> None:
+    def to_history(item: ConflictItem, reason: str, *, keep_id: bool = False) -> None:
+        # A resolved conflict row is archived in place (it keeps its CONFLICT row id); a
+        # copy split out of a row that stays a conflict must not carry that id.
         out.history.append(
             HistoryItem(
                 len(out.history) + 1,
@@ -291,6 +298,7 @@ def apply(
                 item.sources,
                 reason,
                 [source],
+                item.id if keep_id else None,
             )
         )
 
@@ -300,9 +308,12 @@ def apply(
             out.user_ids.remove(u)
         for c in list(out.conflicts):
             if f"c{c.seq}" != keep and u in c.user_ids:
+                # Keep the row as it was: the archived statement keeps its supporters and
+                # sources, even though the moved member no longer supports it.
+                archived = ConflictItem(c.seq, c.content, c.time, list(c.user_ids), list(c.sources))
                 c.user_ids.remove(u)
                 if not c.user_ids:
-                    to_history(c, f"{draft.name} 改为支持另一项结论")
+                    to_history(archived, f"{draft.name} 改为支持另一项结论")
                     out.conflicts.remove(c)
 
     action = _action(plan.action)
@@ -353,6 +364,8 @@ def apply(
         if mine and mine.startswith("c"):
             c = out.conflict(mine)  # 他已有自己独占的一项：更新那一项
             if len(c.user_ids) == 1:
+                # The replaced statement stays as history; the conflict row is rewritten.
+                to_history(c, f"{draft.name} 改写了自己的不一致结论")
                 c.content, c.time, c.sources = new_item.content, new_item.time, [source]
             else:
                 move_out(None)
@@ -369,11 +382,12 @@ def apply(
         to_history(out.items()["current"], draft.change_reason or "")
         if plan.merge_with:
             # Promote a conflicting conclusion to current; the old current goes to history and
-            # the other conflicting conclusions stay.
+            # the promoted row is archived with it.
             item = out.conflict(plan.merge_with)
-            out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
             out.content, out.time, out.sources = item.content, item.time, item.sources
             out.user_ids = list(item.user_ids) + ([u] if u not in item.user_ids else [])
+            out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
+            to_history(item, f"{draft.name} 以这一项为准", keep_id=True)
         else:
             out.content, out.time, out.sources, out.user_ids = (
                 new_item.content,
@@ -384,12 +398,17 @@ def apply(
             out.reason = draft.change_reason or ""
             if plan.absorb:
                 # The new conclusion already contains this item's stance: it is no longer a
-                # disagreement and does not go to history.
+                # disagreement, but the table keeps its row as history (status=1) beside the
+                # old current row.
                 item = out.conflict(plan.absorb)
                 out.conflicts = [x for x in out.conflicts if x.seq != item.seq]
                 out.user_ids += [x for x in item.user_ids if x != u]
+                to_history(item, draft.change_reason or "当前结论已改写", keep_id=True)
                 absorbed.add(item.seq)
-        move_out("current")
+        # A rewrite resolves every remaining disagreement: those rows become history.
+        for c in out.conflicts:
+            to_history(c, draft.change_reason or "当前结论已改写", keep_id=True)
+        out.conflicts = []
 
     elif action == OP_RESOLVE:
         chosen_key = plan.same_as or "current"
@@ -397,7 +416,11 @@ def apply(
         reason = f"{draft.name} 确定以「{_short(chosen.content)}」为准"
         for key, it in out.items().items():
             if key != chosen_key:
-                to_history(it, reason)
+                to_history(it, reason, keep_id=True)
+        if chosen_key != "current":
+            # The adopted conflict row is resolved too: the current row takes its content,
+            # and the row itself becomes history.
+            to_history(chosen, reason, keep_id=True)
         out.content, out.sources = chosen.content, chosen.sources
         out.user_ids = list(chosen.user_ids) + ([u] if u not in chosen.user_ids else [])
         out.time = draft.time

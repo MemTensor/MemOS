@@ -99,7 +99,7 @@ class EpisodeAddRuntime:
         self.acceptance = AddAcceptance(store, clock=self.now, db=db)
         # Row vectors and turn vectors: written right after acceptance; the timer retries
         # what is still pending.
-        self.vectors = SourceVectors(store, db, self.embedder)
+        self.vectors = SourceVectors(store, db, self.embedder, hub=hub)
         # Images and files of accepted messages: parsed in the background after acceptance
         # and, for any still pending, at the start of S2; a parse rewrites its placeholder row.
         self.attachments = AttachmentParser(store, image=image_parser, file=file_parser)

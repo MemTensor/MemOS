@@ -310,13 +310,22 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
         (changes["space_id"], list(targets)),
     )
     present = {row["id"] for row in cursor.fetchall()}
+    moved = {
+        update["episode_id"]
+        for update in changes.get("staged_updates") or []
+        if update.get("status") == "moved"
+    }
     scoped = {}
     for tid, eids in targets.items():
         if tid not in present:
             raise EpisodeFenceError("An attached Topic no longer exists in this Space")
         for eid in eids:
             ep = load_episode(cursor, eid, lock=True)
-            if ep is None or ep["space_id"] != changes["space_id"] or ep["topic_id"] != tid:
+            if ep is None or ep["space_id"] != changes["space_id"]:
+                raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
+            # A Formation moved a staged Episode: its Topic is bound here, with its entries
+            # and its receipt.
+            if ep["topic_id"] != tid and not (ep["topic_id"] is None and eid in moved):
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
             scoped[eid] = ep
     return scoped
@@ -391,11 +400,10 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
-        end = {
-            "active": AddOutcome.STAGED,
-            "moved": AddOutcome.COMMITTED,
-        }.get(update["status"], AddOutcome.SKIPPED)
-        _set_staged(cursor, update["episode_id"], staged, end, target, now)
+        # A moved Episode stays staged until the carrier's S4 commits its entries and writes
+        # the receipt; only then does its Topic become part of the Episode.
+        end = AddOutcome.STAGED if update["status"] in ("active", "moved") else AddOutcome.SKIPPED
+        _set_staged(cursor, update["episode_id"], staged, end, None, now)
 
 
 def _finalize_episode(
@@ -462,6 +470,10 @@ def _receipt_moved(cursor: Any, changes: dict, ids: dict[str, str], now: Any, sk
                       AND stage = {int(AddStage.DONE)}""",
                 ([ids[edit["topic"]["id"]]], now, moved),
             )
+            cursor.execute(
+                "UPDATE episodes SET topic_id = %s WHERE id = ANY(%s::text[]) AND topic_id IS NULL",
+                (ids[edit["topic"]["id"]], moved),
+            )
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
@@ -471,6 +483,20 @@ def _advance_formation(cursor: Any, space: str, now: Any) -> None:
            WHERE id = %s""",
         (now, space),
     )
+
+
+def _settled(changes: dict) -> dict:
+    """What a cleared Space publishes: nothing. The receipt carries no Topic, no lane and no
+    staging, and the batch completes on the clearance rather than retrying."""
+    return {
+        **changes,
+        "linked_topic_ids": [],
+        "created_topic_ids": [],
+        "warnings": [],
+        "lanes": [],
+        "staging": None,
+        "staged_updates": [],
+    }
 
 
 def _fence(scope: dict | None, accepted: Any) -> None:
@@ -500,6 +526,10 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if current["commit_key"] == key:
         return current["result"]
     now = scope["commit_clock"]
+    if scope["clear_time"] is not None and scope["clear_time"] >= current["accept_time"]:
+        # The Space was cleared after this batch was accepted: nothing is published, and the
+        # batch completes rather than failing against memory it no longer belongs to.
+        return _finalize_episode(cursor, _settled(changeset), current, key, {}, [], now)
     _fence(scope, current["accept_time"])
     formation = changeset["formation"]
     attached = bool(changeset.get("attachment"))
@@ -511,11 +541,15 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         scoped.setdefault(current["id"], current)
     else:
         scoped = _staged_episodes(cursor, changeset, current)
+    # Formation merges several Episodes: the change set is as old as the earliest.
+    accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
+    if scope["clear_time"] is not None and scope["clear_time"] >= accepted:
+        # The Space was cleared after this batch was accepted: nothing is published, and the
+        # batch completes rather than retrying against memory it no longer belongs to.
+        return _finalize_episode(cursor, _settled(changeset), current, key, {}, [], now)
     for row in scoped.values():
         _fence(scope, row["accept_time"])
         _assert_witnesses(cursor, row)
-    # Formation merges several Episodes: the change set is as old as the earliest.
-    accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
     ids, created = _write_topics(cursor, changeset, scoped, accepted, key)
     if attached:
         _receipt_moved(cursor, changeset, ids, now, skip=current["id"])

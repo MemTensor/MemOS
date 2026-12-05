@@ -306,29 +306,71 @@ def _replace_children(
     stamp: datetime,
     schema: str,
 ) -> None:
-    """Append history and replace conflicts, preserving IDs of existing child rows."""
+    """Append history and replace conflicts, preserving IDs of existing child rows.
+
+    A history item whose id names a CONFLICT child row resolves it in place: that row becomes
+    ARCHIVED (status 1) and gains the reason and change_source, instead of a new row being
+    inserted. A member supports at most one conclusion, so the current row and the conflict
+    rows cannot share a user (the ChangeSet gate)."""
     cur.execute(
         f"SELECT id, status FROM {schema}.project_entries WHERE parent_decision_id = %s",
         (decision.id,),
     )
     existing = dict(cur.fetchall())
+    kept = [c for c in decision.conflicts if c.id is not None]
+    for card in kept:
+        if existing.get(card.id) != EntryStatus.CONFLICT:
+            raise EntryNotFoundError(f"Conflict row not found in decision {decision.id}: {card.id}")
+    holders = set(decision.user_ids)
+    for card in decision.conflicts:
+        if shared := holders & set(card.user_ids):
+            raise ValueError(
+                f"Decision {decision.id}: members {sorted(shared)} support both the current "
+                "conclusion and a conflicting one"
+            )
+        holders.update(card.user_ids)
     new_rows = []
+    resolved: dict[str, DecisionCard] = {}
     for card in decision.history:
         if card.id is None:
             new_rows.append(
                 _child_row(space_id, topic_id, decision.id, EntryStatus.ARCHIVED, card, stamp)
             )
-        elif existing.get(card.id) != EntryStatus.ARCHIVED:
+        elif existing.get(card.id) == EntryStatus.ARCHIVED:
+            continue  # history is append-only: an existing row stays as it was read
+        elif existing.get(card.id) == EntryStatus.CONFLICT:
+            resolved[card.id] = card
+        else:
             raise EntryNotFoundError(f"History row not found in decision {decision.id}: {card.id}")
-    kept = [c for c in decision.conflicts if c.id is not None]
-    for card in kept:
-        if existing.get(card.id) != EntryStatus.CONFLICT:
-            raise EntryNotFoundError(f"Conflict row not found in decision {decision.id}: {card.id}")
+    if clash := set(resolved) & {c.id for c in kept}:
+        raise ValueError(
+            f"Decision {decision.id}: child rows {sorted(clash)} are both resolved and still "
+            "conflicting"
+        )
     cur.execute(
         f"""DELETE FROM {schema}.project_entries
             WHERE parent_decision_id = %s AND status = %s AND NOT (id = ANY(%s))""",
-        (decision.id, int(EntryStatus.CONFLICT), [c.id for c in kept]),
+        (
+            decision.id,
+            int(EntryStatus.CONFLICT),
+            [c.id for c in kept] + list(resolved),
+        ),
     )
+    for row_id, card in resolved.items():
+        extra = card.model_dump(mode="json", exclude=_CARD_COLUMNS, exclude_none=True)
+        cur.execute(
+            f"""UPDATE {schema}.project_entries
+                SET status = %s, extra = extra || %s::jsonb, version = version + 1,
+                    update_time = %s
+                WHERE id = %s AND status = %s""",
+            (
+                int(EntryStatus.ARCHIVED),
+                json.dumps(extra),
+                stamp,
+                row_id,
+                int(EntryStatus.CONFLICT),
+            ),
+        )
     for card in kept:
         cur.execute(
             f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s,

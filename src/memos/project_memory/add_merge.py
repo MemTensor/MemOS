@@ -122,6 +122,8 @@ def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
         if item.get("category") in decision.CATEGORIES
         else "共同约定",
         change_reason=item.get("reason_quote"),
+        # An explicit settlement ("就定这一项"): lets another member's statement take effect.
+        final=bool(item.get("final")),
         user_id=item["authors"][0],
         name=item.get("author_name") or item["authors"][0],
         time=_iso_utc(item.get("chat_time")),
@@ -501,6 +503,17 @@ def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
     return list(out.values())
 
 
+def _timeline_refs(row: dict) -> tuple:
+    """The original SourceRefs that identify one timeline statement across drafts."""
+    return tuple(
+        sorted(
+            (str(ref.get("message_id")), ref.get("source_path"), ref.get("start"), ref.get("end"))
+            for ref in row.get("source_refs") or []
+            if isinstance(ref, dict)
+        )
+    )
+
+
 def _apply_drafts(
     hub: ModelHub, topic: dict, episodes: list[dict], enabled: frozenset[str]
 ) -> list[dict]:
@@ -521,6 +534,11 @@ def _apply_drafts(
         elif draft["kind"] == "experience":
             _prepare_experience(hub, topic, episode, draft)
         elif draft["kind"] == "timeline":
+            # The same original statement, extracted again under another draft id, is one
+            # timeline entry.
+            refs = _timeline_refs(draft)
+            if refs and any(_timeline_refs(row) == refs for row in topic.get("timeline") or []):
+                continue
             item = {
                 "id": stable_entry_id("timeline", f"{topic['id']}:{draft['draft_id']}"),
                 "content": draft["content"],
@@ -688,9 +706,14 @@ def _metadata_text(topic: dict, limit: int, enabled: frozenset[str]) -> list[str
     updates = sorted(
         _entries(topic, "timeline", "timeline", enabled), key=lambda row: time_key(row.get("time"))
     )
+    explanations = [str(item.get("content") or "") for item in decisions] + [
+        str(archived.get("content") or "")
+        for item in decisions
+        for archived in item.get("history") or []
+    ]
     return _within(
         [
-            *(str(item.get("content") or "") for item in decisions),
+            *explanations,
             *experiences,
             *(row["content"] for row in updates[-5:]),
         ],
