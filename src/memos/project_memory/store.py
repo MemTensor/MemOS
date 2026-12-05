@@ -1,25 +1,17 @@
 """Scoped reads from the same PostgreSQL rows that Add commits."""
 
-import re
-
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from memos.project_dbs.base import BaseProjectDB
-from memos.project_dbs.exceptions import (
-    DomainNotFoundError,
-    QueryAbortedError,
-    SpaceNotFoundError,
-)
-from memos.project_dbs.item import AnyEntry, Decision, EntrySource, Experience, Timeline
+from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
+from memos.project_dbs.item import AnyEntry, Decision, Experience
 from memos.project_memory import evidence_reads
-from memos.project_memory.add_evidence import text_at
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import task_at
-from memos.project_memory.index import Vector, terms
+from memos.project_memory.index import Vector
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.types import as_list
 from memos.project_memory.views import (
@@ -31,24 +23,7 @@ from memos.project_memory.views import (
 )
 
 
-if TYPE_CHECKING:
-    from memos.project_dbs.item import ChunkHit
-
-
-_CHUNK_SOURCE_PATH = re.compile(
-    r"/(?:content|tool_calls/[0-9]{1,8}/function/arguments|attachments/[0-9]{1,8}/text)"
-)
-
-
 class MissingSpaceError(LookupError):
-    pass
-
-
-class AmbiguousMemoryError(LookupError):
-    pass
-
-
-class UnknownDomainError(ValueError):
     pass
 
 
@@ -60,15 +35,11 @@ class EvidenceUnavailableError(LookupError):
 class Scope:
     tenant: str | None
     spaces: tuple[str, ...] | None
-    domains: tuple[str, ...] = ()
-    domain_ids: frozenset[str] | None = None
 
     def params(self) -> dict:
         return {
             "tenant": self.tenant,
             "spaces": None if self.spaces is None else list(self.spaces),
-            "domains": list(self.domains),
-            "domain_ids": sorted(self.domain_ids) if self.domain_ids is not None else None,
         }
 
 
@@ -115,16 +86,16 @@ def _entry_row(hit, semantic):
 def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
     """The ranked rows of one lane: the storage search of `kind` (full text, or vector with
     semantic)."""
-    spaces, domains, session = params["spaces"], params["domains"], params["session"]
+    spaces, session = params["spaces"], params["session"]
     query = params["vector"] if semantic else params["query"]
     if kind == "topic":
         search = db.search_topics_by_embedding if semantic else db.search_topics_by_fulltext
-        hits = search(cur, spaces, query, domains, top_k=params["k"], conversation_id=session)
+        hits = search(cur, spaces, query, top_k=params["k"], conversation_id=session)
         return [_topic_row(hit, semantic) for hit in hits]
     if kind == "entry":
         search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
         hits = search(
-            cur, spaces, query, domains=domains, top_k=params["entry_candidates"], per_topic=6,
+            cur, spaces, query, top_k=params["entry_candidates"], per_topic=6,
             entry_types=params["entry_types"], conversation_id=session,
         )  # fmt: skip
         return [_entry_row(hit, semantic) for hit in hits]
@@ -169,7 +140,6 @@ def _snapshot(topic, entries=None):
     create_time / update_time, the entries (default: the Topic's own) as Add dicts."""
     row = {
         "id": topic.id,
-        "domain": topic.domain,
         "topic_name": topic.topic_name,
         "topic_summary": topic.topic_summary,
         "topic_description": topic.topic_description,
@@ -187,16 +157,12 @@ def _snapshot(topic, entries=None):
 
 
 def _in_scope(scope, topic):
-    """Whether a topic read by id lies in the scope (spaces, domain names)."""
-    return (
-        (scope.spaces is None or topic.space_id in scope.spaces)
-        and not scope.domains
-        and scope.domain_ids is None
-    )
+    """Whether a topic read by id lies in the scope's spaces."""
+    return scope.spaces is None or topic.space_id in scope.spaces
 
 
 def _header(snapshot):
-    return {k: v for k, v in snapshot.items() if k != "domain" and k not in ENTRY_FIELDS.values()}
+    return {k: v for k, v in snapshot.items() if k not in ENTRY_FIELDS.values()}
 
 
 def _items(snapshot):
@@ -280,63 +246,22 @@ def _topic_preview(snap, space, order):
     return data
 
 
-def _chunk_messages(
-    db: BaseProjectDB,
-    cur,
-    spaces: list[str],
-    hits: list[tuple[float, "ChunkHit"]],
-    query: str,
-    limit: int,
-) -> list[dict]:
-    """Project each visible chunk back to exact fragments of its original messages."""
-    pairs = list(
-        dict.fromkeys(
-            (hit.episode_id, ref.message_id) for _, hit in hits for ref in hit.chunk.source_refs
-        )
-    )
-    originals = {
-        (row.episode_id, row.message_id): (
-            row.message_seq,
-            row.model_dump(include={"content", "tool_calls", "attachments"}),
-        )
-        for row in db.get_messages_by_ids(cur, spaces, None, pairs)
-    }
-    query_terms = set(terms(query))
-    result = {}
+def _row_messages(hits: list[tuple[float, object]], limit: int) -> list[dict]:
+    """Project each matched row back to a fragment of its message, best row per message."""
+    best: dict[tuple[str, int], tuple[float, object]] = {}
     for score, hit in hits:
-        chunk = hit.chunk
-        fragments = {}
-        for ref in chunk.source_refs:
-            key = (chunk.project_id, chunk.conversation_key, ref.message_id)
-            original = originals.get((hit.episode_id, ref.message_id))
-            if (
-                original is None
-                or original[0] is None
-                or not chunk.message_seq_start <= original[0] <= chunk.message_seq_end
-                or not _CHUNK_SOURCE_PATH.fullmatch(ref.source_path)
-            ):
-                break
-            text = text_at(original[1], ref.source_path)
-            if text is None or not 0 <= ref.start < ref.end <= len(text):
-                break
-            fragment = text[ref.start : ref.end]
-            matches = len(query_terms.intersection(terms(fragment)))
-            if key not in fragments or matches > fragments[key][0]:
-                fragments[key] = (
-                    matches,
-                    {
-                        "message_id": ref.message_id,
-                        "conversation_id": chunk.conversation_key,
-                        "content": fragment,
-                        "relativity": min(1.0, max(0.0, score)),
-                    },
-                )
-        else:
-            for key, (_, fragment) in sorted(fragments.items(), key=lambda item: -item[1][0]):
-                result.setdefault(key, fragment)
-            if len(result) >= limit:
-                break
-    return list(result.values())[:limit]
+        key = (hit.row.conversation_key, hit.row.message_seq)
+        if key not in best or score > best[key][0]:
+            best[key] = (score, hit.row)
+    return [
+        {
+            "message_id": row.message_id,
+            "conversation_id": row.conversation_key,
+            "content": row.content,
+            "relativity": min(1.0, max(0.0, score)),
+        }
+        for score, row in list(best.values())[:limit]
+    ]
 
 
 class RetrievalStore:
@@ -345,8 +270,7 @@ class RetrievalStore:
 
     @contextmanager
     def _evidence_cursor(self, existing=None) -> Iterator:
-        """A dictionary cursor on the store schema for evidence_reads.
-        TODO(add migration): evidence_reads still runs its own SQL on Add's coming layout."""
+        """A dictionary cursor on the store schema for evidence_reads."""
         from psycopg2 import sql
         from psycopg2.extras import RealDictCursor
 
@@ -364,20 +288,9 @@ class RetrievalStore:
             yield evidence
 
     def _fill_submitters(self, entries: Iterable[AnyEntry], cursor=None) -> None:
-        """Resolve legacy evidence against the original message and Add task in the same space."""
+        """Resolve the submitter of each evidence source from its message and Add task."""
         missing = []
         for entry in entries:
-            if isinstance(entry, Timeline) and not entry.extra.sources:
-                extra = entry.extra
-                ids = extra.message_ids or ([None] if extra.conversation_id else [])
-                extra.sources = [
-                    EntrySource(
-                        conversation_id=extra.conversation_id,
-                        episode_id=extra.episode_id,
-                        message_id=mid,
-                    )
-                    for mid in ids
-                ]
             sources = list(entry.extra.sources)
             if isinstance(entry, Decision):
                 for child in (*entry.history, *entry.conflicts):
@@ -424,17 +337,13 @@ class RetrievalStore:
     def validate(self, scope: Scope) -> Scope:
         if not scope.spaces:
             raise MissingSpaceError
-        if scope.domains or scope.domain_ids is not None:
-            raise UnknownDomainError("Domain filters are no longer supported")
         try:
             spaces = self.db.assert_spaces(list(scope.spaces))
         except SpaceNotFoundError as exc:
             raise MissingSpaceError from exc
-        except DomainNotFoundError as exc:
-            raise UnknownDomainError from exc
         projects = {space.project_id for space in spaces}
         project_id = next(iter(projects)) if len(projects) == 1 else None
-        return Scope(project_id, scope.spaces, scope.domains, scope.domain_ids)
+        return Scope(project_id, scope.spaces)
 
     def recall(
         self,
@@ -447,7 +356,6 @@ class RetrievalStore:
     ) -> tuple[list[Hit], bool]:
         params = {
             "spaces": list(scope.spaces or ()),
-            "domains": list(scope.domains),
             "k": max(10, limit * 2),
             "entry_candidates": max(60, limit * 12),
             "query": query,
@@ -526,35 +434,27 @@ class RetrievalStore:
         spaces = list(scope.spaces or ())
         top_k = max(10, limit * 2)
         with self.db.transaction(budget(240)) as cur:
-            lexical = self.db.search_chunks_by_fulltext(cur, spaces, query, top_k)
+            lexical = self.db.search_message_rows_by_fulltext(cur, spaces, query, top_k=top_k)
             semantic = []
             if vector is not None:
                 try:
                     with self.db.savepoint(cur, budget(75)):
-                        semantic = self.db.search_chunks_by_embedding(
-                            cur, spaces, vector.values, top_k
+                        semantic = self.db.search_message_rows_by_embedding(
+                            cur, spaces, vector.values, top_k=top_k
                         )
                 except QueryAbortedError:
-                    pass  # The text index also covers chunks without an embedding.
-            ranked = {hit.chunk.id: (hit.score / (hit.score + 0.1), hit) for hit in lexical}
+                    pass  # The text index also covers rows without an embedding.
+            ranked = {hit.row.id: (hit.score / (hit.score + 0.1), hit) for hit in lexical}
             for hit in semantic:
-                current = ranked.get(hit.chunk.id)
+                current = ranked.get(hit.row.id)
                 if current is None or hit.score > current[0]:
-                    ranked[hit.chunk.id] = (hit.score, hit)
+                    ranked[hit.row.id] = (hit.score, hit)
             hits = sorted(
                 (item for item in ranked.values() if item[0] >= threshold),
                 key=lambda item: -item[0],
             )
-            evidence = _chunk_messages(self.db, cur, spaces, hits, query, limit)
-        if evidence or vector is None:
-            return evidence
-        # Older installations can still expose only published evidence windows.
-        with self._evidence_cursor() as cur:
-            return evidence_reads.search_messages(cur, scope.params(), vector, limit, threshold)
-
-    def search_windows(self, scope: Scope, vector: Vector, limit: int) -> list[dict] | None:
-        with self._evidence_cursor() as cur:
-            return evidence_reads.search_windows(cur, scope.params(), vector, limit)
+            evidence = _row_messages(hits, limit)
+        return evidence
 
     def read_message(
         self,
@@ -605,16 +505,7 @@ class RetrievalStore:
                 limit=20,
             )
 
-    def get(
-        self, scope: Scope, memory_id: str, kind: str | None = None, conversation: str | None = None
-    ) -> dict | None:
-        if kind == "window":
-            with self._evidence_cursor() as cur:
-                params = {**scope.params(), "id": memory_id}
-                matches = evidence_reads.read_window(cur, params, memory_id, conversation)
-            if len(matches) > 1:
-                raise AmbiguousMemoryError
-            return {**matches[0], "id": memory_id, "kind": "window"} if matches else None
+    def get(self, scope: Scope, memory_id: str) -> dict | None:
         # Topic ids carry the topic_ prefix; any other id is an entry (a decision child-row id
         # reads as its decision).
         if memory_id.startswith("topic_"):
