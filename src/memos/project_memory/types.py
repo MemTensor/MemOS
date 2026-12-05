@@ -91,31 +91,16 @@ def now_iso() -> str:
 
 
 @dataclass
-class Domain:
-    name: str
-    description: str = ""
-    # 领域的稳定标识：改名不变，修改、删除按它定位
-    domain_id: str = ""
-
-    def to_api(self) -> dict[str, Any]:
-        return {"domain_id": self.domain_id, "name": self.name, "description": self.description}
-
-
-@dataclass
 class Space:
     space_id: str
     space_name: str
     instructions: str = ""
     # 所属项目：建空间时取自请求，之后不变
     project_id: str = ""
-    domains: list[Domain] = field(default_factory=list)
     # 清空主题时加 1；受理时记下，整理写库前核对，清空前提交的任务不再写回（PRD）
     epoch: int = 0
     create_time: str = field(default_factory=now_iso)
     update_time: str = field(default_factory=now_iso)
-
-    def domain_names(self) -> list[str]:
-        return [d.name for d in self.domains]
 
     def to_props(self) -> dict[str, Any]:
         return {
@@ -123,7 +108,6 @@ class Space:
             "project_id": self.project_id,
             "space_name": self.space_name,
             "instructions": self.instructions,
-            "domains": [asdict(d) for d in self.domains],
             "epoch": self.epoch,
             "create_time": self.create_time,
             "update_time": self.update_time,
@@ -136,16 +120,6 @@ class Space:
             space_name=p.get("space_name", ""),
             instructions=p.get("instructions", "") or "",
             project_id=p.get("project_id", "") or "",
-            domains=[
-                Domain(
-                    name=d.get("name", ""),
-                    description=d.get("description") or "",
-                    # 加 domain_id 之前写入的领域没有 ID：按空间和名称给一个固定的，下次写回时落库
-                    domain_id=d.get("domain_id")
-                    or stable_uuid(f"project-domain:{p.get('space_id', '')}:{d.get('name', '')}"),
-                )
-                for d in p.get("domains") or []
-            ],
             epoch=int(p.get("epoch") or 0),
             create_time=p.get("create_time") or now_iso(),
             update_time=p.get("update_time") or now_iso(),
@@ -156,7 +130,6 @@ class Space:
             "space_id": self.space_id,
             "space_name": self.space_name,
             "instructions": self.instructions,
-            "domains": [d.to_api() for d in self.domains],
             "create_time": self.create_time,
             "update_time": self.update_time,
         }
@@ -231,14 +204,13 @@ class Episode:
     epoch: int = 0  # 受理时 Space 的 epoch
     retries: int = 0  # 整理失败的次数
     deferred: bool = False  # 已经因归属不清暂缓过一次
-    domains: list[str] = field(default_factory=list)
     task_ids: list[str] = field(default_factory=list)
     agent_id: Any = ""  # 字符串，或群聊多 Agent 时的数组（PRD：原样记录）
     create_time: str = field(default_factory=now_iso)
     # 运行时填充
     messages: list[Msg] = field(default_factory=list)
     prev: list[Msg] = field(default_factory=list)
-    skip_reason: str = ""  # 归主题跳过的原因：out_of_domain / unclear
+    skip_reason: str = ""  # 归主题跳过的原因，如 unclear
     fence: Any = None  # 写库前调用，返回 False 表示 Space 已删除或已清空、主题已删除
 
     @property
@@ -272,7 +244,6 @@ class Episode:
             "epoch": self.epoch,
             "retries": self.retries,
             "deferred": self.deferred,
-            "domains": list(self.domains),
             "task_ids": list(self.task_ids),
             "agent_id": self.agent_id,
             "create_time": self.create_time,
@@ -293,7 +264,6 @@ class Episode:
             epoch=int(p.get("epoch") or 0),
             retries=int(p.get("retries") or 0),
             deferred=bool(p.get("deferred")),
-            domains=list(p.get("domains") or []),
             task_ids=list(p.get("task_ids") or []),
             agent_id=p.get("agent_id") or "",
             create_time=p.get("create_time") or now_iso(),
@@ -307,7 +277,6 @@ class Episode:
 class Topic:
     id: str = field(default_factory=new_uuid)
     space_id: str = ""
-    domain: str = ""
     name: str = ""
     summary: str = ""
     description: str = ""
@@ -332,7 +301,6 @@ class Topic:
     def to_props(self) -> dict[str, Any]:
         return {
             "space_id": self.space_id,
-            "domain": self.domain,
             "topic_name": self.name,
             "topic_summary": self.summary,
             "topic_description": self.description,
@@ -347,7 +315,6 @@ class Topic:
         return cls(
             id=node_id,
             space_id=p.get("space_id", ""),
-            domain=p.get("domain", ""),
             name=p.get("topic_name", ""),
             summary=p.get("topic_summary", ""),
             description=p.get("topic_description", ""),

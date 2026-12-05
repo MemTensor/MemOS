@@ -95,7 +95,7 @@ def _submitters(draft: dict, message_id: str) -> list[str]:
     """Submission identities belong to the quoted message, independently of its speaker."""
     ids = []
     for source in source_records(draft):
-        messages = source.get("message_ids") or as_list(source.get("message_id"))
+        messages = source.get("message_ids") or []
         if not messages or message_id in messages:
             ids.extend(source_user_ids(source))
     return list(dict.fromkeys(ids))
@@ -131,7 +131,7 @@ def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
 
 
 # Keys a decision revision replaces; any other stored key (Add extras) is kept.
-_REPLACED_DECISION_KEYS = {"history", "conflicts", "source", "sources", "content", "time"}
+_REPLACED_DECISION_KEYS = {"history", "conflicts", "sources", "content", "time"}
 
 
 def draft_source(draft: DecisionDraft, episode: dict) -> dict:
@@ -298,8 +298,6 @@ def _prepare_decision(
 
 
 def _card_from(item: dict, episode: dict, topic_id: str) -> ExperienceCard:
-    if "info" in item:  # A full legacy snapshot can still be read by a migrated Topic.
-        return ExperienceCard.from_node(item["id"], {**item, "user_name": episode["space_id"]})
     card = item.get("card") or {}
     return ExperienceCard(
         id=item["id"],
@@ -454,9 +452,6 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
         if key in scratch.modified:
             result = scratch.export(updated)
             prior = rows.get(key) or {}
-            legacy_ids = prior.get("legacy_topic_ids")
-            if legacy_ids:
-                result["legacy_topic_ids"] = legacy_ids
             cited = draft.get("citations") or [] if key in cited_ids else []
             if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
                 result["citations"] = citations
@@ -484,7 +479,6 @@ def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
         sources: dict[Any, dict] = {}
         for row in (*items, *additions):
             row = {**row, "user_ids": source_user_ids(row)}
-            row.pop("user_id", None)
             key = _identity(row, field)
             if key not in sources:
                 sources[key] = row

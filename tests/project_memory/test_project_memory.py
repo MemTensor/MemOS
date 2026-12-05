@@ -26,34 +26,6 @@ from memos.project_memory.types import (
 # ── 领域 ───────────────────────────────────────────────────────────────────
 
 
-def test_domains_stored_without_an_id_get_a_stable_one():
-    """加 domain_id 之前写入的领域：每次读到同一个 ID，写回后保存下来，改名也不变。"""
-    from memos.project_memory.types import Space
-
-    stored = {
-        "space_id": "space-1",
-        "space_name": "S",
-        "domains": [{"name": "代码开发", "description": "d"}, {"name": "产品设计"}],
-    }
-    first, again = Space.from_props(stored), Space.from_props(stored)
-    ids = [d.domain_id for d in first.domains]
-    assert all(ids) and len(set(ids)) == 2 and ids == [d.domain_id for d in again.domains]
-    assert Space.from_props({**stored, "space_id": "space-2"}).domains[0].domain_id != ids[0]
-
-    first.domains[0].name = "工程开发"
-    saved = first.to_props()
-    assert saved["domains"][0] == {"name": "工程开发", "description": "d", "domain_id": ids[0]}
-    assert [d.domain_id for d in Space.from_props(saved).domains] == ids
-    assert first.to_api()["domains"][1] == {
-        "domain_id": ids[1],
-        "name": "产品设计",
-        "description": "",
-    }
-
-
-# ── 决策 ───────────────────────────────────────────────────────────────────
-
-
 def _decision() -> Decision:
     return Decision(
         id="d1",

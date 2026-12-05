@@ -32,7 +32,6 @@ against it.
 from __future__ import annotations
 
 import json
-import uuid
 
 from datetime import datetime, timezone
 from typing import Any
@@ -55,16 +54,8 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.postgres_rows import _ENTRY_COLS, TOPIC_ORDER, entries_from_rows
 from memos.project_dbs.postgres_writer import (
-    _card_values,
-    _entry_values,
-    _insert_rows,
-    conversation_ids,
-    entry_status,
-    merge_sources,
-    refresh_topic_ranks,
     tuple_cursor,
 )
-from memos.project_dbs.postgres_writer import anchor_keys as storage_anchor_keys
 
 from .add_entry_fields import experience_retired, experience_status
 from .add_evidence import anchor_keys
@@ -327,7 +318,6 @@ _DECISION_KEYS = {
     "content",
     "time",
     "user_ids",
-    "source",
     "sources",
     "user_labels",
     "history",
@@ -611,67 +601,3 @@ def mark_topics(cursor: Any, topic_ids: list[str], marks: dict[str, Any]) -> Non
            WHERE id = ANY(%s::text[])""",
         (Json({key: value for key, value in marks.items() if value is not None}), topic_ids),
     )
-
-
-def import_topics(cursor: Any, topics: list[dict]) -> None:
-    """Insert Topics with the ids they already have (legacy import), in the caller's transaction.
-
-    Organize writes go through `write_change_set`, which generates ids; an import keeps the
-    source ids that Tasks and clients already hold, so it converts the dicts with the same
-    models and row serialization as the writer and inserts them under their ids. Legacy dicts
-    carry their chat times as `create_time` / `update_time`; they fill the conversation times
-    and, as before the split, the stored create_time / update_time."""
-    if not topics:
-        return
-    with tuple_cursor(cursor) as cur:
-        schema = current_schema(cur)
-        for topic in topics:
-            sources = merge_sources([], topic_sources(topic))
-            anchors = [anchor.model_dump(mode="json") for anchor in topic_anchors(topic)]
-            fallback = _fallback_time(topic, "create_time", "update_time")
-            first = aware_time(topic.get("create_time"), fallback)
-            last = aware_time(topic.get("update_time"), fallback)
-            cur.execute(
-                """INSERT INTO topics (id, space_id, topic_name, topic_summary,
-                       topic_description, sources, conversation_ids, anchors, anchor_keys,
-                       first_chat_time, last_chat_time, create_time, update_time)
-                   VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::jsonb, %s::text[],
-                           %s, %s, %s, %s)""",
-                (
-                    topic["id"],
-                    topic["space_id"],
-                    topic["topic_name"],
-                    topic.get("topic_summary") or "",
-                    topic.get("topic_description") or "",
-                    json.dumps(sources),
-                    conversation_ids(sources),
-                    json.dumps(anchors),
-                    storage_anchor_keys(anchors),
-                    first,
-                    last,
-                    first,
-                    last,
-                ),
-            )
-            rows: list[tuple] = []
-            children: list[tuple] = []
-            for kind, field in ENTRY_FIELDS:
-                for item in topic.get(field) or []:
-                    model = entry_model(kind, item, fallback, new=True)
-                    entry_type, content, chat_time, users, extra, vector = _entry_values(model)
-                    rows.append(
-                        (item["id"], topic["id"], topic["space_id"], entry_type,
-                         entry_status(model), None, content, chat_time, users, extra, vector,
-                         fallback, fallback)
-                    )  # fmt: skip
-                    if kind != "decision":
-                        continue
-                    cards = [(EntryStatus.ARCHIVED, card) for card in model.history]
-                    cards += [(EntryStatus.CONFLICT, card) for card in model.conflicts]
-                    for status, card in cards:
-                        children.append(
-                            (str(uuid.uuid4()), topic["id"], topic["space_id"], "decision",
-                             int(status), item["id"], *_card_values(card), fallback, fallback)
-                        )  # fmt: skip
-            _insert_rows(cur, rows + children, schema)
-        refresh_topic_ranks(cur, [topic["id"] for topic in topics], schema)
