@@ -451,9 +451,9 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
         "2020-01-01T01:00:00+00:00"
     )
-    assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
-        "2020-01-02T01:00:00+00:00"
-    )
+    with sql(service.store) as cur:
+        cur.execute("SELECT update_time FROM topics WHERE id='topic_db'")
+        assert datetime.fromisoformat(topic["update_time"]) == cur.fetchone()[0]
     assert not {"domain", "rank_time", "relativity"} & topic.keys()
     assert "user_labels" not in topic["decisions"][0]
     (experience,) = topic["experiences"]
@@ -892,3 +892,72 @@ def test_invalid_project_time_filter(client, scope, invalid):
     response = client.post("/product/get_memory", json={**scope, "filter": invalid})
     assert response.status_code == 400
     assert response.json()["reason"] == "INVALID_FILTER"
+
+
+def test_project_search_time_window(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET create_time='2021-01-01Z', update_time='2021-02-01Z';
+            UPDATE project_entries SET create_time='2021-01-01Z', update_time='2021-02-01Z';
+            UPDATE messages SET create_time='2021-01-01Z', update_time='2021-02-01Z',
+                                embedding='[1,0,0]';
+        """)
+
+    def hits(condition):
+        response = search(client, filter=condition)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]["project_mem"]
+
+    matched = hits({"and": [{"created_at": {"lt": "2021-02-01"}}, {"updated_at": "2021-02-01"}]})
+    assert [row["id"] for row in matched["topics"]] == ["topic_db"]
+    assert matched["decisions"] and matched["messages"]
+    for condition in (
+        {"created_at": {"gte": "2021-02-01"}},
+        {"or": [{"updated_at": {"gt": "2021-02-01"}}, {"updated_at": {"lt": "2021-02-01"}}]},
+    ):
+        assert not any(hits(condition).values())
+
+
+def test_project_filter_uses_the_returned_decision_and_message_timestamps(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET update_time='2021-02-01Z';
+            UPDATE project_entries SET update_time='2021-02-01Z';
+            UPDATE project_entries SET update_time='2020-01-01Z' WHERE id='decision-1';
+            UPDATE messages SET update_time='2020-01-01Z';
+        """)
+    condition = {"project": {"and": [{"updated_at": {"gte": "2021-02-01"}}]}}
+    result = search(client, filter=condition).json()["data"]["project_mem"]
+    assert [row["id"] for row in result["topics"]] == ["topic_db"]
+    assert result["timelines"]
+    assert not result["decisions"] and not result["messages"]
+
+
+def test_project_search_rejects_unsupported_filter(client):
+    response = search(client, filter={"and": [{"related_id": "fixture"}]})
+    assert response.status_code == 400
+    assert response.json()["reason"] == "INVALID_FILTER"
+
+
+def test_topic_and_decision_detail_return_stored_update_time(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET update_time='2021-05-03T01:02:03.123456Z';
+            UPDATE project_entries SET update_time='2021-05-04T01:02:03.654321Z'
+            WHERE id='decision-1';
+        """)
+    topic = get(client, "topic_db").json()["data"]
+    decision = get(client, "decision-1").json()["data"]
+    decision_page = client.post(
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "decision"}
+    ).json()["data"]["entry_detail_list"]
+    preview = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
+        "topic_detail_list"
+    ][0]
+    assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
+        "2021-05-03T01:02:03.123456Z"
+    )
+    for view in (decision, topic["decisions"][0], preview["decisions"][0], decision_page[0]):
+        assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
+            "2021-05-04T01:02:03.654321Z"
+        )

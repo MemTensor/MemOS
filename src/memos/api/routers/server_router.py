@@ -465,6 +465,7 @@ async def get_memory_by_id(
 ) -> GetMemoryResponse | dict:
     """Read a project topic, decision, experience, or timeline entry directly in data by ID.
 
+    Project topics and decisions include the stored modification timestamp in `update_time`.
     Personal memory IDs continue to use the personal memory lookup.
     """
     if request.query_params:

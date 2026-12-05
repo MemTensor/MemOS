@@ -26,7 +26,7 @@ from memos.project_memory.store import (
     RetrievalStore,
     Scope,
 )
-from memos.project_memory.views import budget
+from memos.project_memory.views import budget, parse_time_filter
 
 
 logger = get_logger(__name__)
@@ -180,6 +180,13 @@ async def search_project(
     scope = Scope(None, tuple(spaces))
     service = _service(request)
     personal_views = [v for v in views if v in PERSONAL_GROUPS]
+    condition = req.filter or {}
+    if "project" in condition:
+        condition = condition["project"]
+    try:
+        filters = [parse_time_filter(condition)] if condition != {} else None
+    except ValueError as exc:
+        raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     try:
         data = await service.search(
             scope,
@@ -189,6 +196,7 @@ async def search_project(
             limit,
             partial(_personal_search, personal_handler, req, personal_views, limit),
             threshold=req.relativity,
+            filters=filters,
         )
     except MissingSpaceError as exc:
         raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
