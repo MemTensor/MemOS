@@ -386,6 +386,20 @@ def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
     assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3"]
 
 
+def test_a_rowless_message_does_not_split_the_open_episode(add_store):
+    """A system message takes a message_seq but stores no row; the next batch still continues
+    the Episode's stored range and only messages of another Space may split it."""
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    first = _request("task-a", "message-a")
+    first.messages.append({"role": "system", "message_id": "context", "content": "context"})
+    assert accept.accept(first).closed_episode_ids == []
+    # The system message took seq 2 (no row); the user message of the next batch is seq 3.
+    assert accept.accept(_request("task-b", "message-b")).closed_episode_ids == []
+    (job,) = _jobs(add_store)
+    assert (job["stage"], job["previous_episode_id"]) == (0, None)
+
+
 def test_interleaved_messages_of_another_space_split_the_range(add_store):
     _spaces(add_store, "space-a", "space-b")
     accept = AddAcceptance(add_store)
