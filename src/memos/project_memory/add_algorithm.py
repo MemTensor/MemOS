@@ -633,13 +633,11 @@ def _formation_topics(
             # Naming collisions do not establish semantic equivalence between groups.
             rejected.append({"episode_ids": list(ids), "reason": "name_collision"})
             continue
-        # A new Topic is filed under the Space's default domain when it is attached.
         topic = {
             "id": stable_uuid(
                 f"formation:{space.get('id')}:{space.get('formation_version')}:{key}:{ids[0]}"
             ),
             "space_id": batch[0]["space_id"],
-            "domain": None,
             "topic_name": name,
             "topic_summary": "",
             "topic_description": "",
