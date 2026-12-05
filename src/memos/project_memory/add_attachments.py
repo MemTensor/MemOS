@@ -224,8 +224,8 @@ class AttachmentParser:
             with self.store.transaction(readonly=True) as cursor:
                 cursor.execute(
                     f"""SELECT {", ".join(f"m.{name.strip()}" for name in ROW_COLUMNS.split(","))}
-                        FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
-                          JOIN messages m ON m.project_id = j.project_id
+                        FROM episodes e JOIN spaces s ON s.id = e.space_id
+                          JOIN messages m ON m.project_id = s.project_id
                            AND m.conversation_key = e.conversation_key
                            AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
                         WHERE e.id = %s AND m.attachment->>'status' = 'pending'

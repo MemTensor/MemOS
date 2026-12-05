@@ -4,8 +4,9 @@ A Worker claims a job of its stage, calls run(job), then in one write transactio
 the job and calls save(tx, job, result). Rules for a step:
 
 - run reads (storage methods with cur=None) and calls models; it writes nothing.
-- Fields that go to add_jobs (user_id, task_ids, outcome, drafts, organize_result, topic_ids)
-  are set on the given job itself; episode_id, stage and lease_token stay as claimed.
+- Fields that go to add_jobs (user_id, task_ids, drafts, organize_result, topic_ids) are set
+  on the given job itself; episode_id, stage and lease_token stay as claimed. The outcome is
+  not stored: it is derived from the stage, drafts and topic_ids (item.add_outcome).
 - One instance serves every thread of its stage: keep no per-job state on self.
 - run may run again for the same job (expired lease, crash, failure), so model calls may
   repeat; business rows are written only in save, together with the advance.

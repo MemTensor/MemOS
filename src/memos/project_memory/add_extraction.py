@@ -692,6 +692,8 @@ def extract_episode(
         "extract_status": "skipped",
         "input_truncations": [],
         "draft_notes": [],
+        "windows_done": 0,
+        "carry": None,
     }
     if not messages or all(_GREETING.fullmatch(m.get("content") or "") for m in messages):
         return result
@@ -829,6 +831,8 @@ def extract_episode(
         dropped_drafts=dropped,
         draft_notes=notes,
         input_truncations=truncations,
+        windows_done=len(windows),
+        carry=carry,
     )
     if drafts:
         result["extract_status"] = "drafted"

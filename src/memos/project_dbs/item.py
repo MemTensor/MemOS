@@ -353,38 +353,59 @@ class Episode(BaseModel):  # one episodes row: consecutive messages of one conve
     embedding: list[float] | None = Field(default=None, exclude=True)  # write-only
 
 
-class AddStage(IntEnum):  # add_jobs.stage: only moves forward
+class AddStage(IntEnum):  # add_jobs.stage: 0-5 only move forward, 6 is the failed end state
     EPISODE_OPEN = 0  # accumulating messages
     SEGMENT = 1  # waiting to be segmented (S1)
     EXTRACT = 2  # waiting for extraction (S2)
     ORGANIZE_TOPICS = 3  # waiting for topic processing (S3)
     ORGANIZE_ENTRIES = 4  # waiting for decision / experience processing (S4)
     DONE = 5  # finished
+    FAILED = 6  # the stage failed three times; error holds the final one
 
 
-class AddOutcome(str, Enum):  # add_jobs.outcome (TEXT)
+class AddOutcome(str, Enum):  # derived from the stage, drafts and topic_ids; never stored
     PENDING = "pending"  # in progress
     COMMITTED = "committed"  # filed into topics (new ones included)
     STAGED = "staged"  # stored in the Default Topic
     SKIPPED = "skipped"  # nothing to write
     FAILED = "failed"  # failed for good (third failure of a stage)
-    # FAILED also appears as a literal in the partial indexes of postgres_init.sql
-    # (idx_add_jobs_stalled, idx_add_jobs_ready): change both together.
+
+
+def add_outcome(stage: AddStage | int, topic_ids: list[str] | None, drafts: list) -> AddOutcome:
+    """The outcome of a job as the queue and Add's reports derive it (table doc, add_jobs).
+
+    Failed is stage 6; a finished job is committed with Topic ids, staged with Drafts and no
+    Topic ids (Default Topic, waiting for Formation), skipped with neither; anything else is
+    still pending. An Episode that is aged out of the Default Topic loses its Drafts, so it
+    stays skipped instead of looking staged to Formation."""
+    stage = AddStage(stage)
+    if stage == AddStage.FAILED:
+        return AddOutcome.FAILED
+    if stage != AddStage.DONE:
+        return AddOutcome.PENDING
+    if topic_ids:
+        return AddOutcome.COMMITTED
+    return AddOutcome.STAGED if drafts else AddOutcome.SKIPPED
+
+
+def add_status(stage: AddStage | int) -> str:
+    """The status get/status reports for a job, from its stage alone: failed at 6, completed at
+    5, in progress while 0-4 (the stage decides, not the Episode's outcome)."""
+    stage = AddStage(stage)
+    if stage == AddStage.FAILED:
+        return "failed"
+    return "completed" if stage == AddStage.DONE else "in_progress"
 
 
 class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episode, created with it
     episode_id: str  # primary key, references episodes.id (cascade delete)
-    project_id: str
-    space_id: str
+    space_id: str  # the tenant is spaces.project_id of this space
     conversation_key: str
-    previous_episode_id: str | None = None  # copy of episodes.previous_episode_id: S1/S3/S4
-    # of this Episode start only after the previous one finished that stage (no join to claim)
     user_id: str  # caller of the first message
     task_ids: list[str]  # every Task with messages in this Episode; get/status looks up by it
     stage: AddStage = AddStage.EPISODE_OPEN
-    outcome: AddOutcome = AddOutcome.PENDING
     attempt: int = 0  # failures in the current stage; reset when the stage advances,
-    # outcome becomes failed at the third
+    # the job is marked failed (stage 6) at the third
     lease_token: str | None = None  # worker holding the job; advance / fail check it
     lease_until: AwareDatetime | None = None  # lease expiry; claimable again afterwards
     accept_time: AwareDatetime  # acceptance of the first message; TopicChangeSet.accept_time,
@@ -395,9 +416,15 @@ class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episod
     organize_result: JsonPart | None = None  # classification plan, ChangeSet, conflict counts;
     # maintained by the algorithm, not parsed by storage
     topic_ids: list[str] = Field(default_factory=list)  # commit receipt; get/status memory_ids
-    error: JsonPart | None = None  # latest error (PipelineError); final when outcome = failed
+    error: JsonPart | None = None  # latest error (PipelineError); final when stage = FAILED;
+    # its "stage" says the stage that failed
     stage_events: list[JsonPart] = Field(default_factory=list)  # Episode lifecycle and usage
     update_time: AwareDatetime  # latest conditional update
+
+    @property
+    def outcome(self) -> AddOutcome:
+        """Derived, not a column: see add_outcome."""
+        return add_outcome(self.stage, self.topic_ids, self.drafts)
 
 
 # ---------- retrieval reads of Add's rows (see BaseProjectDB: episodes, messages, turns) ----------

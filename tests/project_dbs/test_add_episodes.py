@@ -1,7 +1,6 @@
 """PostgreSQL-only: the Episode, message and turn-vector methods of Add, and splitting."""
 
 import threading
-import time
 import uuid
 
 from datetime import datetime, timedelta, timezone
@@ -181,10 +180,8 @@ def test_split_episode_writes_the_segments_and_relinks_the_successor(pg_db, chai
     current = _segment(episode, 1, 2, episode.previous_episode_id)
     segments = [_segment(episode, 3, 4, episode.id, n1), _segment(episode, 5, 6, n1, n2)]
     jobs = [
-        job.model_copy(update={"episode_id": n1, "previous_episode_id": episode.id,
-                               "task_ids": ["t2"], "user_id": "u2"}),
-        job.model_copy(update={"episode_id": n2, "previous_episode_id": n1, "task_ids": ["t3"],
-                               "user_id": "u3"}),
+        job.model_copy(update={"episode_id": n1, "task_ids": ["t2"], "user_id": "u2"}),
+        job.model_copy(update={"episode_id": n2, "task_ids": ["t3"], "user_id": "u3"}),
     ]  # fmt: skip
     claimed = job.model_copy(
         update={"task_ids": ["t1"], "organize_result": JsonPart.model_validate({"split": True})}
@@ -199,8 +196,9 @@ def test_split_episode_writes_the_segments_and_relinks_the_successor(pg_db, chai
                                                                   {"split": True})  # fmt: skip
     with pg_db._tx() as cur:
         cur.execute(
-            """SELECT episode_id, stage, previous_episode_id, task_ids, user_id
-               FROM project_memory.add_jobs WHERE episode_id = ANY(%s) ORDER BY stage, task_ids""",
+            """SELECT j.episode_id, j.stage, e.previous_episode_id, j.task_ids, j.user_id
+               FROM project_memory.add_jobs j JOIN project_memory.episodes e ON e.id = j.episode_id
+               WHERE j.episode_id = ANY(%s) ORDER BY j.stage, j.task_ids""",
             ([episode.id, n1, n2, successor],),
         )
         rows = cur.fetchall()
@@ -219,7 +217,7 @@ def test_a_lost_lease_rolls_the_split_back(pg_db, chain):
     n1 = f"ep_{uuid.uuid4().hex}"
     current = _segment(episode, 1, 3, None)
     segments = [_segment(episode, 4, 6, episode.id, n1)]
-    jobs = [job.model_copy(update={"episode_id": n1, "previous_episode_id": episode.id})]
+    jobs = [job.model_copy(update={"episode_id": n1})]
     with pytest.raises(LeaseLostError):
         _segment_in_one_transaction(
             pg_db, job.model_copy(update={"lease_token": "other"}), current, segments, jobs
@@ -246,19 +244,15 @@ def _two_way_split(job, episode):
     n1 = f"ep_{uuid.uuid4().hex}"
     current = _segment(episode, 1, 3, episode.previous_episode_id)
     segments = [_segment(episode, 4, 6, episode.id, n1)]
-    jobs = [job.model_copy(update={"episode_id": n1, "previous_episode_id": episode.id})]
+    jobs = [job.model_copy(update={"episode_id": n1})]
     return n1, current, segments, jobs
 
 
-def test_split_relinks_the_successor_job_before_its_episode(pg_db, chain):
-    """Acceptance locks the open Episode's job and then updates the Episode; the split must
-    take the same order or the two deadlock."""
+def test_split_relinks_the_successor_without_its_job_row(pg_db, chain):
+    """The split relinks the successor's Episode only (its job's claim gates read
+    episodes.previous_episode_id), so a transaction holding the successor's job row, as
+    acceptance does before it updates the Episode, never makes the split wait on it."""
     _, _, job, episode, successor = chain
-    with pg_db._tx() as cur:
-        cur.execute(
-            "SELECT update_time FROM project_memory.add_jobs WHERE episode_id = %s", (successor,)
-        )
-        (touched_before,) = cur.fetchone()
     n1, current, segments, jobs = _two_way_split(job, episode)
     conn = pg_db.pool.getconn()
     errors = []
@@ -275,8 +269,8 @@ def test_split_relinks_the_successor_job_before_its_episode(pg_db, chain):
                 daemon=True,
             )
             splitter.start()
-            time.sleep(0.5)  # the split now waits on the successor's job row
-            assert splitter.is_alive()
+            splitter.join(10)
+            assert not splitter.is_alive()  # done while the job row is still held
             acceptance.execute(
                 "UPDATE project_memory.episodes SET message_seq_end = 8 WHERE id = %s",
                 (successor,),
@@ -284,16 +278,8 @@ def test_split_relinks_the_successor_job_before_its_episode(pg_db, chain):
         conn.commit()
     finally:
         pg_db.pool.putconn(conn)
-    splitter.join(10)
     assert errors == []
     assert episode_row(pg_db, successor)[:3] == (7, 8, n1)
-    with pg_db._tx() as cur:
-        cur.execute(
-            """SELECT previous_episode_id, update_time > %s FROM project_memory.add_jobs
-               WHERE episode_id = %s""",
-            (touched_before, successor),
-        )
-        assert cur.fetchone() == (n1, True)
 
 
 def _record(errors, fn, *args):
@@ -303,20 +289,19 @@ def _record(errors, fn, *args):
         errors.append(exc)
 
 
-def test_split_rejects_overlapping_ranges_and_bad_outcomes(pg_db, chain):
+def test_split_rejects_overlapping_ranges_and_mismatched_jobs(pg_db, chain):
     _, _, job, episode, successor = chain
     n1, current, segments, jobs = _two_way_split(job, episode)
     overlapping = [_segment(episode, 4, 7, episode.id, n1)]  # message 7 is the successor's
-    bad = [jobs[0].model_copy(update={"outcome": "nope"})]
     # An overlap aborts the transaction: the advance before it rolls back too.
     with pytest.raises(ValueError, match="ranges"):
         _segment_in_one_transaction(pg_db, job, current, overlapping, jobs)
     assert episode_row(pg_db, episode.id)[:2] == (1, 6)
     assert job_row(pg_db, episode.id)[:4] == (1, "pending", 0, job.lease_token)
     assert pg_db.get_episodes([n1]) == []
-    # A bad outcome is rejected before anything is written.
-    with pytest.raises(ValueError, match="nope"):
-        _segment_in_one_transaction(pg_db, job, current, segments, bad)
+    # The segment jobs must name the new Episodes, in order, before anything is written.
+    with pytest.raises(ValueError, match="same Episodes"):
+        _segment_in_one_transaction(pg_db, job, current, segments, [])
     assert job_row(pg_db, episode.id)[0] == 1
     # The lease is still held, so the valid split goes through.
     _segment_in_one_transaction(pg_db, job, current, segments, jobs)

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from memos.project_dbs.item import AddOutcome, AddStage, JsonPart
+from memos.project_dbs.item import AddStage, JsonPart
 from memos.project_memory.add_queue import AddQueue, BaseStep, QueueSettings, StepResult, Worker
 from memos.project_memory.add_queue import worker as worker_module
 from memos.project_memory.add_queue.steps import (
@@ -63,7 +63,6 @@ class FakeExtract(BaseStep):
     def run(self, job):
         if self.fail_run:
             raise RuntimeError("model down")
-        job.outcome = AddOutcome.STAGED
         job.drafts = [JsonPart.model_validate({"draft": job.episode_id})]
         return SummaryResult(AddStage.ORGANIZE_TOPICS, summary=f"sum {job.episode_id}")
 
@@ -92,7 +91,8 @@ def test_run_job_advances_with_the_job_fields_and_the_business_writes(pg_db, spa
     Worker(pg_db, step, 1, LEASE).run_job(claim(pg_db))
 
     stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
-    assert (stage, outcome, attempt, token, leased, error) == (3, "staged", 0, None, False, None)
+    # In stage 3 the derived outcome is pending; only a finished job has committed/staged.
+    assert (stage, outcome, attempt, token, leased, error) == (3, "pending", 0, None, False, None)
     assert drafts == [{"draft": episode}]  # set on the job in run, written by advance_job
     assert summary_of(pg_db, episode) == f"sum {episode}"
     assert step.saved == [episode]
@@ -104,7 +104,7 @@ def test_a_failed_save_rolls_the_stage_back_and_counts(pg_db, space):  # noqa: F
 
     stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
     assert (stage, outcome, attempt, token, leased) == (2, "pending", 1, None, False)
-    assert error == {"type": "RuntimeError", "message": "save broke"}
+    assert error == {"type": "RuntimeError", "message": "save broke", "stage": 2}
     assert drafts == []
     assert summary_of(pg_db, episode) is None  # the save before the error rolled back
 
@@ -115,7 +115,7 @@ def test_the_third_failure_marks_the_job_failed(pg_db, space):  # noqa: F811
     for attempt in (1, 2, 3):
         worker.run_job(claim(pg_db))
         assert job_row(pg_db, episode)[:3] == (
-            2, "failed" if attempt == 3 else "pending", attempt
+            6 if attempt == 3 else 2, "failed" if attempt == 3 else "pending", attempt
         )  # fmt: skip
     assert claim(pg_db) is None  # a failed job is not claimed again
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from memos.project_dbs.item import AddJob, AddOutcome, AddStage, JsonPart
+from memos.project_dbs.item import AddJob, AddStage, JsonPart
 from memos.project_memory.add_attachments import ensure_attachments
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import extract_episode, jsonable
@@ -28,7 +28,7 @@ class ExtractStep(AddStep):
     """Extract the Drafts and the trajectory summary of the Episode.
 
     work: the Drafts go to job.drafts and the extraction notes to organize_result; the target
-    is ORGANIZE_TOPICS (stage 3), or DONE with outcome skipped when nothing was drafted.
+    is ORGANIZE_TOPICS (stage 3), or DONE when nothing was drafted (no drafts: skipped).
     write: update_episode with the summary and its vector.
     """
 
@@ -59,20 +59,24 @@ class ExtractStep(AddStep):
             warnings.append("EVIDENCE_EMBEDDING_UNAVAILABLE")
             vector = None
         notes = result.get("draft_notes") or []
-        data["extraction"] = {
-            "at": self.ctx.clock().isoformat(),
-            "status": result["extract_status"],
-            "anchors": result["anchors"],
-            "anchor_keys": result["anchor_keys"],
-            # Dropped or rewritten drafts and why, so a review can see what extraction lost.
-            "draft_notes": notes,
-        }
+        data["anchors"] = result["anchors"]
+        # No window (no messages) leaves nothing to record about windowing.
+        data["extract"] = (
+            {
+                "at": self.ctx.clock().isoformat(),
+                "status": result["extract_status"],
+                "windows_done": result["windows_done"],
+                "carry": result["carry"],
+                # Dropped or rewritten drafts and why, so a review can see what was lost.
+                "draft_notes": notes,
+            }
+            if result["windows_done"]
+            else None
+        )
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))
         job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
-        target = AddStage.ORGANIZE_TOPICS
-        if not job.drafts:
-            target, job.outcome = AddStage.DONE, AddOutcome.SKIPPED
+        target = AddStage.ORGANIZE_TOPICS if job.drafts else AddStage.DONE
         return AddResult(target=target, data={"summary": summary, "embedding": vector})
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:

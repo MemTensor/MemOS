@@ -9,9 +9,9 @@ into the `run` / `save` contract of `BaseStep`:
 - save runs `write` with a dictionary cursor on the stage transaction (`add_cursor`) inside a
   savepoint, then records claimed, finished (at DONE) and stage_done events;
 - an error that no retry can fix (`TERMINAL_ERRORS`: the Space was cleared or removed, a Draft
-  lost its source witness) ends the job at once: outcome failed with the error, stage DONE,
-  instead of three identical failures. In save the business writes are rolled back to the
-  savepoint first.
+  lost its source witness) ends the job at once: stage FAILED (6) with the error, instead of
+  three identical failures. In save the business writes are rolled back to the savepoint
+  first.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.llms.usage import meter_usage
 from memos.log import get_logger
-from memos.project_dbs.item import AddOutcome, AddStage, JsonPart
+from memos.project_dbs.item import AddOutcome, AddStage, JsonPart, add_outcome
 from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError
 from memos.project_memory.add_queue.base_step import BaseStep, StepResult
 from memos.project_memory.add_store import add_cursor, json_value, record_event, stage_name
@@ -52,10 +52,6 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _noop() -> None:
-    return None
-
-
 @dataclass(frozen=True)
 class StepContext:
     """Collaborators and limits shared by the steps of one process."""
@@ -68,7 +64,6 @@ class StepContext:
     formation_count: int = 10
     formation_interval: int = 7200
     clock: Callable[[], datetime] = _utcnow
-    wake_metadata: Callable[[], None] = _noop
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
 
@@ -163,14 +158,13 @@ class AddStep(BaseStep):
                 else:
                     cur.execute("RELEASE SAVEPOINT add_step")
             if result.error is not None:
-                # advance_job cleared the error and set the target: end the job here.
+                # advance_job cleared the error and set the target: end the job failed here,
+                # keeping the stage that failed for the claim gates of later Episodes.
                 cur.execute(
-                    """UPDATE add_jobs SET stage = %s, outcome = %s, error = %s
-                       WHERE episode_id = %s""",
+                    """UPDATE add_jobs SET stage = %s, error = %s WHERE episode_id = %s""",
                     (
-                        int(AddStage.DONE),
-                        AddOutcome.FAILED.value,
-                        json_value(result.error),
+                        int(AddStage.FAILED),
+                        json_value({**result.error, "stage": int(job.stage)}),
                         job.episode_id,
                     ),
                 )
@@ -181,7 +175,6 @@ class AddStep(BaseStep):
         reason = _terminal_reason(error)
         logger.warning("Project Add job %s ends failed in stage %s (%s)", job.episode_id,
                        int(job.stage), reason)  # fmt: skip
-        job.outcome = AddOutcome.FAILED
         return AddResult(target=AddStage.DONE, error=stage_error(job, reason, str(error)))
 
     def _events(
@@ -201,7 +194,7 @@ class AddStep(BaseStep):
         token = job.lease_token
         record_event(
             cur,
-            job.project_id,
+            None,
             job.episode_id,
             "stage_done",
             stage=stage,
@@ -219,13 +212,17 @@ class AddStep(BaseStep):
             },
         )
         if finished:
-            record_event(cur, job.project_id, job.episode_id, "finished", stage=next_stage,
+            record_event(cur, None, job.episode_id, "finished", stage=next_stage,
                          attempt=job.attempt,
                          detail={"outcome": outcome, "reason": reason})  # fmt: skip
 
     def _record_done(self, cur: Any, job: AddJob, result: AddResult) -> None:
-        outcome = AddOutcome(job.outcome).value
-        done = result.target == AddStage.DONE or result.error is not None
+        failed = result.error is not None
+        done = result.target == AddStage.DONE or failed
+        # What the job ends as: a failure is stage FAILED, a finished stage is judged from the
+        # fields the step wrote (see add_outcome); an unfinished one is pending.
+        end = AddStage.FAILED if failed else AddStage.DONE
+        outcome = add_outcome(end, job.topic_ids, job.drafts) if done else AddOutcome.PENDING
         reason = (result.error or {}).get("reason")
         logger.info(
             "Project Add stage episode=%s stage=%s attempt=%s run_ms=%d next=%s outcome=%s "
@@ -234,16 +231,16 @@ class AddStep(BaseStep):
             stage_name(job.stage),
             job.attempt,
             result.run_ms,
-            stage_name(result.target),
-            outcome,
+            stage_name(end if done else result.target),
+            outcome.value,
             sum(row["calls"] for row in result.usage),
             sum(row["total_tokens"] for row in result.usage),
         )
         self._events(
             cur,
             job,
-            next_stage=stage_name(AddStage.DONE if done else result.target),
-            outcome=outcome if done else None,
+            next_stage=stage_name(end if done else result.target),
+            outcome=outcome.value if done else None,
             run_ms=result.run_ms,
             usage=result.usage,
             reason=reason,
@@ -260,7 +257,7 @@ class AddStep(BaseStep):
                 self._events(
                     cur,
                     job,
-                    next_stage=stage_name(AddStage.DONE) if final else "retry_wait",
+                    next_stage=stage_name(AddStage.FAILED) if final else "retry_wait",
                     outcome=AddOutcome.FAILED.value if final else None,
                     run_ms=round((time.perf_counter() - started) * 1000),
                     usage=usage,

@@ -69,7 +69,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     assert (carrier["stage"], carrier["outcome"], carrier["topic_ids"]) == (
         5, "committed", [topic["id"]]
     )  # fmt: skip
-    assert carrier["attached_plan"] is None and carrier["commit_key"].startswith(f"{second}:")
+    assert carrier["topic_plan"] is None and carrier["commit_key"].startswith(f"{second}:")
     # The Episode Formation moved gets the Topic as its receipt with the entries.
     moved = add_store.load_episode(first)
     assert (moved["stage"], moved["outcome"], moved["topic_ids"]) == (5, "committed", [topic["id"]])
@@ -132,6 +132,8 @@ def _lane_hub():
             return {"results": [{"n": 1, "decision_id": row["id"], "action": "reaffirm"}]}
         if scope == "exp.merge":
             return {"action": "add"}
+        if scope == "episode.metadata":
+            return {"summary": "Connection pool", "description": "Connection pool sizing"}
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -244,8 +246,9 @@ def test_a_deleted_topic_ends_the_job_failed_at_once(add_store, project_db, spac
         cursor.execute("DELETE FROM topics")
     assert drain(project_db, [EntryStep(project_db, ctx)]) == 1
     episode = add_store.load_episode(episode_id)
-    assert (episode["stage"], episode["outcome"]) == (5, "failed")
+    assert (episode["stage"], episode["outcome"]) == (6, "failed")
     assert episode["error"]["reason"] == "SPACE_CLEARED"
+    assert episode["error"]["stage"] == 4  # the stage it failed at, kept for the gates
     status = acceptance.status("t1", "member")
     assert status["status"] == "failed"
     assert status["memory_views"]["project"]["error"]["reason"] == "SPACE_CLEARED"
