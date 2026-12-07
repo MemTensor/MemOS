@@ -451,6 +451,8 @@ class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episod
     stage: AddStage = AddStage.EPISODE_OPEN
     attempt: int = 0  # failures in the current stage; reset when the stage advances,
     # the job is marked failed (stage 6) at the third
+    failed_stage: AddStage | None = None  # the stage that failed (set with stage 6); later
+    # Episodes of the conversation wait on it at this stage and above
     lease_token: str | None = None  # worker holding the job; advance / fail check it
     lease_until: AwareDatetime | None = None  # lease expiry; claimable again afterwards
     accept_time: AwareDatetime  # acceptance of the first message; TopicChangeSet.accept_time,
@@ -461,8 +463,7 @@ class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episod
     organize_result: JsonPart | None = None  # classification plan, ChangeSet, conflict counts;
     # maintained by the algorithm, not parsed by storage
     topic_ids: list[str] = Field(default_factory=list)  # commit receipt; get/status memory_ids
-    error: JsonPart | None = None  # latest error (PipelineError); final when stage = FAILED;
-    # its "stage" says the stage that failed
+    error: JsonPart | None = None  # latest error (PipelineError); final when stage = FAILED
     stage_events: list[JsonPart] = Field(default_factory=list)  # Episode lifecycle and usage
     update_time: AwareDatetime  # latest conditional update
 

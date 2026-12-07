@@ -104,7 +104,7 @@ def test_a_failed_save_rolls_the_stage_back_and_counts(pg_db, space):  # noqa: F
 
     stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
     assert (stage, outcome, attempt, token, leased) == (2, "pending", 1, None, False)
-    assert error == {"type": "RuntimeError", "message": "save broke", "stage": 2}
+    assert error == {"type": "RuntimeError", "message": "save broke"}
     assert drafts == []
     assert summary_of(pg_db, episode) is None  # the save before the error rolled back
 

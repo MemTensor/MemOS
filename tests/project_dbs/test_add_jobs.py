@@ -59,13 +59,18 @@ def job_row(pg_db, episode_id):
     with pg_db._tx() as cur:
         cur.execute(
             """SELECT stage, attempt, lease_token, lease_until IS NOT NULL, error,
-                      drafts, organize_result, topic_ids, close_due_time IS NOT NULL
+                      drafts, organize_result, topic_ids, close_due_time IS NOT NULL,
+                      failed_stage
                FROM project_memory.add_jobs WHERE episode_id = %s""",
             (episode_id,),
         )
-        stage, attempt, token, leased, error, drafts, organize, topic_ids, due = cur.fetchone()
+        stage, attempt, token, leased, error, drafts, organize, topic_ids, due, failed = (
+            cur.fetchone()
+        )
     outcome = add_outcome(stage, topic_ids, drafts).value
-    return (stage, outcome, attempt, token, leased, error, drafts, organize, topic_ids, due)
+    return (
+        stage, outcome, attempt, token, leased, error, drafts, organize, topic_ids, due, failed,
+    )  # fmt: skip
 
 
 def claim(pg_db, stage, lease=LEASE):
@@ -174,20 +179,63 @@ def test_the_third_failure_fails_the_job(pg_db, space):
     for attempt in (1, 2, 3):
         job = claim(pg_db, AddStage.EXTRACT)
         pg_db.fail_job(job, {"reason": "STORE_UNAVAILABLE", "n": attempt})
-        stage, outcome, count, token, leased, error, *_ = job_row(pg_db, episode)
-        # The third failure moves the job to stage 6; error.stage keeps the failed stage.
-        assert (stage, count, token, leased, error["n"]) == (
+        stage, outcome, count, token, leased, error, _, _, _, _, failed = job_row(pg_db, episode)
+        # The third failure moves the job to stage 6; failed_stage keeps the failed stage.
+        assert (stage, count, token, leased, error["n"], failed) == (
             6 if attempt == 3 else 2,
             attempt,
             None,
             False,
             attempt,
+            2 if attempt == 3 else None,
         )  # fmt: skip
-        assert error["stage"] == 2
         assert outcome == ("failed" if attempt == 3 else "pending")
     assert claim(pg_db, AddStage.EXTRACT) is None  # failed jobs are not claimed
     with pytest.raises(LeaseLostError):
         pg_db.fail_job(job, {"reason": "again"})
+
+
+def test_a_failed_episode_records_its_failed_stage(pg_db, space):
+    episode = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS)
+    for _ in range(3):
+        pg_db.fail_job(claim(pg_db, AddStage.ORGANIZE_TOPICS), {"reason": "nope"})
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT stage, failed_stage FROM project_memory.add_jobs WHERE episode_id = %s",
+            (episode,),
+        )
+        assert cur.fetchone() == (6, 3)
+
+
+def test_a_failed_episode_blocks_later_ones_from_its_failed_stage(pg_db, space):
+    first = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, accept="now() - interval '3 min'")
+    for _ in range(3):
+        pg_db.fail_job(claim(pg_db, AddStage.ORGANIZE_TOPICS), {"reason": "nope"})
+    # failed at S3: a later Episode of the conversation waits at S3 and above, not below
+    add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, previous=first)
+    below = add_job(pg_db, space, AddStage.SEGMENT, previous=first)
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS) is None
+    assert claim(pg_db, AddStage.SEGMENT).episode_id == below
+
+
+def test_user_inflight_limit_skips_a_saturated_user(pg_db, space):
+    bulk_old = add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '3 minutes'")
+    bulk_new = add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '2 minutes'")
+    other = add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '1 minute'")
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET user_id = 'bulk' WHERE episode_id IN (%s, %s)",
+            (bulk_old, bulk_new),
+        )
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET user_id = 'solo' WHERE episode_id = %s", (other,)
+        )
+    first = pg_db.claim_job(AddStage.EXTRACT, LEASE, user_inflight_limit=1)
+    assert first.episode_id == bulk_old
+    # The bulk user is at its cap, so its older backlog is skipped for another user.
+    assert pg_db.claim_job(AddStage.EXTRACT, LEASE, user_inflight_limit=1).episode_id == other
+    # Without the cap the backlog is claimed in accept_time order.
+    assert pg_db.claim_job(AddStage.EXTRACT, LEASE).episode_id == bulk_new
 
 
 def make_claimable(pg_db, episode_id):
@@ -215,7 +263,7 @@ def test_a_retry_releases_the_lease_and_delays_the_claim(pg_db, space):
     pg_db.retry_job(job, timedelta(minutes=1), {"reason": "MODEL_UNAVAILABLE"})
     stage, outcome, attempt, token, leased, error, *_ = job_row(pg_db, episode)
     assert (stage, attempt, token, leased, outcome) == (2, 1, None, False, "pending")
-    assert error == {"reason": "MODEL_UNAVAILABLE", "stage": 2}
+    assert error == {"reason": "MODEL_UNAVAILABLE"}
     assert next_retry(pg_db, episode)
     assert claim(pg_db, AddStage.EXTRACT) is None  # not claimable before next_retry_time
     make_claimable(pg_db, episode)
@@ -228,7 +276,7 @@ def test_a_retry_without_counting_keeps_the_attempt(pg_db, space):
     pg_db.retry_job(job, timedelta(minutes=1), {"reason": "PENDING"}, count_attempt=False)
     stage, _, attempt, token, leased, error, *_ = job_row(pg_db, episode)
     assert (stage, attempt, token, leased) == (2, 0, None, False)
-    assert error == {"reason": "PENDING", "stage": 2}
+    assert error == {"reason": "PENDING"}
 
 
 def test_the_third_retry_fails_the_job(pg_db, space):
@@ -236,9 +284,9 @@ def test_the_third_retry_fails_the_job(pg_db, space):
     for attempt in (1, 2, 3):
         job = claim(pg_db, AddStage.EXTRACT)
         pg_db.retry_job(job, timedelta(minutes=1), {"reason": "MODEL_UNAVAILABLE"})
-        stage, _, count, token, leased, error, *_ = job_row(pg_db, episode)
+        stage, _, count, token, leased, error, _, _, _, _, failed = job_row(pg_db, episode)
         assert (stage, count, token, leased) == (6 if attempt == 3 else 2, attempt, None, False)
-        assert error["stage"] == 2
+        assert failed == (2 if attempt == 3 else None)
         make_claimable(pg_db, episode)
     assert claim(pg_db, AddStage.EXTRACT) is None
 

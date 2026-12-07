@@ -215,6 +215,7 @@ CREATE TABLE IF NOT EXISTS project_memory.add_jobs (
     task_ids            TEXT[] NOT NULL,                        -- 消息落在本 Episode 的全部 Task；get/status 按它查
     stage               SMALLINT NOT NULL DEFAULT 0,            -- 0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束、6 失败；0-5 只增不减
     attempt             INT NOT NULL DEFAULT 0,                 -- 本步失败次数，推进到下一步清零；满 3 次 stage 记为 6
+    failed_stage        SMALLINT,                               -- 失败所在步骤；与 stage = 6 同时写入，后继按它在同一会话内等该步及以上
     lease_token         TEXT,                                   -- 当前处理者标识；推进、失败时核对
     lease_until         TIMESTAMPTZ,                            -- 租约到期时间，过期后可被重新领取
     accept_time         TIMESTAMPTZ NOT NULL,                   -- 第一条消息的受理时间；领取顺序，提交时作为 TopicChangeSet.accept_time
@@ -243,3 +244,5 @@ CREATE INDEX IF NOT EXISTS idx_add_jobs_staged            ON project_memory.add_
 -- worker 领取：领取 SQL 里 stage 写成常量（每个线程池一份），用绑定参数时通用执行计划用不上这个部分索引。
 -- stage 1、3、4 的门经 episodes.previous_episode_id 找前一 Episode 的 job
 CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4;
+-- 每用户在途上限：领取时按 user_id 分组统计正在跑的段数；两列都在索引里，分组不必回表
+CREATE INDEX IF NOT EXISTS idx_add_jobs_inflight          ON project_memory.add_jobs (user_id, lease_until) WHERE lease_until IS NOT NULL;

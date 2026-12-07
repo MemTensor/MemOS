@@ -9,6 +9,7 @@ PostgresProjectDB names its tables with config.schema_name.
 
 import json
 import re
+import threading
 import uuid
 
 from collections.abc import Generator
@@ -404,6 +405,9 @@ class PostgresProjectDB(BaseProjectDB):
             keepalives_interval=10,
             keepalives_count=5,
         )
+        # ThreadedConnectionPool.getconn() raises when maxconn is reached instead of
+        # waiting; the semaphore makes a worker wait for a slot (as polardb does).
+        self._semaphore = threading.BoundedSemaphore(config.maxconn)
         try:
             self._check_extensions()
             if config.auto_init:
@@ -413,16 +417,35 @@ class PostgresProjectDB(BaseProjectDB):
             raise
 
     # ---------- connection and init ----------
+    def _acquire(self) -> Any:
+        """A pooled connection, waiting for a slot up to connection_wait_timeout."""
+        timeout = self.config.connection_wait_timeout
+        if timeout > 0 and not self._semaphore.acquire(timeout=timeout):
+            raise RuntimeError("Project DB connection pool busy")
+        if timeout <= 0:
+            self._semaphore.acquire()
+        try:
+            return self.pool.getconn()
+        except BaseException:
+            self._semaphore.release()
+            raise
+
+    def _release(self, conn: Any) -> None:
+        try:
+            # The pool discards connections that were lost, e.g. after a DB restart.
+            self.pool.putconn(conn)
+        finally:
+            self._semaphore.release()
+
     @contextmanager
     def _tx(self) -> Generator[Any, None, None]:
         """One transaction per block: commit on success, rollback on error."""
-        conn = self.pool.getconn()
+        conn = self._acquire()
         try:
             with conn, conn.cursor() as cur:
                 yield cur
         finally:
-            # The pool discards connections that were lost, e.g. after a DB restart.
-            self.pool.putconn(conn)
+            self._release(conn)
 
     @contextmanager
     def _cursor(self, cur: Any) -> Generator[Any, None, None]:
@@ -439,7 +462,7 @@ class PostgresProjectDB(BaseProjectDB):
     def transaction(
         self, timeout_ms: float | None = None, *, snapshot: bool = True
     ) -> Generator[Any, None, None]:
-        conn = self.pool.getconn()
+        conn = self._acquire()
         try:
             with conn, conn.cursor() as cur:
                 if snapshot:  # one snapshot for every statement of the block
@@ -448,7 +471,7 @@ class PostgresProjectDB(BaseProjectDB):
                     cur.execute("SET LOCAL statement_timeout = %s", (f"{round(timeout_ms)}ms",))
                 yield cur
         finally:
-            self.pool.putconn(conn)
+            self._release(conn)
 
     @contextmanager
     def savepoint(self, cur: Any, timeout_ms: float) -> Generator[None, None, None]:
@@ -1544,15 +1567,24 @@ class PostgresProjectDB(BaseProjectDB):
             )
             return [self._job(row) for row in cur.fetchall()]
 
-    def claim_job(self, stage: AddStage, lease: timedelta) -> AddJob | None:
+    def claim_job(
+        self,
+        stage: AddStage,
+        lease: timedelta,
+        *,
+        user_inflight_limit: int | None = None,
+    ) -> AddJob | None:
         stage = AddStage(stage)
         if not AddStage.SEGMENT <= stage <= AddStage.ORGANIZE_ENTRIES:
             raise ValueError(f"Jobs are claimed in stages 1-4, not {stage}")
+        if user_inflight_limit is not None and user_inflight_limit < 1:
+            raise ValueError(f"user_inflight_limit must be positive, got {user_inflight_limit}")
         # The stage is a literal, not a parameter, so the plan uses the partial claim index.
-        # A previous Episode that failed (stage 6) passed only the stages below the one it
-        # failed at, kept as an AddStage number in error.stage, so later Episodes of its
-        # conversation wait on it for good at the failed stage and above. An expired lease is
-        # claimed again without counting as a failure; SKIP LOCKED keeps claims apart.
+        # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
+        # only that it failed), so later Episodes of its conversation wait on it at the failed
+        # stage and above. An expired lease is claimed again without counting as a failure;
+        # SKIP LOCKED keeps claims apart. user_inflight_limit caps how many jobs one user
+        # holds at once, so a bulk import cannot occupy every thread.
         gate = ""
         if stage != AddStage.EXTRACT:
             # The previous Episode is the one episodes.previous_episode_id names.
@@ -1561,17 +1593,31 @@ class PostgresProjectDB(BaseProjectDB):
                 WHERE (p.episode_id IS NULL
                        OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
                        OR (p.stage = {int(AddStage.FAILED)}
-                           AND COALESCE((p.error ->> 'stage')::int, 0) > {int(stage)}))
+                           AND COALESCE(p.failed_stage, 0) > {int(stage)}))
                   AND"""
+        busy_cte = ""
+        busy_filter = ""
+        if user_inflight_limit is not None:
+            busy_cte = f"""busy AS (
+                        SELECT user_id FROM {self.schema}.add_jobs
+                        WHERE lease_until > now()
+                        GROUP BY user_id HAVING count(*) >= %(inflight_limit)s
+                    ),
+                    """
+            busy_filter = "AND j.user_id NOT IN (SELECT user_id FROM busy)"
         token = uuid.uuid4().hex  # an expired holder can never match a later claim
         label = stage.name.lower()
+        params: dict[str, Any] = {"token": token, "lease": lease, "label": label}
+        if user_inflight_limit is not None:
+            params["inflight_limit"] = user_inflight_limit
         with self._tx() as cur:
             cur.execute(
-                f"""WITH claimable AS (
+                f"""WITH {busy_cte}claimable AS (
                         SELECT j.episode_id FROM {self.schema}.add_jobs j
                         {gate or "WHERE"} j.stage = {int(stage)}
                           AND (j.lease_until IS NULL OR j.lease_until < now())
                           AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
+                          {busy_filter}
                         ORDER BY j.accept_time, j.episode_id
                         LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
                     UPDATE {self.schema}.add_jobs j
@@ -1583,7 +1629,7 @@ class PostgresProjectDB(BaseProjectDB):
                                                          'token', %(token)s::text))
                     FROM claimable WHERE j.episode_id = claimable.episode_id
                     RETURNING {", ".join(f"j.{name}" for name in _JOB_FIELDS)}""",
-                {"token": token, "lease": lease, "label": label},
+                params,
             )
             row = cur.fetchone()
         return self._job(row) if row else None
@@ -1604,8 +1650,8 @@ class PostgresProjectDB(BaseProjectDB):
                 f"""UPDATE {self.schema}.add_jobs
                     SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
                         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
-                        lease_token = NULL, lease_until = NULL, next_retry_time = NULL,
-                        update_time = now()
+                        failed_stage = NULL, lease_token = NULL, lease_until = NULL,
+                        next_retry_time = NULL, update_time = now()
                     WHERE episode_id = %s AND stage = %s AND lease_token = %s
                       AND lease_until > now()""",
                 (int(target_stage), *values, job.episode_id, int(job.stage), job.lease_token),
@@ -1616,26 +1662,27 @@ class PostgresProjectDB(BaseProjectDB):
     def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
         """Record a failure of the claimed stage; the third one fails the job (stage 6).
 
-        The error keeps the failed stage under "stage" (an AddStage number), because a row in
-        stage 6 no longer shows how far it got, and the claim gates of the later Episodes in
-        the conversation need it.
+        The stage that failed goes to failed_stage: a row in stage 6 no longer says how far it
+        got, and the claim gates of the later Episodes in the conversation wait on it.
 
         Args:
             job: The claimed job.
             error: Error details to store.
         """
-        error = {**error, "stage": int(job.stage)}
         with self._tx() as cur:
             cur.execute(
                 f"""UPDATE {self.schema}.add_jobs
                     SET attempt = attempt + 1,
                         stage = CASE WHEN attempt + 1 >= %s THEN {int(AddStage.FAILED)}
                                      ELSE stage END,
+                        failed_stage = CASE WHEN attempt + 1 >= %s THEN stage
+                                            ELSE failed_stage END,
                         error = %s, lease_token = NULL, lease_until = NULL,
                         next_retry_time = NULL, update_time = now()
                     WHERE episode_id = %s AND stage = %s AND lease_token = %s
                       AND lease_until > now()""",
                 (
+                    MAX_JOB_ATTEMPTS,
                     MAX_JOB_ATTEMPTS,
                     _json(error),
                     job.episode_id,
@@ -1655,13 +1702,14 @@ class PostgresProjectDB(BaseProjectDB):
         count_attempt: bool = True,
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
-        stored_error = {**error, "stage": int(job.stage)} if error else None
         with self._tx() as cur:
             cur.execute(
                 f"""UPDATE {self.schema}.add_jobs
                     SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,
                         stage = CASE WHEN %s AND attempt + 1 >= %s
                                      THEN {int(AddStage.FAILED)} ELSE stage END,
+                        failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
+                                            ELSE failed_stage END,
                         error = %s, drafts = %s, organize_result = %s,
                         lease_token = NULL, lease_until = NULL,
                         next_retry_time = now() + %s, update_time = now()
@@ -1671,7 +1719,9 @@ class PostgresProjectDB(BaseProjectDB):
                     count_attempt,
                     count_attempt,
                     MAX_JOB_ATTEMPTS,
-                    _json(stored_error) if stored_error else None,
+                    count_attempt,
+                    MAX_JOB_ATTEMPTS,
+                    _json(error),
                     _json([draft.model_dump(mode="json") for draft in job.drafts]),
                     _json(job.organize_result.model_dump(mode="json"))
                     if job.organize_result
