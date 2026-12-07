@@ -95,9 +95,7 @@ def filters_sql(
     return " AND (" + " OR ".join(map(predicate, filters)) + ")" if filters else ""
 
 
-# Topic listing uses conversation times. Search uses the stored creation and modification times.
-TOPIC_TIME_COLUMNS = {"create_time": "t.first_chat_time", "update_time": "t.last_chat_time"}
-SEARCH_TOPIC_TIME_COLUMNS = {"create_time": "t.create_time", "update_time": "t.update_time"}
+TOPIC_TIME_COLUMNS = {"create_time": "t.create_time", "update_time": "t.update_time"}
 MESSAGE_TIME_COLUMNS = {"create_time": "m.create_time", "update_time": "m.update_time"}
 ENTRY_TIME_COLUMNS = {"create_time": "e.create_time", "update_time": "e.update_time"}
 

@@ -462,17 +462,29 @@ async def get_memories(memory_req: Annotated[ProjectOrPersonalList, Body()], req
 async def get_memory_by_id(
     memory_id: str,
     request: Request,
+    filter: Annotated[
+        str | None,
+        Query(
+            description="JSON-encoded created_at or updated_at filter for the requested project memory."
+        ),
+    ] = None,
 ) -> GetMemoryResponse | dict:
     """Read a project topic, decision, experience, or timeline entry directly in data by ID.
 
     Project topics and decisions include the stored modification timestamp in `update_time`.
+    A filter checks the object identified by the path ID. Its children are returned unchanged.
+    A missing or non-matching project memory returns 404 when a filter is supplied.
     Personal memory IDs continue to use the personal memory lookup.
     """
-    if request.query_params:
-        raise ProjectReadError(400, "INVALID_PARAM", "Memory detail accepts only its path ID")
+    if request.query_params.keys() - {"filter"}:
+        raise ProjectReadError(
+            400,
+            "INVALID_PARAM",
+            "Memory detail accepts only its path ID and an optional project filter",
+        )
     retrieval = getattr(request.app.state, "project_retrieval", None)
-    if retrieval is not None:
-        result = await get_project(request, memory_id)
+    if retrieval is not None or filter is not None:
+        result = await get_project(request, memory_id, filter)
         if result is not None:
             return result
     return await run_in_threadpool(
