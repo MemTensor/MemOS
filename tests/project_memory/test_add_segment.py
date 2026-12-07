@@ -28,7 +28,8 @@ def space(add_store):
     return "s"
 
 
-def _accept(acceptance, task, *texts, conversation="chat"):
+def _accept(acceptance, task, *texts, conversation="chat", tag=None):
+    ids = tag or task
     return acceptance.accept(
         SimpleNamespace(
             task_id=task,
@@ -39,8 +40,8 @@ def _accept(acceptance, task, *texts, conversation="chat"):
                 message
                 for i, text in enumerate(texts)
                 for message in (
-                    {"message_id": f"{task}:{i}", "role": "user", "content": text},
-                    {"message_id": f"{task}:{i}:a", "role": "assistant", "content": "ok " + text},
+                    {"message_id": f"{ids}:{i}", "role": "user", "content": text},
+                    {"message_id": f"{ids}:{i}:a", "role": "assistant", "content": "ok " + text},
                 )
             ],
         )
@@ -168,6 +169,42 @@ def test_each_user_message_opens_a_turn_and_a_switch_splits(add_store, project_d
     assert done["next_stage"] == "extract" and done["label"] == "segment"
     # A split-off Episode skips S1: it waits for S2.
     assert project_db.claim_job(AddStage.SEGMENT, timedelta(seconds=5)) is None
+
+
+def test_a_split_inside_a_task_keeps_every_later_task(add_store, project_db, space):
+    """A work switch inside task t2's range must not drop the tasks that only appear after it
+    from the split-off Episode's task_ids: get/status looks a Task up by that column."""
+    acceptance = AddAcceptance(add_store, db=project_db)
+    _accept(acceptance, "t1", "Fix the export.")
+    _accept(acceptance, "t2", "The export retries twice.")
+    _accept(acceptance, "t2", "Export: cap the retries.", tag="t2b")
+    _accept(acceptance, "t3", "Docs: add the index.")
+    _accept(acceptance, "t4", "CI: pin the runner.")
+    (episode_id,) = acceptance.close_open("s")
+    step = SegmentStep(project_db, StepContext(add_store, _judge({"t2"}), embedder=_embedder))
+    assert drain(project_db, [step]) == 1
+
+    first, second = _jobs(add_store)
+    assert first["episode_id"] == episode_id
+    assert (first["message_seq_start"], first["message_seq_end"]) == (1, 4)
+    assert (second["message_seq_start"], second["message_seq_end"]) == (5, 10)
+    assert first["task_ids"] == ["t1", "t2"]
+    assert first["organize_result"]["task_ranges"] == {"t1": [1, 2], "t2": [3, 4]}
+    # t2 spans the split, so it alone would survive a filter against the first segment.
+    assert second["task_ids"] == ["t2", "t3", "t4"]
+    assert second["organize_result"]["task_ranges"] == {
+        "t2": [5, 6],
+        "t3": [7, 8],
+        "t4": [9, 10],
+    }
+    assert set(second["organize_result"]["task_owners"]) == {"t2", "t3", "t4"}
+    # Every Task of the conversation is still found by get/status.
+    assert [acceptance.status(f"t{i}", f"user-t{i}")["status"] for i in (1, 2, 3, 4)] == [
+        "running",
+        "running",
+        "running",
+        "running",
+    ]
 
 
 def test_continuation_compares_with_the_previous_episode(add_store, project_db, space):

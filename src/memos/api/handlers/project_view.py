@@ -175,7 +175,11 @@ def delete_topics(request: Any) -> dict[str, Any] | None:
 
 
 def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]:
-    """Combine both memory views, giving running work priority over a failure."""
+    """Combine both memory views, giving running work priority over a failure.
+
+    The merged status uses the project-status vocabulary ("running"/"completed"/"failed");
+    a personal-only answer keeps its own "in_progress"/"waiting" words.
+    """
     items = getattr(core, "data", None) or []
     if not items:
         return project_task
@@ -185,7 +189,9 @@ def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]
     )
     statuses = {project_task.get("status"), core_status}
     if statuses & {"running", "in_progress", "waiting"}:
-        merged = "in_progress"
+        # The response contract has one running word; personal memory's "in_progress" and
+        # "waiting" both read as running here.
+        merged = "running"
     elif statuses & {"failed", "cancelled"}:
         merged = "failed"
     else:
