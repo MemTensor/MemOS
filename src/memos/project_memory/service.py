@@ -113,11 +113,15 @@ class ProjectMemoryService:
             # Synchronous Add replay uses the stored error; the status API only exposes IDs.
             # An empty error object (JsonPart() is truthy) is not an error.
             error = next(
-                (job.error for job in jobs if job.error is not None and job.error.model_dump()),
+                (
+                    dumped
+                    for job in jobs
+                    if job.error is not None and (dumped := job.error.model_dump(mode="json"))
+                ),
                 None,
             )
             if error is not None:
-                project["error"] = error.model_dump(mode="json")
+                project["error"] = error
         # This Task's receipt: every committed Topic is an update of the project view (Add never
         # creates a personal-memory counter here, and deleting is a Space-level action).
         views = {"added": 0, "updated": len(memory_ids), "deleted": 0, "project": project}
@@ -159,13 +163,14 @@ def _open_message_count(cursor: Any, spans: list[tuple[str, str, int, int]]) -> 
     values = ", ".join(["(%s, %s, %s, %s)"] * len(spans))
     params = [value for span in spans for value in span]
     cursor.execute(
-        f"""SELECT DISTINCT m.conversation_key, m.message_seq
-            FROM messages m
-            JOIN spaces sp ON sp.project_id = m.project_id
-            JOIN (VALUES {values}) AS span(space_id, conversation_key, seq_start, seq_end)
-              ON sp.id = span.space_id
-             AND m.conversation_key = span.conversation_key
-             AND m.message_seq BETWEEN span.seq_start AND span.seq_end""",
+        f"""SELECT count(*) AS total FROM (
+                SELECT DISTINCT m.conversation_key, m.message_seq
+                FROM messages m
+                JOIN spaces sp ON sp.project_id = m.project_id
+                JOIN (VALUES {values}) AS span(space_id, conversation_key, seq_start, seq_end)
+                  ON sp.id = span.space_id
+                 AND m.conversation_key = span.conversation_key
+                 AND m.message_seq BETWEEN span.seq_start AND span.seq_end) d""",
         params,
     )
-    return len(cursor.fetchall())
+    return int(cursor.fetchone()["total"])
