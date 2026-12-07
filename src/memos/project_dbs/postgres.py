@@ -406,7 +406,7 @@ class PostgresProjectDB(BaseProjectDB):
             keepalives_count=5,
         )
         # ThreadedConnectionPool.getconn() raises when maxconn is reached instead of
-        # waiting; the semaphore makes a worker wait for a slot (as polardb does).
+        # waiting; the semaphore makes a caller wait for a slot (as polardb does).
         self._semaphore = threading.BoundedSemaphore(config.maxconn)
         try:
             self._check_extensions()

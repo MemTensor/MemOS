@@ -14,6 +14,7 @@ from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_memory.add_commit import VersionConflictError
 from memos.project_memory.judge import ModelError
 
+from .settings import QueueSettings
 from .steps.common import RetryLaterError
 
 
@@ -26,8 +27,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Waiting when there is nothing to claim: about 1s (±20%, so threads do not poll in step).
-IDLE_SECONDS = 1.0
 # Model and embedding services: back off by attempts; S4 conflicts: a few random seconds so
 # Episodes that conflicted together do not read and conflict together again.
 MODEL_RETRY_SECONDS = 5
@@ -37,13 +36,21 @@ CONFLICT_RETRY_SECONDS = (1, 5)
 class Worker:
     """Runs one stage with `threads` threads, each claiming jobs until stop()."""
 
-    def __init__(self, db: BaseProjectDB, step: BaseStep, threads: int, lease: timedelta):
+    def __init__(
+        self,
+        db: BaseProjectDB,
+        step: BaseStep,
+        threads: int,
+        lease: timedelta,
+        settings: QueueSettings | None = None,
+    ):
         if threads < 1:
             raise ValueError(f"A worker needs at least one thread, got {threads}")
         self.db = db
         self.step = step
         self.threads = threads
         self.lease = lease
+        self.settings = settings or QueueSettings()
         self._stopping = threading.Event()
         self._executor: ContextThreadPoolExecutor | None = None
         # The executor joins its threads when the interpreter exits, before atexit handlers
@@ -72,17 +79,25 @@ class Worker:
 
     def _loop(self) -> None:
         stage = int(self.step.stage)
+        idle = float(self.settings.idle_seconds)
         try:
             while not self._stopping.is_set():
+                limit = self.settings.user_inflight_limit or None
                 try:
-                    job = self.db.claim_job(self.step.stage, self.lease)
+                    job = self.db.claim_job(
+                        self.step.stage,
+                        self.lease,
+                        user_inflight_limit=limit,
+                    )
                 except Exception as e:
                     logger.warning("Project Add claim of stage %s failed (%s)", stage,
                                    type(e).__name__)  # fmt: skip
                     job = None
                 if job is None:
-                    self._stopping.wait(IDLE_SECONDS * random.uniform(0.8, 1.2))
+                    self._stopping.wait(idle * random.uniform(0.8, 1.2))
+                    idle = min(idle * 2, float(self.settings.idle_max_seconds))
                     continue
+                idle = float(self.settings.idle_seconds)
                 self.run_job(job)
         except BaseException as e:
             # Nobody reads the future: say why this thread stopped claiming.

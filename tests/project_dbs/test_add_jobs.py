@@ -164,7 +164,7 @@ def test_advance_writes_the_job_fields_and_clears_attempt_and_lease(pg_db, space
     pg_db.advance_job(None, job, AddStage.ORGANIZE_ENTRIES)
     assert job_row(pg_db, episode) == (
         4, "pending", 0, None, False, None, [{"kind": "decision"}], {"plan": {"topic": "t1"}},
-        ["t1"], False,
+        ["t1"], False, None,
     )  # fmt: skip
     with pytest.raises(LeaseLostError):  # advanced already
         pg_db.advance_job(None, job, AddStage.DONE)
@@ -297,8 +297,8 @@ def test_close_due_episodes_moves_only_due_ones_to_segmenting(pg_db, space):
     later = add_job(pg_db, space, AddStage.EPISODE_OPEN, conversation="b",
                     close_due="2099-01-01T00:00:00Z")  # fmt: skip
     assert due in pg_db.close_due_episodes()
-    assert job_row(pg_db, due)[0] == 1 and job_row(pg_db, due)[-1] is False
-    assert job_row(pg_db, later)[0] == 0 and job_row(pg_db, later)[-1] is True
+    assert job_row(pg_db, due)[0] == 1 and job_row(pg_db, due)[9] is False
+    assert job_row(pg_db, later)[0] == 0 and job_row(pg_db, later)[9] is True
     assert due not in pg_db.close_due_episodes()
 
 
@@ -319,7 +319,7 @@ def test_a_failed_previous_episode_blocks_its_successors(pg_db, space):
     for _ in range(3):
         pg_db.fail_job(claim(pg_db, AddStage.ORGANIZE_TOPICS), {"reason": "MODEL_UNAVAILABLE"})
     assert job_row(pg_db, first)[:2] == (6, "failed")
-    assert job_row(pg_db, first)[5]["stage"] == 3  # the stage it failed at
+    assert job_row(pg_db, first)[10] == 3  # failed_stage: the stage it failed at
     assert claim(pg_db, AddStage.ORGANIZE_TOPICS) is None  # second waits for good (documented)
     assert job_row(pg_db, second)[0] == 3
 
@@ -331,7 +331,7 @@ def test_a_failed_previous_episode_blocks_only_the_stages_it_never_passed(pg_db,
     for _ in range(3):
         pg_db.fail_job(claim(pg_db, AddStage.ORGANIZE_TOPICS), {"reason": "MODEL_UNAVAILABLE"})
     assert job_row(pg_db, first)[:2] == (6, "failed")
-    assert job_row(pg_db, first)[5]["stage"] == 3
+    assert job_row(pg_db, first)[10] == 3
     # It passed stages 1 and 2 before failing in stage 3, so its successor may run stage 1...
     assert claim(pg_db, AddStage.SEGMENT).episode_id == below
     # ...but not the stages the failed one never reached.
