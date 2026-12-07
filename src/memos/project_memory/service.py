@@ -154,7 +154,7 @@ def _task_range(job: Any, task_id: str) -> list[int] | None:
 
 
 def _open_message_count(cursor: Any, spans: list[tuple[str, str, int, int]]) -> int:
-    """Stored message rows inside these (space, conversation, seq range) spans.
+    """Stored messages inside these (space, conversation, seq range) spans.
 
     message_seq may have holes (a system message takes a seq but no row), so the count comes
     from the messages table; a message accepted into several Spaces counts once."""
