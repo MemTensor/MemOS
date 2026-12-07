@@ -336,8 +336,8 @@ class AddAcceptance:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
         if episode is not None and turns and not ctx.conversation_id:
-            # No conversation id: the request's last message closes the Episode, not every
-            # Turn of the batch (评审版: 处理到最后一条消息才关闭).
+            # A request without a conversation id is one independent conversation: it closes
+            # after the request's last message, not after every Turn.
             closed.append(self._close(cursor, episode["id"], "no_conversation", ctx.now))
         return closed
 
