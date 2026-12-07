@@ -297,7 +297,7 @@ class AddAcceptance:
     ) -> list[str]:
         """Append this request's turns to the Space's open Episode, closing it at every reason
         M02 gives here (`CloseRules`): idle, a batch that does not continue the range, turn
-        count, volume and the end of a request without a conversation id."""
+        count and volume. A request without a conversation id closes after its last Turn."""
         cursor.execute(
             f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
                        e.message_seq_start, e.message_seq_end
