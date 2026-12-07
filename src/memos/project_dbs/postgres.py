@@ -59,7 +59,6 @@ from memos.project_dbs.postgres_rows import (
     MESSAGE_TIME_COLUMNS,
     RECENT_ORDER,
     SCHEMA,
-    SEARCH_TOPIC_TIME_COLUMNS,
     TOPIC_ORDER,
     TOPIC_TIME_COLUMNS,
     attach_entries,
@@ -666,7 +665,7 @@ class PostgresProjectDB(BaseProjectDB):
         """Restrict Topics to the requested spaces and time filters."""
         params: list[Any] = [list(space_ids)]
         where = "t.space_id = ANY(%s)"
-        where += filters_sql(filters, params, SEARCH_TOPIC_TIME_COLUMNS)
+        where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
         return where, params
 
     def _entry_scope(
@@ -675,16 +674,14 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str],
         filters: list[TopicFilter] | None,
     ) -> tuple[str, str, list[Any]]:
-        """Keep both the returned topic and entry inside the requested time window."""
+        """Apply the time window to the entry returned for the match."""
         joins, where, params = "", f"{alias}.space_id = ANY(%s)", [list(space_ids)]
         if filters:
             # A history or conflict hit is returned as its parent decision.
             joins = (
-                f" JOIN {self.schema}.topics t ON t.id = {alias}.topic_id"
                 f" JOIN {self.schema}.project_entries e"
                 f" ON e.id = COALESCE({alias}.parent_decision_id, {alias}.id)"
             )
-            where += filters_sql(filters, params, SEARCH_TOPIC_TIME_COLUMNS)
             where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
         return joins, where, params
 
