@@ -1,6 +1,7 @@
 """Project read adapter for the existing product endpoints."""
 
 import asyncio
+import json
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -206,17 +207,29 @@ async def search_project(
     return {"code": 200, "message": "ok", "data": data}
 
 
-async def get_project(request: Request, memory_id: str) -> dict | None:
+async def get_project(
+    request: Request, memory_id: str, raw_filter: str | None = None
+) -> dict | None:
+    time_filter = None
+    if raw_filter is not None:
+        try:
+            condition = json.loads(raw_filter)
+            if condition != {}:
+                time_filter = parse_time_filter(condition)
+        except ValueError as exc:
+            raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     service = _service(request)
     try:
         data = await asyncio.wait_for(
-            asyncio.to_thread(service.store.get, Scope(None, None), memory_id),
+            asyncio.to_thread(service.store.get, Scope(None, None), memory_id, time_filter),
             budget(0.45),
         )
     except Exception as exc:
         logger.warning("Project lookup failed (%s)", type(exc).__name__)
         raise HTTPException(500, "Project retrieval unavailable") from exc
     if data is None:
+        if raw_filter is not None:
+            raise ProjectReadError(404, "MEMORY_NOT_FOUND", "Memory not found")
         return None
     data = {key: value for key, value in data.items() if key != "kind"}
     return {"code": 200, "message": "Memory retrieved successfully", "data": data}
