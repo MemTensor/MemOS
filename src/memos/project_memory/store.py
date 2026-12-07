@@ -567,7 +567,7 @@ class RetrievalStore:
         scope = self.validate(scope)
         groups = [parse_time_filter(filters)] if filters else None
         (space,) = scope.spaces
-        listed = self.db.list_topics(space, groups, page, size, preview_size=5)
+        listed = self.db.list_topics(space, groups, page, size, preview_size=5, published_only=True)
         self._fill_submitters(e for t in listed.items for e in _entries(t))
         return {
             "total": listed.total,
