@@ -143,15 +143,14 @@ def _entries(topic):
 
 
 def _snapshot(topic, entries=None):
-    """The topic_snapshot of a project_dbs Topic: its header with the conversation times as
-    create_time / update_time, the entries (default: the Topic's own) as Add dicts."""
+    """Project the stored topic timestamps and selected entries into the read snapshot."""
     row = {
         "id": topic.id,
         "topic_name": topic.topic_name,
         "topic_summary": topic.topic_summary,
         "topic_description": topic.topic_description,
-        "create_time": topic.first_chat_time,
-        "update_time": topic.last_chat_time,
+        "create_time": topic.create_time,
+        "update_time": topic.update_time,
         "sources": [source.model_dump(mode="json", exclude_unset=True) for source in topic.sources],
         **{field: [] for field in ENTRY_FIELDS.values()},
     }
@@ -426,6 +425,19 @@ class RetrievalStore:
         for tid in ids:
             topic = topics[tid]
             score, rank, _ = priority(tid)
+            related = tuple(
+                Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
+                for strength, entry_rank, row in entries[tid][:6]
+                if strength >= threshold
+            )
+            if params["filters"] and not any(
+                condition.matches(topic.create_time, topic.update_time)
+                for condition in params["filters"]
+            ):
+                # Keep the matching entries together without exposing the filtered topic.
+                first, *remaining = related
+                hits.append(Hit(first.group, first.data, -rank, entries=tuple(remaining)))
+                continue
             data = {
                 "id": tid,
                 "space_id": topic.space_id,
@@ -438,11 +450,6 @@ class RetrievalStore:
                 "relativity": -score,
                 "sources": [_search_source(source) for source in topic.sources],
             }
-            related = tuple(
-                Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
-                for strength, entry_rank, row in entries[tid][:6]
-                if strength >= threshold
-            )
             current = tid in roots and roots[tid][2]["current"]
             hits.append(Hit("topics", data, -rank, current, entries=related))
         return hits, partial
@@ -532,7 +539,9 @@ class RetrievalStore:
                 limit=20,
             )
 
-    def get(self, scope: Scope, memory_id: str) -> dict | None:
+    def get(
+        self, scope: Scope, memory_id: str, time_filter: TopicFilter | None = None
+    ) -> dict | None:
         # Topic ids carry the topic_ prefix; any other id is an entry (a decision child-row id
         # reads as its decision).
         if memory_id.startswith("topic_"):
@@ -540,16 +549,16 @@ class RetrievalStore:
             if not topics or not _in_scope(scope, topics[0]):
                 return None
             topic = topics[0]
+            if time_filter and not time_filter.matches(topic.create_time, topic.update_time):
+                return None
             self._fill_submitters(_entries(topic))
             snap = _snapshot(topic)
-            header = {
-                **_header(snap),
-                "space_id": topic.space_id,
-                "update_time": topic.update_time.isoformat(),
-            }
+            header = _header(snap)
             return {**topic_detail(header, topic.space_id, _items(snap), True), "kind": "topic"}
         entry = self.db.get_entry(memory_id)
         if entry is None:
+            return None
+        if time_filter and not time_filter.matches(entry.create_time, entry.update_time):
             return None
         topics = self.db.get_topics_detail(None, [entry.topic_id], with_entries=False)
         if not topics or not _in_scope(scope, topics[0]):

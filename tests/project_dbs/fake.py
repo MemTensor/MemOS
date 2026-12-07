@@ -180,44 +180,17 @@ class FakeProjectDB(BaseProjectDB):
 
     @staticmethod
     def _matches(values: dict, filters) -> bool:
-        """values maps create_time / update_time to the compared time."""
-        if not filters:
-            return True
-        ops = {
-            "eq": lambda a, b: a == b,
-            "gt": lambda a, b: a > b,
-            "gte": lambda a, b: a >= b,
-            "lt": lambda a, b: a < b,
-            "lte": lambda a, b: a <= b,
-        }
-
-        def matches(group):
-            for column in ("create_time", "update_time"):
-                time_range = getattr(group, column)
-                if time_range is None:
-                    continue
-                for op, check in ops.items():
-                    value = getattr(time_range, op)
-                    if value is not None and not check(values[column], value):
-                        return False
-            return all(matches(child) for child in group.all_of or []) and (
-                group.any_of is None or any(matches(child) for child in group.any_of)
-            )
-
-        return any(matches(group) for group in filters)
+        return not filters or any(
+            group.matches(values["create_time"], values["update_time"]) for group in filters
+        )
 
     # ---------- reads ----------
     def list_topics(self, space_id, filters=None, page=1, size=10, preview_size=5):
         with self._lock:
-            # Topic filters and order use the conversation times.
             ids = [
                 k
                 for k, v in self._topics.items()
-                if v["space_id"] == space_id
-                and self._matches(
-                    {"create_time": v["first_chat_time"], "update_time": v["last_chat_time"]},
-                    filters,
-                )
+                if v["space_id"] == space_id and self._matches(v, filters)
             ]
             ids.sort()
             ids.sort(key=lambda k: self._topics[k]["last_chat_time"], reverse=True)

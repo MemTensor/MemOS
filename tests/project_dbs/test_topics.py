@@ -584,26 +584,31 @@ def test_list_topics_previews_latest_chat_time_entries_per_type(db, space):
     assert empty.decisions == [] and empty.timeline == []
 
 
-def test_list_topics_filters_compare_conversation_times(db, space):
-    a = create(db, space, name="a", updated=600)  # modification times play no part
+def test_list_topics_filters_compare_stored_timestamps(db, space):
+    a = create(db, space, name="a", updated=600)
     b = create(db, space, name="b", updated=10)
-    ta, tb, start = at(600), at(10), at(0)  # last_chat_time of a, b; first_chat_time of both
+    row_a, row_b = db.get_topics_detail(None, [a, b], with_entries=False)
 
     def ids(filters):
         return {t.id for t in db.list_topics(space.id, filters=filters).items}
 
     assert ids(None) == ids([]) == {a, b}
-    assert ids([TopicFilter(update_time=TimeRange(gt=tb))]) == {a}
-    both = TopicFilter(create_time=TimeRange(lte=start), update_time=TimeRange(lte=tb))
+    assert ids([TopicFilter(update_time=TimeRange(lt=row_b.update_time))]) == {a}
+    both = TopicFilter(
+        create_time=TimeRange(gte=row_b.create_time), update_time=TimeRange(lte=row_b.update_time)
+    )
     assert ids([both]) == {b}
     assert ids(
-        [TopicFilter(update_time=TimeRange(lt=tb)), TopicFilter(update_time=TimeRange(gte=ta))]
-    ) == {a}
-    assert ids([TopicFilter(update_time=TimeRange(eq=ta))]) == {a}
-    assert ids([TopicFilter(create_time=TimeRange(gt=start))]) == set()
+        [
+            TopicFilter(update_time=TimeRange(eq=row_a.update_time)),
+            TopicFilter(update_time=TimeRange(eq=row_b.update_time)),
+        ]
+    ) == {a, b}
+    assert ids([TopicFilter(create_time=TimeRange(eq=row_a.create_time))]) == {a}
+    assert ids([TopicFilter(update_time=TimeRange(eq=row_a.last_chat_time))]) == set()
     assert ids([TopicFilter()]) == {a, b}
-    assert ids([TopicFilter(update_time=TimeRange(gt=ta))]) == set()
-    assert db.list_topics(space.id, filters=[TopicFilter(update_time=TimeRange(gt=tb))]).total == 1
+    assert ids([TopicFilter(update_time=TimeRange(gt=row_b.update_time))]) == set()
+    assert db.list_topics(space.id, filters=[both]).total == 1
 
 
 # ---------- list_entries ----------
