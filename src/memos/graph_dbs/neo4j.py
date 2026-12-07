@@ -563,7 +563,9 @@ class Neo4jGraphDB(BaseGraphDB):
 
             return self._parse_node(node_dict)
 
-    def get_nodes(self, ids: list[str], **kwargs) -> list[dict[str, Any]]:
+    def get_nodes(
+        self, ids: list[str], include_embedding: bool = True, **kwargs
+    ) -> list[dict[str, Any]]:
         """
         Retrieve the metadata and memory of a list of nodes.
         Args:
@@ -593,7 +595,14 @@ class Neo4jGraphDB(BaseGraphDB):
 
         with self.driver.session(database=self.db_name) as session:
             results = session.run(query, params)
-            return [self._parse_node(dict(record["n"])) for record in results]
+            nodes = []
+            for record in results:
+                node_dict = dict(record["n"])
+                if include_embedding is False:
+                    for key in ("embedding", "embedding_1024", "embedding_3072", "embedding_768"):
+                        node_dict.pop(key, None)
+                nodes.append(self._parse_node(node_dict))
+            return nodes
 
     def get_edges(
         self, id: str, type: str = "ANY", direction: str = "ANY", user_name: str | None = None
