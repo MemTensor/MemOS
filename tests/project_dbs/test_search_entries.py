@@ -54,7 +54,7 @@ def world(pg_db):
                 ],
             ),
         )
-        if updated != NOW:  # Search compares the topic row timestamps.
+        if updated != NOW:
             with pg_db._tx() as cur:
                 cur.execute(
                     "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
@@ -137,16 +137,19 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
         per_topic=2,
     )
     got = [(h.entry.topic_id, h.entry.content, round(h.score, 3)) for h in hits]
-    assert got == [
+    assert set(got[:2]) == {
         (world["a"], "use plan B", 1.0),  # its history row matched exactly
+        (world["old"], "rollback old", 1.0),  # the entry is recent even though its topic is old
+    }
+    assert got[2:] == [
         (world["b"], "keep the cache", 0.994),  # its conflict row matched
         (world["a"], "ship weekly", 0.8),
         (world["b"], "rollback drill done", 0.707),
     ]
-    first = hits[0].entry
-    assert first.status == EntryStatus.ACTIVE and first.space_id == world["space"].id
-    assert [h.content for h in first.history] == ["use rollback plan A"]
-    assert [c.content for c in hits[1].entry.conflicts] == ["drop the cache before rollback"]
+    plan = next(hit.entry for hit in hits if hit.entry.content == "use plan B")
+    assert plan.status == EntryStatus.ACTIVE and plan.space_id == world["space"].id
+    assert [h.content for h in plan.history] == ["use rollback plan A"]
+    assert [c.content for c in hits[2].entry.conflicts] == ["drop the cache before rollback"]
 
 
 def test_embedding_scope_filters(pg_db, world):

@@ -95,6 +95,7 @@ class BaseProjectDB(ABC):
         """get/memory by space_id: a page of topics, latest conversation first.
 
         Args:
+            filters: Compared with the topic create_time / update_time.
             size: Page size; None returns every topic.
             preview_size: ACTIVE entries shown per type on each topic, latest first.
             published_only: Only topics whose entries are committed (S3 plans hidden).

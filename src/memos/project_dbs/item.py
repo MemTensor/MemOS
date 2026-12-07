@@ -223,9 +223,18 @@ class TimeRange(StrictModel):  # all bounds must be timezone-aware
     lt: AwareDatetime | None = None
     lte: AwareDatetime | None = None
 
+    def contains(self, stamp: datetime) -> bool:
+        return (
+            (self.eq is None or stamp == self.eq)
+            and (self.gt is None or stamp > self.gt)
+            and (self.gte is None or stamp >= self.gte)
+            and (self.lt is None or stamp < self.lt)
+            and (self.lte is None or stamp <= self.lte)
+        )
+
 
 class TopicFilter(StrictModel):
-    """Time predicates for topics (first/last chat) or entries (creation/modification).
+    """Time predicates over the creation and modification times of one record.
 
     Direct bounds and all_of children are ANDed. At least one any_of child must match
     when supplied. The outer storage list remains an OR of filters.
@@ -235,6 +244,16 @@ class TopicFilter(StrictModel):
     any_of: list["TopicFilter"] | None = None
     create_time: TimeRange | None = None
     update_time: TimeRange | None = None
+
+    def matches(self, created: datetime, updated: datetime) -> bool:
+        return (
+            (self.create_time is None or self.create_time.contains(created))
+            and (self.update_time is None or self.update_time.contains(updated))
+            and all(child.matches(created, updated) for child in self.all_of or [])
+            and (
+                self.any_of is None or any(child.matches(created, updated) for child in self.any_of)
+            )
+        )
 
 
 # ---------- organizer output ----------
