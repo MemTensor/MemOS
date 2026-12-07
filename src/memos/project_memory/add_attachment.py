@@ -188,6 +188,7 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str], carrier_id: str |
                 cur,
                 [tid],
                 {"created_by_episode_id": eids[0], "deliverable": basis.get("deliverable")},
+                committed=False,
             )
         # Only the carrier takes its Topic here; Episodes a Formation moved stay staged until
         # the carrier's S4 commits the entries (then their receipts are written too).

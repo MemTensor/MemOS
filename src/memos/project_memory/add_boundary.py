@@ -90,12 +90,8 @@ class CloseRules:
         """Why the Episode must close before this Turn is appended."""
         return None if contiguous else "interleaved"
 
-    def after_turn(
-        self, *, turns: int, characters: int, has_conversation: bool = True
-    ) -> str | None:
+    def after_turn(self, *, turns: int, characters: int) -> str | None:
         """Why the Episode must close once this Turn is part of it."""
-        if not has_conversation:
-            return "no_conversation"
         if turns >= self.max_turns:
             return "turn_count"
         if characters >= self.max_characters:

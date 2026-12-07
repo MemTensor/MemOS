@@ -606,15 +606,26 @@ def topic_update(
     )
 
 
-def mark_topics(cursor: Any, topic_ids: list[str], marks: dict[str, Any]) -> None:
-    """Merge Add's own fields into topics.extra; committed_at is the database clock."""
+def mark_topics(
+    cursor: Any, topic_ids: list[str], marks: dict[str, Any], *, committed: bool = True
+) -> None:
+    """Merge Add's own fields into topics.extra; `committed` stamps the publication time.
+
+    S3's attach_plan marks a new Topic with its planning fields only: its summary and entries
+    are published by S4, which is when `committed_at` (List's visibility mark) is written."""
     if not topic_ids:
         return
     from psycopg2.extras import Json
 
     cursor.execute(
         """UPDATE topics SET extra = extra || %s::jsonb
-                                   || jsonb_build_object('committed_at', clock_timestamp())
+                                   || CASE WHEN %s THEN
+                                          jsonb_build_object('committed_at', clock_timestamp())
+                                      ELSE '{}'::jsonb END
            WHERE id = ANY(%s::text[])""",
-        (Json({key: value for key, value in marks.items() if value is not None}), topic_ids),
+        (
+            Json({key: value for key, value in marks.items() if value is not None}),
+            committed,
+            topic_ids,
+        ),
     )

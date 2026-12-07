@@ -185,6 +185,29 @@ def test_clear_rename_delete_follow_the_add_space(setup):
         retrieval.validate(Scope(tenant, (space,)))
 
 
+def test_list_hides_a_topic_until_its_entries_are_committed(setup):
+    store, _, retrieval, tenant, space, _ = setup
+    basis = {
+        "id": "topic-plan",
+        "space_id": space,
+        "version": None,
+        "topic_name": "缓存检查",
+        "topic_summary": "",
+        "topic_description": "",
+    }
+    topic_id = _commit(store, space, "plan", "缓存命中率检查", basis)
+    listed = retrieval.list_topics(Scope(tenant, (space,)), 1, 10, {})
+    assert [topic["id"] for topic in listed["topic_detail_list"]] == [topic_id]
+    # S3 creates the Topic row when it attaches the plan; only S4's commit (mark_topics)
+    # stamps committed_at, and List shows published memory only.
+    with store.transaction() as cursor:
+        cursor.execute(
+            "UPDATE topics SET extra = extra - 'committed_at' WHERE id = %s", (topic_id,)
+        )
+    listed = retrieval.list_topics(Scope(tenant, (space,)), 1, 10, {})
+    assert listed["topic_detail_list"] == [] and listed["total"] == 0
+
+
 def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup):
     from memos.project_memory.topic_projection import topic_snapshot
 
