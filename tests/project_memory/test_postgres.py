@@ -1,5 +1,6 @@
 """HTTP retrieval against isolated schemas on PostgreSQL with pgvector and btree_gist."""
 
+import json
 import os
 import time
 
@@ -172,8 +173,10 @@ def test_source_operations_are_internal(client):
         assert client.post(path).status_code == 404
 
 
-def test_space_date_filter_accepts_the_docker_timezone(client, monkeypatch):
+def test_space_date_filter_accepts_the_docker_timezone(client, service, monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_NAIVE_TZ", "+08:00")
+    with sql(service.store) as cur:
+        cur.execute("UPDATE topics SET update_time='2020-01-01T17:00:00Z'")
     response = client.post(
         "/product/get_memory",
         json={
@@ -200,7 +203,7 @@ def test_get_memory_by_id_rejects_undocumented_query_parameters(client, params):
     assert response.status_code == 400
     assert response.json() == {
         "code": 400,
-        "message": "Memory detail accepts only its path ID",
+        "message": "Memory detail accepts only its path ID and an optional project filter",
         "data": None,
         "reason": "INVALID_PARAM",
     }
@@ -426,7 +429,8 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     schema = client.get("/openapi.json").json()
     paths = schema["paths"]
     assert [p["name"] for p in paths["/product/get_memory/{memory_id}"]["get"]["parameters"]] == [
-        "memory_id"
+        "memory_id",
+        "filter",
     ]
     models = schema["components"]["schemas"]
     assert "space_id" not in models["GetMemoryRequest"]["properties"]
@@ -448,12 +452,11 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert topic["id"] == "topic_db" and topic["sources"] == [
         {"user_ids": ["author"], "conversation_id": "builder", "agent_id": None}
     ]
-    assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
-        "2020-01-01T01:00:00+00:00"
-    )
     with sql(service.store) as cur:
-        cur.execute("SELECT update_time FROM topics WHERE id='topic_db'")
-        assert datetime.fromisoformat(topic["update_time"]) == cur.fetchone()[0]
+        cur.execute("SELECT create_time, update_time FROM topics WHERE id='topic_db'")
+        created, updated = cur.fetchone()
+    assert datetime.fromisoformat(topic["create_time"]) == created
+    assert datetime.fromisoformat(topic["update_time"]) == updated
     assert not {"domain", "rank_time", "relativity"} & topic.keys()
     assert "user_labels" not in topic["decisions"][0]
     (experience,) = topic["experiences"]
@@ -473,7 +476,7 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert not {"user_labels", "domain", "item_type"} & item.keys()
     filtered = client.post(
         "/product/get_memory",
-        json={"space_id": "A", "filter": {"updated_at": {"lt": "2020-01-03T00:00:00Z"}}},
+        json={"space_id": "A", "filter": {"updated_at": updated.isoformat()}},
     ).json()["data"]
     assert filtered["total"] == 1
     with sql(service.store) as cur:
@@ -601,7 +604,12 @@ def test_tenant_clear_and_partial_scope(client, service):
     assert get(client, "topic_db").json()["data"] == {}
 
 
-def test_read_and_list_contract(client):
+def test_read_and_list_contract(client, service):
+    with sql(service.store) as cur:
+        cur.execute(
+            "UPDATE topics SET create_time='2020-01-01T05:00:00Z', "
+            "update_time='2020-01-02T05:00:00Z'"
+        )
     project = search(client).json()["data"]["project_mem"]
     (topic,) = project["topics"]
     (decision,) = project["decisions"]
@@ -939,6 +947,71 @@ def test_project_search_rejects_unsupported_filter(client):
     assert response.json()["reason"] == "INVALID_FILTER"
 
 
+@pytest.mark.parametrize("semantic", [False, True])
+def test_project_search_does_not_filter_entries_by_parent_topic(client, service, semantic):
+    if not semantic:
+        service.embed = None
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET create_time='2020-01-01Z', update_time='2020-02-01Z';
+            UPDATE project_entries SET create_time='2021-01-01Z', update_time='2021-02-01Z',
+                content='release ' || content, embedding='[1,0,0]' WHERE parent_decision_id IS NULL;
+            UPDATE project_entries SET create_time='2019-01-01Z' WHERE id='old';
+        """)
+    response = search(
+        client,
+        query="lemniscate" if semantic else "release",
+        filter={
+            "and": [
+                {"created_at": {"gte": "2021-01-01T00:00:00Z"}},
+                {"updated_at": "2021-02-01T00:00:00Z"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["data"]["project_mem"]
+    assert result["topics"] == []
+    assert [row["id"] for row in result["decisions"]] == ["decision-1"]
+    assert result["decisions"][0]["history"][0]["create_time"].startswith("2019-")
+    assert [row["id"] for row in result["experiences"]] == ["exp-1"]
+    assert [row["id"] for row in result["timelines"]] == ["event-1"]
+
+
+def test_project_detail_and_topic_list_filter_only_the_returned_object(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET create_time='2021-01-01Z', update_time='2021-02-01Z';
+            UPDATE project_entries SET create_time='2019-01-01Z', update_time='2019-02-01Z';
+        """)
+    topic_time = {
+        "and": [{"created_at": "2021-01-01T00:00:00Z"}, {"updated_at": "2021-02-01T00:00:00Z"}]
+    }
+    entry_time = {"created_at": "2019-01-01T00:00:00Z"}
+
+    def detail(memory_id, condition):
+        return client.get(
+            f"/product/get_memory/{memory_id}", params={"filter": json.dumps(condition)}
+        )
+
+    topic = detail("topic_db", topic_time)
+    assert topic.status_code == 200, topic.text
+    assert topic.json()["data"] == get(client, "topic_db").json()["data"]
+    assert topic.json()["data"]["decisions"][0]["id"] == "decision-1"
+    assert detail("topic_db", entry_time).status_code == 404
+    assert detail("decision-1", topic_time).status_code == 404
+    decision = detail("decision-1", entry_time)
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["data"] == get(client, "decision-1").json()["data"]
+    assert detail("topic_db", {"other": "unexpected"}).json()["reason"] == "INVALID_FILTER"
+
+    page = client.post("/product/get_memory", json={"space_id": "A", "filter": topic_time})
+    assert page.status_code == 200, page.text
+    (preview,) = page.json()["data"]["topic_detail_list"]
+    assert preview["decisions"][0]["id"] == "decision-1"
+    for field in ("create_time", "update_time"):
+        assert preview[field] == topic.json()["data"][field]
+
+
 def test_topic_and_decision_detail_return_stored_update_time(client, service):
     with sql(service.store) as cur:
         cur.execute("""
@@ -954,9 +1027,10 @@ def test_topic_and_decision_detail_return_stored_update_time(client, service):
     preview = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
         "topic_detail_list"
     ][0]
-    assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
-        "2021-05-03T01:02:03.123456Z"
-    )
+    for view in (topic, preview):
+        assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
+            "2021-05-03T01:02:03.123456Z"
+        )
     for view in (decision, topic["decisions"][0], preview["decisions"][0], decision_page[0]):
         assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
             "2021-05-04T01:02:03.654321Z"
