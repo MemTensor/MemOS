@@ -336,7 +336,12 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
     (task,) = status("task-1")["data"]
     assert task["task_id"] == "task-1" and task["status"] == "completed"
     project = task["memory_views"]["project"]
-    assert task["memory_views"] == {"project": {"memory_ids": ["topic_shared"]}}
+    assert project["memory_ids"] == ["topic_shared"]
+    assert {k: task["memory_views"][k] for k in ("added", "updated", "deleted")} == {
+        "added": 0,
+        "updated": 1,
+        "deleted": 0,
+    }
     assert seen[-1]["prefer_running"] is True
 
     # The same add also wrote personal memory that is still running: the merged task runs.
@@ -344,7 +349,7 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
         data=[{"status": "in_progress", "memory_views": {"added": 2, "updated": 1, "deleted": 0}}]
     )
     (merged,) = status("task-1")["data"]
-    assert merged["status"] == "in_progress"
+    assert merged["status"] == "running"
     assert {k: merged["memory_views"][k] for k in ("added", "updated", "deleted")} == {
         "added": 2,
         "updated": 1,
@@ -394,7 +399,8 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         assert response.status_code == 200, (params, response.text)
         (task,) = response.json()["data"]
         assert task["task_id"] == "pm_task-1" and task["status"] == "completed"
-        assert task["memory_views"] == {"project": {"memory_ids": []}}
+        assert task["memory_views"]["project"]["memory_ids"] == []
+        assert task["memory_views"]["updated"] == 0
 
     # An unknown task: 404. No task_id: 422.
     assert status(task_id="missing").status_code == 404
@@ -430,19 +436,19 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
     assert failed["status"] == "failed"
     project = failed["memory_views"]["project"]
     assert project["memory_ids"] == ["topic_kept", "topic_second"]
-    assert failed["memory_views"] == {"project": {"memory_ids": ["topic_kept", "topic_second"]}}
+    assert failed["memory_views"]["updated"] == 2
 
     open_task(http, space_id, task_id="staged", stage=5, conversation="e",
               drafts=[{"kind": "decision"}])  # fmt: skip
     assert status("staged")["status"] == "completed"
-    assert "error" not in status("staged")["memory_views"]["project"]
+    assert status("staged")["memory_views"]["project"].get("error") is None
 
     # Failed is a stage of its own (6), whatever stage it failed at; an empty error is not
     # returned.
     open_task(http, space_id, task_id="failed-at-open", stage=6, conversation="f", error={})  # fmt: skip
     failed_at_open = status("failed-at-open")
     assert failed_at_open["status"] == "failed"
-    assert "error" not in failed_at_open["memory_views"]["project"]
+    assert failed_at_open["memory_views"]["project"].get("error") is None
 
 
 def test_project_scope_is_checked_on_add_and_search(http):

@@ -89,12 +89,15 @@ class BaseProjectDB(ABC):
         page: int = 1,
         size: int | None = 10,
         preview_size: int = 5,
+        *,
+        published_only: bool = False,
     ) -> Page[Topic]:
         """get/memory by space_id: a page of topics, latest conversation first.
 
         Args:
             size: Page size; None returns every topic.
             preview_size: ACTIVE entries shown per type on each topic, latest first.
+            published_only: Only topics whose entries are committed (S3 plans hidden).
 
         Returns:
             A page of topics.

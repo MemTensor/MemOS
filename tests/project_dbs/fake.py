@@ -207,7 +207,10 @@ class FakeProjectDB(BaseProjectDB):
         return any(matches(group) for group in filters)
 
     # ---------- reads ----------
-    def list_topics(self, space_id, filters=None, page=1, size=10, preview_size=5):
+    def list_topics(
+        self, space_id, filters=None, page=1, size=10, preview_size=5, *, published_only=False
+    ):
+        # The fake holds no S3 plan rows: every Topic it has is published.
         with self._lock:
             # Topic filters and order use the conversation times.
             ids = [

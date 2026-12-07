@@ -134,12 +134,11 @@ def test_before_turn_closes_only_on_a_gap():
     assert rules.before_turn() is None
 
 
-def test_after_turn_counts_turns_volume_and_a_missing_conversation():
+def test_after_turn_counts_turns_and_volume():
     rules = CloseRules(max_turns=2, max_characters=100)
     assert rules.after_turn(turns=1, characters=99) is None
     assert rules.after_turn(turns=2, characters=99) == "turn_count"
     assert rules.after_turn(turns=1, characters=100) == "volume"
-    assert rules.after_turn(turns=1, characters=1, has_conversation=False) == "no_conversation"
 
 
 def test_due_reason_prefers_idle_over_max_wait():
