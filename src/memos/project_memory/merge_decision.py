@@ -48,8 +48,6 @@ def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
         if item.get("category") in decision.CATEGORIES
         else "共同约定",
         change_reason=item.get("reason_quote"),
-        # An explicit settlement ("就定这一项"): lets another member's statement take effect.
-        final=bool(item.get("final")),
         user_id=item["authors"][0],
         name=item.get("author_name") or item["authors"][0],
         time=_iso_utc(item.get("chat_time")),
@@ -137,16 +135,15 @@ def _prepare_decision(
         if prior
         else {}
     )
-    plan = decision.decide(draft, model, candidates)
+    plan = decision.decide(draft, model, candidates, judge=getattr(hub, "judge", None))
     chosen = candidates.get(plan.decision_id or "")
     if (
         chosen is not None
-        and plan.model_action == decision.OP_REWRITE
+        and plan.action == decision.OP_REWRITE
         and not _same_object(hub, draft, chosen)
     ):
         plan = decision.Plan(
             action=decision.OP_ADD,
-            model_action=plan.model_action,
             reason=plan.reason,
             guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
         )
@@ -175,12 +172,13 @@ def _prepare_decision(
         return  # the speaker already backs that conclusion; nothing changes
     statement = draft_source(draft, episode)
     cited = list(item.get("citations") or [])
-    if plan.action in (decision.OP_JOIN, decision.OP_RESOLVE) and plan.same_as in (None, "current"):
+    if plan.action == decision.OP_JOIN and plan.same_as in (None, "current"):
         # An additional statement backs the current conclusion.
         sources = _with_source(stored.get("sources") or [], statement)
         citations = list(dict.fromkeys([*(stored.get("citations") or []), *cited]))
-    elif plan.action in (decision.OP_CONFLICT, decision.OP_JOIN):
-        # The statement concerns a conflict; retain the current conclusion's provenance.
+    elif plan.action in (decision.OP_CONFLICT, decision.OP_JOIN, decision.OP_ARCHIVE):
+        # The statement concerns a conflict or predates the conclusion: the current
+        # conclusion keeps its provenance.
         sources = list(stored.get("sources") or [])
         citations = list(stored.get("citations") or [])
     else:

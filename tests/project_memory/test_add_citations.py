@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode, extraction_prompt
@@ -114,9 +115,13 @@ class MergeWriter:
     def write(self, scope, *args):
         if scope == "dec.update":
             (row,) = args[1]["decisions"]
-            return {"results": [{"n": 1, "decision_id": row["id"],
-                                 "action": self.decision_action}]}  # fmt: skip
+            return {"results": [{"n": 1, "decision_id": row["id"]}]}
         return self.experience
+
+    def judge(self, _scope, _state, questions):
+        # The code decides the action: "revise" means the speaker asked for a change.
+        value = "yes" if self.decision_action == "revise" else "no"
+        return {key: SimpleNamespace(value=value) for key in questions}
 
 
 def _plan(drafts, topic=None):

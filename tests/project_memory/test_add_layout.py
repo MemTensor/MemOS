@@ -18,7 +18,7 @@ from memos.project_memory.add_layout import (
     topic_create,
     topic_update,
 )
-from memos.project_memory.decision import OP_REAFFIRM, Plan, apply
+from memos.project_memory.decision import OP_JOIN, Plan, apply
 from memos.project_memory.types import Decision, DecisionDraft
 from tests.project_memory.helpers import add_store_on
 
@@ -200,7 +200,7 @@ def test_legacy_conflict_ids_survive_the_decision_rules(store):
         name="Carol",
         time="2026-11-19T07:00:00+00:00",
     )
-    joined, _ = apply(decision, Plan(action=OP_REAFFIRM), draft, "c")
+    joined, _ = apply(decision, Plan(action=OP_JOIN), draft, "c")
     assert joined is not None
     proposed = deepcopy(base)
     proposed["decisions"] = [{"id": joined.id, **joined.to_project()}]

@@ -338,8 +338,6 @@ class DecisionDraft:
     category: str = ""
     change_reason: str | None = None
     sure: bool = True
-    final: bool = False
-    approved_by: list[str] = field(default_factory=list)
     listed: list[str] = field(default_factory=list)
     # 代码补
     user_id: str = ""
@@ -480,7 +478,7 @@ class Decision:
                     raise InvariantError(f"不变式 1：成员 {u} 同时属于两项结论")
                 seen.add(u)
         if not self.user_ids:
-            raise InvariantError("不变式 3：当前结论的负责人不能为空")
+            raise InvariantError("不变式 3：当前结论至少有一位支持者")
 
     def to_project(self) -> dict[str, Any]:
         return {
