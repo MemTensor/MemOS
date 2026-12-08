@@ -72,7 +72,9 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
-    assert task_status(add_store, project_db, "task-a")["status"] == "completed"
+    active = task_status(add_store, project_db, "task-a")
+    assert active["status"] == "running"
+    assert active["memory_views"]["project"]["open_episode_messages"] == 0
     assert {add_store.load_episode(eid)["close_reason"] for eid in due} == {"idle"}
     clock[0] += timedelta(minutes=15)
 

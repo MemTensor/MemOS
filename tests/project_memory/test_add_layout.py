@@ -131,7 +131,7 @@ def test_entries_round_trip_with_storage_ids_and_chat_time_order(store):
     assert created.topic_id.startswith("topic_") and len(created.topic_id) == 38
     (topic,) = store.read_topics("space")
     assert topic["id"] == created.topic_id
-    assert topic["first_chat_time"].isoformat() == TOPIC["first_chat_time"]
+    assert topic["first_chat_time"] == datetime.fromisoformat(TOPIC["first_chat_time"])
     assert topic["sources"] == [
         {"conversation_id": "c", "user_ids": ["alice"], "agent_id": "codex"}
     ]
@@ -183,7 +183,7 @@ def test_update_writes_only_changed_entries_and_deletes_removed_ones(store):
     (topic,) = store.read_topics("space")
     assert topic["version"] == 2
     assert [row["content"] for row in topic["timeline"]] == ["First, revised", "Third"]
-    assert topic["last_chat_time"].isoformat() == "2026-11-19T06:00:00+00:00"
+    assert topic["last_chat_time"] == datetime.fromisoformat(proposed["last_chat_time"])
 
 
 def test_legacy_conflict_ids_survive_the_decision_rules(store):

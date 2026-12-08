@@ -336,7 +336,10 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
     (task,) = status("task-1")["data"]
     assert task["task_id"] == "task-1" and task["status"] == "completed"
     project = task["memory_views"]["project"]
-    assert task["memory_views"] == {"project": {"memory_ids": ["topic_shared"]}}
+    assert project["memory_ids"] == ["topic_shared"]
+    assert project["open_episode_messages"] == 0
+    assert project["metrics"]["completed_at"] is not None
+    assert project["error"] is None
     assert seen[-1]["prefer_running"] is True
 
     # The same add also wrote personal memory that is still running: the merged task runs.
@@ -344,7 +347,7 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
         data=[{"status": "in_progress", "memory_views": {"added": 2, "updated": 1, "deleted": 0}}]
     )
     (merged,) = status("task-1")["data"]
-    assert merged["status"] == "in_progress"
+    assert merged["status"] == "running"
     assert {k: merged["memory_views"][k] for k in ("added", "updated", "deleted")} == {
         "added": 2,
         "updated": 1,
@@ -373,8 +376,10 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
 
 
 def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypatch):
-    """No user_id: the project-memory task, found by task_id alone (no owner check, no
-    metrics, nothing personal). An unknown task is a 404; no task_id is a 422."""
+    """Without user_id, look up the project task and its metrics by task_id alone.
+
+    An unknown task is a 404. Omitting both IDs is a 422.
+    """
     import memos.api.routers.server_router as server_router
 
     def no_core(**_kw):
@@ -394,7 +399,12 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         assert response.status_code == 200, (params, response.text)
         (task,) = response.json()["data"]
         assert task["task_id"] == "pm_task-1" and task["status"] == "completed"
-        assert task["memory_views"] == {"project": {"memory_ids": []}}
+        assert set(task["memory_views"]) == {"project"}
+        project = task["memory_views"]["project"]
+        assert project["memory_ids"] == []
+        assert project["open_episode_messages"] == 1
+        assert project["metrics"]["completed_at"] is None
+        assert project["error"] is None
 
     # An unknown task: 404. No task_id: 422.
     assert status(task_id="missing").status_code == 404
@@ -413,7 +423,9 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
     space_id = create(http)["space_id"]
     open_task(http, space_id, task_id="running", stage=2, conversation="a")
     open_task(http, space_id, task_id="running", stage=6, conversation="b")
-    assert status("running")["status"] == "running"  # running wins over failed
+    running = status("running")
+    assert running["status"] == "running"  # running wins over failed
+    assert running["memory_views"]["project"]["metrics"]["accepted_at"] is None
 
     open_task(
         http,
@@ -430,19 +442,48 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
     assert failed["status"] == "failed"
     project = failed["memory_views"]["project"]
     assert project["memory_ids"] == ["topic_kept", "topic_second"]
-    assert failed["memory_views"] == {"project": {"memory_ids": ["topic_kept", "topic_second"]}}
+    assert project["error"] == {"code": "EXTRACT_FAILED", "message": "model unavailable"}
 
     open_task(http, space_id, task_id="staged", stage=5, conversation="e",
               drafts=[{"kind": "decision"}])  # fmt: skip
-    assert status("staged")["status"] == "completed"
-    assert "error" not in status("staged")["memory_views"]["project"]
+    staged = status("staged")
+    assert staged["status"] == "completed"
+    assert staged["memory_views"]["project"]["error"] is None
 
-    # Failed is a stage of its own (6), whatever stage it failed at; an empty error is not
-    # returned.
+    # Failed is a stage of its own (6). Empty error details are returned as null.
     open_task(http, space_id, task_id="failed-at-open", stage=6, conversation="f", error={})  # fmt: skip
     failed_at_open = status("failed-at-open")
     assert failed_at_open["status"] == "failed"
-    assert "error" not in failed_at_open["memory_views"]["project"]
+    assert failed_at_open["memory_views"]["project"]["error"] is None
+
+
+def test_scheduler_status_keeps_known_acceptance_time_across_spaces(http):
+    first_space = create(http, "first")["space_id"]
+    second_space = create(http, "second")["space_id"]
+    response = add(http, [first_space, second_space])
+    assert response.status_code == 200, response.text
+    (task,) = response.json()["data"]
+    task_id = task["task_id"]
+
+    def status():
+        response = http.client.get("/product/scheduler/status", params={"task_id": task_id})
+        assert response.status_code == 200, response.text
+        (task,) = response.json()["data"]
+        return task["memory_views"]["project"]["metrics"]
+
+    accepted_at = status()["accepted_at"]
+    assert accepted_at is not None
+    with http.store.transaction() as cursor:
+        cursor.execute(
+            """UPDATE add_jobs SET organize_result = organize_result #- %s
+               WHERE space_id = %s AND task_ids @> ARRAY[%s]::text[]""",
+            (["task_owners", task_id, "accepted_at"], first_space, task_id),
+        )
+        assert cursor.rowcount == 1
+
+    metrics = status()
+    assert len(metrics["episodes"]) == 2
+    assert metrics["accepted_at"] == accepted_at
 
 
 def test_project_scope_is_checked_on_add_and_search(http):

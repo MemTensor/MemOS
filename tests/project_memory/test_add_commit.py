@@ -148,7 +148,7 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
     # The receipt only: the stage is the queue's advance_job.
     assert committed["outcome"] == "committed" and committed["stage"] == 5
     assert topic["version"] == 1
-    assert topic["first_chat_time"].isoformat() == "2026-11-19T03:00:00+00:00"
+    assert topic["first_chat_time"] == datetime(2026, 11, 19, 3, tzinfo=timezone.utc)
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT entry_type, content, version FROM project_entries")
         assert cursor.fetchone() == {
