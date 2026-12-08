@@ -131,14 +131,17 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict) -> dict:
 def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str]]:
     """Validate every assignment and allocate any new Topic ids in the same transaction."""
     space = plan["space_id"]
-    ids, creates, seen = {}, [], set()
+    ids, creates, bound = {}, [], set()
     for assignment in plan["assignments"]:
         topic = assignment["topic"]
         batch = assignment["episodes"]
         eids = [ep["id"] for ep in batch]
-        if any(eid in seen or eid not in episodes for eid in eids) or len(set(eids)) != len(eids):
+        if any(eid not in episodes for eid in eids) or len(set(eids)) != len(eids):
             raise EpisodeFenceError("Episode is outside the assignment or is assigned twice")
-        seen.update(eids)
+        # One Episode may hang under several Topics, but not twice under the same one.
+        if any((topic["id"], eid) in bound for eid in eids):
+            raise EpisodeFenceError("Episode is assigned to the same Topic twice")
+        bound.update((topic["id"], eid) for eid in eids)
         _check_scope({"topic": topic, "episode_ids": eids}, space)
         for ep in batch:
             if ep["drafts"] != episodes[ep["id"]]["drafts"] or episodes[ep["id"]]["topic_ids"]:
