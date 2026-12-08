@@ -58,6 +58,34 @@ def draft_source(draft: DecisionDraft, episode: dict) -> dict:
     }
 
 
+def citation_keys(citations: Any, *topics: dict) -> list[str]:
+    """The anchor keys behind cited observations, stored as an entry's `extra.anchor_keys`.
+
+    Citations are observation ids, which only resolve inside the Episode that observed them;
+    the keys are what an entry of another Episode can intersect during cross-Topic recall.
+    `topics` are the snapshots whose anchors may hold those observations (the entry's own
+    Topic and, for a recalled entry, the Topic it lives in)."""
+    wanted = {str(item) for item in citations or [] if item}
+    if not wanted:
+        return []
+    keys: set[str] = set()
+    for topic in topics:
+        for anchor in topic.get("anchors") or []:
+            if not isinstance(anchor, dict):
+                continue
+            ids = {
+                str(item)
+                for item in (anchor.get("observation_id"), *(anchor.get("observation_ids") or []))
+                if item
+            }
+            if not ids & wanted:
+                continue
+            key = anchor.get("key") or next(iter(anchor_keys([anchor])), None)
+            if key:
+                keys.add(str(key))
+    return sorted(keys)
+
+
 def _with_source(sources: list[dict], source: dict) -> list[dict]:
     """`sources` plus `source` unless the same statement (message and quote) is already there."""
     same = any(

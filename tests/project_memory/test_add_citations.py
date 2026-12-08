@@ -186,6 +186,27 @@ def test_experiences_keep_and_union_their_citations():
     assert confirmed["citations"] == ["o-old", "o-new"]
 
 
+def test_entries_store_the_anchor_keys_behind_their_citations():
+    from memos.project_memory.add_merge import prepare_merge
+
+    anchors = [
+        {"observation_id": "o1", "binding_id": "b", "key": "anchor:pools:pool"},
+        {"observation_id": "o2", "binding_id": "b", "key": "path:b:src/db.py"},
+    ]
+    plan = _plan(
+        [{"kind": "decision", "content": "Pool 8", "citations": ["o1"]}],
+        _topic(anchors=anchors),
+    )
+    (decision,) = prepare_merge(None, plan)["topics"][0]["topic"]["decisions"]
+    assert decision["anchor_keys"] == ["anchor:pools:pool"]
+
+    card = {"task_intent": "pool", "problem": "timeouts", "principle": "use 8"}
+    draft = {"kind": "experience", "content": "use 8", "card": card, "citations": ["o2"]}
+    plan = _plan([draft], _topic(anchors=anchors))
+    (added,) = prepare_merge(None, plan)["topics"][0]["topic"]["experiences"]
+    assert added["anchor_keys"] == ["path:b:src/db.py"]
+
+
 def test_committed_entries_store_citations_in_extra():
     from memos.project_memory.add_layout import entry_item, entry_model
 

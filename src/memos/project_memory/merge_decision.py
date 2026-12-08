@@ -20,6 +20,7 @@ from .merge_common import (
     _submitters,
     _timeline_sources,
     _with_source,
+    citation_keys,
     draft_source,
 )
 from .types import Decision, DecisionDraft, Episode
@@ -162,6 +163,7 @@ def _prepare_decision(
                 "id": memory.id,
                 **memory.to_project(),
                 "citations": list(item.get("citations") or []),
+                "anchor_keys": citation_keys(item.get("citations"), snapshot),
             }
         )
         if touched is not None:
@@ -219,6 +221,7 @@ def _prepare_decision(
         **memory.to_project(),
         "sources": sources,
         "citations": citations,
+        "anchor_keys": citation_keys(citations, snapshot, home),
     }
     if home is not snapshot:
         # A revised entry of another Topic now belongs to this Episode's Topic too, so both
