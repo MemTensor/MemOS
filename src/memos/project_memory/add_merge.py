@@ -202,7 +202,13 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
 
 
 def _prepare_decision(
-    hub: ModelHub, snapshot: dict, episode: dict, item: dict, *, timeline: bool = True
+    hub: ModelHub,
+    snapshot: dict,
+    episode: dict,
+    item: dict,
+    *,
+    timeline: bool = True,
+    recalled: list[tuple[str, dict, dict]] | None = None,
 ) -> None:
     """Merge one decision draft: add it, join an existing conclusion, record a disagreement,
     rewrite the current conclusion, or resolve the disagreements.
@@ -216,6 +222,13 @@ def _prepare_decision(
     candidates = {
         row["id"]: _topic_decision(row, episode, topic_id) for row in snapshot["decisions"]
     }
+    # Entries recalled from other Topics of the Space: the model judges them with this Topic's,
+    # and a revision of one is written back to the Topic it lives in.
+    homes = {row["id"]: snapshot for row in snapshot["decisions"]}
+    for home_id, home, row in recalled or []:
+        if row["id"] not in candidates:
+            candidates[row["id"]] = _topic_decision(row, episode, home_id)
+            homes[row["id"]] = home
     prior = list(candidates.values())
     model = (
         decision.update(hub, [draft], prior, snapshot["topic_name"], require_complete=True)[0]
@@ -252,8 +265,9 @@ def _prepare_decision(
             }
         )
         return
-    index = next(i for i, row in enumerate(snapshot["decisions"]) if row["id"] == target.id)
-    stored = snapshot["decisions"][index]
+    home = homes.get(target.id, snapshot)
+    index = next(i for i, row in enumerate(home["decisions"]) if row["id"] == target.id)
+    stored = home["decisions"][index]
     memory, plan = decision.apply(target, plan, draft, conversation)
     if memory is None:
         return  # the speaker already backs that conclusion; nothing changes
@@ -292,13 +306,20 @@ def _prepare_decision(
                 "sources": _timeline_sources(item, episode),
             }
             snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
-    snapshot["decisions"][index] = {
+    revised = {
         **{key: value for key, value in stored.items() if key not in _REPLACED_DECISION_KEYS},
         "id": memory.id,
         **memory.to_project(),
         "sources": sources,
         "citations": citations,
     }
+    if home is not snapshot:
+        # A revised entry of another Topic now belongs to this Episode's Topic too, so both
+        # Topics read the conclusion this Episode settled.
+        revised["topic_ids"] = list(
+            dict.fromkeys([*(revised.get("topic_ids") or [topic_id]), topic_id])
+        )
+    home["decisions"][index] = revised
 
 
 def _card_from(item: dict, episode: dict, topic_id: str) -> ExperienceCard:
@@ -370,7 +391,14 @@ class _ExperienceSnapshot:
         }
 
 
-def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dict) -> None:
+def _prepare_experience(
+    hub: ModelHub,
+    snapshot: dict,
+    episode: dict,
+    draft: dict,
+    *,
+    recalled: list[tuple[str, dict, dict]] | None = None,
+) -> None:
     topic_id = snapshot["id"]
     payload = draft.get("card") or {}
     raw = {
@@ -403,6 +431,13 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
         **raw,
     )
     cards = [_card_from(row, episode, topic_id) for row in snapshot["experiences"]]
+    # Cards recalled from other Topics: judged with this Topic's, revised in the Topic they
+    # live in.
+    homes = {row["id"]: snapshot for row in snapshot["experiences"]}
+    for home_id, home, row in recalled or []:
+        if row["id"] not in homes:
+            homes[row["id"]] = home
+            cards.append(_card_from(row, episode, home_id))
     candidates = [item for item in cards if item.node_status == "activated"]
     reply = experience.merge(hub, card, candidates) if candidates else {"action": EXP_ADD}
     action = reply.get("action")
@@ -449,18 +484,29 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
     experience.apply(
         scratch, legacy, card, action, target, merged, reply.get("reason") or guard_reason
     )
-    rows = {row["id"]: row for row in snapshot["experiences"]}
     # The new card, or the card this draft confirmed, updated or refuted, gains its citations.
     cited_ids = {card.id} if action in (EXP_ADD, "add_opposed") else {getattr(target, "id", "")}
     for key, updated in scratch.cards.items():
-        if key in scratch.modified:
-            result = scratch.export(updated)
-            prior = rows.get(key) or {}
-            cited = draft.get("citations") or [] if key in cited_ids else []
-            if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
-                result["citations"] = citations
-            rows[key] = result
-    snapshot["experiences"] = list(rows.values())
+        if key not in scratch.modified:
+            continue
+        result = scratch.export(updated)
+        home = homes.get(key, snapshot)
+        rows = list(home["experiences"])
+        index = next((i for i, row in enumerate(rows) if row["id"] == key), None)
+        prior = rows[index] if index is not None else {}
+        cited = draft.get("citations") or [] if key in cited_ids else []
+        if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
+            result["citations"] = citations
+        if home is not snapshot:
+            # A revised card of another Topic now also belongs to this Episode's Topic.
+            result["topic_ids"] = list(
+                dict.fromkeys([*(result.get("topic_ids") or [home["id"]]), topic_id])
+            )
+        if index is None:
+            rows.append(result)
+        else:
+            rows[index] = result
+        home["experiences"] = rows
 
 
 def _identity(row: dict, field: str) -> Any:
@@ -517,9 +563,16 @@ def _timeline_refs(row: dict) -> tuple:
 
 
 def _apply_drafts(
-    hub: ModelHub, topic: dict, episodes: list[dict], enabled: frozenset[str]
+    hub: ModelHub,
+    topic: dict,
+    episodes: list[dict],
+    enabled: frozenset[str],
+    recall: dict[str, list[tuple[str, dict, dict]]] | None = None,
 ) -> list[dict]:
-    """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts."""
+    """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts.
+
+    `recall` gives each draft the entries recalled from other Topics of the Space
+    (`(topic_id, snapshot, row)`), so a draft may revise an entry the Topic does not own."""
     ordered = sorted(
         (
             (ep, draft)
@@ -531,10 +584,13 @@ def _apply_drafts(
         key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
     )
     for episode, draft in ordered:
+        recalled = (recall or {}).get(draft["draft_id"]) or []
         if draft["kind"] == "decision":
-            _prepare_decision(hub, topic, episode, draft, timeline="timeline" in enabled)
+            _prepare_decision(
+                hub, topic, episode, draft, timeline="timeline" in enabled, recalled=recalled
+            )
         elif draft["kind"] == "experience":
-            _prepare_experience(hub, topic, episode, draft)
+            _prepare_experience(hub, topic, episode, draft, recalled=recalled)
         elif draft["kind"] == "timeline":
             # The same original statement, extracted again under another draft id, is one
             # timeline entry.
@@ -552,6 +608,45 @@ def _apply_drafts(
             }
             topic["timeline"] = _extend(topic["timeline"], [item], "timeline")
     return [draft for _, draft in ordered]
+
+
+_RECALL_FIELDS = ("decisions", "experiences")
+
+
+def _recall_index(snapshots: dict[str, dict]) -> tuple[dict, dict]:
+    """Entry id -> its Topic snapshot, and the entry row, over the recalled Topics."""
+    homes: dict[str, tuple[str, dict]] = {}
+    entries: dict[str, dict] = {}
+    for topic_id, snapshot in snapshots.items():
+        for field in _RECALL_FIELDS:
+            for row in snapshot.get(field) or []:
+                homes[row["id"]] = (topic_id, snapshot)
+                entries[row["id"]] = row
+    return homes, entries
+
+
+def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple[dict, bool]:
+    """The Topic edit for a Topic only revised through a recalled entry of this Episode."""
+    append: dict[str, list] = {}
+    modifies_entries = False
+    for field in _TOPIC_LISTS:
+        before = {_identity(row, field): row for row in basis.get(field) or []}
+        after = {_identity(row, field): row for row in proposed.get(field) or []}
+        if field in ("sources", "anchors"):
+            append[field] = [row for key, row in after.items() if row != before.get(key)]
+            continue
+        modifies_entries |= any(after.get(key) != row for key, row in before.items())
+        append[field] = [row for key, row in after.items() if key not in before]
+    return (
+        {
+            "topic": proposed,
+            "basis": deepcopy(basis),
+            "expected_version": basis.get("version"),
+            "episode_ids": episode_ids,
+            "append": append,
+        },
+        modifies_entries,
+    )
 
 
 def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | None = None) -> dict:
@@ -575,6 +670,14 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
+    # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their
+    # snapshots are complete, so the lane diff sees exactly the entries this change set edits.
+    recalled_topics = {
+        tid: deepcopy(snap) for tid, snap in (plan.get("recall_topics") or {}).items()
+    }
+    recalled_basis = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
+    homes, entries = _recall_index(recalled_topics)
+    revised: dict[str, set[str]] = {}
     for assignment in plan["assignments"]:
         basis = assignment["topic"]
         proposed = deepcopy(basis)
@@ -583,8 +686,16 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         # The summary and description S3 generated for this Topic (attach_metadata).
         proposed.update(assignment.get("metadata") or {})
         episodes = assignment["episodes"]
-        drafts = _apply_drafts(hub, proposed, episodes, enabled)
         episode_ids = [ep["id"] for ep in episodes]
+        recall = {
+            draft_id: [(homes[eid][0], homes[eid][1], entries[eid]) for eid in ids if eid in homes]
+            for draft_id, ids in (assignment.get("recall") or {}).items()
+        }
+        snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
+        drafts = _apply_drafts(hub, proposed, episodes, enabled, recall)
+        for tid, snap in recalled_topics.items():
+            if snap != snapshot_before[tid]:
+                revised.setdefault(tid, set()).update(episode_ids)
         for episode in episodes:
             # A source is the conversation, the members who spoke in the Episode and its agent.
             speakers = list(episode.get("speaker_ids") or []) or sorted(
@@ -650,6 +761,16 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
             out["kind"] = "modify"
         elif out["kind"] == "stage":
             out["kind"] = "append"
+    out["recalled_topic_ids"] = []
+    for tid, snap in recalled_topics.items():
+        basis = recalled_basis[tid]
+        if snap == basis:
+            continue
+        edit, modifies_entries = _recalled_edit(basis, snap, sorted(revised.get(tid) or []))
+        out["topics"].append(edit)
+        out["recalled_topic_ids"].append(tid)
+        if modifies_entries:
+            out["kind"] = "modify"
     if out["formation"]:
         out["kind"] = "modify"
     return out
