@@ -10,7 +10,7 @@ from typing import Any
 
 from memos.project_memory.judge import ROUTE_JEV, Answer
 
-from .common import CITATION_RULE, COMMON_RULE, TAIL, frame
+from .common import CITATION_RULE, frame
 
 
 KIND = "decision"
@@ -30,13 +30,36 @@ content 可以改用同一轮 Agent 回复里的规范写法或示例（如把�
 最好在 context 里引用 Agent 那句原话；同一轮里谁都没说过的取值不要写。
 成员的原话带有原因（因为、由于、考虑到某个具体问题）时，把原因随结论写进 content，只取原话里的原因。
 """
-FIELDS = """decision 可带 category。
+FIELDS = """## decision 的专有字段
+- category（可选）：这条结论的类别，只能是「范围」「对外约定」「共同约定」之一。
+  「范围」= 项目做什么、不做什么、适用边界；「对外约定」= 接口、数据格式、协议、对外承诺；
+  「共同约定」= 团队内部做法、命名、流程、默认取值。拿不准就写「共同约定」。
+- citations（可选）：见下文 citations 一节，填 anchors 里的 id。
+- content 写这一条结论本身：做什么、用什么取值、在什么条件下做。一次性的执行动作、
+  某个文件当前改到哪一步、对 Agent 回复语气或格式的要求，都不是 decision。
 """
 PREFERENCE_RULE = """成员表达个人偏好（“我想”“我喜欢”“希望…”）或一次性的主观选择（“这次先用这个”）不是 decision，
 不要输出；抽取后还会再核一次，把这类草稿过滤掉。
 """
 
-_PROMPT = frame(KIND, LABEL, [PREFERENCE_RULE, RULE, FIELDS, COMMON_RULE, CITATION_RULE, TAIL])
+# 输出 schema：字段名和类型供模型照抄，不要增删。
+SCHEMA = """## 输出
+只输出这一个 JSON 对象，不要代码块标记，不要解释：
+{"drafts": [{
+  "kind": "decision",
+  "message_id": "<本段消息 id>",
+  "quote": "<成员原话，逐字>",
+  "content": "<这条结论，≤{decision_limit} 字>",
+  "category": "范围 | 对外约定 | 共同约定",
+  "origin": "member | adopted",
+  "context": [{"message_id": "<更早的消息 id>", "quote": "<逐字原话>"}],
+  "reason_quote": "<原话里的原因，逐字>",
+  "citations": ["a1"]
+}]}
+没有内容的字段可以省略；decision 没有 card，也不要用 timeline 或 experience 的字段。
+"""
+
+_PROMPT = frame(KIND, LABEL, [PREFERENCE_RULE, RULE, FIELDS, SCHEMA, CITATION_RULE])
 
 # The preference check: one yes/no question per draft, answered by Jev.
 PREFERENCE_QUESTION = (
@@ -46,7 +69,7 @@ PREFERENCE_QUESTION = (
 
 
 def prompt(limits: dict[str, str]) -> str:
-    return _PROMPT.replace("{decision_limit}", limits.get(LIMIT, ""))
+    return _PROMPT.replace("{decision_limit}", limits.get(f"{LIMIT}_limit", ""))
 
 
 def preference_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:

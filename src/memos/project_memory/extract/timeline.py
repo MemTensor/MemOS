@@ -5,7 +5,7 @@ timeline 只有追加写入，不需要额外调优，提示词仍单独成文�
 
 from __future__ import annotations
 
-from .common import COMMON_RULE, TAIL, frame
+from .common import frame
 
 
 KIND = "timeline"
@@ -20,8 +20,18 @@ prices.json”），这是已完成的结果，要记 timeline，保留路径、
 （如“ledger 不建 output 目录，等 dry-run 报告”“先不搬”）不是 timeline。
 """
 
-_PROMPT = frame(KIND, LABEL, [RULE, COMMON_RULE, TAIL])
+FIELDS = """## timeline 的专有字段
+timeline 只需要 content、quote 和来源字段：
+- content：一句可核对的结果，保留路径、文件名、格式、接口名和数值；
+  一件事一条，几件独立的事分开输出几条。
+- quote：Agent 报告这件事的原话，逐字复制；成员要求做某件事的原话不算结果，
+  不要拿它当 timeline 的 quote。
+- origin：通常省略，由代码按 quote 所在消息判断为 delegated；
+  成员本人明确报告自己做成了某事时才填 member。
+"""
+
+_PROMPT = frame(KIND, LABEL, [RULE, FIELDS])
 
 
 def prompt(limits: dict[str, str]) -> str:
-    return _PROMPT.replace("{timeline_limit}", limits.get(LIMIT, ""))
+    return _PROMPT.replace("{timeline_limit}", limits.get(f"{LIMIT}_limit", ""))
