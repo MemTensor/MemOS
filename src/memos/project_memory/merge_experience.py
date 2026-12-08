@@ -115,7 +115,10 @@ def _prepare_experience(
     draft: dict,
     *,
     recalled: list[tuple[str, dict, dict]] | None = None,
+    touched: set[str] | None = None,
 ) -> None:
+    """Merge one experience draft into its Topic; `touched` receives the ids of the cards
+    this draft added or revised, for the entry-level retry."""
     topic_id = snapshot["id"]
     payload = draft.get("card") or {}
     raw = {
@@ -224,3 +227,5 @@ def _prepare_experience(
         else:
             rows[index] = result
         home["experiences"] = rows
+        if touched is not None:
+            touched.add(key)
