@@ -1,45 +1,29 @@
-"""Prepare Episode changes on detached Topic snapshots using existing entry rules."""
+"""Merge one Episode's drafts into a Topic snapshot, one entry type at a time.
+
+Each kind lives in its own module (`merge_decision`, `merge_experience`, `merge_timeline`) so
+it can be tuned apart; this module orders the drafts (chat time, Episode, draft id), hands each
+to its kind, and assembles the detached ChangeSet."""
 
 from __future__ import annotations
 
 import re
 
 from copy import deepcopy
-from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
-from memos.project_dbs.evidence import source_records, source_user_ids
-from memos.project_dbs.postgres_writer import merge_anchors, stable_entry_id
+from memos.project_dbs.evidence import source_records
 
-from . import decision, experience
-from .add_entry_fields import (
-    experience_conversation_id,
-    experience_retired,
-    experience_status,
-    experience_user_id,
-    experience_version,
-)
+from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
 from .config import ENTRY_TYPE_NAMES, enabled_entry_types
 from .judge import ModelError, fill
-from .types import (
-    CARD_FIELDS,
-    EXP_ACTIONS,
-    EXP_ADD,
-    EXP_CANDIDATE,
-    EXP_FAILED,
-    EXP_VERIFIED,
-    ROLE_MEMBER,
-    Decision,
-    DecisionDraft,
-    Episode,
-    ExperienceCard,
-    Msg,
-    as_list,
-    time_key,
-)
+from .merge_common import _extend, _identity
+from .merge_decision import _prepare_decision
+from .merge_experience import _prepare_experience
+from .merge_timeline import prepare_timeline
+from .types import as_list, time_key
 
 
 if TYPE_CHECKING:
@@ -72,494 +56,12 @@ _KEY = re.compile(
 )
 
 
-def _iso_utc(value: Any) -> str:
-    timestamp = time_key(value)
-    return (
-        datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
-        if timestamp != float("-inf")
-        else ""
-    )
-
-
-def _topic_decision(item: dict, episode: dict, topic_id: str) -> Decision:
-    payload = {
-        **item,
-        "space_id": episode["space_id"],
-        "topic_ids": [topic_id],
-        "time": _iso_utc(item.get("time")),
-    }
-    return Decision.from_node(item["id"], item["content"], {"project": payload})
-
-
-def _submitters(draft: dict, message_id: str) -> list[str]:
-    """Submission identities belong to the quoted message, independently of its speaker."""
-    ids = []
-    for source in source_records(draft):
-        messages = source.get("message_ids") or []
-        if not messages or message_id in messages:
-            ids.extend(source_user_ids(source))
-    return list(dict.fromkeys(ids))
-
-
-def _timeline_sources(draft: dict, episode: dict) -> list[dict]:
-    return [
-        {
-            "conversation_id": episode.get("conversation_id"),
-            "episode_id": episode["id"],
-            "message_id": message_id,
-            "user_ids": _submitters(draft, message_id),
-        }
-        for message_id in dict.fromkeys(ref["message_id"] for ref in draft["source_refs"])
-    ]
-
-
-def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
-    return DecisionDraft(
-        message_id=item["source_refs"][0]["message_id"],
-        quote=item["quote"],
-        content=item["content"],
-        category=item.get("category")
-        if item.get("category") in decision.CATEGORIES
-        else "共同约定",
-        change_reason=item.get("reason_quote"),
-        # An explicit settlement ("就定这一项"): lets another member's statement take effect.
-        final=bool(item.get("final")),
-        user_id=item["authors"][0],
-        name=item.get("author_name") or item["authors"][0],
-        time=_iso_utc(item.get("chat_time")),
-        submitter_ids=_submitters(item, item["source_refs"][0]["message_id"]),
-        episode_id=episode_id,
-    )
-
-
 # Keys a decision revision replaces; any other stored key (Add extras) is kept.
-_REPLACED_DECISION_KEYS = {"history", "conflicts", "sources", "content", "time"}
-
-
-def draft_source(draft: DecisionDraft, episode: dict) -> dict:
-    """The statement behind a decision change, as a decision source."""
-    return {
-        "conversation_id": episode.get("conversation_id") or "",
-        "message_id": draft.message_id,
-        "quote": draft.quote,
-        "user_ids": list(draft.submitter_ids),
-        "episode_id": episode["id"],
-    }
-
-
-def _with_source(sources: list[dict], source: dict) -> list[dict]:
-    """`sources` plus `source` unless the same statement (message and quote) is already there."""
-    same = any(
-        row.get("message_id") == source["message_id"] and row.get("quote") == source["quote"]
-        for row in sources
-    )
-    return list(sources) if same else [*sources, source]
-
-
-def _revision_text(name: str, old: str, new: str, limit: int | None = None) -> str:
-    """「name 将结论从「old」改为「new」」within the timeline limit, shortening both sides alike."""
-    limit = LIMITS.timeline if limit is None else limit
-    text = f"{name} 将结论从「{old}」改为「{new}」"
-    if count_units(text) <= limit:
-        return text
-    room = max((limit - count_units(f"{name} 将结论从「」改为「」")) // 2, 1)
-    old, new = (cut_at_sentence(side, room)[0] for side in (old, new))
-    return cut_at_sentence(f"{name} 将结论从「{old}」改为「{new}」", limit)[0]
 
 
 # A revision needs both decisions to rule on the same object. Sibling rules of one Topic (the
 # morning and the night shift, chilled and frozen goods) look like different values of one rule
 # to dec.update; one yes/no judge question keeps them as separate decisions.
-_SAME_OBJECT = (
-    "`new` 和 `existing` 是不是在给同一个对象定规则？对象指规则作用的那个具体事物，例如某个班次、"
-    "某类货品、某个接口、某个命令、某个文件、某张报表或某个配置项。对象不同时（如早班和夜班、"
-    "冷链货和冷冻货、写 README 和改表结构），即使规则写法一样、取值不同，也答 no；"
-    "对象相同、只是做法或取值不同，答 yes。"
-)
-
-
-def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
-    """False only when the judge says the two rule on different objects; any doubt keeps the plan."""
-    judge = getattr(hub, "judge", None)
-    if judge is None:
-        return True
-    state = {
-        "new": {"content": draft.content, "quote": draft.quote},
-        "existing": {
-            "content": target.content,
-            "quote": next((s.quote for s in target.sources if s.quote), ""),
-        },
-    }
-    try:
-        answers = judge(
-            "dec.same_object",
-            state,
-            {"same": {"type": "noul", "route": "jev", "instructions": _SAME_OBJECT}},
-        )
-    except ModelError:
-        return True
-    return getattr((answers or {}).get("same"), "value", None) != "no"
-
-
-def _prepare_decision(
-    hub: ModelHub,
-    snapshot: dict,
-    episode: dict,
-    item: dict,
-    *,
-    timeline: bool = True,
-    recalled: list[tuple[str, dict, dict]] | None = None,
-) -> None:
-    """Merge one decision draft: add it, join an existing conclusion, record a disagreement,
-    rewrite the current conclusion, or resolve the disagreements.
-
-    A project memory holds conversations uploaded by many users. Conclusions that disagree —
-    across users or within one user over time — are kept as conflict rows instead of being
-    overwritten.
-    """
-    topic_id = snapshot["id"]
-    draft = _decision_draft(item, episode["id"])
-    candidates = {
-        row["id"]: _topic_decision(row, episode, topic_id) for row in snapshot["decisions"]
-    }
-    # Entries recalled from other Topics of the Space: the model judges them with this Topic's,
-    # and a revision of one is written back to the Topic it lives in.
-    homes = {row["id"]: snapshot for row in snapshot["decisions"]}
-    for home_id, home, row in recalled or []:
-        if row["id"] not in candidates:
-            candidates[row["id"]] = _topic_decision(row, episode, home_id)
-            homes[row["id"]] = home
-    prior = list(candidates.values())
-    model = (
-        decision.update(hub, [draft], prior, snapshot["topic_name"], require_complete=True)[0]
-        if prior
-        else {}
-    )
-    plan = decision.decide(draft, model, candidates)
-    chosen = candidates.get(plan.decision_id or "")
-    if (
-        chosen is not None
-        and plan.model_action == decision.OP_REWRITE
-        and not _same_object(hub, draft, chosen)
-    ):
-        plan = decision.Plan(
-            action=decision.OP_ADD,
-            model_action=plan.model_action,
-            reason=plan.reason,
-            guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
-        )
-    conversation = episode.get("conversation_id") or ""
-    target = candidates.get(plan.decision_id or "")
-    if target is None:
-        memory = decision.new_decision(
-            draft,
-            Episode(space_id=episode["space_id"], id=episode["id"], conversation_id=conversation),
-            [topic_id],
-        )
-        memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
-        snapshot["decisions"].append(
-            {
-                "id": memory.id,
-                **memory.to_project(),
-                "citations": list(item.get("citations") or []),
-            }
-        )
-        return
-    home = homes.get(target.id, snapshot)
-    index = next(i for i, row in enumerate(home["decisions"]) if row["id"] == target.id)
-    stored = home["decisions"][index]
-    memory, plan = decision.apply(target, plan, draft, conversation)
-    if memory is None:
-        return  # the speaker already backs that conclusion; nothing changes
-    statement = draft_source(draft, episode)
-    cited = list(item.get("citations") or [])
-    if plan.action in (decision.OP_JOIN, decision.OP_RESOLVE) and plan.same_as in (None, "current"):
-        # An additional statement backs the current conclusion.
-        sources = _with_source(stored.get("sources") or [], statement)
-        citations = list(dict.fromkeys([*(stored.get("citations") or []), *cited]))
-    elif plan.action in (decision.OP_CONFLICT, decision.OP_JOIN):
-        # The statement concerns a conflict; retain the current conclusion's provenance.
-        sources = list(stored.get("sources") or [])
-        citations = list(stored.get("citations") or [])
-    else:
-        # The current conclusion changed: its sources and citations start over; the old
-        # conclusion went to history with its sources (or, for a resolution, the adopted
-        # item brought its own).
-        sources, citations = [statement], cited
-        adopted = plan.merge_with or (plan.same_as if plan.same_as not in (None, "current") else "")
-        if adopted:
-            adopted_sources = [
-                {**source.to_json(), "episode_id": source.episode_id or episode["id"]}
-                for source in memory.sources
-                if source.message_id != statement["message_id"]
-                or source.quote != statement["quote"]
-            ]
-            sources = _with_source(adopted_sources, statement)
-        if timeline and memory.content != target.content:
-            record = {
-                "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:{plan.action}"),
-                "content": _revision_text(draft.name, target.content, memory.content),
-                "episode_id": episode["id"],
-                "time": item.get("chat_time"),
-                "user_ids": item["authors"],
-                "source_refs": item["source_refs"],
-                "sources": _timeline_sources(item, episode),
-            }
-            snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
-    revised = {
-        **{key: value for key, value in stored.items() if key not in _REPLACED_DECISION_KEYS},
-        "id": memory.id,
-        **memory.to_project(),
-        "sources": sources,
-        "citations": citations,
-    }
-    if home is not snapshot:
-        # A revised entry of another Topic now belongs to this Episode's Topic too, so both
-        # Topics read the conclusion this Episode settled.
-        revised["topic_ids"] = list(
-            dict.fromkeys([*(revised.get("topic_ids") or [topic_id]), topic_id])
-        )
-    home["decisions"][index] = revised
-
-
-def _card_from(item: dict, episode: dict, topic_id: str) -> ExperienceCard:
-    card = item.get("card") or {}
-    return ExperienceCard(
-        id=item["id"],
-        space_id=episode["space_id"],
-        topic_ids=[topic_id],
-        **{key: deepcopy(card[key]) for key in CARD_FIELDS if key in card},
-        exp_status=experience_status(item),
-        node_status="archived" if experience_retired(item) else "activated",
-        signal=item.get("signal") or "none",
-        confidence=float(item.get("confidence") if item.get("confidence") is not None else 0.5),
-        quality_score=item.get("quality_score"),
-        version=int(item.get("version") or 1),
-        time=item.get("time") or "",
-        last_supported_at=item.get("last_supported_at") or "",
-        author_ids=list(item.get("user_ids") or []),
-        user_id=experience_user_id(item),
-        session_id=experience_conversation_id(item),
-        use_count=int(item.get("use_count") or 0),
-        sources=deepcopy(item.get("sources") or []),
-        history=deepcopy(item.get("history") or []),
-    )
-
-
-class _ExperienceSnapshot:
-    """Apply the domain rule's writes to an in-memory set of cards."""
-
-    def __init__(self, cards: list[ExperienceCard], evidence: dict) -> None:
-        self.cards = {card.id: card for card in cards}
-        self.evidence = evidence
-        self.archived: dict[str, ExperienceCard] = {}
-        self.modified: set[str] = set()
-
-    def put_experience(self, card: ExperienceCard, expected_rev: int | None = None) -> None:
-        del expected_rev
-        if card.merged_into and card.node_status == "archived":
-            self.archived[card.id] = card
-            return
-        self.cards[card.id] = card
-        self.modified.add(card.id)
-        if card.sources:
-            card.sources[-1].update({key: value for key, value in self.evidence.items() if value})
-
-    def export(self, card: ExperienceCard) -> dict:
-        history = []
-        for version in card.history:
-            if archived := self.archived.get(version.get("archived_memory_id") or ""):
-                # The superseded card version is folded in; no separate archived node is kept.
-                version = {**version, "card": archived.card(), "time": archived.time}
-            history.append(experience_version(version))
-        # The Add write-table document's experiences[] item: retirement, author and
-        # conversation are derived from confidence, user_ids and sources on read.
-        return {
-            "id": card.id,
-            "card": card.card(),
-            "version": card.version,
-            "exp_status": card.exp_status,
-            "signal": card.signal,
-            "quality_score": card.quality_score,
-            "confidence": card.confidence,
-            "time": card.time,
-            "user_ids": card.author_ids,
-            "last_supported_at": card.last_supported_at,
-            "use_count": card.use_count,
-            "sources": deepcopy(card.sources),
-            "history": history,
-        }
-
-
-def _prepare_experience(
-    hub: ModelHub,
-    snapshot: dict,
-    episode: dict,
-    draft: dict,
-    *,
-    recalled: list[tuple[str, dict, dict]] | None = None,
-) -> None:
-    topic_id = snapshot["id"]
-    payload = draft.get("card") or {}
-    raw = {
-        key: experience.redact(str(payload[key]))
-        for key in CARD_FIELDS
-        if key != "anchors" and payload.get(key)
-    }
-    raw.setdefault("task_intent", episode.get("episode_summary") or draft["content"])
-    raw.setdefault("principle", experience.redact(draft["content"]))
-    signal = payload.get("signal")
-    if signal not in ("test", "build", "review", "user") or not payload.get("validation"):
-        signal = "none"
-    validation = payload.get("validation")
-    # Extraction checks the validation against the whole Episode, tool output included;
-    # drafts stored before that check fall back to their own quote.
-    witnessed = payload.get("validation_witnessed")
-    if witnessed is None:
-        witnessed = isinstance(validation, str) and validation in draft.get("quote", "")
-    if not isinstance(validation, str) or not witnessed:
-        raw.pop("validation", None)
-        signal = "none"
-    status = payload.get("status")
-    if status not in (EXP_VERIFIED, EXP_FAILED) or signal == "none":
-        status = EXP_CANDIDATE
-    card = ExperienceCard(
-        id=stable_entry_id("experience", f"{topic_id}:{draft['draft_id']}"),
-        signal=signal,
-        exp_status=status,
-        time=draft["chat_time"],
-        **raw,
-    )
-    cards = [_card_from(row, episode, topic_id) for row in snapshot["experiences"]]
-    # Cards recalled from other Topics: judged with this Topic's, revised in the Topic they
-    # live in.
-    homes = {row["id"]: snapshot for row in snapshot["experiences"]}
-    for home_id, home, row in recalled or []:
-        if row["id"] not in homes:
-            homes[row["id"]] = home
-            cards.append(_card_from(row, episode, home_id))
-    candidates = [item for item in cards if item.node_status == "activated"]
-    reply = experience.merge(hub, card, candidates) if candidates else {"action": EXP_ADD}
-    action = reply.get("action")
-    if action not in EXP_ACTIONS:
-        raise ModelError("M05 returned an invalid Experience action")
-    target = next((item for item in candidates if item.id == reply.get("target_id")), None)
-    merged = reply.get("card") if isinstance(reply.get("card"), dict) else None
-    if merged:
-        merged = {
-            key: experience.redact(val)
-            for key, val in merged.items()
-            if key in CARD_FIELDS and key != "anchors" and isinstance(val, str)
-        }
-    action, guard_reason = experience.guard(action, card, target, merged)
-    reference = draft["source_refs"][0]
-    author = draft["authors"][0]
-    evidence = {
-        "message_id": reference["message_id"],
-        "chat_time": draft["chat_time"],
-        "content": experience.redact(draft["quote"]),
-        "user_ids": _submitters(draft, reference["message_id"]),
-        "role": "assistant" if draft.get("origin") == "delegated" else "user",
-    }
-    if draft.get("signal") == "agent_note" and signal == "none":
-        # Based on the Agent's <experience_note> and not verified by a result: the evidence says
-        # so. A test, build, review or member signal is stronger and stays the signal.
-        evidence["signal"] = "agent_note"
-    scratch = _ExperienceSnapshot(cards, evidence)
-    legacy = Episode(
-        id=episode["id"],
-        space_id=episode["space_id"],
-        topic_ids=[topic_id],
-        conversation_id=episode.get("conversation_id") or "",
-        messages=[
-            Msg(
-                id=reference["message_id"],
-                role=ROLE_MEMBER,
-                text=draft["quote"],
-                chat_time=draft["chat_time"],
-                user_id=author,
-            ),
-        ],
-    )
-    experience.apply(
-        scratch, legacy, card, action, target, merged, reply.get("reason") or guard_reason
-    )
-    # The new card, or the card this draft confirmed, updated or refuted, gains its citations.
-    cited_ids = {card.id} if action in (EXP_ADD, "add_opposed") else {getattr(target, "id", "")}
-    for key, updated in scratch.cards.items():
-        if key not in scratch.modified:
-            continue
-        result = scratch.export(updated)
-        home = homes.get(key, snapshot)
-        rows = list(home["experiences"])
-        index = next((i for i, row in enumerate(rows) if row["id"] == key), None)
-        prior = rows[index] if index is not None else {}
-        cited = draft.get("citations") or [] if key in cited_ids else []
-        if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
-            result["citations"] = citations
-        if home is not snapshot:
-            # A revised card of another Topic now also belongs to this Episode's Topic.
-            result["topic_ids"] = list(
-                dict.fromkeys([*(result.get("topic_ids") or [home["id"]]), topic_id])
-            )
-        if index is None:
-            rows.append(result)
-        else:
-            rows[index] = result
-        home["experiences"] = rows
-
-
-def _identity(row: dict, field: str) -> Any:
-    if field == "sources":
-        if row.get("conversation_id"):
-            return row["conversation_id"]
-        return (
-            tuple(sorted(source_user_ids(row))),
-            tuple(sorted(as_list(row.get("agent_id")))),
-        )
-    if field == "anchors":
-        # Topic anchors are one per key (merge_anchors); a stored anchor without one gets the
-        # first of its candidate keys, as the layout writes it.
-        return row.get("key") or next(iter(anchor_keys([row])), None) or row.get("observation_id")
-    return row.get("id")
-
-
-def _extend(items: list[dict], additions: list[dict], field: str) -> list[dict]:
-    if field == "sources":
-        sources: dict[Any, dict] = {}
-        for row in (*items, *additions):
-            row = {**row, "user_ids": source_user_ids(row)}
-            key = _identity(row, field)
-            if key not in sources:
-                sources[key] = row
-                continue
-            prior = sources[key]
-            sources[key] = {
-                **prior,
-                **{
-                    name: list(dict.fromkeys([*as_list(prior.get(name)), *as_list(row.get(name))]))
-                    for name in ("user_ids", "agent_id")
-                },
-            }
-        return list(sources.values())
-    if field == "anchors":
-        keyed = [{**row, "key": _identity(row, field)} for row in (*items, *additions)]
-        return merge_anchors(keyed[: len(items)], keyed[len(items) :])
-    out = {_identity(row, field): row for row in items}
-    for row in additions:
-        out.setdefault(_identity(row, field), row)
-    return list(out.values())
-
-
-def _timeline_refs(row: dict) -> tuple:
-    """The original SourceRefs that identify one timeline statement across drafts."""
-    return tuple(
-        sorted(
-            (str(ref.get("message_id")), ref.get("source_path"), ref.get("start"), ref.get("end"))
-            for ref in row.get("source_refs") or []
-            if isinstance(ref, dict)
-        )
-    )
 
 
 def _apply_drafts(
@@ -571,8 +73,10 @@ def _apply_drafts(
 ) -> list[dict]:
     """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts.
 
-    `recall` gives each draft the entries recalled from other Topics of the Space
-    (`(topic_id, snapshot, row)`), so a draft may revise an entry the Topic does not own."""
+    Drafts are applied in chat-time order, so a Topic snapshot reads in the order the
+    statements were made. `recall` gives each draft the entries recalled from other Topics of
+    the Space (`(topic_id, snapshot, row)`), so a draft may revise an entry the Topic does not
+    own."""
     ordered = sorted(
         (
             (ep, draft)
@@ -584,29 +88,25 @@ def _apply_drafts(
         key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
     )
     for episode, draft in ordered:
-        recalled = (recall or {}).get(draft["draft_id"]) or []
         if draft["kind"] == "decision":
             _prepare_decision(
-                hub, topic, episode, draft, timeline="timeline" in enabled, recalled=recalled
+                hub,
+                topic,
+                episode,
+                draft,
+                timeline="timeline" in enabled,
+                recalled=(recall or {}).get(draft["draft_id"]) or [],
             )
         elif draft["kind"] == "experience":
-            _prepare_experience(hub, topic, episode, draft, recalled=recalled)
+            _prepare_experience(
+                hub,
+                topic,
+                episode,
+                draft,
+                recalled=(recall or {}).get(draft["draft_id"]) or [],
+            )
         elif draft["kind"] == "timeline":
-            # The same original statement, extracted again under another draft id, is one
-            # timeline entry.
-            refs = _timeline_refs(draft)
-            if refs and any(_timeline_refs(row) == refs for row in topic.get("timeline") or []):
-                continue
-            item = {
-                "id": stable_entry_id("timeline", f"{topic['id']}:{draft['draft_id']}"),
-                "content": draft["content"],
-                "episode_id": episode["id"],
-                "time": draft["chat_time"],
-                "user_ids": draft["authors"],
-                "source_refs": draft["source_refs"],
-                "sources": _timeline_sources(draft, episode),
-            }
-            topic["timeline"] = _extend(topic["timeline"], [item], "timeline")
+            prepare_timeline(topic, episode, draft)
     return [draft for _, draft in ordered]
 
 

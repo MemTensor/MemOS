@@ -1,6 +1,7 @@
 from memos.project_memory.add_limits import LengthSettings, count_units
-from memos.project_memory.add_merge import _revision_text, attach_metadata, topic_metadata
+from memos.project_memory.add_merge import attach_metadata, topic_metadata
 from memos.project_memory.judge import ModelError
+from memos.project_memory.merge_decision import _revision_text
 
 
 class Writer:
