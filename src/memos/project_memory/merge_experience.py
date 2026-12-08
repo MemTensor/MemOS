@@ -1,0 +1,226 @@
+"""Experience merge: one experience draft against the cards of its Topic and of recalled ones.
+
+`exp.merge` names the card this draft confirms, updates or refutes; the domain rule in
+`experience` applies it, and the exported card keeps its history.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import TYPE_CHECKING
+
+from memos.project_dbs.postgres_writer import stable_entry_id
+
+from . import experience
+from .add_entry_fields import (
+    experience_conversation_id,
+    experience_retired,
+    experience_status,
+    experience_user_id,
+    experience_version,
+)
+from .judge import ModelError
+from .merge_common import _submitters
+from .types import (
+    CARD_FIELDS,
+    EXP_ACTIONS,
+    EXP_ADD,
+    EXP_CANDIDATE,
+    EXP_FAILED,
+    EXP_VERIFIED,
+    ROLE_MEMBER,
+    Episode,
+    ExperienceCard,
+    Msg,
+)
+
+
+if TYPE_CHECKING:
+    from .judge import ModelHub
+
+
+def _card_from(item: dict, episode: dict, topic_id: str) -> ExperienceCard:
+    card = item.get("card") or {}
+    return ExperienceCard(
+        id=item["id"],
+        space_id=episode["space_id"],
+        topic_ids=[topic_id],
+        **{key: deepcopy(card[key]) for key in CARD_FIELDS if key in card},
+        exp_status=experience_status(item),
+        node_status="archived" if experience_retired(item) else "activated",
+        signal=item.get("signal") or "none",
+        confidence=float(item.get("confidence") if item.get("confidence") is not None else 0.5),
+        quality_score=item.get("quality_score"),
+        version=int(item.get("version") or 1),
+        time=item.get("time") or "",
+        last_supported_at=item.get("last_supported_at") or "",
+        author_ids=list(item.get("user_ids") or []),
+        user_id=experience_user_id(item),
+        session_id=experience_conversation_id(item),
+        use_count=int(item.get("use_count") or 0),
+        sources=deepcopy(item.get("sources") or []),
+        history=deepcopy(item.get("history") or []),
+    )
+
+
+class _ExperienceSnapshot:
+    """Apply the domain rule's writes to an in-memory set of cards."""
+
+    def __init__(self, cards: list[ExperienceCard], evidence: dict) -> None:
+        self.cards = {card.id: card for card in cards}
+        self.evidence = evidence
+        self.archived: dict[str, ExperienceCard] = {}
+        self.modified: set[str] = set()
+
+    def put_experience(self, card: ExperienceCard, expected_rev: int | None = None) -> None:
+        del expected_rev
+        if card.merged_into and card.node_status == "archived":
+            self.archived[card.id] = card
+            return
+        self.cards[card.id] = card
+        self.modified.add(card.id)
+        if card.sources:
+            card.sources[-1].update({key: value for key, value in self.evidence.items() if value})
+
+    def export(self, card: ExperienceCard) -> dict:
+        history = []
+        for version in card.history:
+            if archived := self.archived.get(version.get("archived_memory_id") or ""):
+                # The superseded card version is folded in; no separate archived node is kept.
+                version = {**version, "card": archived.card(), "time": archived.time}
+            history.append(experience_version(version))
+        # The Add write-table document's experiences[] item: retirement, author and
+        # conversation are derived from confidence, user_ids and sources on read.
+        return {
+            "id": card.id,
+            "card": card.card(),
+            "version": card.version,
+            "exp_status": card.exp_status,
+            "signal": card.signal,
+            "quality_score": card.quality_score,
+            "confidence": card.confidence,
+            "time": card.time,
+            "user_ids": card.author_ids,
+            "last_supported_at": card.last_supported_at,
+            "use_count": card.use_count,
+            "sources": deepcopy(card.sources),
+            "history": history,
+        }
+
+
+def _prepare_experience(
+    hub: ModelHub,
+    snapshot: dict,
+    episode: dict,
+    draft: dict,
+    *,
+    recalled: list[tuple[str, dict, dict]] | None = None,
+) -> None:
+    topic_id = snapshot["id"]
+    payload = draft.get("card") or {}
+    raw = {
+        key: experience.redact(str(payload[key]))
+        for key in CARD_FIELDS
+        if key != "anchors" and payload.get(key)
+    }
+    raw.setdefault("task_intent", episode.get("episode_summary") or draft["content"])
+    raw.setdefault("principle", experience.redact(draft["content"]))
+    signal = payload.get("signal")
+    if signal not in ("test", "build", "review", "user") or not payload.get("validation"):
+        signal = "none"
+    validation = payload.get("validation")
+    # Extraction checks the validation against the whole Episode, tool output included;
+    # drafts stored before that check fall back to their own quote.
+    witnessed = payload.get("validation_witnessed")
+    if witnessed is None:
+        witnessed = isinstance(validation, str) and validation in draft.get("quote", "")
+    if not isinstance(validation, str) or not witnessed:
+        raw.pop("validation", None)
+        signal = "none"
+    status = payload.get("status")
+    if status not in (EXP_VERIFIED, EXP_FAILED) or signal == "none":
+        status = EXP_CANDIDATE
+    card = ExperienceCard(
+        id=stable_entry_id("experience", f"{topic_id}:{draft['draft_id']}"),
+        signal=signal,
+        exp_status=status,
+        time=draft["chat_time"],
+        **raw,
+    )
+    cards = [_card_from(row, episode, topic_id) for row in snapshot["experiences"]]
+    # Cards recalled from other Topics: judged with this Topic's, revised in the Topic they
+    # live in.
+    homes = {row["id"]: snapshot for row in snapshot["experiences"]}
+    for home_id, home, row in recalled or []:
+        if row["id"] not in homes:
+            homes[row["id"]] = home
+            cards.append(_card_from(row, episode, home_id))
+    candidates = [item for item in cards if item.node_status == "activated"]
+    reply = experience.merge(hub, card, candidates) if candidates else {"action": EXP_ADD}
+    action = reply.get("action")
+    if action not in EXP_ACTIONS:
+        raise ModelError("M05 returned an invalid Experience action")
+    target = next((item for item in candidates if item.id == reply.get("target_id")), None)
+    merged = reply.get("card") if isinstance(reply.get("card"), dict) else None
+    if merged:
+        merged = {
+            key: experience.redact(val)
+            for key, val in merged.items()
+            if key in CARD_FIELDS and key != "anchors" and isinstance(val, str)
+        }
+    action, guard_reason = experience.guard(action, card, target, merged)
+    reference = draft["source_refs"][0]
+    author = draft["authors"][0]
+    evidence = {
+        "message_id": reference["message_id"],
+        "chat_time": draft["chat_time"],
+        "content": experience.redact(draft["quote"]),
+        "user_ids": _submitters(draft, reference["message_id"]),
+        "role": "assistant" if draft.get("origin") == "delegated" else "user",
+    }
+    if draft.get("signal") == "agent_note" and signal == "none":
+        # Based on the Agent's <experience_note> and not verified by a result: the evidence says
+        # so. A test, build, review or member signal is stronger and stays the signal.
+        evidence["signal"] = "agent_note"
+    scratch = _ExperienceSnapshot(cards, evidence)
+    legacy = Episode(
+        id=episode["id"],
+        space_id=episode["space_id"],
+        topic_ids=[topic_id],
+        conversation_id=episode.get("conversation_id") or "",
+        messages=[
+            Msg(
+                id=reference["message_id"],
+                role=ROLE_MEMBER,
+                text=draft["quote"],
+                chat_time=draft["chat_time"],
+                user_id=author,
+            ),
+        ],
+    )
+    experience.apply(
+        scratch, legacy, card, action, target, merged, reply.get("reason") or guard_reason
+    )
+    # The new card, or the card this draft confirmed, updated or refuted, gains its citations.
+    cited_ids = {card.id} if action in (EXP_ADD, "add_opposed") else {getattr(target, "id", "")}
+    for key, updated in scratch.cards.items():
+        if key not in scratch.modified:
+            continue
+        result = scratch.export(updated)
+        home = homes.get(key, snapshot)
+        rows = list(home["experiences"])
+        index = next((i for i, row in enumerate(rows) if row["id"] == key), None)
+        prior = rows[index] if index is not None else {}
+        cited = draft.get("citations") or [] if key in cited_ids else []
+        if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
+            result["citations"] = citations
+        if home is not snapshot:
+            # A revised card of another Topic now also belongs to this Episode's Topic.
+            result["topic_ids"] = list(
+                dict.fromkeys([*(result.get("topic_ids") or [home["id"]]), topic_id])
+            )
+        if index is None:
+            rows.append(result)
+        else:
+            rows[index] = result
+        home["experiences"] = rows
