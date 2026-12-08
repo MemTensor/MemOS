@@ -193,8 +193,9 @@ def apply(
     card.session_id = card.session_id or ep.conversation_id
     card.user_id = card.user_id or author
     card.author_ids = card.author_ids or [author]
-    if ep.topic_id and ep.topic_id not in card.topic_ids:
-        card.topic_ids.append(ep.topic_id)
+    for topic_id in ep.topic_ids:
+        if topic_id not in card.topic_ids:
+            card.topic_ids.append(topic_id)
     signaled = card.signal not in ("", "none", None)
 
     if action in (EXP_ADD, "add_opposed"):
@@ -257,8 +258,9 @@ def apply(
     if k.confidence < CONF_MIN:
         k.node_status = "archived"
     k.sources.append(ev)
-    if ep.topic_id and ep.topic_id not in k.topic_ids:
-        k.topic_ids.append(ep.topic_id)
+    for topic_id in ep.topic_ids:
+        if topic_id not in k.topic_ids:
+            k.topic_ids.append(topic_id)
     store.put_experience(k, expected_rev=target.rev)
     return {
         "op": action,

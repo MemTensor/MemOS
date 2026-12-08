@@ -250,10 +250,10 @@ def decide(draft: DecisionDraft, row: dict[str, Any], candidates: dict[str, Deci
 # ── 𝒲 状态转移 ─────────────────────────────────────────────────────────────
 
 
-def new_decision(draft: DecisionDraft, ep: Episode, topic_id: str) -> Decision:
+def new_decision(draft: DecisionDraft, ep: Episode, topic_ids: list[str]) -> Decision:
     d = Decision(
         space_id=ep.space_id,
-        topic_id=topic_id,
+        topic_ids=list(topic_ids),
         content=draft.content or "",
         time=draft.time,
         user_ids=[draft.user_id],

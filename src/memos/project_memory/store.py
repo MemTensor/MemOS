@@ -75,7 +75,7 @@ def _entry_row(hit, semantic):
     return {
         "id": entry.id,
         "space_id": entry.space_id,
-        "topic_id": entry.topic_id,
+        "topic_ids": list(entry.topic_ids),
         "kind": entry.entry_type,
         "current": False,  # the current-conversation boost is for topics only
         "measure": 1 - hit.score if semantic else hit.score,
@@ -180,7 +180,7 @@ def _items(snapshot):
 def _component(header, item):
     return {
         **item,
-        "topic_id": header["id"],
+        "topic_ids": [header["id"]],
         "space_id": header["space_id"],
         "topic_name": header["topic_name"],
     }
@@ -205,7 +205,7 @@ def _search_entry(entry, topic, score: float) -> dict:
     data = {
         **_search_statement(entry),
         "id": entry.id,
-        "topic_id": topic.id,
+        "topic_ids": list(entry.topic_ids),
         "space_id": topic.space_id,
         "relativity": score,
     }
@@ -392,7 +392,8 @@ class RetrievalStore:
         )
         partial |= missing
         for score, rank, row in _rank_topics(text, vec, session):
-            entries[row["topic_id"]].append((score, rank, row))
+            for topic_id in row["topic_ids"]:
+                entries[topic_id].append((score, rank, row))
 
         def priority(tid):
             root = roots.get(tid, (0, 0, None))
@@ -560,7 +561,7 @@ class RetrievalStore:
             return None
         if time_filter and not time_filter.matches(entry.create_time, entry.update_time):
             return None
-        topics = self.db.get_topics_detail(None, [entry.topic_id], with_entries=False)
+        topics = self.db.get_topics_detail(None, list(entry.topic_ids), with_entries=False)
         if not topics or not _in_scope(scope, topics[0]):
             return None
         self._fill_submitters([entry])
