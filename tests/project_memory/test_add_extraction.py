@@ -964,3 +964,25 @@ def test_extraction_windows_keep_a_multiple_user_request_intact():
     assert [row["id"] for row in first["prior"]] == ["earlier"]
     assert not second["prior"]
     assert "previous_summary" not in second
+
+
+def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits():
+    from memos.project_memory.add_extraction import extraction_prompt
+    from memos.project_memory.add_limits import LIMITS
+
+    prompt = extraction_prompt()
+    for name in (
+        "task_intent",
+        "problem",
+        "technical_context",
+        "failed_shape",
+        "principle",
+        "validation",
+        "signal",
+        "status",
+    ):
+        assert f"- {name}（" in prompt, name
+    for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
+        assert value in prompt
+    for kind in ("decision", "timeline", "experience"):
+        assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
