@@ -307,8 +307,21 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
         a["topic"]["id"]: sorted(ep["id"] for ep in a["episodes"]) for a in plan["assignments"]
     }
     edits = {edit["topic"]["id"]: edit for edit in changes["topics"]}
-    if targets != {tid: sorted(e["episode_ids"]) for tid, e in edits.items()}:
+    if targets != {tid: sorted(e["episode_ids"]) for tid, e in edits.items() if tid in targets}:
         raise EpisodeFenceError("Entry work differs from the stored Topic assignments")
+    # A recall moved a draft into an entry of another Topic: that Topic is written too, but
+    # only for the Episodes this change set owns.
+    scoped_ids = {eid for eids in targets.values() for eid in eids}
+    recalled = set(changes.get("recalled_topic_ids") or [])
+    for tid, edit in edits.items():
+        if tid in targets:
+            continue
+        if (
+            tid not in recalled
+            or not edit["episode_ids"]
+            or not set(edit["episode_ids"]) <= scoped_ids
+        ):
+            raise EpisodeFenceError("Entry work touches a Topic it was not assigned")
 
     cursor.execute(
         """SELECT t.id FROM topics t WHERE t.space_id=%s AND t.id=ANY(%s)
