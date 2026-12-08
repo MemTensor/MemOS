@@ -51,7 +51,7 @@ class EntryStep(AddStep):
         if any("metadata" not in assignment for assignment in plan["assignments"]):
             # A plan S3 stored before it generated the summary (an earlier release).
             plan = attach_metadata(self.ctx.hub, plan)
-        plan = refresh_topic_plan(self.store, plan)
+        plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
         changeset = index_changeset(
             prepare_merge(self.ctx.hub, plan),
             self.ctx.embedder,
