@@ -113,7 +113,7 @@ def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space
     drain(project_db, steps)
     second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
-    # The second Episode carries Formation: both go to one new Topic in stage 3.
+    # The second Episode carries the plan assigning both Episodes to one new Topic.
     (topic,) = add_store.read_topics("s")
     assert (topic["space_id"], topic["topic_name"]) == ("s", "Connection pool sizing")
     carrier = add_store.load_episode(second)
@@ -125,10 +125,11 @@ def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space
     attached = carrier["topic_plan"]
     assert [a["topic"]["id"] for a in attached["assignments"]] == [topic["id"]]
     assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
-    moved = add_store.load_episode(first)
-    assert (moved["outcome"], moved["topic_id"], moved["staged_status"]) == (
-        "committed", topic["id"], "moved"
-    )  # fmt: skip
+    assert {episode["id"] for episode in attached["assignments"][0]["episodes"]} == {first, second}
+    staged = add_store.load_episode(first)
+    assert staged["outcome"] == "staged"
+    assert staged["staged_status"] == "moved"
+    assert staged["topic_id"] is None and staged["topic_ids"] == []
     # S3 generated the summary and description into the plan; S4 commits them.
     assert attached["assignments"][0]["metadata"] == {
         "topic_summary": "Connection pool",
