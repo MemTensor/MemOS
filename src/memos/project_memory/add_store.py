@@ -78,7 +78,7 @@ EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, 
        e.previous_episode_id, e.topic_ids, e.episode_summary, e.first_chat_time, e.last_chat_time,
        e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage,
        j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
-       j.organize_result, j.topic_ids, j.error, j.update_time"""
+       j.organize_result, j.topic_ids AS receipt_topic_ids, j.error, j.update_time"""
 # The tenant of an Episode is the project of its Space.
 EPISODE_FROM = (
     "episodes e JOIN add_jobs j ON j.episode_id = e.id JOIN spaces sp ON sp.id = e.space_id"
@@ -147,7 +147,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **row,
         # Not a column any more: the result of the stage, topic_ids and drafts.
-        "outcome": add_outcome(row["stage"], row["topic_ids"], row["drafts"]).value,
+        "outcome": add_outcome(row["stage"], row.get("receipt_topic_ids"), row["drafts"]).value,
         "organize_result": data,
         "conversation_id": conversation_id_of(row["conversation_key"]),
         "state": state,
@@ -167,7 +167,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "boundary": kept.get("boundary"),
         "topic_plan": kept.get("topic_plan"),
         "commit_key": receipt.get("commit_key"),
-        "result": {**receipt, "topic_ids": list(row["topic_ids"] or [])},
+        "result": {**receipt, "topic_ids": list(row.get("receipt_topic_ids") or [])},
         "created_topic_ids": receipt.get("created_topic_ids") or [],
         "warnings": kept.get("warnings") or [],
         "last_error": kept.get("last_error"),
@@ -468,7 +468,7 @@ class PostgresAddStore:
                                AND m.conversation_key = e.conversation_key
                                AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
                                AND m.agent_id IS NOT NULL ORDER BY m.message_seq LIMIT 1) AS agent_id,
-                           p.topic_ids AS previous_topics, pj.topic_ids AS previous_topic_ids,
+                           p.topic_ids AS previous_topic_ids, pj.topic_ids AS previous_receipt,
                            pj.organize_result->'staged' AS previous_staged
                     FROM {EPISODE_FROM}
                       LEFT JOIN episodes p ON p.id = e.previous_episode_id
@@ -481,7 +481,7 @@ class PostgresAddStore:
         staged = []
         for row in rows:
             previous_topics = list(row.pop("previous_topic_ids") or [])
-            previous_receipt = row.pop("previous_topic_ids")
+            previous_receipt = row.pop("previous_receipt")
             previous_staged = row.pop("previous_staged") or {}
             episode = episode_view(row)
             episode["previous"] = (
