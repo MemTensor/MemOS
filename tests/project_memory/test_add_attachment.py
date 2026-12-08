@@ -94,11 +94,13 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
     attached = attach_formation(store, plan)
     assert pending_formation_plans(store, "space") == [attached]
     assert attach_formation(store, plan) == attached
-    assert store.read_staged("space") == []
+    assert [episode["id"] for episode in store.read_staged("space")] == ["staged"]
     assert store.read_space("space")["formation_version"] == 1
-    assert (
-        store.load_episode("staged")["topic_id"] == attached["attachment"]["created_topic_ids"][0]
-    )
+    (topic_id,) = attached["attachment"]["created_topic_ids"]
+    assert attached["assignments"][0]["topic"]["id"] == topic_id
+    episode = store.load_episode("staged")
+    assert episode["topic_id"] == topic_id
+    assert episode["topic_ids"] == []
 
 
 @pytest.mark.parametrize("standalone", [False, True])
