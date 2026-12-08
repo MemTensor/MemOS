@@ -4,7 +4,7 @@ import pytest
 
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 
 
 class Writer:
@@ -144,6 +144,153 @@ def test_invalid_model_result_does_not_turn_into_a_skip():
     writer = Writer({"episode_summary": "some text"})
     with pytest.raises(ModelError):
         extract_episode(writer, {"id": "episode"}, [row("msg", "user", "更新项目版本")])
+
+
+class SoftJudge(Writer):
+    """Answers the soft checks by scope; the extraction answers stay in `answers[0]`."""
+
+    def __init__(self, output, answers):
+        super().__init__(output)
+        self.by_scope = answers
+        self.asked = []
+
+    def judge(self, scope, state, questions):
+        self.asked.append((scope, state, questions))
+        return self.by_scope.get(scope, {})
+
+
+def test_key_tokens_tolerate_written_forms_of_the_same_value():
+    from memos.project_memory.add_evidence import unwitnessed_tokens
+
+    assert not unwitnessed_tokens("超时 500ms，阈值 1.0", "超时 500 ms，阈值 1")
+    assert unwitnessed_tokens("阈值 1", "阈值 10") == {"1"}
+
+
+def test_a_path_like_source_path_is_a_hint_and_the_quote_is_found_in_the_attachment():
+    message = row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[{"part_index": 1, "type": "file", "filename": "spec.md",
+                      "status": "done", "text": "连接池大小固定为 8。"}],
+    )  # fmt: skip
+    output = {
+        "episode_summary": "按规范调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池大小固定为 8", "message_id": "ask",
+            "source_path": "/content/spec.md", "quote": "连接池大小固定为 8",
+        }],
+    }  # fmt: skip
+
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [message])["drafts"]
+
+    assert draft["source_refs"][0]["source_path"] == "/attachments/0/text"
+
+
+def test_a_member_attachment_statement_authorizes_a_decision():
+    message = row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[{"part_index": 1, "type": "file", "filename": "spec.md",
+                      "status": "done", "text": "连接池大小固定为 8。"}],
+    )  # fmt: skip
+    output = {
+        "episode_summary": "按规范调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池大小固定为 8", "message_id": "ask",
+            "source_path": "/attachments/0/text", "quote": "连接池大小固定为 8",
+        }],
+    }  # fmt: skip
+
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [message])["drafts"]
+
+    assert draft["origin"] == "member"
+
+
+def test_a_quote_written_differently_is_still_the_same_statement():
+    message = row("ask", "user", "他说：“按 PG17 做”，先把 500 ms 的超时改掉。", role_id="alice")
+    output = {
+        "episode_summary": "版本与超时",
+        "drafts": [{
+            "kind": "decision", "content": "按 PG17 做", "message_id": "ask",
+            "quote": "按 pg17 做，先把500ms的超时改掉",
+        }],
+    }  # fmt: skip
+
+    result = extract_episode(Writer(output), {"id": "e"}, [message])
+
+    (draft,) = result["drafts"]
+    assert draft["quote"] == message["content"][4:29]
+
+
+def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
+    message = row("ask", "user", "连接池改成 8 个连接，超时就没了。", role_id="alice")
+    output = {
+        "episode_summary": "调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池 8 个", "message_id": "ask",
+            "quote": "把连接池设成 8 个连接",
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(
+        output,
+        {
+            "episode.quote.semantic": {
+                "same": Answer("same", "yes"),
+                "field": Answer("field", "/content"),
+            }
+        },
+    )
+
+    (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
+
+    assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
+        "episode.quote.semantic"
+    ]
+    assert draft["source_refs"][0]["message_id"] == "ask"
+    assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
+
+
+def test_a_missing_value_the_model_confirms_is_not_replaced():
+    message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
+    output = {
+        "episode_summary": "超时时间",
+        "drafts": [{
+            "kind": "decision", "content": "超时时间设为 500ms", "message_id": "one",
+            "quote": "超时时间设成 500 毫秒",
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(
+        output, {"episode.content.witnessed": {"faithful": Answer("faithful", "yes")}}
+    )
+
+    result = extract_episode(judge, {"id": "e"}, [message])
+
+    (draft,) = result["drafts"]
+    assert draft["content"] == "超时时间设为 500ms"
+    assert all(note["reason"] != "content_replaced_by_quote" for note in result["draft_notes"])
+
+
+def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
+    ask = row("ask", "user", "导出偶尔超时，先查连接池再改", role_id="alice")
+    reply = row("fix", "assistant", "连接池上限调到 16 后不再超时")
+    tool = row("run", "tool", "pytest tests/export ... 12 passed in 0.8s")
+    output = {
+        "episode_summary": "导出超时排查",
+        "drafts": [{
+            "kind": "experience", "content": "导出超时先查连接池上限", "message_id": "fix",
+            "quote": "连接池上限调到 16 后不再超时", "origin": "delegated",
+            "card": {"principle": "先查连接池上限", "validation": "导出用例全部通过", "signal": "test"},
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(output, {"episode.experience.validation": {"witnessed": Answer("w", "yes")}})
+
+    (draft,) = extract_episode(judge, {"id": "e"}, [ask, reply, tool])["drafts"]
+
+    assert draft["card"]["validation_witnessed"] is True
 
 
 def test_unwitnessed_value_falls_back_to_the_source_words():
