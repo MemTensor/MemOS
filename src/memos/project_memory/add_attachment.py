@@ -32,13 +32,15 @@ def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
     """Keep only Episodes that still belong to the original Topic after deletion."""
     assignments = plan["assignments"]
     episode_ids = [ep["id"] for group in assignments for ep in group["episodes"]]
+    # Only Topics that still exist count: another storage client may have deleted a Topic
+    # without trimming the Episode's array, and an assignment aimed at it is already gone.
     cur.execute(
-        """SELECT e.id, e.topic_ids FROM episodes e
+        """SELECT e.id, ARRAY(SELECT t.id FROM topics t
+                              WHERE t.id = ANY(e.topic_ids) AND t.space_id = e.space_id) AS topic_ids
+           FROM episodes e
            JOIN add_jobs j ON j.episode_id=e.id
            JOIN spaces s ON s.id=e.space_id
-           WHERE e.space_id=%s AND e.id=ANY(%s) AND cardinality(e.topic_ids) > 0
-             AND NOT EXISTS (SELECT 1 FROM topics t
-                             WHERE t.id = ANY(e.topic_ids) AND t.space_id <> e.space_id)
+           WHERE e.space_id=%s AND e.id=ANY(%s)
              AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)""",
         (plan["space_id"], episode_ids),
     )
