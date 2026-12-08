@@ -220,6 +220,26 @@ def test_usage_without_provider_counts_is_not_complete(store, project_db):
     assert metrics["usage"]["complete"] is False
 
 
+def test_a_job_without_task_owners_keeps_status_readable(store, project_db):
+    """A row whose hand-off lost task_owners has no accepted_at; metrics must not crash."""
+    with store.transaction() as cursor:
+        cursor.execute(
+            """INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
+                                     message_seq_end, first_chat_time, last_chat_time)
+               VALUES ('no-owner', 'test', 'chat', 1, 1, now(), now())"""
+        )
+        cursor.execute(
+            """INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+                                     stage, accept_time)
+               VALUES ('no-owner', 'test', 'chat', 'member', ARRAY['task-x'], 5, now())"""
+        )
+    with store.transaction(readonly=True) as cursor:
+        metrics = task_metrics(cursor, "project", "task-x", None)
+    assert metrics["accepted_at"] is None
+    assert metrics["episodes"][0]["outcome"] == "skipped"
+    json.dumps(metrics)
+
+
 def _event(kind, seconds, **detail):
     return {
         "event": kind,
