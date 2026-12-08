@@ -72,6 +72,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     due = accept.close_due()
     assert len(due) == 2
     assert accept.close_due() == []
+    # Closing the Episode queues its work: stage 1 is running until S1..S4 finish.
     active = task_status(add_store, project_db, "task-a")
     assert active["status"] == "running"
     assert active["memory_views"]["project"]["open_episode_messages"] == 0
@@ -92,6 +93,30 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (3, 2)
     (job,) = [row for row in _jobs(add_store) if row["episode_id"] == episode_id]
     assert job["previous_episode_id"] == reopened["previous"]["id"]
+
+
+def test_status_counts_stored_messages_not_sequence_holes(add_store, project_db):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store, db=project_db)
+    accept.accept(
+        SimpleNamespace(
+            project_id="project-a",
+            task_id="task",
+            user_id="member-a",
+            space_ids=["space-a"],
+            session_id="chat",
+            messages=[
+                {"role": "user", "message_id": "ask", "content": "Ship the text"},
+                {"role": "system", "message_id": "system", "content": "Synthetic instruction."},
+                {"role": "assistant", "message_id": "reply", "content": "Shipped."},
+            ],
+        )
+    )
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT message_id FROM messages ORDER BY message_seq")
+        assert [row["message_id"] for row in cursor.fetchall()] == ["ask", "reply"]
+    project = task_status(add_store, project_db, "task")["memory_views"]["project"]
+    assert project["open_episode_messages"] == 2
 
 
 @pytest.mark.parametrize("due", [True, False], ids=["timer", "flush"])
@@ -148,6 +173,32 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
         assert cursor.fetchone()["count"] == 3
         cursor.execute("SELECT turn_seq FROM messages ORDER BY message_seq")
         assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 3]
+
+
+def test_a_request_without_a_conversation_id_closes_once_at_its_last_message(add_store, project_db):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store, db=project_db)
+    messages = []
+    for index in range(3):
+        messages.append({"role": "user", "message_id": f"u{index}", "content": f"Turn {index}"})
+        messages.append(
+            {"role": "assistant", "message_id": f"a{index}", "content": f"Reply {index}"}
+        )
+    receipt = accept.accept(
+        SimpleNamespace(
+            project_id="project-a",
+            task_id="task-a",
+            user_id="member-a",
+            space_ids=["space-a"],
+            session_id=None,
+            messages=messages,
+        )
+    )
+    (episode_id,) = receipt.closed_episode_ids
+    episode = add_store.load_episode(episode_id)
+    assert (episode["message_seq_start"], episode["message_seq_end"]) == (1, 6)
+    assert episode["close_reason"] == "no_conversation"
+    assert [job["episode_id"] for job in _jobs(add_store)] == [episode_id]
 
 
 def test_redelivery_with_changed_content_is_a_new_message_and_no_conversation_closes(
@@ -386,6 +437,20 @@ def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
     episode = add_store.load_episode(closed)
     assert episode["close_reason"] == "turn_count"
     assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3"]
+
+
+def test_a_rowless_message_does_not_split_the_open_episode(add_store):
+    """A system message takes a message_seq but stores no row; the next batch still continues
+    the Episode's stored range and only messages of another Space may split it."""
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    first = _request("task-a", "message-a")
+    first.messages.append({"role": "system", "message_id": "context", "content": "context"})
+    assert accept.accept(first).closed_episode_ids == []
+    # The system message took seq 2 (no row); the user message of the next batch is seq 3.
+    assert accept.accept(_request("task-b", "message-b")).closed_episode_ids == []
+    (job,) = _jobs(add_store)
+    assert (job["stage"], job["previous_episode_id"]) == (0, None)
 
 
 def test_interleaved_messages_of_another_space_split_the_range(add_store):

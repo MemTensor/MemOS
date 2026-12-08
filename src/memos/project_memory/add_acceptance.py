@@ -297,7 +297,7 @@ class AddAcceptance:
     ) -> list[str]:
         """Append this request's turns to the Space's open Episode, closing it at every reason
         M02 gives here (`CloseRules`): idle, a batch that does not continue the range, turn
-        count, volume and the end of a request without a conversation id."""
+        count and volume. A request without a conversation id closes after its last Turn."""
         cursor.execute(
             f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
                        e.message_seq_start, e.message_seq_end
@@ -331,14 +331,14 @@ class AddAcceptance:
             count += 1
             size += turn.chars
             self._turn_event(cursor, ctx, episode["id"], turn)
-            reason = self.settings.after_turn(
-                turns=count,
-                characters=size,
-                has_conversation=bool(ctx.conversation_id),
-            )
+            reason = self.settings.after_turn(turns=count, characters=size)
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
+        if episode is not None and turns and not ctx.conversation_id:
+            # A request without a conversation id is one independent conversation: it closes
+            # after the request's last message, not after every Turn.
+            closed.append(self._close(cursor, episode["id"], "no_conversation", ctx.now))
         return closed
 
     @staticmethod

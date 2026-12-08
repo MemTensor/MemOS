@@ -186,6 +186,9 @@ class SegmentStep(AddStep):
         close = data.get("close") or {}
         now = self.ctx.clock()
         switch_close = {"reason": "work_switch", "at": close.get("at") or now.isoformat()}
+        # Narrowing job.task_ids for the first segment must not hide the Tasks that only appear
+        # in a later segment: each segment looks them up in the whole list.
+        all_tasks = list(job.task_ids)
         episodes: list[Episode] = []
         jobs: list[AddJob] = []
         moved_turns: list[list[str]] = []
@@ -193,7 +196,7 @@ class SegmentStep(AddStep):
         for index, (start, end) in enumerate(zip(starts, ends, strict=True)):
             times = [m["chat_time"] for m in messages if start <= m["message_seq"] <= end]
             spans = _ranges(ranges, start, end)
-            tasks = [task for task in job.task_ids if task in spans] or list(spans)
+            tasks = [task for task in all_tasks if task in spans] or list(spans)
             last = index == len(starts) - 1
             segment_data = {
                 key: value

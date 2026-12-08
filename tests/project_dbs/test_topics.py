@@ -152,7 +152,7 @@ def test_create_then_get_full_topic(db, space):
     assert d.id and d.version == 1 and d.create_time and d.update_time
     assert (d.topic_id, d.space_id, d.status) == (topic_id, space.id, EntryStatus.ACTIVE)
     (h,) = d.history
-    assert h.id and h.id != d.id and h.reason == "改用B" and h.change_sources[0].message_id == "m7"
+    assert h.id and h.id != d.id and h.reason == "改用B" and h.change_source.message_id == "m7"
     (c,) = d.conflicts
     assert c.id and (c.content, c.user_ids, c.chat_time) == ("方案C", ["user_b"], at(11))
     assert d.extra.sources[0].quote == "用B"
