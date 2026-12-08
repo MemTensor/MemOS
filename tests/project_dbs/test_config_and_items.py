@@ -280,7 +280,8 @@ def test_conflict_card_carries_id_and_source():
     card = ConflictCard(
         id="c1", content="C", chat_time=NOW, user_ids=["b"], sources=[EntrySource(message_id="m")]
     )
-    assert card.model_dump()["sources"][0]["message_id"] == "m"
+    # The list input is the compatibility form; the card stores the single source it maps to.
+    assert card.model_dump()["source"]["message_id"] == "m"
 
 
 def test_message_attachment_items():

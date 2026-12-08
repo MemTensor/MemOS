@@ -340,6 +340,11 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
     assert project["open_episode_messages"] == 0
     assert project["metrics"]["completed_at"] is not None
     assert project["error"] is None
+    assert {k: task["memory_views"][k] for k in ("added", "updated", "deleted")} == {
+        "added": 0,
+        "updated": 1,
+        "deleted": 0,
+    }
     assert seen[-1]["prefer_running"] is True
 
     # The same add also wrote personal memory that is still running: the merged task runs.
@@ -393,13 +398,14 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         return http.client.get("/product/scheduler/status", params=params)
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="pm_task-1", user_id="member")
+    accepted = add(http, space_id, task_id="pm_task-1")
+    assert accepted.status_code == 200, accepted.text
     for params in ({}, {"user_id": ""}):
         response = status(task_id="pm_task-1", **params)
         assert response.status_code == 200, (params, response.text)
         (task,) = response.json()["data"]
         assert task["task_id"] == "pm_task-1" and task["status"] == "completed"
-        assert set(task["memory_views"]) == {"project"}
+        assert task["memory_views"]["updated"] == 0
         project = task["memory_views"]["project"]
         assert project["memory_ids"] == []
         assert project["open_episode_messages"] == 1
@@ -442,6 +448,7 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
     assert failed["status"] == "failed"
     project = failed["memory_views"]["project"]
     assert project["memory_ids"] == ["topic_kept", "topic_second"]
+    assert failed["memory_views"]["updated"] == 2
     assert project["error"] == {"code": "EXTRACT_FAILED", "message": "model unavailable"}
 
     open_task(http, space_id, task_id="staged", stage=5, conversation="e",

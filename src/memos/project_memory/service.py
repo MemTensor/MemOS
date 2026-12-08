@@ -93,27 +93,39 @@ class ProjectMemoryService:
             return None
         status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)
         memory_ids = sorted({topic for job in jobs for topic in job.topic_ids or []})
-        # A message accepted into several Spaces counts once.
-        open_messages = {
-            (job.conversation_key, seq)
+        # The Task's still-open messages, counted from the stored rows: message_seq may have
+        # holes (system messages take no row), so an integer span would overcount.
+        open_spans = [
+            (job.space_id, job.conversation_key, *span)
             for job in jobs
             if job.stage == AddStage.EPISODE_OPEN and (span := _task_range(job, task_id))
-            for seq in range(span[0], span[1] + 1)
-        }
+        ]
         with self.store.transaction(readonly=True) as cursor:
+            open_messages = _open_message_count(cursor, open_spans)
             metrics = task_metrics(cursor, None, task_id, None)
         project: dict[str, Any] = {
             "memory_ids": memory_ids,
-            "open_episode_messages": len(open_messages),
+            "open_episode_messages": open_messages,
             # Timing and attributed model usage; completed_at stays null while an Episode is open.
             "metrics": metrics,
         }
         if status == "failed":
-            for job in jobs:
-                if job.error is not None and (error := job.error.model_dump(mode="json")):
-                    project["error"] = error
-                    break
-        return {"task_id": task_id, "status": status, "memory_views": {"project": project}}
+            # Synchronous Add replay uses the stored error; the status API only exposes IDs.
+            # An empty error object (JsonPart() is truthy) is not an error.
+            error = next(
+                (
+                    dumped
+                    for job in jobs
+                    if job.error is not None and (dumped := job.error.model_dump(mode="json"))
+                ),
+                None,
+            )
+            if error is not None:
+                project["error"] = error
+        # This Task's receipt: every committed Topic is an update of the project view (Add never
+        # creates a personal-memory counter here, and deleting is a Space-level action).
+        views = {"added": 0, "updated": len(memory_ids), "deleted": 0, "project": project}
+        return {"task_id": task_id, "status": status, "memory_views": views}
 
 
 # ═════════════════════════════════ 参数整理 ══════════════════════════════════
@@ -139,3 +151,26 @@ def _task_range(job: Any, task_id: str) -> list[int] | None:
     """The Task's message_seq range in this Episode (organize_result.task_ranges)."""
     organize = job.organize_result.model_dump(mode="json") if job.organize_result else {}
     return (organize.get("task_ranges") or {}).get(task_id)
+
+
+def _open_message_count(cursor: Any, spans: list[tuple[str, str, int, int]]) -> int:
+    """Stored messages inside these (space, conversation, seq range) spans.
+
+    message_seq may have holes (a system message takes a seq but no row), so the count comes
+    from the messages table; a message accepted into several Spaces counts once."""
+    if not spans:
+        return 0
+    values = ", ".join(["(%s, %s, %s, %s)"] * len(spans))
+    params = [value for span in spans for value in span]
+    cursor.execute(
+        f"""SELECT count(*) AS total FROM (
+                SELECT DISTINCT m.conversation_key, m.message_seq
+                FROM messages m
+                JOIN spaces sp ON sp.project_id = m.project_id
+                JOIN (VALUES {values}) AS span(space_id, conversation_key, seq_start, seq_end)
+                  ON sp.id = span.space_id
+                 AND m.conversation_key = span.conversation_key
+                 AND m.message_seq BETWEEN span.seq_start AND span.seq_end) d""",
+        params,
+    )
+    return int(cursor.fetchone()["total"])
