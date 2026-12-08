@@ -15,7 +15,7 @@ from memos.project_memory.add_queue.steps import (
 from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
-from tests.project_memory.helpers import drain
+from tests.project_memory.helpers import drain, extract_reply, model_hub
 from tests.project_memory.test_add_topics import _add, hub_for
 
 
@@ -99,10 +99,10 @@ def _lane_hub():
     """The seed message is a decision that Formation makes a Topic of; later Episodes attach to
     the first recalled Topic. "Pool size ..." restates the decision (reaffirm); anything else is
     a timeline record and an experience."""
-    hub = Mock()
+    hub = model_hub()
 
     def write(scope, _prompt, inputs):
-        if scope == "episode.extract":
+        if scope == "episode.summary" or scope.startswith("episode.extract."):
             message = inputs["episode"][0]
             text = message["content"]
             draft = {"message_id": message["id"], "quote": text, "content": text}
@@ -113,14 +113,17 @@ def _lane_hub():
                       {**draft, "kind": "experience",
                        "card": {"task_intent": "pool", "problem": text, "principle": text}}]
             )  # fmt: skip
-            return {"episode_summary": "connection pool sizing " + text, "drafts": drafts}
+            return extract_reply(
+                scope, {"episode_summary": "connection pool sizing " + text, "drafts": drafts}
+            )
         if scope == "episode.assign":
             if not inputs["candidates"]:
-                return {"action": "stage"}
-            return {"action": "attach", "topic_id": inputs["candidates"][0]["id"],
-                    "relationship": "same_work", "same_deliverable": True,
-                    "positive_basis": "same_goal", "independently_deliverable": False,
-                    "affects_existing_decisions": True}  # fmt: skip
+                return {"attachments": []}
+            return {"attachments": [{
+                "topic_id": inputs["candidates"][0]["id"], "relationship": "same_work",
+                "same_deliverable": True, "positive_basis": "same_goal",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True}]}  # fmt: skip
         if scope == "episode.formation":
             ids = [ep["id"] for ep in inputs["episodes"]]
             return {"clusters": [{"episode_ids": ids, "name": "Connection pool sizing",
@@ -132,6 +135,8 @@ def _lane_hub():
             return {"results": [{"n": 1, "decision_id": row["id"], "action": "reaffirm"}]}
         if scope == "exp.merge":
             return {"action": "add"}
+        if scope == "draft.repair":
+            return {"draft": inputs["draft"]}
         if scope == "episode.metadata":
             return {"summary": "Connection pool", "description": "Connection pool sizing"}
         raise AssertionError(f"Unexpected model operation {scope}")
@@ -207,7 +212,18 @@ def test_a_changed_entry_row_is_merged_again(add_store, project_db, space, monke
     (decision,) = before["decisions"]
     runs = _race(monkeypatch, project_db, ctx)
     late = runs[0][0]  # read first, wrote last: the decision row it reaffirmed had moved on
-    assert runs[-1] == (late, 1) and len(runs) == 3
+    # The conflict takes that one entry back to S2; the other Episode committed and no stage
+    # retry follows in place.
+    episode = add_store.load_episode(late)
+    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (2, "pending", 0)
+    retry = episode["organize_result"]["retry"]
+    assert retry["round"] == 1
+    assert [(row["kind"], row["reason"]) for row in retry["drafts"]] == [
+        ("decision", "version_conflict")
+    ]
+    # The repair round fixes that draft and S4 merges it again.
+    drain(project_db, [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
+                       TopicStep(project_db, ctx), EntryStep(project_db, ctx)])  # fmt: skip
     for eid in ids:
         episode = add_store.load_episode(eid)
         assert (episode["stage"], episode["outcome"], episode["attempt"]) == (5, "committed", 0)
