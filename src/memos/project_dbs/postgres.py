@@ -476,9 +476,15 @@ class PostgresProjectDB(BaseProjectDB):
         page: int = 1,
         size: int | None = 10,
         preview_size: int = 5,
+        *,
+        published_only: bool = False,
     ) -> Page[Topic]:
         params: list[Any] = [space_id]
         where = "t.space_id = %s" + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+        if published_only:
+            # A Topic S3 created only as a plan is not published until S4 commits its entries
+            # (mark_topics writes committed_at at commit time). List shows published memory.
+            where += " AND t.extra->>'committed_at' IS NOT NULL"
         with self._tx() as cur:
             cur.execute(f"SELECT count(*) FROM {self.schema}.topics t WHERE {where}", params)
             total = cur.fetchone()[0]

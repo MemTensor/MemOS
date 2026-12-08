@@ -302,10 +302,13 @@ def task_metrics(
                 for task in episode["task_ids"]
             )
     weights, turns, methods = turn_weights(members, sizes)
+    own = episodes
 
+    # A job may have no task_owners entry (older rows, or a hand-off that lost it): its
+    # accepted_at is NULL and must not decide the Task's start time. When every owner row is
+    # missing, the start time is unknown and the timing fields stay null rather than guess.
     accepted = min(
-        (episode["accepted_at"] for episode in episodes if episode["accepted_at"] is not None),
-        default=None,
+        (row["accepted_at"] for row in own if row["accepted_at"] is not None), default=None
     )
     timelines = []
     task_usage = []
