@@ -16,6 +16,7 @@ from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_queue import worker as worker_module
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import ModelError
+from memos.project_memory.views import budget
 from tests.project_memory.helpers import (
     add_store_on,
     drain,
@@ -174,7 +175,7 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
         # async_mode is ignored: the request returns at once and the Workers finish it.
         assert (sync["status"], sync["success"]) == ("running", True)
         assert "memory_view" not in sync
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + budget(10)
         while runtime.status(sync["task_id"], "member")["status"] != "completed":
             assert time.monotonic() < deadline, "the Workers did not finish the Add"
             time.sleep(0.05)
@@ -183,7 +184,7 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
         assert runtime.status(task, "alice")["status"] == "completed"
         with store.transaction() as cur:
             cur.execute("UPDATE add_jobs SET close_due_time = now() WHERE stage = 0")
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + budget(10)
         while runtime.status(task, "alice")["memory_views"]["project"]["open_episode_messages"]:
             assert time.monotonic() < deadline, "the timer did not close the due Episode"
             time.sleep(0.05)
