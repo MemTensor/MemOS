@@ -154,8 +154,9 @@ def _check_scope(edit: dict, space: str) -> None:
 
 def _write_topics(
     cursor: Any, changeset: dict, scoped: dict[str, dict], accept_time: Any, key: str
-) -> tuple[dict[str, str], list[str]]:
-    """Write the changeset's Topics; returns placeholder -> stored id and the created ids."""
+) -> tuple[dict[str, str], list[str], list[dict]]:
+    """Write the changeset's Topics; returns placeholder -> stored id, the created ids and the
+    entries whose lane merge failed (everything else in the commit stands)."""
     space = changeset["space_id"]
     edits = sorted(changeset["topics"], key=lambda value: value["topic"]["id"])
     for edit in edits:
@@ -186,9 +187,14 @@ def _write_topics(
         ],
         updates=[_update(cursor, committed, edit, lanes=lanes) for edit in updates],
     )
+    failures: list[dict] = []
     try:
         results = write_change_set(
-            cursor, change_set, schema=current_schema(cursor), entry_lanes=lanes
+            cursor,
+            change_set,
+            schema=current_schema(cursor),
+            entry_lanes=lanes,
+            failures=failures,
         )
     except (SpaceClearedError, SpaceNotFoundError) as exc:
         raise EpisodeFenceError(str(exc)) from exc
@@ -216,7 +222,11 @@ def _write_topics(
                 marks["topic_embedding_model_id"] = model
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
-    return ids, created if created is not None else [ids[edit["topic"]["id"]] for edit in creates]
+    return (
+        ids,
+        created if created is not None else [ids[edit["topic"]["id"]] for edit in creates],
+        failures,
+    )
 
 
 def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
@@ -579,14 +589,23 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     for row in scoped.values():
         _fence(scope, row["accept_time"])
         _assert_witnesses(cursor, row)
-    ids, created = _write_topics(cursor, changeset, scoped, accepted, key)
+    ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
     if attached:
         _receipt_moved(cursor, changeset, ids, now, skip=current["id"])
     else:
         _write_staged_updates(cursor, changeset, scoped, ids, now, skip=current["id"])
         if formation:
             _advance_formation(cursor, space, now)
-    return _finalize_episode(cursor, changeset, current, key, ids, created, now)
+    receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
+    if failures:
+        # The failed entries go back to the merge (Stage 2), with the rest already committed.
+        receipt["entries_failed"] = failures
+        cursor.execute(
+            """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
+               WHERE episode_id = %s""",
+            (json_value({"entries_failed": failures}), episode_id),
+        )
+    return receipt
 
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
@@ -619,10 +638,10 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             _fence(scope, row["accept_time"])
             _assert_witnesses(cursor, row)
         key = f"formation:{space}:{formation['version']}"
-        ids, created = {}, []
+        ids, created, failures = {}, [], []
         if changeset["topics"]:
             accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
-            ids, created = _write_topics(cursor, changeset, scoped, accepted, key)
+            ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
         if attachment:
             _receipt_moved(cursor, changeset, ids, now, skip=None)
         else:
@@ -638,6 +657,8 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                 if u["topic_id"]
             },
         }
+        if failures:
+            result["entries_failed"] = failures
         if attachment:
             cursor.execute(
                 """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan')
