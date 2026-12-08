@@ -16,6 +16,7 @@ from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_queue import worker as worker_module
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import ModelError
+from memos.project_memory.store import RetrievalStore, Scope
 from tests.project_memory.helpers import add_store_on, drain, project_db_on
 
 
@@ -94,6 +95,7 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     {
                         "episode_ids": ids,
                         "name": "Connection pool sizing",
+                        "deliverable": "connection pool sizing",
                         "independently_deliverable": True,
                         "affects_existing_decisions": False,
                     }
@@ -271,7 +273,6 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
 
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
-    original_merge = add_runtime.prepare_merge
 
     def interrupt(_hub, _plan):
         raise ConnectionError("worker stopped after durable Topic assignment")
@@ -280,14 +281,16 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
         patch.setattr(add_runtime, "prepare_merge", interrupt)
         with pytest.raises(ConnectionError):
             runtime.flush("test")
-    assert store.staged_count("test") == 0
+    assert store.staged_count("test") == 2
+    assert len(add_runtime.pending_formation_plans(store, "test")) == 1
     assert store.read_topics("test")[0]["decisions"] == []
-    assert add_runtime.prepare_merge is original_merge
 
     (result,) = runtime.form_due_spaces()
 
     assert result["ran"] and result["created_topic_ids"] == [store.read_topics("test")[0]["id"]]
     assert len(store.read_topics("test")[0]["decisions"]) == 2
+    assert store.staged_count("test") == 0
+    assert add_runtime.pending_formation_plans(store, "test") == []
     assert [call.args[0] for call in hub.write.call_args_list].count("episode.formation") == 1
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
 
@@ -357,8 +360,15 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert decision["history"] == []
     (dissent,) = decision["conflicts"]
     assert (dissent["content"], dissent["user_ids"]) == (conflict, ["member"])
-    assert dissent["sources"][0]["message_id"] == "member"
-    assert dissent["sources"][0]["quote"] == conflict
+    assert dissent["source"]["message_id"] == "member"
+    assert dissent["source"]["quote"] == conflict
+
+    detail = RetrievalStore(project_db).get(Scope(None, None), decision["id"])
+    assert detail is not None
+    (public_conflict,) = detail["conflicts"]
+    assert public_conflict["sources"][0]["message_id"] == "member"
+    assert public_conflict["sources"][0]["quote"] == conflict
+
     moved = store.load_episode(old["id"])
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]
