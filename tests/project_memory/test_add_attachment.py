@@ -10,6 +10,7 @@ from memos.project_memory.add_attachment import (
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import jsonable
 from tests.project_memory import test_add_commit, test_committed_retrieval
+from tests.project_memory.helpers import model_hub
 from tests.project_memory.test_add_commit import commit
 
 
@@ -85,7 +86,7 @@ def test_stage3_persists_real_ownership_once_before_entries(store):
     assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
     assert topic["timeline"] == []
     current = store.load_episode("one")
-    assert current["topic_id"] == topic["id"] and current["topic_plan"] == attached
+    assert current["topic_ids"] == [topic["id"]] and current["topic_plan"] == attached
     assert current["outcome"] == "pending"
 
 
@@ -94,11 +95,13 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
     attached = attach_formation(store, plan)
     assert pending_formation_plans(store, "space") == [attached]
     assert attach_formation(store, plan) == attached
-    assert store.read_staged("space") == []
+    # The Episode keeps its Drafts, and stays in the staged list, until the Formation's own
+    # S4 writes its entries and its receipt.
+    assert [row["id"] for row in store.read_staged("space")] == ["staged"]
     assert store.read_space("space")["formation_version"] == 1
-    assert (
-        store.load_episode("staged")["topic_id"] == attached["attachment"]["created_topic_ids"][0]
-    )
+    assert store.load_episode("staged")["topic_ids"] == [
+        attached["attachment"]["created_topic_ids"][0]
+    ]
 
 
 @pytest.mark.parametrize("standalone", [False, True])
@@ -239,7 +242,7 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
     attached = attach(store, plan_for(eid, old, "reviewer"), eid)
     with store.transaction() as cur:
         cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id=%s", (eid,))
-    hub = Mock()
+    hub = model_hub()
     hub.write.return_value = {
         "results": [{"n": 1, "decision_id": did, "same_as": "current", "action": "join"}]
     }
@@ -254,7 +257,7 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
     commit(store, eid, index_changeset(edit, embed, 3, model_id="next"))
     with store.transaction(readonly=True) as cur:
         cur.execute(
-            "SELECT id, embedding::text AS vector FROM project_entries WHERE topic_id=%s",
+            "SELECT id, embedding::text AS vector FROM project_entries WHERE %s = ANY(topic_ids)",
             (old["id"],),
         )
         entries = {row["id"]: row["vector"] for row in cur.fetchall()}
