@@ -260,6 +260,7 @@ def extract_episode(
         "anchors": anchors,
         "agent_notes": agent_notes,
         "aliases": aliases,
+        "judge": getattr(hub, "judge", None),
     }
 
     def state() -> dict[str, Any]:
@@ -396,7 +397,7 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    _witness_validations(drafts, messages)
+    _witness_validations(drafts, messages, getattr(hub, "judge", None))
     result.update(
         episode_summary=summary_text if drafts else "",
         drafts=drafts,
