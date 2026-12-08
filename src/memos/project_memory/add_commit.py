@@ -69,10 +69,14 @@ def _quote_matches(row: dict, ref: dict, quote: str) -> bool:
     )
 
 
+_MEMBER_ROLES = {"user", "member"}
+_AGENT_ROLES = {"assistant", "agent"}
+
+
 def _assistant_precedes(proposal: dict, authorization: dict) -> bool:
     # message_seq orders the whole conversation, across Episodes.
     return (
-        proposal["role"] == "assistant"
+        proposal["role"] in _AGENT_ROLES
         and proposal["message_seq"] < authorization["message_seq"]
         and proposal["chat_time"] <= authorization["chat_time"]
         and proposal["accept_time"] <= authorization["accept_time"]
@@ -121,18 +125,19 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
             if row is None or row["witness_episode_id"] != episode["id"] or row["role"] == "system":
                 raise DraftWitnessError("Draft source must be a non-system message in its Episode")
             member = witnesses.get(ref["message_id"])
-            if member is None or member["origin_task_id"] != owner:
+            if member is None or ((member.get("origin_task_id") or member.get("task_id")) != owner):
                 raise DraftWitnessError("Draft Task does not match its member witness")
             if not _quote_matches(row, ref, draft["quote"]):
                 raise DraftWitnessError("Draft quote differs from the committed trajectory")
             if draft["kind"] == "decision":
-                author = row.get("role_id") or row["origin_user_id"]
-                if row["role"] != "user" or author not in draft["authors"]:
+                # Same reading as extraction: the member's own statement or their attachment.
+                author = row.get("role_id") or row.get("origin_user_id") or row.get("user_id")
+                if row["role"] not in _MEMBER_ROLES or author not in draft["authors"]:
                     raise DraftWitnessError(
                         "Decision authorization must be a member's original statement"
                     )
             if draft.get("origin") == "adopted" and (
-                row["role"] != "user"
+                row["role"] not in _MEMBER_ROLES
                 or ref not in (draft.get("authorizing_evidence_refs") or [])
                 or not _has_adoption_witness(draft, row, rows)
             ):

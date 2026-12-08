@@ -19,12 +19,15 @@ from memos.project_memory.add_evidence import (
     anchor_keys,
     message_witnesses,
     quote_ref,
+    resolve_quote,
     source_ref,
     text_at,
     unwitnessed_tokens,
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.types import as_list, stable_uuid, time_key
+
+from . import soft
 
 
 _GREETING = re.compile(
@@ -277,6 +280,7 @@ def _draft(
     notes: list[dict] | None = None,
     agent_notes: list[dict] | None = None,
     resolvable: dict[str, str] | None = None,
+    judge: Any | None = None,
 ) -> dict | None:
     def drop(reason: str) -> None:
         _note(notes, raw, reason)
@@ -292,18 +296,22 @@ def _draft(
         or not isinstance(field, str)
     ):
         return drop("invalid_shape")
-    ref = quote_ref(row, raw.get("quote"), field)
-    if ref is None and field != "/content":
-        # Models put the file a message is about into source_path ("/content/report.ts");
-        # the quote itself is still in the message body.
-        field = "/content"
-        ref = quote_ref(row, raw.get("quote"), field)
+    found = resolve_quote(row, raw.get("quote"), field)
+    if found is None:
+        # A quote whose wording differs from the source is judged by the model against the
+        # fields that exist, never guessed here; a path-like source_path is only a hint.
+        judged = soft.quote_meaning(judge, row, raw.get("quote") or "", field)
+        found = judged
     owner = _origin_task(member)
-    if not ref:
+    if found is None:
         return drop("quote_not_found")
+    field, ref = found
     if not owner:
         return drop("missing_task")
-    member_statement = row["role"] in _ROLE_MEMBER and field == "/content"
+    # A member's own attachment statement is still the member's own decision.
+    member_statement = row["role"] in _ROLE_MEMBER and (
+        field == "/content" or field.startswith("/attachments/")
+    )
     origin = raw.get("origin")
     if kind == "decision" and (not member_statement or origin == "delegated"):
         return drop("decision_not_from_member")
@@ -327,10 +335,13 @@ def _draft(
     supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
     witness = [raw["quote"], *contextual_text, *supporting, raw.get("_support_quote") or ""]
     if missing := unwitnessed_tokens(content, "\n".join(witness)):
-        # A value nothing in the Turn states is not stored; the source's own words are, so the
-        # member's (or Agent's) conclusion survives without the unsupported value.
-        _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
-        content = raw["quote"].strip()
+        # Numbers and names the rule could not find may still be the same value written
+        # differently; only the model can say so. Without that support the source's own words
+        # are stored, so the member's conclusion survives without the unsupported value.
+        joined = "\n".join(witness)
+        if not soft.content_witnessed(judge, content, joined, sorted(missing)):
+            _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
+            content = raw["quote"].strip()
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
     if not author:
@@ -419,12 +430,14 @@ def _note_basis(raw: dict, ref: dict, notes: list[dict]) -> dict | None:
     )
 
 
-def _witness_validations(drafts: Any, messages: list[dict]) -> None:
-    """Mark each experience whose stated validation occurs anywhere in this Episode.
+def _witness_validations(drafts: Any, messages: list[dict], judge: Any | None = None) -> None:
+    """Mark each experience whose stated validation is shown by this Episode's execution.
 
     Test, build and review results usually arrive in tool output or a later Agent reply,
     not in the one message an experience quotes, so the whole Episode is the witness. The
     Agent's `<experience_note>` blocks are not: a note claiming a result is no execution result.
+    A verbatim occurrence is witnessed by the rule; wording that differs is put to the model,
+    which reads the results instead of matching strings.
     """
     raw = "\n".join(
         f"{_EXPERIENCE_NOTE.sub(' ', message.get('content') or '')}\n"
@@ -435,8 +448,18 @@ def _witness_validations(drafts: Any, messages: list[dict]) -> None:
     for draft in drafts:
         card = draft.get("card") or {}
         validation = card.get("validation")
-        if draft["kind"] == "experience" and isinstance(validation, str) and validation.strip():
-            card["validation_witnessed"] = " ".join(validation.split()) in episode_text
+        if (
+            draft["kind"] != "experience"
+            or not isinstance(validation, str)
+            or not validation.strip()
+        ):
+            continue
+        if " ".join(validation.split()) in episode_text:
+            card["validation_witnessed"] = True
+        else:
+            card["validation_witnessed"] = soft.validation_witnessed(
+                judge, validation, episode_text
+            )
 
 
 def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
@@ -478,6 +501,7 @@ def _verify_drafts(
     kinds: frozenset[str] = frozenset(_KINDS),
     agent_notes: list[dict] | None = None,
     aliases: dict[str, str] | None = None,
+    judge: Any | None = None,
 ) -> tuple[list[dict], list[dict]]:
     by_id = {str(row["message_id"]): row for row in messages}
     witnesses = message_witnesses(messages)
@@ -528,6 +552,7 @@ def _verify_drafts(
             notes,
             agent_notes,
             resolvable,
+            judge,
         )
         if draft:
             valid[draft["draft_id"]] = draft
