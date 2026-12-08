@@ -73,7 +73,9 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
     assert len(due) == 2
     assert accept.close_due() == []
     # Closing the Episode queues its work: stage 1 is running until S1..S4 finish.
-    assert task_status(add_store, project_db, "task-a")["status"] == "running"
+    active = task_status(add_store, project_db, "task-a")
+    assert active["status"] == "running"
+    assert active["memory_views"]["project"]["open_episode_messages"] == 0
     assert {add_store.load_episode(eid)["close_reason"] for eid in due} == {"idle"}
     clock[0] += timedelta(minutes=15)
 
