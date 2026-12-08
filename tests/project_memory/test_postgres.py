@@ -18,6 +18,7 @@ from memos.api.product_models import GetMemoryResponse, ProjectSearchResponse, S
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.views import budget
 from tests.project_memory.helpers import add_store_on, project_db_on
 
 
@@ -257,7 +258,7 @@ def test_project_search_contract(client, service):
     (decision,) = project["decisions"]
     assert (decision["id"], decision["topic_ids"], decision["content"]) == (
         "decision-1",
-        "topic_db",
+        ["topic_db"],
         "release now",
     )
     assert decision["sources"] == [
@@ -265,7 +266,7 @@ def test_project_search_contract(client, service):
     ]
     assert set(decision) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
         "content",
         "create_time",
@@ -287,7 +288,7 @@ def test_project_search_contract(client, service):
     ]
     assert set(experience) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
         "content",
         "create_time",
@@ -480,8 +481,13 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     ).json()["data"]
     assert filtered["total"] == 1
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,create_time,update_time)
-          SELECT 'page-'||n,'A','topic','','',now(),now() FROM generate_series(1,51) n""")
+        # Published memory is listed: Add marks a Topic with committed_at once its first
+        # Episode is committed, so fixture Topics carry it too.
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                          create_time,update_time,extra)
+          SELECT 'page-'||n,'A','topic','','',now(),now(),
+                 '{"committed_at":"2020-01-01T00:00:00Z"}'::jsonb
+          FROM generate_series(1,51) n""")
     all_topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
     assert set(all_topics) == {"topic_detail_list", "total"}
     assert len(all_topics["topic_detail_list"]) == 10 and all_topics["total"] == 52
@@ -618,7 +624,7 @@ def test_read_and_list_contract(client, service):
     (timeline,) = project["timelines"]
     assert set(timeline) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
         "content",
         "create_time",
@@ -712,7 +718,9 @@ def test_project_search_latency(client, service):
         assert data["project_mem"]["topics"][0]["id"] == "topic_db"
     p95 = sorted(samples[1:])[47]
     print(f"Project HTTP search (10,000 topics): p95 {p95:.1f} ms")
-    assert p95 <= 500
+    # A shared remote database pays a network round trip per query: the same scale that
+    # widens the retrieval budget widens this bound, so it still catches real regressions.
+    assert p95 <= budget(500)
 
 
 def test_mixed_request_preserves_core_result_buckets_and_personal_id_fallback(client):
@@ -774,10 +782,11 @@ def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
     service.embed = None
     with sql(service.store) as cur:
         cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
-                          conversation_ids,create_time,update_time)
+                          conversation_ids,create_time,update_time,extra)
                        SELECT 't-'||n,'A','repair','', '',
                               CASE WHEN n=29 THEN '{builder}'::text[] ELSE '{}'::text[] END,
-                              now(), now() FROM generate_series(1,29) n""")
+                              now(), now(), '{"committed_at":"2020-01-01T00:00:00Z"}'::jsonb
+                       FROM generate_series(1,29) n""")
 
     def items(**kwargs):
         return search(client, "repair", **kwargs).json()["data"]["project_mem"]["topics"]
