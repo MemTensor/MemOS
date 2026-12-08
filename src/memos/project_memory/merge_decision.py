@@ -1,0 +1,224 @@
+"""Decision merge: one decision draft against the conclusions of its Topic and of recalled ones.
+
+A conclusion that disagrees is kept as a conflict row; only an explicit change or an adoption
+rewrites the current conclusion. The model only points at the decision and the item; the code
+decides the action (`decision.decide`).
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from memos.project_dbs.postgres_writer import stable_entry_id
+
+from . import decision
+from .add_limits import LIMITS, count_units, cut_at_sentence
+from .judge import ModelError
+from .merge_common import (
+    _extend,
+    _iso_utc,
+    _submitters,
+    _timeline_sources,
+    _with_source,
+    draft_source,
+)
+from .types import Decision, DecisionDraft, Episode
+
+
+if TYPE_CHECKING:
+    from .judge import ModelHub
+
+
+def _topic_decision(item: dict, episode: dict, topic_id: str) -> Decision:
+    payload = {
+        **item,
+        "space_id": episode["space_id"],
+        "topic_ids": [topic_id],
+        "time": _iso_utc(item.get("time")),
+    }
+    return Decision.from_node(item["id"], item["content"], {"project": payload})
+
+
+def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
+    return DecisionDraft(
+        message_id=item["source_refs"][0]["message_id"],
+        quote=item["quote"],
+        content=item["content"],
+        category=item.get("category")
+        if item.get("category") in decision.CATEGORIES
+        else "共同约定",
+        change_reason=item.get("reason_quote"),
+        # An explicit settlement ("就定这一项"): lets another member's statement take effect.
+        final=bool(item.get("final")),
+        user_id=item["authors"][0],
+        name=item.get("author_name") or item["authors"][0],
+        time=_iso_utc(item.get("chat_time")),
+        submitter_ids=_submitters(item, item["source_refs"][0]["message_id"]),
+        episode_id=episode_id,
+    )
+
+
+_REPLACED_DECISION_KEYS = {"history", "conflicts", "sources", "content", "time"}
+
+
+def _revision_text(name: str, old: str, new: str, limit: int | None = None) -> str:
+    """「name 将结论从「old」改为「new」」within the timeline limit, shortening both sides alike."""
+    limit = LIMITS.timeline if limit is None else limit
+    text = f"{name} 将结论从「{old}」改为「{new}」"
+    if count_units(text) <= limit:
+        return text
+    room = max((limit - count_units(f"{name} 将结论从「」改为「」")) // 2, 1)
+    old, new = (cut_at_sentence(side, room)[0] for side in (old, new))
+    return cut_at_sentence(f"{name} 将结论从「{old}」改为「{new}」", limit)[0]
+
+
+_SAME_OBJECT = (
+    "`new` 和 `existing` 是不是在给同一个对象定规则？对象指规则作用的那个具体事物，例如某个班次、"
+    "某类货品、某个接口、某个命令、某个文件、某张报表或某个配置项。对象不同时（如早班和夜班、"
+    "冷链货和冷冻货、写 README 和改表结构），即使规则写法一样、取值不同，也答 no；"
+    "对象相同、只是做法或取值不同，答 yes。"
+)
+
+
+def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
+    """False only when the judge says the two rule on different objects; any doubt keeps the plan."""
+    judge = getattr(hub, "judge", None)
+    if judge is None:
+        return True
+    state = {
+        "new": {"content": draft.content, "quote": draft.quote},
+        "existing": {
+            "content": target.content,
+            "quote": next((s.quote for s in target.sources if s.quote), ""),
+        },
+    }
+    try:
+        answers = judge(
+            "dec.same_object",
+            state,
+            {"same": {"type": "noul", "route": "jev", "instructions": _SAME_OBJECT}},
+        )
+    except ModelError:
+        return True
+    return getattr((answers or {}).get("same"), "value", None) != "no"
+
+
+def _prepare_decision(
+    hub: ModelHub,
+    snapshot: dict,
+    episode: dict,
+    item: dict,
+    *,
+    timeline: bool = True,
+    recalled: list[tuple[str, dict, dict]] | None = None,
+) -> None:
+    """Merge one decision draft: add it, join an existing conclusion, record a disagreement,
+    rewrite the current conclusion, or resolve the disagreements.
+
+    A project memory holds conversations uploaded by many users. Conclusions that disagree —
+    across users or within one user over time — are kept as conflict rows instead of being
+    overwritten.
+    """
+    topic_id = snapshot["id"]
+    draft = _decision_draft(item, episode["id"])
+    candidates = {
+        row["id"]: _topic_decision(row, episode, topic_id) for row in snapshot["decisions"]
+    }
+    # Entries recalled from other Topics of the Space: the model judges them with this Topic's,
+    # and a revision of one is written back to the Topic it lives in.
+    homes = {row["id"]: snapshot for row in snapshot["decisions"]}
+    for home_id, home, row in recalled or []:
+        if row["id"] not in candidates:
+            candidates[row["id"]] = _topic_decision(row, episode, home_id)
+            homes[row["id"]] = home
+    prior = list(candidates.values())
+    model = (
+        decision.update(hub, [draft], prior, snapshot["topic_name"], require_complete=True)[0]
+        if prior
+        else {}
+    )
+    plan = decision.decide(draft, model, candidates)
+    chosen = candidates.get(plan.decision_id or "")
+    if (
+        chosen is not None
+        and plan.model_action == decision.OP_REWRITE
+        and not _same_object(hub, draft, chosen)
+    ):
+        plan = decision.Plan(
+            action=decision.OP_ADD,
+            model_action=plan.model_action,
+            reason=plan.reason,
+            guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
+        )
+    conversation = episode.get("conversation_id") or ""
+    target = candidates.get(plan.decision_id or "")
+    if target is None:
+        memory = decision.new_decision(
+            draft,
+            Episode(space_id=episode["space_id"], id=episode["id"], conversation_id=conversation),
+            [topic_id],
+        )
+        memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
+        snapshot["decisions"].append(
+            {
+                "id": memory.id,
+                **memory.to_project(),
+                "citations": list(item.get("citations") or []),
+            }
+        )
+        return
+    home = homes.get(target.id, snapshot)
+    index = next(i for i, row in enumerate(home["decisions"]) if row["id"] == target.id)
+    stored = home["decisions"][index]
+    memory, plan = decision.apply(target, plan, draft, conversation)
+    if memory is None:
+        return  # the speaker already backs that conclusion; nothing changes
+    statement = draft_source(draft, episode)
+    cited = list(item.get("citations") or [])
+    if plan.action in (decision.OP_JOIN, decision.OP_RESOLVE) and plan.same_as in (None, "current"):
+        # An additional statement backs the current conclusion.
+        sources = _with_source(stored.get("sources") or [], statement)
+        citations = list(dict.fromkeys([*(stored.get("citations") or []), *cited]))
+    elif plan.action in (decision.OP_CONFLICT, decision.OP_JOIN):
+        # The statement concerns a conflict; retain the current conclusion's provenance.
+        sources = list(stored.get("sources") or [])
+        citations = list(stored.get("citations") or [])
+    else:
+        # The current conclusion changed: its sources and citations start over; the old
+        # conclusion went to history with its sources (or, for a resolution, the adopted
+        # item brought its own).
+        sources, citations = [statement], cited
+        adopted = plan.merge_with or (plan.same_as if plan.same_as not in (None, "current") else "")
+        if adopted:
+            adopted_sources = [
+                {**source.to_json(), "episode_id": source.episode_id or episode["id"]}
+                for source in memory.sources
+                if source.message_id != statement["message_id"]
+                or source.quote != statement["quote"]
+            ]
+            sources = _with_source(adopted_sources, statement)
+        if timeline and memory.content != target.content:
+            record = {
+                "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:{plan.action}"),
+                "content": _revision_text(draft.name, target.content, memory.content),
+                "episode_id": episode["id"],
+                "time": item.get("chat_time"),
+                "user_ids": item["authors"],
+                "source_refs": item["source_refs"],
+                "sources": _timeline_sources(item, episode),
+            }
+            snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
+    revised = {
+        **{key: value for key, value in stored.items() if key not in _REPLACED_DECISION_KEYS},
+        "id": memory.id,
+        **memory.to_project(),
+        "sources": sources,
+        "citations": citations,
+    }
+    if home is not snapshot:
+        # A revised entry of another Topic now belongs to this Episode's Topic too, so both
+        # Topics read the conclusion this Episode settled.
+        revised["topic_ids"] = list(
+            dict.fromkeys([*(revised.get("topic_ids") or [topic_id]), topic_id])
+        )
+    home["decisions"][index] = revised
