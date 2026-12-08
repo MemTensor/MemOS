@@ -689,3 +689,82 @@ def test_resolving_a_disagreement_archives_the_old_and_adopted_rows():
     assert decision["history"][1]["source"]["message_id"] == "bob-3"
     assert decision["history"][1]["change_source"]["message_id"] == "alice-7"
     assert decision["history"][1]["reason"] == decision["history"][0]["reason"]
+
+
+def _foreign_topic(decisions=None):
+    return {
+        "id": "other",
+        "space_id": "space",
+        "domain_id": "domain",
+        "version": 3,
+        "topic_name": "数据库连接",
+        "topic_summary": "",
+        "topic_description": "",
+        "decisions": decisions or [],
+        "experiences": [],
+        "timeline": [],
+        "sources": [],
+        "anchors": [],
+        "anchor_keys": [],
+    }
+
+
+def _recalled_rule():
+    return {
+        "id": "pool-rule",
+        "content": "池大小设为 8",
+        "time": "2026-11-19T01:00:00Z",
+        "user_ids": ["user"],
+        "sources": [],
+        "history": [],
+        "conflicts": [],
+        "topic_ids": ["other"],
+    }
+
+
+def test_a_draft_can_revise_a_decision_recalled_from_another_topic():
+    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
+    plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
+    plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
+    writer = Writer(
+        {"dec.update": {"results": [{"n": 1, "decision_id": "pool-rule", "action": "revise"}]}}
+    )
+
+    change = prepare_merge(writer, plan)
+
+    edits = {edit["topic"]["id"]: edit for edit in change["topics"]}
+    assert set(edits) == {"topic", "other"}
+    assert change["recalled_topic_ids"] == ["other"]
+    assert change["kind"] == "modify"
+    revised = edits["other"]["topic"]["decisions"][0]
+    assert revised["content"] == "池大小设为 16"
+    # The conclusion this Episode settled now reads under both Topics.
+    assert revised["topic_ids"] == ["other", "topic"]
+    assert edits["other"]["expected_version"] == 3
+    assert edits["other"]["episode_ids"] == ["episode"]
+    assert not edits["other"]["append"]["decisions"]  # a replaced row is not an append
+
+
+def test_a_recalled_entry_the_draft_does_not_revise_adds_no_edit():
+    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
+    plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
+    plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
+    writer = Writer({"dec.update": {"results": [{"n": 1, "decision_id": None, "action": "add"}]}})
+
+    change = prepare_merge(writer, plan)
+
+    assert [edit["topic"]["id"] for edit in change["topics"]] == ["topic"]
+    assert change["recalled_topic_ids"] == []
+
+
+def test_the_plan_is_not_mutated_by_a_recalled_revision():
+    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
+    plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
+    plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
+    writer = Writer(
+        {"dec.update": {"results": [{"n": 1, "decision_id": "pool-rule", "action": "revise"}]}}
+    )
+
+    prepare_merge(writer, plan)
+
+    assert plan["recall_topics"]["other"]["decisions"][0]["content"] == "池大小设为 8"

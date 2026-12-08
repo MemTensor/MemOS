@@ -25,6 +25,7 @@ from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
+from .entry_recall import recall_entries
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -115,17 +116,80 @@ def _snapshots(cur: Any, space: str, ids: list[str]) -> dict:
     return {row["id"]: jsonable({k: v for k, v in row.items() if k != "embedding"}) for row in rows}
 
 
-def refresh_topic_plan(store: PostgresAddStore, plan: dict) -> dict:
-    """Reload the Entry baseline while keeping every Episode's durable Topic assignment."""
+def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | None = None) -> dict:
+    """Reload the Entry baseline while keeping every Episode's durable Topic assignment.
+
+    Also recalls, for each decision or experience draft, the entries of the whole Space that
+    may be the same rule or lesson (`entry_recall`): the plan carries them as
+    `assignment["recall"]` (draft id -> entry ids) and the Topics they live in as
+    `recall_topics`, so S4 can revise an entry that belongs to another Topic.
+    """
     out = deepcopy(plan)
     ids = [assignment["topic"]["id"] for assignment in out["assignments"]]
+    queries = _recall_queries(out)
+    vectors: dict[str, list[float]] = {}
+    if embedder is not None and queries:
+        # Embedding is a model call: do it before the read transaction is opened.
+        vectors = dict(zip(queries, embedder(list(queries.values())), strict=False))
     with store.transaction(readonly=True) as cur:
         fresh = _snapshots(cur, out["space_id"], ids)
-    if fresh.keys() != set(ids):
-        raise EpisodeFenceError("An attached Topic no longer exists in this Space")
+        if fresh.keys() != set(ids):
+            raise EpisodeFenceError("An attached Topic no longer exists in this Space")
+        _attach_recall(cur, out, fresh, queries, vectors)
     for assignment in out["assignments"]:
         assignment["topic"] = fresh[assignment["topic"]["id"]]
     return out
+
+
+_RECALL_KINDS = frozenset({"decision", "experience"})
+
+
+def _recall_queries(plan: dict) -> dict[str, str]:
+    """The text one recall query sends per draft: its content and quote, spaces collapsed."""
+    queries = {}
+    for assignment in plan["assignments"]:
+        for episode in assignment["episodes"]:
+            for draft in episode.get("drafts") or []:
+                if draft.get("kind") in _RECALL_KINDS:
+                    text = " ".join(
+                        part for part in (draft.get("content"), draft.get("quote")) if part
+                    )
+                    if text.strip():
+                        queries[draft["draft_id"]] = text
+    return queries
+
+
+def _attach_recall(
+    cur: Any, plan: dict, fresh: dict, queries: dict[str, str], vectors: dict[str, list]
+) -> None:
+    """Recall each draft's candidates and load the Topics those entries live in."""
+    schema = current_schema(cur)
+    space = plan["space_id"]
+    homes = set()
+    for assignment in plan["assignments"]:
+        topic_id = assignment["topic"]["id"]
+        recalled: dict[str, list[str]] = {}
+        for episode in assignment["episodes"]:
+            # An Episode may be filed under several Topics; its entries live under all of them.
+            scope = list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
+            for draft in episode.get("drafts") or []:
+                if draft.get("kind") not in _RECALL_KINDS:
+                    continue
+                rows = recall_entries(
+                    cur,
+                    schema=schema,
+                    space_id=space,
+                    draft=draft,
+                    topic_ids=scope,
+                    episode=episode,
+                    query_vector=vectors.get(draft["draft_id"]),
+                )
+                recalled[draft["draft_id"]] = [row["id"] for row in rows]
+                homes.update(topic for row in rows for topic in row["topic_ids"])
+        if recalled:
+            assignment["recall"] = recalled
+    others = sorted(homes - set(fresh))
+    plan["recall_topics"] = _snapshots(cur, space, others) if others else {}
 
 
 def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str]]:
