@@ -20,7 +20,7 @@ from .add_entry_fields import (
     experience_version,
 )
 from .judge import ModelError
-from .merge_common import _submitters
+from .merge_common import _submitters, citation_keys
 from .types import (
     CARD_FIELDS,
     EXP_ACTIONS,
@@ -217,6 +217,9 @@ def _prepare_experience(
         cited = draft.get("citations") or [] if key in cited_ids else []
         if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
             result["citations"] = citations
+        keys = set(prior.get("anchor_keys") or []) | set(citation_keys(citations, snapshot, home))
+        if keys:
+            result["anchor_keys"] = sorted(keys)
         if home is not snapshot:
             # A revised card of another Topic now also belongs to this Episode's Topic.
             result["topic_ids"] = list(
