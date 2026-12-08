@@ -488,7 +488,7 @@ def test_decision_update_says_restating_a_conclusion_is_not_changing_it():
 
 
 def test_experience_rows_in_the_previous_shape_are_still_read():
-    from memos.project_memory.add_merge import _card_from
+    from memos.project_memory.merge_experience import _card_from
 
     episode = {"space_id": "space"}
     legacy = {
