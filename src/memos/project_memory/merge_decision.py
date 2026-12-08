@@ -109,14 +109,15 @@ def _prepare_decision(
     *,
     timeline: bool = True,
     recalled: list[tuple[str, dict, dict]] | None = None,
+    touched: set[str] | None = None,
 ) -> None:
     """Merge one decision draft: add it, join an existing conclusion, record a disagreement,
-    rewrite the current conclusion, or resolve the disagreements.
+    rewrite the current conclusion, or archive an earlier statement.
 
     A project memory holds conversations uploaded by many users. Conclusions that disagree —
     across users or within one user over time — are kept as conflict rows instead of being
-    overwritten.
-    """
+    overwritten. `touched` receives the ids of the entries this draft wrote, for the
+    entry-level retry."""
     topic_id = snapshot["id"]
     draft = _decision_draft(item, episode["id"])
     candidates = {
@@ -163,6 +164,8 @@ def _prepare_decision(
                 "citations": list(item.get("citations") or []),
             }
         )
+        if touched is not None:
+            touched.add(memory.id)
         return
     home = homes.get(target.id, snapshot)
     index = next(i for i, row in enumerate(home["decisions"]) if row["id"] == target.id)
@@ -170,6 +173,8 @@ def _prepare_decision(
     memory, plan = decision.apply(target, plan, draft, conversation)
     if memory is None:
         return  # the speaker already backs that conclusion; nothing changes
+    if touched is not None:
+        touched.add(target.id)
     statement = draft_source(draft, episode)
     cited = list(item.get("citations") or [])
     if plan.action == decision.OP_JOIN and plan.same_as in (None, "current"):
@@ -206,6 +211,8 @@ def _prepare_decision(
                 "sources": _timeline_sources(item, episode),
             }
             snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
+            if touched is not None:
+                touched.add(record["id"])
     revised = {
         **{key: value for key, value in stored.items() if key not in _REPLACED_DECISION_KEYS},
         "id": memory.id,

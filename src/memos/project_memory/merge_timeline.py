@@ -22,8 +22,12 @@ def _timeline_refs(row: dict) -> tuple:
     )
 
 
-def prepare_timeline(topic: dict, episode: dict, draft: dict) -> bool:
-    """Append one timeline draft to `topic`; False when the same statement is already there."""
+def prepare_timeline(
+    topic: dict, episode: dict, draft: dict, touched: set[str] | None = None
+) -> bool:
+    """Append one timeline draft to `topic`; False when the same statement is already there.
+
+    `touched` receives the id of the appended entry, for the entry-level retry."""
     refs = _timeline_refs(draft)
     if refs and any(_timeline_refs(row) == refs for row in topic.get("timeline") or []):
         return False
@@ -37,4 +41,6 @@ def prepare_timeline(topic: dict, episode: dict, draft: dict) -> bool:
         "sources": _timeline_sources(draft, episode),
     }
     topic["timeline"] = _extend(topic.get("timeline") or [], [item], "timeline")
+    if touched is not None:
+        touched.add(item["id"])
     return True
