@@ -192,7 +192,9 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
     }
     try:
         answers = judge(
-            "dec.same_object", state, {"same": {"type": "noul", "instructions": _SAME_OBJECT}}
+            "dec.same_object",
+            state,
+            {"same": {"type": "noul", "route": "jev", "instructions": _SAME_OBJECT}},
         )
     except ModelError:
         return True
