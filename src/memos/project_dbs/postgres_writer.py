@@ -423,13 +423,16 @@ def _apply_lane(
     deletes: list[tuple[str, list[str]]],
     stamp: datetime,
     schema: str,
-) -> None:
+) -> list[dict[str, Any]]:
     """One entry type of the updated topics. An entry whose id no row holds is inserted under
     that id (stable ids make a retried commit name the same row; no id: a new one). A stored
     timeline entry is left as it is (timeline only appends). A stored experience or decision is
     replaced only while its row version still equals `entry.version` (the version read with
-    it); otherwise VersionConflictError. Decisions append history rows and replace conflicts
-    with the same version fence as the current conclusion."""
+    it); decisions append history rows and replace conflicts with the same version fence.
+
+    An entry that cannot be merged is returned as a failure (`topic_id`, `entry_type`,
+    `entry_ids`, `reason`) instead of rolling back the lane: the other entries of this commit
+    stand, and the caller can retry the failed ones."""
     ids = [entry.id for _, entry in upserts if entry.id]
     stored: dict[str, tuple[str, int]] = {}
     if ids:
@@ -440,19 +443,34 @@ def _apply_lane(
         )
         stored = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
     rows: list[tuple] = []
+    failures: list[dict[str, Any]] = []
     for topic_id, entry in upserts:
         held = stored.get(entry.id) if entry.id else None
         if held is None:
             rows += _new_rows(space_id, topic_id, [entry], stamp, keep_ids=True)
             continue
         if topic_id not in held[0]:
-            raise EntryNotFoundError(f"{lane} entry {entry.id} is not in topic {topic_id}")
+            failures.append(
+                {
+                    "topic_id": topic_id,
+                    "entry_type": lane,
+                    "entry_ids": [entry.id],
+                    "reason": "entry_not_in_topic",
+                }
+            )
+            continue
         if lane == "timeline":
             continue
         if held[1] != entry.version:
-            raise VersionConflictError(
-                f"{lane} entry {entry.id} changed since version {entry.version}"
+            failures.append(
+                {
+                    "topic_id": topic_id,
+                    "entry_type": lane,
+                    "entry_ids": [entry.id],
+                    "reason": "version_conflict",
+                }
             )
+            continue
         _overwrite_entry(cur, space_id, topic_id, entry, stamp, schema)
     _insert_rows(cur, rows, schema, skip_existing=lane == "timeline")
     for topic_id, entry_ids in deletes:  # ACTIVE rows of this type only; child rows cascade
@@ -461,12 +479,15 @@ def _apply_lane(
                 WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s AND entry_type = %s""",
             (topic_id, entry_ids, int(EntryStatus.ACTIVE), lane),
         )
+    return failures
 
 
 def _write_lanes(
     cur: Any, space_id: str, updates: list[TopicUpdate], stamp: datetime, schema: str
-) -> None:
-    """Apply the updates' entries type by type, each type under its own savepoint."""
+) -> list[dict[str, Any]]:
+    """Apply the updates' entries type by type, each type under its own savepoint; returns the
+    entries that could not be merged (the rest of their lanes is committed)."""
+    failures: list[dict[str, Any]] = []
     for lane in LANES:
         upserts = [
             (item.topic_id, entry)
@@ -481,11 +502,12 @@ def _write_lanes(
         savepoint = f"project_entry_lane_{lane}"
         cur.execute(f"SAVEPOINT {savepoint}")
         try:
-            _apply_lane(cur, space_id, lane, upserts, deletes, stamp, schema)
+            failures.extend(_apply_lane(cur, space_id, lane, upserts, deletes, stamp, schema))
         except BaseException:
             cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
             raise
         cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+    return failures
 
 
 # ---------- topics ----------
@@ -649,6 +671,7 @@ def write_change_set(
     now: datetime | None = None,
     schema: str = SCHEMA,
     entry_lanes: bool = False,
+    failures: list[dict[str, Any]] | None = None,
 ) -> list[TopicChangeResult]:
     """Write one change set inside the caller's transaction; raising leaves the rollback to
     the caller. Locks the space row (FOR KEY SHARE: waits for clear_space) and the updated topics in id order. `now` stamps the server-written times:
@@ -712,7 +735,9 @@ def write_change_set(
                 )
             results.append(TopicChangeResult(topic_id=item.topic_id, operation="UPDATE"))
         if entry_lanes:
-            _write_lanes(cur, space_id, list(change_set.updates), now, schema)
+            lane_failures = _write_lanes(cur, space_id, list(change_set.updates), now, schema)
+            if failures is not None:
+                failures.extend(lane_failures)
         refresh_topic_ranks(cur, [r.topic_id for r in results], schema)
     return results
 
