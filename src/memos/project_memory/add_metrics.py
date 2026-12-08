@@ -302,9 +302,11 @@ def task_metrics(
                 for task in episode["task_ids"]
             )
     weights, turns, methods = turn_weights(members, sizes)
-    own = episodes
 
-    accepted = min((row["accepted_at"] for row in own), default=None)
+    accepted = min(
+        (episode["accepted_at"] for episode in episodes if episode["accepted_at"] is not None),
+        default=None,
+    )
     timelines = []
     task_usage = []
     complete = True

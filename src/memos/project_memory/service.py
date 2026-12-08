@@ -109,10 +109,10 @@ class ProjectMemoryService:
             "metrics": metrics,
         }
         if status == "failed":
-            # Synchronous Add replay uses the stored error; the status API only exposes IDs.
-            error = next((job.error for job in jobs if job.error), None)
-            if error is not None:
-                project["error"] = error.model_dump(mode="json")
+            for job in jobs:
+                if job.error is not None and (error := job.error.model_dump(mode="json")):
+                    project["error"] = error
+                    break
         return {"task_id": task_id, "status": status, "memory_views": {"project": project}}
 
 

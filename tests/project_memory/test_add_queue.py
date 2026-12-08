@@ -152,7 +152,7 @@ def test_a_retry_later_waits_without_counting_an_attempt(pg_db, space):  # noqa:
 
     stage, attempt, token, error, delayed = retry_row(pg_db, episode)
     assert (stage, attempt, token, delayed) == (2, 0, None, True)
-    assert error == {"type": "RetryLaterError", "message": "ct_jobs", "stage": 2}
+    assert error is None
     assert claim(pg_db) is None  # not claimable before next_retry_time
 
 
