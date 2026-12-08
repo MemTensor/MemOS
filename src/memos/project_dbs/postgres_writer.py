@@ -664,6 +664,35 @@ def _merge_topic_header(
     return sources
 
 
+def forget_topics(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> None:
+    """Take deleted Topics out of every entry and Episode array in one pass.
+
+    An entry or Episode may belong to several Topics: the deleted ids are dropped from each
+    array, and an entry left with none is removed (its children follow the parent's delete).
+    Replaces the old `ON DELETE CASCADE` on the single `topic_id` columns."""
+    if not topic_ids:
+        return
+    gone = list(topic_ids)
+    # A child row follows its decision's Topics, so re-sync before anything is dropped: a
+    # child that only listed a deleted Topic must not disappear while its decision stays.
+    cursor.execute(
+        f"""UPDATE {schema}.project_entries c SET topic_ids = p.topic_ids
+            FROM {schema}.project_entries p
+            WHERE c.parent_decision_id = p.id AND c.topic_ids && %s::text[]""",
+        (gone,),
+    )
+    # Entries whose every Topic goes away are removed here, not trimmed to an empty array
+    # (the table requires at least one Topic); the archived/conflict children cascade.
+    cursor.execute(f"DELETE FROM {schema}.project_entries WHERE topic_ids <@ %s::text[]", (gone,))
+    for table in ("project_entries", "episodes"):
+        cursor.execute(
+            f"""UPDATE {schema}.{table}
+                SET topic_ids = ARRAY(SELECT x FROM unnest(topic_ids) AS x WHERE x <> ALL(%s::text[]))
+                WHERE topic_ids && %s::text[]""",
+            (gone, gone),
+        )
+
+
 def write_change_set(
     cursor: Any,
     change_set: TopicChangeSet,

@@ -67,7 +67,12 @@ from memos.project_dbs.postgres_rows import (
     load_entries_by_id,
     topic_from_row,
 )
-from memos.project_dbs.postgres_writer import refresh_topic_ranks, tuple_cursor, write_change_set
+from memos.project_dbs.postgres_writer import (
+    forget_topics,
+    refresh_topic_ranks,
+    tuple_cursor,
+    write_change_set,
+)
 
 
 __all__ = [
@@ -737,16 +742,7 @@ class PostgresProjectDB(BaseProjectDB):
         with self._tx() as cur:
             # An entry or Episode can belong to several Topics: a deleted Topic is taken out of
             # the array, and a row left with no Topic is removed (children follow their decision).
-            for table in ("project_entries", "episodes"):
-                cur.execute(
-                    f"""UPDATE {self.schema}.{table} SET topic_ids = array_remove(topic_ids, gone)
-                        FROM unnest(%s::text[]) AS gone
-                        WHERE gone = ANY(topic_ids)""",
-                    (list(topic_ids),),
-                )
-            cur.execute(
-                f"DELETE FROM {self.schema}.project_entries WHERE cardinality(topic_ids) = 0"
-            )
+            forget_topics(cur, list(topic_ids), self.schema)
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE id = ANY(%s)", (list(topic_ids),))
 
     def clear_space(self, space_id: str) -> None:
@@ -765,6 +761,10 @@ class PostgresProjectDB(BaseProjectDB):
                     WHERE id = %s""",
                 (space_id,),
             )
+            # No foreign key ties an entry to its Topics any more: take the space's Topics out
+            # of every entry and Episode array, and drop the entries left with none.
+            cur.execute(f"SELECT id FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
+            forget_topics(cur, [row[0] for row in cur.fetchall()], self.schema)
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
             # add_jobs, including its events, cascades with the Episodes; messages and Turns
             # belong to the project and may be shared with other spaces, so they stay.
