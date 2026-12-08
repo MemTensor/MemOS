@@ -32,18 +32,20 @@ def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
     assignments = plan["assignments"]
     episode_ids = [ep["id"] for group in assignments for ep in group["episodes"]]
     cur.execute(
-        """SELECT e.id, e.topic_id FROM episodes e
-           JOIN add_jobs j ON j.episode_id=e.id JOIN topics t ON t.id=e.topic_id
+        """SELECT e.id, e.topic_ids FROM episodes e
+           JOIN add_jobs j ON j.episode_id=e.id
            JOIN spaces s ON s.id=e.space_id
-           WHERE e.space_id=%s AND t.space_id=e.space_id AND e.id=ANY(%s)
+           WHERE e.space_id=%s AND e.id=ANY(%s) AND cardinality(e.topic_ids) > 0
+             AND NOT EXISTS (SELECT 1 FROM topics t
+                             WHERE t.id = ANY(e.topic_ids) AND t.space_id <> e.space_id)
              AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)""",
         (plan["space_id"], episode_ids),
     )
-    bound = {row["id"]: row["topic_id"] for row in cur.fetchall()}
+    bound = {row["id"]: list(row["topic_ids"] or []) for row in cur.fetchall()}
     surviving = []
     for assignment in assignments:
         target = assignment["topic"]["id"]
-        episodes = [ep for ep in assignment["episodes"] if bound.get(ep["id"]) == target]
+        episodes = [ep for ep in assignment["episodes"] if target in bound.get(ep["id"], [])]
         if episodes:
             surviving.append({**assignment, "episodes": episodes})
     return surviving
@@ -139,7 +141,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
         seen.update(eids)
         _check_scope({"topic": topic, "episode_ids": eids}, space)
         for ep in batch:
-            if ep["drafts"] != episodes[ep["id"]]["drafts"] or episodes[ep["id"]]["topic_id"]:
+            if ep["drafts"] != episodes[ep["id"]]["drafts"] or episodes[ep["id"]]["topic_ids"]:
                 raise VersionConflictError("Episode drafts or Topic assignment changed")
         if topic.get("version") is None:
             starts = [episodes[eid]["first_chat_time"] for eid in eids]
@@ -194,7 +196,11 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str], carrier_id: str |
         # the carrier's S4 commits the entries (then their receipts are written too).
         owned = [eid for eid in eids if carrier_id is None or eid == carrier_id]
         if owned:
-            cur.execute("UPDATE episodes SET topic_id = %s WHERE id = ANY(%s)", (tid, owned))
+            cur.execute(
+                """UPDATE episodes SET topic_ids = ARRAY(SELECT DISTINCT unnest(topic_ids || %s::text[]))
+                   WHERE id = ANY(%s)""",
+                ([tid], owned),
+            )
     snapshots = _snapshots(cur, space, list(ids.values()))
     for assignment in plan["assignments"]:
         assignment["topic"] = snapshots[ids[assignment["topic"]["id"]]]

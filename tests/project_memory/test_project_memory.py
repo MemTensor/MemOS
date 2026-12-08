@@ -30,7 +30,7 @@ def _decision() -> Decision:
     return Decision(
         id="d1",
         space_id="s",
-        topic_id="t",
+        topic_ids=["t"],
         content="A 方案",
         time="2026-10-29T10:00:00+08:00",
         user_ids=["user_b"],

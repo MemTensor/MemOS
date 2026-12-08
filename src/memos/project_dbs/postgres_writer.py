@@ -47,7 +47,7 @@ from memos.project_dbs.ranking import RankSignals, rank_time
 EXPERIENCE_SEPARATOR = "｜"
 _CARD_COLUMNS = {"id", "content", "chat_time", "user_ids", "embedding"}
 
-_INSERT_ENTRY = """INSERT INTO {schema}.project_entries (id, topic_id, space_id, entry_type,
+_INSERT_ENTRY = """INSERT INTO {schema}.project_entries (id, topic_ids, space_id, entry_type,
         status, parent_decision_id, content, chat_time, user_ids, extra, embedding,
         create_time, update_time) VALUES %s"""
 # Lanes in the order they are applied; each is one entry type.
@@ -270,7 +270,7 @@ def _new_rows(
         entry_id = (entry.id if keep_ids else None) or new_entry_id(entry.entry_type)
         entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
         rows.append(
-            (entry_id, topic_id, space_id, entry_type, entry_status(entry), None, content,
+            (entry_id, [topic_id], space_id, entry_type, entry_status(entry), None, content,
              chat_time, user_ids, extra, embedding, stamp, stamp)
         )  # fmt: skip
         if entry.entry_type == "decision":
@@ -293,7 +293,8 @@ def _child_row(
 ) -> tuple:
     content, chat_time, user_ids, extra, embedding = _card_values(card)
     return (
-        new_entry_id("decision"), topic_id, space_id, "decision", int(status), decision_id, content,
+        new_entry_id("decision"), [topic_id], space_id, "decision", int(status), decision_id,
+        content,
         chat_time, user_ids, extra, embedding, stamp, stamp,
     )  # fmt: skip
 
@@ -402,7 +403,7 @@ def _overwrite_entry(
         f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s, user_ids = %s,
                 extra = %s::jsonb, embedding = %s::vector, status = %s, version = version + 1,
                 update_time = %s
-            WHERE id = %s AND topic_id = %s AND status = ANY(%s) AND entry_type = %s
+            WHERE id = %s AND %s = ANY(topic_ids) AND status = ANY(%s) AND entry_type = %s
               AND parent_decision_id IS NULL""",
         (content, chat_time, user_ids, extra, embedding, entry_status(entry), stamp, entry.id,
          topic_id, _overwritable(entry), entry_type),
@@ -433,7 +434,7 @@ def _apply_lane(
     stored: dict[str, tuple[str, int]] = {}
     if ids:
         cur.execute(
-            f"""SELECT id, topic_id, version FROM {schema}.project_entries
+            f"""SELECT id, topic_ids, version FROM {schema}.project_entries
                 WHERE id = ANY(%s) AND parent_decision_id IS NULL ORDER BY id FOR UPDATE""",
             (ids,),
         )
@@ -444,7 +445,7 @@ def _apply_lane(
         if held is None:
             rows += _new_rows(space_id, topic_id, [entry], stamp, keep_ids=True)
             continue
-        if held[0] != topic_id:
+        if topic_id not in held[0]:
             raise EntryNotFoundError(f"{lane} entry {entry.id} is not in topic {topic_id}")
         if lane == "timeline":
             continue
@@ -457,7 +458,7 @@ def _apply_lane(
     for topic_id, entry_ids in deletes:  # ACTIVE rows of this type only; child rows cascade
         cur.execute(
             f"""DELETE FROM {schema}.project_entries
-                WHERE topic_id = %s AND id = ANY(%s) AND status = %s AND entry_type = %s""",
+                WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s AND entry_type = %s""",
             (topic_id, entry_ids, int(EntryStatus.ACTIVE), lane),
         )
 
@@ -577,7 +578,7 @@ def _update_topic(
     if item.delete_entry_ids:  # ACTIVE rows only; child rows cascade
         cur.execute(
             f"""DELETE FROM {schema}.project_entries
-                WHERE topic_id = %s AND id = ANY(%s) AND status = %s""",
+                WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s""",
             (item.topic_id, list(item.delete_entry_ids), int(EntryStatus.ACTIVE)),
         )
     new = [e for e in item.upsert_entries if e.id is None]
@@ -719,15 +720,15 @@ def write_change_set(
 _RANK_SIGNALS = """
 SELECT t.id, t.last_chat_time,
     (SELECT count(*) FROM {schema}.project_entries e
-        WHERE e.topic_id = t.id AND e.status = 2),
+        WHERE t.id = ANY(e.topic_ids) AND e.status = 2),
     (SELECT count(*) FROM {schema}.project_entries e
-        WHERE e.topic_id = t.id AND e.entry_type = 'decision' AND e.status = 0),
+        WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'decision' AND e.status = 0),
     (SELECT count(*) FROM {schema}.project_entries e
-        WHERE e.topic_id = t.id AND e.entry_type = 'experience' AND e.status = 0
+        WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'experience' AND e.status = 0
           AND e.extra->>'exp_status' = 'verified'),
     (SELECT count(DISTINCT m.u) FROM (
         SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
-            WHERE e.topic_id = t.id AND e.status = 0
+            WHERE t.id = ANY(e.topic_ids) AND e.status = 0
         UNION ALL
         SELECT jsonb_array_elements_text(CASE jsonb_typeof(COALESCE(s->'user_ids', s->'user_id'))
                 WHEN 'array' THEN COALESCE(s->'user_ids', s->'user_id')

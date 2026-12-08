@@ -226,7 +226,8 @@ def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
     cursor.execute(
         """UPDATE project_entries AS e SET embedding = v.value::vector
            FROM jsonb_each_text(%s::jsonb) v
-           WHERE e.topic_id = %s AND e.id = v.key AND e.parent_decision_id IS NULL AND e.status = 0""",
+           WHERE %s = ANY(e.topic_ids) AND e.id = v.key AND e.parent_decision_id IS NULL
+             AND e.status = 0""",
         (json_value(vectors), base["id"]),
     )
     if base.get("embedding") and "topic_embedding_model_id" not in base["extra"]:
@@ -259,7 +260,7 @@ def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
         return
     cursor.execute(
         """SELECT id, content, embedding::text AS vector FROM project_entries
-           WHERE topic_id = %s AND id = ANY(%s) AND embedding IS NOT NULL""",
+           WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL""",
         (update.topic_id, list(targets)),
     )
     for row in cursor.fetchall():
@@ -325,7 +326,8 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
             # A Formation moved a staged Episode: its Topic is bound here, with its entries
             # and its receipt.
-            if ep["topic_id"] != tid and not (ep["topic_id"] is None and eid in moved):
+            held = ep["topic_ids"] or []
+            if tid not in held and not (not held and eid in moved):
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
             scoped[eid] = ep
     return scoped
@@ -346,6 +348,15 @@ def _staged_episodes(cursor: Any, changes: dict, episode: dict | None = None) ->
             raise VersionConflictError("A staged Episode changed while preparing Formation")
         scoped[episode_id] = row
     return scoped
+
+
+def _bind_episode_topics(cursor: Any, episode_ids: list[str], topic_id: str) -> None:
+    """File Episodes under `topic_id`, keeping the Topics they already belong to."""
+    cursor.execute(
+        """UPDATE episodes SET topic_ids = ARRAY(SELECT DISTINCT unnest(topic_ids || %s::text[]))
+           WHERE id = ANY(%s::text[])""",
+        ([topic_id], list(episode_ids)),
+    )
 
 
 def _set_staged(
@@ -374,7 +385,7 @@ def _set_staged(
         ),
     )
     if topic_id:
-        cursor.execute("UPDATE episodes SET topic_id = %s WHERE id = %s", (topic_id, episode_id))
+        _bind_episode_topics(cursor, [episode_id], topic_id)
 
 
 def _write_staged_updates(
@@ -452,9 +463,7 @@ def _finalize_episode(
         ),
     )
     if linked:
-        cursor.execute(
-            "UPDATE episodes SET topic_id = %s WHERE id = %s", (linked[0], episode["id"])
-        )
+        _bind_episode_topics(cursor, [episode["id"]], linked[0])
     return receipt
 
 
@@ -471,8 +480,10 @@ def _receipt_moved(cursor: Any, changes: dict, ids: dict[str, str], now: Any, sk
                 ([ids[edit["topic"]["id"]]], now, moved),
             )
             cursor.execute(
-                "UPDATE episodes SET topic_id = %s WHERE id = ANY(%s::text[]) AND topic_id IS NULL",
-                (ids[edit["topic"]["id"]], moved),
+                """UPDATE episodes
+                   SET topic_ids = ARRAY(SELECT DISTINCT unnest(topic_ids || %s::text[]))
+                   WHERE id = ANY(%s::text[]) AND cardinality(topic_ids) = 0""",
+                ([ids[edit["topic"]["id"]]], moved),
             )
 
 
