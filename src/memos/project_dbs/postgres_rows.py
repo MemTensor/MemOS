@@ -41,12 +41,12 @@ _TOPIC_NAMES = (
     "anchors",
 )
 _ENTRY_COLS = (
-    "e.id, e.topic_id, e.space_id, e.entry_type, e.status, e.parent_decision_id, e.content, "
+    "e.id, e.topic_ids, e.space_id, e.entry_type, e.status, e.parent_decision_id, e.content, "
     "e.chat_time, e.user_ids, e.extra, e.version, e.create_time, e.update_time"
 )
 _ENTRY_NAMES = (
     "id",
-    "topic_id",
+    "topic_ids",
     "space_id",
     "entry_type",
     "status",
@@ -166,8 +166,21 @@ def entries_from_rows(
 
 
 def attach_entries(topics: dict[str, Topic], entries: list[AnyEntry]) -> None:
+    """Append each entry to every Topic of it that is in `topics`.
+
+    An entry may belong to several Topics and a preview query fans it out once per Topic,
+    so a (topic, entry) pair is appended at most once.
+    """
+    seen: set[tuple[str, str]] = set()
     for entry in entries:
-        getattr(topics[entry.topic_id], TOPIC_FIELDS[entry.entry_type]).append(entry)
+        for topic_id in entry.topic_ids:
+            topic = topics.get(topic_id)
+            if topic is None:
+                continue
+            if (topic_id, entry.id) in seen:
+                continue
+            seen.add((topic_id, entry.id))
+            getattr(topic, TOPIC_FIELDS[entry.entry_type]).append(entry)
 
 
 def load_entries_by_id(cur: Any, entry_ids: list[str], schema: str = SCHEMA) -> dict[str, AnyEntry]:

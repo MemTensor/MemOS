@@ -113,7 +113,12 @@ class FakeProjectDB(BaseProjectDB):
     def _drop_topics(self, topic_ids: list[str]) -> int:
         dropped = [t for t in topic_ids if self._topics.pop(t, None) is not None]
         gone = set(dropped)
-        self._rows = {k: v for k, v in self._rows.items() if v["topic_id"] not in gone}
+        kept: dict[str, dict] = {}
+        for k, row in self._rows.items():
+            left = [t for t in row["topic_ids"] if t not in gone]
+            if left:
+                kept[k] = {**row, "topic_ids": left}
+        self._rows = kept
         return len(dropped)
 
     def _children(self, decision_id: str) -> tuple[list, list]:
@@ -160,7 +165,9 @@ class FakeProjectDB(BaseProjectDB):
         return [
             r
             for r in self._rows.values()
-            if r["topic_id"] == topic_id and r["entry_type"] == entry_type and r["status"] == ACTIVE
+            if topic_id in r["topic_ids"]
+            and r["entry_type"] == entry_type
+            and r["status"] == ACTIVE
         ]
 
     def _topic(self, topic_id: str, preview_size: int | None, with_entries: bool = True) -> Topic:
@@ -228,7 +235,7 @@ class FakeProjectDB(BaseProjectDB):
     def _row(space_id, topic_id, entry_type, status, parent, card, extra, now) -> dict:
         return {
             "id": f"{entry_type}_{uuid.uuid4().hex}",
-            "topic_id": topic_id,
+            "topic_ids": [topic_id],
             "space_id": space_id,
             "entry_type": entry_type,
             "status": status,
@@ -270,7 +277,7 @@ class FakeProjectDB(BaseProjectDB):
         old = rows.get(entry.id)
         if (
             old is None
-            or old["topic_id"] != topic_id
+            or topic_id not in old["topic_ids"]
             or old["parent_decision_id"] is not None
             or old["status"]
             not in ((ACTIVE, ARCHIVED) if entry.entry_type == "experience" else (ACTIVE,))
@@ -367,7 +374,7 @@ class FakeProjectDB(BaseProjectDB):
                 doomed = {
                     i
                     for i in item.delete_entry_ids
-                    if rows.get(i, {}).get("topic_id") == item.topic_id
+                    if item.topic_id in rows.get(i, {}).get("topic_ids", ())
                     and rows[i]["status"] == ACTIVE
                 }
                 for row_id in [k for k, r in rows.items() if k in doomed or (

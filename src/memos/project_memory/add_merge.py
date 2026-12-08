@@ -85,7 +85,7 @@ def _topic_decision(item: dict, episode: dict, topic_id: str) -> Decision:
     payload = {
         **item,
         "space_id": episode["space_id"],
-        "topic_id": topic_id,
+        "topic_ids": [topic_id],
         "time": _iso_utc(item.get("time")),
     }
     return Decision.from_node(item["id"], item["content"], {"project": payload})
@@ -241,7 +241,7 @@ def _prepare_decision(
         memory = decision.new_decision(
             draft,
             Episode(space_id=episode["space_id"], id=episode["id"], conversation_id=conversation),
-            topic_id,
+            [topic_id],
         )
         memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
         snapshot["decisions"].append(
@@ -434,7 +434,7 @@ def _prepare_experience(hub: ModelHub, snapshot: dict, episode: dict, draft: dic
     legacy = Episode(
         id=episode["id"],
         space_id=episode["space_id"],
-        topic_id=topic_id,
+        topic_ids=[topic_id],
         conversation_id=episode.get("conversation_id") or "",
         messages=[
             Msg(
