@@ -794,3 +794,22 @@ def test_the_plan_is_not_mutated_by_a_recalled_revision():
     prepare_merge(writer, plan)
 
     assert plan["recall_topics"]["other"]["decisions"][0]["content"] == "池大小设为 8"
+
+
+def test_the_plan_records_which_draft_wrote_which_entry():
+    plan = plan_for({"kind": "decision", "content": "Export daily."})
+
+    change = prepare_merge(Writer(), plan)
+
+    (decision,) = change["topics"][0]["topic"]["decisions"]
+    assert change["draft_entries"] == {"draft": {"kind": "decision", "entries": [decision["id"]]}}
+
+
+def test_a_committed_draft_is_not_merged_again():
+    plan = plan_for({"kind": "decision", "content": "Export daily."})
+    plan["assignments"][0]["episodes"][0]["drafts"][0]["committed"] = True
+
+    change = prepare_merge(Writer(), plan)
+
+    assert change["topics"][0]["topic"]["decisions"] == []
+    assert change["draft_entries"] == {}

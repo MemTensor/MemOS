@@ -41,6 +41,21 @@ DECISION_UPDATE = """[系统]
 {inputs}
 """
 
+# draft.repair：S4 提交失败的草稿带上原因回到 S2，只改被指出的问题
+DRAFT_REPAIR = """[系统]
+一条从会话里抽出的草稿在写进项目记忆时失败了，原因见 reason。修好它，让下一次提交能成功。
+只改 reason 指出的问题：
+- version_conflict、entry_not_in_topic 这类存储问题说明内容本身没有问题，原样返回。
+- 内容或见证有问题时，按 reason 修改 content、quote、card、citations 等字段。
+不新增原对话里没有的取值、路径、命令或结论；quote 仍是原话里的一整段。
+draft_id、kind、source_refs、authors、origin 等身份字段不要改。
+只输出 JSON：
+{"draft": {与输入相同的草稿，改过的字段带上新值}}
+
+[用户]
+{draft}
+"""
+
 # pm-judge-llm-v0.1（T1 v0.15 §2.2）
 JUDGE_LLM = """[系统]
 你是一个判定器。根据【材料】回答【题目】里的每一道题。只输出 JSON，不解释，不输出别的文字。

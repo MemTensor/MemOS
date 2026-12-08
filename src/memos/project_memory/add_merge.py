@@ -70,24 +70,28 @@ def _apply_drafts(
     episodes: list[dict],
     enabled: frozenset[str],
     recall: dict[str, list[tuple[str, dict, dict]]] | None = None,
-) -> list[dict]:
-    """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts.
+) -> tuple[list[dict], dict[str, dict]]:
+    """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts and,
+    for each, the entries it wrote (`{draft_id: {kind, entries}}`), so an entry that fails to
+    commit can send its draft back for repair.
 
     Drafts are applied in chat-time order, so a Topic snapshot reads in the order the
     statements were made. `recall` gives each draft the entries recalled from other Topics of
     the Space (`(topic_id, snapshot, row)`), so a draft may revise an entry the Topic does not
-    own."""
+    own. A draft marked committed was written by an earlier commit and is not merged again."""
     ordered = sorted(
         (
             (ep, draft)
             for ep in episodes
             for draft in ep["drafts"]
             # A type switched off is not merged, so nothing of it is committed either.
-            if draft["kind"] in enabled
+            if draft["kind"] in enabled and not draft.get("committed")
         ),
         key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
     )
+    written: dict[str, dict] = {}
     for episode, draft in ordered:
+        touched: set[str] = set()
         if draft["kind"] == "decision":
             _prepare_decision(
                 hub,
@@ -96,6 +100,7 @@ def _apply_drafts(
                 draft,
                 timeline="timeline" in enabled,
                 recalled=(recall or {}).get(draft["draft_id"]) or [],
+                touched=touched,
             )
         elif draft["kind"] == "experience":
             _prepare_experience(
@@ -104,10 +109,12 @@ def _apply_drafts(
                 episode,
                 draft,
                 recalled=(recall or {}).get(draft["draft_id"]) or [],
+                touched=touched,
             )
         elif draft["kind"] == "timeline":
-            prepare_timeline(topic, episode, draft)
-    return [draft for _, draft in ordered]
+            prepare_timeline(topic, episode, draft, touched)
+        written[draft["draft_id"]] = {"kind": draft["kind"], "entries": sorted(touched)}
+    return [draft for _, draft in ordered], written
 
 
 _RECALL_FIELDS = ("decisions", "experiences")
@@ -162,7 +169,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         key: deepcopy(plan[key])
         for key in ("episode_id", "space_id", "staging", "staged_updates", "formation", "warnings")
     }
-    out.update(topics=[], kind="stage", linked_topic_ids=[], created_topic_ids=[])
+    out.update(topics=[], kind="stage", linked_topic_ids=[], created_topic_ids=[], draft_entries={})
     if attachment := plan.get("attachment"):
         out["attachment"] = deepcopy(attachment)
         out["created_topic_ids"] = list(attachment["created_topic_ids"])
@@ -192,7 +199,8 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
             for draft_id, ids in (assignment.get("recall") or {}).items()
         }
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
-        drafts = _apply_drafts(hub, proposed, episodes, enabled, recall)
+        drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall)
+        out["draft_entries"].update(written)
         for tid, snap in recalled_topics.items():
             if snap != snapshot_before[tid]:
                 revised.setdefault(tid, set()).update(episode_ids)
@@ -231,7 +239,8 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         times.extend(ep["last_chat_time"] for ep in episodes if ep.get("last_chat_time"))
         firsts = times + [ep["first_chat_time"] for ep in episodes if ep.get("first_chat_time")]
         # Conversation times; create_time / update_time are storage's modification times.
-        proposed["first_chat_time"] = proposed.get("first_chat_time") or min(firsts, key=time_key)
+        if firsts and not proposed.get("first_chat_time"):
+            proposed["first_chat_time"] = min(firsts, key=time_key)
         proposed["last_chat_time"] = max([proposed.get("last_chat_time"), *times], key=time_key)
         append = {}
         modifies_entries = any(draft["kind"] == "decision" for draft in drafts)
