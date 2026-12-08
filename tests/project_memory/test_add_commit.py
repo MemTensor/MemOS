@@ -144,11 +144,15 @@ def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
     assert topic["created_by_episode_id"] == "one" and topic["last_commit_key"] == "one:1"
     assert topic["deliverable"] == "Connection pool"
     committed = store.load_episode("one")
-    assert committed["commit_key"] == "one:1" and committed["topic_id"] == topic["id"]
+    assert committed["commit_key"] == "one:1" and committed["topic_ids"] == [topic["id"]]
     # The receipt only: the stage is the queue's advance_job.
     assert committed["outcome"] == "committed" and committed["stage"] == 5
     assert topic["version"] == 1
-    assert topic["first_chat_time"].isoformat() == "2026-11-19T03:00:00+00:00"
+    # timestamptz renders in the session's zone (the shared RDS runs on +08:00), so compare
+    # the instant rather than the offset it is printed with.
+    assert topic["first_chat_time"].astimezone(timezone.utc).isoformat() == (
+        "2026-11-19T03:00:00+00:00"
+    )
     with store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT entry_type, content, version FROM project_entries")
         assert cursor.fetchone() == {
@@ -290,7 +294,7 @@ def test_vector_index_uses_same_commit_and_ignores_domains(store):
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
             """SELECT e.embedding, t.extra->>'embedding_model_id' AS embedding_model_id
-               FROM project_entries e JOIN topics t ON t.id = e.topic_id"""
+               FROM project_entries e JOIN topics t ON t.id = ANY(e.topic_ids)"""
         )
         assert cursor.fetchone() == {
             "embedding": "[0.1,0.2,0.3]",
