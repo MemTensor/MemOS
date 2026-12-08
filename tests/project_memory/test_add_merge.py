@@ -1,6 +1,5 @@
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -10,6 +9,7 @@ from memos.project_memory.add_merge import (
 )
 from memos.project_memory.judge import ModelError
 from tests.project_memory import test_add_store
+from tests.project_memory.helpers import model_hub
 
 
 add_store = test_add_store.add_store
@@ -305,7 +305,7 @@ def test_matcher_sees_all_current_decisions_including_earlier_drafts():
     row["topic"]["decisions"].append({**deepcopy(source), "id": "another"})
     drafts = row["episodes"][0]["drafts"]
     drafts.append({**drafts[0], "draft_id": "next", "content": "Export gzip."})
-    hub = Mock()
+    hub = model_hub()
     hub.write.return_value = {
         "results": [{"n": 1, "action": "add", "decision_id": None, "same_as": None}]
     }

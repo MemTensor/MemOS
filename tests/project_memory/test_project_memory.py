@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 import pytest
 
 from memos.project_memory import decision as dec
@@ -21,6 +19,7 @@ from memos.project_memory.types import (
     InvariantError,
     Source,
 )
+from tests.project_memory.helpers import model_hub
 
 
 # ── 领域 ───────────────────────────────────────────────────────────────────
@@ -157,7 +156,7 @@ def test_join_preserves_the_submitters_of_each_quote():
 
 def test_complete_decision_update_requires_a_recalled_decision_and_item():
     target = _decision()
-    hub = Mock()
+    hub = model_hub()
 
     def answer(**row):
         hub.write.return_value = {"results": [{"n": 1, **row}]}
