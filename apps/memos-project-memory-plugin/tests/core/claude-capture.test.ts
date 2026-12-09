@@ -35,7 +35,7 @@ test('Claude captures each native message once, waits for Stop flush and uploads
   const records = [
     assistant('a1', [{ type: 'thinking', thinking: 'visible task reasoning' }, { type: 'tool_use', id: 'skill', name: 'Skill', input: { skill: 'memos-project-memory' } }]),
     { uuid: 'r1', type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'skill', content: 'SKILL_BODY' }] } },
-    assistant('a2', [{ type: 'tool_use', id: 'memory', name: 'Bash', input: { command: 'memos-pm search --query question' } }]),
+    assistant('a2', [{ type: 'tool_use', id: 'memory', name: 'Bash', input: { command: 'memos search --query question' } }]),
     { uuid: 'r2', type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'memory', content: 'MEMORY_RESULT' }] } },
     assistant('a3', [{ type: 'tool_use', id: 'business', name: 'Bash', input: { command: 'npm test' } }]),
     { uuid: 'r3', type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'business', content: 'BUSINESS_RESULT' }] } },
@@ -56,7 +56,7 @@ test('Claude captures each native message once, waits for Stop flush and uploads
   assert.equal(raw.length, 8); assert.equal(new Set(raw.map(r => r.sourceId)).size, 8);
   assert.equal(batch.messages.filter(m => m.role === 'user').length, 1);
   assert.deepEqual(batch.messages.map(m => m.role), ['user','assistant','assistant','tool','assistant','tool','assistant','tool','assistant']);
-  for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','MEMORY_RESULT','memos-pm search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
+  for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','MEMORY_RESULT','memos search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
   assert.match(JSON.stringify(raw), /SKILL_BODY/);
   assert.equal(batch.messages.find(m => m.tool_call_id === 'skill')!.content, 'SKILL_BODY');
   assert.ok(batch.messages.some(m => m.tool_calls?.some(c => (c as { id?: string }).id === 'skill')));

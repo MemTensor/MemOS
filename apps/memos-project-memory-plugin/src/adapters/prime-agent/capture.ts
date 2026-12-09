@@ -84,7 +84,7 @@ export class PrimeCapture {
           try {
             const session = this.store.registerSession({ agentType: 'prime-agent', ...source, title: snapshot.title });
             for (const turn of turns) {
-              this.observeTurn(source, turn);
+              if (turn.key === snapshot.currentTurn) this.observeTurn(source, turn);
               const known = this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=?', session.id, turn.key);
               if (known?.completedAt) continue;
               this.store.startTurn(session.id, turn.key, false);
@@ -109,10 +109,9 @@ export class PrimeCapture {
   /** Native user entries advance the creation boundary even without a model Skill call. */
   private observeTurn(source: Pick<PrimeSession, 'nativeSessionId' | 'cwd'>, turn: PrimeSession['turns'][number]) {
     const user = turn.records.find(record => record.message?.role === 'user');
-    const occurredAt = user && this.store.memory.recordTime(user.raw);
-    if (!occurredAt) return;
+    if (!user?.message?.chat_time) return;
     this.store.creation.observe({ agentType: 'prime-agent', nativeSessionId: source.nativeSessionId, cwd: source.cwd,
-      event: 'turn-start', nativeTurnId: turn.key, occurredAt });
+      event: 'turn-start', nativeTurnId: turn.key, createdAt: new Date().toISOString() });
   }
   /** Skill requests carry the runtime's ID; verify the current native user entry. */
   async context(event: AgentEvent) {

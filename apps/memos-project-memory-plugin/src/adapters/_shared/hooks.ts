@@ -1,17 +1,18 @@
+import { projectCommand } from './bind-records.ts';
 import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve, sep, basename } from 'node:path';
 import { appendFile, readFile, readdir } from 'node:fs/promises';
 import { statSync, type Stats } from 'node:fs';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../types.ts';
-import { object, textField, readTranscript, observed } from './transcript.ts';
+import { object, textField, readTranscript, captureEvent } from './transcript.ts';
 import { normalizeTaskTrace } from './task-trace.ts';
 import { claudeNotification } from '../claude-code/hooks.ts';
 import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
 import { compactUploadMessage } from './message-content.ts';
 import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
-import { createIdentity, createOccurredAt, requestCreateContext, type CreateContextRequest, type CreateCallContext } from './create-context.ts';
+import { createIdentity, requestCreateContext, type CreateContextRequest, type CreateCallContext } from './create-context.ts';
 import { userIdentity, readUserIdentity } from './user-identity.ts';
 
 const standardEvents = ['SessionStart','UserPromptSubmit','PostToolUse','Stop','SessionEnd','PreCompact'];
@@ -66,8 +67,12 @@ function hookIdentity(agentType:string,input:unknown,env:NodeJS.ProcessEnv) {
 }
 
 export async function normalizeHook(agentType:string,input:unknown,options:{event?:string;env?:NodeJS.ProcessEnv}={}):Promise<AgentEvent> {
- const raw=object(input); const env=options.env ?? process.env; const name=eventName(raw,options.event);
- const {nativeSessionId,cwd}=hookIdentity(agentType,input,env);
+ return normalizeCapturedHook(agentType,captureEvent(object(input)),options);
+}
+
+async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,options:{event?:string;env?:NodeJS.ProcessEnv}):Promise<AgentEvent> {
+ const env=options.env ?? process.env; const name=eventName(raw,options.event);
+ const {nativeSessionId,cwd}=hookIdentity(agentType,raw,env);
  const nativeTurnId=textField(raw,'prompt_id','promptId','generation_id','turn_id','turnId');
  const event:AgentEvent={agentType,nativeSessionId,cwd,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',raw};
  if (nativeTurnId) event.nativeTurnId=nativeTurnId;
@@ -123,7 +128,7 @@ export async function normalizeHook(agentType:string,input:unknown,options:{even
    // A completed operation also proves its invocation when an older installation
    // did not subscribe to that tool's pre-hook. Native call IDs deduplicate both.
    const sourceKey=callId ?? textField(raw,'event_id','message_id','messageId') ?? randomUUID();
-   records.push({sourceId:`hook:${nativeSessionId}:tool-call:${sourceKey}`,raw:observed(raw),nativeTurnId,message:{role:'assistant',content:'',tool_calls:[{...(callId?{id:callId}:{}),type:'function',function:{name:toolName,arguments:typeof toolInput==='string'?toolInput:JSON.stringify(toolInput)}}]}});
+   records.push({sourceId:`hook:${nativeSessionId}:tool-call:${sourceKey}`,raw,nativeTurnId,message:{role:'assistant',content:'',tool_calls:[{...(callId?{id:callId}:{}),type:'function',function:{name:toolName,arguments:typeof toolInput==='string'?toolInput:JSON.stringify(toolInput)}}]}});
  }
  let message:Message|undefined;
  if (isPrompt(name)&&prompt!==undefined) message={role:'user',content:prompt};
@@ -136,11 +141,11 @@ export async function normalizeHook(agentType:string,input:unknown,options:{even
    if(content!==undefined)message={role:'assistant',content};
  }
  let sourceKey=textField(raw,'event_id','message_id','messageId') ?? callId ?? (raw.timestamp!==undefined?String(raw.timestamp):undefined) ?? event.turnKey ?? randomUUID();
- if(name==='MessageDisplay')sourceKey+=`:${createHash('sha256').update(JSON.stringify(raw)).digest('hex')}`;
+ if(name==='MessageDisplay')sourceKey+=`:${createHash('sha256').update(JSON.stringify({...raw,createdAt:undefined})).digest('hex')}`;
  // The storage boundary keeps task messages only; lifecycle hooks still establish identity.
  let hookRecord:TraceInput={sourceId:agentType==='cursor-cli'&&toolEvent.startsWith('posttooluse')&&callId?`hook:${nativeSessionId}:tool-result:${callId}`:`hook:${nativeSessionId}:${name}:${sourceKey}`,raw,message,nativeTurnId};
  if(agentType==='workbuddy'){
-   hookRecord=normalizeWorkBuddyRecord({...hookRecord,raw:observed(raw)});
+   hookRecord=normalizeWorkBuddyRecord(hookRecord);
    const duplicate=records.some(record=>record.message&&record.nativeTurnId===hookRecord.nativeTurnId&&(record.sourceId===hookRecord.sourceId
      || ['stop','sessionend'].includes(toolEvent)&&record.message.role==='assistant'&&object(record.raw).status==='completed'
        &&JSON.stringify(compactUploadMessage(record.message))===JSON.stringify(compactUploadMessage(hookRecord.message??{role:'',content:''}))));
@@ -171,11 +176,10 @@ function attributeTranscriptTurns(records:TraceInput[],event:AgentEvent,latestIs
 export function hookOutput(agentType:string,name:string,result:EventResult,input:unknown={},creation?:CreateCallContext):unknown {
  if((agentType==='cursor-cli'||agentType==='grok-build')&&normalizedName(name)==='pretooluse'){
   const raw=object(input);const tool=object(raw.tool_input ?? raw.toolInput);const command=textField(tool,'command');const toolName=textField(raw,'tool_name','toolName');
-  const creating=command&&/\bmemos-pm\s+create\b/.test(command);
-  const binding=command&&/\bmemos-pm\s+(?:bind|unbind|spaces)\b/.test(command);
-  if(command&&['Shell','run_terminal_command'].includes(toolName??'')&&((creating||binding)?!!creation?.createContext:!!result.conversationId&&/\bmemos-pm\s+search\b/.test(command))){
+  const operation=command ? projectCommand(command) : undefined;
+  if(operation&&['Shell','run_terminal_command'].includes(toolName??'')&&(operation==='search'?result.conversationId:creation?.createContext)){
    const quote=(value:string)=>`'${value.replace(/'/g,"'\\''")}'`;
-   const variables=binding?`MEMOS_PM_BIND_CONTEXT=${quote(creation!.createContext)}`:creating?`MEMOS_PM_CREATE_CONTEXT=${quote(creation!.createContext)}`:`MEMOS_PM_SESSION_ID=${quote(result.sessionId)} MEMOS_PM_CONVERSATION_ID=${quote(result.conversationId!)}`;
+   const variables=operation!=='search'?`MEMOS_PM_BIND_CONTEXT=${quote(creation!.createContext)}`:`MEMOS_PM_SESSION_ID=${quote(result.sessionId)} MEMOS_PM_CONVERSATION_ID=${quote(result.conversationId!)}`;
    const updated={...tool,command:`export ${variables};\n${command}`};
    return agentType==='cursor-cli'?{permission:'allow',updated_input:updated}:{hookSpecificOutput:{hookEventName:'PreToolUse',updatedInput:updated}};
   }
@@ -212,9 +216,9 @@ export async function processHook(agentType:string,input:unknown,options:{event?
      if(isPrompt(name))await createRequest?.({agentType,...identity,event:'turn-end'}).catch(()=>undefined);
      throw new Error('QwenWork current submission identity unavailable');
    }
-   input={...raw,turn_id:user.nativeTurnId,timestamp:isPrompt(name)?user.occurredAt:raw.timestamp};
+   input={...raw,turn_id:user.nativeTurnId};
  }
- const receipt=observed(object(input));
+ const receipt=captureEvent(object(input));
  // Claude owns this session-scoped file and sources it before later Bash calls.
  // Persist the stable host identity, not a token that becomes stale next turn.
  if(agentType==='claude-code'&&isStart(name)&&env.CLAUDE_ENV_FILE){
@@ -223,9 +227,9 @@ export async function processHook(agentType:string,input:unknown,options:{event?
   catch{/* A missing host environment bridge leaves the identity-only launcher available. */}
  }
  const rawInput=object(input),nativeTurnId=textField(rawInput,'prompt_id','promptId','generation_id','turn_id','turnId');
- const submissionKey=isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(rawInput.timestamp??receipt.occurredAt??new Date().toISOString())}`:undefined;
+ const submissionKey=isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(receipt.timestamp??receipt.createdAt)}`:undefined;
  let metadata=createIdentity({agentType,...identity,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',
-  nativeTurnId,turnKey:submissionKey,occurredAt:createOccurredAt(receipt)});
+  nativeTurnId,turnKey:submissionKey,createdAt:receipt.createdAt});
 
  let creation:CreateCallContext|undefined;
  if(createRequest) {
@@ -235,7 +239,7 @@ export async function processHook(agentType:string,input:unknown,options:{event?
     else {
      const path=textField(rawInput,'transcript_path','transcriptPath');
      const user=path?await readUserIdentity(path.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path,identity.nativeSessionId).catch(()=>undefined):undefined;
-     if(user)metadata={...metadata,event:'turn-start',nativeTurnId:user.nativeTurnId,occurredAt:user.occurredAt??metadata.occurredAt};
+     if(user)metadata={...metadata,event:'turn-start',nativeTurnId:user.nativeTurnId};
      else metadata={...metadata,event:'turn-end'};
     }
    }
@@ -262,10 +266,10 @@ export async function processHook(agentType:string,input:unknown,options:{event?
   if(output!==''&&options.emit)options.emit(output);
   return output;
  }
- const event=await normalizeHook(agentType,input,options);
+ const event=await normalizeCapturedHook(agentType,receipt,options);
  if(submissionKey&&!event.nativeTurnId)event.turnKey=submissionKey;
  if(agentType==='cursor-cli') {
-   event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath,occurredAt:receipt.occurredAt??receipt.timestamp};
+   event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath};
    if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
      if(sourceStat)object(event.raw).cursor_source_stat={dev:sourceStat.dev,ino:sourceStat.ino,size:sourceStat.size};
      try { if(sourceError)throw new Error(sourceError); object(event.raw).cursor_source=await cursorSource(boundaryPath,sourceStat); }
@@ -273,10 +277,6 @@ export async function processHook(agentType:string,input:unknown,options:{event?
    }
    if(sourceError)object(event.raw).cursor_source_error=sourceError;
  }
- const current=event.records?.at(-1);
- if(agentType==='cursor-cli') {
-   for(const record of event.records??[])if(record.sourceId.startsWith('hook:'))record.raw=receipt;
- } else if(current?.sourceId.startsWith('hook:'))current.raw=receipt;
  const request=options.request ?? (async(event:AgentEvent)=>{
    const {ensureService,serviceRequest}=await import('./client.ts');await ensureService();
    return serviceRequest<EventResult>('/api/events',event);

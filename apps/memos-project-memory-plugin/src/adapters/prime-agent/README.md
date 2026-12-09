@@ -1,7 +1,6 @@
 # Prime Agent 0.10.5 (Rust)
 
-The native terminal integration installs `memos-project-memory/SKILL.md` and its
-`search.mjs` helper under the host's skills directory. The legacy controlled RPC runner has been removed. Update the integration
+The native terminal integration installs `memos-memory`, `memos-space`, `memos-kb` and `memos-admin` under the host's skills directory. Use `memos search` or `memos space` in the host shell with its native session identity. Update the integration
 in Viewer and restart Prime Agent or run `/reload` to use the native Skills.
 The installer removes unchanged legacy files that it previously owned.
 
@@ -18,8 +17,8 @@ arbitrary per-launch `--session-dir` outside these locations is not discovered.
 
 ## Skill
 
-The helper runs inside the host tool environment. `RLM_SESSION_ID` is the durable
-native session ID exported by Prime's kernel. The helper reads that exact file;
+The CLI runs inside the host tool environment. `RLM_SESSION_ID` is the durable
+native session ID exported by Prime's kernel. The CLI reads that exact file;
 the service verifies its header, current parent-linked user entry, project
 binding and activation window before providing local context and search results.
 It never chooses the most recent session in a directory. Missing context fails

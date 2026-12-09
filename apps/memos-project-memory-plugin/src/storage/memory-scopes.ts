@@ -1,3 +1,4 @@
+import { isoTime } from '../adapters/_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, realpathSync } from 'node:fs';
 import { sep } from 'node:path';
@@ -18,8 +19,9 @@ export interface MemoryScope {
 /** A project is discoverable independently; only its Agent binding admits memory work. */
 export class MemoryScopes {
     private store: Store;
-    constructor(store: Store, path: string) {
+    constructor(store: Store, path?: string) {
         this.store = store;
+        if (path === undefined) return;
         const columns = store.rows('PRAGMA table_info(project_agents)');
         const migrated = columns.some(column => column.name === 'id');
         if (!migrated && path !== ':memory:' && (store.row('SELECT id FROM sessions LIMIT 1') || store.row('SELECT objectId FROM bindings LIMIT 1'))) {
@@ -90,7 +92,7 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     }
 
     resolve(agentType: string, cwd: string, requireCurrentConnection = true): MemoryScope | undefined {
-        let projectId = this.store.projectForDirectory(cwd)?.id;
+        let projectId = this.store.projectForDirectory(cwd, agentType)?.id;
         if (agentType === 'workbuddy') {
             try {
                 const directory = realpathSync.native(cwd);
@@ -117,10 +119,10 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         return scope?.agentType === session.agentType && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
     }
 
-    allows(scopeId: string, occurredAt: string | undefined): boolean {
+    allows(scopeId: string, sourceTime: string | undefined): boolean {
         const scope = this.get(scopeId);
-        if (!occurredAt || !scope?.spaceIds.length || !this.store.matchesConnection(scope.connectionId)) return false;
-        const milliseconds = Date.parse(occurredAt);
+        if (!sourceTime || !scope?.spaceIds.length || !this.store.matchesConnection(scope.connectionId)) return false;
+        const milliseconds = Date.parse(sourceTime);
         if (!Number.isFinite(milliseconds)) return false;
         const time = new Date(milliseconds).toISOString();
         return !!this.store.row('SELECT id FROM capture_windows WHERE scopeId=? AND startedAt<=? AND endedAt IS NULL LIMIT 1', scopeId, time);
@@ -139,11 +141,8 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     recordTime(raw: unknown): string | undefined {
         if (!raw || typeof raw !== 'object') return undefined;
         const value = raw as Record<string, any>;
-        for (const candidate of [value.occurredAt, value.timestamp, value.createdAt, value.time, value.payload?.timestamp, value.message?.timestamp, value.message?.createdAt, value.data?.timestamp, value.info?.time?.created]) {
-            if (typeof candidate !== 'string' && typeof candidate !== 'number') continue;
-            const date = new Date(typeof candidate === 'number' && candidate < 1e12 ? candidate * 1000 : candidate);
-            if (Number.isFinite(date.getTime())) return date.toISOString();
-        }
-        return undefined;
+        return [value.createdAt, value.message?.chat_time, value.chat_time, value.timestamp, value.time?.created, value.time,
+            value.payload?.timestamp, value.message?.timestamp, value.message?.createdAt, value.data?.timestamp,
+            value.data?.message?.timestamp, value.info?.time?.created].map(isoTime).find(Boolean);
     }
 }
