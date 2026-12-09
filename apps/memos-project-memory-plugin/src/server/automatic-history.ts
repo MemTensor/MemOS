@@ -116,12 +116,14 @@ export class AutomaticHistory {
             ORDER BY j.id`, this.store.connectionId()) as unknown as Job[];
         if (!candidates.length || this.store.captureCapacity().status === 'stopped') return;
         // A rebind must observe the final receipt of a request already sent to the same destination.
-        return candidates.find(job => !(job.scopeId === sendingTo?.scopeId && job.spaceId === sendingTo.spaceId)
+        return candidates.find(job => this.valid(job) && !(job.scopeId === sendingTo?.scopeId && job.spaceId === sendingTo.spaceId)
             && this.deliveries.canQueue(1,job.waitingBytes));
     }
 
     private valid(job: Job) {
-        return !this.closed && !this.store.config?.value.paused && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
+        if (this.closed) return false;
+        const scope = this.store.memory.get(job.scopeId);
+        return !!scope && this.store.memory.configured(scope.agentType) && !this.store.config?.value.paused && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
             ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff
             WHERE j.id=? AND b.connectionId=?`,job.id,this.store.connectionId());
     }

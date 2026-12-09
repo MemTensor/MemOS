@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
 test('project search and upload acceptance use engineering fields and keep local turn validation', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'pm-engineering-service-'));

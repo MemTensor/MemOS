@@ -1,4 +1,5 @@
 import { setImmediate as yieldToIO } from 'node:timers/promises';
+import { realpathSync } from 'node:fs';
 import { qwenworkRecords } from '../adapters/qwenwork-cn/capture.ts';
 import { isoTime, object } from '../adapters/_shared/transcript.ts';
 import { ClaudeCapture } from '../adapters/claude-code/capture.ts';
@@ -142,6 +143,7 @@ export class PluginService {
     }
     start() {
         if (this.background || this.closed) return;
+        this.refreshAgentConfiguration();
         this.background = true;
         // Native transcripts can finish after their hook returns.
         this.captureTimer = setInterval(() => { void this.capture().catch(error => this.diagnostic(error)); }, 1000);
@@ -182,6 +184,7 @@ export class PluginService {
     private async capture(): Promise<void> {
         if (this.closed) return;
         if (this.capturing) return this.capturing;
+        this.refreshAgentConfiguration();
         const storage = this.store.captureCapacity();
         if (storage.status !== this.lastStorageStatus) {
             process.stderr.write(`[memos-project-memory] capture storage ${storage.status}: database+WAL=${storage.bytes}, available=${storage.availableBytes} bytes\n`);
@@ -199,6 +202,8 @@ export class PluginService {
         return this.capturing;
     }
     async captureCodex(forceDiscovery = false) {
+        if (this.closed) return;
+        this.refreshAgentConfiguration();
         await this.codex.flush(forceDiscovery);
         if (!this.closed) await this.refreshSessionTitles();
     }
@@ -256,13 +261,14 @@ export class PluginService {
     }
     bindingState() {
         return this.store.memory.all().map(scope => {
+            const configured = this.store.memory.configured(scope.agentType);
             if (scope.spaceIds.length) void this.history.refresh(scope.id).catch(() => {});
             const pending = this.deliveries.historyPending(scope.id, this.history.catalog(scope.id));
             const queued = this.deliveries.historyRunning(scope.id);
             const job = this.historyUploads.get(scope.id);
             const automatic = this.automatic.status(scope.id);
             const busy = !!job && !job.error || queued || automatic.some(task => task.phase === 'scan' || task.phase === 'upload');
-            const unavailable = pending || busy
+            const unavailable = !configured ? 'Agent 接入已断开' : pending || busy
                 ? this.config.value.paused ? '上传已暂停，请在概览或设置中恢复上传'
                     : connectionError(this.config.value) ? connectionError(this.config.value)
                     : scope.connectionId !== connectionIdentity(this.config.value) ? '绑定空间的云连接与当前配置不一致' : undefined
@@ -270,7 +276,7 @@ export class PluginService {
             const uploading = !unavailable && busy;
             const uploadError = unavailable || job?.error || (!uploading ? this.deliveries.historyError(scope.id) : undefined);
             const scan = this.history.status(scope.id);
-            return { ...scope, active: !!scope.enabledAt && scope.spaceIds.length > 0 && scope.connectionId === connectionIdentity(this.config.value), history: { ...scan, automatic, pending, uploadError, historyUploadConfirmCount: this.config.value.historyUploadConfirmCount,
+            return { ...scope, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0 && scope.connectionId === connectionIdentity(this.config.value), history: { ...scan, automatic, pending, uploadError, historyUploadConfirmCount: this.config.value.historyUploadConfirmCount,
                 uploading, canUpload: !!scope.spaceIds.length && scan.status === 'ready' && pending > 0 && !busy && !unavailable } };
         });
     }
@@ -325,8 +331,33 @@ export class PluginService {
             }
         } finally { await sessions.return(undefined); }
     }
+    private refreshAgentConfiguration() {
+        const time = new Date().toISOString();
+        for (const scope of this.store.memory.all()) {
+            const configured = this.store.memory.configured(scope.agentType);
+            const open = this.store.row('SELECT id FROM capture_windows WHERE scopeId=? AND endedAt IS NULL', scope.id);
+            if (!configured) {
+                if (open) this.store.memory.deactivate(scope.id, time);
+                for (const delivery of this.store.rows(`SELECT d.* FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
+                    WHERE b.objectId=? AND d.status='pending'`, scope.id)) {
+                    this.deliveries.update(delivery, { status: 'cancelled', error: 'Agent 接入已断开' });
+                }
+                this.store.db.prepare("UPDATE auto_history_jobs SET phase='cancelled',error='Agent 接入已断开' WHERE scopeId=? AND phase IN ('scan','upload')").run(scope.id);
+                const upload = this.historyUploads.get(scope.id);
+                if (upload) {
+                    this.historyUploads.delete(scope.id);
+                    void upload.steps.return(undefined).catch(error => this.diagnostic(error));
+                }
+            } else if (!open && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId)) {
+                this.store.memory.activate(scope.id, time);
+                this.store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=?').run(time, scope.id);
+            }
+        }
+        this.automatic.bindingChanged();
+    }
     async changeAdapter(id: string, uninstall: boolean, skillDirectory?: string) {
         const result = await (uninstall ? uninstallAdapter : installAdapter)(id, { home: this.home, skillDirectory });
+        this.refreshAgentConfiguration();
         if (id === 'doubao-work') await this.doubao.configure();
         if (id === 'codex-cli' && !uninstall) return { ...result, authorization: await this.codexAuthorization() };
         return result;
@@ -510,6 +541,7 @@ export class PluginService {
     async projectContext(token: unknown) {
         if (typeof token !== 'string') return;
         const identity = this.store.creation.get(token);
+        if (identity && !this.store.memory.configured(identity.agentType)) return;
         if (identity?.agentType !== 'doubao-work') return identity;
         if (await this.doubao.verifies(identity)) return this.store.creation.get(token);
     }
@@ -548,6 +580,16 @@ export class PluginService {
             return fail('UNAVAILABLE', this.error(error));
         }
     }
+    async listSpaces(input: Record<string, unknown>, hostContext?: unknown) {
+        if (Object.keys(input).some(key => key !== 'scope') || !['account', 'project'].includes(String(input.scope)))
+            return { ok: false, status: 'INVALID_INPUT', data: null, error: { message: 'scope 必须为 account 或 project' } };
+        if (input.scope === 'account') {
+            const result = await personalMemory(this, { command: 'space list', input: {} });
+            return { ...result, scope: 'account' };
+        }
+        const result = await this.projectSpacesDialog({ context: hostContext });
+        return { ...result, scope: 'project', data: result.data ? { root: result.data.root, spaces: result.data.spaces } : null };
+    }
     async projectSpacesDialog(input: { context?: unknown }): Promise<SpacesResult> {
         const fail = (status: SpacesResult['status'], message: string): SpacesResult => ({ ok: false, status, data: null, error: { message } });
         if (Object.keys(input).some(key => key !== 'context'))
@@ -558,9 +600,21 @@ export class PluginService {
         return { ok: true, status: spaces.length ? 'FOUND' : 'EMPTY', data: { agentType, root, spaces }, error: null };
     }
     private localProjectSpaces(context: CreationContext) {
-        const { root } = this.dialogProject(context);
-        const scope = this.store.memory.resolve(context.agentType, root, false);
-        return { agentType: context.agentType, root: scope?.root ?? root, scope, spaces: scope ? this.store.spaces(scope.id) : [] };
+        const project = this.dialogProject(context);
+        let root = resolve(project.root);
+        if (!this.store.row('SELECT id FROM projects WHERE root=?', root)) {
+            try { root = realpathSync(root); } catch { /* Keep the host's absolute path when the directory is unavailable. */ }
+            root = String(this.store.projectForDirectory(root, context.agentType)?.root ?? root);
+        }
+        const bindings = this.store.rows(`SELECT a.id AS scopeId,b.spaceId,b.name,b.status FROM bindings b
+            JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
+            WHERE p.root=? AND b.spaceId IS NOT NULL ORDER BY b.rowid`, root);
+        const unique = new Map<string, { spaceId: string; name: string }>();
+        for (const binding of bindings) {
+            const spaceId = String(binding.spaceId), name = String(binding.name);
+            if (!unique.has(spaceId) || !unique.get(spaceId)!.name && name) unique.set(spaceId, { spaceId, name });
+        }
+        return { agentType: context.agentType, root, bindings, spaces: [...unique.values()] };
     }
     async unbindDialog(input: { context?: unknown; spaceId?: unknown }): Promise<UnbindResult> {
         const fail = (status: UnbindResult['status'], message: string): UnbindResult => ({ ok: false, status, data: null, error: { message } });
@@ -570,13 +624,26 @@ export class PluginService {
         try {
             const context = await this.projectContext(input.context);
             if (!context) return fail('CONTEXT_MISSING', '缺少有效的当前会话解绑身份');
-            const { agentType, root, scope, spaces } = this.localProjectSpaces(context);
+            const { agentType, root, bindings, spaces } = this.localProjectSpaces(context);
             const spaceId = input.spaceId.trim();
             const target = spaces.find(space => space.spaceId === spaceId);
-            if (!target || !scope)
+            if (!target)
                 return { ok: true, status: 'NOT_BOUND', data: { agentType, root, spaceId, name: '', spaces }, error: null };
-            this.unbind(scope.id, spaceId);
-            return { ok: true, status: 'UNBOUND', data: { agentType, root, spaceId, name: target.name, spaces: this.store.spaces(scope.id) }, error: null };
+            this.store.db.exec('SAVEPOINT unbind_directory');
+            try {
+                for (const binding of bindings.filter(item => item.spaceId === spaceId))
+                    this.store.unbind(String(binding.scopeId), spaceId);
+                this.store.db.exec('RELEASE unbind_directory');
+            } catch (error) {
+                this.store.db.exec('ROLLBACK TO unbind_directory; RELEASE unbind_directory');
+                throw error;
+            }
+            this.automatic.bindingChanged();
+            this.wake();
+            if (bindings.some(binding => this.store.memory.get(String(binding.scopeId))?.agentType === 'doubao-work'))
+                void this.doubao.configure().catch(error => this.diagnostic(error));
+            return { ok: true, status: 'UNBOUND', data: { agentType, root, spaceId, name: target.name,
+                spaces: this.localProjectSpaces(context).spaces }, error: null };
         } catch (error) {
             return fail('UNAVAILABLE', this.error(error));
         }
@@ -844,6 +911,7 @@ export class PluginService {
     }
     private async uploadDue() {
         if (this.closed) return;
+        this.refreshAgentConfiguration();
         this.deliveries.settleAccepted();
         this.deliveries.expire();
         if (this.config.value.paused || connectionError(this.config.value)) return;

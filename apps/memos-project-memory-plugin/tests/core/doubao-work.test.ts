@@ -11,7 +11,7 @@ import { createLocalServer } from '../../src/server/http.ts';
 import { doubaoSessionsPath } from '../../src/adapters/doubao-work/capture.ts';
 import { DoubaoHost } from '../../src/adapters/doubao-work/host.ts';
 import { ack, metadata, lifecycle, logName, line } from '../helpers/doubao-log.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
 test('uninstalled Doubao adapter cannot resolve a native turn', async t => {
   const home = await mkdtemp(join(tmpdir(), 'memos-doubao-'));

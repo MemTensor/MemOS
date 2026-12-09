@@ -31,7 +31,7 @@ const usages: Record<string, string> = {
     'config get': 'memos config get <配置项>',
     'config set': 'memos config set <配置项> <值>',
     correct: 'memos correct --memory-id <Memory ID> --input <JSON文件或 -> [--space-id <已绑定的 Space ID>]（追加修订消息）',
-    'space list': 'memos space list（云端账户空间）',
+    'space list': 'memos space list [--scope account|project]（默认 account；project 查询当前目录绑定）',
     'space create': 'memos space create [--name <名称>] [--domain <领域>]',
     'space bind': 'memos space bind --space-id <ID>',
     'space unbind': 'memos space unbind --space-id <ID>',

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { cloudMessages } from './message-ids.ts';
 import type { Message } from '../adapters/types.ts';
 
 export const uploadFragmentKey = '_memosUploadFragment';
@@ -24,7 +25,7 @@ function textTokens(value: unknown): number {
 }
 /** Count message prose, reasoning, function names and arguments; routing/JSON syntax is not prose. */
 export function uploadTokens(messages: Message[]): number {
-    return messages.reduce((sum, message) => sum + textTokens(message.content)
+    return cloudMessages(messages).reduce((sum, message) => sum + textTokens(message.content)
         + textTokens(message.reasoning_content ?? message.thinking ?? message.reasoning)
         + (message.tool_calls ?? []).reduce<number>((total, value) => {
             const call = value as { function?: { name?: string; arguments?: unknown } };

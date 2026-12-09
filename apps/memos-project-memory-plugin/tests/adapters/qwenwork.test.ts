@@ -7,7 +7,7 @@ import { createLocalServer } from '../../src/server/http.ts';
 import { tmpdir } from 'node:os';
 import { installAdapter, uninstallAdapter, updateInstalledAdapters } from '../../src/adapters/installer.ts';
 import { processHook } from '../../src/adapters/_shared/hooks.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { readUserIdentity } from '../../src/adapters/_shared/user-identity.ts';
 
 async function fixture(t: test.TestContext) {

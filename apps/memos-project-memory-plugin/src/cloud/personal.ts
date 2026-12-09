@@ -60,6 +60,8 @@ function encodedId(value: string): string {
 function operation(command: string, input: Input): Operation {
     const fields = Object.hasOwn(allowed, command) ? allowed[command] : undefined;
     if (!fields || !record(input)) throw new Error('不支持的个人记忆命令或输入');
+    if (command === 'add' && Array.isArray(input.messages) && input.messages.every(record))
+        input = { ...input, messages: cloudMessages(input.messages) };
     for (const [key, value] of Object.entries(input)) {
         if (!fields.includes(key)) throw new Error(`不支持的参数：${key}`);
         if (booleanFields.has(key)) {
@@ -88,7 +90,6 @@ function operation(command: string, input: Input): Operation {
     if (command === 'list' && Number(body.size ?? 10) > 50) throw new Error('size 不能超过 50');
     if (['search', 'chat', 'rerank'].includes(command)) required(body, 'query');
     if (['add', 'extract'].includes(command) && !body.messages) throw new Error('缺少 messages');
-    if (command === 'add') body.messages = cloudMessages(body.messages as Input[]);
     if (command === 'feedback') required(body, 'feedback_content');
     if (command === 'status') required(body, 'task_id');
     if (command.startsWith('kb ') && !['kb create', 'kb get-file'].includes(command)) required(body, 'knowledgebase_id');

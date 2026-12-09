@@ -87,6 +87,7 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
         if (this.closed) throw new Error('历史扫描已停止');
         const scope = this.store.memory.get(scopeId);
         if (!scope?.spaceIds.length) throw new Error('项目尚未绑定 Space');
+        if (!this.store.memory.configured(scope.agentType)) throw new Error('Agent 接入已断开');
         if (scope.agentType === 'doubao-work' && (!scope.enabledAt || !this.store.matchesConnection(scope.connectionId))) throw new Error('豆包工作项目绑定已失效');
         if (expected && (scope.enabledAt !== expected.enabledAt || scope.root !== expected.root)) throw new Error('项目绑定已变化，请重新扫描历史');
         return scope;

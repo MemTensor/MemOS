@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
 import { Configuration } from '../../src/config/config.ts';

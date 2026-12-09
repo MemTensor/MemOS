@@ -13,7 +13,7 @@ import { normalizeTaskTrace } from '../../src/adapters/_shared/task-trace.ts';
 import { captureRecords } from '../../src/adapters/opencode-v1/extension/capture.ts';
 import { parseTurn } from '../../src/adapters/cursor-cli/turn-transcript.ts';
 import { HistoryService } from '../../src/server/history.ts';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 
 test('a callback receipt admits a live message without inventing a source clock', t => {
     const store = new Store(':memory:');

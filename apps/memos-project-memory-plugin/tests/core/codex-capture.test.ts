@@ -4,8 +4,8 @@ import { mkdtemp, mkdir, writeFile, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
-import { Store } from '../../src/storage/store.ts';
+import { PluginService } from '../helpers/configured-service.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { parseCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
 import { normalizeHook } from '../../src/adapters/_shared/hooks.ts';
 

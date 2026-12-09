@@ -4,7 +4,7 @@ import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { messageRequest } from '../../src/cloud/upload.ts';
 import { requestBodyBytes } from '../../src/cloud/protocol.ts';
 import { filterUploadTraces, sourceMessageId } from '../../src/storage/upload-filter.ts';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import type { Message } from '../../src/adapters/types.ts';
 

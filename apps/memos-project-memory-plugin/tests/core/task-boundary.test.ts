@@ -6,7 +6,7 @@ import type { Message } from '../../src/adapters/types.ts';
 
 test('historical materialization preserves third-party Skill reads locally and in uploads', async t => {
   const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises');
-  const { PluginService } = await import('../../src/server/service.ts');
+  const { PluginService } = await import('../helpers/configured-service.ts');
   const home = await mkdtemp(join(tmpdir(), 'pm-task-history-'));
   const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
   t.after(async () => { service.close(); await rm(home, { recursive: true, force: true }); });

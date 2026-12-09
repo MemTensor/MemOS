@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installAdapter } from '../../src/adapters/installer.ts';
 import { normalizeHook } from '../../src/adapters/_shared/hooks.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
 interface RecordedCase {

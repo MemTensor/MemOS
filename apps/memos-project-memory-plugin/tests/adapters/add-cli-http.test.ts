@@ -7,7 +7,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 const cli = fileURLToPath(new URL('../../src/cli/index.ts', import.meta.url));
@@ -38,6 +38,8 @@ async function setup(t: test.TestContext, targets = ['A', 'B']) {
   });
   const cloudUrl = await listen(cloud);
   const service = new PluginService(home, {home, codexRoots: []});
+  configureAgent(home, 'copilot-cli');
+  t.mock.method(service['automaticSpace'], 'ensure', async () => {});
   const local = createLocalServer(service);
   const url = await listen(local);
   t.after(async () => {

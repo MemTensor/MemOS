@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import type { Message } from '../../src/adapters/types.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
@@ -28,9 +28,9 @@ for (const [name, messages] of cases) test(`upload sends ${name} without local f
   service.configure({ authMode: 'none' });
   const { uploads, call } = captureUploads();
   service.cloud.call = call;
-  service.store.bindProject('Fixture', home, 'space', service.config.value.baseUrl, 'test-host');
+  service.store.bindProject('Fixture', home, 'space', service.config.value.baseUrl, 'pi');
   service.store.db.exec("UPDATE capture_windows SET startedAt='2020-01-01T00:00:00.000Z'");
-  const identity = { agentType: 'test-host', nativeSessionId: 'fixture', cwd: home, turnKey: 'turn' };
+  const identity = { agentType: 'pi', nativeSessionId: 'fixture', cwd: home, turnKey: 'turn' };
   await service.event({ ...identity, event: 'turn-start', records: messages.map((message, i) => ({
     sourceId: `source-${i}`, raw: { timestamp: new Date().toISOString() }, message,
   })) });
