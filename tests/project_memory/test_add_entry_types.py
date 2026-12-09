@@ -171,7 +171,9 @@ def _merge_plan():
     base = episode["drafts"][0]
     episode["drafts"] = [
         base,
-        {**base, "draft_id": "progress", "kind": "timeline", "content": "已把池大小调为 16"},
+        {**base, "draft_id": "progress", "kind": "timeline", "content": "已把池大小调为 16",
+         "source_refs": [{"message_id": "progress-message", "source_path": "/content",
+                          "start": 0, "end": 9}]},
         {**base, "draft_id": "lesson", "kind": "experience", "content": "池大小按压测结果定",
          "card": {"task_intent": "调池大小", "problem": "超时", "principle": "按压测定"}},
     ]  # fmt: skip
@@ -194,7 +196,13 @@ def test_merge_skips_a_disabled_type(disabled):
         "experience": [e["card"]["principle"] for e in proposed["experiences"]],
     }
     assert contents["decision"] == ([] if disabled == "decision" else ["池大小设为 16"])
-    assert contents["timeline"] == ([] if disabled == "timeline" else ["已把池大小调为 16"])
+    expected_timeline = []
+    if disabled != "timeline":
+        if disabled != "decision":
+            # The decision write records the new conclusion as progress on the Topic.
+            expected_timeline.append("User 新增结论「池大小设为 16」")
+        expected_timeline.append("已把池大小调为 16")
+    assert contents["timeline"] == expected_timeline
     assert contents["experience"] == (["旧"] if disabled == "experience" else ["旧", "按压测定"])
     assert ("exp.merge" in writer.calls) == (disabled != "experience")
 
