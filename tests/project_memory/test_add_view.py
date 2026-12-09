@@ -29,9 +29,9 @@ def test_reads_topic_and_entry(add_store, project_db):
                VALUES ('topic', 'space', 'Release', 'Choose Python', 'Runtime', now(), now())""",
         )
         cursor.execute(
-            """INSERT INTO project_entries (id, topic_id, space_id, entry_type, content, chat_time,
-                                           user_ids)
-               VALUES ('decision', 'topic', 'space', 'decision', 'Choose Python', now(),
+            """INSERT INTO project_entries (id, topic_ids, space_id, entry_type, content,
+                                           chat_time, user_ids)
+               VALUES ('decision', ARRAY['topic'], 'space', 'decision', 'Choose Python', now(),
                        '{member}')"""
         )
     (topic,) = project_db.get_topics_detail(None, ["topic"], with_entries=False)
@@ -53,9 +53,9 @@ def test_delete_topics_by_id_across_spaces(add_store, project_db):
                 (topic_id, space_id),
             )
             cursor.execute(
-                """INSERT INTO project_entries (id, topic_id, space_id, entry_type, content,
+                """INSERT INTO project_entries (id, topic_ids, space_id, entry_type, content,
                                                chat_time, user_ids)
-                   VALUES (%s, %s, %s, 'decision', 'D', now(), '{member}')""",
+                   VALUES (%s, ARRAY[%s], %s, 'decision', 'D', now(), '{member}')""",
                 (f"decision_of_{topic_id}", topic_id, space_id),
             )
 
@@ -67,7 +67,7 @@ def test_delete_topics_by_id_across_spaces(add_store, project_db):
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT id FROM topics ORDER BY id")
         assert [row["id"] for row in cursor.fetchall()] == ["topic_keep"]
-        cursor.execute("SELECT topic_id FROM project_entries ORDER BY topic_id")
+        cursor.execute("SELECT unnest(topic_ids) AS topic_id FROM project_entries ORDER BY 1")
         assert [row["topic_id"] for row in cursor.fetchall()] == ["topic_keep"]
     # Spaces and domains stay
     assert project_db.get_space("s2") is not None

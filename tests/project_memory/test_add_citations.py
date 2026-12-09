@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode, extraction_prompt
@@ -114,9 +115,13 @@ class MergeWriter:
     def write(self, scope, *args):
         if scope == "dec.update":
             (row,) = args[1]["decisions"]
-            return {"results": [{"n": 1, "decision_id": row["id"],
-                                 "action": self.decision_action}]}  # fmt: skip
+            return {"results": [{"n": 1, "decision_id": row["id"]}]}
         return self.experience
+
+    def judge(self, _scope, _state, questions):
+        # The code decides the action: "revise" means the speaker asked for a change.
+        value = "yes" if self.decision_action == "revise" else "no"
+        return {key: SimpleNamespace(value=value) for key in questions}
 
 
 def _plan(drafts, topic=None):
@@ -179,6 +184,27 @@ def test_experiences_keep_and_union_their_citations():
     plan = _plan([draft], _topic(experiences=[stored]))
     (confirmed,) = prepare_merge(confirm, plan)["topics"][0]["topic"]["experiences"]
     assert confirmed["citations"] == ["o-old", "o-new"]
+
+
+def test_entries_store_the_anchor_keys_behind_their_citations():
+    from memos.project_memory.add_merge import prepare_merge
+
+    anchors = [
+        {"observation_id": "o1", "binding_id": "b", "key": "anchor:pools:pool"},
+        {"observation_id": "o2", "binding_id": "b", "key": "path:b:src/db.py"},
+    ]
+    plan = _plan(
+        [{"kind": "decision", "content": "Pool 8", "citations": ["o1"]}],
+        _topic(anchors=anchors),
+    )
+    (decision,) = prepare_merge(None, plan)["topics"][0]["topic"]["decisions"]
+    assert decision["anchor_keys"] == ["anchor:pools:pool"]
+
+    card = {"task_intent": "pool", "problem": "timeouts", "principle": "use 8"}
+    draft = {"kind": "experience", "content": "use 8", "card": card, "citations": ["o2"]}
+    plan = _plan([draft], _topic(anchors=anchors))
+    (added,) = prepare_merge(None, plan)["topics"][0]["topic"]["experiences"]
+    assert added["anchor_keys"] == ["path:b:src/db.py"]
 
 
 def test_committed_entries_store_citations_in_extra():
