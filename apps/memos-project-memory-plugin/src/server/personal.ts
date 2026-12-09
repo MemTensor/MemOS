@@ -3,6 +3,8 @@ import type { PersonalResult } from '../cloud/personal.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { profiles } from '../adapters/registry.ts';
 import type { CreationContext } from '../storage/create-contexts.ts';
+import { personalSearchContent } from '../recall/format.ts';
+export { personalSearchContent } from '../recall/format.ts';
 
 export function personalFailure(status: string, message: string): PersonalResult {
     return { ok: false, status, data: null, error: { message } };
@@ -25,13 +27,14 @@ export async function personalMemory(service: PluginService, body: Record<string
         if (['search', 'add', 'list'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
             return personalFailure('PROJECT_PENDING', '当前会话已绑定项目，请使用项目入口；项目浏览扩展稍后接入');
     }
-    if (['search', 'add', 'extract', 'feedback', 'chat'].includes(body.command)) {
+    if (['add', 'extract', 'feedback', 'chat'].includes(body.command)) {
         const defaults = service.config.value.personalDefaults ?? {};
         if (identity) {
             input.conversation_id = `${identity.agentType}:${identity.nativeSessionId}`;
             input.agent_id = identity.agentType;
         } else {
-            input.conversation_id ??= defaults.conversation_id || 'memos-cli-default';
+            const conversation = defaults.conversation_id || (body.command === 'add' ? undefined : 'memos-cli-default');
+            if (conversation) input.conversation_id ??= conversation;
             if (defaults.agent_id) input.agent_id ??= defaults.agent_id;
         }
         if (['add', 'feedback', 'chat'].includes(body.command) && defaults.app_id) input.app_id ??= defaults.app_id;
@@ -47,26 +50,11 @@ export async function personalMemory(service: PluginService, body: Record<string
     return result;
 }
 
-export function personalSearchContent(response: unknown): string {
-    const envelope = object(response), data = object(envelope.data ?? response);
-    const lists = ['memory_detail_list', 'preference_detail_list', 'tool_memory_detail_list', 'skill_detail_list'];
-    const entries = Array.isArray(envelope.results) ? envelope.results : Array.isArray(envelope.data) ? envelope.data
-        : lists.flatMap(key => Array.isArray(data[key]) ? data[key] : []);
-    if (entries.length) return entries.map(value => {
-        const entry = object(value);
-        const content = typeof value === 'string' ? value
-            : [entry.content, entry.memory, entry.text, entry.memory_value, entry.preference, entry.tool_value, entry.experience]
-                .find(text => typeof text === 'string' && text.trim());
-        return typeof content === 'string' && content.trim() ? content : '';
-    }).filter(Boolean).join('\n\n');
-    if (typeof data.content === 'string' && data.content.trim()) return data.content;
-    return '';
-}
 
 function publicCloudConfig(service: PluginService) {
     const value = service.config.value;
-    return { platform: { base_url: value.personalBaseUrl, api_key: value.apiKey ? '[REDACTED]' : '' },
-        project: { base_url: value.baseUrl }, defaults: { ...value.personalDefaults, user_id: 'memos-cli' } };
+    return { platform: { base_url: value.baseUrl, api_key: value.apiKey ? '[REDACTED]' : '' },
+        defaults: { ...value.personalDefaults, user_id: 'memos-cli' } };
 }
 
 export async function adminCommand(service: PluginService, body: Record<string, unknown>): Promise<PersonalResult> {
@@ -95,7 +83,7 @@ export async function adminCommand(service: PluginService, body: Record<string, 
         const [section, key, extra] = input.key.split('.');
         const defaults = ['user_id', 'conversation_id', 'framework', 'agent_id', 'app_id', 'run_id', 'multi_view_enabled'];
         const supported = !extra && (section === 'platform' && ['api_key', 'base_url'].includes(key!)
-            || section === 'project' && key === 'base_url' || section === 'defaults' && defaults.includes(key!));
+            || section === 'defaults' && defaults.includes(key!));
         if (!supported) return personalFailure('INVALID_INPUT', '未知配置项：' + input.key);
         if (body.command === 'config get') return success({ key: input.key, value: object(object(configuration)[section!])[key!] ?? null });
         if (body.command !== 'config set' || !Object.hasOwn(input, 'value')) return personalFailure('INVALID_INPUT', '请提供配置值');
@@ -112,7 +100,7 @@ export async function adminCommand(service: PluginService, body: Record<string, 
             }
         } else {
             if (typeof input.value !== 'string') return personalFailure('INVALID_INPUT', '配置值须为字符串');
-            service.configure(section === 'project' ? { baseUrl: input.value } : key === 'api_key' ? { apiKey: input.value } : { personalBaseUrl: input.value });
+            service.configure(key === 'api_key' ? { apiKey: input.value } : { baseUrl: input.value });
         }
         return success({ key: input.key, value: object(object(publicCloudConfig(service))[section!])[key!] ?? null });
     } catch (error) { return personalFailure('UNAVAILABLE', service.error(error)); }

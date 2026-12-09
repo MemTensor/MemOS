@@ -34,6 +34,9 @@ export class MemoryScopes {
             if (!columns.some(column => column.name === 'localName')) store.db.exec('ALTER TABLE project_agents ADD COLUMN localName TEXT');
             if (!store.rows('PRAGMA table_info(bindings)').some(column => column.name === 'boundAt'))
                 store.db.exec('ALTER TABLE bindings ADD COLUMN boundAt TEXT');
+            for (const column of ['pendingSpaceId', 'captureStartsAt'])
+                if (!store.rows('PRAGMA table_info(bindings)').some(item => item.name === column))
+                    store.db.exec(`ALTER TABLE bindings ADD COLUMN ${column} TEXT`);
             store.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS project_agent_scope ON project_agents(id);
 CREATE TABLE IF NOT EXISTS capture_windows(id INTEGER PRIMARY KEY AUTOINCREMENT,scopeId TEXT NOT NULL,startedAt TEXT NOT NULL,endedAt TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS capture_window_open ON capture_windows(scopeId) WHERE endedAt IS NULL;`);

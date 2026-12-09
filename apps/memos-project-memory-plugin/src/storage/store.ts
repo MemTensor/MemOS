@@ -1,5 +1,5 @@
 import type { Deliveries } from './deliveries.ts';
-import { shiftCalendarMonths, connectionIdentity, defaultUploadMaxBytes, type Configuration } from '../config/config.ts';
+import { shiftCalendarMonths, connectionIdentity, defaultUploadMaxTokens, type Configuration } from '../config/config.ts';
 import { hasTaskContent, compactUploadMessage } from '../adapters/_shared/message-content.ts';
 import { topicContent } from '../recall/format.ts';
 import { DatabaseSync } from 'node:sqlite';
@@ -81,7 +81,7 @@ export class Store {
     config?: Configuration;
     readonly home?: string;
     private lastBoundAt = 0;
-    get uploadMaxBytes() { return this.config?.value.uploadMaxBytes ?? defaultUploadMaxBytes; }
+    get uploadMaxTokens() { return this.config?.value.uploadMaxTokens ?? defaultUploadMaxTokens; }
     captureCapacity() { return captureCapacity(this.db.location()); }
     requireCaptureSpace() {
         if (this.captureCapacity().status === 'stopped') throw new CaptureCapacityError();
@@ -711,7 +711,13 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     }
     /** Late native records can complete a frozen-but-never-sent whole-turn snapshot. */
     refreshUnsentBatches(sessionId: string) {
-        for (const batch of this.rows("SELECT id,sessionId,conversationId FROM batches WHERE sessionId=? AND conversationId IS NOT NULL AND attempts=0 AND uploaded=0 AND status IN ('pending','blocked')", sessionId)) this.refreshWorkBuddyBatch(batch);
+        const partitioned = this.row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_deliveries'")
+            ? ` OR status='manual' AND EXISTS(
+                SELECT 1 FROM batch_traces own JOIN batch_traces part ON part.traceId=own.traceId AND part.batchId<>own.batchId
+                JOIN batch_deliveries d ON d.batchId=part.batchId AND d.kind='live' WHERE own.batchId=b.id)` : '';
+        for (const batch of this.rows(`SELECT id,sessionId,conversationId FROM batches b
+            WHERE sessionId=? AND conversationId IS NOT NULL AND attempts=0 AND uploaded=0
+            AND (status IN ('pending','blocked')${partitioned})`, sessionId)) this.refreshWorkBuddyBatch(batch);
     }
     private refreshWorkBuddyBatch(batch: Row) {
         const traces = batch.conversationId ? this.turnTraces(String(batch.sessionId), String(batch.conversationId))
@@ -733,7 +739,6 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     liveSnapshot(payload: string, objectId: string, batchId?: string, authorized?: string[] | null) {
         const targets = authorized ?? this.binding(objectId)?.spaceIds ?? [];
         const bytes = Buffer.byteLength(payload);
-        if (bytes > this.uploadMaxBytes) return { payload, status: 'blocked', error: '整轮轨迹超出保守上传容量；完整内容已保留', targets: null };
         if (targets.length && this.admitsSnapshot && !this.admitsSnapshot(targets.length, bytes, batchId)) {
             if (batchId) this.db.prepare("DELETE FROM batch_deliveries WHERE batchId=? AND kind='live' AND attempts=0 AND status IN ('pending','blocked')").run(batchId);
             return { payload: '[]', status: 'deferred', error: null, targets: JSON.stringify(targets) };
@@ -791,7 +796,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     private decodeBatch(row: Row): Batch {
         return { ...row, spaceIds: 'spaceIds' in row ? row.spaceIds === null ? null : JSON.parse(String(row.spaceIds)) : row.spaceId ? [String(row.spaceId)] : null, messages: JSON.parse(String(row.messages)), uploaded: !!row.uploaded } as Batch;
     }
-    *liveCandidates(status: 'pending' | 'deferred') {
+    *liveCandidates(status: 'pending' | 'deferred' | 'blocked') {
         // Keep the order stable across mutations without retaining all queue bodies in JS.
         const ids = this.rows(`SELECT id FROM batches WHERE status=? AND uploaded=0 AND attempts=0
             ORDER BY ${this.batchOrder}`, status);

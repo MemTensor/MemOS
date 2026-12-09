@@ -114,13 +114,11 @@ test('native session search resolves the active turn and refuses its expired con
   const source = {agentType: 'copilot-cli', nativeSessionId: 'active', nativeTurnId: 'native-turn', cwd: home, event: 'turn-start' as const};
   service.store.bindProject('Fixture', home, 'bound', service.config.value.baseUrl, source.agentType);
   const token = (await service.createContext(source)).createContext;
-  const active = await service.event(source);
+  await service.event(source);
   let searches = 0;
   service.cloud.call = async <T>(endpoint: string, body: unknown) => {
     assert.equal(endpoint, 'search/memory');
-    const search = body as {space_ids: string[]; conversation_id: string};
-    assert.deepEqual(search.space_ids, ['bound']);
-    assert.equal(search.conversation_id, active.sessionId);
+    assert.deepEqual(body, { user_id: 'memos-cli', query: 'prior decision', space_ids: ['bound'], include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] });
     searches++;
     return {content: '- decision'} as T;
   };

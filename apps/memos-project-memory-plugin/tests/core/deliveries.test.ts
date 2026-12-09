@@ -17,7 +17,7 @@ function setup(t: TestContext) {
     const uploads: { space_ids: string[]; messages: { content: string }[] }[] = [];
     service.cloud.call = async (path: string, input: any) => {
         if (path === 'get/memory') return { topic_detail_list: [] } as any;
-        if (path === 'get/status') return { status: 'completed', memory_views: { project: { open_episode_messages: 0, memory_ids: [] } } } as any;
+        if (path === 'get/status') return { status: 'completed', memory_views: { project: { memory_ids: [] } } } as any;
         assert.equal(path, 'add/message'); uploads.push(input);
         return { success: true, task_id: `task-${uploads.length}`, status: 'running' } as any;
     };

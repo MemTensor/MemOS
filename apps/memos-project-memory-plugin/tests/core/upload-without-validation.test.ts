@@ -39,7 +39,7 @@ for (const [name, messages] of cases) test(`upload sends ${name} without local f
   assert.equal(batch.status, 'pending', batch.error ?? name);
   await service.sync();
   assert.equal(uploads.length, 1);
-  assert.equal(service.store.batches()[0]!.status, 'completed');
+  assert.equal(service.store.batches()[0]!.status, 'accepted');
   assert.equal(uploads[0]!.messages.length, messages.length);
   await service.sync();
   assert.equal(uploads.length, 1, 'accepted messages must not be sent again');

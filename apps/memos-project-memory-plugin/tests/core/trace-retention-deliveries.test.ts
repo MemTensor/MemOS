@@ -117,7 +117,7 @@ test('redacting a partial historical receipt preserves only the split projection
     ]};
     store.db.prepare('UPDATE traces SET message=? WHERE sourceId=?').run(JSON.stringify(message),kept.sourceId);
     finish();
-    Object.defineProperty(store,'uploadMaxBytes',{get:() => 2600});
+    Object.defineProperty(store,'uploadMaxTokens',{get:() => 200});
     const ids = [...deliveries.sessionHistoryBatches(scopeId,'A','session',[expired,kept])].filter(id => typeof id === 'string');
     assert.equal(ids.length,2);
     const original = ids.map(id => batch(id));

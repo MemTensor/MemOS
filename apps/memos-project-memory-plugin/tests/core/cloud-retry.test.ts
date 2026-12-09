@@ -9,7 +9,7 @@ import { CloudClient } from '../../src/cloud/client.ts';
 function setup(t: TestContext) {
     const directory = mkdtempSync(join(tmpdir(), 'pm-cloud-retry-'));
     const config = new Configuration(directory);
-    Object.assign(config.value, { apiMode: 'engineering', baseUrl: 'https://fixture.invalid/', apiKey: 'fixture-secret' });
+    Object.assign(config.value, { baseUrl: 'https://fixture.invalid/', apiKey: 'fixture-secret' });
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     return new CloudClient(config);
 }
