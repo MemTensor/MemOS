@@ -106,6 +106,9 @@ _ASSIGN = (
     + _BASIS_RULE
     + _ASSIGN_INPUT
     + _ASSIGN_SCHEMA
+    + """[用户]
+{inputs}
+"""
 )
 
 _ASSIGN_BATCH = (
