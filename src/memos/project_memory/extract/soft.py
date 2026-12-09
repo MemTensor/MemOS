@@ -156,3 +156,17 @@ def validation_witnessed(judge: Callable | None, validation: str, episode_text: 
         {"witnessed": _noul(_VALIDATION_QUESTION.format(validation=validation))},
     )
     return _yes(answers, "witnessed", False)
+
+
+def validation_witnessed_many(
+    judge: Callable | None, validations: dict[str, str], episode_text: str
+) -> dict[str, bool]:
+    """Answer several validation questions in one judge call, keyed by their draft id."""
+    if judge is None or not validations:
+        return dict.fromkeys(validations, False)
+    questions = {
+        f"witnessed:{key}": _noul(_VALIDATION_QUESTION.format(validation=text))
+        for key, text in validations.items()
+    }
+    answers = judge(_VALIDATION_SCOPE, {"episode": episode_text[:6000]}, questions)
+    return {key: _yes(answers, f"witnessed:{key}", False) for key in validations}
