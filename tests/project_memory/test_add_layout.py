@@ -18,7 +18,7 @@ from memos.project_memory.add_layout import (
     topic_create,
     topic_update,
 )
-from memos.project_memory.decision import OP_REAFFIRM, Plan, apply
+from memos.project_memory.decision import OP_JOIN, Plan, apply
 from memos.project_memory.types import Decision, DecisionDraft
 from tests.project_memory.helpers import add_store_on
 
@@ -131,7 +131,10 @@ def test_entries_round_trip_with_storage_ids_and_chat_time_order(store):
     assert created.topic_id.startswith("topic_") and len(created.topic_id) == 38
     (topic,) = store.read_topics("space")
     assert topic["id"] == created.topic_id
-    assert topic["first_chat_time"] == datetime.fromisoformat(TOPIC["first_chat_time"])
+    # timestamptz renders in the session's zone; compare the instant.
+    assert topic["first_chat_time"].astimezone(timezone.utc).isoformat() == (
+        datetime.fromisoformat(TOPIC["first_chat_time"]).astimezone(timezone.utc).isoformat()
+    )
     assert topic["sources"] == [
         {"conversation_id": "c", "user_ids": ["alice"], "agent_id": "codex"}
     ]
@@ -183,7 +186,9 @@ def test_update_writes_only_changed_entries_and_deletes_removed_ones(store):
     (topic,) = store.read_topics("space")
     assert topic["version"] == 2
     assert [row["content"] for row in topic["timeline"]] == ["First, revised", "Third"]
-    assert topic["last_chat_time"] == datetime.fromisoformat(proposed["last_chat_time"])
+    assert topic["last_chat_time"].astimezone(timezone.utc).isoformat() == (
+        "2026-11-19T06:00:00+00:00"
+    )
 
 
 def test_legacy_conflict_ids_survive_the_decision_rules(store):
@@ -200,7 +205,7 @@ def test_legacy_conflict_ids_survive_the_decision_rules(store):
         name="Carol",
         time="2026-11-19T07:00:00+00:00",
     )
-    joined, _ = apply(decision, Plan(action=OP_REAFFIRM), draft, "c")
+    joined, _ = apply(decision, Plan(action=OP_JOIN), draft, "c")
     assert joined is not None
     proposed = deepcopy(base)
     proposed["decisions"] = [{"id": joined.id, **joined.to_project()}]

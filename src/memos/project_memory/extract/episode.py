@@ -1,0 +1,421 @@
+"""抽取的编排：每个窗口对启用的每一类各调一次，再写这一窗口的摘要。
+
+三类条目各有自己的提示词、输出字段与补写轮次（`_EXTRACTION_ATTEMPTS`）：某一类被退回时只重问这一类，
+另外两类已经通过的草稿不受影响。窗口的进度按「窗口 + 类型」记进 checkpoint，中断后不用重问。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from memos.log import get_logger
+from memos.project_memory.add_evidence import anchor_keys, collect_anchors, unwitnessed_tokens
+from memos.project_memory.add_limits import LIMITS, cut_at_sentence
+from memos.project_memory.config import enabled_entry_types
+from memos.project_memory.judge import ModelError
+
+from . import decision, experience, summary, timeline
+from .common import (
+    _EXTRACTION_ATTEMPTS,
+    _GREETING,
+    _KINDS,
+    _anchor_choices,
+    _attachment_inputs,
+    _bounded_input,
+    _input_rows,
+    _verify_drafts,
+    _windows,
+    _witness_validations,
+    experience_notes,
+    jsonable,
+)
+
+
+logger = get_logger(__name__)
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from memos.project_memory.judge import ModelHub
+
+
+# The order entry types are asked for, and the order of the introspection prompt.
+KINDS = {
+    "decision": decision,
+    "experience": experience,
+    "timeline": timeline,
+}
+_KIND_ORDER = ("decision", "experience", "timeline")
+_LIMITS = {
+    "summary_limit": str(LIMITS.episode_summary),
+    "decision_limit": str(LIMITS.decision),
+    "timeline_limit": str(LIMITS.timeline),
+    "experience_limit": str(LIMITS.experience),
+}
+
+
+def extraction_prompt(entry_types: Iterable[str] | None = None) -> str:
+    """The prompts of the enabled kinds (plus the summary) as one text, for inspection.
+
+    The calls themselves are separate: each kind sends only its own prompt.
+    """
+    enabled = enabled_entry_types(entry_types)
+    parts = [summary.prompt(_LIMITS)]
+    parts.extend(KINDS[kind].prompt(_LIMITS) for kind in _KIND_ORDER if kind in enabled)
+    return "".join(parts)
+
+
+def _summary(
+    hub: ModelHub,
+    model_inputs: dict[str, Any],
+    corpus: str,
+    carry: Any,
+    expect_content: bool,
+) -> tuple[str, Any, dict | None, bool]:
+    """The window's summary and carry, retried while it states something no message states.
+
+    An empty summary is only an error when the window produced drafts: a window of chatter
+    keeps the Episode's summary empty instead of spending repairs on it.
+    """
+    prompt = summary.prompt(_LIMITS)
+    error: dict | None = None
+    for attempt in range(_EXTRACTION_ATTEMPTS):
+        inputs = (
+            {**model_inputs, "validation_errors": {"summary": error}} if error else model_inputs
+        )
+        output = hub.write(summary.SCOPE, prompt, inputs)
+        candidate = output.get("episode_summary")
+        if not isinstance(candidate, str):
+            if attempt + 1 == _EXTRACTION_ATTEMPTS:
+                raise ModelError("Episode summary requires episode_summary")
+            error = {"reason": "summary_invalid_schema", "expected": "episode_summary string"}
+            continue
+        candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
+        if missing := unwitnessed_tokens(candidate, corpus):
+            error = {"reason": "summary_unwitnessed_tokens", "unwitnessed": sorted(missing)[:8]}
+            continue
+        if candidate:
+            return candidate, output.get("carry", carry), None, True
+        if not expect_content:
+            return "", carry, None, True
+        error = {"reason": "summary_empty"}
+    return "", carry, error, True
+
+
+def _kind(
+    hub: ModelHub,
+    kind: str,
+    model_inputs: dict[str, Any],
+    verify: dict[str, Any],
+) -> tuple[list[dict], list[dict], int]:
+    """One entry type of one window, retried on its own while everything was dropped."""
+    spec = KINDS[kind]
+    prompt = spec.prompt(_LIMITS)
+    drafts: list[dict] = []
+    notes: list[dict] = []
+    dropped = 0
+    failed = False
+    schema_error = False
+    for attempt in range(_EXTRACTION_ATTEMPTS):
+        # Repair malformed output or rejected drafts. A valid empty array ends the lane.
+        feedback = [
+            {"reason": note["reason"], "message_id": note.get("message_id")}
+            for note in notes
+            if note["reason"] != "kind_mismatch"
+        ][:8]
+        errors: dict[str, Any] = {"drafts": feedback} if feedback else {}
+        if schema_error:
+            errors["schema"] = {
+                "reason": "drafts_invalid_schema",
+                "expected": "drafts array (use [] when empty)",
+            }
+        inputs = {**model_inputs, "validation_errors": errors} if errors else model_inputs
+        output = hub.write(spec.SCOPE, prompt, inputs)
+        raw = output.get("drafts")
+        if not isinstance(raw, list):
+            if attempt + 1 == _EXTRACTION_ATTEMPTS:
+                raise ModelError(f"Episode {kind} extraction requires drafts")
+            schema_error = True
+            continue
+        schema_error = False
+        drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
+        # Another type's draft is not this call's to repair: it neither counts as a drop here
+        # nor is it fed back.
+        foreign = sum(
+            1
+            for item in raw
+            if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
+        )
+        dropped = len(raw) - foreign - len(drafts)
+        if drafts or (not failed and not raw):
+            break
+        failed = True
+    return drafts, notes, dropped
+
+
+def _drop_preferences(
+    hub: ModelHub, drafts: list[dict], notes: list[dict]
+) -> tuple[list[dict], int]:
+    """Drop decision drafts the preference question marks as a personal taste or one-off pick."""
+    judge = getattr(hub, "judge", None)
+    decisions = [draft for draft in drafts if draft["kind"] == "decision"]
+    if judge is None or not decisions:
+        # A hub without the judge protocol (a test double) skips the check.
+        return drafts, 0
+    questions = decision.preference_questions(decisions)
+    answers = judge("episode.extract.decision.preference", {}, questions)
+    kept = []
+    for draft in drafts:
+        if draft["kind"] == "decision" and decision.is_preference(answers, draft):
+            notes.append(
+                {
+                    "kind": draft["kind"],
+                    "reason": "preference",
+                    "message_id": draft["source_refs"][0]["message_id"],
+                    "quote": draft.get("quote"),
+                    "content": draft.get("content"),
+                }
+            )
+            continue
+        kept.append(draft)
+    return kept, len(drafts) - len(kept)
+
+
+def extract_episode(
+    hub: ModelHub,
+    episode: dict,
+    messages: list[dict],
+    previous_messages: list[dict] | None = None,
+    *,
+    input_budget: int = 12000,
+    entry_types: Iterable[str] | None = None,
+    checkpoint: dict[str, Any] | None = None,
+    on_window: Callable[[dict[str, Any]], None] | None = None,
+) -> dict:
+    """Extract drafts and retry failed evidence checks with model feedback.
+
+    Only the enabled entry types (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given)
+    are asked for. Each kind has its own request, schema and retry: a returned draft of the
+    other types is not this call's business.
+
+    A long Episode is processed in contiguous windows. Each window receives the `carry` left by
+    the previous one — the unresolved items and explanations the next window still needs — and
+    returns its own `carry`. No tool is called and no message is read back.
+
+    `checkpoint` is the persisted `organize_result.extract` state of an interrupted run (plus
+    the drafts already kept): completed windows are not asked again, and a window cut short
+    resumes at the kind after the last one it finished. `on_window` receives the updated state
+    after each kind so the caller can persist it.
+    """
+    saved = checkpoint or {}
+    enabled = enabled_entry_types(entry_types)
+    messages = [msg for msg in messages if msg["role"] != "system"]
+    previous_messages = [msg for msg in previous_messages or [] if msg["role"] != "system"]
+    anchors = episode.get("anchors") or collect_anchors(messages, episode.get("resource_bindings"))
+    result = {
+        "episode_summary": "",
+        "drafts": [],
+        "anchors": anchors,
+        "anchor_keys": anchor_keys(anchors),
+        "extract_status": "skipped",
+        "input_truncations": [],
+        "draft_notes": [],
+        "windows_done": 0,
+        "carry": None,
+    }
+    if not messages or all(_GREETING.fullmatch(m.get("content") or "") for m in messages):
+        return result
+
+    # The Agent's notes are a separate input only while experience is extracted at all.
+    agent_notes = experience_notes(messages) if "experience" in enabled else []
+    prior = _input_rows(previous_messages, [])
+    current = _input_rows(messages, anchors, agent_notes)
+    windows = _windows(current, messages, input_budget)
+    choices, aliases = (
+        _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})
+    )
+    previous_summary = cut_at_sentence(
+        str((episode.get("previous") or {}).get("episode_summary") or ""),
+        LIMITS.episode_summary,
+    )[0]
+    base_inputs: dict[str, Any] = {}
+    if choices:
+        base_inputs["anchors"] = choices
+    if agent_notes:
+        base_inputs["experience_notes"] = [
+            {"id": note["id"], "message_id": note["message_id"], "text": note["text"]}
+            for note in agent_notes
+        ]
+    sources = messages + previous_messages
+    corpus = "\n".join(
+        [row.get("content") or "" for row in sources]
+        + [item["text"] for row in sources for item in _attachment_inputs(row)]
+    )
+
+    drafts: list[dict] = list(saved.get("drafts") or [])
+    notes: list[dict] = list(saved.get("draft_notes") or [])
+    dropped = int(saved.get("dropped_drafts") or 0)
+    summary_text = str(saved.get("episode_summary") or "")
+    carry: Any = saved.get("carry")
+    truncations: list[str] = list(saved.get("input_truncations") or [])
+    done = int(saved.get("windows_done") or 0)
+    partial = saved.get("window") or {}
+    kinds = [kind for kind in _KIND_ORDER if kind in enabled]
+    verify = {
+        "episode": episode,
+        "messages": messages,
+        "previous_messages": previous_messages,
+        "anchors": anchors,
+        "agent_notes": agent_notes,
+        "aliases": aliases,
+        "judge": getattr(hub, "judge", None),
+    }
+
+    def state() -> dict[str, Any]:
+        return {
+            "windows_done": done,
+            "carry": carry,
+            "episode_summary": summary_text,
+            "drafts": jsonable(drafts),
+            "draft_notes": jsonable(notes),
+            "input_truncations": list(truncations),
+            "dropped_drafts": dropped,
+        }
+
+    def save_window(
+        index: int,
+        window_drafts: list[dict],
+        window_notes: list[dict],
+        window_dropped: int,
+        window_summary: str,
+        window_carry: Any,
+        finished: set[str],
+        summary_done: bool,
+    ) -> None:
+        """Hand the window's progress to the caller; called after each kind and the summary."""
+        if on_window is None:
+            return
+        on_window(
+            {
+                **state(),
+                "window": {
+                    "index": index,
+                    "drafts": jsonable(window_drafts),
+                    "notes": jsonable(window_notes),
+                    "dropped": window_dropped,
+                    "summary": window_summary,
+                    "carry": window_carry,
+                    "kinds": sorted(finished),
+                    "summary_done": summary_done,
+                },
+            }
+        )
+
+    for index, window in enumerate(windows, start=1):
+        # An interrupted run resumes at the window after the last completed one; the window
+        # it was in keeps the kinds and the summary it already finished.
+        if index <= done:
+            continue
+        held = partial if partial.get("index") == index else {}
+        window_drafts: list[dict] = list(held.get("drafts") or [])
+        window_notes: list[dict] = list(held.get("notes") or [])
+        window_dropped = int(held.get("dropped") or 0)
+        window_summary = str(held.get("summary") or "")
+        window_carry = held.get("carry", carry)
+        finished = set(held.get("kinds") or [])
+        summary_done = bool(held.get("summary_done"))
+
+        window_prior = prior if index == 1 else []
+        for message_id in _bounded_input(window_prior, window, input_budget):
+            if message_id not in truncations:
+                truncations.append(message_id)
+        model_inputs = {**base_inputs, "prior": window_prior, "episode": window}
+        if index == 1:
+            model_inputs["previous_summary"] = previous_summary
+        if len(windows) > 1:
+            meta: dict[str, Any] = {"index": index, "total": len(windows)}
+            if carry is not None:
+                meta["carry"] = carry
+            model_inputs["window"] = meta
+            if summary_text:
+                model_inputs["running_summary"] = summary_text
+
+        for kind in kinds:
+            if kind in finished:
+                continue
+            kind_drafts, kind_notes, kind_dropped = _kind(hub, kind, model_inputs, verify)
+            kind_drafts, preferred = _drop_preferences(hub, kind_drafts, kind_notes)
+            window_drafts.extend(kind_drafts)
+            window_notes.extend(kind_notes)
+            window_dropped += kind_dropped + preferred
+            finished.add(kind)
+            save_window(
+                index,
+                window_drafts,
+                window_notes,
+                window_dropped,
+                window_summary,
+                window_carry,
+                finished,
+                summary_done,
+            )
+
+        if not summary_done:
+            # The summary follows the drafts: an empty one is only a failure when the window
+            # had something to summarise.
+            window_summary, window_carry, error, summary_done = _summary(
+                hub, model_inputs, corpus, carry, bool(window_drafts or window_dropped)
+            )
+            if error:
+                window_notes.append(error)
+            save_window(
+                index,
+                window_drafts,
+                window_notes,
+                window_dropped,
+                window_summary,
+                window_carry,
+                finished,
+                summary_done,
+            )
+
+        if window_summary:
+            summary_text = window_summary
+        if len(windows) > 1:
+            carry = window_carry
+        drafts.extend(window_drafts)
+        notes.extend(window_notes)
+        dropped += window_dropped
+        done = index
+        partial = {}
+        save_window(
+            index,
+            window_drafts,
+            window_notes,
+            window_dropped,
+            window_summary,
+            window_carry,
+            finished,
+            summary_done,
+        )
+
+    if dropped:
+        logger.warning(
+            "Project Episode extraction dropped %d of %d drafts without valid evidence",
+            dropped,
+            dropped + len(drafts),
+        )
+    _witness_validations(drafts, messages, getattr(hub, "judge", None))
+    result.update(
+        episode_summary=summary_text if drafts else "",
+        drafts=drafts,
+        dropped_drafts=dropped,
+        draft_notes=notes,
+        input_truncations=truncations,
+        windows_done=len(windows),
+        carry=carry,
+    )
+    if drafts:
+        result["extract_status"] = "drafted"
+    return result

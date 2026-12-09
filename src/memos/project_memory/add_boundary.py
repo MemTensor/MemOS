@@ -151,7 +151,7 @@ def switch_questions(
 ) -> dict[str, dict[str, str]]:
     """One yes/no question per comparable Turn; none when there is nothing to compare."""
     return {
-        f"t{index}": {"type": "noul", "instructions": _SWITCH.format(i=index)}
+        f"t{index}": {"type": "noul", "route": "jev", "instructions": _SWITCH.format(i=index)}
         for index in compared_turns(turns, previous_turn)
     }
 
@@ -210,7 +210,7 @@ def continuation_input(turns: list[dict[str, Any]], previous: dict | None) -> di
 def continuation_questions(previous: dict | None) -> dict[str, dict[str, str]]:
     if not previous:
         return {}
-    return {"continues": {"type": "noul", "instructions": _CONTINUES}}
+    return {"continues": {"type": "noul", "route": "jev", "instructions": _CONTINUES}}
 
 
 def needs_continuation(previous: dict | None) -> bool:

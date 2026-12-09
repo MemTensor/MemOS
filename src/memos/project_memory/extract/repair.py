@@ -1,0 +1,58 @@
+"""定向修复：只修 S4 提交失败的那几条草稿，保留它们的身份与见证字段。
+
+S4 按条目提交，失败的那几条带原因回到 S2。这里把原草稿和原因交给大模型，让它只改被
+指出的问题：版本冲突、条目不在主题下这类存储问题说明内容本身没有问题，原样返回即可；
+内容或见证有问题时才改 content / quote / card。身份字段（draft_id、kind、source_refs、
+authors、origin 等）一律以原草稿为准，修复不改变草稿指向的那句话和那位成员。
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import TYPE_CHECKING
+
+from memos.project_memory.prompts import DRAFT_REPAIR
+
+
+if TYPE_CHECKING:
+    from memos.project_memory.judge import ModelHub
+
+
+# Fields the model may rewrite; everything else stays as extracted.
+_EDITABLE = (
+    "content",
+    "quote",
+    "reason_quote",
+    "category",
+    "card",
+    "citations",
+    "key_values",
+    "current_state_clues",
+)
+
+
+def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
+    """One draft with the problem behind `reason` fixed; the draft itself when it cannot be."""
+    if hub is None:
+        return draft
+    reply = hub.write("draft.repair", DRAFT_REPAIR, {"draft": draft, "reason": reason})
+    fixed = reply.get("draft") if isinstance(reply, dict) else None
+    if not isinstance(fixed, dict):
+        return draft
+    repaired = deepcopy(draft)
+    for key in _EDITABLE:
+        if key not in fixed:
+            continue
+        value = fixed[key]
+        if key == "card" and not isinstance(value, dict):
+            continue
+        if key == "citations" and not isinstance(value, list):
+            continue
+        repaired[key] = value
+    content = repaired.get("content")
+    quote = repaired.get("quote")
+    if not isinstance(content, str) or not content.strip():
+        return draft
+    if not isinstance(quote, str) or not quote.strip():
+        return draft
+    return repaired

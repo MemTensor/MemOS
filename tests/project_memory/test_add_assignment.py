@@ -19,7 +19,7 @@ NOW = datetime(2026, 11, 19, tzinfo=timezone.utc)
 def test_assignment_prompt_compares_decision_subjects_across_implementations(prompt):
     assert "同一具体决策事项" in prompt
     assert "即使方案可独立实施" in prompt
-    assert "不确定用 stage" in prompt
+    assert "一项都不推进就" in prompt
 
 
 class Writer:
@@ -95,13 +95,16 @@ def test_recall_preserves_predecessor_and_does_not_expose_drafts(previous):
     writer = Writer(
         [
             {
-                "action": "attach",
-                "topic_id": "prior",
-                "relationship": "same_work",
-                "same_deliverable": True,
-                "positive_basis": "previous_episode",
-                "independently_deliverable": False,
-                "affects_existing_decisions": True,
+                "attachments": [
+                    {
+                        "topic_id": "prior",
+                        "relationship": "same_work",
+                        "same_deliverable": True,
+                        "positive_basis": "previous_episode",
+                        "independently_deliverable": False,
+                        "affects_existing_decisions": True,
+                    }
+                ]
             }
         ]
     )
@@ -133,13 +136,16 @@ def test_name_only_match_is_staged():
     writer = Writer(
         [
             {
-                "action": "attach",
-                "topic_id": "top",
-                "relationship": "same_work",
-                "same_deliverable": True,
-                "positive_basis": "name",
-                "independently_deliverable": False,
-                "affects_existing_decisions": True,
+                "attachments": [
+                    {
+                        "topic_id": "top",
+                        "relationship": "same_work",
+                        "same_deliverable": True,
+                        "positive_basis": "name",
+                        "independently_deliverable": False,
+                        "affects_existing_decisions": True,
+                    }
+                ]
             }
         ]
     )
@@ -161,13 +167,16 @@ def test_mention_only_anchor_does_not_establish_same_work():
     writer = Writer(
         [
             {
-                "action": "attach",
-                "topic_id": "top",
-                "relationship": "same_work",
-                "same_deliverable": True,
-                "positive_basis": "shared_anchor",
-                "independently_deliverable": False,
-                "affects_existing_decisions": True,
+                "attachments": [
+                    {
+                        "topic_id": "top",
+                        "relationship": "same_work",
+                        "same_deliverable": True,
+                        "positive_basis": "shared_anchor",
+                        "independently_deliverable": False,
+                        "affects_existing_decisions": True,
+                    }
+                ]
             }
         ]
     )
@@ -223,13 +232,16 @@ def test_formation_checks_evidence_and_transfers_prior_episodes():
 def staged_choice(eid, target):
     return {
         "episode_id": eid,
-        "topic_id": target,
-        "action": "attach",
-        "relationship": "same_work",
-        "same_deliverable": True,
-        "positive_basis": "same_goal",
-        "independently_deliverable": False,
-        "affects_existing_decisions": True,
+        "attachments": [
+            {
+                "topic_id": target,
+                "relationship": "same_work",
+                "same_deliverable": True,
+                "positive_basis": "same_goal",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True,
+            }
+        ],
     }
 
 
@@ -242,7 +254,7 @@ def test_formation_clusters_every_staged_episode_with_its_own_candidates():
     old[1]["drafts"] = [{"kind": "timeline"}]
     no_match = episode("no-match", domains=["unavailable"])
     foreign = episode("foreign", space_id="foreign-space")
-    writer = Writer([{"action": "stage"}, {"clusters": []}])
+    writer = Writer([{"attachments": []}, {"clusters": []}])
     plan = organize_episode(
         writer,
         current,
@@ -330,7 +342,8 @@ def test_a_failed_attach_round_discards_the_whole_plan():
 def test_attach_after_rejection_uses_the_same_evidence_guards():
     old = episode("old", anchor_keys=["path:README.md"])
     candidate = topic("existing", "project", anchor_keys=["path:README.md"])
-    weak_choice = {**staged_choice("old", "existing"), "positive_basis": "shared_anchor"}
+    weak_choice = staged_choice("old", "existing")
+    weak_choice["attachments"][0]["positive_basis"] = "shared_anchor"
     formation = {
         "clusters": [
             {
@@ -373,7 +386,7 @@ def test_formation_keeps_bounded_context_across_the_space():
         for i in range(20)
     ]  # fmt: skip
     all_topics = [*primary, *secondary, topic("foreign", "reliability", space_id="foreign")]
-    writer = Writer([{"action": "stage"}, {"clusters": []}])
+    writer = Writer([{"attachments": []}, {"clusters": []}])
     plan = organize_episode(
         writer,
         current,
@@ -498,7 +511,7 @@ def test_formation_attaches_a_cluster_to_an_existing_topic_every_member_recalled
             {"episode_ids": ["new", "old"], "topic_id": "combine", "same_deliverable": True}
         ]
     }
-    writer = Writer([{"action": "stage"}, reply])
+    writer = Writer([{"attachments": []}, reply])
     candidates = recall_candidates(new, [existing])
     plan = _formation_plan(writer, new, [old], candidates, all_topics=[existing])
     (assignment,) = plan["assignments"]
@@ -521,9 +534,9 @@ def test_formation_rejects_an_existing_topic_not_recalled_by_every_member():
     }
     writer = Writer(
         [
-            {"action": "stage"},
+            {"attachments": []},
             reply,
-            {"assignments": [{"episode_id": "new", "action": "stage"}]},
+            {"assignments": [{"episode_id": "new", "attachments": []}]},
         ]
     )
     candidates = recall_candidates(new, [existing])
@@ -553,12 +566,15 @@ def test_attach_needs_an_explicit_same_deliverable_judgment(judged):
     target = topic("prior", "project")
     current = episode("new", previous={"result": {"topic_ids": ["prior"]}})
     reply = {
-        "action": "attach",
-        "topic_id": "prior",
-        "relationship": "same_work",
-        "positive_basis": "previous_episode",
-        "independently_deliverable": False,
-        "affects_existing_decisions": True,
+        "attachments": [
+            {
+                "topic_id": "prior",
+                "relationship": "same_work",
+                "positive_basis": "previous_episode",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True,
+            }
+        ]
     }
     if judged is not None:
         reply["same_deliverable"] = judged
@@ -717,12 +733,12 @@ def test_formation_attach_needs_the_same_deliverable_judgment():
     reply = {"clusters": [{"episode_ids": ["new", "old"], "topic_id": "combine"}]}
     writer = Writer(
         [
-            {"action": "stage"},
+            {"attachments": []},
             reply,
             {
                 "assignments": [
-                    {"episode_id": "new", "action": "stage"},
-                    {"episode_id": "old", "action": "stage"},
+                    {"episode_id": "new", "attachments": []},
+                    {"episode_id": "old", "attachments": []},
                 ]
             },
         ]
@@ -758,14 +774,17 @@ def test_explicit_reference_is_the_model_s_call_backed_by_a_quote(quote, attache
     target = topic("export", "project", name="导出接口")
     current = _reference_episode()
     reply = {
-        "action": "attach",
-        "topic_id": "export",
-        "same_deliverable": True,
-        "relationship": "same_work",
-        "positive_basis": "explicit_reference",
-        "independently_deliverable": False,
-        "affects_existing_decisions": True,
-        "reference_quote": quote,
+        "attachments": [
+            {
+                "topic_id": "export",
+                "same_deliverable": True,
+                "relationship": "same_work",
+                "positive_basis": "explicit_reference",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True,
+                "reference_quote": quote,
+            }
+        ]
     }
     candidates = recall_candidates(current, [target])
     assert "explicit_reference" not in candidates[0]["recall"]["channels"]
@@ -869,7 +888,7 @@ def _rejected_formation(reason, fallback=()):
         reply["clusters"][0]["independently_deliverable"] = False
     elif reason == "invalid_name":
         reply["clusters"][0]["name"] = "2026-11 cache"
-    writer = Writer([{"action": "stage"}, reply, {"assignments": list(fallback)}])
+    writer = Writer([{"attachments": []}, reply, {"assignments": list(fallback)}])
     plan = _formation_plan(
         writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
     )
@@ -879,7 +898,7 @@ def _rejected_formation(reason, fallback=()):
 @pytest.mark.parametrize("reason", ["not_independent", "insufficient_evidence"])
 def test_rejected_formation_attaches_in_one_batched_round(reason):
     writer, plan = _rejected_formation(
-        reason, [staged_choice("new", "ledger"), {"episode_id": "old", "action": "stage"}]
+        reason, [staged_choice("new", "ledger"), {"episode_id": "old", "attachments": []}]
     )
     assert plan["formation"]["rejected"] == [{"episode_ids": ["new", "old"], "reason": reason}]
     assert [scope for scope, _ in writer.calls] == [
@@ -904,7 +923,7 @@ def test_rejected_formation_attaches_in_one_batched_round(reason):
 def test_rejected_formation_stays_staged_when_the_attach_round_picks_no_topic():
     writer, plan = _rejected_formation(
         "not_independent",
-        [{"episode_id": "new", "action": "stage"}, {"episode_id": "old", "action": "stage"}],
+        [{"episode_id": "new", "attachments": []}, {"episode_id": "old", "attachments": []}],
     )
     assert plan["assignments"] == []
     assert plan["staging"]["reason"] == "FORMATION_NOT_INDEPENDENT"
@@ -917,12 +936,17 @@ def test_rejected_formation_stays_staged_when_the_attach_round_picks_no_topic():
 def test_attach_after_rejection_still_passes_the_assignment_guards():
     independent = {
         **{k: v for k, v in staged_choice("new", "ledger").items() if k != "episode_id"},
-        "independently_deliverable": True,
-        "affects_existing_decisions": False,
+        "attachments": [
+            {
+                **staged_choice("new", "ledger")["attachments"][0],
+                "independently_deliverable": True,
+                "affects_existing_decisions": False,
+            }
+        ],
     }
     _, plan = _rejected_formation(
         "not_independent",
-        [independent, {"episode_id": "old", "action": "stage"}],
+        [independent, {"episode_id": "old", "attachments": []}],
     )
     assert plan["assignments"] == []
 
@@ -937,4 +961,4 @@ def test_a_bad_name_is_not_retried(reason):
 
 def test_assign_prompt_handles_a_formation_rejection():
     assert "输入含 formation_rejected 时" in _ASSIGN
-    assert "按交付对象挑出它推进的那个候选 Topic" in _ASSIGN
+    assert "按交付对象挑出它推进的候选 Topic" in _ASSIGN
