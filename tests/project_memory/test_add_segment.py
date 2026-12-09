@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -15,7 +14,7 @@ from memos.project_memory.add_queue.steps import SegmentStep, StepContext
 from memos.project_memory.add_turns import turn_skeleton
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain
+from tests.project_memory.helpers import drain, model_hub
 
 
 add_store = test_add_store.add_store
@@ -58,7 +57,7 @@ def _judge(switch=(), continues="yes", calls=None):
             return {q: Answer(q, "yes" if q in switch else "no") for q in questions}
         return {q: Answer(q, continues) for q in questions}
 
-    hub = Mock()
+    hub = model_hub()
     hub.judge.side_effect = judge
     return hub
 
@@ -229,7 +228,7 @@ def test_continuation_compares_with_the_previous_episode(add_store, project_db, 
 
 def test_continuation_outage_is_retried_then_assumes_continuity(add_store, project_db, space):
     acceptance = AddAcceptance(add_store, db=project_db)
-    hub = Mock()
+    hub = model_hub()
     hub.judge.side_effect = ModelError("judge down")
 
     def embed(_texts):
