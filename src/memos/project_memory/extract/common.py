@@ -445,6 +445,7 @@ def _witness_validations(drafts: Any, messages: list[dict], judge: Any | None = 
         for message in messages
     )
     episode_text = " ".join(raw.split())
+    pending: dict[str, str] = {}
     for draft in drafts:
         card = draft.get("card") or {}
         validation = card.get("validation")
@@ -457,9 +458,11 @@ def _witness_validations(drafts: Any, messages: list[dict], judge: Any | None = 
         if " ".join(validation.split()) in episode_text:
             card["validation_witnessed"] = True
         else:
-            card["validation_witnessed"] = soft.validation_witnessed(
-                judge, validation, episode_text
-            )
+            pending[draft["draft_id"]] = validation
+    answers = soft.validation_witnessed_many(judge, pending, episode_text)
+    for draft in drafts:
+        if draft["draft_id"] in answers:
+            draft.setdefault("card", {})["validation_witnessed"] = answers[draft["draft_id"]]
 
 
 def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:

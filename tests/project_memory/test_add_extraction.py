@@ -156,7 +156,13 @@ class SoftJudge(Writer):
 
     def judge(self, scope, state, questions):
         self.asked.append((scope, state, questions))
-        return self.by_scope.get(scope, {})
+        answers = self.by_scope.get(scope, {})
+        known = {key: answers[key] for key in questions if key in answers}
+        if len(known) < len(questions) and len(answers) == 1:
+            # One answer for the scope: the code may key a batched question per draft.
+            (only,) = answers.values()
+            known.update({key: only for key in questions if key not in known})
+        return known
 
 
 def test_key_tokens_tolerate_written_forms_of_the_same_value():
@@ -986,3 +992,188 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
         assert value in prompt
     for kind in ("decision", "timeline", "experience"):
         assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
+
+
+class BarrierWriter(Writer):
+    """The summary and every kind wait on one barrier: they must be in flight together."""
+
+    def __init__(self, output, *retries, barrier=None, delays=None):
+        super().__init__(output, *retries)
+        self.barrier = barrier
+        self.delays = delays or {}
+
+    def write(self, scope, prompt, inputs):
+        import time
+
+        time.sleep(self.delays.get(scope, 0))
+        if self.barrier is not None:
+            self.barrier.wait(timeout=2)
+        return super().write(scope, prompt, inputs)
+
+
+def _three_drafts():
+    return {
+        "episode_summary": "导出改成 CSV。",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "导出用 CSV",
+                "message_id": "m1",
+                "quote": "导出用 CSV",
+            },
+            {
+                "kind": "experience",
+                "content": "先跑测试再提交",
+                "message_id": "m2",
+                "quote": "先跑测试再提交",
+                "card": {
+                    "task_intent": "提交前检查",
+                    "problem": "没跑测试就提交",
+                    "principle": "1. 先跑测试",
+                },
+            },
+            {
+                "kind": "timeline",
+                "content": "已完成导出",
+                "message_id": "m2",
+                "quote": "已完成导出",
+            },
+        ],
+    }
+
+
+def test_the_window_kinds_and_summary_run_concurrently():
+    import threading
+
+    writer = BarrierWriter(
+        _three_drafts(),
+        barrier=threading.Barrier(4, timeout=2),
+    )
+
+    result = extract_episode(
+        writer,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+
+    assert {kind for kind, _ in writer.calls} == {
+        "episode.summary",
+        "episode.extract.decision",
+        "episode.extract.experience",
+        "episode.extract.timeline",
+    }
+    assert result["windows_done"] == 1
+
+
+def test_window_drafts_keep_kind_order_when_calls_finish_out_of_order():
+    writer = BarrierWriter(
+        _three_drafts(),
+        delays={
+            "episode.extract.timeline": 0.05,
+            "episode.extract.experience": 0.02,
+        },
+    )
+
+    result = extract_episode(
+        writer,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+
+    assert [draft["kind"] for draft in result["drafts"]] == [
+        "decision",
+        "experience",
+        "timeline",
+    ]
+
+
+def test_a_failed_kind_keeps_the_other_kinds_checkpointed():
+    class FailingWriter(Writer):
+        def write(self, scope, prompt, inputs):
+            if scope == "episode.extract.timeline":
+                raise ModelError("timeline unavailable")
+            return super().write(scope, prompt, inputs)
+
+    states = []
+    writer = FailingWriter(_three_drafts())
+
+    with pytest.raises(ModelError, match="timeline unavailable"):
+        extract_episode(
+            writer,
+            {"id": "episode"},
+            [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+            on_window=states.append,
+        )
+
+    window = states[-1]["window"]
+    assert window["kinds"] == ["decision", "experience"]
+    assert [draft["kind"] for draft in window["drafts"]] == ["decision", "experience"]
+
+
+def test_a_resumed_window_reasks_only_the_unfinished_kinds():
+    writer = Writer(_three_drafts())
+    checkpoint = {
+        "windows_done": 0,
+        "window": {
+            "index": 1,
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "draft_id": "kept",
+                    "content": "导出用 CSV",
+                    "source_refs": [{"message_id": "m1", "source_path": "/content"}],
+                }
+            ],
+            "notes": [],
+            "dropped": 0,
+            "summary": "",
+            "carry": None,
+            "kinds": ["decision"],
+            "summary_done": False,
+        },
+    }
+
+    result = extract_episode(
+        writer,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+        checkpoint=checkpoint,
+    )
+
+    assert writer.inputs("episode.extract.decision") == []
+    assert len(writer.inputs("episode.extract.experience")) == 1
+    assert len(writer.inputs("episode.extract.timeline")) == 1
+    assert len(writer.inputs("episode.summary")) == 1
+    assert any(draft.get("draft_id") == "kept" for draft in result["drafts"])
+
+
+def test_an_empty_summary_is_repaired_only_when_the_window_drafted():
+    drafted = Writer(
+        {
+            "episode_summary": "",
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "content": "导出用 CSV",
+                    "message_id": "m1",
+                    "quote": "导出用 CSV",
+                }
+            ],
+        },
+        {"episode_summary": "导出改成 CSV。", "drafts": []},
+    )
+    result = extract_episode(
+        drafted,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+    assert len(drafted.inputs("episode.summary")) == 2
+    assert result["episode_summary"] == "导出改成 CSV。"
+
+    quiet = Writer({"episode_summary": "", "drafts": []})
+    extract_episode(
+        quiet,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+    assert len(quiet.inputs("episode.summary")) == 1
