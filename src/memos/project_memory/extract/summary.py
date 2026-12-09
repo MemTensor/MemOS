@@ -34,6 +34,9 @@ HEAD = """[系统]
 
 ## 输出
 {"episode_summary": "<整段摘要>", "carry": "<后续窗口需要的信息；没有就不写>"}
+
+[用户]
+{inputs}
 """
 
 SCOPE = "episode.summary"
