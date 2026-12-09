@@ -274,7 +274,7 @@ def test_formation_clusters_every_staged_episode_with_its_own_candidates():
 def test_invalid_formation_reply_preserves_the_staging_plan(reply):
     current = episode("new")
     candidates = [topic("project-topic", "project"), topic("other-topic", "other")]
-    writer = Writer([reply])
+    writer = Writer([reply, reply])
     plan = organize_episode(
         writer,
         current,
@@ -284,7 +284,8 @@ def test_invalid_formation_reply_preserves_the_staging_plan(reply):
         now=NOW,
         all_topics=candidates,
     )
-    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
+    attempts = 1 if isinstance(reply, ModelError) else 2
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"] * attempts
     assert plan["staging"]["episode_id"] == "new"
     assert plan["warnings"] == ["FORMATION_MODEL_UNAVAILABLE"]
     assert plan["assignments"] == plan["staged_updates"] == []

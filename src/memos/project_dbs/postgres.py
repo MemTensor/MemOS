@@ -928,6 +928,7 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         query: str | list[float],
         top_k: int,
+        filters: list[TopicFilter] | None,
     ) -> list[EpisodeHit]:
         semantic = not isinstance(query, str)
         if semantic:
@@ -938,12 +939,20 @@ class PostgresProjectDB(BaseProjectDB):
             terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
             match, order = "e.search_tsv @@ q.value", "DESC"
         visible, params = self._visible(space_ids)
+        time_clause = filters_sql(
+            filters,
+            params,
+            {
+                "create_time": "e.create_time",
+                "update_time": "GREATEST(e.create_time, e.last_chat_time)",
+            },
+        )
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_EPISODE_COLS}, {measure} AS measure
                     FROM {self.schema}.episodes e
                     JOIN {self.schema}.spaces s ON s.id = e.space_id{terms}
-                    WHERE e.episode_summary <> '' AND {match} AND {visible}
+                    WHERE e.episode_summary <> '' AND {match} AND {visible}{time_clause}
                     ORDER BY measure {order}, e.id, e.space_id LIMIT %s""",
                 [*head, *params, top_k],
             )
@@ -959,10 +968,12 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         query_text: str,
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[EpisodeHit]:
         if not query_text.strip() or top_k <= 0:
             return []
-        return self._search_episodes(cur, space_ids, query_text, top_k)
+        return self._search_episodes(cur, space_ids, query_text, top_k, filters)
 
     def search_episodes_by_embedding(
         self,
@@ -970,10 +981,12 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         query_vec: list[float],
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[EpisodeHit]:
         if top_k <= 0:
             return []
-        return self._search_episodes(cur, space_ids, query_vec, top_k)
+        return self._search_episodes(cur, space_ids, query_vec, top_k, filters)
 
     def search_message_rows_by_fulltext(
         self,
@@ -1039,6 +1052,8 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         query_vec: list[float],
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[MessageRowHit]:
         """Turns with a vector, nearest first, one hit per turn_seq (its best row)."""
         if top_k <= 0:
@@ -1046,15 +1061,16 @@ class PostgresProjectDB(BaseProjectDB):
         if space_ids is not None and not space_ids:
             return []
         covering, params = self._covering_episode("m", space_ids)
+        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""WITH hit AS (
                         SELECT DISTINCT ON (m.project_id, m.conversation_key, m.turn_seq)
                                {_HIT_COLS}, 1 - (m.turn_embedding <=> %s::vector) AS measure
                         FROM {self.schema}.messages m {covering}
-                        WHERE m.turn_embedding IS NOT NULL
+                        WHERE m.turn_embedding IS NOT NULL{time_clause}
                         ORDER BY m.project_id, m.conversation_key, m.turn_seq,
-                                 m.turn_embedding <=> %s::vector)
+                                 m.turn_embedding <=> %s::vector, m.message_seq, m.chunk_seq)
                     SELECT * FROM hit ORDER BY measure DESC, conversation_key, turn_seq
                     LIMIT %s""",
                 [_vector_text(query_vec), *params, _vector_text(query_vec), top_k],

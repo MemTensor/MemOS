@@ -791,3 +791,20 @@ def test_extraction_windows_keep_a_multiple_user_request_intact():
     assert [row["id"] for row in first["prior"]] == ["earlier"]
     assert not second["prior"]
     assert "previous_summary" not in second
+
+
+def test_extraction_repairs_missing_schema_before_retrying_the_episode():
+    statement = "The team agreed to cap the connection pool at 16."
+    writer = Writer(
+        {"summary": statement},
+        {
+            "episode_summary": statement,
+            "drafts": [
+                {"kind": "decision", "content": statement, "message_id": "msg", "quote": statement}
+            ],
+        },
+    )
+    result = extract_episode(writer, {"id": "episode"}, [row("msg", "user", statement)])
+    assert result["episode_summary"] == statement
+    assert len(result["drafts"]) == 1
+    assert "drafts as an array" in writer.calls[1][1]["validation_errors"]["schema"]
