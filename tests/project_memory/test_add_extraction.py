@@ -4,20 +4,46 @@ import pytest
 
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 
 
 class Writer:
+    """A fake hub answering each scope on its own: the summary call takes `episode_summary`,
+    a kind call takes the drafts of that kind. `retries` answer later calls of any scope, in
+    order, so a summary repair does not consume the drafts' answers."""
+
     def __init__(self, output, *retries):
-        self.output = output
-        self.retries = iter(retries)
+        self.answers = (output, *retries)
         self.calls = []
         self.prompts = []
+        self.served = {}
+
+    def _answer(self, scope, index):
+        source = self.answers[min(index, len(self.answers) - 1)]
+        if scope == "episode.summary":
+            if "episode_summary" not in source:
+                return source  # the model's invalid output reaches the caller as it is
+            answer = {"episode_summary": source["episode_summary"]}
+            if "carry" in source:
+                answer["carry"] = source["carry"]
+            return answer
+        if "drafts" not in source:
+            return source
+        kind = scope.rsplit(".", 1)[-1]
+        return {"drafts": [d for d in source.get("drafts") or [] if d.get("kind") == kind]}
 
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
-        return self.output if len(self.calls) == 1 else next(self.retries, self.output)
+        index = self.served.get(scope, 0)
+        self.served[scope] = index + 1
+        return self._answer(scope, index)
+
+    def inputs(self, scope):
+        return [inputs for mine, inputs in self.calls if mine == scope]
+
+    def prompts_for(self, scope):
+        return [prompt for mine, prompt in self.calls if mine == scope]
 
 
 def row(mid, role, content, task="task-current", **extra):
@@ -54,7 +80,7 @@ def test_decision_authorization_is_current_task_owned_and_quote_is_exact():
     }
     writer = Writer(output)
     result = extract_episode(writer, {"id": "episode"}, [current], [prior])
-    assert len(writer.calls) == 1
+    assert len(writer.inputs("episode.extract.decision")) == 1
     assert result["extract_status"] == "drafted"
     (draft,) = result["drafts"]
     assert draft["origin_task_id"] == "task-current"
@@ -118,6 +144,153 @@ def test_invalid_model_result_does_not_turn_into_a_skip():
     writer = Writer({"episode_summary": "some text"})
     with pytest.raises(ModelError):
         extract_episode(writer, {"id": "episode"}, [row("msg", "user", "更新项目版本")])
+
+
+class SoftJudge(Writer):
+    """Answers the soft checks by scope; the extraction answers stay in `answers[0]`."""
+
+    def __init__(self, output, answers):
+        super().__init__(output)
+        self.by_scope = answers
+        self.asked = []
+
+    def judge(self, scope, state, questions):
+        self.asked.append((scope, state, questions))
+        return self.by_scope.get(scope, {})
+
+
+def test_key_tokens_tolerate_written_forms_of_the_same_value():
+    from memos.project_memory.add_evidence import unwitnessed_tokens
+
+    assert not unwitnessed_tokens("超时 500ms，阈值 1.0", "超时 500 ms，阈值 1")
+    assert unwitnessed_tokens("阈值 1", "阈值 10") == {"1"}
+
+
+def test_a_path_like_source_path_is_a_hint_and_the_quote_is_found_in_the_attachment():
+    message = row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[{"part_index": 1, "type": "file", "filename": "spec.md",
+                      "status": "done", "text": "连接池大小固定为 8。"}],
+    )  # fmt: skip
+    output = {
+        "episode_summary": "按规范调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池大小固定为 8", "message_id": "ask",
+            "source_path": "/content/spec.md", "quote": "连接池大小固定为 8",
+        }],
+    }  # fmt: skip
+
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [message])["drafts"]
+
+    assert draft["source_refs"][0]["source_path"] == "/attachments/0/text"
+
+
+def test_a_member_attachment_statement_authorizes_a_decision():
+    message = row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[{"part_index": 1, "type": "file", "filename": "spec.md",
+                      "status": "done", "text": "连接池大小固定为 8。"}],
+    )  # fmt: skip
+    output = {
+        "episode_summary": "按规范调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池大小固定为 8", "message_id": "ask",
+            "source_path": "/attachments/0/text", "quote": "连接池大小固定为 8",
+        }],
+    }  # fmt: skip
+
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [message])["drafts"]
+
+    assert draft["origin"] == "member"
+
+
+def test_a_quote_written_differently_is_still_the_same_statement():
+    message = row("ask", "user", "他说：“按 PG17 做”，先把 500 ms 的超时改掉。", role_id="alice")
+    output = {
+        "episode_summary": "版本与超时",
+        "drafts": [{
+            "kind": "decision", "content": "按 PG17 做", "message_id": "ask",
+            "quote": "按 pg17 做，先把500ms的超时改掉",
+        }],
+    }  # fmt: skip
+
+    result = extract_episode(Writer(output), {"id": "e"}, [message])
+
+    (draft,) = result["drafts"]
+    assert draft["quote"] == message["content"][4:29]
+
+
+def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
+    message = row("ask", "user", "连接池改成 8 个连接，超时就没了。", role_id="alice")
+    output = {
+        "episode_summary": "调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池 8 个", "message_id": "ask",
+            "quote": "把连接池设成 8 个连接",
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(
+        output,
+        {
+            "episode.quote.semantic": {
+                "same": Answer("same", "yes"),
+                "field": Answer("field", "/content"),
+            }
+        },
+    )
+
+    (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
+
+    assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
+        "episode.quote.semantic"
+    ]
+    assert draft["source_refs"][0]["message_id"] == "ask"
+    assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
+
+
+def test_a_missing_value_the_model_confirms_is_not_replaced():
+    message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
+    output = {
+        "episode_summary": "超时时间",
+        "drafts": [{
+            "kind": "decision", "content": "超时时间设为 500ms", "message_id": "one",
+            "quote": "超时时间设成 500 毫秒",
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(
+        output, {"episode.content.witnessed": {"faithful": Answer("faithful", "yes")}}
+    )
+
+    result = extract_episode(judge, {"id": "e"}, [message])
+
+    (draft,) = result["drafts"]
+    assert draft["content"] == "超时时间设为 500ms"
+    assert all(note["reason"] != "content_replaced_by_quote" for note in result["draft_notes"])
+
+
+def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
+    ask = row("ask", "user", "导出偶尔超时，先查连接池再改", role_id="alice")
+    reply = row("fix", "assistant", "连接池上限调到 16 后不再超时")
+    tool = row("run", "tool", "pytest tests/export ... 12 passed in 0.8s")
+    output = {
+        "episode_summary": "导出超时排查",
+        "drafts": [{
+            "kind": "experience", "content": "导出超时先查连接池上限", "message_id": "fix",
+            "quote": "连接池上限调到 16 后不再超时", "origin": "delegated",
+            "card": {"principle": "先查连接池上限", "validation": "导出用例全部通过", "signal": "test"},
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(output, {"episode.experience.validation": {"witnessed": Answer("w", "yes")}})
+
+    (draft,) = extract_episode(judge, {"id": "e"}, [ask, reply, tool])["drafts"]
+
+    assert draft["card"]["validation_witnessed"] is True
 
 
 def test_unwitnessed_value_falls_back_to_the_source_words():
@@ -189,7 +362,7 @@ def test_extraction_prompt_preserves_the_source_numeral_and_unit():
 
     result = extract_episode(writer, {"id": "episode"}, [current, later])
 
-    assert "原样保留数量和单位" in writer.prompts[0]
+    assert any("原样保留数量和单位" in prompt for prompt in writer.prompts)
     assert result["drafts"][0]["content"] == quote
     assert result["drafts"][0]["key_values"] == ["三次"]
     # The same Turn's reply states "3 次", so that wording is supported; "4 次" is not, and the
@@ -406,8 +579,8 @@ def test_retries_invalid_summary_and_keeps_verified_drafts(summary, reason):
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", quote)])
     assert result["episode_summary"] == repaired
     assert [draft["content"] for draft in result["drafts"]] == ["新增安全批量接口"]
-    assert len(writer.calls) == 2
-    feedback = writer.calls[1][1]["validation_errors"]["summary"]
+    assert len(writer.inputs("episode.summary")) == 2
+    feedback = writer.inputs("episode.summary")[1]["validation_errors"]["summary"]
     assert feedback["reason"] == reason
     if summary:
         assert feedback["unwitnessed"] == ["safe_bulk_insert/upsert"]
@@ -452,8 +625,9 @@ def test_summary_stays_empty_when_repairs_exhausted():
     assert result["episode_summary"] == ""
     assert result["extract_status"] == "drafted"
     assert [draft["content"] for draft in result["drafts"]] == ["重试 10 次"]
-    assert len(writer.calls) == 3
-    assert writer.calls[2][1]["validation_errors"]["summary"]["unwitnessed"] == ["1", "api/v1"]
+    assert len(writer.inputs("episode.summary")) == 3
+    last = writer.inputs("episode.summary")[2]["validation_errors"]["summary"]
+    assert last["unwitnessed"] == ["1", "api/v1"]
     assert result["draft_notes"][-1]["reason"] == "summary_unwitnessed_tokens"
 
 
@@ -592,7 +766,7 @@ def test_dropped_drafts_say_why():
     result = extract_episode(writer, {"id": "e"}, [member])
     assert result["drafts"] == []
     assert result["episode_summary"] == ""
-    assert len(writer.calls) == 3
+    assert len(writer.inputs("episode.extract.decision")) == 3
     assert [note["reason"] for note in result["draft_notes"]] == [
         "quote_not_found",
         "message_not_in_episode",
@@ -623,8 +797,8 @@ def test_retries_all_invalid_drafts_with_feedback(invalid, reason, message_id):
 
     assert result["episode_summary"] == "导出价格表"
     assert [item["content"] for item in result["drafts"]] == ["导出价格表"]
-    assert len(writer.calls) == 3
-    assert writer.calls[1][1]["validation_errors"]["drafts"] == [
+    assert len(writer.inputs("episode.extract.decision")) == 3
+    assert writer.inputs("episode.extract.decision")[1]["validation_errors"]["drafts"] == [
         {"reason": reason, "message_id": message_id}
     ]
 
@@ -636,7 +810,7 @@ def test_empty_extraction_without_validation_errors_is_skipped():
 
     assert result["extract_status"] == "skipped"
     assert result["episode_summary"] == ""
-    assert len(writer.calls) == 1
+    assert len({scope for scope, _ in writer.calls}) == len(writer.calls)  # each kind once
 
 
 def test_extraction_prompt_states_the_v3_review_rules():
@@ -699,7 +873,7 @@ def test_parsed_attachment_text_is_extraction_input_and_a_citable_source():
             "text": "# 规范\n接口超时统一为 30 秒。",
         },  # fmt: skip
     ]
-    assert "/attachments/<i>/text" in writer.prompts[0]
+    assert any("/attachments/<i>/text" in prompt for prompt in writer.prompts)
     (draft,) = result["drafts"]
     assert draft["source_refs"] == [
         {"message_id": "ask", "source_path": "/attachments/0/text", "start": 5, "end": 18}
@@ -743,10 +917,10 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
 
     result = extract_episode(writer, {"id": "episode"}, messages, input_budget=400)
 
-    assert len(writer.calls) == 2
-    assert writer.calls[0][1]["window"] == {"index": 1, "total": 2}
-    assert writer.calls[1][1]["window"]["carry"] == {"unresolved": ["是否采用 x"]}
-    assert writer.calls[1][1]["running_summary"] == "先按 x 做"
+    summaries = writer.inputs("episode.summary")
+    assert summaries[0]["window"] == {"index": 1, "total": 2}
+    assert summaries[1]["window"]["carry"] == {"unresolved": ["是否采用 x"]}
+    assert summaries[1]["running_summary"] == "先按 x 做"
     assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
     assert result["episode_summary"] == "先按 x 做，再看后续"
     assert result["windows_done"] == 2
@@ -783,8 +957,7 @@ def test_extraction_windows_keep_a_multiple_user_request_intact():
         input_budget=300,
     )
 
-    assert len(writer.calls) == 2
-    first, second = (call[1] for call in writer.calls)
+    first, second = writer.inputs("episode.extract.decision")  # one call per window
     assert [row["id"] for row in first["episode"]] == ["first"]
     assert [row["id"] for row in second["episode"]] == ["request", "follow", "result", "last"]
     assert first["previous_summary"] == "Earlier summary."
@@ -793,18 +966,59 @@ def test_extraction_windows_keep_a_multiple_user_request_intact():
     assert "previous_summary" not in second
 
 
-def test_extraction_repairs_missing_schema_before_retrying_the_episode():
+def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits():
+    from memos.project_memory.add_extraction import extraction_prompt
+    from memos.project_memory.add_limits import LIMITS
+
+    prompt = extraction_prompt()
+    for name in (
+        "task_intent",
+        "problem",
+        "technical_context",
+        "failed_shape",
+        "principle",
+        "validation",
+        "signal",
+        "status",
+    ):
+        assert f"- {name}（" in prompt, name
+    for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
+        assert value in prompt
+    for kind in ("decision", "timeline", "experience"):
+        assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
+
+
+@pytest.mark.parametrize(
+    ("scope", "field", "feedback"),
+    [
+        ("episode.summary", "episode_summary", "summary"),
+        ("episode.extract.decision", "drafts", "schema"),
+    ],
+)
+def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope, field, feedback):
     statement = "The team agreed to cap the connection pool at 16."
-    writer = Writer(
-        {"summary": statement},
-        {
-            "episode_summary": statement,
-            "drafts": [
-                {"kind": "decision", "content": statement, "message_id": "msg", "quote": statement}
-            ],
-        },
+    valid = {
+        "episode_summary": statement,
+        "drafts": [
+            {"kind": "decision", "content": statement, "message_id": "msg", "quote": statement}
+        ],
+    }
+
+    class SchemaRepairWriter(Writer):
+        def _answer(self, current_scope, index):
+            output = super()._answer(current_scope, index)
+            if current_scope == scope and index == 0:
+                output.pop(field)
+            return output
+
+    writer = SchemaRepairWriter(valid)
+    result = extract_episode(
+        writer, {"id": "episode"}, [row("msg", "user", statement)], entry_types=["decision"]
     )
-    result = extract_episode(writer, {"id": "episode"}, [row("msg", "user", statement)])
     assert result["episode_summary"] == statement
     assert len(result["drafts"]) == 1
-    assert "drafts as an array" in writer.calls[1][1]["validation_errors"]["schema"]
+    first, repaired = writer.inputs(scope)
+    assert "validation_errors" not in first
+    assert feedback in repaired["validation_errors"]
+    other = "episode.extract.decision" if scope == "episode.summary" else "episode.summary"
+    assert len(writer.inputs(other)) == 1

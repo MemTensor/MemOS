@@ -67,17 +67,24 @@ from memos.project_dbs.postgres_rows import (
     load_entries_by_id,
     topic_from_row,
 )
-from memos.project_dbs.postgres_writer import refresh_topic_ranks, tuple_cursor, write_change_set
+from memos.project_dbs.postgres_writer import (
+    forget_topics,
+    refresh_topic_ranks,
+    tuple_cursor,
+    write_change_set,
+)
 
 
 __all__ = [
     "INIT_SQL",
+    "MIGRATIONS",
     "SCHEMA",
     "_ENTRY_COLS",
     "_INIT_LOCK_KEY",
     "_TOPIC_COLS",
     "PostgresProjectDB",
     "install_schema",
+    "migrate_schema",
     "render_ddl",
     "required_extensions",
     "write_change_set",
@@ -88,6 +95,67 @@ logger = get_logger(__name__)
 INIT_SQL = Path(__file__).with_name("sql") / "postgres_init.sql"
 # pg_advisory_lock key: only one instance runs the DDL when several start together.
 _INIT_LOCK_KEY = 0x50524F4A  # "PROJ"
+
+# Schema changes an existing install needs after `postgres_init.sql` moved on. Each entry runs
+# once, in order, and is recorded in `<schema>.schema_migrations`; a fresh install runs the
+# current DDL and records every version without running any of them.
+MIGRATIONS: tuple[tuple[str, str], ...] = (
+    (
+        # An entry or an Episode may belong to several Topics: the single topic column becomes
+        # an array. Dropping the old column also drops its foreign key, unique constraint and
+        # index; the replacements are added here.
+        "2026-12-08-topic-ids",
+        """
+ALTER TABLE project_memory.project_entries ADD COLUMN IF NOT EXISTS topic_ids TEXT[];
+UPDATE project_memory.project_entries SET topic_ids = ARRAY[topic_id]
+    WHERE topic_ids IS NULL AND topic_id IS NOT NULL;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'project_memory' AND table_name = 'project_entries'
+                 AND column_name = 'topic_id') THEN
+        ALTER TABLE project_memory.project_entries DROP COLUMN topic_id;
+    END IF;
+END $$;
+ALTER TABLE project_memory.project_entries ALTER COLUMN topic_ids SET NOT NULL;
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_topic_ids_check;
+ALTER TABLE project_memory.project_entries
+    ADD CONSTRAINT project_entries_topic_ids_check CHECK (cardinality(topic_ids) > 0);
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_space_id_fkey;
+ALTER TABLE project_memory.project_entries
+    ADD CONSTRAINT project_entries_space_id_fkey
+    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE;
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_parent_decision_id_fkey;
+ALTER TABLE project_memory.project_entries
+    ADD CONSTRAINT project_entries_parent_decision_id_fkey
+    FOREIGN KEY (parent_decision_id)
+    REFERENCES project_memory.project_entries (id) ON DELETE CASCADE;
+DROP INDEX IF EXISTS project_memory.idx_entries_topic;
+CREATE INDEX IF NOT EXISTS idx_entries_topic
+    ON project_memory.project_entries USING gin (topic_ids);
+DROP INDEX IF EXISTS project_memory.idx_entries_space_type;
+CREATE INDEX IF NOT EXISTS idx_entries_space_type
+    ON project_memory.project_entries (space_id, entry_type, status, chat_time);
+
+ALTER TABLE project_memory.episodes
+    ADD COLUMN IF NOT EXISTS topic_ids TEXT[] NOT NULL DEFAULT '{}';
+UPDATE project_memory.episodes SET topic_ids = ARRAY[topic_id]
+    WHERE topic_ids = '{}' AND topic_id IS NOT NULL;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'project_memory' AND table_name = 'episodes'
+                 AND column_name = 'topic_id') THEN
+        ALTER TABLE project_memory.episodes DROP COLUMN topic_id;
+    END IF;
+END $$;
+DROP INDEX IF EXISTS project_memory.idx_episodes_topic;
+CREATE INDEX IF NOT EXISTS idx_episodes_topic
+    ON project_memory.episodes USING gin (topic_ids);
+""",
+    ),
+)
 
 
 def required_extensions(text_search_parser: str) -> list[str]:
@@ -143,9 +211,49 @@ def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
     return "current"
 
 
+def migrate_schema(
+    cursor: Any,
+    migrations: tuple[tuple[str, str], ...] = MIGRATIONS,
+    schema: str = SCHEMA,
+    *,
+    created: bool = False,
+) -> list[str]:
+    """Apply the migrations this install has not run yet; returns their versions.
+
+    `created` says `install_schema` just built the schema from the current DDL: every version is
+    recorded as applied without running it. Otherwise each pending migration runs once, in
+    order, inside the caller's transaction, so a failure leaves nothing half applied."""
+    with tuple_cursor(cursor) as cur:
+        cur.execute(
+            f"""CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (
+                    version      TEXT PRIMARY KEY,
+                    applied_time TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+        )
+        cur.execute(f"SELECT version FROM {schema}.schema_migrations")
+        applied = {row[0] for row in cur.fetchall()}
+        pending = [(version, body) for version, body in migrations if version not in applied]
+        if not pending:
+            return []
+        if not created:
+            for version, body in pending:
+                cur.execute(re.sub(rf"\b{SCHEMA}\b", schema, body))
+                cur.execute(
+                    f"INSERT INTO {schema}.schema_migrations (version) VALUES (%s)", (version,)
+                )
+        else:
+            for version, _ in pending:
+                cur.execute(
+                    f"""INSERT INTO {schema}.schema_migrations (version) VALUES (%s)
+                        ON CONFLICT DO NOTHING""",
+                    (version,),
+                )
+        return [version for version, _ in pending]
+
+
 # ---------- rows of the retrieval reads: Episodes, messages ----------
 _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
-                   "previous_episode_id", "topic_id", "episode_summary", "content",
+                   "previous_episode_id", "topic_ids", "episode_summary", "content",
                    "first_chat_time", "last_chat_time", "create_time")  # fmt: skip
 _EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
 # The columns of a messages row a Message takes; its two vectors are written and read on their own.
@@ -154,8 +262,8 @@ _ROW_FIELDS = tuple(
 )
 _ROW_COLS = ", ".join(f"m.{name}" for name in _ROW_FIELDS)
 # A row read through the first Episode visible in the given spaces.
-_HIT_COLS = f"{_ROW_COLS}, e.id AS episode_id, e.space_id, e.topic_id"
-_HIT_FIELDS = (*_ROW_FIELDS, "episode_id", "space_id", "topic_id")
+_HIT_COLS = f"{_ROW_COLS}, e.id AS episode_id, e.space_id, e.topic_ids"
+_HIT_FIELDS = (*_ROW_FIELDS, "episode_id", "space_id", "topic_ids")
 # Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
 # Parameters: the text search configuration, the query text.
 _ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::tsquery"
@@ -386,8 +494,11 @@ class PostgresProjectDB(BaseProjectDB):
         with self._tx() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(%s)", (_INIT_LOCK_KEY,))
             outcome = install_schema(cur, ddl, self.schema)
+            migrated = migrate_schema(cur, schema=self.schema, created=outcome == "created")
         if outcome != "current":
             logger.info("Project memory schema %s %s", self.schema, outcome)
+        if migrated:
+            logger.info("Project memory schema %s migrated %s", self.schema, migrated)
 
     def close(self) -> None:
         self.pool.closeall()
@@ -498,14 +609,19 @@ class PostgresProjectDB(BaseProjectDB):
             if topics and preview_size > 0:
                 # The latest modified entries per type, newest first (timeline too).
                 cur.execute(
+                    # An entry may belong to several Topics: fan it out once per Topic so the
+                    # newest N are picked per Topic, then append it to each Topic of the page.
                     f"""SELECT {_ENTRY_COLS} FROM (
-                            SELECT e.*, row_number() OVER (
-                                PARTITION BY e.topic_id, e.entry_type ORDER BY {RECENT_ORDER}
-                            ) AS rn
+                            SELECT e.*, owned.topic_id AS owner_topic_id,
+                                   row_number() OVER (
+                                       PARTITION BY owned.topic_id, e.entry_type
+                                       ORDER BY {RECENT_ORDER}
+                                   ) AS rn
                             FROM {self.schema}.project_entries e
-                            WHERE e.topic_id = ANY(%s) AND e.status = %s) e
+                            CROSS JOIN LATERAL unnest(e.topic_ids) AS owned(topic_id)
+                            WHERE owned.topic_id = ANY(%s) AND e.status = %s) e
                         WHERE e.rn <= %s
-                        ORDER BY e.topic_id, e.entry_type, e.rn""",
+                        ORDER BY e.owner_topic_id, e.entry_type, e.rn""",
                     (list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
                 attach_entries(
@@ -522,7 +638,7 @@ class PostgresProjectDB(BaseProjectDB):
         size: int = 10,
     ) -> Page[AnyEntry]:
         params: list[Any] = [topic_id, entry_type, int(EntryStatus.ACTIVE)]
-        where = "e.topic_id = %s AND e.entry_type = %s AND e.status = %s"
+        where = "%s = ANY(e.topic_ids) AND e.entry_type = %s AND e.status = %s"
         where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
         with self._tx() as cur:
             cur.execute(
@@ -547,7 +663,7 @@ class PostgresProjectDB(BaseProjectDB):
         if topics and with_entries:
             cur.execute(
                 f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
-                    WHERE e.topic_id = ANY(%s) AND e.status = %s ORDER BY e.chat_time, e.id""",
+                    WHERE e.topic_ids && %s AND e.status = %s ORDER BY e.chat_time, e.id""",
                 (list(topics), int(EntryStatus.ACTIVE)),
             )
             attach_entries(
@@ -605,11 +721,11 @@ class PostgresProjectDB(BaseProjectDB):
                             update_time = clock_timestamp()
                         WHERE id = %s AND entry_type = 'decision' AND status = %s
                           AND update_time = %s
-                        RETURNING id, topic_id),
+                        RETURNING id, topic_ids),
                     conflicts AS (
                         DELETE FROM {self.schema}.project_entries c USING updated
                         WHERE c.parent_decision_id = updated.id AND c.status = %s)
-                    SELECT topic_id FROM updated""",
+                    SELECT topic_ids FROM updated""",
                 (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time,
                  int(EntryStatus.CONFLICT)),
             )  # fmt: skip
@@ -618,13 +734,15 @@ class PostgresProjectDB(BaseProjectDB):
                 raise UpdateConflictError(
                     f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
                 )
-            refresh_topic_ranks(cur, [row[0]], self.schema)  # its open conflicts are gone
+            refresh_topic_ranks(cur, list(row[0] or []), self.schema)  # its open conflicts are gone
 
     def delete_topics(self, topic_ids: list[str]) -> None:
         if not topic_ids:
             return
         with self._tx() as cur:
-            # Entries cascade; episodes.topic_id is set NULL by its foreign key.
+            # An entry or Episode can belong to several Topics: a deleted Topic is taken out of
+            # the array, and a row left with no Topic is removed (children follow their decision).
+            forget_topics(cur, list(topic_ids), self.schema)
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE id = ANY(%s)", (list(topic_ids),))
 
     def clear_space(self, space_id: str) -> None:
@@ -643,6 +761,10 @@ class PostgresProjectDB(BaseProjectDB):
                     WHERE id = %s""",
                 (space_id,),
             )
+            # No foreign key ties an entry to its Topics any more: take the space's Topics out
+            # of every entry and Episode array, and drop the entries left with none.
+            cur.execute(f"SELECT id FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
+            forget_topics(cur, [row[0] for row in cur.fetchall()], self.schema)
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
             # add_jobs, including its events, cascades with the Episodes; messages and Turns
             # belong to the project and may be shared with other spaces, so they stay.
@@ -792,14 +914,18 @@ class PostgresProjectDB(BaseProjectDB):
             condition, order = "x.search_tsv @@ q.value", "DESC"
         joins, where, scope_params = self._entry_scope("x", space_ids, filters)
         if topic_ids is not None:
-            where += " AND x.topic_id = ANY(%s)"
+            # An entry may belong to several Topics: any of the requested ones qualifies.
+            where += " AND x.topic_ids && %s"
             scope_params.append(list(topic_ids))
         if entry_types is not None:
             where += " AND x.entry_type = ANY(%s)"
             scope_params.append(list(entry_types))
+        # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
+        # in both and a Topic's per_topic budget counts it as its own.
         matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
-                x.topic_id, {measure} AS measure
-            FROM {self.schema}.project_entries x{joins}{terms}
+                owned.topic_id, {measure} AS measure
+            FROM {self.schema}.project_entries x
+            CROSS JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id){joins}{terms}
             WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
               AND {where} AND {condition}"""
         best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
@@ -912,7 +1038,7 @@ class PostgresProjectDB(BaseProjectDB):
         visible, params = self._visible(space_ids)
         return (
             f"""JOIN LATERAL (
-                SELECT e.id, e.space_id, e.topic_id
+                SELECT e.id, e.space_id, e.topic_ids
                 FROM {self.schema}.episodes e JOIN {self.schema}.spaces s ON s.id = e.space_id
                 WHERE s.project_id = {alias}.project_id
                   AND e.conversation_key = {alias}.conversation_key
@@ -1095,7 +1221,7 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(
                 f"""WITH hit AS (
                         SELECT m.project_id, m.conversation_key, m.message_seq, m.message_id,
-                               e.space_id, e.id AS episode_id, e.topic_id,
+                               e.space_id, e.id AS episode_id, e.topic_ids,
                                max(ts_rank_cd(m.search_tsv, q.value)) AS measure
                         FROM {self.schema}.messages m
                         CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
@@ -1104,7 +1230,7 @@ class PostgresProjectDB(BaseProjectDB):
                         GROUP BY 1, 2, 3, 4, 5, 6, 7
                         ORDER BY measure DESC, m.message_id, e.space_id, m.conversation_key
                         LIMIT %s)
-                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_id, hit.measure
+                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_ids, hit.measure
                     FROM hit JOIN {self.schema}.messages m
                       ON (m.project_id, m.conversation_key, m.message_seq) =
                          (hit.project_id, hit.conversation_key, hit.message_seq)
@@ -1115,7 +1241,7 @@ class PostgresProjectDB(BaseProjectDB):
             rows = cur.fetchall()
         return [
             MessageHit.model_validate(m)
-            for m in _evidence(rows, ("space_id", "episode_id", "topic_id", "score"))
+            for m in _evidence(rows, ("space_id", "episode_id", "topic_ids", "score"))
         ]
 
     def get_messages_by_ids(
@@ -1129,7 +1255,7 @@ class PostgresProjectDB(BaseProjectDB):
         visible, params = self._visible(space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""SELECT {_ROW_COLS}, e.space_id, e.id, e.topic_id, hit.n
+                f"""SELECT {_ROW_COLS}, e.space_id, e.id, e.topic_ids, hit.n
                     FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY
                         AS hit(episode_id, message_id, n)
                     JOIN {self.schema}.episodes e ON e.id = hit.episode_id
@@ -1145,7 +1271,7 @@ class PostgresProjectDB(BaseProjectDB):
             rows = cur.fetchall()
         return [
             EvidenceMessage.model_validate(m)
-            for m in _evidence(rows, ("space_id", "episode_id", "topic_id", "n"))
+            for m in _evidence(rows, ("space_id", "episode_id", "topic_ids", "n"))
         ]
 
     def find_message(
@@ -1165,7 +1291,7 @@ class PostgresProjectDB(BaseProjectDB):
                 f"""WITH hit AS (
                         SELECT DISTINCT ON (e.space_id, m.conversation_key)
                                m.project_id, m.conversation_key, m.message_seq,
-                               e.space_id, e.id AS episode_id, e.topic_id
+                               e.space_id, e.id AS episode_id, e.topic_ids
                         FROM {self.schema}.messages m
                         JOIN {self.schema}.episodes e
                             ON e.conversation_key = m.conversation_key
@@ -1175,7 +1301,7 @@ class PostgresProjectDB(BaseProjectDB):
                         WHERE m.message_id = %s AND {visible}
                         ORDER BY e.space_id, m.conversation_key, m.message_seq DESC
                         LIMIT 2)
-                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_id
+                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_ids
                     FROM hit JOIN {self.schema}.messages m
                       ON (m.project_id, m.conversation_key, m.message_seq) =
                          (hit.project_id, hit.conversation_key, hit.message_seq)
@@ -1185,7 +1311,7 @@ class PostgresProjectDB(BaseProjectDB):
             rows = cur.fetchall()
         return [
             EvidenceMessage.model_validate(m)
-            for m in _evidence(rows, ("space_id", "episode_id", "topic_id"))
+            for m in _evidence(rows, ("space_id", "episode_id", "topic_ids"))
         ]
 
     def list_conversation_messages(

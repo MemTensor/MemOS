@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
@@ -16,7 +15,7 @@ from memos.project_memory.add_queue.steps import (
 )
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain
+from tests.project_memory.helpers import drain, extract_reply, model_hub
 
 
 add_store = test_add_store.add_store
@@ -32,31 +31,35 @@ def space(add_store):
 def hub_for(*, cluster=True, assign=None, continues="yes"):
     """Extract one decision per Turn; stage on assignment unless `assign` names a Topic;
     Formation clusters every Episode it sees into one new Topic."""
-    hub = Mock()
+    hub = model_hub()
     calls = []
 
     def write(scope, _prompt, inputs):
         calls.append((scope, inputs))
-        if scope == "episode.extract":
+        if scope == "episode.summary" or scope.startswith("episode.extract."):
             message = inputs["episode"][0]
-            return {
-                "episode_summary": "connection pool sizing " + message["content"],
-                "drafts": [
-                    {
-                        "kind": "decision",
-                        "message_id": message["id"],
-                        "quote": message["content"],
-                        "content": message["content"],
-                    }
-                ],
-            }
+            return extract_reply(
+                scope,
+                {
+                    "episode_summary": "connection pool sizing " + message["content"],
+                    "drafts": [
+                        {
+                            "kind": "decision",
+                            "message_id": message["id"],
+                            "quote": message["content"],
+                            "content": message["content"],
+                        }
+                    ],
+                },
+            )
         if scope == "episode.assign":
             if assign is None:
-                return {"action": "stage"}
-            return {"action": "attach", "topic_id": assign, "relationship": "same_work",
-                    "same_deliverable": True, "positive_basis": "same_goal",
-                    "independently_deliverable": False,
-                    "affects_existing_decisions": True}  # fmt: skip
+                return {"attachments": []}
+            return {"attachments": [{
+                "topic_id": assign, "relationship": "same_work",
+                "same_deliverable": True, "positive_basis": "same_goal",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True}]}  # fmt: skip
         if scope == "episode.formation":
             ids = [ep["id"] for ep in inputs["episodes"]] if cluster else []
             clusters = [{"episode_ids": ids, "name": "Connection pool sizing",
@@ -117,19 +120,21 @@ def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space
     (topic,) = add_store.read_topics("s")
     assert (topic["space_id"], topic["topic_name"]) == ("s", "Connection pool sizing")
     carrier = add_store.load_episode(second)
-    assert (carrier["stage"], carrier["outcome"], carrier["topic_id"]) == (
+    assert (carrier["stage"], carrier["outcome"], carrier["topic_ids"]) == (
         4,
         "pending",
-        topic["id"],
+        [topic["id"]],
     )
     attached = carrier["topic_plan"]
     assert [a["topic"]["id"] for a in attached["assignments"]] == [topic["id"]]
     assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
     assert {episode["id"] for episode in attached["assignments"][0]["episodes"]} == {first, second}
-    staged = add_store.load_episode(first)
-    assert staged["outcome"] == "staged"
-    assert staged["staged_status"] == "moved"
-    assert staged["topic_id"] is None and staged["topic_ids"] == []
+    moved = add_store.load_episode(first)
+    # A moved Episode earns its receipt with its entries: the carrier's S4 writes both, so
+    # until that commit it stays staged, pointing at the Topic it was moved into.
+    assert (moved["outcome"], moved["topic_ids"], moved["staged_status"]) == (
+        "staged", [], "moved"
+    )  # fmt: skip
     # S3 generated the summary and description into the plan; S4 commits them.
     assert attached["assignments"][0]["metadata"] == {
         "topic_summary": "Connection pool",
@@ -156,7 +161,11 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     drain(project_db, steps)
     _add(acceptance, "two", "We ship on Friday.")
     drain(project_db, steps)
-    hub.judge.side_effect = lambda scope, state, questions: {q: Answer(q, "yes") for q in questions}
+    # The third Episode continues the second; every other question stays "no" (a "yes" on
+    # is_preference would drop the Decision draft as a preference).
+    hub.judge.side_effect = lambda scope, state, questions: {
+        q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions
+    }
     _add(acceptance, "three", "We keep shipping on Friday.")
     drain(project_db, steps)
     # First Episode: nothing before it; second: does not continue; third: continues.
@@ -165,6 +174,8 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
 
 
 def test_formation_can_repair_duplicate_episode_ids_before_assigning():
+    from unittest.mock import Mock
+
     from memos.project_memory.add_algorithm import _formation_topics
 
     hub = Mock()
