@@ -2,9 +2,10 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { PluginService } from '../../src/server/service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
@@ -48,8 +49,10 @@ for (const agent of ['qwen-code', 'qwenwork-cn']) test(`${agent}: real Hook subp
   const token = first.hookSpecificOutput.additionalContext.match(/create-context: ([^\s]+)/)?.[1];
   assert.ok(token); assert.equal(service.state().sessions.length, 0);
   assert.equal(calls.length, 0);
-  const created = await fetch(url + '/api/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ context: token, name: '开发记忆', domain: '编程' }) });
-  assert.equal((await created.json() as any).status, 'CREATED');
+  const created = await promisify(execFile)(process.execPath, ['src/cli/index.ts', 'space', 'create', '--context', token, '--name', '开发记忆', '--domain', '编程'], {
+    env: { ...process.env, MEMOS_PM_URL: url },
+  });
+  assert.equal(JSON.parse(created.stdout).status, 'CREATED');
   const { uploads, call } = captureUploads();
   service.cloud.call = call;
   await hook('Stop', 'create-round', { last_assistant_message: '空间创建成功', timestamp: new Date().toISOString() });

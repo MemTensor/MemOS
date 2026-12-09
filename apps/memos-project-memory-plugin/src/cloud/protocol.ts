@@ -1,3 +1,4 @@
+import { projectSearchContent, topicSearchContent } from '../recall/format.ts';
 import type { Config } from '../config/config.ts';
 
 export type CloudConnection = Pick<Config, 'apiMode' | 'baseUrl' | 'authMode' | 'apiKey' | 'cloudProjectId' | 'userId'>;
@@ -9,7 +10,7 @@ export interface PreparedRequest {
 }
 
 const algorithmPaths: Record<string, string> = {
-    'create/space': 'create_space', 'get/space': 'get_space', 'list/domains': 'list_domains',
+    'create/space': 'create_space', 'get/space': 'get_space',
     'add/message': 'add', 'get/status': 'scheduler/status', 'search/memory': 'search', 'get/memory': 'get_memory',
 };
 function object(value: unknown): Record<string, any> {
@@ -23,9 +24,7 @@ export function requestBody(config: CloudConnection, endpoint: string, body: unk
     const result = { ...input };
     if (endpoint === 'create/space') {
         result.project_id = config.cloudProjectId;
-        if (Array.isArray(input.domains)) result.domains = input.domains.map(value => {
-            const { domain, ...rest } = object(value); return { ...rest, name: domain };
-        });
+        delete result.domains;
     }
     if (endpoint === 'add/message' || endpoint === 'search/memory') {
         if (input.conversation_id !== undefined) { result.session_id = input.conversation_id; delete result.conversation_id; }
@@ -73,22 +72,18 @@ export function responseData(config: CloudConnection, endpoint: string, body: un
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('MemOS ' + endpoint + ' data 格式无效');
     const result = { ...object(data) };
-    if (config.apiMode === 'algorithm') {
-        if (endpoint === 'list/domains' && Array.isArray(result.domains)) result.domains = result.domains.map(value => {
-            const { name, ...rest } = object(value); return { ...rest, domain: name };
-        });
-        if (endpoint === 'get/status' && result.status === 'in_progress') result.status = 'running';
+    if (endpoint === 'search/memory') {
+        if (Array.isArray(result.degraded) && result.degraded.includes('project')) throw new Error('项目记忆检索通道暂不可用');
+        if (config.apiMode === 'algorithm') return { content: projectSearchContent(result.project_mem) };
+        if (!Array.isArray(result.topic_detail_list)) throw new Error('MemOS search/memory 响应缺少主题列表');
+        return { content: topicSearchContent(result.topic_detail_list) };
     }
+    if (config.apiMode === 'algorithm' && endpoint === 'get/status' && result.status === 'in_progress') result.status = 'running';
     return result;
 }
 
 export function validateResponse(endpoint: string, body: unknown, data: Record<string, any>): void {
-    if (endpoint === 'search/memory' && Array.isArray(data.degraded) && data.degraded.includes('project'))
-        throw new Error('项目记忆检索通道暂不可用');
-    if (['get/memory', 'search/memory'].includes(endpoint) && !Array.isArray(data.topic_detail_list)) throw new Error('MemOS ' + endpoint + ' 响应缺少主题列表');
-    if (endpoint === 'list/domains' && (!Array.isArray(data.domains) || data.domains.length > 20 || data.domains.some((value: unknown) => {
-        const item = object(value); return typeof item.domain !== 'string' || !item.domain.trim();
-    }))) throw new Error('MemOS list/domains 响应领域列表格式无效');
+    if (endpoint === 'get/memory' && !Array.isArray(data.topic_detail_list)) throw new Error('MemOS ' + endpoint + ' 响应缺少主题列表');
     if (endpoint === 'get/status') {
         if (data.task_id !== undefined && data.task_id !== object(body).task_id) throw new Error('MemOS get/status 返回的任务 ID 不匹配');
         if (!['running', 'completed', 'failed'].includes(data.status)) throw new Error('MemOS get/status 响应处理状态无效');

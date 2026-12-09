@@ -38,7 +38,7 @@ for (const sample of suite.cases) test(`${sample.id}: retain and upload the comp
   await mkdir(sources, { recursive: true });
   await mkdir(project);
   const installed = await installAdapter('codex-cli', { home, cwd: project });
-  const skillPath = installed.files.find(path => path.endsWith('/memos-project-memory/SKILL.md'))!;
+  const skillPath = installed.files.find(path => path.endsWith('/memos-memory/SKILL.md'))!;
   assert.ok(skillPath);
   const { uploads, call } = captureUploads();
   const service = new PluginService(join(home, 'data'), { home, codexRoots: [sources] });
@@ -54,7 +54,7 @@ for (const sample of suite.cases) test(`${sample.id}: retain and upload the comp
   const command = sample.command.replace(/\/[^\s;|&"']*\/SKILL\.md/g, skillPath);
   const output = sample.output_prefix + suite.skill.text + sample.output_suffix;
   const searchId = `search-${sample.id}`;
-  const searchCommand = 'memos-pm search --session-id fixture --conversation-id turn --query "backup strategy"';
+  const searchCommand = 'memos search --session-id fixture --conversation-id turn --query "backup strategy"';
   const searchResult = '{"status":"FOUND","data":{"content":"SEARCH_RESULT_SENTINEL"}}';
   const event = (type: string, payload: object, ordinal: number) => ({ type, payload, ordinal, timestamp: `2026-01-01T00:00:${String(ordinal).padStart(2, '0')}.000Z` });
   const rows = [
@@ -107,7 +107,7 @@ test('a complete installed Skill call and delayed result survive restart and upl
   await mkdir(sources, { recursive: true });
   await mkdir(project);
   const installed = await installAdapter('codex-cli', { home, cwd: project });
-  const skillPath = installed.files.find(path => path.endsWith('/memos-project-memory/SKILL.md'))!;
+  const skillPath = installed.files.find(path => path.endsWith('/memos-memory/SKILL.md'))!;
   const { uploads, call } = captureUploads();
   let service = new PluginService(data, { home, codexRoots: [sources] });
   t.after(async () => { service.close(); await rm(home, { recursive: true, force: true }); });

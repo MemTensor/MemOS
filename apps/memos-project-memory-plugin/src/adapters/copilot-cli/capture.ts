@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AgentEvent, Message, TraceInput } from '../types.ts';
-import { messageMetadata, messagePart, object, textField } from '../_shared/transcript.ts';
+import { messageMetadata, sourceRow, messagePart, object, textField } from '../_shared/transcript.ts';
 import type { Store } from '../../storage/store.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
 
@@ -16,7 +16,7 @@ function transcriptPath(event: AgentEvent, env: NodeJS.ProcessEnv): string {
 export function copilotNotification(event: AgentEvent, name: string, env: NodeJS.ProcessEnv): AgentEvent {
   const input = object(event.raw);
   if (typeof input.timestamp !== 'number' || !Number.isFinite(input.timestamp)) throw new Error('Copilot 结束通知缺少可靠时间标识');
-  return { ...event, event: 'trace-available', records: [], raw: { hook_event_name: name, timestamp: input.timestamp,
+  return { ...event, event: 'trace-available', records: [], raw: { hook_event_name: name, timestamp: input.timestamp, createdAt: input.createdAt,
     transcriptPath: transcriptPath(event, env) } };
 }
 
@@ -113,7 +113,7 @@ function submissionRows(event: AgentEvent, name: string, timestamp: number, tran
   // Stop at this exact callback: a delayed/repeated Hook must not consume a newer turn.
   for (const line of transcript.split('\n')) {
     if (!line.trim()) continue;
-    const row = object(JSON.parse(line)), data = object(row.data), hook = object(data.input);
+    const row = sourceRow(object(JSON.parse(line))), data = object(row.data), hook = object(data.input);
     if (row.type === 'hook.start' && data.hookType === name && hook.timestamp === timestamp && hook.sessionId === event.nativeSessionId) {
       boundary = true; invocation = data.hookInvocationId; continue;
     }
@@ -156,7 +156,7 @@ function beginTurn(event: AgentEvent, row: NativeRow, submission?: Submission): 
     messageId: data.messageId,
     records: [{
       sourceId: `hook:${event.nativeSessionId}:userPromptTransformed:${timestamp}`, nativeTurnId: key,
-      raw: { ...row, timestamp }, message: { role: 'user', id: data.messageId, content: String(data.content) },
+      raw: row, message: messageMetadata({ role: 'user', id: data.messageId, content: String(data.content) }, row),
     }],
     openSteps: new Set(), toolCalls: new Map(), hasAnswer: false,
   };

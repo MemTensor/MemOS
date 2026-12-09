@@ -236,7 +236,7 @@ export function normalizeCodexContent(payload: Record<string, any>): {content: M
 export function codexRecordRaw(raw: unknown, message: Message): Record<string, unknown> {
   const identity=(value:unknown):Record<string,unknown>=>{
     const source=object(value),out:Record<string,unknown>={};
-    for(const key of ['type','id','uuid','call_id','turn_id','thread_id','session_id','parent_id','root_id','ordinal','root_turn_id','parent_turn_id','timestamp','create_time','phase','channel','author','recipient']){
+    for(const key of ['type','id','uuid','call_id','turn_id','thread_id','session_id','parent_id','root_id','ordinal','root_turn_id','parent_turn_id','phase','channel','author','recipient']){
       if(typeof source[key]==='string'||typeof source[key]==='number')out[key]=source[key];
     }
     for(const key of ['turn_attribution','metadata','internal_chat_message_metadata_passthrough'])if(source[key]&&typeof source[key]==='object')out[key]=identity(source[key]);
@@ -244,7 +244,7 @@ export function codexRecordRaw(raw: unknown, message: Message): Record<string, u
   };
   const source=object(raw),out=identity(source),payload=object(source.payload);
   const cleanMessage:Record<string,unknown>={role:message.role,content:message.content};
-  for(const key of ['id','tool_calls','tool_call_id','chat_time','role_id','role_name'])if(message[key]!==undefined)cleanMessage[key]=message[key];
+  for(const key of ['id','tool_calls','tool_call_id','role_id','role_name'])if(message[key]!==undefined)cleanMessage[key]=message[key];
   if(source.payload){
     const clean=identity(payload),item=object(payload.item);
     if(payload.type==='function_call'){

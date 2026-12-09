@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { codexReaderVersion } from '../adapters/codex-cli/types.ts';
 import type { AgentEvent, Message } from '../adapters/types.ts';
 import { stripImages } from '../adapters/_shared/image-content.ts';
 import { codexRecordRaw, normalizeCodexContent } from '../adapters/codex-cli/content-normalizer.ts';
@@ -76,7 +77,7 @@ export function sanitizeStoredContent(db: DatabaseSync): void {
             const state = parse(row.state);
             // Old parser snapshots contain duplicate raw messages and unparsed bytes.
             // Dropping them also makes the existing reader rebuild from byte zero.
-            if (!replaySources.has(String(row.path)) && [2, 3].includes(state?.version) && JSON.stringify(stripImages(state)) === JSON.stringify(state)) continue;
+            if (!replaySources.has(String(row.path)) && state?.version === codexReaderVersion && JSON.stringify(stripImages(state)) === JSON.stringify(state)) continue;
             db.prepare('UPDATE codex_sources SET state=NULL WHERE path=?').run(String(row.path));
             if (has('codex_source_meta')) {
                 const prior = db.prepare('SELECT gaps FROM codex_source_meta WHERE sourcePath=?').get(String(row.path));

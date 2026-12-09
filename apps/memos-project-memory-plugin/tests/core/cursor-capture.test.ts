@@ -194,6 +194,7 @@ test('Cursor retains overlapping rounds for manual history across restart and de
 
 test('Cursor joins Glob reported as Grep and three separate Grep calls by native ID', async t => {
   const f = await fixture(t);
+  f.service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z'");
   const calls = ['Glob', 'Grep', 'Grep', 'Grep'].map((toolName, index) => ({
     type: 'tool-call', toolName, args: index ? { pattern: 'query-' + index } : { glob_pattern: '**/*.ts' }, toolCallId: 'id-' + index,
   }));
@@ -206,12 +207,15 @@ test('Cursor joins Glob reported as Grep and three separate Grep calls by native
   await f.hook('beforeSubmitPrompt', { prompt: 'search' });
   for (const call of calls) await f.hook('postToolUse', { tool_name: 'Grep', tool_use_id: call.toolCallId,
     tool_input: { ...call.args, output_mode: 'files' }, tool_output: 'result-' + call.toolCallId });
-  await appendFile(f.path, [native('user', 'search'), { role: 'assistant', message: { content:
+  await appendFile(f.path, [native('user', '<timestamp>Thursday, January 1, 2026, 9:00 PM (UTC+8)</timestamp>\n<user_query>search</user_query>'),
+    { role: 'assistant', message: { chat_time: '2026-01-01T13:00:15.000Z', content:
     calls.map(call => ({ type: 'tool_use', name: call.toolName, input: call.args })) } },
     native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
   await f.hook('stop'); await f.service.sync();
   const batch = f.service.store.batches()[0]!;
   assert.equal(batch.status, 'completed');
+  assert.equal(batch.messages.find(message => message.role === 'user')?.chat_time, '2026-01-01T13:00:00.000Z');
+  assert.deepEqual(batch.messages.filter(message => message.tool_calls?.length).map(message => message.chat_time), calls.map(() => '2026-01-01T13:00:15.000Z'));
   assert.deepEqual(batch.messages.flatMap(m => m.tool_calls ?? []).map(value => {
     const c = value as { id: string; function: { name: string; arguments: string } };
     return [c.id, c.function.name, JSON.parse(c.function.arguments)];

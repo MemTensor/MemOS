@@ -11,7 +11,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
 async function fixture(t: test.TestContext) {
   const home = await mkdtemp(join(tmpdir(), 'pm-skill-upgrade-'));
   const installed = await installAdapter('claude-code', { home, cwd: home });
-  const skill = installed.files.find(path => path.endsWith('/memos-project-memory/SKILL.md'))!;
+  const skill = installed.files.find(path => path.endsWith('/memos-memory/SKILL.md'))!;
   const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
   t.after(async () => { service.close(); await rm(home, { recursive: true, force: true }); });
   service.configure({ authMode: 'none' });

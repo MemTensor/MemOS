@@ -1,4 +1,4 @@
-import { observed } from '../../_shared/transcript.ts';
+import { captureEvent, sourceRow } from '../../_shared/transcript.ts';
 import type { Data, Send } from './bridge.ts';
 import { captureBridge, captureRecords } from './capture.ts';
 interface Input { directory:string; client?: { session:{messages(input:Data):Promise<{data?:Data[]}>} } }
@@ -10,7 +10,7 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
   for(const record of result?.data??[]) {
    const info=record.info;
    if(!info || (info.role==='user' ? info.id!==key : info.parentID!==key))continue;
-   for(const row of captureRecords(info,record.parts??[],key))await bridge.trace(sessionID,row.raw,row.sourceId,row.message,key);
+   for(const row of captureRecords(sourceRow(info),record.parts??[],key))await bridge.trace(sessionID,row.raw,row.sourceId,row.message,key);
   }
  }
  return {
@@ -23,7 +23,7 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
   async 'chat.message'(event:{sessionID:string;messageID?:string},output:{message:Data;parts:Data[]}) {
    const id=output.message.id??event.messageID;
    if(typeof id!=='string') throw new Error('OpenCode user message ID missing');
-   await bridge.turn(event.sessionID,id,captureRecords(observed({...output.message,id}),output.parts,id));
+   await bridge.turn(event.sessionID,id,captureRecords(captureEvent({...output.message,id}),output.parts,id));
   },
   async 'experimental.chat.system.transform'(event:{sessionID?:string},output:{system:string[]}) {
    if(event.sessionID) {
@@ -35,7 +35,7 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
   async 'tool.execute.after'(event:{sessionID:string;callID:string;tool:string;args:unknown},output:Data) {
    const key=bridge.turns.get(event.sessionID);
    if(!key)return;
-   const rows=captureRecords(observed({id:event.callID,role:'assistant'}),[{type:'tool',callID:event.callID,tool:event.tool,
+   const rows=captureRecords(captureEvent({id:event.callID,role:'assistant'}),[{type:'tool',callID:event.callID,tool:event.tool,
     state:{status:'completed',input:event.args,output:output.output}}],key);
    for(const row of rows)await bridge.trace(event.sessionID,row.raw,row.sourceId,row.message,key);
   },

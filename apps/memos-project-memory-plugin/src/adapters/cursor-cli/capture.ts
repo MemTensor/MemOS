@@ -191,7 +191,7 @@ export class CursorCapture {
         if (!hook && existing.some(row => this.calls(row.message).some(c => object(c.function).name === name))) continue;
         const raw = object(record.raw);
         const part = 1 + Math.max(...records.filter(row => object(row.raw).sourceOrdinal === raw.sourceOrdinal).map(row => Number(object(row.raw).sourcePart)));
-        records.push({ ...record, sourceId: resultId(id), raw: { occurredAt: receipt.submittedAt, sourceOrdinal: raw.sourceOrdinal, sourcePart: part },
+        records.push({ ...record, sourceId: resultId(id), raw: { createdAt: receipt.submittedAt, sourceOrdinal: raw.sourceOrdinal, sourcePart: part },
           message: { role: 'tool', tool_call_id: id, content: result } });
       }
       record.sourceId = prefix + id;
@@ -199,8 +199,8 @@ export class CursorCapture {
       if (!hook || !match || match.id !== id || object(hookCall?.function).name === 'skill') continue;
       // Preserve the Hook's stable message metadata and the transcript's verified position.
       const position = object(record.raw);
-      record.raw = { ...hook.raw, sourceOrdinal: position.sourceOrdinal, sourcePart: position.sourcePart };
-      record.message = { ...hook.message, tool_calls: [{ ...hookCall, function: { name: match.name, arguments: JSON.stringify(match.args) } }] };
+      record.raw = { ...hook.raw, createdAt: receipt.submittedAt, sourceOrdinal: position.sourceOrdinal, sourcePart: position.sourcePart };
+      record.message = { ...hook.message, ...(record.message?.chat_time && !hook.message.chat_time ? {chat_time: record.message.chat_time} : {}), tool_calls: [{ ...hookCall, function: { name: match.name, arguments: JSON.stringify(match.args) } }] };
       replacements.add(record.sourceId);
     }
     return replacements;
@@ -284,6 +284,12 @@ export class CursorCapture {
         });
         if (!matched) continue; // Unmatched task text must not be discarded.
         this.store.db.prepare('DELETE FROM traces WHERE id=?').run(Number(hook.id));
+      }
+      if (turn.user?.chat_time) {
+        this.store.db.prepare(`UPDATE traces SET message=json_set(message,'$.chat_time',?),raw=json_set(raw,'$.message.chat_time',?)
+          WHERE sessionId=? AND conversationId=? AND batchId IS NULL AND json_extract(message,'$.role')='user'
+          AND json_extract(message,'$.chat_time') IS NULL`)
+          .run(turn.user.chat_time, turn.user.chat_time, receipt.sessionId, receipt.conversationId);
       }
       this.store.capture(receipt.sessionId, records, replacements);
       for (const record of records) this.store.db.prepare("UPDATE traces SET raw=json_set(raw,'$.sourceOrdinal',?,'$.sourcePart',?) WHERE sessionId=? AND conversationId=? AND sourceId=?")

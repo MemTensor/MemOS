@@ -2,7 +2,7 @@ import { open, readFile, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import type { TraceInput } from '../types.ts';
-import { object } from '../_shared/transcript.ts';
+import { object, sourceRow } from '../_shared/transcript.ts';
 import { executionMessage, normalizeTaskTrace } from '../_shared/task-trace.ts';
 
 export function primePaths(home?: string, env: NodeJS.ProcessEnv = process.env) {
@@ -58,7 +58,7 @@ export async function readPrimeSession(path: string): Promise<PrimeSession> {
   const seen = new Map<string, string>(), owners = new Map<string, PrimeTurn | undefined>();
   const calls = new Map<PrimeTurn, Set<string>>();
   for (const line of lines) {
-    const raw = object(JSON.parse(line));
+    const raw = sourceRow(object(JSON.parse(line)));
     if (typeof raw.id !== 'string') throw new Error('Prime 原生记录缺少稳定 ID');
     const prior = seen.get(raw.id);
     if (prior !== undefined) { if (prior !== line) throw new Error('Prime 原生记录 ID 内容冲突'); continue; }
@@ -82,7 +82,7 @@ export async function readPrimeSession(path: string): Promise<PrimeSession> {
       if (!pending.has(raw.toolCallId)) {
         const tool = executionMessage({ ...raw, type: 'tool_execution_start' });
         if (!tool) throw new Error('Prime 工具开始格式无效');
-        record = { sourceId: `entry:${raw.id}`, raw, message: tool };
+        record = normalizeTaskTrace('prime-agent', { sourceId: `entry:${raw.id}`, raw, message: tool });
       }
       pending.add(raw.toolCallId);
       turn.completedAt = undefined;

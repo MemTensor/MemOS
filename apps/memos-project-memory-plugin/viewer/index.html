@@ -120,10 +120,17 @@
       <form id="config-form" class="stack-form">
         <div class="api-key-field">
           <label for="settings-api-key">MemOS API Key</label>
-          <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
+          <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="toggle-api-key" type="button" class="secondary" aria-label="显示 API Key" aria-controls="settings-api-key" aria-pressed="false">显示</button><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
         </div>
         <label>用户标识<input name="userId" readonly></label>
-        <label>历史上传确认条数<input name="historyUploadConfirmCount" type="number" min="1" step="1" required></label>
+        <h3>历史会话上传</h3>
+        <p class="hint" id="history-upload-settings-hint"></p>
+        <div class="inline-form">
+          <label class="grow">时间范围<input name="historyLookbackCount" type="number" min="1" step="1" required></label>
+          <label>单位<select name="historyLookbackUnit"><option value="days">天</option><option value="months">个月</option></select></label>
+        </div>
+        <label>最多上传轮数<input name="historyTurnLimit" type="number" min="1" step="1" required></label>
+        <label>手动上传确认条数<input name="historyUploadConfirmCount" type="number" min="1" step="1" required></label>
         <button type="submit">保存设置</button>
         <p id="config-notice" class="hint" role="status" aria-live="polite"></p>
       </form>

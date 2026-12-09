@@ -15,14 +15,15 @@ test('uncertain uploads stop after one send across restart; new batches continue
   if(req.url?.endsWith('add/message')){sends++;if(fail){res.writeHead(503);res.end();return;}}
   if(req.url?.endsWith('get/memory'))reads++;
   res.setHeader('Content-Type','application/json');
-  res.end(JSON.stringify({code:0,data:req.url?.endsWith('create/space')||req.url?.endsWith('get/space')?{space_id:'fixed'}:req.url?.endsWith('list/domains')?{domains:[{domain:'编程'}]}:req.url?.endsWith('add/message')?{success:true,task_id:'task1',status:'running'}:req.url?.endsWith('get/status')?{status:'failed'}:{topic_detail_list:[{topic_name:'Topic',topic_description:'Full overview'}]}}));
+  res.end(JSON.stringify({code:0,data:req.url?.endsWith('add/message')?{success:true,task_id:'task1',status:'running'}:req.url?.endsWith('get/status')?{status:'failed'}:{topic_detail_list:[{topic_name:'Topic',topic_description:'Full overview'}]}}));
  });cloud.listen(0,'127.0.0.1');await once(cloud,'listening');
  const address=cloud.address();assert.ok(address&&typeof address!=='string');
  let service=new PluginService(directory);
  t.after(async()=>{service.close();rmSync(directory,{recursive:true});await new Promise<void>(r=>cloud.close(()=>r()));});
  service.configure({baseUrl:`http://127.0.0.1:${address.port}`,apiKey:'test'});
  const project=await service.bindProject({name:'Persistence',root:'/persist',spaceId:'fixed',agentType:'test-host'});
- service.store.setSpaceDomains(service.config.value.baseUrl,'fixed',['编程']);
+ await service.event({agentType:'test-host',nativeSessionId:'opening',cwd:'/persist',event:'session-start'});
+ await t.waitFor(()=>assert.match(service.store.projectOverviewContent(project.scopeId)??'',/Full overview/));
  const input={agentType:'test-host',nativeSessionId:'native',cwd:'/persist',event:'turn-start' as const,turnKey:'input1'};
  const first=await service.event({...input,records:[{sourceId:'source1',raw:{timestamp:new Date().toISOString(),content:'full original'},message:{role:'user',content:'full original'}}]});
  await service.event({...input,event:'turn-end'});

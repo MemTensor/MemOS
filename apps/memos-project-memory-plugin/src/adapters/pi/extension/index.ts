@@ -1,3 +1,4 @@
+import { sourceRow } from '../../_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
 import { Bridge, message, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
 interface Context {cwd:string;sessionManager:{getSessionId():string;getEntries():Data[]}}
@@ -9,7 +10,7 @@ export default function extension(pi:API, send?:Send) {
   const b=get(ctx),sid=ctx.sessionManager.getSessionId(),ids=seen.get(sid)??new Set<string>();seen.set(sid,ids);
   if(!await b.active(sid))return;
   for(const entry of ctx.sessionManager.getEntries())if(entry.id&&!ids.has(entry.id)){
-   await b.trace(sid,entry,`entry:${entry.id}`,message(entry.message??{}),key);ids.add(entry.id);
+   await b.trace(sid,sourceRow(entry),`entry:${entry.id}`,message(entry.message??{}),key);ids.add(entry.id);
   }
  };
  pi.on('session_start',async(_event,ctx)=>{await get(ctx).start(ctx.sessionManager.getSessionId());});
