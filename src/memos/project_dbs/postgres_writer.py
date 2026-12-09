@@ -47,7 +47,7 @@ from memos.project_dbs.ranking import RankSignals, rank_time
 EXPERIENCE_SEPARATOR = "｜"
 _CARD_COLUMNS = {"id", "content", "chat_time", "user_ids", "embedding"}
 
-_INSERT_ENTRY = """INSERT INTO {schema}.project_entries (id, topic_id, space_id, entry_type,
+_INSERT_ENTRY = """INSERT INTO {schema}.project_entries (id, topic_ids, space_id, entry_type,
         status, parent_decision_id, content, chat_time, user_ids, extra, embedding,
         create_time, update_time) VALUES %s"""
 # Lanes in the order they are applied; each is one entry type.
@@ -270,7 +270,7 @@ def _new_rows(
         entry_id = (entry.id if keep_ids else None) or new_entry_id(entry.entry_type)
         entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
         rows.append(
-            (entry_id, topic_id, space_id, entry_type, entry_status(entry), None, content,
+            (entry_id, [topic_id], space_id, entry_type, entry_status(entry), None, content,
              chat_time, user_ids, extra, embedding, stamp, stamp)
         )  # fmt: skip
         if entry.entry_type == "decision":
@@ -293,7 +293,8 @@ def _child_row(
 ) -> tuple:
     content, chat_time, user_ids, extra, embedding = _card_values(card)
     return (
-        new_entry_id("decision"), topic_id, space_id, "decision", int(status), decision_id, content,
+        new_entry_id("decision"), [topic_id], space_id, "decision", int(status), decision_id,
+        content,
         chat_time, user_ids, extra, embedding, stamp, stamp,
     )  # fmt: skip
 
@@ -402,7 +403,7 @@ def _overwrite_entry(
         f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s, user_ids = %s,
                 extra = %s::jsonb, embedding = %s::vector, status = %s, version = version + 1,
                 update_time = %s
-            WHERE id = %s AND topic_id = %s AND status = ANY(%s) AND entry_type = %s
+            WHERE id = %s AND %s = ANY(topic_ids) AND status = ANY(%s) AND entry_type = %s
               AND parent_decision_id IS NULL""",
         (content, chat_time, user_ids, extra, embedding, entry_status(entry), stamp, entry.id,
          topic_id, _overwritable(entry), entry_type),
@@ -422,50 +423,71 @@ def _apply_lane(
     deletes: list[tuple[str, list[str]]],
     stamp: datetime,
     schema: str,
-) -> None:
+) -> list[dict[str, Any]]:
     """One entry type of the updated topics. An entry whose id no row holds is inserted under
     that id (stable ids make a retried commit name the same row; no id: a new one). A stored
     timeline entry is left as it is (timeline only appends). A stored experience or decision is
     replaced only while its row version still equals `entry.version` (the version read with
-    it); otherwise VersionConflictError. Decisions append history rows and replace conflicts
-    with the same version fence as the current conclusion."""
+    it); decisions append history rows and replace conflicts with the same version fence.
+
+    An entry that cannot be merged is returned as a failure (`topic_id`, `entry_type`,
+    `entry_ids`, `reason`) instead of rolling back the lane: the other entries of this commit
+    stand, and the caller can retry the failed ones."""
     ids = [entry.id for _, entry in upserts if entry.id]
     stored: dict[str, tuple[str, int]] = {}
     if ids:
         cur.execute(
-            f"""SELECT id, topic_id, version FROM {schema}.project_entries
+            f"""SELECT id, topic_ids, version FROM {schema}.project_entries
                 WHERE id = ANY(%s) AND parent_decision_id IS NULL ORDER BY id FOR UPDATE""",
             (ids,),
         )
         stored = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
     rows: list[tuple] = []
+    failures: list[dict[str, Any]] = []
     for topic_id, entry in upserts:
         held = stored.get(entry.id) if entry.id else None
         if held is None:
             rows += _new_rows(space_id, topic_id, [entry], stamp, keep_ids=True)
             continue
-        if held[0] != topic_id:
-            raise EntryNotFoundError(f"{lane} entry {entry.id} is not in topic {topic_id}")
+        if topic_id not in held[0]:
+            failures.append(
+                {
+                    "topic_id": topic_id,
+                    "entry_type": lane,
+                    "entry_ids": [entry.id],
+                    "reason": "entry_not_in_topic",
+                }
+            )
+            continue
         if lane == "timeline":
             continue
         if held[1] != entry.version:
-            raise VersionConflictError(
-                f"{lane} entry {entry.id} changed since version {entry.version}"
+            failures.append(
+                {
+                    "topic_id": topic_id,
+                    "entry_type": lane,
+                    "entry_ids": [entry.id],
+                    "reason": "version_conflict",
+                }
             )
+            continue
         _overwrite_entry(cur, space_id, topic_id, entry, stamp, schema)
     _insert_rows(cur, rows, schema, skip_existing=lane == "timeline")
     for topic_id, entry_ids in deletes:  # ACTIVE rows of this type only; child rows cascade
         cur.execute(
             f"""DELETE FROM {schema}.project_entries
-                WHERE topic_id = %s AND id = ANY(%s) AND status = %s AND entry_type = %s""",
+                WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s AND entry_type = %s""",
             (topic_id, entry_ids, int(EntryStatus.ACTIVE), lane),
         )
+    return failures
 
 
 def _write_lanes(
     cur: Any, space_id: str, updates: list[TopicUpdate], stamp: datetime, schema: str
-) -> None:
-    """Apply the updates' entries type by type, each type under its own savepoint."""
+) -> list[dict[str, Any]]:
+    """Apply the updates' entries type by type, each type under its own savepoint; returns the
+    entries that could not be merged (the rest of their lanes is committed)."""
+    failures: list[dict[str, Any]] = []
     for lane in LANES:
         upserts = [
             (item.topic_id, entry)
@@ -480,11 +502,12 @@ def _write_lanes(
         savepoint = f"project_entry_lane_{lane}"
         cur.execute(f"SAVEPOINT {savepoint}")
         try:
-            _apply_lane(cur, space_id, lane, upserts, deletes, stamp, schema)
+            failures.extend(_apply_lane(cur, space_id, lane, upserts, deletes, stamp, schema))
         except BaseException:
             cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
             raise
         cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+    return failures
 
 
 # ---------- topics ----------
@@ -577,7 +600,7 @@ def _update_topic(
     if item.delete_entry_ids:  # ACTIVE rows only; child rows cascade
         cur.execute(
             f"""DELETE FROM {schema}.project_entries
-                WHERE topic_id = %s AND id = ANY(%s) AND status = %s""",
+                WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s""",
             (item.topic_id, list(item.delete_entry_ids), int(EntryStatus.ACTIVE)),
         )
     new = [e for e in item.upsert_entries if e.id is None]
@@ -641,6 +664,35 @@ def _merge_topic_header(
     return sources
 
 
+def forget_topics(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> None:
+    """Take deleted Topics out of every entry and Episode array in one pass.
+
+    An entry or Episode may belong to several Topics: the deleted ids are dropped from each
+    array, and an entry left with none is removed (its children follow the parent's delete).
+    Replaces the old `ON DELETE CASCADE` on the single `topic_id` columns."""
+    if not topic_ids:
+        return
+    gone = list(topic_ids)
+    # A child row follows its decision's Topics, so re-sync before anything is dropped: a
+    # child that only listed a deleted Topic must not disappear while its decision stays.
+    cursor.execute(
+        f"""UPDATE {schema}.project_entries c SET topic_ids = p.topic_ids
+            FROM {schema}.project_entries p
+            WHERE c.parent_decision_id = p.id AND c.topic_ids && %s::text[]""",
+        (gone,),
+    )
+    # Entries whose every Topic goes away are removed here, not trimmed to an empty array
+    # (the table requires at least one Topic); the archived/conflict children cascade.
+    cursor.execute(f"DELETE FROM {schema}.project_entries WHERE topic_ids <@ %s::text[]", (gone,))
+    for table in ("project_entries", "episodes"):
+        cursor.execute(
+            f"""UPDATE {schema}.{table}
+                SET topic_ids = ARRAY(SELECT x FROM unnest(topic_ids) AS x WHERE x <> ALL(%s::text[]))
+                WHERE topic_ids && %s::text[]""",
+            (gone, gone),
+        )
+
+
 def write_change_set(
     cursor: Any,
     change_set: TopicChangeSet,
@@ -648,6 +700,7 @@ def write_change_set(
     now: datetime | None = None,
     schema: str = SCHEMA,
     entry_lanes: bool = False,
+    failures: list[dict[str, Any]] | None = None,
 ) -> list[TopicChangeResult]:
     """Write one change set inside the caller's transaction; raising leaves the rollback to
     the caller. Locks the space row (FOR KEY SHARE: waits for clear_space) and the updated topics in id order. `now` stamps the server-written times:
@@ -711,7 +764,9 @@ def write_change_set(
                 )
             results.append(TopicChangeResult(topic_id=item.topic_id, operation="UPDATE"))
         if entry_lanes:
-            _write_lanes(cur, space_id, list(change_set.updates), now, schema)
+            lane_failures = _write_lanes(cur, space_id, list(change_set.updates), now, schema)
+            if failures is not None:
+                failures.extend(lane_failures)
         refresh_topic_ranks(cur, [r.topic_id for r in results], schema)
     return results
 
@@ -719,15 +774,15 @@ def write_change_set(
 _RANK_SIGNALS = """
 SELECT t.id, t.last_chat_time,
     (SELECT count(*) FROM {schema}.project_entries e
-        WHERE e.topic_id = t.id AND e.status = 2),
+        WHERE t.id = ANY(e.topic_ids) AND e.status = 2),
     (SELECT count(*) FROM {schema}.project_entries e
-        WHERE e.topic_id = t.id AND e.entry_type = 'decision' AND e.status = 0),
+        WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'decision' AND e.status = 0),
     (SELECT count(*) FROM {schema}.project_entries e
-        WHERE e.topic_id = t.id AND e.entry_type = 'experience' AND e.status = 0
+        WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'experience' AND e.status = 0
           AND e.extra->>'exp_status' = 'verified'),
     (SELECT count(DISTINCT m.u) FROM (
         SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
-            WHERE e.topic_id = t.id AND e.status = 0
+            WHERE t.id = ANY(e.topic_ids) AND e.status = 0
         UNION ALL
         SELECT jsonb_array_elements_text(CASE jsonb_typeof(COALESCE(s->'user_ids', s->'user_id'))
                 WHEN 'array' THEN COALESCE(s->'user_ids', s->'user_id')

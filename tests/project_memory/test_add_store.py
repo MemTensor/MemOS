@@ -123,8 +123,8 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
                 (topic_ids, bool(staged), json_value(result), episode_id),
             )
             cursor.execute(
-                "UPDATE episodes SET topic_id = %s, episode_summary = %s WHERE id = %s",
-                (topic_ids[0] if topic_ids else None, summary, episode_id),
+                "UPDATE episodes SET topic_ids = %s, episode_summary = %s WHERE id = %s",
+                (list(topic_ids[:1]), summary, episode_id),
             )
 
         finish(older_id, ["older-topic"])
@@ -143,7 +143,7 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
                 (prior_id,),
             )
             cursor.execute(
-                "UPDATE episodes SET topic_id = 'prior-topic' WHERE id = %s", (prior_id,)
+                "UPDATE episodes SET topic_ids = ARRAY['prior-topic'] WHERE id = %s", (prior_id,)
             )
 
     (staged,) = add_store.read_staged("space-a")
@@ -191,6 +191,13 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("PG_TEST_DSN is required for the relational project memory tests")
+    from psycopg2 import connect
+
+    with connect(dsn) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT 1 FROM pg_extension WHERE extname = 'zhparser'")
+        if cursor.fetchone():
+            # The database has the extension, so the missing-parser path cannot be exercised.
+            pytest.skip("zhparser is installed in this database")
     schema = f"test_add_{uuid.uuid4().hex}"
     config = {"dsn": dsn, "schema_name": schema, "embedding_dimension": 3}
     pool = project_db_on(dsn, schema).pool

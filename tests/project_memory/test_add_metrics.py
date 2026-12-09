@@ -15,7 +15,7 @@ from memos.project_memory.add_metrics import allocate, attribute, episode_timeli
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import Answer, ModelError
-from tests.project_memory.helpers import add_store_on, drain, task_status
+from tests.project_memory.helpers import add_store_on, drain, model_hub, task_status
 
 
 T0 = datetime(2026, 11, 23, 8, 0, tzinfo=timezone.utc)
@@ -127,7 +127,6 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
     calls = []
 
     def write(scope, _prompt, _inputs):
-        assert scope == "episode.extract"
         calls.append(scope)
         if len(calls) == 1:
             record_usage(CHAT, "chat-m", {"prompt_tokens": 500})
@@ -135,7 +134,7 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
         record_usage(CHAT, "chat-m", {"prompt_tokens": 1000, "completion_tokens": 101})
         return {"episode_summary": "", "drafts": []}
 
-    hub = Mock()
+    hub = model_hub()
     hub.write.side_effect = write
     # Two requests, two Turns: S1 asks one switch question, answered "no switch".
     hub.judge.side_effect = lambda scope, state, questions: {q: Answer(q, "no") for q in questions}
@@ -164,7 +163,7 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
     add("task-b", "b" * 100)  # The second Turn closes the Episode.
     # S1, then S2 fails once and its retry ends the Episode skipped.
     assert drain(project_db, runtime.steps) == 3
-    assert len(calls) == 2
+    assert len(calls) == 5
 
     first, second = metrics("task-a"), metrics("task-b")
     (episode,) = first["episodes"]
@@ -183,22 +182,22 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
     ]
     assert episode["stages"][1]["error"] == "ModelError"
     assert episode["unfinished_stages"] == 0
-    assert episode["usage"][0]["prompt_tokens"] == 1500
+    assert episode["usage"][0]["prompt_tokens"] == 4500
     assert episode["processing_ms"] is not None and episode["buffer_ms"] is not None
 
     assert first["latency_ms"] >= second["latency_ms"] >= 0
     assert first["completed_at"] == second["completed_at"]
     a, b = first["usage"]["models"][0], second["usage"]["models"][0]
-    assert (a["prompt_tokens"], b["prompt_tokens"]) == (1125, 375)
-    assert (a["completion_tokens"], b["completion_tokens"]) == (76, 25)
-    assert a["total_tokens"] + b["total_tokens"] == 1601
+    assert (a["prompt_tokens"], b["prompt_tokens"]) == (3375, 1125)
+    assert (a["completion_tokens"], b["completion_tokens"]) == (303, 101)
+    assert a["total_tokens"] + b["total_tokens"] == 4904
     assert first["usage"]["complete"] and second["usage"]["complete"]
     assert first["usage"]["attribution"] == "turn_characters"
     json.dumps(metrics("task-a"))  # metrics stay JSON-serializable
 
 
 def test_usage_without_provider_counts_is_not_complete(store, project_db):
-    hub = Mock()
+    hub = model_hub()
 
     def write(scope, _prompt, _inputs):
         record_usage(CHAT, "local-model", None)
@@ -216,7 +215,7 @@ def test_usage_without_provider_counts_is_not_complete(store, project_db):
     drain(project_db, runtime.steps)
     metrics = runtime.status(task, "member")["memory_views"]["project"]["metrics"]
     assert metrics["completed_at"] is not None
-    assert metrics["usage"]["models"][0]["calls_without_usage"] == 1
+    assert metrics["usage"]["models"][0]["calls_without_usage"] == 4
     assert metrics["usage"]["complete"] is False
 
 

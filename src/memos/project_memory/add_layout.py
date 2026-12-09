@@ -237,7 +237,7 @@ def load_topics(
     with tuple_cursor(cursor) as cur:
         cur.execute(
             f"""SELECT {_ENTRY_COLS} FROM project_entries e
-                WHERE e.topic_id = ANY(%s) AND e.parent_decision_id IS NULL
+                WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
                   AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
                 {entry_filter} ORDER BY e.chat_time, e.id COLLATE "C" """,
             (list(by_id), int(EntryStatus.ACTIVE), int(EntryStatus.ARCHIVED))
@@ -246,7 +246,9 @@ def load_topics(
         entries = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=schema)
     fields = dict(ENTRY_FIELDS)
     for entry in entries:
-        by_id[entry.topic_id][fields[entry.entry_type]].append(entry_item(entry))
+        for topic_id in entry.topic_ids:
+            if topic_id in by_id:  # an entry of several Topics is read with each of them
+                by_id[topic_id][fields[entry.entry_type]].append(entry_item(entry))
     return [by_id[row["id"]] for row in topics]
 
 
@@ -338,7 +340,7 @@ _DECISION_KEYS = {
     "conflicts",
     "version",
     "row_version",
-    "topic_id",
+    "topic_ids",
     "space_id",
     "rev",
 }
@@ -378,7 +380,7 @@ _EXPERIENCE_KEYS = {
     "version",
     "row_version",
     "content",
-    "topic_id",
+    "topic_ids",
     "space_id",
 }
 _SIGNALS = {"test", "build", "review", "user", "agent_note", "none"}
@@ -428,7 +430,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
     )
 
 
-_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "row_version", "topic_id", "space_id"}
+_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "row_version", "topic_ids", "space_id"}
 
 
 def _timeline_model(item: dict, fallback: datetime) -> Timeline:
@@ -475,7 +477,7 @@ def entry_model(
 
 def _comparable(model: Any) -> str:
     data = model.model_dump(
-        mode="json", exclude={"version", "create_time", "update_time", "topic_id", "space_id"}
+        mode="json", exclude={"version", "create_time", "update_time", "topic_ids", "space_id"}
     )
     return json.dumps(data, sort_keys=True, ensure_ascii=False)
 

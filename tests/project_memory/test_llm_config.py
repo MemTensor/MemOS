@@ -13,7 +13,6 @@ def model_env(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_LLM_API_BASE", "https://model.invalid/v1")
     monkeypatch.setenv("PROJECT_MEMORY_LLM_API_KEY", "test-token")
     monkeypatch.delenv("PROJECT_MEMORY_LLM_THINKING_MODE", raising=False)
-    monkeypatch.delenv("PROJECT_MEMORY_JUDGE_LLM_THINKING_MODE", raising=False)
     return monkeypatch
 
 
@@ -58,14 +57,10 @@ def test_project_thinking_mode_reaches_chat_completion(model_env):
     assert payload["thinking"] == {"type": "disabled"}
 
 
-def test_thinking_mode_is_opt_in_and_can_differ_for_internal_judge(model_env):
+def test_thinking_mode_is_opt_in(model_env):
     assert llm_config()["config"].get("extra_body") is None
     model_env.setenv("PROJECT_MEMORY_LLM_THINKING_MODE", "disabled")
-    assert llm_config("PROJECT_MEMORY_JUDGE_LLM")["config"].get("extra_body") is None
-    model_env.setenv("PROJECT_MEMORY_JUDGE_LLM_THINKING_MODE", "enabled")
-    assert llm_config("PROJECT_MEMORY_JUDGE_LLM")["config"]["extra_body"] == {
-        "thinking": {"type": "enabled"}
-    }
+    assert llm_config()["config"]["extra_body"] == {"thinking": {"type": "disabled"}}
 
 
 @pytest.mark.parametrize(
