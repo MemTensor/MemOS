@@ -73,8 +73,8 @@ def job_row(pg_db, episode_id):
     )  # fmt: skip
 
 
-def claim(pg_db, stage, lease=LEASE):
-    return pg_db.claim_job(stage, lease)
+def claim(pg_db, stage, lease=LEASE, *, limit=None):
+    return pg_db.claim_job(stage, lease, user_inflight_limit=limit)
 
 
 def test_claim_takes_the_oldest_and_sets_a_lease(pg_db, space):
@@ -236,6 +236,86 @@ def test_user_inflight_limit_skips_a_saturated_user(pg_db, space):
     assert pg_db.claim_job(AddStage.EXTRACT, LEASE, user_inflight_limit=1).episode_id == other
     # Without the cap the backlog is claimed in accept_time order.
     assert pg_db.claim_job(AddStage.EXTRACT, LEASE).episode_id == bulk_new
+
+
+def test_a_saturated_user_leaves_the_stage_unclaimed(pg_db, space):
+    # Every job belongs to one user: once the cap is reached nothing is left to hand out,
+    # so the caller waits for that user's lease to end instead of taking more of its work.
+    add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '2 minutes'")
+    add_job(pg_db, space, AddStage.EXTRACT, accept="now() - interval '1 minute'")
+    assert claim(pg_db, AddStage.EXTRACT, limit=1) is not None
+    assert claim(pg_db, AddStage.EXTRACT, limit=1) is None
+    assert claim(pg_db, AddStage.EXTRACT, limit=2) is not None  # a higher cap takes the next
+
+
+def test_user_inflight_limit_narrows_a_gated_stage_too(pg_db, space):
+    # Stages 1, 3 and 4 join episodes for the previous-Episode gate; the cap narrows the
+    # candidates after that gate, so a saturated user is skipped instead of blocking the stage.
+    bulk_old = add_job(
+        pg_db, space, AddStage.ORGANIZE_TOPICS, accept="now() - interval '3 minutes'"
+    )
+    bulk_new = add_job(
+        pg_db, space, AddStage.ORGANIZE_TOPICS, accept="now() - interval '2 minutes'"
+    )
+    other = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, accept="now() - interval '1 minute'")
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET user_id = 'bulk' WHERE episode_id IN (%s, %s)",
+            (bulk_old, bulk_new),
+        )
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET user_id = 'solo' WHERE episode_id = %s", (other,)
+        )
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS, limit=1).episode_id == bulk_old
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS, limit=1).episode_id == other
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS, limit=1) is None  # both users are at the cap
+
+
+def test_user_inflight_limit_holds_when_threads_claim_at_once(pg_db, space):
+    # Ten jobs each for two users; twenty threads claim at once. A soft cap cannot stop two
+    # statements that both read the count before either commits, but it must not let the
+    # bulk user's backlog take the whole stage either.
+    bulk = [add_job(pg_db, space, AddStage.EXTRACT, accept=f"now() - interval '{200 + i} seconds'")
+            for i in range(10)]  # fmt: skip
+    solo = [add_job(pg_db, space, AddStage.EXTRACT, accept=f"now() - interval '{100 + i} seconds'")
+            for i in range(10)]  # fmt: skip
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET user_id = 'bulk' WHERE episode_id = ANY(%s)",
+            (bulk,),
+        )
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET user_id = 'solo' WHERE episode_id = ANY(%s)",
+            (solo,),
+        )
+
+    claimed, lock = [], threading.Lock()
+
+    def worker():
+        job = claim(pg_db, AddStage.EXTRACT, limit=2)
+        if job is not None:
+            with lock:
+                claimed.append(job.episode_id)
+
+    threads = [threading.Thread(target=worker) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(claimed) == len(set(claimed))  # no job went to two threads
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT user_id, count(*) FROM project_memory.add_jobs
+               WHERE lease_until > now() GROUP BY user_id ORDER BY user_id"""
+        )
+        assert cur.fetchall() == [("bulk", 2), ("solo", 2)]
+    # Without the cap the same twenty jobs are all claimable, oldest first.
+    with pg_db._tx() as cur:
+        cur.execute("UPDATE project_memory.add_jobs SET lease_token = NULL, lease_until = NULL")
+    remaining = [claim(pg_db, AddStage.EXTRACT).episode_id for _ in range(20)]
+    assert set(remaining) == {*bulk, *solo}  # every job, and none twice
+    assert remaining[0] == bulk[-1]  # oldest accept_time first
+    assert claim(pg_db, AddStage.EXTRACT) is None
 
 
 def make_claimable(pg_db, episode_id):
