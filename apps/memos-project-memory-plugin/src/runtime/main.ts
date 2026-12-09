@@ -46,8 +46,7 @@ process.on('exit', cleanup);
 // Pair with the repair command's check after acquiring repair.lock.
 checkRepairLock();
 const service = new PluginService(directory), server = createLocalServer(service);
-const timer = setInterval(() => { void service.sync().catch(e => service.store.diagnostic(service.error(e))); }, 1000);
-timer.unref();
+service.start();
 server.listen(Number(process.env.MEMOS_PM_PORT ?? 0), '127.0.0.1', () => {
     const address = server.address();
     if (!address || typeof address === 'string')
@@ -59,13 +58,14 @@ server.listen(Number(process.env.MEMOS_PM_PORT ?? 0), '127.0.0.1', () => {
 let closing = false;
 const close = () => {
     if (closing) return;
-    closing = true; clearInterval(timer);
-    server.close(async () => {
-        try { await service.sync(); }
-        catch (error) { service.store.diagnostic(service.error(error)); }
-        finally { service.close(); cleanup(); process.exit(0); }
-    });
+    closing = true;
+    // Abort network work immediately; never close SQLite under a running task.
+    const deadline = setTimeout(() => { cleanup(); process.exit(1); }, 5000);
+    deadline.unref();
+    const drained = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeIdleConnections();
+    void service.stop(drained).finally(() => { clearTimeout(deadline); cleanup(); process.exit(0); });
 };
-server.on('error', () => { clearInterval(timer); service.close(); cleanup(); process.exit(1); });
+server.on('error', close);
 process.on('SIGTERM', close);
 process.on('SIGINT', close);

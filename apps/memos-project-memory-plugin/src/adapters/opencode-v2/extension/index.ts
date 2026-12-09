@@ -1,4 +1,4 @@
-import { observed } from '../../_shared/transcript.ts';
+import { captureEvent } from '../../_shared/transcript.ts';
 import type { Data, Send } from '../../opencode-v1/extension/bridge.ts';
 import { captureBridge, captureRecords } from '../../opencode-v1/extension/capture.ts';
 interface Registration {dispose():Promise<void>}
@@ -12,7 +12,7 @@ export function createPlugin(send?:Send){return {id:'memos-project-memory',async
  const {bridge,parents}=captureBridge('opencode-v2',ctx.location.directory,send);const controller=new AbortController();
  const messages=new Map<string,Map<string,{info:Data;parts:string|Data[];key:string}>>();
  const prompt=await ctx.session.hook('prompt',async input=>{
-  await bridge.turn(input.sessionID,input.messageID,captureRecords(observed({id:input.messageID,role:'user'}),input.prompt,input.messageID));
+  await bridge.turn(input.sessionID,input.messageID,captureRecords(captureEvent({...input,id:input.messageID,role:'user'}),input.prompt,input.messageID));
  });
  const context=await ctx.session.hook('context',async input=>{
   const active=await bridge.active(input.sessionID);
@@ -27,7 +27,7 @@ export function createPlugin(send?:Send){return {id:'memos-project-memory',async
    const info=data.message;const id=info.id??event.id;
    if(id&&(info.role==='user'?id===key:!info.parentID||info.parentID===key)){
     const pending=messages.get(sid)??new Map();
-    pending.set(id,{info:observed({...info,id,...(event.timestamp!==undefined?{timestamp:event.timestamp}:{})}),parts:info.content??info.parts??'',key});messages.set(sid,pending);
+    pending.set(id,{info:captureEvent({...info,id,timestamp:info.timestamp??info.createdAt??event.timestamp}),parts:info.content??info.parts??'',key});messages.set(sid,pending);
    }
   }
   const terminal=['session.execution.succeeded','session.execution.failed','session.execution.interrupted'].includes(event.type);

@@ -2,10 +2,19 @@ import { createServer, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { PluginService } from './service.ts';
+import { CaptureCapacityError } from '../storage/capture-capacity.ts';
 import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, currentRuntimeRevision } from '../runtime/revision.ts';
+import { maxBodyBytes } from '../adapters/_shared/client.ts';
+import { personalMemory, adminCommand } from './personal.ts';
+
+const maxBusinessRequests = 16;
+const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
+
 export function createLocalServer(service: PluginService) {
     const runtimeRevision = currentRuntimeRevision();
+    let active = 0;
+    let ordinary = 0;
     return createServer(async (req, res) => {
         const json = (value: unknown, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
         const host = req.headers.host ?? '';
@@ -14,6 +23,18 @@ export function createLocalServer(service: PluginService) {
         if (req.headers.origin && req.headers.origin !== `http://${host}`)
             return json({ error: 'Cross-origin access denied' }, 403);
         const url = new URL(req.url ?? '/', `http://${host}`), path = url.pathname;
+        const business = !(req.method === 'GET' && (path === '/api/health' || !path.startsWith('/api/')));
+        const hook = req.method === 'POST' ? hookPosts.has(path) : req.method === 'GET' && path === '/api/activation';
+        // Leave the last business slot available to the existing hook protocol.
+        if (business && (active >= maxBusinessRequests || (!hook && ordinary >= maxBusinessRequests - 1))) {
+            req.resume();
+            res.setHeader('Retry-After', '1');
+            return json({ error: '本地服务繁忙，请稍后重试' }, 503);
+        }
+        if (business) {
+            active++;
+            if (!hook) ordinary++;
+        }
         try {
             if (req.method === 'GET' && !path.startsWith('/api/'))
                 return await serveAsset(path, res, json);
@@ -21,14 +42,31 @@ export function createLocalServer(service: PluginService) {
             if (req.method !== 'GET') {
                 if (!req.headers['content-type']?.startsWith('application/json'))
                     return json({ error: 'JSON required' }, 415);
+                const tooLarge = () => {
+                    // Discard the remaining stream so the sender can read the early response.
+                    req.resume();
+                    json({ error: '本地请求体超过 2 MiB' }, 413);
+                };
+                if (Number(req.headers['content-length']) > maxBodyBytes) return tooLarge();
                 const chunks: Buffer[] = [];
-                for await (const chunk of req)
-                    chunks.push(Buffer.from(chunk));
-                body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                let bytes = 0;
+                for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+                    bytes += chunk.length;
+                    if (bytes > maxBodyBytes) return tooLarge();
+                    chunks.push(chunk);
+                }
+                body = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8') || '{}');
             }
             await dispatchApi(service, req.method, url, body, json, runtimeRevision);
         } catch (error) {
+            if (res.destroyed) return;
+            if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
             json(requestError(service, error), 400);
+        } finally {
+            if (business) {
+                active--;
+                if (!hook) ordinary--;
+            }
         }
     });
 }
@@ -77,13 +115,22 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     if (path === '/api/bind-project' && method === 'POST')
         return json(await service.bindDialog(body));
     if (path === '/api/unbind-project' && method === 'POST')
-        return json(service.unbindDialog(body));
+        return json(await service.unbindDialog(body));
     if (path === '/api/project-spaces' && method === 'POST')
-        return json(service.projectSpacesDialog(body));
+        return json(await service.projectSpacesDialog(body));
     if (path === '/api/bind-context' && method === 'POST')
-        return json(service.bindContext(body));
+        return json(await service.bindContext(body));
     if (path === '/api/config' && method === 'GET')
         return json(service.config.public());
+    if (path === '/api/config/reveal-key' && method === 'POST') {
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length)
+            return json({ error: '此操作不接受参数' }, 400);
+        return json({ apiKey: service.config.value.apiKey });
+    }
+    if (path === '/api/personal-memory' && method === 'POST')
+        return json(await personalMemory(service, body));
+    if (path === '/api/admin' && method === 'POST')
+        return json(await adminCommand(service, body));
     if (path === '/api/activation' && method === 'GET')
         return json({ active: await service.activation({ agentType: url.searchParams.get('agentType') ?? '', cwd: url.searchParams.get('cwd') ?? '',
             nativeSessionId: url.searchParams.get('nativeSessionId') ?? undefined, parentNativeSessionId: url.searchParams.get('parentNativeSessionId') ?? undefined }) });
@@ -146,8 +193,8 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         service.markContextDelivered(body);
         return json({ ok: true });
     }
-    if (path === '/api/doubao/search' && method === 'POST')
-        return json(await service.searchDoubao(body));
+    if (path === '/api/add' && method === 'POST')
+        return json(await service.add(body));
     if (path === '/api/search' && method === 'POST')
         return json(await service.search(body));
     if (path === '/api/sync' && method === 'POST') {

@@ -3,3 +3,5 @@ dist/
 *.tgz
 .data/
 .omx/
+/origin skill/
+/docs/

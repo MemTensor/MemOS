@@ -1,9 +1,11 @@
 import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import type { Store } from '../../storage/store.ts';
-import { adapterInstalled } from '../installer.ts';
+import { isNativeInstalled } from '../_shared/native-install.ts';
+import { homedir } from 'node:os';
 import { getProfile } from '../registry.ts';
-import { DoubaoHost, type DoubaoTurn } from './host.ts';
+import { DoubaoHost } from './host.ts';
+import type { CreationContext } from '../../storage/create-contexts.ts';
 import { captureDoubaoTurn, doubaoChatCachePath, doubaoSessionsPath } from './capture.ts';
 
 export class DoubaoRuntime {
@@ -29,7 +31,7 @@ export class DoubaoRuntime {
   configure() { return this.ready = this.reconfigure(); }
 
   private async installed() {
-    try { return await adapterInstalled(getProfile('doubao-work'), {home:this.home}); }
+    try { return await isNativeInstalled(getProfile('doubao-work'), {home:this.home??homedir()}); }
     catch (error) {
       if (!this.closed) this.store.diagnostic(String(error));
       return false;
@@ -75,29 +77,52 @@ export class DoubaoRuntime {
     }
   }
 
-  private scope(turn: DoubaoTurn) {
-    const scope = this.store.memory.resolve('doubao-work', turn.root);
-    if (scope?.root === turn.root && this.store.memory.allows(scope.id, new Date(turn.startedAt).toISOString())) return scope;
+  private async current(sessionId: string, answerId: string) {
+    while (!this.closed) {
+      await this.ready;
+      const revision = this.revision;
+      const installed = await this.installed();
+      if (revision !== this.revision) continue;
+      if (!installed || this.closed) return;
+      // An unbound project can prove its identity on demand without starting capture watchers.
+      const host = this.host ??= new DoubaoHost(this.home);
+      try { await host.refresh(); }
+      catch (error) {
+        if (!this.closed) this.store.diagnostic(String(error));
+        return;
+      }
+      // Creating the first binding starts capture. Re-read the same native IDs if the watcher changes mid-read.
+      if (revision === this.revision && host === this.host) return host.active(sessionId, answerId);
+    }
   }
 
-  async current(sessionId: string, answerId: string) {
-    await this.ready;
-    const host = this.host;
-    if (!host || !await this.installed() || host !== this.host) return;
-    try { await host.refresh(); }
-    catch (error) {
-      if (!this.closed) this.store.diagnostic(String(error));
-      return;
-    }
-    if (host !== this.host) return;
-    const turn = host.active(sessionId, answerId);
-    if (!turn || !this.scope(turn)) return;
-    return turn;
+  async bindContext(sessionId: string, answerId: unknown) {
+    if (!/^\d+$/.test(sessionId) || typeof answerId !== 'string' || !/^\d+$/.test(answerId)) return '';
+    const turn = await this.current(sessionId, answerId);
+    if (!turn) return '';
+    const startedAt = new Date(turn.startedAt).toISOString();
+    const { createContext } = this.store.creation.observe({ agentType: 'doubao-work', nativeSessionId: sessionId,
+      cwd: turn.root, event: 'turn-start', nativeTurnId: turn.questionId, createdAt: startedAt }, answerId);
+    const record = this.store.creation.get(createContext);
+    return record?.cwd === turn.root && record.nativeTurnId === turn.questionId && record.nativeAnswerId === answerId
+      && record.startedAt === startedAt ? createContext : '';
+  }
+
+  async verifies(context: CreationContext) {
+    if (!context.nativeAnswerId) return false;
+    const turn = await this.current(context.nativeSessionId, context.nativeAnswerId);
+    if (turn?.root !== context.cwd || turn.questionId !== context.nativeTurnId || turn.startedAt !== Date.parse(context.startedAt)) return false;
+    return !this.store.row(`SELECT 1 FROM sessions s JOIN tasks t ON s.taskId=t.id
+      LEFT JOIN projects p ON p.id=t.projectId LEFT JOIN project_agents a ON a.id=s.objectId
+      LEFT JOIN turns u ON u.sessionId=s.id AND u.nativeKey=? WHERE s.agentType=? AND s.nativeSessionId=?
+      AND (s.cwd<>? OR p.root<>? OR (a.id IS NOT NULL AND (a.projectId IS NOT t.projectId OR a.agentType<>s.agentType))
+        OR u.completedAt IS NOT NULL)`, turn.questionId, context.agentType, context.nativeSessionId, turn.root, turn.root);
   }
 
   private async drain() {
     while (this.dirty && this.host) {
       this.dirty = false;
+      if (this.store.captureCapacity().status === 'stopped') return;
       const host = this.host, revision = this.revision;
       const retryPending = this.sourcesChanged;
       this.sourcesChanged = false;

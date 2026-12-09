@@ -17,7 +17,7 @@ function pair(id: string, command: string, output: string, sessionId = 'session'
 }
 
 test('upload preserves Skill pairs, sibling tools and independent search without changing source rows', () => {
-  const search = pair('search', 'memos-pm search --query "SKILL.md"', 'SEARCH_RESULT');
+  const search = pair('search', 'memos search --query "SKILL.md"', 'SEARCH_RESULT');
   const rows = [
     row('calls', { role: 'assistant', content: 'Checking the task.', tool_calls: [call('skill', `cat ${skillPath}`), call('business', 'pwd')] }),
     row('skill-result', { role: 'tool', tool_call_id: 'skill', content: 'FULL_SKILL_BODY' }),
@@ -38,7 +38,7 @@ test('upload preserves Skill pairs, sibling tools and independent search without
 });
 
 test('the whole mixed shell pair uploads its original Skill and search output', () => {
-  const rows = [...pair('mixed', `cat '${skillPath}'; memos-pm search --query backup`, 'FULL_SKILL_BODY\nMIXED_SEARCH_RESULT'),
+  const rows = [...pair('mixed', `cat '${skillPath}'; memos search --query backup`, 'FULL_SKILL_BODY\nMIXED_SEARCH_RESULT'),
     ...pair('business', 'cat README.md', 'PROJECT_README')];
   const original = structuredClone(rows);
   const projected = filterUploadTraces(rows, 'codex-cli');
@@ -93,7 +93,7 @@ test('native execution evidence deduplicates wrappers while preserving both Skil
 });
 
 test('a proven duplicate wrapper never removes the independent search execution it contains', () => {
-  const read = `cat ${skillPath}`, search = 'memos-pm search --query backup';
+  const read = `cat ${skillPath}`, search = 'memos search --query backup';
   const rows = [row('wrapper-call', { role: 'assistant', content: '', tool_calls: [{ id: 'wrapper', type: 'function', function: {
     name: 'exec', arguments: `await Promise.all([tools.exec_command(${JSON.stringify({ cmd: read })}),tools.exec_command(${JSON.stringify({ cmd: search })})]);`,
   } }] }), ...pair('read', read, 'FULL_SKILL_BODY'), ...pair('search', search, 'SEARCH_RESULT')];
@@ -113,7 +113,7 @@ test('unknown wrapper output or an unpaired aliased search prevents removing the
   for (const aliasSearch of [false, true]) {
     const read = `cat ${skillPath}`;
     const code = `const result = await tools.exec_command(${JSON.stringify({ cmd: read })}); text(result);` +
-      (aliasSearch ? 'const search = tools.exec_command; text(await search({"cmd":"memos-pm search --query backup"}));' : 'text("extra business output");');
+      (aliasSearch ? 'const search = tools.exec_command; text(await search({"cmd":"memos search --query backup"}));' : 'text("extra business output");');
     const rows = [row('wrapper-call', { role: 'assistant', content: '', tool_calls: [{ id: 'wrapper', type: 'function', function: { name: 'exec', arguments: code } }] }),
       ...pair('read', read, 'FULL_SKILL_BODY')];
     for (const item of rows.slice(1)) item.raw = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution' } } });

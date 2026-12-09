@@ -13,6 +13,7 @@ function setup(t: { after: (fn: () => void) => void }) {
     return service;
 }
 test('open episodes continue following the same task through completed, running and final completion without resending', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const service = setup(t), calls: string[] = [];
     let progress: Record<string, unknown> = { status: 'completed', memory_views: { project: { open_episode_messages: 2, memory_ids: [] } } };
     service.cloud.call = async (endpoint, body) => {
@@ -31,9 +32,16 @@ test('open episodes continue following the same task through completed, running 
     assert.equal(delivery.processingStatus, 'accumulating');
     assert.equal(delivery.openEpisodeMessages, 2);
     assert.equal(service.deliveries.historyPending(project.scopeId, [{ nativeSessionId: 'session', sourceId: 'user' }]), 0);
-    progress = { status: 'running' }; await service.sync();
+    progress = { status: 'running' };
+    const polls = calls.filter(endpoint => endpoint === 'get/status').length;
+    await service.sync();
+    assert.equal(calls.filter(endpoint => endpoint === 'get/status').length, polls);
+    t.mock.timers.tick(Number(delivery.nextRunAt) - Date.now());
+    await service.sync();
     assert.equal(service.store.row('SELECT processingStatus FROM batch_deliveries')!.processingStatus, 'running');
     progress = { status: 'completed', memory_views: { project: { open_episode_messages: 0, memory_ids: ['topic'] } } };
+    delivery = service.store.row('SELECT * FROM batch_deliveries')!;
+    t.mock.timers.tick(Number(delivery.nextRunAt) - Date.now());
     await service.sync();
     delivery = service.store.row('SELECT * FROM batch_deliveries')!;
     assert.equal(delivery.status, 'completed');

@@ -1,15 +1,17 @@
-import { access, mkdir, readFile, writeFile, rm, realpath, open } from 'node:fs/promises';
+import { access, mkdir, readFile, readdir, writeFile, rm, realpath, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { profiles, getProfile } from './registry.ts';
+import { skillBundle } from './_shared/skill-bundle.ts';
 import { hookEvents } from './_shared/hooks.ts';
 import { object } from './_shared/transcript.ts';
 import { qwenworkSkills } from './qwenwork-cn/paths.ts';
 import type { AdapterProfile } from './types.ts';
-import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, type InstallPlan } from './_shared/install-files.ts';
+import { removeDshConfig, type DshConfig } from './deepseek-harness/config.ts';
+import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, unsharedFiles, type InstallPlan } from './_shared/install-files.ts';
 const run=promisify(execFile);
 const marker='memos-project-memory';
 interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string }
@@ -75,21 +77,7 @@ async function prepareSkills(profile:AdapterProfile,options:Options,previous:Rec
  if(profile.id==='qwenwork-cn'&&options.skillDirectory!==undefined
   &&await installPath(root)!==await installPath(await qwenworkSkills(options.home??homedir(),options.skillDirectory)))
   throw new Error('更新接入必须沿用原 Skill 目录；切换账号目录请先卸载原接入，再重新安装。');
- const writes:Array<{path:string;text:string}>=[];
- for(const [sourceName,installedName] of [['project-memory',marker],['create-project-space','memos-create-project-space'],['bind-project-space','memos-bind-project-space'],['list-project-spaces','memos-list-project-spaces'],['unbind-project-space','memos-unbind-project-space']]){
-  const source=fileURLToPath(new URL(`../../skills/${sourceName}/`,import.meta.url));
-  const directory=join(root,installedName!);
-  for(const relative of ['SKILL.md','references/cli-contract.md']){
-   let text=await readFile(join(source,relative),'utf8');
-   if(relative==='SKILL.md'&&['project-memory','create-project-space'].includes(sourceName!)&&['cursor-cli','grok-build'].includes(profile.id)){
-    text+=sourceName==='project-memory'
-     ? "\n## Host-provided search identity\n\nUse the command below on this host. Before the Shell tool executes, the adapter supplies the current session and user-turn variables through the host's native preToolUse input rewriting. These values come from the local service, not from historical identifiers, directories, or shared files. Do not replace them with literal IDs from an earlier turn.\n\n```sh\nmemos-pm search --session-id \"$MEMOS_PM_SESSION_ID\" --conversation-id \"$MEMOS_PM_CONVERSATION_ID\" --query \"a specific question\"\n```\n"
-     : "\n## Host-provided creation identity\n\nUse the command below on this host. The adapter supplies the current-turn variable before Shell execution, including for an unbound project. Do not set this variable yourself or replace it with a historical identifier.\n\n```sh\nmemos-pm create --context \"$MEMOS_PM_CREATE_CONTEXT\" --name \"<user-confirmed name>\" --domain \"<user-confirmed domain>\"\n```\n";
-   }
-   writes.push({path:join(directory,relative),text});
-  }
- }
- return writes;
+ return skillBundle(root);
 }
 
 async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
@@ -200,9 +188,16 @@ export async function uninstallAdapter(id:string,options:Options={}):Promise<Ins
  return withInstallLock(options.home??homedir(),()=>removeAdapter(id,options));
 }
 async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
- const profile=getProfile(id);const home=options.home??homedir();const cwd=options.cwd??process.cwd();
- if(profile.kind!=='hook'){const {uninstallNative}=await import('./_shared/native-install.ts');return uninstallNative(profile,{home,cwd,dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});}
+ const profile=getProfile(id);const home=options.home??homedir();
  const path=manifestPath(profile,home);const manifest=await json(path);const files:string[]=[];
+ if(!Object.keys(manifest).length)return {installed:false,files,instructions:[]};
+ const names=await readdir(dirname(path));
+ const others=await Promise.all(names.filter(name=>name.endsWith('.json')&&name!==`${id}.json`).map(name=>json(join(dirname(path),name))));
+ const removable=await unsharedFiles(manifest,others);
+ if(manifest.dshConfig){
+  const config=manifest.dshConfig as DshConfig;
+  await removeDshConfig(config);files.push(config.path);
+ }
  if(typeof manifest.configPath==='string'&&await exists(manifest.configPath)){
   const configPath=manifest.configPath;
   if(id==='kimi-code')await writeFile(configPath,stripKimi(await readFile(configPath,'utf8')));
@@ -217,21 +212,15 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
   }
   files.push(configPath);
  }
- const skills=Array.isArray(manifest.skillFiles)?manifest.skillFiles.map(object)
-  : typeof manifest.skillFile==='string'?[{path:manifest.skillFile,hash:manifest.skillHash}]:[];
- // Codex and dcode share official Skill roots; leave files while another profile owns them.
- const others=await Promise.all(profiles.filter(p=>p.id!==id).map(p=>json(manifestPath(p,home))));
- for(const skill of skills){
-  if(typeof skill.path!=='string'||!await exists(skill.path)||digest(await readFile(skill.path,'utf8'))!==skill.hash)continue;
-  const shared=others.some(other=>other.skillFile===skill.path
-   || [other.skillFiles,other.files].some(list=>Array.isArray(list)&&list.some(file=>object(file).path===skill.path)));
-  if(!shared){await rm(skill.path);files.push(skill.path);}
+ for(const file of removable){
+  const current=await readText(file.path);
+  if(current!==null&&digest(current)===file.hash){await rm(file.path);files.push(file.path);}
  }
- await rm(path,{force:true});return {installed:false,files,instructions:[]};
+ await rm(path,{force:true});
+ return {installed:false,files,instructions:id==='deepseek-harness'?['请重新启动 DSH，使卸载生效。']:[]};
 }
 
 export async function adapterInstalled(profile:AdapterProfile,options:Options={}):Promise<boolean>{
- if(profile.id==='deepseek-harness'||profile.id==='doubao-work')return (await import('./_shared/native-install.ts')).isNativeInstalled(profile,{home:options.home??homedir(),cwd:options.cwd??process.cwd(),dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});
  const manifest=await json(manifestPath(profile,options.home??homedir()));
  return Object.keys(manifest).length>0&&manifest.installed!==false;
 }

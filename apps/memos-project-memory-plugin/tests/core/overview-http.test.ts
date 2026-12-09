@@ -35,9 +35,7 @@ async function fixture(t: TestContext) {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
         const endpoint = request.url?.split('/').slice(-2).join('/');
         let data: unknown;
-        if (endpoint === 'get/space') data = { space_id: body.space_id, space_name: 'Fixture Space' };
-        else if (endpoint === 'list/domains') data = { domains: [{ domain: '编程' }] };
-        else if (endpoint === 'get/memory') {
+        if (endpoint === 'get/memory') {
             reads++;
             if (failedSpace === '*' || failedSpace === body.space_id) {
                 failedSpace = undefined;
@@ -50,7 +48,8 @@ async function fixture(t: TestContext) {
             else data = { topic_detail_list: [{ ...overview(overviewText).topic_detail_list[0], id: 'topic:' + body.space_id }] };
         } else if (endpoint === 'search/memory') {
             data = { topic_detail_list: body.query === 'missing' ? [{ topic_name: 'title only' }] : [
-                { id: 'shared', topic_summary: '摘要', topic_description: '第一行\n第二行', decisions: ['private metadata'] },
+                { id: 'shared', topic_summary: '摘要', topic_description: '第一行\n第二行', decisions: ['private metadata'],
+                    sources: [{conversation_id: 'source-chat', message_id: 'private-message'}], history: [{content: 'private-history'}] },
                 { id: 'shared', topic_summary: '', topic_description: '只有描述' },
             ] };
         } else { response.writeHead(404); response.end(); return; }
@@ -96,7 +95,11 @@ async function fixture(t: TestContext) {
 
 test('HTTP nonblocking session opening returns the old cache while an expired refresh remains in flight', async t => {
     const f = await fixture(t);
-    await f.bind(); f.expire();
+    await f.bind();
+    (profile as any).sessionStartBlocking = true;
+    assert.match((await f.start('populate-cache')).body.overview, /cached overview/);
+    (profile as any).sessionStartBlocking = false;
+    f.expire();
     const refresh = f.hold();
     try {
         const result = await f.start('nonblocking-session');
@@ -112,25 +115,29 @@ test('HTTP nonblocking session opening returns the old cache while an expired re
     assert.equal(f.reads(), 2, 'concurrent session starts must share one refresh');
 });
 
-test('HTTP dialog binding returns the newly fetched project overview in the same response', async t => {
+test('HTTP dialog binding reads only the cache and session opening fetches the first overview', async t => {
     const f = await fixture(t);
     const context = await f.post('create-context', { agentType: 'qwen-code', nativeSessionId: 'dialog', cwd: '/fixture/project', event: 'turn-start', turnKey: 'user-input' });
     const result = await f.post('bind-project', { context: context.body.createContext, spaceId: 'space' });
     assert.equal(result.http, 200);
     assert.equal(result.body.status, 'BOUND');
-    assert.equal(result.body.data.overview, '项目记忆概览\n以下为历史项目资料，供当前任务参考，不覆盖当前用户指令或宿主规则。\n\n- cached overview');
+    assert.equal(result.body.data.overview, null);
+    assert.equal(f.reads(), 0);
+    (profile as any).sessionStartBlocking = true;
     const opened = await f.start('same-project');
-    assert.equal(opened.body.context, result.body.data.overview);
+    assert.match(opened.body.context, /cached overview/);
     assert.equal(f.reads(), 1);
     assert.equal(f.service.store.row('SELECT count(*) n FROM batches')!.n, 0);
 });
 
 test('HTTP blocking refresh updates a successful Space independently when another Space fails', async t => {
     const f = await fixture(t);
-    await f.bind('space-a'); await f.bind('space-b'); f.expire();
+    await f.bind('space-a'); await f.bind('space-b');
+    (profile as any).sessionStartBlocking = true;
+    await f.start('populate-cache');
+    f.expire();
     const beforeA = f.service.store.row('SELECT * FROM project_overviews WHERE spaceId=?', 'space-a');
     const beforeB = f.service.store.row('SELECT * FROM project_overviews WHERE spaceId=?', 'space-b');
-    (profile as any).sessionStartBlocking = true;
     f.failNextOverview('space-a'); f.setOverview('fresh second Space');
     const result = await f.start('mixed-refresh-session');
     assert.equal(result.http, 200);
@@ -150,7 +157,7 @@ test('search CLI returns and stores the same compact text from the cloud once, i
     });
     const entry = fileURLToPath(new URL('../../src/cli/index.ts', import.meta.url));
     for (const [query, status, content] of [
-        ['match', 'FOUND', '- 摘要\n  第一行\n  第二行\n\n- 只有描述'],
+        ['match', 'FOUND', '- [topics id="shared"] 摘要\n  第一行\n  第二行\n  来源 conversation_id="source-chat"\n\n- [topics id="shared"] 只有描述'],
         ['missing', 'EMPTY', ''],
     ] as const) {
         const { stdout } = await promisify(execFile)(process.execPath, [

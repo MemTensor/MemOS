@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isMemoryActive, serviceRequest } from '../../_shared/client.ts';
-import { createIdentity, createOccurredAt, requestCreateContext, type CreateCallContext, type CreateContextRequest } from '../../_shared/create-context.ts';
+import { createIdentity, requestCreateContext, type CreateCallContext, type CreateContextRequest } from '../../_shared/create-context.ts';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../../types.ts';
 export type Send = ((event: AgentEvent) => Promise<EventResult>) & { delivered?: (sessionId:string, identity?: Pick<AgentEvent, 'agentType' | 'nativeSessionId'>)=>Promise<void>; activation?: typeof isMemoryActive; createContext?: CreateContextRequest };
 export const sendEvent: Send = Object.assign((event:AgentEvent) => serviceRequest<EventResult>('/api/events', event), {activation:isMemoryActive,createContext:requestCreateContext,delivered:async(sessionId:string,identity?:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>{await serviceRequest('/api/context-delivery',sessionId?{sessionId}:identity);}});
@@ -27,10 +27,10 @@ export class Bridge {
  }
  private clear(session: string) { this.contexts.delete(session);if(!this.send.createContext)this.turns.delete(session); }
  async start(session: string) { return this.dispatch(session,'session-start'); }
- async prepareCreation(session:string,event:AgentEvent['event'],turnKey?:string,occurredAt=new Date().toISOString()) {
+ async prepareCreation(session:string,event:AgentEvent['event'],turnKey?:string) {
   if(!this.send.createContext)return;
   this.creationContexts.delete(session);
-  const creation=await this.send.createContext(createIdentity({agentType:this.agent,nativeSessionId:session,cwd:this.cwd,event,turnKey,occurredAt}));
+  const creation=await this.send.createContext(createIdentity({agentType:this.agent,nativeSessionId:session,cwd:this.cwd,event,turnKey,createdAt:new Date().toISOString()}));
   if(creation.createContext)this.creationContexts.set(session,creation);
  }
  async turn(session: string, key: string, records: TraceInput[] = []) {
@@ -48,7 +48,7 @@ export class Bridge {
   const previous=this.pending.get(session);
   const dispatch=async():Promise<EventResult>=>{
    if(this.send.createContext&&event!=='trace-available') {
-    await this.prepareCreation(session,event,turnKey,createOccurredAt(records?.find(record=>record.message?.role==='user')?.raw));
+    await this.prepareCreation(session,event,turnKey);
    }
    if (!await this.active(session)) {const identifiers=this.creationContext(session);return {sessionId:'',conversationId:null,context:identifiers,overview:'',identifiers};}
    const result=await this.send(input);

@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { PluginService } from '../../src/server/service.ts';
 import { Store } from '../../src/storage/store.ts';
+import { parseCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
 import { normalizeHook } from '../../src/adapters/_shared/hooks.ts';
 
 const row = (type: string, payload: object, ordinal: number, day = 1) => ({ type, payload, ordinal, timestamp: `2026-01-${String(day).padStart(2,'0')}T00:00:${String(ordinal).padStart(2,'0')}.000Z` });
@@ -46,7 +47,8 @@ test('late child source completes its parent round and cannot create another vis
     assert.equal(detail.total,1);
     assert.equal(detail.groups![0]!.traces.length,6);
     assert.equal(service.store.batches().length,1);
-    assert.equal(service.store.batches()[0]!.messages.length,6);
+    assert.deepEqual(service.store.batches()[0]!.messages.map(message => message.chat_time),
+        [2, 3, 4, 5, 6, 8].map(ordinal => row('', {}, ordinal).timestamp));
     const archive = join(sources, 'archived_sessions');
     await mkdir(archive);
     await rename(parent, join(archive, 'rollout-parent.jsonl'));
@@ -61,6 +63,97 @@ const turnRows = (project: string) => [
     meta('session', project), start('turn'), message('user', 'user', 'question', 2),
     message('answer', 'assistant', 'answer', 3), end('turn', 4),
 ];
+
+test('capture stores host message and tool times separately from the time of collection', async t => {
+    const { service, sources, project } = await fixture(t);
+    const user = message('u', 'user', 'run a command', 2);
+    const userTime = '2026-01-01T00:00:01.800Z';
+    Object.assign(user.payload, { internal_chat_message_metadata_passthrough: { create_time: userTime } });
+    const started = Date.parse('2026-01-01T00:00:03.100Z'), completed = started + 900;
+    const tool = row('event_msg', { type: 'item_completed', started_at_ms: started, completed_at_ms: completed,
+        item: { type: 'CommandExecution', id: 'cmd', command: 'pwd', aggregated_output: '/project' } }, 5);
+    const path = join(sources, 'rollout-clocks.jsonl');
+    await writeFile(path, jsonl([meta('session', project), user, start('turn'), tool, end('turn', 6)]));
+    const before = Date.now();
+    await service.codex.flush(true);
+    const rows = service.store.rows('SELECT createdAt,message FROM traces ORDER BY id');
+    assert.deepEqual(rows.map(row => JSON.parse(String(row.message)).chat_time),
+        [userTime, new Date(started).toISOString(), new Date(completed).toISOString()]);
+    assert.ok(rows.every(row => Date.parse(String(row.createdAt)) >= before && Date.parse(String(row.createdAt)) <= Date.now()));
+    const checkpoint = JSON.parse(String(service.store.row('SELECT state FROM codex_sources WHERE path=?', path)!.state));
+    for (const record of checkpoint.parser.snapshot.turns[0].records) {
+        assert.equal(/"(timestamp|create_time|chat_time|started_at_ms|completed_at_ms)":/.test(JSON.stringify(record.raw)), false);
+    }
+    assert.deepEqual(service.store.batches()[0]!.messages.map(message => message.chat_time),
+        [userTime, new Date(started).toISOString(), new Date(completed).toISOString()]);
+});
+
+test('expiry removes only bound live events and their reader copies across replay and history imports', async t => {
+    const { service, sources, project } = await fixture(t);
+    const path = join(sources, 'rollout-retention.jsonl');
+    const transcript = jsonl(turnRows(project));
+    await writeFile(path, transcript);
+    await service.codex.flush(true);
+    const store = service.store;
+    const session = store.state().sessions[0]!;
+    const detail = () => store.sessionDetail(String(session.id), 1, 10, 'turn');
+    const originalReader = String(store.row('SELECT state FROM codex_sources WHERE path=?', path)?.state);
+    assert.equal(store.row('SELECT count(*) AS n FROM traces WHERE isLive=1')?.n, 2);
+    // A history import overlapping live capture does not change first-ingestion provenance.
+    store.codex.apply([JSON.parse(originalReader).parser.snapshot], { historical: true, requireBinding: true });
+    store.db.exec(`UPDATE traces SET createdAt='2020-01-01T00:00:00.000Z' WHERE json_extract(message,'$.role')='user'`);
+    assert.equal(store.expireLiveTraces(service.deliveries), 1);
+    assert.equal(detail().groups![0]!.traces.length, 1);
+    assert.doesNotMatch(String(store.row('SELECT state FROM codex_sources WHERE path=?', path)?.state), /question/);
+    assert.doesNotMatch(String(store.codex.checkpoint(JSON.parse(originalReader))), /question/);
+    await writeFile(join(sources, 'rollout-retention-mirror.jsonl'), transcript);
+    await service.codex.flush(true);
+    const imported = JSON.parse(originalReader).parser.snapshot;
+    imported.sourcePath = 'history-mirror';
+    store.codex.apply([imported], { historical: true, requireBinding: true });
+    assert.equal(detail().groups![0]!.captureStatus, 'complete');
+    assert.equal(detail().groups![0]!.traces.length, 1);
+    assert.ok(store.rows('SELECT state FROM codex_sources').every(reader => !String(reader.state).includes('question')));
+    assert.equal(store.row('SELECT count(*) AS n FROM traces')?.n, 1);
+    store.db.exec("UPDATE traces SET createdAt='2020-01-01T00:00:00.000Z'");
+    assert.equal(store.expireLiveTraces(service.deliveries), 1);
+    assert.equal(detail().total, 0);
+    assert.equal(store.row('SELECT count(*) AS n FROM codex_event_meta')?.n, 0);
+});
+
+test('Codex preserves history and unclassified events when a bound reader later sees the same source', async t => {
+    const { service, project, sources } = await fixture(t);
+    const { store } = service;
+    for (const [id, historical] of [['history', true], ['unknown', undefined]] as const) {
+        const path = join(sources, `rollout-${id}.jsonl`);
+        const transcript = jsonl([meta(id, project), ...turnRows(project).slice(1)]);
+        store.codex.apply([parseCodexRollout(transcript, 'import-' + id)], { historical, requireBinding: true });
+        await writeFile(path, transcript);
+    }
+    await service.codex.flush(true);
+    store.db.exec("UPDATE traces SET createdAt='2020-01-01T00:00:00.000Z'");
+    assert.equal(store.expireLiveTraces(service.deliveries), 0);
+    assert.equal(store.row('SELECT count(*) AS n FROM traces WHERE isLive=0')?.n, 4);
+});
+
+test('an outdated reader checkpoint is rebuilt from the host file and discarded if the source is absent', async t => {
+    const { service, sources, project } = await fixture(t);
+    const path = join(sources, 'rollout-checkpoint.jsonl');
+    await writeFile(path, jsonl(turnRows(project)));
+    await service.codex.flush(true);
+    const checkpoint = () => service.store.row('SELECT state FROM codex_sources WHERE path=?', path)!.state;
+    const invalidate = () => service.store.db.prepare(`UPDATE codex_sources SET state=json_set(state,'$.version',4,
+        '$.parser.snapshot.turns[0].records[0].message.chat_time','invalid') WHERE path=?`).run(path);
+    invalidate();
+    await service.codex.flush(true);
+    const current = JSON.parse(String(checkpoint()));
+    assert.equal(current.version, 5);
+    assert.equal(current.parser.snapshot.turns[0].records[0].message.chat_time, row('', {}, 2).timestamp);
+    invalidate();
+    await rm(path);
+    await service.codex.flush(true);
+    assert.equal(checkpoint(), null);
+});
 
 test('a readable replacement with missing history cannot retire its original source', async t => {
     const { service, sources, project } = await fixture(t);
@@ -128,6 +221,7 @@ test('closing after the last rollout is read preserves its traces even if the fi
     await rm(path);
     const reopened = new PluginService(join(dir, 'data'), { codexRoots: [sources] });
     try {
+        assert.ok(reopened.store.row('SELECT state FROM codex_sources WHERE path=?', path)?.state, 'opening SQLite must preserve a current checkpoint');
         await reopened.codex.flush(true);
         const messages = reopened.store.rows('SELECT message FROM traces ORDER BY id')
             .map(trace => JSON.parse(String(trace.message)).content);

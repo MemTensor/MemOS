@@ -49,3 +49,95 @@ DROP TABLE batch_deliveries; ALTER TABLE delivery_old RENAME TO batch_deliveries
     assert.ok(readdirSync(dir).some(name => name.includes('before-cloud-connections')));
     assert.ok(readdirSync(dir).some(name => name.includes('before-delivery-connections')));
 });
+
+
+test('credential switches isolate stored bindings, caches and delivery queues across a restart', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'pm-account-isolation-'));
+    const path = join(dir, 'memory.sqlite');
+    let config = new Configuration(dir);
+    config.update({ baseUrl: 'http://localhost/cloud', apiKey: 'fixture-account-a' });
+    let store = new Store(path, config);
+    let deliveries = new Deliveries(store);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const project = store.bindProject('demo', '/demo', 'A', config.value.baseUrl, 'copilot-cli');
+    const session = store.registerSession({ agentType: 'copilot-cli', nativeSessionId: 'fixture-session', cwd: '/demo' });
+    const identity = store.connectionId();
+    store.setSpaceDomains(config.value.baseUrl, 'A', ['coding']);
+    const boundAt = String(store.row('SELECT boundAt FROM bindings WHERE objectId=?', project.scopeId)!.boundAt);
+    assert.equal(store.saveProjectOverview(project.scopeId, identity, 'A', boundAt, 'account A overview'), true);
+    for (const [id, status] of [['pending-batch', 'pending'], ['accepted-batch', 'accepted']] as const) {
+        store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,status,createdAt) VALUES(?,?,?,?,?,?)')
+            .run(id, session.id, project.scopeId, '[{"role":"user","content":"original"}]', status, new Date().toISOString());
+        store.db.prepare('INSERT INTO batch_deliveries(batchId,baseUrl,connectionId,spaceId,kind,status,taskId,enqueuedAt,nextRunAt) VALUES(?,?,?,?,?,?,?,?,?)')
+            .run(id, config.value.baseUrl, identity, 'A', 'live', status, status === 'accepted' ? 'task-a' : null, Date.now(), 0);
+    }
+    store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,status,createdAt) VALUES(?,?,?,?,?,?)')
+        .run('unqueued-batch', session.id, project.scopeId, '[{"role":"user","content":"unqueued original"}]', 'pending', new Date().toISOString());
+    store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,status,createdAt,spaceIds) VALUES(?,?,?,?,?,?,?)')
+        .run('deferred-batch', session.id, project.scopeId, '[]', 'deferred', new Date().toISOString(), '[]');
+    const before = store.rows('SELECT * FROM batch_deliveries ORDER BY batchId');
+    const unqueued = store.row('SELECT * FROM batches WHERE id=?', 'unqueued-batch');
+    const deferred = store.row('SELECT * FROM batches WHERE id=?', 'deferred-batch');
+    assert.equal(deliveries.pending().length, 1);
+    assert.equal(deliveries.accepted().length, 1);
+    const claimed = deliveries.pending()[0]!;
+    config.update({ apiKey: 'fixture-account-b' });
+    deliveries.queueLive();
+    assert.equal(deliveries.ready(claimed), undefined);
+    assert.deepEqual(store.row('SELECT * FROM batches WHERE id=?', 'unqueued-batch'), unqueued);
+    assert.deepEqual(store.row('SELECT * FROM batches WHERE id=?', 'deferred-batch'), deferred);
+    assert.equal(store.memory.forSession(session), undefined);
+    assert.equal(store.projectOverviewContent(project.scopeId), null);
+    assert.equal(store.spaceDomains(config.value.baseUrl, 'A'), undefined);
+    assert.deepEqual(deliveries.pending(), []);
+    assert.deepEqual(deliveries.accepted(), []);
+    assert.deepEqual(store.rows('SELECT * FROM batch_deliveries ORDER BY batchId'), before);
+    store.close();
+    config = new Configuration(dir);
+    store = new Store(path, config);
+    deliveries = new Deliveries(store);
+    assert.equal(store.binding(project.scopeId)!.connectionId, identity);
+    assert.equal(store.memory.forSession(session), undefined);
+    assert.deepEqual(deliveries.pending(), []);
+    assert.deepEqual(deliveries.accepted(), []);
+    assert.deepEqual(store.rows('SELECT * FROM batch_deliveries ORDER BY batchId'), before);
+});
+
+test('three-part connection identities are backed up and retained without adopting current credentials', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'pm-credential-legacy-'));
+    const config = new Configuration(dir), path = join(dir, 'memory.sqlite');
+    config.update({ apiKey: 'fixture-current-account' });
+    let store = new Store(path, config);
+    const project = store.bindProject('demo', '/demo', 'A', config.value.baseUrl, 'copilot-cli');
+    const legacy = JSON.stringify(['engineering', config.value.baseUrl, '']);
+    store.db.prepare('UPDATE bindings SET connectionId=? WHERE objectId=?').run(legacy, project.scopeId);
+    store.close();
+    store = new Store(path, config);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    assert.equal(store.binding(project.scopeId)!.connectionId, legacy);
+    assert.equal(store.memory.resolve('copilot-cli', '/demo'), undefined);
+    assert.ok(readdirSync(dir).some(name => name.includes('before-credential-connections')));
+    const files = readdirSync(dir).filter(name => name.includes('before-credential-connections'));
+    store.close();
+    store = new Store(path, config);
+    assert.deepEqual(readdirSync(dir).filter(name => name.includes('before-credential-connections')), files);
+});
+
+
+test('snapshots with unknown legacy connection identity remain unavailable after restart', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'pm-unknown-connection-'));
+    const config = new Configuration(dir), path = join(dir, 'memory.sqlite');
+    let store = new Store(path, config);
+    const project = store.bindProject('demo', '/demo', 'A', config.value.baseUrl, 'copilot-cli');
+    const session = store.registerSession({ agentType: 'copilot-cli', nativeSessionId: 'unknown', cwd: '/demo' });
+    store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,status,createdAt) VALUES(?,?,?,?,?,?)')
+        .run('unknown-batch', session.id, project.scopeId, '[]', 'pending', new Date().toISOString());
+    store.db.prepare("UPDATE batches SET connectionId='' WHERE id='unknown-batch'").run();
+    store.close();
+    store = new Store(path, config);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    assert.equal(store.row("SELECT connectionId FROM batches WHERE id='unknown-batch'")!.connectionId, '');
+    const deliveries = new Deliveries(store);
+    deliveries.queueLive();
+    assert.deepEqual(deliveries.pending(), []);
+});

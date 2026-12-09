@@ -8,7 +8,7 @@ export function el(tag, text = '', className = '') {
   return element;
 }
 export function statusLabel(value) {
-  return ({ manual: t("仅手动上传"), skipped: t("已处理"), blocked: t("上传受阻"), accumulating: t("消息积累中"), unknown: t("整理状态待确认"), accepted: t("已接收"), 'processing-failed': t("云端处理失败"), prepared: t("已准备上下文"), returned: t("已返回检索结果"), pending: t("等待上传"), waiting_space: t("等待空间"), creating: t("创建空间中"), uncertain: t("创建结果待确认"), uploading: t("上传中"), received: t("已接收"), uploaded: t("已接收"), running: t("云端处理中"), processing: t("云端处理中"), completed: t("已完成"), failed: t("失败"), stopped: t("已停止重试"), installed: t("已安装"), unavailable: t("不可用"), FOUND: t("检索命中"), EMPTY: t("无匹配结果"), UNAVAILABLE: t("记忆暂不可用"), injected: t("已交付上下文"), CONTEXT_MISSING: t("当前轮标识无效") })[value] ?? value ?? '—';
+  return ({ deferred: t("等待入队"), manual: t("仅手动上传"), skipped: t("已处理"), blocked: t("上传受阻"), accumulating: t("消息积累中"), unknown: t("整理状态待确认"), accepted: t("已接收"), 'processing-failed': t("云端处理失败"), prepared: t("已准备上下文"), returned: t("已返回检索结果"), pending: t("等待上传"), expired: t("已过期"), waiting_space: t("等待空间"), creating: t("创建空间中"), uncertain: t("创建结果待确认"), uploading: t("上传中"), received: t("已接收"), uploaded: t("已接收"), running: t("云端处理中"), processing: t("云端处理中"), completed: t("已完成"), failed: t("失败"), stopped: t("已停止重试"), installed: t("已安装"), unavailable: t("不可用"), FOUND: t("检索命中"), EMPTY: t("无匹配结果"), UNAVAILABLE: t("记忆暂不可用"), injected: t("已交付上下文"), CONTEXT_MISSING: t("当前轮标识无效") })[value] ?? value ?? '—';
 }
 export function filterSessions(sessions, filter, batches) {
   return sessions.filter((session) => {
@@ -25,10 +25,11 @@ export function sessionStartedAt(session) {
   return Object.hasOwn(session, 'sourceStartedAt') ? session.sourceStartedAt : session.createdAt;
 }
 export function sessionUpdatedAt(session) {
-  return session.updatedAt ?? session.lastOccurredAt ?? sessionStartedAt(session);
+  return session.updatedAt ?? session.lastActivityAt ?? sessionStartedAt(session);
 }
-export function traceOccurredAt(trace) {
-  return Object.hasOwn(trace, 'occurredAt') ? trace.occurredAt : trace.createdAt;
+export function traceChatTime(trace) {
+  const time = trace.message?.chat_time;
+  return typeof time === 'string' && Number.isFinite(Date.parse(time)) ? time : undefined;
 }
 function compareTime(a, b) {
   if (!a) return b ? 1 : 0;
@@ -63,10 +64,10 @@ export function projectSessionGroups(state) {
   }
   for (const group of [...groups, unassigned]) {
     group.sessions.sort((a, b) => compareTime(sessionStartedAt(a), sessionStartedAt(b)) || String(a.id).localeCompare(String(b.id)));
-    group.earliestOccurredAt = group.earliestOccurredAt ?? sessionStartedAt(group.sessions[0] ?? {});
+    group.firstActivityAt = group.firstActivityAt ?? sessionStartedAt(group.sessions[0] ?? {});
     group.turnCount = group.sessions.reduce((total, session) => total + (Number(session.turnCount) || 0), 0);
   }
-  groups.sort((a, b) => compareTime(a.earliestOccurredAt, b.earliestOccurredAt) || String(a.id).localeCompare(String(b.id)));
+  groups.sort((a, b) => compareTime(a.firstActivityAt, b.firstActivityAt) || String(a.id).localeCompare(String(b.id)));
   return [...groups, unassigned];
 }
 export function sessionTitle(session) {
@@ -86,12 +87,24 @@ export function projectBindingTable(projects, agents, openSpaces, uploadHistory,
     agent.append(el('span', names.get(project.agentType) ?? project.agentType ?? t("待识别"), 'binding-agent'));
     const count = project.spaceIds?.length ?? 0;
     const open = el('button', count ? t("{0} 个 Space", count) : t("未绑定 Space"), 'text-button space-list-open');
-    open.type = 'button'; attr(open, 'title', t("查看名称与 ID；新绑定的 Space 从绑定时刻起接收新内容。")); attr(open, 'data-scope-id', project.id); attr(open, 'aria-label', t("查看 {0} 的 Space 列表", project.name));
+    open.type = 'button'; attr(open, 'title', t("查看绑定的 Space 名称与 ID")); attr(open, 'data-scope-id', project.id); attr(open, 'aria-label', t("查看 {0} 的 Space 列表", project.name));
     open.addEventListener('click', () => openSpaces(project, open)); spaces.append(open);
     const history = el('td'), progress = project.history;
     attr(history, 'data-label', t("历史会话上传"));
-    if (!progress || (!progress.uploadError && ['pending', 'scanning'].includes(progress.status))) history.append(el('span', '--', 'hint'));
-    else {
+    const automatic = progress?.automatic ?? [];
+    if (automatic.length) {
+      const phases = { scan:t("扫描中"), upload:t("上传中"), done:t("已完成"), failed:t("失败") };
+      history.append(el('strong', t("自动补传")));
+      for (const job of automatic) {
+        const details = [job.spaceId, phases[job.phase] ?? job.phase];
+        if (job.skippedTurns || job.skippedMessages) details.push(t("跳过 {0} 轮、{1} 条消息", job.skippedTurns, job.skippedMessages));
+        if (job.error) details.push(errorText(job.error));
+        history.append(el('div', joinText(details), job.phase === 'failed' ? 'history-upload-error' : 'hint'));
+      }
+    }
+    if (!progress || (!progress.uploadError && ['pending', 'scanning'].includes(progress.status))) {
+      if (!automatic.length) history.append(el('span', '--', 'hint'));
+    } else {
       const scanFailed = progress.status === 'failed', uploadError = !scanFailed && progress.uploadError;
       const paused = typeof uploadError === 'string' && uploadError.startsWith('上传已暂停');
       const complete = progress.status === 'ready' && progress.pending === 0 && progress.recordCount !== 0;
@@ -291,8 +304,8 @@ export function taskTurnInline(group, number, time) {
   let run, runSummary, previousTool;
   let thoughts = 0, calls = 0, results = 0;
   for (const trace of group.traces ?? []) {
-    const occurredAt = traceOccurredAt(trace);
-    const date = occurredAt ? new Date(occurredAt) : null;
+    const time = traceChatTime(trace);
+    const date = time ? new Date(time) : null;
     const traceTime = date && Number.isFinite(date.getTime()) ? dateText(date) : t("原始时间缺失");
     for (const card of taskTraceEntries(trace, traceTime)) {
       const kind = card.children[0].children[0].textContent;
@@ -359,7 +372,7 @@ export function cloudDiagnosticDetail(record) {
   request.append(el('div', (record.method ?? 'POST') + ' ' + (record.url ?? record.endpoint), 'cloud-error-endpoint mono'));
   if (record.apiMode) request.append(el('p', record.apiMode === 'algorithm' ? t("算法接口") : t("工程接口"), 'hint'));
   const dates = el('dl', '', 'cloud-error-ids');
-  for (const [name, value] of [[t("首次发生"), record.createdAt], [t("最近发生"), record.lastOccurredAt]])
+  for (const [name, value] of [[t("首次发生"), record.createdAt], [t("最近发生"), record.lastSeenAt]])
     dates.append(el('dt', name), el('dd', value ? dateText(value) : '—'));
   request.append(dates);
   const response = section(t("云服务错误返回"));

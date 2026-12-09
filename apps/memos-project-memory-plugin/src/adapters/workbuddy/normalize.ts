@@ -48,7 +48,7 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
             });
         }
         message = { role: message.role, content };
-        for (const key of ['tool_calls', 'tool_call_id', 'name', 'tool_input', 'isError', 'source', 'customType', 'isMeta', 'isSynthetic', 'synthetic', 'thinking', 'reasoning', 'reasoning_content']) {
+        for (const key of ['id', 'chat_time', 'role_id', 'role_name', 'tool_calls', 'tool_call_id', 'name', 'tool_input', 'isError', 'source', 'customType', 'isMeta', 'isSynthetic', 'synthetic', 'thinking', 'reasoning', 'reasoning_content']) {
             if (original[key] !== undefined) message[key] = original[key];
         }
         if (sessionId && nativeTurnId) {

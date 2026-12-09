@@ -100,7 +100,7 @@ export function orderCursorTraces<T extends Record<string, unknown>>(rows: T[]):
       || Number(parse(left.raw).sourcePart) - Number(parse(right.raw).sourcePart));
     const positions = new Map(native.map((row, index) => [row, index]));
     const nodes = group.map((row, index) => ({ sourceId: String(index), originSessionId: positions.has(row) ? 'native' : `hook:${index}`,
-      sourceOrdinal: positions.get(row) ?? index, occurredAt: String(index).padStart(String(group.length).length, '0'), message: parse(row.message), row }));
+      sourceOrdinal: positions.get(row) ?? index, message: parse(row.message), row }));
     const calls = new Map<string, string>(), edges: [string, string][] = [];
     for (const node of nodes) for (const call of [...(Array.isArray(node.message.tool_calls) ? node.message.tool_calls : []),
       ...(Array.isArray(node.message.content) ? node.message.content.filter(part => ['tool_use', 'tool-call', 'function_call'].includes(String(object(part).type))) : [])]) {

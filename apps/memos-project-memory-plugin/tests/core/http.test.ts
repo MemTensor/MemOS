@@ -24,7 +24,7 @@ async function fixture(t: TestContext) {
 test('local API exposes config safely, creates projects, and rejects cross-origin mutations',async t=>{
  const { base } = await fixture(t);
  const health=await (await fetch(base+'/api/health')).json() as any;
- assert.equal(health.apiVersion,10);assert.equal(health.pid,process.pid);assert.equal(typeof health.runtimeRevision,'string');assert.ok(health.runtimeRevision.length>0);
+ assert.equal(health.apiVersion,12);assert.equal(health.pid,process.pid);assert.equal(typeof health.runtimeRevision,'string');assert.ok(health.runtimeRevision.length>0);
  let response=await fetch(base+'/api/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({apiKey:'private-value'})});const config=await response.json() as any;assert.equal(config.keyConfigured,true);assert.equal(config.apiKey,undefined);assert.equal(config.apiKeyLength,13);
  response=await fetch(base+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Demo',root:'/demo'})});assert.equal(response.status,200);
  response=await fetch(base+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://evil.example'},body:JSON.stringify({name:'Other',root:'/other'})});assert.equal(response.status,403);
@@ -32,6 +32,24 @@ test('local API exposes config safely, creates projects, and rejects cross-origi
  assert.equal((await fetch(base+'/')).status,200);
  const translations=await fetch(base+'/i18n.js');assert.equal(translations.status,200);assert.match(translations.headers.get('content-type')??'',/javascript/);
  assert.equal((await fetch(base+'/unknown.js')).status,404);
+});
+
+test('saved API Key is revealed only by the explicit local POST and never by public config', async t => {
+ const { service, base } = await fixture(t);
+ service.configure({ apiKey: 'fixture-visible-key' });
+ for (const path of ['/api/config', '/api/config?reveal=true']) {
+  const response = await fetch(base + path);
+  assert.equal(JSON.stringify(await response.json()).includes('fixture-visible-key'), false);
+ }
+ const request = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' };
+ const revealed = await fetch(base + '/api/config/reveal-key', request);
+ assert.equal(revealed.status, 200);
+ assert.equal(revealed.headers.get('cache-control'), 'no-store');
+ assert.deepEqual(await revealed.json(), { apiKey: 'fixture-visible-key' });
+ assert.equal((await fetch(base + '/api/config/reveal-key')).status, 404);
+ assert.equal((await fetch(base + '/api/config/reveal-key', { ...request, headers: { ...request.headers, Origin: 'https://other.example' } })).status, 403);
+ assert.equal((await fetch(base + '/api/config/reveal-key', { ...request, body: '{"unexpected":true}' })).status, 400);
+ assert.equal(service.config.value.apiKey, 'fixture-visible-key');
 });
 
 test('session reads refresh titles before validation and paginate visible sessions in stable order', async t => {

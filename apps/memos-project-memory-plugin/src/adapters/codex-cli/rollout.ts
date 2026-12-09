@@ -4,16 +4,12 @@ import type { Message } from '../types.ts';
 import { stripImages } from '../_shared/image-content.ts';
 import { normalizeCodexContent, codexRecordRaw } from './content-normalizer.ts';
 import { filterBindRecords } from '../_shared/bind-records.ts';
-import { messageMetadata } from '../_shared/transcript.ts';
-import type { CodexExpectedChild, CodexParserState, CodexReaderState, CodexRecord, CodexSnapshot, CodexSourceKind, CodexTurn } from './types.ts';
+import { isoTime, messageMetadata } from '../_shared/transcript.ts';
+import { codexReaderVersion, type CodexExpectedChild, type CodexParserState, type CodexReaderState, type CodexRecord, type CodexSnapshot, type CodexSourceKind, type CodexTurn } from './types.ts';
 
 const object = (value: unknown): Record<string, any> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 const text = (value: unknown): string | undefined => typeof value === 'string' && value ? value : undefined;
 const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
-const iso = (value: unknown): string | undefined => {
-    const date = typeof value === 'number' ? new Date(value < 1e12 ? value * 1000 : value) : typeof value === 'string' ? new Date(value) : undefined;
-    return date && Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
-};
 const backgroundKinds = new Set(['codex-auto-review', 'next_user_message', 'next-user-message', 'suggest_next_user_message', 'composer_prediction', 'composer-prediction', 'title_generation', 'title-generation', 'prompt_suggestion', 'prompt-suggestion']);
 const controlItems = new Set(['configuration_update', 'additional_tools', 'compaction', 'compaction_summary', 'ContextCompaction']);
 const controlRows = new Set(['world_state', 'token_usage_record', 'inter_agent_communication_metadata', 'compacted']);
@@ -41,7 +37,7 @@ function ensureTurn(state: CodexParserState, id: string, payload: Record<string,
     let turn = findTurn(state, id);
     if (!turn) {
         turn = { nativeTurnId: id, rootTurnId: text(payload.root_turn_id) ?? text(attribution.root_turn_id) ?? id,
-            parentTurnId: text(payload.parent_turn_id) ?? text(attribution.parent_turn_id), startedAt: iso(payload.started_at) ?? timestamp,
+            parentTurnId: text(payload.parent_turn_id) ?? text(attribution.parent_turn_id), startedAt: isoTime(payload.started_at) ?? timestamp,
             status: 'running', records: [], expectedChildren: [], gaps: [] };
         state.snapshot.turns.push(turn);
     } else {
@@ -49,7 +45,7 @@ function ensureTurn(state: CodexParserState, id: string, payload: Record<string,
         if (rootId) turn.rootTurnId = rootId;
         const parentId = text(payload.parent_turn_id) ?? text(attribution.parent_turn_id);
         if (parentId) turn.parentTurnId = parentId;
-        turn.startedAt ??= iso(payload.started_at) ?? timestamp;
+        turn.startedAt ??= isoTime(payload.started_at) ?? timestamp;
     }
     if (backgroundKinds.has(String(payload.model)) || backgroundKinds.has(String(payload.purpose))) turn.sourceKind = 'background';
     for (const record of turn.records) record.rootTurnId = turn.rootTurnId;
@@ -84,19 +80,19 @@ function childPath(state: CodexParserState, name?: string): string | undefined {
     if (!name) return undefined;
     return name.startsWith('/') ? name : `${state.snapshot.agentPath ?? '/root'}/${name}`;
 }
-function registerChild(state: CodexParserState, turn: CodexTurn, name: string, callId: string, input: unknown, occurredAt: string | undefined, ordinal: number): void {
+function registerChild(state: CodexParserState, turn: CodexTurn, name: string, callId: string, input: unknown, dispatchedAt: string | undefined, ordinal: number): void {
     const action = name.split('.').at(-1) ?? name;
     if (!['spawn_agent', 'followup_task', 'send_input'].includes(action)) return;
     const args = object(jsonValue(input) ?? input);
     // send_input without a turn-start guarantee remains an observed message, not an invented execution.
     if (action === 'send_input' && args.interrupt !== true) return;
     const existing = turn.expectedChildren.find(child => child.callId === callId);
-    if (existing) { existing.kind = action === 'spawn_agent' ? 'spawn' : 'followup'; existing.occurredAt = occurredAt ?? existing.occurredAt; existing.sourceOrdinal = ordinal; return; }
+    if (existing) { existing.kind = action === 'spawn_agent' ? 'spawn' : 'followup'; existing.dispatchedAt = dispatchedAt ?? existing.dispatchedAt; existing.sourceOrdinal = ordinal; return; }
     const target = text(args.target) ?? text(args.id) ?? text(args.agent_id);
     turn.expectedChildren.push({ callId, kind: action === 'spawn_agent' ? 'spawn' : 'followup',
         agentPath: action === 'spawn_agent' ? childPath(state, text(args.task_name)) : target?.includes('/') ? childPath(state, target) : undefined,
         agentId: action !== 'spawn_agent' && target && !target.includes('/') ? target : undefined,
-        status: 'pending', occurredAt, sourceOrdinal: ordinal });
+        status: 'pending', dispatchedAt, sourceOrdinal: ordinal });
 }
 function updateChildResult(turn: CodexTurn, callId: string, output: unknown): void {
     const child = turn.expectedChildren.find(item => item.callId === callId);
@@ -110,9 +106,8 @@ function updateChildResult(turn: CodexTurn, callId: string, output: unknown): vo
     else if (child.agentId || child.agentPath) child.status = 'started';
 }
 
-function appendRecord(state: CodexParserState, turn: CodexTurn, raw: unknown, payload: Record<string, any>, message: Message, ordinal: number, occurredAt: string | undefined, kind: string, eventIdentity?: string): void {
-    message = messageMetadata(message, raw);
-    if (message.chat_time === undefined && occurredAt) message = { ...message, chat_time: occurredAt };
+function appendRecord(state: CodexParserState, turn: CodexTurn, raw: unknown, payload: Record<string, any>, message: Message, ordinal: number, chatTime: string | undefined, kind: string, eventIdentity?: string): void {
+    message = messageMetadata(chatTime ? { ...message, chat_time: chatTime } : message, raw);
     message = stripImages(message);
     raw = codexRecordRaw(raw, message);
     const nativeId = eventIdentity ?? text(payload.id);
@@ -125,9 +120,11 @@ function appendRecord(state: CodexParserState, turn: CodexTurn, raw: unknown, pa
     if (existing) {
         // response_item is authoritative; completed item mirrors may omit phase/content details.
         if (object(raw).type === 'response_item' || object(existing.raw).type !== 'response_item') {
-            existing.raw = raw; existing.message = message;
+            existing.raw = raw;
+            if (!message.chat_time && existing.message.chat_time) message.chat_time = existing.message.chat_time;
+            existing.message = message;
         }
-        existing.occurredAt ??= occurredAt;
+        if (!existing.message.chat_time && message.chat_time) existing.message.chat_time = message.chat_time;
         return;
     }
     if (message.role === 'user') {
@@ -137,17 +134,24 @@ function appendRecord(state: CodexParserState, turn: CodexTurn, raw: unknown, pa
         const currentRaw = object(raw), currentPayload = object(currentRaw.payload);
         const isMirror = currentRaw.type === 'event_msg' && (currentPayload.type === 'user_message' || object(currentPayload.item).type === 'UserMessage');
         if (previous?.message.role === 'user' && oldIsMirror !== isMirror && ordinal === previous.sourceOrdinal + 1 && comparisonContent(previous.message.content) === comparisonContent(message.content)) {
-            if (!isMirror) { previous.raw = raw; previous.message = message; }
+            if (!isMirror) {
+                previous.raw = raw;
+                if (!message.chat_time && previous.message.chat_time) message.chat_time = previous.message.chat_time;
+                previous.message = message;
+            } else if (!previous.message.chat_time && message.chat_time) previous.message.chat_time = message.chat_time;
             return;
         }
     }
     turn.records.push({ sourceId, raw, message, nativeTurnId: turn.nativeTurnId, rootTurnId: turn.rootTurnId,
-        occurredAt, sourceOrdinal: ordinal, originSessionId: state.snapshot.nativeSessionId, agentPath: state.snapshot.agentPath });
+        sourceOrdinal: ordinal, originSessionId: state.snapshot.nativeSessionId, agentPath: state.snapshot.agentPath });
 }
 
+function messageTime(item: Record<string, any>): string | undefined {
+    return isoTime(item.chat_time) ?? isoTime(object(item.internal_chat_message_metadata_passthrough).create_time) ?? isoTime(item.timestamp);
+}
 function parseItem(state: CodexParserState, raw: Record<string, any>, payload: Record<string, any>, turn: CodexTurn, ordinal: number): void {
     const type = String(payload.type ?? '');
-    const timestamp = iso(raw.timestamp) ?? iso(object(payload.internal_chat_message_metadata_passthrough).create_time);
+    const timestamp = messageTime(payload) ?? isoTime(raw.timestamp);
     if (controlItems.has(type)) return;
     if (type === 'message' || type === 'UserMessage' || type === 'AgentMessage') {
         const role = type === 'UserMessage' ? 'user' : type === 'AgentMessage' ? 'assistant' : payload.role;
@@ -196,7 +200,7 @@ function parseItem(state: CodexParserState, raw: Record<string, any>, payload: R
             existing.agentPath = text(payload.agent_path) ?? existing.agentPath;
             existing.status = 'started';
         } else if (/spawn|follow|send|resume/.test(kind) || kind === 'started') {
-            turn.expectedChildren.push({ callId, agentId: text(payload.agent_thread_id), agentPath: text(payload.agent_path), kind: /spawn/.test(kind) || kind === 'started' ? 'spawn' : 'followup', status: 'started', occurredAt: timestamp, sourceOrdinal: ordinal });
+            turn.expectedChildren.push({ callId, agentId: text(payload.agent_thread_id), agentPath: text(payload.agent_path), kind: /spawn/.test(kind) || kind === 'started' ? 'spawn' : 'followup', status: 'started', dispatchedAt: timestamp, sourceOrdinal: ordinal });
         }
         if (kind !== 'completed' && turn.records.some(record => record.sourceId === `codex:${state.snapshot.nativeSessionId}:${turn.nativeTurnId}:tool-call:${callId}`)) return;
         if (!/spawn|follow|send|resume/.test(kind)) {
@@ -213,8 +217,8 @@ function parseItem(state: CodexParserState, raw: Record<string, any>, payload: R
         const name = type === 'CommandExecution' ? 'exec_command' : type === 'McpToolCall' ? `mcp__${payload.server}__${payload.tool}` : type === 'FileChange' ? 'apply_patch' : type === 'ImageView' ? 'view_image' : 'web_search';
         const input = type === 'CommandExecution' ? { command: payload.command, cwd: payload.cwd } : payload.arguments !== undefined ? payload.arguments : payload.changes !== undefined ? payload.changes : { path: payload.path, query: payload.query };
         const envelope = object(raw.payload);
-        const startedAt = iso(envelope.started_at_ms) ?? timestamp;
-        const completedAt = iso(envelope.completed_at_ms) ?? timestamp;
+        const startedAt = isoTime(envelope.started_at_ms) ?? timestamp;
+        const completedAt = isoTime(envelope.completed_at_ms) ?? timestamp;
         appendRecord(state, turn, raw, payload, toolMessage(name, callId, input), ordinal, startedAt, 'tool-call', callId);
         const output = payload.aggregated_output !== undefined ? payload.aggregated_output : payload.result !== undefined ? payload.result : type === 'FileChange' ? { stdout: payload.stdout, stderr: payload.stderr, status: payload.status } : undefined;
         if (output !== undefined) appendRecord(state, turn, raw, payload, toolResult(callId, output, { status: payload.status, ...(payload.exit_code !== undefined ? { exit_code: payload.exit_code } : {}) }), ordinal, completedAt, 'tool-result', callId);
@@ -225,7 +229,7 @@ function parseItem(state: CodexParserState, raw: Record<string, any>, payload: R
 
 function consume(state: CodexParserState, value: unknown, ordinal: number): void {
     const raw = object(value), payload = object(raw.payload);
-    const timestamp = iso(raw.timestamp);
+    const timestamp = isoTime(raw.timestamp);
     if (state.snapshot.nativeSessionId && state.historyStartOrdinal !== undefined && typeof raw.ordinal === 'number' && raw.ordinal < state.historyStartOrdinal) return;
     if (raw.type === 'session_meta') {
         const nativeSessionId = text(payload.id) ?? text(payload.session_id);
@@ -236,7 +240,7 @@ function consume(state: CodexParserState, value: unknown, ordinal: number): void
         state.snapshot.parentNativeSessionId = text(payload.parent_thread_id) ?? text(spawn.parent_thread_id);
         state.snapshot.agentPath = text(payload.agent_path) ?? text(spawn.agent_path);
         state.snapshot.sourceKind = sourceKind(payload);
-        state.snapshot.startedAt = iso(payload.timestamp) ?? timestamp;
+        state.snapshot.startedAt = isoTime(payload.timestamp) ?? timestamp;
         if (typeof payload.subagent_history_start_ordinal === 'number') state.historyStartOrdinal = payload.subagent_history_start_ordinal;
         return;
     }
@@ -253,7 +257,8 @@ function consume(state: CodexParserState, value: unknown, ordinal: number): void
         state.activeTurnId = id;
         const pending = state.pending.splice(0);
         for (const record of pending) consume(state, record.raw, record.ordinal);
-        if (turn.records.length && turn.records[0]!.occurredAt && (!turn.startedAt || turn.records[0]!.occurredAt! < turn.startedAt)) turn.startedAt = turn.records[0]!.occurredAt;
+        const firstChatTime = turn.records[0]?.message.chat_time;
+        if (firstChatTime && (!turn.startedAt || firstChatTime < turn.startedAt)) turn.startedAt = firstChatTime;
         return;
     }
     if (raw.type === 'event_msg' && ['task_complete', 'task_completed', 'turn_aborted', 'task_aborted', 'task_failed'].includes(String(payload.type))) {
@@ -261,7 +266,7 @@ function consume(state: CodexParserState, value: unknown, ordinal: number): void
         if (!id) { addGap(state, `completion_identity_missing:${ordinal}`); return; }
         const turn = ensureTurn(state, id, payload);
         turn.status = payload.type === 'task_failed' || payload.status === 'failed' ? 'failed' : ['turn_aborted', 'task_aborted'].includes(payload.type) ? 'interrupted' : payload.status === 'cancelled' ? 'cancelled' : 'completed';
-        turn.completedAt = iso(payload.completed_at) ?? timestamp;
+        turn.completedAt = isoTime(payload.completed_at) ?? timestamp;
         // Keep the last execution identity for late task-local content; a fresh boundary changes it explicitly.
         return;
     }
@@ -312,7 +317,11 @@ function consumeLines(state: CodexParserState, content: string): void {
                 addGap(state, `content_unresolved:${ordinal}`, findTurn(state, turnId));
             }
             if (!nonempty(normalized.content)) continue;
-            raw = codexRecordRaw(row, stripImages(messageMetadata({ role, content: normalized.content }, row)));
+            const chatTime = messageTime(item);
+            const message = stripImages(messageMetadata({ role, content: normalized.content, ...(chatTime && { chat_time: chatTime }) }, row));
+            // A message can wait for its turn boundary. Its source clock is consumed
+            // by appendRecord before the clock-free raw projection is checkpointed.
+            raw = { ...codexRecordRaw(row, message), timestamp: message.chat_time };
         }
         consume(state, stripImages(raw), ordinal);
     }
@@ -330,7 +339,7 @@ function snapshotOf(state: CodexParserState, partial = false): CodexSnapshot {
     if (partial) snapshot.gaps.push('partial_line');
     for (const turn of snapshot.turns) {
         turn.records.sort((a, b) => a.sourceOrdinal - b.sourceOrdinal || a.sourceId.localeCompare(b.sourceId));
-        if (turn.records.some(record => !record.occurredAt)) turn.gaps.push('timestamp_missing');
+        if (turn.records.some(record => !record.message.chat_time)) turn.gaps.push('timestamp_missing');
     }
     snapshot.turns.sort((a, b) => (a.startedAt ?? '').localeCompare(b.startedAt ?? '') || (a.records[0]?.sourceOrdinal ?? 0) - (b.records[0]?.sourceOrdinal ?? 0) || a.nativeTurnId.localeCompare(b.nativeTurnId));
     return snapshot;
@@ -354,23 +363,19 @@ async function bytes(handle: Awaited<ReturnType<typeof open>>, start: number, si
     return buffer.subarray(0, result.bytesRead);
 }
 /** Persist the returned state atomically with its events. Partial final lines are retried on the next read. */
-export async function readCodexRollout(path: string, previous?: CodexReaderState): Promise<{ snapshot: CodexSnapshot; state: CodexReaderState; changed: boolean; directoryUpgrade: boolean }> {
+export async function readCodexRollout(path: string, previous?: CodexReaderState): Promise<{ snapshot: CodexSnapshot; state: CodexReaderState; changed: boolean }> {
     const handle = await open(path, 'r');
     try {
         const stat = await handle.stat();
         const fileIdentity = `${stat.dev}:${stat.ino}`;
-        let reusable = previous !== undefined && [2, 3, 4].includes(previous.version) && previous.fileIdentity === fileIdentity && previous.byteOffset <= stat.size && !(stat.size === previous.observedSize && stat.mtimeMs !== previous.modifiedAt);
+        let reusable = previous?.version === codexReaderVersion && previous.fileIdentity === fileIdentity && previous.byteOffset <= stat.size && !(stat.size === previous.observedSize && stat.mtimeMs !== previous.modifiedAt);
         if (reusable && previous) {
             const prefix = await bytes(handle, 0, previous.prefixLength);
             const tail = await bytes(handle, previous.byteOffset - previous.tailLength, previous.tailLength);
             reusable = digest(prefix) === previous.prefixDigest && digest(tail) === previous.tailDigest;
         }
-        // Older caches projected Skill reads before capture. Replay their native
-        // source while retaining continuity and already-confirmed upload receipts.
-        const directoryUpgrade = reusable && previous?.version !== 4;
-        reusable = reusable && previous?.version === 4;
         if (reusable && previous && stat.size === previous.observedSize) {
-            return { snapshot: snapshotOf(previous.parser, previous.byteOffset < stat.size), state: previous, changed: false, directoryUpgrade: false };
+            return { snapshot: snapshotOf(previous.parser, previous.byteOffset < stat.size), state: previous, changed: false };
         }
         const parser = reusable && previous ? structuredClone(previous.parser) : initialState(path);
         let byteOffset = reusable && previous ? previous.byteOffset : 0;
@@ -381,8 +386,8 @@ export async function readCodexRollout(path: string, previous?: CodexReaderState
             byteOffset += newline + 1;
         }
         const prefixLength = Math.min(byteOffset, 4096), tailLength = Math.min(byteOffset, 4096);
-        const state: CodexReaderState = { version: 4, fileIdentity, observedSize: stat.size, modifiedAt: stat.mtimeMs, byteOffset, prefixLength, tailLength,
+        const state: CodexReaderState = { version: codexReaderVersion, fileIdentity, observedSize: stat.size, modifiedAt: stat.mtimeMs, byteOffset, prefixLength, tailLength,
             prefixDigest: digest(await bytes(handle, 0, prefixLength)), tailDigest: digest(await bytes(handle, byteOffset - tailLength, tailLength)), parser };
-        return { snapshot: snapshotOf(parser, byteOffset < stat.size), state, changed: !reusable || byteOffset !== previous?.byteOffset || stat.size !== previous?.observedSize, directoryUpgrade };
+        return { snapshot: snapshotOf(parser, byteOffset < stat.size), state, changed: !reusable || byteOffset !== previous?.byteOffset || stat.size !== previous?.observedSize };
     } finally { await handle.close(); }
 }

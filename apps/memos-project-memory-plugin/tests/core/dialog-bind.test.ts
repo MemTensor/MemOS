@@ -13,16 +13,10 @@ async function fixture(t: TestContext) {
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
   service.configure({ apiKey: 'fixture-key' });
   const calls: string[] = [];
-  service.cloud.call = async <T>(endpoint: string, input: unknown) => {
+  service.cloud.call = async endpoint => {
     calls.push(endpoint);
-    const { space_id } = input as { space_id: string };
-    if (endpoint === 'get/memory') return { topic_detail_list: [] } as T;
-    if (endpoint === 'list/domains') return { domains: [] } as T;
-    assert.equal(endpoint, 'get/space');
-    if (space_id === 'missing') throw new Error('Space not found');
-    return { space_id, space_name: space_id } as T;
+    throw new Error('cloud offline');
   };
-  for (const id of ['existing', 'extra']) service.store.setSpaceDomains(service.config.value.baseUrl, id, ['编程']);
   const server = createLocalServer(service); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   t.after(async () => {
@@ -40,13 +34,16 @@ async function fixture(t: TestContext) {
   return { service, post, calls, identity, context };
 }
 
-test('dialog binding rejects inaccessible and empty-domain spaces and does not create a project', async t => {
-  const { service, post, context } = await fixture(t);
-  const empty = await post('bind-project', { context, spaceId: 'empty' });
-  assert.equal(empty.status, 'UNAVAILABLE');
-  assert.match(empty.error.message, /尚未配置领域/);
-  assert.equal((await post('bind-project', { context, spaceId: 'missing' })).status, 'UNAVAILABLE');
-  assert.equal(service.store.state().projects.length, 0);
+test('binding, viewing local bindings, and unbinding operate offline without cloud metadata', async t => {
+  const { service, post, calls, context } = await fixture(t);
+  const bound = await post('bind-project', { context, spaceId: 'existing' });
+  assert.equal(bound.status, 'BOUND');
+  const { scopeId } = bound.data;
+  assert.equal((await post('bind', { objectId: scopeId, spaceId: 'other' })).httpStatus, 200);
+  assert.deepEqual((await service.projectSpaces(scopeId)).map(s => s.spaceId), ['existing', 'other']);
+  assert.equal((await post('unbind-project', { context, spaceId: 'other' })).status, 'UNBOUND');
+  assert.equal((await post('unbind-project', { context, spaceId: 'other' })).status, 'NOT_BOUND');
+  assert.deepEqual(calls, []);
 });
 
 test('dialog binding enforces the twenty-space limit before another cloud request', async t => {
@@ -61,12 +58,57 @@ test('dialog binding enforces the twenty-space limit before another cloud reques
   assert.equal((await post('bind-project', { context, spaceId: 'existing' })).status, 'ALREADY_BOUND');
 });
 
+for (const target of [
+  { cwd: '/work/dialog/sub', root: '/work/dialog' },
+  { cwd: '/work/dialog/nested/sub', root: '/work/dialog/nested' },
+  { cwd: '/work/independent', root: '/work/independent' },
+]) {
+  test(`dialog space operations agree on the project for ${target.cwd} without a business session`, async t => {
+    const { service, post, identity } = await fixture(t);
+    service.store.bindProject('Parent', '/work/dialog', 'parent-space', service.config.value.baseUrl, identity.agentType);
+    service.store.bindProject('Nested', '/work/dialog/nested', 'nested-space', service.config.value.baseUrl, identity.agentType);
+    const other = service.store.bindProject('Other Agent', target.root, 'other-agent-space', service.config.value.baseUrl, 'copilot-cli');
+    const context = (await post('create-context', { ...identity, nativeSessionId: 'subdirectory', cwd: target.cwd })).createContext;
+    assert.equal(service.store.row('SELECT id FROM sessions WHERE nativeSessionId=?', 'subdirectory'), undefined);
+    const listed = await post('project-spaces', { context });
+    assert.equal(listed.data.root, target.root);
+    const bound = await post('bind-project', { context, spaceId: 'added' });
+    assert.equal(bound.status, 'BOUND');
+    assert.equal(bound.data.root, listed.data.root);
+    service.cloud.call = async endpoint => {
+      if (endpoint === 'create/space') return { space_id: 'created' } as any;
+      assert.equal(endpoint, 'get/memory');
+      return { topic_detail_list: [] } as any;
+    };
+    const created = await post('create', { context, name: 'Created', domain: '编程' });
+    assert.equal(created.status, 'CREATED');
+    assert.equal(created.data.root, listed.data.root);
+    assert.equal(created.data.scopeId, bound.data.scopeId);
+    const unbound = await post('unbind-project', { context, spaceId: 'added' });
+    assert.equal(unbound.status, 'UNBOUND');
+    assert.equal(unbound.data.root, listed.data.root);
+    assert.deepEqual(service.store.spaces(other.scopeId).map(space => space.spaceId), ['other-agent-space']);
+    assert.equal((await post('project-spaces', { context })).data.root, listed.data.root);
+  });
+}
+
+test('dialog space operations retain the business session project when a nested project is registered later', async t => {
+  const { service, post, identity } = await fixture(t);
+  service.store.bindProject('Parent', identity.cwd, 'parent-space', service.config.value.baseUrl, identity.agentType);
+  const source = { ...identity, nativeSessionId: 'anchored', cwd: identity.cwd + '/nested/sub' };
+  service.store.registerSession(source);
+  service.store.bindProject('Nested', identity.cwd + '/nested', 'nested-space', service.config.value.baseUrl, identity.agentType);
+  const context = (await post('create-context', source)).createContext;
+  assert.equal((await post('project-spaces', { context })).data.root, identity.cwd);
+  assert.equal((await post('bind-project', { context, spaceId: 'added' })).data.root, identity.cwd);
+});
+
 test('a newly bound space receives the next complete round while the original target keeps current business', async t => {
   const { service, post, identity } = await fixture(t);
   const original = await service.bindProject({ root: identity.cwd, agentType: identity.agentType, spaceId: 'existing' });
   const time = new Date().toISOString();
   const current = { ...identity, turnKey: 'business' };
-  const context = (await post('create-context', { ...current, occurredAt: time })).createContext;
+  const context = (await post('create-context', { ...current, createdAt: time })).createContext;
   const record = (id: string, content: string, role: string, turnKey: string, timestamp: string) => ({
     sourceId: id, nativeTurnId: turnKey, raw: { role, content, timestamp }, message: { role, content },
   });
@@ -79,7 +121,7 @@ test('a newly bound space receives the next complete round while the original ta
   assert.deepEqual(uploads.map(upload => upload.space_ids), [[original.spaceId]]);
   assert.deepEqual(uploads[0]!.messages.map(message => message.content), ['业务任务', '业务结果']);
   const next = { ...identity, turnKey: 'next' }, nextTime = new Date(Date.now() + 2000).toISOString();
-  await post('create-context', { ...next, occurredAt: nextTime });
+  await post('create-context', { ...next, createdAt: nextTime });
   await service.event({ ...next, event: 'turn-start', records: [record('next-user', '下轮任务', 'user', next.turnKey, nextTime)] });
   await service.event({ ...next, event: 'turn-end', records: [record('next-answer', '下轮结果', 'assistant', next.turnKey, nextTime)] });
   await service.sync();

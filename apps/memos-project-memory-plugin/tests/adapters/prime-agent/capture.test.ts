@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PluginService } from '../../../src/server/service.ts';
+import { run, type Request } from '../../../src/cli/run.ts';
 import { captureUploads } from '../../helpers/capture-uploads.ts';
 
 async function fixture(t: { after(fn: () => Promise<void>): void }) {
@@ -56,4 +57,30 @@ test('Prime native terminal conversation uploads full tool trace once after idle
   assert.deepEqual(messages.map(m => m.chat_time), [sourceTimes[0], sourceTimes[1], sourceTimes[1], sourceTimes[2], sourceTimes[3]]);
   assert.equal(f.service.store.rows('SELECT * FROM projects').length, 1);
   await f.service.sync(); f.restart(); await f.service.sync(); assert.equal(f.uploads.length, 1);
+});
+
+
+test('the unified CLI derives Prime search and space creation identity from its native session', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pm-prime-cli-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const native = 'prime-cli';
+  const user = {type: 'message', id: 'user-turn', parentId: null, timestamp: '2026-01-01T00:00:00Z', message: {role: 'user', content: [{type: 'text', text: 'query'}]}};
+  await writeFile(join(dir, native + '.jsonl'), [{type: 'session', id: native, cwd: dir, rlmDepth: 0}, user].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const requests: Array<{path: string; body: unknown}> = [];
+  const request: Request = async <T>(path: string, body: unknown) => {
+    requests.push({path, body});
+    switch (path) {
+      case '/api/events': return {sessionId: 's', conversationId: 't', overview: ''} as T;
+      case '/api/search': return {ok: true, status: 'FOUND', data: {content: 'fact'}} as T;
+      case '/api/create-context': return {createContext: 'c'} as T;
+      case '/api/create': return {ok: true, status: 'CREATED'} as T;
+      default: throw new Error('Unexpected request ' + path);
+    }
+  };
+  const env = {RLM_SESSION_ID: native, PRIME_AGENT_SESSION_DIR: dir};
+  assert.equal((await run(['search', 'question'], request, env)).status, 'FOUND');
+  assert.equal((await run(['space', 'create', '--name', 'name', '--domain', 'domain'], request, env)).status, 'CREATED');
+  assert.deepEqual(requests.map(row => row.path), ['/api/events', '/api/search', '/api/create-context', '/api/create']);
+  assert.deepEqual(requests[1]!.body, {sessionId: 's', conversationId: 't', query: 'question'});
+  assert.deepEqual(requests[3]!.body, {context: 'c', name: 'name', domain: 'domain'});
 });

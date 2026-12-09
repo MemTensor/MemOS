@@ -31,6 +31,7 @@ function setup(t: TestContext) {
 }
 
 test('failed history target retries without resending successful Space or silently expanding to a new Space', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const { service, project, uploads, record } = setup(t);
     const item = await record('history', '2026-02-01T00:00:00.000Z');
     await service.sync();
@@ -42,13 +43,23 @@ test('failed history target retries without resending successful Space or silent
         return call(path, input);
     };
     service.deliveries.queueHistory(project.scopeId, ['A', 'B'], [item]);
-    await service.sync(); assert.equal(failed, 2);
+    await service.sync(); assert.equal(failed, 1);
     assert.equal(service.deliveries.historyPending(project.scopeId, [item]), 1);
-    assert.equal(service.deliveries.historyRunning(project.scopeId), false);
-    assert.match(service.deliveries.historyError(project.scopeId)!, /offline/);
-    service.cloud.call = call;
+    assert.equal(service.deliveries.historyRunning(project.scopeId), true);
+    assert.equal(service.deliveries.historyError(project.scopeId), undefined);
+    const queued = service.store.row("SELECT * FROM batch_deliveries WHERE spaceId='B'")!;
+    assert.equal(queued.status, 'pending');
+    assert.match(String(queued.error), /offline/);
+    assert.ok(Number(queued.nextRunAt) > Date.now());
+    await service.sync(); assert.equal(failed, 1);
+    // A duplicate enqueue preserves the existing attempt and its retry deadline.
     service.deliveries.queueHistory(project.scopeId, ['A', 'B'], [item]);
+    assert.deepEqual(service.store.rows("SELECT * FROM batch_deliveries WHERE spaceId='B'"), [queued]);
+    service.cloud.call = call;
     service.store.bind(project.scopeId, 'C', service.config.value.baseUrl);
+    t.mock.timers.tick(Number(queued.nextRunAt) - Date.now() - 1);
+    await service.sync(); assert.equal(uploads.length, 1);
+    t.mock.timers.tick(1);
     await service.sync();
     assert.deepEqual(uploads.map(upload => upload.space_ids), [['A'], ['B']]);
     assert.equal(service.deliveries.historyPending(project.scopeId, [item]), 1);

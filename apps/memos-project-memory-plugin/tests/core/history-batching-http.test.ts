@@ -7,6 +7,7 @@ import {PluginService} from '../../src/server/service.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
 test('historical sessions are materialized oldest first, one capacity batch at a time, with durable receipts',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.now()});
  const dir=await mkdtemp(join(tmpdir(),'pm-history-batches-')),sources=join(dir,'sources');await mkdir(sources);
  const row=(type:string,payload:object,time:string)=>JSON.stringify({type,payload,timestamp:time})+'\n';
  for(const [file,id,date] of [['rollout-a-new.jsonl','new','2021-01-01'],['rollout-z-old.jsonl','old','2020-01-01']]) {
@@ -40,7 +41,10 @@ test('historical sessions are materialized oldest first, one capacity batch at a
  assert.equal(service.bindingState().find(row=>row.id===project.scopeId)!.history.uploading,true);
  service.store.bind(project.scopeId,'B',service.config.value.baseUrl);
  service.configure({paused:true});await service.sync();assert.equal(uploads.length,1);
- service.configure({paused:false});running=false;await service.sync();
+ service.configure({paused:false});running=false;
+ const accepted=service.store.row("SELECT nextRunAt FROM batch_deliveries WHERE status='accepted'")!;
+ t.mock.timers.tick(Number(accepted.nextRunAt)-Date.now());
+ await service.sync();
  assert.equal(uploads.length,4);assert.ok(uploads.every(body=>Buffer.byteLength(JSON.stringify(body))<=800));
  assert.deepEqual(uploads.map(body=>String(body.messages[0]!.content).slice(0,3)),['old','old','new','new']);
  assert.deepEqual(imported,[['old'],['old'],['new','old'],['new','old']]);

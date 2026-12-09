@@ -17,8 +17,8 @@ test('capture keeps operation bodies private and correlates delayed results afte
       const session = store.registerSession({ agentType: 'test', nativeSessionId: 'dialog', cwd: directory });
       store.startTurn(session.id, 'one');
       store.capture(session.id, [row('user', { role: 'user', content: '保留业务' }),
-        row('call', call('operation', `memos-pm ${operation} --space-id secret-space`)),
-        row('call-second', call('operation-second', `memos-pm ${operation} --space-id secret-space-second`))]);
+        row('call', call('operation', `memos space ${operation} --space-id secret-space`)),
+        row('call-second', call('operation-second', `memos space ${operation} --space-id secret-space-second`))]);
       assert.doesNotMatch(JSON.stringify(store.rows('SELECT raw,message FROM traces')), /secret-space/);
       assert.deepEqual(store.sessionDetail(session.id).traces.map((trace: any) => trace.message.content), ['保留业务']);
       store.close(); store = new Store(file);

@@ -46,32 +46,34 @@ export function messageMetadata(message: Message, raw: unknown): Message {
       || wrapper && textField(row, 'uuid', 'message_id', 'messageId', 'id');
     if (id && isMessageId(id)) metadata.id = id;
   }
-  const iso = (value: unknown): string | undefined => {
-    if (typeof value !== 'string' && typeof value !== 'number') return;
-    const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
-    return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
-  };
-  if (Object.hasOwn(metadata, 'chat_time')) metadata.chat_time = iso(metadata.chat_time) ?? metadata.chat_time;
-  else {
-    const times = [message, ...sources].flatMap(value => [value.timestamp, value.createdAt, object(value.time).created, value.time]);
-    // Host message time precedes live receipt time. Historical rows never receive a new timestamp here.
-    times.push(object(row.info).time && object(object(row.info).time).created, row.timestamp, row.createdAt,
-      object(row.time).created, row.time, payload.timestamp, data.timestamp, row.occurredAt);
-    const time = times.map(iso).find(value => value !== undefined);
-    if (time) metadata.chat_time = time;
-  }
-  return { ...message, ...metadata } as Message;
+  const times = [metadata.chat_time, ...[message, ...sources].flatMap(value =>
+    [value.timestamp, value === row ? undefined : value.createdAt, object(value.time).created, value.time]),
+    row.chat_time, object(object(row.info).time).created, row.timestamp, object(row.time).created, row.time, payload.timestamp, payload.createdAt, data.timestamp, data.createdAt];
+  const time = times.map(isoTime).find(value => value !== undefined);
+  if (time) metadata.chat_time = time;
+  else delete metadata.chat_time;
+  const { timestamp, createdAt, time: nativeTime, chat_time, ...body } = message;
+  return { ...body, ...metadata } as Message;
 }
 /** A native message may produce several task records; each keeps its own stable identity. */
 export function messagePart(message: Message, part: string | number, parent: Message = message): Message {
-  return typeof parent.id === 'string' ? { ...message, id: `${parent.id}:part:${part}` } : message;
+  return { ...message, ...(parent.chat_time ? {chat_time: parent.chat_time} : {}),
+    ...(typeof parent.id === 'string' ? {id: `${parent.id}:part:${part}`} : {}) };
 }
-/** Only real-time host callbacks may use receipt time; transcript replay never calls this. */
-export function observed(raw: Record<string, any>): Record<string, any> {
-  const times = [raw.occurredAt, raw.timestamp, raw.createdAt, raw.time, raw.payload?.timestamp,
-    raw.message?.timestamp, raw.info?.time?.created, raw.data?.timestamp, raw.data?.message?.timestamp];
-  return times.some(value => typeof value === 'string' || typeof value === 'number')
-    ? raw : { ...raw, occurredAt: new Date().toISOString() };
+export function isoTime(value: unknown): string | undefined {
+  if (typeof value !== 'string' && typeof value !== 'number') return;
+  const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+}
+
+/** At host ingress, reserve the plugin's createdAt for the actual callback receipt. */
+export function sourceRow(raw: Record<string, any>): Record<string, any> {
+  if (!Object.hasOwn(raw, 'createdAt')) return raw;
+  const { createdAt, ...source } = raw;
+  return { ...source, timestamp: source.timestamp ?? createdAt };
+}
+export function captureEvent(raw: Record<string, any>): Record<string, any> {
+  return { ...sourceRow(raw), createdAt: new Date().toISOString() };
 }
 
 export function asMessage(raw: unknown): Message | undefined {
@@ -81,7 +83,10 @@ export function asMessage(raw: unknown): Message | undefined {
   // Cursor keeps the speaker on the outer record and the body in message.
   if (typeof row.role === 'string' && candidate.content !== undefined)
     return { ...candidate, role: row.role, content: candidate.content } as Message;
-  if (typeof row.role === 'string') return { ...row, role: row.role, content: row.content ?? '' } as Message;
+  if (typeof row.role === 'string') {
+    const { createdAt, ...body } = row;
+    return { ...body, role: row.role, content: row.content ?? '' } as Message;
+  }
   const payload = object(row.payload);
   // Kimi Code v2 wire records (new product, distinct from legacy kimi-cli).
   if (row.type === 'tool.result') return {role:'tool',content:JSON.stringify(row.result ?? row),tool_call_id:row.toolCallId};
@@ -112,7 +117,7 @@ export async function readTranscript(path: string, sourceNamespace=path): Promis
   for (const [index, line] of lines.entries()) {
     if (!line.trim()) continue;
     let raw: unknown;
-    try { raw = JSON.parse(line); } catch {
+    try { raw = sourceRow(object(JSON.parse(line))); } catch {
       // A concurrent writer may not have completed the final JSONL record yet.
       if (index === lines.length - 1) break;
       raw = { type:'unparsed', text:line };

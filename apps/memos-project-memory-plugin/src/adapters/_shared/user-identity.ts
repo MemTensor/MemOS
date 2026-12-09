@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { object, textField } from './transcript.ts';
 import { isInjected } from './task-trace.ts';
 
-export interface UserIdentity { nativeTurnId: string; occurredAt?: string }
+export interface UserIdentity { nativeTurnId: string }
 
 function nativeUser(value: unknown): Record<string, unknown> | undefined {
   const raw = object(value), message = object(raw.message), payload = object(raw.payload);
@@ -25,11 +25,6 @@ export function userIdentity(value: unknown, agentType = 'antigravity-cli'): Use
     : textField(raw, 'turn_id', 'prompt_id', 'generation_id', 'turnId') ?? textField(payload, 'turn_id')
     ?? (id ? `antigravity:user:${id}` : undefined);
   if (!nativeTurnId) return;
-  for (const time of [raw.timestamp, raw.occurredAt, raw.createdAt, user.timestamp, user.createdAt]) {
-    if (typeof time !== 'string' && typeof time !== 'number') continue;
-    const date = new Date(typeof time === 'number' && time < 1e12 ? time * 1000 : time);
-    if (Number.isFinite(date.getTime())) return { nativeTurnId, occurredAt: date.toISOString() };
-  }
   return { nativeTurnId };
 }
 
