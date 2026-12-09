@@ -60,8 +60,9 @@ class Judge:
     [
         ({"decision_id": None}, "add", None),
         ({"decision_id": "d1", "same_as": "current"}, "join", "d1"),
-        ({"decision_id": "d1"}, "conflict", "d1"),  # later, but no explicit change
-        ({"decision_id": "d1", "action": "revise"}, "conflict", "d1"),  # old vocabulary is ignored
+        # The author is the only supporter: a later different value revises their own rule.
+        ({"decision_id": "d1"}, "rewrite", "d1"),
+        ({"decision_id": "d1", "action": "revise"}, "rewrite", "d1"),  # old vocabulary is ignored
         ({"decision_id": "d9"}, "add", None),  # not recalled
     ],
 )
@@ -76,13 +77,24 @@ def test_a_later_statement_that_asks_for_a_change_rewrites_the_conclusion():
 
 
 def test_a_later_statement_that_only_offers_another_option_stays_a_conflict():
-    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": _decision()}, judge=Judge("no"))
+    # Someone else supports the conclusion, so the author's alternative is a real disagreement.
+    d = _decision()
+    d.user_ids = ["user_b", "user_c"]
+    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": d}, judge=Judge("no"))
     assert plan.action == dec.OP_CONFLICT
 
 
+def test_a_sole_supporter_stating_a_different_value_rewrites_their_own_rule():
+    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": _decision()}, judge=Judge("no"))
+    assert plan.action == dec.OP_REWRITE
+    assert "只有这一位成员支持" in plan.guarded[-1]
+
+
 def test_an_unreadable_change_judgment_keeps_the_statement_as_a_conflict():
+    d = _decision()
+    d.user_ids = ["user_b", "user_c"]
     plan = dec.decide(
-        _draft(), {"decision_id": "d1"}, {"d1": _decision()}, judge=Judge(error=ModelError("x"))
+        _draft(), {"decision_id": "d1"}, {"d1": d}, judge=Judge(error=ModelError("x"))
     )
     assert plan.action == dec.OP_CONFLICT
 

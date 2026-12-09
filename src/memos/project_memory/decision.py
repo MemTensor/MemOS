@@ -8,7 +8,8 @@
     𝒲  落库前的状态转移：加入、记冲突、改定、进 history     → apply()
 
 决策没有负责人：任何成员的结论都按同样的规则处理。晚于当前结论的不同说法，只有说话人明确
-要求修改这条结论时才改定（模型判断题 explicit_change），其余记为不一致结论；早于当前结论的
+要求修改这条结论时才改定（模型判断题 explicit_change），其余记为不一致结论；当前结论只有
+这一位成员支持时，他后来换的取值按本人修订改定，不记成跟自己的不一致。早于当前结论的
 不同说法只进 history，不改当前结论。
 
 一条决策在库里是一组行：当前结论（ACTIVE），旧结论（ARCHIVED）和尚未解决的不一致结论
@@ -171,22 +172,39 @@ class Plan:
 
 _EXPLICIT_CHANGE = (
     "说话人是在明确要求修改或替换已有结论吗？说要改成什么、以某一项为准、推翻原结论、更新这条"
-    "规则，答 yes；只是提出不同看法、疑问、建议、补充，或说出自己的另一种做法而没有要求把原结论"
-    "改掉，答 no。"
+    "规则，答 yes；只是提出不同意见、疑问、建议、补充，或说出自己的另一种做法而没有要求把原结论"
+    "改掉，答 no。new.quote 可能只截到取值本身；new.message 是这条消息的原文，其中“帮我实现”"
+    "“调整现在的配置”“按这个改”之类的话也说明他在要求改掉原结论。"
 )
+
+
+def _sole_supporter(dec: Decision, user_id: str) -> bool:
+    """Whether this member is the only supporter of the current conclusion.
+
+    One person changing their own earlier statement is a revision, not a disagreement with
+    someone else: a conflict row would put them in two items at once.
+    """
+    return len(dec.user_ids) == 1 and dec.user_ids[0] == user_id
 
 
 def _explicit_change(judge: Callable | None, draft: DecisionDraft, dec: Decision) -> bool:
     """Whether the later statement asks for the conclusion to be changed.
 
     Jev answers this one: the state is two short statements and the criterion is explicit.
+    The new side carries the whole message as well as the quote: a member's correction often
+    puts the values on their own lines and the request to change in a separate sentence.
     Without a judge the answer is no, so the statement is kept as a disagreement instead of
     overwriting what the team already agreed on.
     """
     if judge is None:
         return False
     state = {
-        "new": {"name": draft.name, "content": draft.content, "quote": draft.quote},
+        "new": {
+            "name": draft.name,
+            "content": draft.content,
+            "quote": draft.quote,
+            "message": (draft.message_text or "")[:2000],
+        },
         "existing": {
             "content": dec.content,
             "quote": next((source.quote for source in dec.sources if source.quote), ""),
@@ -261,6 +279,12 @@ def decide(
         plan.action = OP_ARCHIVE
     elif _explicit_change(judge, draft, dec):
         plan.action = OP_REWRITE
+    elif _sole_supporter(dec, draft.user_id):
+        # Nobody else supports the current conclusion: the same member stating a different
+        # value later is revising their own record, so it rewrites rather than becoming a
+        # disagreement the author would hold against themselves.
+        plan.action = OP_REWRITE
+        plan.guarded.append("当前结论只有这一位成员支持，按本人修订")
     else:
         plan.action = OP_CONFLICT
 
@@ -343,6 +367,12 @@ def apply(
                     out.conflicts.remove(c)
 
     action = _action(plan.action)
+    if action == OP_CONFLICT and _sole_supporter(out, u):
+        # A conflict row would put the author in two items at once; the same member revising
+        # their own conclusion rewrites it instead.
+        action = OP_REWRITE
+        plan.action = OP_REWRITE
+        plan.guarded.append("当前结论只有这一位成员支持，按本人修订")
     if (
         action == OP_JOIN
         and plan.same_as not in (None, "current")

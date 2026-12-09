@@ -55,6 +55,7 @@ def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
         time=_iso_utc(item.get("chat_time")),
         submitter_ids=_submitters(item, item["source_refs"][0]["message_id"]),
         episode_id=episode_id,
+        message_text=item.get("message_text"),
     )
 
 
