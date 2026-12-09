@@ -25,6 +25,11 @@ def _iso_utc(value: Any) -> str:
     )
 
 
+def normalized_text(value: Any) -> str:
+    """Text with its whitespace removed, for comparing two statements of one value."""
+    return "".join(str(value or "").split())
+
+
 def _submitters(draft: dict, message_id: str) -> list[str]:
     """Submission identities belong to the quoted message, independently of its speaker."""
     ids = []

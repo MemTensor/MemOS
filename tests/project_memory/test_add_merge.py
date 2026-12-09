@@ -298,6 +298,102 @@ def test_empty_topic_adds_decision_without_calling_matcher():
     assert writer.calls == []
 
 
+def test_a_new_decision_records_its_progress_in_the_timeline():
+    plan = plan_for({"kind": "decision", "content": "Export CSV."})
+
+    change = prepare_merge(Writer(), plan)
+
+    topic = change["topics"][0]["topic"]
+    (record,) = topic["timeline"]
+    assert record["content"] == "User 新增结论「Export CSV.」"
+    assert record["derived_from"] == topic["decisions"][0]["id"]
+    assert record["derived_content"] == "Export CSV."
+    assert record["source_refs"][0]["message_id"] == "message"
+
+
+def test_a_new_decision_without_timeline_writes_no_progress():
+    plan = plan_for({"kind": "decision", "content": "Export CSV."})
+
+    change = prepare_merge(Writer(), plan, entry_types={"decision"})
+
+    assert change["topics"][0]["topic"]["timeline"] == []
+
+
+def test_an_agent_report_of_the_new_decision_is_not_recorded_twice():
+    """The rule and the Agent's report of it are one event: the synthesized record wins."""
+    plan = plan_for({"kind": "decision", "content": "Export CSV."})
+    episode = plan["assignments"][0]["episodes"][0]
+    episode["drafts"].append(
+        {
+            "kind": "timeline",
+            "draft_id": "report",
+            "content": "导出改用 Export CSV. 已经上线",
+            "quote": "导出改用 Export CSV. 已经上线",
+            "authors": ["user"],
+            "chat_time": "2026-11-19T03:05:00+00:00",
+            "source_refs": [
+                {"message_id": "reply", "source_path": "/content", "start": 0, "end": 16}
+            ],
+        }
+    )
+
+    change = prepare_merge(Writer(), plan)
+
+    topic = change["topics"][0]["topic"]
+    (record,) = topic["timeline"]
+    assert record["derived_from"] == topic["decisions"][0]["id"]
+    assert change["draft_entries"]["report"]["entries"] == []
+
+
+def test_an_agent_report_of_other_progress_stays_in_the_timeline():
+    plan = plan_for({"kind": "decision", "content": "Export CSV."})
+    episode = plan["assignments"][0]["episodes"][0]
+    episode["drafts"].append(
+        {
+            "kind": "timeline",
+            "draft_id": "report",
+            "content": "README 已更新",
+            "quote": "README 已更新",
+            "authors": ["user"],
+            "chat_time": "2026-11-19T03:05:00+00:00",
+            "source_refs": [
+                {"message_id": "reply", "source_path": "/content", "start": 0, "end": 9}
+            ],
+        }
+    )
+
+    change = prepare_merge(Writer(), plan)
+
+    contents = [row["content"] for row in change["topics"][0]["topic"]["timeline"]]
+    assert contents == ["User 新增结论「Export CSV.」", "README 已更新"]
+
+
+def test_an_agent_restatement_before_the_member_statement_records_one_progress_entry():
+    """An Agent proposal quoted before the member adopts it: the report is the record."""
+    plan = plan_for({"kind": "decision", "content": "Export CSV."})
+    episode = plan["assignments"][0]["episodes"][0]
+    decision = episode["drafts"][0]
+    decision["chat_time"] = "2026-11-19T03:10:00+00:00"
+    episode["drafts"].append(
+        {
+            "kind": "timeline",
+            "draft_id": "report",
+            "content": "Export CSV.",
+            "quote": "Export CSV.",
+            "authors": ["user"],
+            "chat_time": "2026-11-19T03:00:00+00:00",
+            "source_refs": [
+                {"message_id": "proposal", "source_path": "/content", "start": 0, "end": 11}
+            ],
+        }
+    )
+
+    change = prepare_merge(Writer(), plan)
+
+    (record,) = change["topics"][0]["topic"]["timeline"]
+    assert record["content"] == "Export CSV."
+
+
 def test_matcher_sees_all_current_decisions_including_earlier_drafts():
     plan = plan_with_disagreement({"kind": "decision", "content": "Export CSV."})
     row = plan["assignments"][0]
@@ -385,7 +481,9 @@ def test_reaffirming_updates_the_time_and_appends_the_source():
     assert (after["id"], after["content"], after["history"]) == (before["id"], "Export daily.", [])
     assert after["time"] == "2026-11-19T05:00:00+00:00"
     assert [s["message_id"] for s in after["sources"]] == ["alice-1", "alice-5"]
-    assert after["conflicts"] == [] and not topic["timeline"]
+    assert after["conflicts"] == [] and [r["content"] for r in topic["timeline"]] == [
+        "Alice 新增结论「Export daily.」"
+    ]
     # The same statement merged again adds no second source.
     again = statement(topic, "Export daily.", 5, "reaffirm")
     assert [s["message_id"] for s in again["decisions"][0]["sources"]] == ["alice-1", "alice-5"]
@@ -405,7 +503,7 @@ def test_revising_moves_the_old_conclusion_and_its_sources_to_history():
     assert (old["content"], old["sources"][0]["message_id"]) == ("Export daily.", "alice-1")
     assert old["change_sources"][0]["message_id"] == "alice-6"
     assert decision["conflicts"] == []
-    (record,) = topic["timeline"]
+    record = next(row for row in topic["timeline"] if "Export weekly." in row["content"])
     assert record["content"] == "Alice 将结论从「Export daily.」改为「Export weekly.」"
 
 
@@ -415,7 +513,7 @@ def test_a_late_older_statement_keeps_the_newer_conclusion_and_goes_to_history()
     (decision,) = late["decisions"]
     assert decision["content"] == "Export daily." and decision["user_ids"] == ["alice"]
     assert [h["content"] for h in decision["history"]] == ["Export hourly."]
-    assert not late["timeline"]
+    assert late["timeline"] == topic["timeline"]
 
 
 def test_a_revision_without_timeline_records_no_progress():
@@ -428,7 +526,8 @@ def test_a_revision_without_timeline_records_no_progress():
                               "end": 1}]}  # fmt: skip
     change = prepare_merge(writer, plan_for(draft, topic), entry_types={"decision"})
     proposed = change["topics"][0]["topic"]
-    assert proposed["decisions"][0]["content"] == "Export weekly." and not proposed["timeline"]
+    assert proposed["decisions"][0]["content"] == "Export weekly."
+    assert proposed["timeline"] == topic["timeline"]
 
 
 def test_decision_update_shows_the_original_quotes():
@@ -674,7 +773,7 @@ def test_a_disagreement_from_another_member_is_kept_as_a_conflict():
     (conflict,) = decision["conflicts"]
     assert (conflict["content"], conflict["user_ids"]) == ("Export hourly.", ["bob"])
     assert conflict["sources"][0]["message_id"] == "bob-3"
-    assert not topic["timeline"]
+    assert [r["content"] for r in topic["timeline"]] == ["Alice 新增结论「Export daily.」"]
 
 
 def test_joining_a_conflict_preserves_the_current_conclusions_sources():
@@ -802,7 +901,12 @@ def test_the_plan_records_which_draft_wrote_which_entry():
     change = prepare_merge(Writer(), plan)
 
     (decision,) = change["topics"][0]["topic"]["decisions"]
-    assert change["draft_entries"] == {"draft": {"kind": "decision", "entries": [decision["id"]]}}
+    written = change["draft_entries"]["draft"]
+    assert written["kind"] == "decision"
+    assert decision["id"] in written["entries"]
+    # The decision's progress entry is written by the same draft.
+    assert len(written["entries"]) == 2
+    assert any(entry.startswith("timeline_") for entry in written["entries"])
 
 
 def test_a_committed_draft_is_not_merged_again():
