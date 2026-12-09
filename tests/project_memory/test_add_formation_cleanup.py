@@ -67,5 +67,5 @@ def test_prune_only_missing_topics_and_commit_the_rest_after_restart(store, dele
     receipt = commit_formation(store, prepare_merge(None, pending))
     assert receipt["moved"] == {"three": kept} and receipt["created_topic_ids"] == [kept]
     assert not pending_formation_plans(store)
-    assert store.load_episode("three")["topic_id"] == kept
+    assert store.load_episode("three")["topic_ids"] == [kept]
     assert store.read_topics("space")[0]["timeline"][0]["content"] == "池大小设为 16"

@@ -198,7 +198,7 @@ class Episode:
     # 等同一会话的下一段一起判 | discarded 清空或删除后丢弃
     state: str = "open"
     closed_reason: str = ""
-    topic_id: str = ""
+    topic_ids: list[str] = field(default_factory=list)  # 归属的 Topic，可多个
     prev_message_ids: list[str] = field(default_factory=list)  # 上一段最后一轮
     prev_space_id: str = ""  # 上一轮借自别的 Space 时（会话首次写入这个 Space）
     epoch: int = 0  # 受理时 Space 的 epoch
@@ -238,7 +238,7 @@ class Episode:
             "message_ids": list(self.message_ids),
             "episode_state": self.state,
             "closed_reason": self.closed_reason,
-            "topic_id": self.topic_id,
+            "topic_ids": list(self.topic_ids),
             "prev_message_ids": list(self.prev_message_ids),
             "prev_space_id": self.prev_space_id,
             "epoch": self.epoch,
@@ -258,7 +258,7 @@ class Episode:
             message_ids=list(p.get("message_ids") or []),
             state=p.get("episode_state", "open"),
             closed_reason=p.get("closed_reason", ""),
-            topic_id=p.get("topic_id", ""),
+            topic_ids=list(p.get("topic_ids") or ([p["topic_id"]] if p.get("topic_id") else [])),
             prev_message_ids=list(p.get("prev_message_ids") or []),
             prev_space_id=p.get("prev_space_id") or "",
             epoch=int(p.get("epoch") or 0),
@@ -338,8 +338,6 @@ class DecisionDraft:
     category: str = ""
     change_reason: str | None = None
     sure: bool = True
-    final: bool = False
-    approved_by: list[str] = field(default_factory=list)
     listed: list[str] = field(default_factory=list)
     # 代码补
     user_id: str = ""
@@ -436,7 +434,7 @@ class Decision:
 
     id: str = field(default_factory=new_uuid)
     space_id: str = ""
-    topic_id: str = ""
+    topic_ids: list[str] = field(default_factory=list)
     content: str = ""
     time: str = ""
     user_ids: list[str] = field(default_factory=list)
@@ -480,11 +478,11 @@ class Decision:
                     raise InvariantError(f"不变式 1：成员 {u} 同时属于两项结论")
                 seen.add(u)
         if not self.user_ids:
-            raise InvariantError("不变式 3：当前结论的负责人不能为空")
+            raise InvariantError("不变式 3：当前结论至少有一位支持者")
 
     def to_project(self) -> dict[str, Any]:
         return {
-            "topic_id": self.topic_id,
+            "topic_ids": list(self.topic_ids),
             "space_id": self.space_id,
             "content": self.content,
             "time": self.time,
@@ -506,7 +504,7 @@ class Decision:
         return cls(
             id=node_id,
             space_id=d.get("space_id", ""),
-            topic_id=d.get("topic_id", "") or p.get("topic_id", ""),
+            topic_ids=list(d.get("topic_ids") or ([d["topic_id"]] if d.get("topic_id") else [])),
             content=d.get("content") or memory,
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),

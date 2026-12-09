@@ -1195,7 +1195,7 @@ class ProjectTopicHit(ProjectStructuredHit):
 
 
 class ProjectEntryHit(ProjectStructuredHit):
-    topic_id: str
+    topic_ids: list[str]
 
 
 class ProjectStatement(BaseModel):
@@ -1226,7 +1226,7 @@ class ProjectExperienceHit(ProjectEntryHit):
 
 class ProjectEpisodeHit(ProjectRankedHit):
     id: str
-    topic_id: str | None
+    topic_ids: list[str]
     space_id: str
     create_time: str
 
