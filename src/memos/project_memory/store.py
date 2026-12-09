@@ -1,17 +1,27 @@
 """Scoped reads from the same PostgreSQL rows that Add commits."""
 
-from collections import defaultdict
+import re
+
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
-from memos.project_dbs.item import AnyEntry, Decision, Experience, TopicFilter
+from memos.project_dbs.item import (
+    AnyEntry,
+    Decision,
+    Episode,
+    Experience,
+    Message,
+    MessageRowHit,
+    TopicFilter,
+)
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import task_at
-from memos.project_memory.index import Vector
+from memos.project_memory.index import Vector, terms
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.types import as_list
 from memos.project_memory.views import (
@@ -259,13 +269,171 @@ def _topic_preview(snap, space, order):
     return data
 
 
-def _row_messages(hits: list[tuple[float, object]], limit: int) -> list[dict]:
-    """Project each matched row back to a fragment of its message, best row per message."""
-    best: dict[tuple[str, int], tuple[float, object]] = {}
+def _evidence_terms(text: str) -> set[str]:
+    words = {
+        word.removesuffix("s") if len(word) > 3 and not word.endswith(("ss", "us", "is")) else word
+        for word in terms(text)
+    }
+    return {re.sub(r"(?:ations?|ating|ated|ate)$", "at", word) for word in words}
+
+
+_POLICY_QUERY = re.compile(
+    r"\b(?:current|standing|team[- ]wide|project[- ]wide|repo(?:sitory)?[- ]wide)\b.{0,75}"
+    r"\b(?:policy|policies|rules?|conventions?|standards?)\b|"
+    r"(?:现行|团队|项目|仓库)(?:的|通用|统一){0,2}(?:约定|规则|规范)",
+    re.IGNORECASE,
+)
+_TEAM_STATEMENT = re.compile(
+    r"\b(?:maintainers?|we agreed|it was decided|from now on|from here on|going forward|"
+    r"we all|all of us|every (?:new|public)|everyone|any future|no longer|convention changed|"
+    r"reviewers? (?:require|send|ask|hold)|reviewers? bounced|team now)\b|"
+    r"(?:维护者|团队决定|一致同意|此后|从今以后|今后|以后都|所有成员|统一要求)",
+    re.IGNORECASE,
+)
+_POLICY_CHANGE = re.compile(
+    r"\b(?:from now on|from here on|going forward|we agreed|it was (?:agreed|decided)|"
+    r"(?:rule|convention|policy) changed|(?:team|maintainers) now|no longer|"
+    r"(?:word|message) from the maintainers|reviewers? bounced)\b|"
+    r"(?:改为|统一改成|调整为|约定变更|从现在起|不再|此后|从今以后)",
+    re.IGNORECASE,
+)
+_ONE_OFF = re.compile(
+    r"\b(?:(?:for|on) this (?:one|branch|change|patch|pr)|this time|for now|"
+    r"on my (?:machine|branch)|my own|in my (?:editor|ide)|my editor|while i'm on a branch)\b|"
+    r"(?:仅限本次|这次|本次|当前分支|我个人|我的本机|我本地|我的编辑器)",
+    re.IGNORECASE,
+)
+_HISTORICAL_POLICY_QUERY = re.compile(
+    r"\b(?:exceptions?|one-off|personal overrides?|histor(?:y|ical))\b|例外|历史", re.IGNORECASE
+)
+_POLICY_STOP_WORDS = frozenset(
+    {
+        "a",
+        "about",
+        "and",
+        "are",
+        "covering",
+        "for",
+        "in",
+        "of",
+        "on",
+        "or",
+        "the",
+        "to",
+        "versus",
+        "what",
+        "which",
+    }
+)
+
+
+def _policy_focus(query: str) -> str:
+    match = list(_POLICY_QUERY.finditer(query))
+    return query[match[-1].end() :].strip(" .:：?!？。") if match else ""
+
+
+def _policy_facets(focus: str) -> list[set[str]]:
+    return [
+        words
+        for phrase in re.split(r"[,;，；、\n]+", focus, maxsplit=7)
+        if (
+            words := _evidence_terms(re.split(r"\b(?:versus|vs\.?)\s+", phrase, maxsplit=1)[0])
+            - _POLICY_STOP_WORDS
+        )
+    ]
+
+
+def _policy_choices(
+    candidates: list[tuple[float, Message, set[str]]], facets: list[set[str]]
+) -> list[int]:
+    """Pick a source for each named rule. A quoted one-off is weak evidence of standing policy."""
+    users = {i: row for i, (_, row, _) in enumerate(candidates) if row.role == "user"}
+    if not facets or not users:
+        return []
+    dates = {i: row.chat_time.timestamp() for i, row in users.items()}
+    first, last = min(dates.values()), max(dates.values())
+    sentences = {
+        i: [
+            (sentence, _evidence_terms(sentence))
+            for sentence in re.split(r"(?<=[.!?。！？])\s+|\n+", row.content)
+        ]
+        for i, row in users.items()
+    }
+    picked = []
+    for facet in facets:
+        best = []
+        for i, parts in sentences.items():
+            overlap = candidates[i][2] & facet
+            if len(overlap) < min(2, len(facet)):
+                continue
+            best_sentence = max(parts, key=lambda part: len(part[1] & facet))[0]
+            one_off = bool(_ONE_OFF.search(best_sentence))
+            official = bool(
+                _TEAM_STATEMENT.search(best_sentence) or _TEAM_STATEMENT.search(users[i].content)
+            )
+            changed = bool(_POLICY_CHANGE.search(best_sentence))
+            recency = (dates[i] - first) / max(last - first, 1)
+            priority = (
+                len(overlap) / len(facet)
+                + 0.25 * official
+                + 0.50 * changed
+                + 0.22 * recency
+                - 0.85 * one_off
+            )
+            best.append((priority, candidates[i][0], -i, i))
+        if best:
+            picked.append(max(best)[-1])
+    return list(dict.fromkeys(picked))
+
+
+def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: str) -> list[dict]:
+    """Choose original fragments that cover different parts of the query."""
+    best = {}
     for score, hit in hits:
-        key = (hit.row.conversation_key, hit.row.message_seq)
-        if key not in best or score > best[key][0]:
-            best[key] = (score, hit.row)
+        row = hit.row
+        best.setdefault((row.project_id, row.conversation_key, row.message_seq), (score, row))
+    query_words = _evidence_terms(query)
+    candidates = dict(
+        enumerate((score, row, _evidence_terms(row.content)) for score, row in best.values())
+    )
+    focus = _policy_focus(query)
+    facets = _policy_facets(focus)
+    policy = _policy_choices(list(candidates.values()), facets)[:limit]
+    if policy and len(policy) == len(facets) and not _HISTORICAL_POLICY_QUERY.search(focus):
+        # Once each requested rule has a source, keep mixed-scope messages only if
+        # they also announce a lasting change. Pure exceptions add conflicting context.
+        candidates = {
+            index: item
+            for index, item in candidates.items()
+            if index in policy
+            or not (_ONE_OFF.search(item[1].content) and not _POLICY_CHANGE.search(item[1].content))
+        }
+    frequency = Counter(word for _, _, words in candidates.values() for word in words & query_words)
+    weights = {word: 1 / count for word, count in frequency.items()}
+    covered: set[str] = set()
+    selected = []
+    emitted: set[tuple[str, str]] = set()
+    similarity = dict.fromkeys(candidates, 0.0)
+    while candidates and len(selected) < limit:
+
+        def priority(index):
+            score, row, words = candidates[index]
+            overlap = words & query_words
+            gain = sum(weights[word] for word in sorted(overlap - covered))
+            novelty = gain / (1 + gain)
+            source = 0.06 if row.role in {"user", "tool"} else 0
+            return score + 0.32 * novelty + source - 0.24 * similarity[index]
+
+        index = policy.pop(0) if policy else max(candidates, key=priority)
+        score, row, words = candidates.pop(index)
+        key = (row.project_id, " ".join(row.content.split()))
+        if key in emitted:
+            continue
+        selected.append((score, row))
+        emitted.add(key)
+        covered.update(words & query_words)
+        for i, (_, _, future) in candidates.items():
+            similarity[i] = max(similarity[i], len(words & future) / max(1, len(words | future)))
     return [
         {
             "message_id": row.message_id,
@@ -273,8 +441,19 @@ def _row_messages(hits: list[tuple[float, object]], limit: int) -> list[dict]:
             "content": row.content,
             "relativity": min(1.0, max(0.0, score)),
         }
-        for score, row in list(best.values())[:limit]
+        for score, row in selected
     ]
+
+
+def _episode_view(episode: Episode) -> dict:
+    created = episode.create_time or episode.first_chat_time
+    return {
+        "id": episode.id,
+        "space_id": episode.space_id,
+        "topic_ids": list(episode.topic_ids),
+        "content": episode.episode_summary or "",
+        "create_time": created.isoformat(),
+    }
 
 
 class RetrievalStore:
@@ -455,6 +634,40 @@ class RetrievalStore:
             hits.append(Hit("topics", data, -rank, current, entries=related))
         return hits, partial
 
+    def search_episodes(
+        self,
+        scope: Scope,
+        query: str,
+        vector: Vector | None,
+        limit: int,
+        threshold: float,
+        filters: list[TopicFilter] | None = None,
+    ) -> list[dict]:
+        spaces = list(scope.spaces or ())
+        with self.db.transaction(budget(100)) as cur:
+            lexical = self.db.search_episodes_by_fulltext(
+                cur, spaces, query, limit, filters=filters
+            )
+            semantic = []
+            if vector is not None:
+                try:
+                    with self.db.savepoint(cur, budget(45)):
+                        semantic = self.db.search_episodes_by_embedding(
+                            cur, spaces, vector.values, limit, filters=filters
+                        )
+                except QueryAbortedError:
+                    pass
+        ranked = {hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical}
+        for hit in semantic:
+            if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
+                ranked[hit.episode.id] = (hit.score, hit.episode)
+        ordered = sorted(ranked.values(), key=lambda item: (-item[0], item[1].id))
+        return [
+            {**_episode_view(episode), "relativity": min(1.0, score)}
+            for score, episode in ordered[:limit]
+            if score >= threshold
+        ]
+
     def search_messages(
         self,
         scope: Scope,
@@ -465,11 +678,21 @@ class RetrievalStore:
         filters: list[TopicFilter] | None = None,
     ) -> list[dict]:
         spaces = list(scope.spaces or ())
-        top_k = max(10, limit * 2)
+        top_k = max(20, limit * 3)
         with self.db.transaction(budget(240)) as cur:
             lexical = self.db.search_message_rows_by_fulltext(
                 cur, spaces, query, top_k=top_k, filters=filters
             )
+            if focus := _policy_focus(query):
+                try:
+                    with self.db.savepoint(cur, budget(45)):
+                        lexical.extend(
+                            self.db.search_message_rows_by_fulltext(
+                                cur, spaces, focus, top_k=top_k, filters=filters
+                            )
+                        )
+                except QueryAbortedError:
+                    pass
             semantic = []
             if vector is not None:
                 try:
@@ -479,16 +702,27 @@ class RetrievalStore:
                         )
                 except QueryAbortedError:
                     pass  # The text index also covers rows without an embedding.
-            ranked = {hit.row.id: (hit.score / (hit.score + 0.1), hit) for hit in lexical}
-            for hit in semantic:
-                current = ranked.get(hit.row.id)
-                if current is None or hit.score > current[0]:
-                    ranked[hit.row.id] = (hit.score, hit)
+                try:
+                    with self.db.savepoint(cur, budget(45)):
+                        semantic.extend(
+                            self.db.search_turns_by_embedding(
+                                cur, spaces, vector.values, top_k=limit, filters=filters
+                            )
+                        )
+                except QueryAbortedError:
+                    pass
+            ranked = {}
+            for hits, is_lexical in ((lexical, True), (semantic, False)):
+                for hit in hits:
+                    score = hit.score / (hit.score + 0.1) if is_lexical else hit.score
+                    current = ranked.get(hit.row.id)
+                    if current is None or score > current[0]:
+                        ranked[hit.row.id] = (score, hit)
             hits = sorted(
                 (item for item in ranked.values() if item[0] >= threshold),
                 key=lambda item: -item[0],
             )
-            evidence = _row_messages(hits, limit)
+            evidence = _row_messages(hits, limit, query)
         return evidence
 
     def read_message(
@@ -558,7 +792,21 @@ class RetrievalStore:
             return {**topic_detail(header, topic.space_id, _items(snap), True), "kind": "topic"}
         entry = self.db.get_entry(memory_id)
         if entry is None:
-            return None
+            episodes = self.db.find_episode(memory_id, scope.params()["spaces"])
+            if not episodes:
+                return None
+            episode = episodes[0]
+            created = episode.create_time or episode.first_chat_time
+            updated = max(created, episode.last_chat_time)
+            if time_filter and not time_filter.matches(created, updated):
+                return None
+            return {
+                **_episode_view(episode),
+                "kind": "episode",
+                "item_type": "episode",
+                "update_time": updated.isoformat(),
+                "episode_text": episode.content,
+            }
         if time_filter and not time_filter.matches(entry.create_time, entry.update_time):
             return None
         topics = self.db.get_topics_detail(None, list(entry.topic_ids), with_entries=False)

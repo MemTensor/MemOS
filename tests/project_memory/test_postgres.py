@@ -282,7 +282,16 @@ def test_project_search_contract(client, service):
     assert datetime.fromisoformat(decision["history"][0]["create_time"]) == datetime.fromisoformat(
         "2021-05-01T00:00:00+00:00"
     )
-    assert project["episodes"] == project["messages"] == []
+    (episode,) = project["episodes"]
+    assert (episode["id"], episode["topic_ids"], episode["content"]) == (
+        "ep",
+        ["topic_db"],
+        "release summary",
+    )
+    episode_detail = get(client, episode["id"]).json()["data"]
+    assert episode_detail["item_type"] == "episode"
+    assert episode_detail["topic_ids"] == episode["topic_ids"]
+    assert project["messages"] == []
     (experience,) = search(client, "cache", relativity=0).json()["data"]["project_mem"][
         "experiences"
     ]
@@ -918,6 +927,8 @@ def test_project_search_time_window(client, service):
             UPDATE project_entries SET create_time='2021-01-01Z', update_time='2021-02-01Z';
             UPDATE messages SET create_time='2021-01-01Z', update_time='2021-02-01Z',
                                 embedding='[1,0,0]';
+            UPDATE episodes SET create_time='2021-01-01Z',
+                                first_chat_time='2021-01-01Z', last_chat_time='2021-02-01Z';
         """)
 
     def hits(condition):
@@ -927,7 +938,7 @@ def test_project_search_time_window(client, service):
 
     matched = hits({"and": [{"created_at": {"lt": "2021-02-01"}}, {"updated_at": "2021-02-01"}]})
     assert [row["id"] for row in matched["topics"]] == ["topic_db"]
-    assert matched["decisions"] and matched["messages"]
+    assert matched["decisions"] and matched["messages"] and matched["episodes"]
     for condition in (
         {"created_at": {"gte": "2021-02-01"}},
         {"or": [{"updated_at": {"gt": "2021-02-01"}}, {"updated_at": {"lt": "2021-02-01"}}]},

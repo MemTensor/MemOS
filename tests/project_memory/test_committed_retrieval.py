@@ -294,3 +294,34 @@ def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup
     assert [d.id for d in snapshot.decisions] == ["conflicted", "shared", "plain"]
     assert [e.id for e in snapshot.experiences] == ["verified", "low"]
     assert [t.id for t in snapshot.timeline] == ["early", "late"]
+
+
+def test_episode_search_and_detail_check_scope_and_own_time(setup):
+    from memos.project_memory.views import parse_time_filter
+
+    store, _, retrieval, tenant, space, project_db = setup
+    _episode(store, space, "episode-original", "Record the release rollback procedure")
+    with store.transaction() as cursor:
+        cursor.execute(
+            """UPDATE episodes SET episode_summary=%s, content=%s, create_time='2026-03-02T00:00Z',
+                    last_chat_time='2026-03-06T00:00Z', embedding='[0.1,0.2,0.3]'
+               WHERE id=%s""",
+            ("Published release rollback procedure", "Complete rollback turn", "episode-original"),
+        )
+    scope = Scope(tenant, (space,))
+    other = Scope(tenant, (project_db.create_space(tenant, "Other").id,))
+    vector = Vector(model="fixture", values=[0.1, 0.2, 0.3])
+    valid = parse_time_filter({"and": [{"updated_at": {"gte": "2026-03-05T00:00:00Z"}}]})
+    excluded = parse_time_filter({"and": [{"created_at": {"gte": "2026-03-05T00:00:00Z"}}]})
+    (hit,) = retrieval.search_episodes(scope, "rollback", None, 5, 0.45, [valid])
+    assert hit["id"] == "episode-original"
+    assert retrieval.search_episodes(scope, "unrelated", vector, 5, 0.45, [valid]) == [
+        {**hit, "relativity": 1.0}
+    ]
+    assert retrieval.search_episodes(scope, "rollback", vector, 5, 0.45, [excluded]) == []
+    assert retrieval.search_episodes(other, "rollback", vector, 5, 0.45) == []
+    detail = retrieval.get(scope, hit["id"], valid)
+    assert detail["kind"] == "episode"
+    assert detail["episode_text"] == "Complete rollback turn"
+    assert retrieval.get(scope, hit["id"], excluded) is None
+    assert retrieval.get(other, hit["id"]) is None

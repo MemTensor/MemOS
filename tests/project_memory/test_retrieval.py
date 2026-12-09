@@ -90,3 +90,84 @@ def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
     assert getattr(app.state, "project_retrieval", None) is None
     with project_retrieval_lifespan(app, {}):  # no database at all: retrieval stays off
         assert getattr(app.state, "project_retrieval", None) is None
+
+
+def test_evidence_shortlist_covers_distinct_requirements_and_prefers_original_instruction():
+    from types import SimpleNamespace
+
+    from memos.project_memory.store import _row_messages
+
+    rows = [
+        ("ack", "assistant", "Use earlier API export settings for package public names."),
+        ("export", "user", "Use earlier API export settings for package public names."),
+        ("similar", "assistant", "I will use the API export settings for package public names."),
+        ("docs", "user", "Update the developer reference when adding a public function."),
+        ("annotations", "user", "All new test functions require a return annotation."),
+    ]
+    hits = [
+        (
+            0.99 - index * 0.02,
+            SimpleNamespace(
+                row=SimpleNamespace(
+                    project_id="p",
+                    conversation_key="c",
+                    message_id=key,
+                    message_seq=index,
+                    role=role,
+                    content=body,
+                    turn_seq=index,
+                ),
+            ),
+        )
+        for index, (key, role, body) in enumerate(rows)
+    ]
+
+    result = _row_messages(
+        hits, 3, "API export settings, developer reference, test return annotation"
+    )
+    assert {row["message_id"] for row in result} == {"export", "docs", "annotations"}
+
+
+def test_current_policy_search_covers_later_team_updates_without_promoting_a_one_off():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from memos.project_memory.store import _row_messages
+
+    rows = [
+        (
+            "legacy",
+            2,
+            "The team requires test comments, no docstrings. Keep the API export frozen.",
+        ),
+        ("test-current", 3, "We agreed all new tests get a one-line docstring from now on."),
+        (
+            "export-current",
+            3,
+            "From now on every public name is exported by the top-level package.",
+        ),
+        ("local-exception", 6, "Leave it out of the top-level package export for this one."),
+    ]
+    candidates = [
+        (
+            0.95 - index * 0.025,
+            SimpleNamespace(
+                row=SimpleNamespace(
+                    project_id="p",
+                    conversation_key="c",
+                    message_id=key,
+                    message_seq=index,
+                    role="user",
+                    content=body,
+                    chat_time=datetime(2026, 3, day, tzinfo=timezone.utc),
+                ),
+            ),
+        )
+        for index, (key, day, body) in enumerate(rows)
+    ]
+    result = _row_messages(
+        candidates,
+        3,
+        "Find the current team conventions covering test docstrings versus comments, top-level package exports.",
+    )
+    assert [row["message_id"] for row in result] == ["test-current", "export-current", "legacy"]
