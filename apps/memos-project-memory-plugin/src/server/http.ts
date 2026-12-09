@@ -7,6 +7,7 @@ import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, currentRuntimeRevision } from '../runtime/revision.ts';
 import { maxBodyBytes } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
+import { memorySpaces, memoryPage } from './memory-browser.ts';
 
 const maxBusinessRequests = 16;
 const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
@@ -99,6 +100,10 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     const path = url.pathname;
     if (path === '/api/health')
         return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION, runtimeRevision, pid: process.pid });
+    if (method === 'GET' && path === '/api/memories/spaces')
+        return json(await memorySpaces(service));
+    if (method === 'GET' && (path === '/api/memories/topics' || path === '/api/memories/entries'))
+        return json(await memoryPage(service, url.searchParams, path === '/api/memories/topics' ? 'topics' : 'entries'));
     if (path === '/api/diagnostics' && method === 'GET')
         return json(service.store.cloudDiagnostics.list({ endpoint: url.searchParams.get('endpoint') ?? '', page: Number(url.searchParams.get('page') ?? 1), size: Number(url.searchParams.get('size') ?? 50) }));
     if (path === '/api/diagnostics/export' && method === 'GET')
@@ -202,6 +207,8 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json({ ok: true });
     }
     if (path.startsWith('/api/adapters')) {
+        if (path === '/api/adapters/codex-cli/authorization' && method === 'GET')
+            return json(await service.codexAuthorization());
         if (path === '/api/adapters/installed' && method === 'GET')
             return json(await service.installedAdapters());
         const installer = await import('../adapters/installer.ts');

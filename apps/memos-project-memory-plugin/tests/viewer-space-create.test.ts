@@ -55,6 +55,44 @@ async function harness() {
 }
 const body = (request: Request) => JSON.parse(request.options.body);
 
+for (const [name, domain] of [['', ''], ['Explicit name', ''], ['', '编程'], ['Explicit name', '编程']]) {
+  test(`Viewer creates with optional name=${JSON.stringify(name)} and domain=${JSON.stringify(domain)}`, async () => {
+    const h = await harness();
+    h.form.elements.spaceName.value = name!;
+    h.form.elements.domain.value = domain!;
+    h.app.setProjectSpaceMode('create');
+    assert.equal(h.form.elements.spaceName.required, false);
+    assert.equal(h.form.elements.domain.required, false);
+    assert.equal(h.form.elements.submit.disabled, false);
+    assert.equal(h.node('#project-directory').textContent, '/first');
+    assert.equal(h.node('#project-directory').hidden, false);
+    await h.submit();
+    assert.equal(h.node('#space-create-dialog').open, true);
+    assert.equal(h.node('#space-confirm-name').textContent, name || 'first');
+    assert.equal(h.node('#space-confirm-domain').textContent, domain || '未指定');
+    assert.match(h.node('#space-confirm-project').textContent, /\/first/);
+    const confirming = h.click('#space-create-confirm');
+    assert.equal(h.requests.length, 1);
+    assert.deepEqual(body(h.requests[0]!), {
+      name: 'First', root: '/first', agentType: 'codex-cli', spaceName: name,
+      ...(domain ? { domain } : {}),
+    });
+    h.requests[0]!.finish({ id: 'project', scopeId: 'scope', root: '/first', spaceName: 'Server final name' });
+    await confirming;
+    assert.match(h.node('#notice').textContent, /Server final name/);
+    assert.match(h.node('#notice').textContent, /\/first/);
+    assert.equal(h.app.reloadCount, 1);
+  });
+}
+
+test('binding an existing Space still requires its ID', async () => {
+  const h = await harness();
+  h.app.setProjectSpaceMode('bind');
+  assert.equal(h.form.elements.submit.disabled, true);
+  await h.submit();
+  assert.deepEqual(h.requests, []);
+});
+
 test('a known created Space ID survives binding failure and retry uses only existing binding', async () => {
   const h = await harness(); h.app.setProjectSpaceMode('create'); h.form.elements.spaceName.value = '已创建空间'; await h.submit();
   const confirming = h.click('#space-create-confirm');

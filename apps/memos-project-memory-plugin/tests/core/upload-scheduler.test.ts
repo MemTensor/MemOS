@@ -12,7 +12,7 @@ async function setup(t: TestContext) {
     service.configure({ apiKey: 'fixture-key' });
     service.store.setSpaceDomains(service.config.value.baseUrl, 'A', ['编程']);
     service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'qwen-code');
-    service.cloud.call = async () => ({ success: true, task_id: 'task', status: 'completed', memory_views: { project: { open_episode_messages: 0 } } }) as any;
+    service.cloud.call = async () => ({ success: true, task_id: 'task', status: 'completed', memory_views: { project: { } } }) as any;
     const record = async (id: string) => {
         const event = { agentType: 'qwen-code', nativeSessionId: id, cwd: '/project', turnKey: id };
         await service.event({ ...event, event: 'turn-start', records: [{ sourceId: id, raw: { role: 'user', content: id, timestamp: new Date().toISOString() } }] });
@@ -27,7 +27,7 @@ test('retries grow beyond two attempts without blocking another task or ignoring
     await record('A'); await record('B');
     const calls: string[] = [];
     service.cloud.call = async (endpoint, body: any) => {
-        if (endpoint === 'get/status') return { status: 'completed', memory_views: { project: { open_episode_messages: 0 } } } as any;
+        if (endpoint === 'get/status') return { status: 'completed', memory_views: { project: { } } } as any;
         const id = body.messages[0].content; calls.push(id);
         if (id === 'A') throw Object.assign(new Error('busy'), { httpStatus: 429, retryAfterMs: 12000 });
         return { success: true, task_id: 'task-B' } as any;
@@ -62,21 +62,20 @@ async function settle() {
     for (let i = 0; i < 15; i++) await new Promise<void>(resolve => setImmediate(resolve));
 }
 
-test('background wake uploads a new task while an earlier status poll waits, without overlapping uploads', async t => {
+test('background wake uploads new tasks without polling accepted receipts or overlapping uploads', async t => {
     const { service, record } = await setup(t);
     t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.now() });
     const sent: string[] = [];
-    let finishPoll: ((value: any) => void) | undefined;
     let finishUpload: ((value: any) => void) | undefined;
     service.cloud.call = async (endpoint, body: any) => {
-        if (endpoint === 'get/status') return new Promise(resolve => { finishPoll = resolve; });
+        assert.notEqual(endpoint, 'get/status');
         sent.push(body.messages[0].content);
         if (sent.length === 2) return new Promise(resolve => { finishUpload = resolve; });
         return { success: true, task_id: 'task-A' } as any;
     };
     service.start(); await record('A');
     t.mock.timers.tick(0); await settle(); t.mock.timers.tick(0); await settle();
-    assert.deepEqual(sent, ['A']); assert.ok(finishPoll);
+    assert.deepEqual(sent, ['A']);
     await record('B'); t.mock.timers.tick(0); await settle();
     assert.deepEqual(sent, ['A', 'B']); assert.ok(finishUpload);
     await record('C'); t.mock.timers.tick(0); await settle();
@@ -85,7 +84,6 @@ test('background wake uploads a new task while an earlier status poll waits, wit
     t.mock.timers.tick(0); await settle();
     assert.deepEqual(sent, ['A', 'B', 'C']);
     const stopping = service.stop();
-    finishPoll!({ status: 'completed', memory_views: { project: { open_episode_messages: 0 } } });
     await stopping;
 });
 

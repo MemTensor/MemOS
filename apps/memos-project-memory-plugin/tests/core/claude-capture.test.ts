@@ -49,9 +49,10 @@ test('Claude captures each native message once, waits for Stop flush and uploads
   await appendFile(s.path, line(assistant('final', [{ type: 'text', text: 'finished' }])) + line(end()));
   await s.service.sync();
   const batch = s.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed'); assert.equal(batch.attempts, 1);
+  assert.equal(batch.status, 'accepted'); assert.equal(batch.attempts, 1);
   assert.deepEqual(s.uploads[0]?.space_ids, ['space']);
-  assert.deepEqual(s.uploads[0]?.messages, batch.messages);
+  assert.deepEqual(s.uploads[0]?.messages, batch.messages.map(message =>
+    message.role === 'assistant' && message.tool_calls?.length ? { ...message, content: [] } : message));
   const raw = s.service.store.rows('SELECT id,sourceId,raw,message FROM traces ORDER BY id');
   assert.equal(raw.length, 8); assert.equal(new Set(raw.map(r => r.sourceId)).size, 8);
   assert.equal(batch.messages.filter(m => m.role === 'user').length, 1);

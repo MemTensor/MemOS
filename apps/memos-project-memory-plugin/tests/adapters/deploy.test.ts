@@ -55,7 +55,7 @@ test('deployment updates only recorded active adapters and never installs detect
   assert.deepEqual(await readManifest(options.home, 'codex-cli'), { installed: false });
 });
 
-test('deployment replaces the legacy Skill set in its recorded directory and preserves customized old references', async t => {
+test('deployment replaces the legacy Skill set in its recorded directory including customized old references', async t => {
   const options = await fixture(t);
   const root = join(options.home, 'custom-skills');
   const files: InstalledFile[] = [];
@@ -79,12 +79,12 @@ test('deployment replaces the legacy Skill set in its recorded directory and pre
   assert.deepEqual(current.skillFiles!.filter(file => file.path.endsWith('/SKILL.md')).map(file => file.path).sort(),
     ['memos-admin', 'memos-kb', 'memos-memory', 'memos-space'].map(name => join(root, name, 'SKILL.md')));
   for (const file of files.slice(0, -1)) await assert.rejects(readFile(file.path), { code: 'ENOENT' });
-  assert.equal(await readFile(customized, 'utf8'), 'local changes');
+  await assert.rejects(readFile(customized), { code: 'ENOENT' });
   assert.ok(!current.skillFiles!.some(file => file.path === customized));
   assert.equal((await updateInstalledAdapters(options))[0]?.status, 'unchanged');
 });
 
-test('deployment upgrades owned skills, repairs missing files and removes only unchanged obsolete files', async t => {
+test('deployment upgrades Skills, repairs missing files and removes all obsolete files in the bundle', async t => {
   const options = await fixture(t);
   await installAdapter('claude-code', options);
   const old = await makeOld(options.home, 'claude-code');
@@ -103,13 +103,13 @@ test('deployment upgrades owned skills, repairs missing files and removes only u
   assert.equal(await readFile(old.path, 'utf8'), old.expected);
   assert.equal(await readFile(missing, 'utf8'), expectedReference);
   await assert.rejects(readFile(obsolete), { code: 'ENOENT' });
-  assert.equal(await readFile(customized, 'utf8'), 'user changed the retired file');
+  await assert.rejects(readFile(customized), { code: 'ENOENT' });
   const current = await readManifest(options.home, 'claude-code');
   assert.equal(current.skillFiles!.find(file => file.path === old.path)?.hash, hash(old.expected));
   assert.ok(!current.skillFiles!.some(file => file.path === obsolete));
 });
 
-test('deployment retains user-edited current skills and leaves the entire adapter unchanged on conflict', async t => {
+test('deployment replaces edited MemOS Skills while retaining the host configuration', async t => {
   const options = await fixture(t);
   await installAdapter('claude-code', options);
   const old = await makeOld(options.home, 'claude-code');
@@ -119,11 +119,10 @@ test('deployment retains user-edited current skills and leaves the entire adapte
   const previousConfig = await readFile(old.manifest.configPath!, 'utf8');
 
   const result = await updateInstalledAdapters(options);
-  assert.equal(result[0]?.status, 'failed');
-  assert.ok(result[0]?.error?.includes(edited), 'failure identifies the conflicting file');
-  assert.equal(await readFile(edited, 'utf8'), 'My custom skill text');
-  assert.equal(await readFile(old.path, 'utf8'), 'Previously installed MemOS skill.\n');
-  assert.equal(await readFile(manifestPath(options.home, 'claude-code'), 'utf8'), previousManifest);
+  assert.equal(result[0]?.status, 'updated');
+  assert.notEqual(await readFile(edited, 'utf8'), 'My custom skill text');
+  assert.equal(await readFile(old.path, 'utf8'), old.expected);
+  assert.notEqual(await readFile(manifestPath(options.home, 'claude-code'), 'utf8'), previousManifest);
   assert.equal(await readFile(old.manifest.configPath!, 'utf8'), previousConfig);
 });
 
@@ -290,7 +289,7 @@ test('an active installation lock rejects deployment before writing any adapter 
 });
 
 
-test('deployment CLI reports no installations, successful updates and conflicting file failures with correct exit codes', async t => {
+test('deployment CLI reports no installations, successful updates and invalid configuration failures with correct exit codes', async t => {
   const options = await fixture(t);
   const entry = fileURLToPath(new URL('../../src/runtime/deploy.ts', import.meta.url));
   const run = () => spawnSync(process.execPath, [entry], {
@@ -310,10 +309,11 @@ test('deployment CLI reports no installations, successful updates and conflictin
   assert.equal(await readFile(old.path, 'utf8'), old.expected);
 
   await writeFile(old.path, 'My customized skill');
+  await writeFile(old.manifest.configPath!, '{ invalid JSON');
   const failed = run();
   assert.equal(failed.status, 1, failed.stderr);
   assert.match(failed.stderr, /\[失败\] claude-code/);
-  assert.ok(failed.stderr.includes(await realpath(old.path)), 'failure identifies the conflicting file');
+  assert.match(failed.stderr, /JSON|position|property|Unexpected/);
   assert.equal(await readFile(old.path, 'utf8'), 'My customized skill');
 });
 
@@ -332,7 +332,7 @@ test('deployment rejects non-object JSON configuration and hook containers witho
   }
 });
 
-test('retired file symlinks preserve their targets, including broken links, without blocking independent updates', async t => {
+test('retired Skill symlinks are removed without touching their external targets', async t => {
   const options = await fixture(t);
   await installAdapter('claude-code', options);
   await installAdapter('codex-cli', options);
@@ -349,8 +349,7 @@ test('retired file symlinks preserve their targets, including broken links, with
   assert.ok(results.every(result => result.status === 'updated'), JSON.stringify(results));
   assert.equal(await readFile(target, 'utf8'), 'old-owned');
   for (const link of links) {
-    assert.ok((await lstat(link)).isSymbolicLink());
-    assert.ok(results.find(result => result.id === 'claude-code')!.instructions?.some(text => text.includes(link)));
+    await assert.rejects(lstat(link), { code: 'ENOENT' });
   }
   await assert.rejects(readFile(join(options.home, 'absent-target.txt')), { code: 'ENOENT' });
 });

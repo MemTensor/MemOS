@@ -15,6 +15,6 @@ export async function preparePrime(options: { home?: string } = {}): Promise<Ins
     manifest: { installed: true, files: writes.map(item => ({ path: item.path, hash: digest(item.text) })) },
     writes, configs: [], instructions: [
     '请重新启动 Prime Agent 或执行 /reload 加载项目记忆 Skill，按原来的终端方式对话即可。',
-    '在 Viewer 中绑定当前 Prime Agent 项目与 Space，并保持本地插件服务运行；本轮结束且原生轨迹完整后自动上传。',
+    '保持本地插件服务运行；当前项目未绑定时自动创建并绑定 Space，按设置补传历史，完整轮次结束后自动上传。',
   ] };
 }

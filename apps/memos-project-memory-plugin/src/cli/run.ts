@@ -1,6 +1,6 @@
 import { maxBodyBytes, serviceRequest } from '../adapters/_shared/client.ts';
 import { projectContext, searchCurrentTurn } from './context.ts';
-import { readAddArgs } from './add-input.ts';
+import { readAddArgs, readCorrectArgs } from './add-input.ts';
 import { runPersonal, hasHostIdentity, outputOptions, help, readSearchArgs } from './personal.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
 import type { AddResult, BindResult, UnbindResult, SpacesResult, SearchResult } from '../server/service.ts';
@@ -25,7 +25,7 @@ export async function run(args: string[], request: Request = serviceRequest, env
             case 'create': return create(options, request, env);
         }
     }
-    if (args[0] === 'add' && hasHostIdentity(env)) return add(args.slice(1), request, env);
+    if ((args[0] === 'add' || args[0] === 'correct') && hasHostIdentity(env)) return add(args.slice(1), request, env, args[0]);
     if (args[0] === 'search' && (hasHostIdentity(env) || args.includes('--session-id'))) return search(args.slice(1), request, env);
     return runPersonal(args, request, env);
 }
@@ -41,11 +41,11 @@ async function search(args: string[], request: Request, env: NodeJS.ProcessEnv):
     } catch { return fail('UNAVAILABLE', '记忆检索暂不可用'); }
 }
 
-async function add(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<AddResult> {
+async function add(args: string[], request: Request, env: NodeJS.ProcessEnv, command: 'add' | 'correct'): Promise<AddResult> {
     const fail = (status: AddResult['status'], message: string): AddResult => ({ ok: false, status, data: null, error: { message } });
     let material: Awaited<ReturnType<typeof readAddArgs>>;
     try {
-        material = await readAddArgs(args);
+        material = await (command === 'correct' ? readCorrectArgs : readAddArgs)(args);
     } catch (error) {
         return fail('INVALID_INPUT', error instanceof Error ? error.message : '无效的记忆输入');
     }
@@ -68,18 +68,18 @@ async function create(args: string[], request: Request, env: NodeJS.ProcessEnv):
     const params: Record<string, string> = {};
     for (let i = 0; i < args.length; i += 2) {
         const key = args[i]!, value = args[i + 1];
-        if (!['--context', '--name', '--domain'].includes(key) || value === undefined || params[key] !== undefined) return fail('INVALID_INPUT', '创建参数无效');
+        if (!['--context', '--name', '--domain'].includes(key) || value === undefined || value.startsWith('--') || params[key] !== undefined) return fail('INVALID_INPUT', '创建参数无效');
         params[key] = value;
     }
-    if (!params['--name']?.trim() || !params['--domain']?.trim()) return fail('INVALID_INPUT', '创建前必须由用户明确 Space 名称和领域');
-    if (Array.from(params['--domain'].trim()).length > 24) return fail('INVALID_INPUT', '领域名称须为 1–24 个字符');
+    const name = params['--name']?.trim(), domain = params['--domain']?.trim();
+    if (domain && Array.from(domain).length > 24) return fail('INVALID_INPUT', '领域名称不能超过 24 个字符');
     let identity;
     try {
         identity = await projectContext(request, env, params['--context']);
         if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
     } catch { return fail('UNAVAILABLE', '无法取得当前项目身份'); }
     try {
-        return await request<CreateResult>('/api/create', { ...identity, name: params['--name'].trim(), domain: params['--domain'].trim() });
+        return await request<CreateResult>('/api/create', { ...identity, ...(name ? { name } : {}), ...(domain ? { domain } : {}) });
     } catch { return fail('CREATE_UNCERTAIN', '项目空间创建结果未确认；请核对创建结果，不要自动重试'); }
 }
 

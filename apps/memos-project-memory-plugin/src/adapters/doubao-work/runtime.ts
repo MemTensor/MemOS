@@ -5,8 +5,9 @@ import { isNativeInstalled } from '../_shared/native-install.ts';
 import { homedir } from 'node:os';
 import { getProfile } from '../registry.ts';
 import { DoubaoHost } from './host.ts';
-import type { CreationContext } from '../../storage/create-contexts.ts';
+import type { CreationContext, CreationIdentity } from '../../storage/create-contexts.ts';
 import { captureDoubaoTurn, doubaoChatCachePath, doubaoSessionsPath } from './capture.ts';
+import { connectionError } from '../../config/config.ts';
 
 export class DoubaoRuntime {
   private readonly store: Store;
@@ -20,8 +21,11 @@ export class DoubaoRuntime {
   private sourcesChanged = false;
   private outcomes = new Map<string, 'complete' | 'pending' | 'inactive'>();
   private running?: Promise<void>;
+  private initialize?: (identity: CreationIdentity) => Promise<void>;
+  private observingSince = Date.now();
+  private observed = new Set<string>();
 
-  constructor(store: Store, home?: string) { this.store = store; this.home = home; }
+  constructor(store: Store, home?: string, initialize?: (identity: CreationIdentity) => Promise<void>) { this.store = store; this.home = home; this.initialize = initialize; }
 
   private enabled() {
     return !this.closed && this.store.memory.all().some(scope => scope.agentType === 'doubao-work'
@@ -40,7 +44,7 @@ export class DoubaoRuntime {
 
   private async reconfigure() {
     const revision = ++this.revision;
-    const installed = this.enabled() && await this.installed();
+    const installed = (this.initialize || this.enabled()) && await this.installed();
     if (this.closed || revision !== this.revision) return;
     if (!installed) { this.stop(); return; }
     this.outcomes.clear();
@@ -128,6 +132,19 @@ export class DoubaoRuntime {
       this.sourcesChanged = false;
       await host.refresh();
       if (host !== this.host) continue;
+      if (this.initialize && !this.store.config?.value.paused && (!this.store.config || !connectionError(this.store.config.value))) {
+        const candidates = [...host.activeTurns(), ...host.completed().filter(turn => turn.endedAt >= this.observingSince)];
+        const visible = new Set(candidates.map(turn => JSON.stringify([turn.sessionId, turn.questionId, turn.root])));
+        for (const key of this.observed) if (!visible.has(key)) this.observed.delete(key);
+        for (const turn of candidates) {
+          if (host !== this.host || revision !== this.revision) break;
+          const key = JSON.stringify([turn.sessionId, turn.questionId, turn.root]);
+          if (this.observed.has(key)) continue;
+          await this.initialize({ agentType: 'doubao-work', nativeSessionId: turn.sessionId, cwd: turn.root,
+            event: 'turn-start', nativeTurnId: turn.questionId, createdAt: new Date(turn.startedAt).toISOString() });
+          this.observed.add(key);
+        }
+      }
       const pending = new Set<string>();
       const retained = new Set<string>();
       for (const turn of host.completed()) {

@@ -112,8 +112,7 @@ export class AutomaticHistory {
             FROM auto_history_jobs j JOIN bindings b ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff
             LEFT JOIN batch_deliveries d ON d.batchId=j.batchId AND d.spaceId=j.spaceId AND d.connectionId=b.connectionId
             WHERE b.connectionId=? AND j.phase IN ('scan','upload')
-              AND (j.batchId IS NULL OR d.status NOT IN ('pending','sending','accepted')
-                   OR (d.status='accepted' AND d.processingStatus='accumulating'))
+              AND (j.batchId IS NULL OR d.status NOT IN ('pending','sending'))
             ORDER BY j.id`, this.store.connectionId()) as unknown as Job[];
         if (!candidates.length || this.store.captureCapacity().status === 'stopped') return;
         // A rebind must observe the final receipt of a request already sent to the same destination.

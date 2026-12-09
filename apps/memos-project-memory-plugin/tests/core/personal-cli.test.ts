@@ -101,6 +101,14 @@ test('invalid CLI fields and deferred project semantics never contact the local 
     assert.deepEqual(calls, []);
 });
 
+test('personal list refuses a page larger than the engineering API limit before local HTTP', async () => {
+    const { calls, request } = recorder();
+    assert.equal((await run(['list', '--size', '51'], request, {})).status, 'INVALID_INPUT');
+    assert.equal(calls.length, 0);
+    assert.equal((await run(['list', '--size', '50'], request, {})).ok, true);
+    assert.equal(calls[0]!.body.input.size, 50);
+});
+
 test('existing host search routing and malformed host identities cannot fall back to personal memory', async () => {
     const { calls, request } = recorder();
     assert.equal((await run(['search', 'q'], request, { MEMOS_PM_SESSION_ID: 'session', MEMOS_PM_CONVERSATION_ID: 'turn' })).ok, true);
@@ -156,7 +164,7 @@ test('real CLI subprocesses send stdin and KB JSON via local server and support 
     });
     const cloudUrl = await listen(cloud);
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
-    service.configure({ personalBaseUrl: cloudUrl, apiKey: 'fixture-key' });
+    service.configure({ baseUrl: cloudUrl, apiKey: 'fixture-key' });
     const local = createLocalServer(service);
     const localUrl = await listen(local);
     t.after(async () => {
@@ -181,7 +189,7 @@ test('real CLI subprocesses send stdin and KB JSON via local server and support 
     }
     const add = JSON.parse(await invoke(['add', '--input', '-', '--format', 'json'], JSON.stringify({ messages: [{ role: 'user', content: 'stdin material' }] })));
     assert.equal(add.data.data.task_id, 'stdin-task');
-    assert.deepEqual(cloudRequests[0], { url: '/add/message', body: { messages: [{ role: 'user', content: 'stdin material' }], conversation_id: service.config.value.personalDefaults?.conversation_id || 'memos-cli-default', user_id: 'memos-cli' } });
+    assert.deepEqual(cloudRequests[0], { url: '/add/message', body: { messages: [{ role: 'user', content: 'stdin material' }], user_id: 'memos-cli' } });
     const kb = JSON.parse(await invoke(['kb', 'add-file', '--kb-id', 'kb-one', '--files', '["https://example.invalid/file"]']));
     assert.deepEqual(kb.data.data.file_ids, ['file-one']);
     assert.deepEqual(cloudRequests[1], { url: '/add/knowledgebase-file', body: { knowledgebase_id: 'kb-one', file: [{ content: 'https://example.invalid/file' }] } });
@@ -204,8 +212,8 @@ test('real CLI subprocesses send stdin and KB JSON via local server and support 
     assert.equal(hostWrite.url, '/search/memory');
     assert.equal(hostWrite.body.memory_limit_number, 3);
     assert.equal(hostWrite.body.include_preference, false);
-    assert.equal(hostWrite.body.conversation_id, 'copilot-cli:host-personal-search');
-    assert.equal(hostWrite.body.agent_id, 'copilot-cli');
+    assert.equal(Object.hasOwn(hostWrite.body, 'conversation_id'), false);
+    assert.equal(Object.hasOwn(hostWrite.body, 'agent_id'), false);
     assert.equal(hostWrite.body.user_id, 'memos-cli');
     service.store.bindProject('fixture', directory, 'project-space', service.config.value.baseUrl, source.agentType);
     const beforeRejectedSearch = cloudRequests.length;

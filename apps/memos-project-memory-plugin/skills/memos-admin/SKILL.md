@@ -44,7 +44,7 @@ description: 为指定 Agent 安装或移除 MemOS 插件接入，并查看或�
 
 ## 配置兼容边界
 
-`config show/get/set` 沿用原云 CLI 的点分配置键，通过本地 server 管理。`platform.base_url` 设置个人地址，`project.base_url` 设置项目地址；两者共享 `platform.api_key`。`defaults.user_id` 固定为 `memos-cli`。`defaults.framework` 是配置／归因值，不是已接入 Agent 列表。
+`config show/get/set` 沿用原云 CLI 的点分配置键，通过本地 server 管理。`platform.base_url` 对应所有能力共用的地址，启动环境用 `MEMOS_BASE_URL` 与 `MEMOS_API_PREFIX` 配置域名和路径前缀；所有能力共享 `platform.api_key`。`defaults.user_id` 固定为 `memos-cli`。`defaults.framework` 是配置／归因值，不是已接入 Agent 列表。
 
 敏感配置不在自然语言答复中复述完整值。本插件的 show/get/set 均对 API Key 脱敏，不能用脱敏文本覆盖原凭据。
 

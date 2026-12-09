@@ -1,5 +1,6 @@
 import type { Configuration } from '../config/config.ts';
 import { redactCloudText } from './client.ts';
+import { cloudMessages } from './message-ids.ts';
 
 export interface PersonalResult {
     ok: boolean;
@@ -83,9 +84,11 @@ function operation(command: string, input: Input): Operation {
         } else if (!text(value)) throw new Error(`${key} 必须为非空字符串`);
     }
     const body: Input = { ...input };
-    if (['search', 'add', 'extract', 'feedback', 'chat', 'messages'].includes(command)) required(body, 'conversation_id');
+    if (['extract', 'feedback', 'chat', 'messages'].includes(command)) required(body, 'conversation_id');
+    if (command === 'list' && Number(body.size ?? 10) > 50) throw new Error('size 不能超过 50');
     if (['search', 'chat', 'rerank'].includes(command)) required(body, 'query');
     if (['add', 'extract'].includes(command) && !body.messages) throw new Error('缺少 messages');
+    if (command === 'add') body.messages = cloudMessages(body.messages as Input[]);
     if (command === 'feedback') required(body, 'feedback_content');
     if (command === 'status') required(body, 'task_id');
     if (command.startsWith('kb ') && !['kb create', 'kb get-file'].includes(command)) required(body, 'knowledgebase_id');
@@ -131,7 +134,7 @@ function failure(message: string, status = 'UNAVAILABLE'): PersonalResult {
     return { ok: false, status, data: null, error: { message } };
 }
 
-/** Ordinary cloud contracts are independent of the project's transport dialect and response schema. */
+/** Engineering cloud operations issued by the local server. */
 export class PersonalCloud {
     config: Configuration;
     private lifetime = new AbortController();
@@ -140,14 +143,14 @@ export class PersonalCloud {
     close() { this.lifetime.abort(); }
 
     private async send(op: Operation, timeout = 15_000): Promise<unknown> {
-        const { apiKey, personalBaseUrl } = this.config.value;
+        const { apiKey, baseUrl } = this.config.value;
         const secret = apiKey.trim();
         if (!secret) throw new PersonalError('未配置 API Key，请先完成云连接配置');
         let base: URL;
         try {
-            base = new URL(personalBaseUrl);
+            base = new URL(baseUrl);
             if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) throw new Error();
-        } catch { throw new PersonalError('请配置有效的个人记忆服务地址'); }
+        } catch { throw new PersonalError('请通过 MEMOS_BASE_URL 和 MEMOS_API_PREFIX 配置有效的云服务地址'); }
         let path = op.path;
         const prefix = base.pathname.replace(/\/+$/, '');
         if (prefix.endsWith('/v1') && path.startsWith('/v1/')) path = path.slice(3);
@@ -178,21 +181,18 @@ export class PersonalCloud {
                 try { result = JSON.parse(raw); }
                 catch { throw new PersonalError('云服务响应不是有效 JSON', !!op.mutation); }
                 if (!record(result)) throw new PersonalError('云服务响应格式无效', !!op.mutation);
+                if (typeof result.code !== 'number') throw new PersonalError('工程云服务响应缺少数值成功码', !!op.mutation);
+                if (result.code !== 0) throw new PersonalError('云服务业务错误: ' + String(result.message ?? result.msg ?? result.code));
                 const statusQuery = op.path === '/get/status';
-                const payload = record(result.data) ? result.data : statusQuery ? result : {};
+                const payload = record(result.data) ? result.data : {};
                 const status = String(result.status ?? '').toLowerCase();
                 const payloadStatus = String(payload.status ?? '').toLowerCase();
-                const code = result.code;
-                const badCode = code !== undefined && ![0,200,'0','200'].includes(code as number | string);
                 if (statusQuery && payload.task_id !== undefined && payload.task_id !== op.body?.task_id)
                     throw new PersonalError('云服务返回的 task_id 与查询不匹配');
-                const taskResponse = statusQuery && ['running','in_progress','completed','failed'].includes(payloadStatus);
-                const failedTask = taskResponse && payloadStatus === 'failed';
-                if (badCode || result.success === false && !failedTask || ['error','fail'].includes(status) || status === 'failed' && !failedTask
+                const failedTask = statusQuery && payloadStatus === 'failed';
+                if (result.success === false && !failedTask || ['error','fail'].includes(status) || status === 'failed' && !failedTask
                     || !failedTask && (payload.success === false || ['error','failed','fail'].includes(payloadStatus)))
-                    throw new PersonalError('云服务业务错误: ' + String(result.message ?? result.msg ?? payload.message ?? code ?? payloadStatus ?? status));
-                if (code === undefined && result.success !== true && payload.success !== true && !['success','ok'].includes(status) && !taskResponse)
-                    throw new PersonalError('云服务响应缺少成功标识', !!op.mutation);
+                    throw new PersonalError('云服务业务错误: ' + String(result.message ?? result.msg ?? payload.message ?? payloadStatus ?? status));
                 return result;
             }
             throw new PersonalError('API Key 无效或已过期', false, true);
@@ -207,7 +207,7 @@ export class PersonalCloud {
         try {
             const data = await this.send(op);
             const envelope = record(data) ? data : {};
-            const payload = record(envelope.data) ? envelope.data : envelope;
+            const payload = record(envelope.data) ? envelope.data : {};
             if (command === 'add' || command === 'feedback') {
                 if (!text(payload.task_id)) return {ok:false,status:'UNCERTAIN',data,error:{message:'云端未返回有效 task_id，请核对处理结果，避免重复提交'}};
                 return {ok:true,status:'ACCEPTED',data,error:null};

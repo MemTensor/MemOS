@@ -1,0 +1,103 @@
+import { basename, isAbsolute, resolve } from 'node:path';
+import { adapterInstalled } from '../adapters/installer.ts';
+import { profiles } from '../adapters/registry.ts';
+import { isoTime } from '../adapters/_shared/transcript.ts';
+import type { CloudClient } from '../cloud/client.ts';
+import { connectionError, connectionIdentity } from '../config/config.ts';
+import type { CreationIdentity } from '../storage/create-contexts.ts';
+import type { Store } from '../storage/store.ts';
+import type { AutomaticHistory } from './automatic-history.ts';
+
+type Pending = { start: string; work: Promise<void> };
+
+/** A project owns its initialization, even when several native sessions arrive together. */
+export class AutomaticSpace {
+    private store: Store;
+    private cloud: CloudClient;
+    private history: AutomaticHistory;
+    private home?: string;
+    private closed = false;
+    private running = new Map<string, Pending>();
+
+    constructor(store: Store, cloud: CloudClient, history: AutomaticHistory, home?: string) {
+        this.store = store; this.cloud = cloud; this.history = history; this.home = home;
+    }
+
+    close() { this.closed = true; return [...this.running.values()].map(job => job.work); }
+
+    async ensure(identity: CreationIdentity): Promise<void> {
+        const config = this.store.config!;
+        if (this.closed || config.value.paused || connectionError(config.value)
+            || !['session-start', 'turn-start'].includes(identity.event) || !isAbsolute(identity.cwd)) return;
+        const profile = profiles.find(item => item.agentId === identity.agentType);
+        if (!profile || !await adapterInstalled(profile, { home: this.home }) || this.closed) return;
+        if (config.value.paused || connectionError(config.value)) return;
+        const project = this.store.row(`SELECT p.* FROM sessions s JOIN tasks t ON t.id=s.taskId JOIN projects p ON p.id=t.projectId
+            WHERE s.agentType=? AND s.nativeSessionId=?`, identity.agentType, identity.nativeSessionId)
+            ?? this.store.projectForDirectory(identity.cwd, identity.agentType);
+        const root = resolve(String(project?.root ?? identity.cwd));
+        const connection = connectionIdentity(config.value), key = JSON.stringify([identity.agentType, root, connection]);
+        const start = isoTime(identity.createdAt) ?? new Date().toISOString();
+        const pending = this.running.get(key);
+        if (pending) { if (start < pending.start) pending.start = start; return pending.work; }
+        const job: Pending = { start, work: Promise.resolve() };
+        job.work = this.initialize(identity.agentType, root, String(project?.name ?? (basename(root) || root)), connection, job)
+            .catch(error => { if (!this.closed) this.store.diagnostic(error instanceof Error ? error.message : String(error)); })
+            .finally(() => { this.running.delete(key); });
+        this.running.set(key, job);
+        return job.work;
+    }
+
+    private async initialize(agentType: string, root: string, name: string, connection: string, job: Pending) {
+        const store = this.store, config = store.config!;
+        let scopeId: string, spaceId: string | undefined;
+        store.db.exec('BEGIN IMMEDIATE');
+        try {
+            const project = store.projectForDirectory(root, agentType) ?? store.createProject(name, root);
+            scopeId = store.memory.ensure(project.id, agentType);
+            const binding = store.binding(scopeId);
+            if (binding?.spaceIds.length) { store.db.exec('COMMIT'); return; }
+            if (binding && binding.status !== 'unbound' && binding.connectionId !== connection) throw new Error('自动初始化的云连接已变更，请核对原创建结果');
+            const prior = store.row('SELECT pendingSpaceId FROM bindings WHERE objectId=? AND spaceId IS NULL', scopeId);
+            spaceId = prior?.pendingSpaceId ? String(prior.pendingSpaceId) : undefined;
+            if (!spaceId && binding && ['creating', 'uncertain'].includes(binding.status)) {
+                store.setCreating(scopeId, config.value.baseUrl, 'uncertain');
+                store.db.exec('COMMIT'); return;
+            }
+            store.setCreating(scopeId, config.value.baseUrl);
+            store.db.exec('COMMIT');
+        } catch (error) { store.db.exec('ROLLBACK'); throw error; }
+
+        try {
+            if (!spaceId) {
+                const receipt = await this.cloud.call<{ space_id: string; space_name?: string }>('create/space',
+                    { space_name: basename(root) || root }, { agentType, scopeId, projectName: name });
+                if (typeof receipt.space_id !== 'string' || !receipt.space_id.trim())
+                    throw Object.assign(new Error('自动创建响应缺少 Space ID，请核对云端结果'), { uncertain: true });
+                spaceId = receipt.space_id.trim();
+                store.db.prepare('UPDATE bindings SET pendingSpaceId=?,name=? WHERE objectId=? AND spaceId IS NULL AND connectionId=?')
+                    .run(spaceId, (typeof receipt.space_name === 'string' && receipt.space_name.trim()) || basename(root) || root, scopeId, connection);
+            }
+            if (this.closed || config.value.paused || connectionIdentity(config.value) !== connection) return;
+            const profile = profiles.find(item => item.agentId === agentType)!;
+            if (!await adapterInstalled(profile, { home: this.home }) || this.closed
+                || config.value.paused || connectionIdentity(config.value) !== connection) return;
+            const target = spaceId;
+            this.history.bind(scopeId, target, () => {
+                const claim = store.row('SELECT name,pendingSpaceId FROM bindings WHERE objectId=? AND spaceId IS NULL AND connectionId=?', scopeId, connection);
+                if (claim?.pendingSpaceId !== target) throw new Error('自动创建的绑定状态已变更');
+                store.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId IS NULL').run(scopeId);
+                // Automatic initialization admits the triggering business round; manual create exclusions stay separate.
+                store.memory.activate(scopeId, job.start);
+                const project = store.bindProject(name, root, target, config.value.baseUrl, agentType, String(claim.name));
+                store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=? AND spaceId=?').run(job.start, scopeId, target);
+                return project;
+            });
+        } catch (error) {
+            // Keep known IDs for binding-only recovery. Unknown outcomes must never cause another cloud create.
+            if (!spaceId && !this.closed) store.setCreating(scopeId!, config.value.baseUrl,
+                (error as { uncertain?: boolean }).uncertain === false ? 'unbound' : 'uncertain');
+            throw error;
+        }
+    }
+}
