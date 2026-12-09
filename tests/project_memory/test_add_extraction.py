@@ -986,3 +986,39 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
         assert value in prompt
     for kind in ("decision", "timeline", "experience"):
         assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
+
+
+@pytest.mark.parametrize(
+    ("scope", "field", "feedback"),
+    [
+        ("episode.summary", "episode_summary", "summary"),
+        ("episode.extract.decision", "drafts", "schema"),
+    ],
+)
+def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope, field, feedback):
+    statement = "The team agreed to cap the connection pool at 16."
+    valid = {
+        "episode_summary": statement,
+        "drafts": [
+            {"kind": "decision", "content": statement, "message_id": "msg", "quote": statement}
+        ],
+    }
+
+    class SchemaRepairWriter(Writer):
+        def _answer(self, current_scope, index):
+            output = super()._answer(current_scope, index)
+            if current_scope == scope and index == 0:
+                output.pop(field)
+            return output
+
+    writer = SchemaRepairWriter(valid)
+    result = extract_episode(
+        writer, {"id": "episode"}, [row("msg", "user", statement)], entry_types=["decision"]
+    )
+    assert result["episode_summary"] == statement
+    assert len(result["drafts"]) == 1
+    first, repaired = writer.inputs(scope)
+    assert "validation_errors" not in first
+    assert feedback in repaired["validation_errors"]
+    other = "episode.extract.decision" if scope == "episode.summary" else "episode.summary"
+    assert len(writer.inputs(other)) == 1

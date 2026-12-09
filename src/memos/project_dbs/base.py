@@ -312,6 +312,8 @@ class BaseProjectDB(ABC):
         space_ids: list[str] | None,
         query_text: str,
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[EpisodeHit]:
         """Visible Episodes whose summary matches any query term.
 
@@ -326,6 +328,8 @@ class BaseProjectDB(ABC):
         space_ids: list[str] | None,
         query_vec: list[float],
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[EpisodeHit]:
         """Visible Episodes with a summary and a vector, nearest first.
 
@@ -423,6 +427,8 @@ class BaseProjectDB(ABC):
         space_ids: list[str] | None,
         query_vec: list[float],
         top_k: int = 20,
+        *,
+        filters: list[TopicFilter] | None = None,
     ) -> list[MessageRowHit]:
         """Turns with a vector inside one visible Episode, nearest first, at most one hit per
         turn_seq (its best row)."""
