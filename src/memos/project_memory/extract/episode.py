@@ -2,10 +2,16 @@
 
 三类条目各有自己的提示词、输出字段与补写轮次（`_EXTRACTION_ATTEMPTS`）：某一类被退回时只重问这一类，
 另外两类已经通过的草稿不受影响。窗口的进度按「窗口 + 类型」记进 checkpoint，中断后不用重问。
+
+一个窗口的摘要与每一类并发发出，各自独立重试；只有跨窗口的 `carry` / `running_summary` 让窗口之间
+保持先后。某一路失败时，另外几路已完成的草稿先落 checkpoint，再抛给调度层重试。
 """
 
 from __future__ import annotations
 
+import contextvars
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
@@ -47,6 +53,9 @@ KINDS = {
     "timeline": timeline,
 }
 _KIND_ORDER = ("decision", "experience", "timeline")
+_KIND_POSITION = {kind: index for index, kind in enumerate(_KIND_ORDER)}
+# The summary and the enabled kinds of one window go out together: at most four model calls.
+_MAX_WORKERS = 4
 _LIMITS = {
     "summary_limit": str(LIMITS.episode_summary),
     "decision_limit": str(LIMITS.decision),
@@ -66,40 +75,66 @@ def extraction_prompt(entry_types: Iterable[str] | None = None) -> str:
     return "".join(parts)
 
 
+def _summary_once(
+    hub: ModelHub,
+    model_inputs: dict[str, Any],
+    corpus: str,
+    carry: Any,
+    error: dict | None,
+) -> tuple[str, Any, dict | None]:
+    """One summary call of a window; a bad summary is reported, not retried here."""
+    prompt = summary.prompt(_LIMITS)
+    inputs = {**model_inputs, "validation_errors": {"summary": error}} if error else model_inputs
+    output = hub.write(summary.SCOPE, prompt, inputs)
+    candidate = output.get("episode_summary")
+    if not isinstance(candidate, str):
+        # A missing field is repaired with feedback like any other schema error; `_summary`
+        # raises once the attempts are spent.
+        return (
+            "",
+            carry,
+            {"reason": "summary_invalid_schema", "expected": "episode_summary string"},
+        )
+    candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
+    if missing := unwitnessed_tokens(candidate, corpus):
+        return (
+            "",
+            carry,
+            {
+                "reason": "summary_unwitnessed_tokens",
+                "unwitnessed": sorted(missing)[:8],
+            },
+        )
+    if candidate:
+        return candidate, output.get("carry", carry), None
+    return "", carry, {"reason": "summary_empty"}
+
+
 def _summary(
     hub: ModelHub,
     model_inputs: dict[str, Any],
     corpus: str,
     carry: Any,
     expect_content: bool,
+    error: dict | None = None,
 ) -> tuple[str, Any, dict | None, bool]:
     """The window's summary and carry, retried while it states something no message states.
 
     An empty summary is only an error when the window produced drafts: a window of chatter
-    keeps the Episode's summary empty instead of spending repairs on it.
+    keeps the Episode's summary empty instead of spending repairs on it. `error` is the failure
+    of an attempt already made (the one sent in parallel with the kinds); it leaves that many
+    fewer attempts to this call.
     """
-    prompt = summary.prompt(_LIMITS)
-    error: dict | None = None
-    for attempt in range(_EXTRACTION_ATTEMPTS):
-        inputs = (
-            {**model_inputs, "validation_errors": {"summary": error}} if error else model_inputs
-        )
-        output = hub.write(summary.SCOPE, prompt, inputs)
-        candidate = output.get("episode_summary")
-        if not isinstance(candidate, str):
-            if attempt + 1 == _EXTRACTION_ATTEMPTS:
-                raise ModelError("Episode summary requires episode_summary")
-            error = {"reason": "summary_invalid_schema", "expected": "episode_summary string"}
-            continue
-        candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
-        if missing := unwitnessed_tokens(candidate, corpus):
-            error = {"reason": "summary_unwitnessed_tokens", "unwitnessed": sorted(missing)[:8]}
-            continue
-        if candidate:
-            return candidate, output.get("carry", carry), None, True
-        if not expect_content:
+    attempts = _EXTRACTION_ATTEMPTS if error is None else _EXTRACTION_ATTEMPTS - 1
+    for _ in range(attempts):
+        candidate, new_carry, failure = _summary_once(hub, model_inputs, corpus, carry, error)
+        if failure is None:
+            return candidate, new_carry, None, True
+        if failure["reason"] == "summary_empty" and not expect_content:
             return "", carry, None, True
-        error = {"reason": "summary_empty"}
+        error = failure
+    if error is not None and error["reason"] == "summary_invalid_schema":
+        raise ModelError("Episode summary requires episode_summary")
     return "", carry, error, True
 
 
@@ -152,6 +187,25 @@ def _kind(
             break
         failed = True
     return drafts, notes, dropped
+
+
+def _kind_task(
+    hub: ModelHub,
+    kind: str,
+    model_inputs: dict[str, Any],
+    verify: dict[str, Any],
+) -> tuple[list[dict], list[dict], int]:
+    """One kind of a window, with its own follow-up check: decisions lose personal tastes."""
+    drafts, notes, dropped = _kind(hub, kind, model_inputs, verify)
+    if kind == "decision":
+        drafts, preferred = _drop_preferences(hub, drafts, notes)
+        dropped += preferred
+    return drafts, notes, dropped
+
+
+def _ordered(drafts: list[dict]) -> list[dict]:
+    """Kind order, stable inside a kind: concurrent calls finish in any order."""
+    return sorted(drafts, key=lambda draft: _KIND_POSITION.get(draft.get("kind"), len(_KIND_ORDER)))
 
 
 def _drop_preferences(
@@ -312,44 +366,126 @@ def extract_episode(
             }
         )
 
-    for index, window in enumerate(windows, start=1):
-        # An interrupted run resumes at the window after the last completed one; the window
-        # it was in keeps the kinds and the summary it already finished.
-        if index <= done:
-            continue
-        held = partial if partial.get("index") == index else {}
-        window_drafts: list[dict] = list(held.get("drafts") or [])
-        window_notes: list[dict] = list(held.get("notes") or [])
-        window_dropped = int(held.get("dropped") or 0)
-        window_summary = str(held.get("summary") or "")
-        window_carry = held.get("carry", carry)
-        finished = set(held.get("kinds") or [])
-        summary_done = bool(held.get("summary_done"))
-
-        window_prior = prior if index == 1 else []
-        for message_id in _bounded_input(window_prior, window, input_budget):
-            if message_id not in truncations:
-                truncations.append(message_id)
-        model_inputs = {**base_inputs, "prior": window_prior, "episode": window}
-        if index == 1:
-            model_inputs["previous_summary"] = previous_summary
-        if len(windows) > 1:
-            meta: dict[str, Any] = {"index": index, "total": len(windows)}
-            if carry is not None:
-                meta["carry"] = carry
-            model_inputs["window"] = meta
-            if summary_text:
-                model_inputs["running_summary"] = summary_text
-
-        for kind in kinds:
-            if kind in finished:
+    workers = min(len(kinds) + 1, _MAX_WORKERS)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pm-extract") as pool:
+        for index, window in enumerate(windows, start=1):
+            # An interrupted run resumes at the window after the last completed one; the window
+            # it was in keeps the kinds and the summary it already finished.
+            if index <= done:
                 continue
-            kind_drafts, kind_notes, kind_dropped = _kind(hub, kind, model_inputs, verify)
-            kind_drafts, preferred = _drop_preferences(hub, kind_drafts, kind_notes)
-            window_drafts.extend(kind_drafts)
-            window_notes.extend(kind_notes)
-            window_dropped += kind_dropped + preferred
-            finished.add(kind)
+            held = partial if partial.get("index") == index else {}
+            window_drafts: list[dict] = list(held.get("drafts") or [])
+            window_notes: list[dict] = list(held.get("notes") or [])
+            window_dropped = int(held.get("dropped") or 0)
+            window_summary = str(held.get("summary") or "")
+            window_carry = held.get("carry", carry)
+            finished = set(held.get("kinds") or [])
+            summary_done = bool(held.get("summary_done"))
+
+            window_prior = prior if index == 1 else []
+            for message_id in _bounded_input(window_prior, window, input_budget):
+                if message_id not in truncations:
+                    truncations.append(message_id)
+            model_inputs = {**base_inputs, "prior": window_prior, "episode": window}
+            if index == 1:
+                model_inputs["previous_summary"] = previous_summary
+            if len(windows) > 1:
+                meta: dict[str, Any] = {"index": index, "total": len(windows)}
+                if carry is not None:
+                    meta["carry"] = carry
+                model_inputs["window"] = meta
+                if summary_text:
+                    model_inputs["running_summary"] = summary_text
+
+            # The summary and every unfinished kind of this window go out together: none of
+            # them reads another's output. Each task runs in a copy of the caller's context so
+            # the usage meter opened by Add sees these calls.
+            futures: dict[Any, str] = {}
+            for kind in kinds:
+                if kind in finished:
+                    continue
+                futures[
+                    pool.submit(
+                        contextvars.copy_context().run,
+                        _kind_task,
+                        hub,
+                        kind,
+                        model_inputs,
+                        verify,
+                    )
+                ] = kind
+            summary_error: dict | None = None
+            if not summary_done:
+                futures[
+                    pool.submit(
+                        contextvars.copy_context().run,
+                        _summary_once,
+                        hub,
+                        model_inputs,
+                        corpus,
+                        carry,
+                        None,
+                    )
+                ] = "summary"
+
+            failures: list[BaseException] = []
+            for future in as_completed(futures):
+                key = futures[future]
+                try:
+                    outcome = future.result()
+                except Exception as exc:  # a kind that failed is re-asked by the retry
+                    failures.append(exc)
+                    continue
+                if key == "summary":
+                    window_summary, window_carry, summary_error = outcome
+                    continue
+                kind_drafts, kind_notes, kind_dropped = outcome
+                window_drafts.extend(kind_drafts)
+                window_notes.extend(kind_notes)
+                window_dropped += kind_dropped
+                finished.add(key)
+                window_drafts = _ordered(window_drafts)
+                save_window(
+                    index,
+                    window_drafts,
+                    window_notes,
+                    window_dropped,
+                    window_summary,
+                    window_carry,
+                    finished,
+                    summary_done,
+                )
+            if failures:
+                # The kinds that finished keep their checkpoint; the stage retries this one.
+                save_window(
+                    index,
+                    window_drafts,
+                    window_notes,
+                    window_dropped,
+                    window_summary,
+                    window_carry,
+                    finished,
+                    summary_done,
+                )
+                raise failures[0]
+
+            if summary_error is not None and (
+                summary_error["reason"] != "summary_empty" or window_drafts or window_dropped
+            ):
+                # The summary was sent before the drafts were known: an empty one is only a
+                # failure when the window had something to summarise. The first failure is the
+                # feedback of the repair, which uses the remaining attempts.
+                window_summary, window_carry, summary_error, _ = _summary(
+                    hub,
+                    model_inputs,
+                    corpus,
+                    carry,
+                    bool(window_drafts or window_dropped),
+                    error=summary_error,
+                )
+            if summary_error:
+                window_notes.append(summary_error)
+            summary_done = True
             save_window(
                 index,
                 window_drafts,
@@ -361,14 +497,15 @@ def extract_episode(
                 summary_done,
             )
 
-        if not summary_done:
-            # The summary follows the drafts: an empty one is only a failure when the window
-            # had something to summarise.
-            window_summary, window_carry, error, summary_done = _summary(
-                hub, model_inputs, corpus, carry, bool(window_drafts or window_dropped)
-            )
-            if error:
-                window_notes.append(error)
+            if window_summary:
+                summary_text = window_summary
+            if len(windows) > 1:
+                carry = window_carry
+            drafts.extend(window_drafts)
+            notes.extend(window_notes)
+            dropped += window_dropped
+            done = index
+            partial = {}
             save_window(
                 index,
                 window_drafts,
@@ -379,26 +516,6 @@ def extract_episode(
                 finished,
                 summary_done,
             )
-
-        if window_summary:
-            summary_text = window_summary
-        if len(windows) > 1:
-            carry = window_carry
-        drafts.extend(window_drafts)
-        notes.extend(window_notes)
-        dropped += window_dropped
-        done = index
-        partial = {}
-        save_window(
-            index,
-            window_drafts,
-            window_notes,
-            window_dropped,
-            window_summary,
-            window_carry,
-            finished,
-            summary_done,
-        )
 
     if dropped:
         logger.warning(
