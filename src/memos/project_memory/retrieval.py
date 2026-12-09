@@ -122,7 +122,7 @@ class ProjectRetrieval:
             if self.embed:
                 try:
                     result = await asyncio.wait_for(
-                        self._provider_call(self.embed, query), budget(0.10)
+                        self._provider_call(self.embed, query), budget(0.23)
                     )
                     result.sql_value()
                     return result
@@ -146,12 +146,21 @@ class ProjectRetrieval:
             project_ready.set_result(hits)
 
         evidence = []
+        episodes = []
 
         async def recall_evidence() -> None:
             vector = await shared_vector
             evidence.extend(
                 await asyncio.to_thread(
                     self.store.search_messages, scope, query, vector, limit, threshold, filters
+                )
+            )
+
+        async def recall_episodes() -> None:
+            vector = await shared_vector
+            episodes.extend(
+                await asyncio.to_thread(
+                    self.store.search_episodes, scope, query, vector, limit, threshold, filters
                 )
             )
 
@@ -181,6 +190,7 @@ class ProjectRetrieval:
         if "project" in views:
             calls.append(run("project", recall_project))
             calls.append(run("evidence", recall_evidence))
+            calls.append(run("episodes", recall_episodes))
         if any(v in PERSONAL_GROUPS for v in views):
             calls.append(run("personal", recall_personal))
         await asyncio.gather(*calls)
@@ -196,9 +206,7 @@ class ProjectRetrieval:
             "decisions": [],
             "experiences": [],
             "timelines": [],
-            # Storage currently publishes per-conversation segments; this bucket
-            # is for episodes that aggregate multiple conversations.
-            "episodes": [],
+            "episodes": episodes,
             "messages": evidence,
         }
         if "project" in views:
