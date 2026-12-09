@@ -44,7 +44,14 @@ _ROLE_MEMBER = {"user", "member"}
 _ROLE_AGENT = {"assistant", "agent"}
 _OMITTED = " …[省略]… "
 _EXTRACTION_ATTEMPTS = 3
+# A member's machine home in an extracted value; the quote keeps the original absolute path.
+_HOME_PATH = re.compile(r"(?<![\w:/])/(?:Users|home)/[^/\s]+/")
 logger = get_logger(__name__)
+
+
+def relative_paths(text: str) -> str:
+    """Store a user's home path as `~/…`: content is a summary, not a copy of the machine path."""
+    return _HOME_PATH.sub("~/", text)
 
 
 def jsonable(value: Any) -> Any:
@@ -254,6 +261,36 @@ def _context_refs(raw: Any, allowed: dict[str, dict]) -> list[dict]:
     ]
 
 
+def _agent_citation_refs(raw: Any, messages: dict[str, dict]) -> list[tuple[dict, str]] | None:
+    """The Agent citations a decision provides: `(ref, verbatim quote)` for each.
+
+    A decision needs the member's own citation. An Agent citation is optional, but every one
+    that is provided must resolve in an Agent message of this Episode; `None` means one did
+    not, and the caller drops the whole draft rather than trusting an unverified value."""
+    if not isinstance(raw, list):
+        return []
+    found: list[tuple[dict, str]] = []
+    seen: set[tuple] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        mid = str(item.get("message_id") or "")
+        row = messages.get(mid)
+        if row is None or row.get("role") not in _ROLE_AGENT:
+            return None
+        quote = resolve_quote(row, item.get("quote"), item.get("source_path") or "/content")
+        if quote is None:
+            return None
+        field, ref = quote
+        key = (mid, ref["source_path"], ref["start"], ref["end"])
+        if key in seen:
+            continue
+        seen.add(key)
+        text = text_at(row, field) or ""
+        found.append((ref, text[ref["start"] : ref["end"]]))
+    return found
+
+
 def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> None:
     """Record why a draft was dropped or changed; the Episode keeps these as warnings."""
     if notes is not None:
@@ -281,6 +318,7 @@ def _draft(
     agent_notes: list[dict] | None = None,
     resolvable: dict[str, str] | None = None,
     judge: Any | None = None,
+    episode_messages: dict[str, dict] | None = None,
 ) -> dict | None:
     def drop(reason: str) -> None:
         _note(notes, raw, reason)
@@ -327,13 +365,27 @@ def _draft(
             row["chat_time"]
         ):
             proposals.append({"ref": context, "quote": quote, "kind": "assistant_proposal"})
-    if origin == "adopted" and not (member_statement and proposals):
+    # A decision's Agent citations are optional but explicit: every one provided is verified,
+    # and a wrong one rejects the draft instead of letting an unverified value through.
+    agent_citations = (
+        _agent_citation_refs(raw.get("agent_citations"), episode_messages or {})
+        if kind == "decision"
+        else []
+    )
+    if agent_citations is None:
+        return drop("agent_citation_not_found")
+    if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
-    # Later Agent replies of the same Turn support a value the member said in other words
-    # ("东八区" → "UTC+8", an example file name); they never authorize the draft. Every such
-    # reply is a witness, whether or not the model listed it in context.
-    supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
-    witness = [raw["quote"], *contextual_text, *supporting, raw.get("_support_quote") or ""]
+    if kind == "decision":
+        # The member's own citation is the authorization; optional Agent citations are the only
+        # other place the values may come from. Same-Turn replies that were not cited do not
+        # witness a decision value.
+        witness = [raw["quote"], *contextual_text, *(quote for _, quote in agent_citations)]
+    else:
+        # Later Agent replies of the same Turn support a value the member said in other words
+        # ("东八区" → "UTC+8", an example file name); they never authorize the draft.
+        supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
+        witness = [raw["quote"], *contextual_text, *supporting]
     if missing := unwitnessed_tokens(content, "\n".join(witness)):
         # Numbers and names the rule could not find may still be the same value written
         # differently; only the model can say so. Without that support the source's own words
@@ -363,11 +415,19 @@ def _draft(
         x for x in raw.get("current_state_clues") or [] if isinstance(x, str) and x and x in text
     ]
     content = cut_at_sentence(content, LIMITS.entry(kind))[0]
+    content = relative_paths(content)
     # A reference may match normalized whitespace, but commit checks the original slice.
     source_quote = text[ref["start"] : ref["end"]]
+    if kind == "decision" and not soft.decision_statement(judge, source_quote):
+        return drop("not_a_decision_statement")
     evidence = [{"ref": ref, "quote": source_quote}]
     if origin == "adopted":
         evidence.extend(proposals)
+    for citation_ref, citation_quote in agent_citations:
+        if citation_ref not in [item["ref"] for item in evidence]:
+            evidence.append(
+                {"ref": citation_ref, "quote": citation_quote, "kind": "agent_citation"}
+            )
     reason_quote = None
     if reason := quote_ref(row, raw.get("reason_quote")):
         reason_text = text_at(row, reason["source_path"]) or ""
@@ -385,6 +445,11 @@ def _draft(
         "authorizing_evidence_refs": [ref] if member_statement else [],
         "context_refs": contexts,
         "quote": source_quote,
+        "message_text": text,
+        "agent_citations": [
+            {"ref": citation_ref, "quote": citation_quote}
+            for citation_ref, citation_quote in agent_citations
+        ],
         "reason_quote": reason_quote,
         "authors": [str(author)],
         "author_name": member.get("role_name") or str(author),
@@ -481,8 +546,20 @@ def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
     cited = next((c for c in contexts if str(c.get("message_id")) == member_id), None)
     if cited is None or not quote_ref(member, cited.get("quote")):
         return item, row
-    support = item.get("quote") if quote_ref(row, item.get("quote")) else None
+    found = resolve_quote(row, item.get("quote"))
     rest = [c for c in contexts if c is not cited]
+    citations = [c for c in item.get("agent_citations") or [] if isinstance(c, dict)]
+    if found is not None:
+        # The Agent quote the model used becomes an explicit Agent citation, so its values are
+        # verified like any other; it is not a licence to restate the member.
+        field, ref = found
+        citations.append(
+            {
+                "message_id": str(row["message_id"]),
+                "quote": item.get("quote"),
+                "source_path": ref["source_path"],
+            }
+        )
     anchored = {
         **item,
         "message_id": member_id,
@@ -490,7 +567,7 @@ def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
         "origin": "member",
         "source_path": "/content",
         "context": rest,
-        "_support_quote": support,
+        "agent_citations": citations,
     }
     return anchored, member
 
@@ -556,6 +633,7 @@ def _verify_drafts(
             agent_notes,
             resolvable,
             judge,
+            episode_messages=by_id,
         )
         if draft:
             valid[draft["draft_id"]] = draft
@@ -645,7 +723,8 @@ DRAFT_RULE = """## 每条草稿的公共字段
   引号、标点和空白的排版差异可以容忍，措辞不同会判为找不到原话。
 - source_path（可选）：quote 不在 content 里时填写，例如 "/attachments/0/text"；缺省为 "/content"。
 - content（必填）：这条条目的结论或摘要。content 和 key_values 中原样保留数量和单位的写法，
-  包括中文数字，不能换成另一种数字写法；路径、接口名、错误码同样照录。
+  包括中文数字，不能换成另一种数字写法；接口名、错误码同样照录。
+  路径写成 ~/… 或仓库内相对位置，不写成员机器上的绝对地址；quote 仍逐字照录原话。
 - origin（可选）：member（成员本人说的）、adopted（成员明确采纳了前面的 Agent 提议）、
   delegated（Agent 执行或报告的）。缺省由代码按 quote 所在消息判断。
 - context（可选）：采纳或需要理解前文时，引用采纳前的消息，每项 message_id、quote，quote 同样逐字。
@@ -658,8 +737,9 @@ DRAFT_RULE = """## 每条草稿的公共字段
 COMMON_RULE = """## 核验
 代码逐条核验，被退回的草稿不会入库：
 - message_id 不在本段、quote 找不到、decision 不是成员授权，整条丢弃。
-- content 里出现 quote、context 和同一轮 Agent 回复都没有的取值时，content 会被换回 quote；
-  所以 content 只能写见证材料里出现过的取值，不能靠常识补全。
+- content 里出现 quote、context 和同一轮 Agent 回复（decision 另有显式声明的 Agent 引文）
+  都没有的取值时，content 会被换回 quote；所以 content 只能写见证材料里出现过的取值，
+  不能靠常识补全。
 - 只有成员能授权 decision；Agent 自己的说法最多作为 timeline 或 experience。
 - 消息的 attachments 是图片描述或文件解析文本：引用其中内容时 source_path 写该项给出的
   /attachments/<i>/text，quote 取自该文本。

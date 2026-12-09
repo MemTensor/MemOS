@@ -371,9 +371,10 @@ def test_extraction_prompt_preserves_the_source_numeral_and_unit():
     assert any("原样保留数量和单位" in prompt for prompt in writer.prompts)
     assert result["drafts"][0]["content"] == quote
     assert result["drafts"][0]["key_values"] == ["三次"]
-    # The same Turn's reply states "3 次", so that wording is supported; "4 次" is not, and the
-    # member's own words are stored instead of the invented value.
+    # The same Turn's reply states "3 次"; as an explicit Agent citation it supports that
+    # wording. "4 次" is in no citation, so the member's own words are stored instead.
     draft["content"] = "重试次数限制为 3 次"
+    draft["agent_citations"] = [{"message_id": later["message_id"], "quote": "限制为 3 次"}]
     (kept,) = extract_episode(writer, {"id": "episode"}, [current, later])["drafts"]
     assert kept["content"] == "重试次数限制为 3 次"
     draft["content"] = "重试次数限制为 4 次"
@@ -725,6 +726,9 @@ def test_example_value_from_the_same_turn_reply_keeps_the_decision():
                 "message_id": "ask",
                 "quote": "月报结果写到 reports 目录下，按月份命名。",
                 "origin": "member",
+                "agent_citations": [
+                    {"message_id": "reply", "quote": "文件名按月份，比如 2026-10.txt"}
+                ],
             }
         ],
     }
@@ -832,7 +836,10 @@ def test_extraction_prompt_states_the_v3_review_rules():
         "描述代码或产出已经具备的行为",
         "保留路径、文件名和格式",
         "等 dry-run 报告",
-        "同一轮里谁都没说过的取值不要写",
+        "没有被任何引文支持的 Agent 回复里的取值不要写",
+        "agent_citations",
+        "不要把一条更正拆成丢掉修改说法",
+        "content 里的路径写相对位置",
     ):
         assert phrase in _EXTRACT
 
