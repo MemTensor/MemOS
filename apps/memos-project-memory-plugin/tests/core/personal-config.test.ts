@@ -11,34 +11,29 @@ function fixture(t: { after(fn: () => void): void }) {
     return { root, directory: join(root, 'plugin'), home: join(root, 'home') };
 }
 
-test('personal and project addresses are independent and environment overrides are never persisted', t => {
+test('the shared address combines environment base and prefix without saving overrides', t => {
     const { directory, home } = fixture(t);
-    const env = { MEMOS_PERSONAL_BASE_URL: 'https://personal.example/v1/', MEMOS_BASE_URL: 'https://fallback.example',
-        MEMOS_PROJECT_BASE_URL: 'https://project.example/product/', MEMOS_API_KEY: 'environment-key' };
+    const env = { MEMOS_BASE_URL: 'https://cloud.example/api/', MEMOS_API_PREFIX: '/openmem/v1/', MEMOS_API_KEY: 'environment-key' };
     const config = new Configuration(directory, { env, home });
-    config.update({ baseUrl: 'https://saved-project.example', personalBaseUrl: 'https://saved-personal.example', apiKey: 'saved-key' });
-    assert.equal(config.value.baseUrl, 'https://project.example/product');
-    assert.equal(config.value.personalBaseUrl, 'https://personal.example/v1');
+    config.update({ baseUrl: 'https://saved-cloud.example/api/openmem/v1', apiKey: 'saved-key' });
+    assert.equal(config.value.baseUrl, 'https://cloud.example/api/openmem/v1');
     assert.equal(config.value.apiKey, 'environment-key');
     const saved = JSON.parse(readFileSync(config.path, 'utf8'));
-    assert.equal(saved.baseUrl, 'https://saved-project.example');
-    assert.equal(saved.personalBaseUrl, 'https://saved-personal.example');
+    assert.equal(saved.baseUrl, 'https://saved-cloud.example/api/openmem/v1');
     assert.equal(saved.apiKey, 'saved-key');
     const reload = new Configuration(directory, { env: {}, home });
     assert.equal(reload.value.baseUrl, saved.baseUrl);
-    assert.equal(reload.value.personalBaseUrl, saved.personalBaseUrl);
     assert.equal(reload.value.apiKey, saved.apiKey);
     assert.ok(!JSON.stringify(config.public()).includes('environment-key'));
 });
 
-test('the legacy base URL environment variable only affects personal cloud access', t => {
+test('retired personal and project address environment variables cannot split cloud access', t => {
     const { directory, home } = fixture(t);
-    const config = new Configuration(directory, { env: { MEMOS_BASE_URL: 'https://legacy.example/v1' }, home });
-    assert.equal(config.value.personalBaseUrl, 'https://legacy.example/v1');
-    assert.equal(config.value.baseUrl, 'https://memos.memtensor.cn/api/openmem/v1');
-    const mode = config.value.apiMode;
-    config.update({ personalBaseUrl: 'https://another.example' });
-    assert.equal(config.value.apiMode, mode);
+    const config = new Configuration(directory, { env: {
+        MEMOS_PERSONAL_BASE_URL: 'https://retired-personal.example', MEMOS_PROJECT_BASE_URL: 'https://retired-project.example',
+    }, home });
+    assert.equal(config.value.baseUrl, 'https://test-memos-playgroud.memtensor.cn/api/openmem/v1');
+    assert.equal(Object.hasOwn(config.value, 'personalBaseUrl'), false);
 });
 
 test('old cloud CLI scalar configuration migrates without overriding an existing plugin key', t => {
@@ -47,14 +42,14 @@ test('old cloud CLI scalar configuration migrates without overriding an existing
     writeFileSync(join(home, '.memos', 'config.yaml'), `platform:\n  api_key: 'legacy-key'\n  base_url: https://legacy.example/api/openmem/v1\ndefaults:\n  user_id: old-user\n  conversation_id: saved-conversation\n  agent_id: null\n  app_id: "app\\nvalue"\n  multi_view_enabled: true\n`);
     const config = new Configuration(directory, { env: {}, home });
     assert.equal(config.value.apiKey, 'legacy-key');
-    assert.equal(config.value.personalBaseUrl, 'https://legacy.example/api/openmem/v1');
+    assert.equal(config.value.baseUrl, 'https://test-memos-playgroud.memtensor.cn/api/openmem/v1');
     assert.equal(config.value.userId, 'memos-cli');
     assert.equal(config.value.personalDefaults?.conversation_id, 'saved-conversation');
     assert.equal(config.value.personalDefaults?.multi_view_enabled, true);
-    config.update({ apiKey: 'plugin-key', personalBaseUrl: 'https://plugin.example' });
+    config.update({ apiKey: 'plugin-key', baseUrl: 'https://plugin.example' });
     const reload = new Configuration(directory, { env: {}, home });
     assert.equal(reload.value.apiKey, 'plugin-key');
-    assert.equal(reload.value.personalBaseUrl, 'https://plugin.example');
+    assert.equal(reload.value.baseUrl, 'https://plugin.example');
     reload.update({ apiKey: '' });
     assert.equal(new Configuration(directory, { env: {}, home }).value.apiKey, '');
 });
@@ -95,8 +90,8 @@ test('invalid service addresses fail before replacing persisted configuration', 
     const { directory, home } = fixture(t);
     const config = new Configuration(directory, { env: {}, home });
     const before = readFileSync(config.path, 'utf8');
-    for (const personalBaseUrl of ['file:///tmp/cloud', 'https://user:secret@example.com', 'https://example.com?api_key=secret'])
-        assert.throws(() => config.update({ personalBaseUrl }));
+    for (const baseUrl of ['file:///tmp/cloud', 'https://user:secret@example.com', 'https://example.com?api_key=secret'])
+        assert.throws(() => config.update({ baseUrl }));
     assert.equal(readFileSync(config.path, 'utf8'), before);
-    assert.throws(() => new Configuration(directory, { env: { MEMOS_PROJECT_BASE_URL: 'file:///tmp' }, home }));
+    assert.throws(() => new Configuration(directory, { env: { MEMOS_BASE_URL: 'file:///tmp' }, home }));
 });

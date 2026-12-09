@@ -5,7 +5,9 @@ initTranslations();
 let state = { bindings: [], projects: [], tasks: [], sessions: [], batches: [], recalls: [], diagnostics: [] };
 let config = {}, adapters = [], selectedSession = null, tracePage = 1;
 let reloadRequest = 0;
-let memories, memoryPage = 1, selectedMemory, memoryTrigger;
+const memory = { topics: null, topic: null, type: 'decision', entries: null, pages: {} };
+const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: t("时间线") };
+let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
 let projectOptions = [], projectLoad = 0, projectPoll;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
@@ -87,7 +89,6 @@ function showPage(name) {
 function renderPage() {
   if (pageName() === 'overview') return renderOverview();
   if (pageName() === 'projects') return renderProjects();
-  if (pageName() === 'memories') return renderMemories();
   if (pageName() === 'sessions') {
     if (selectedSession && $('#session-detail').dataset.loading === 'true') void openSession(selectedSession, tracePage);
     else renderSessions();
@@ -98,19 +99,13 @@ async function reload() {
   const name = pageName(), request = ++reloadRequest;
   if (noticePage !== name) clearNotices();
   if (name !== 'sessions') sessionRequest++;
+  memoryListRequest++; memoryDetailRequest++;
   if (name !== 'memories' && $('#memory-dialog').open) $('#memory-dialog').close();
   if (projectPoll) { clearTimeout(projectPoll); projectPoll = undefined; }
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
   setText($('#page-title'), pageInfo[name]);
   diagnosticListRequest++;
-  if (name === 'memories') {
-    const next = memories ?? await loadMemories();
-    if (request !== reloadRequest || name !== pageName()) return;
-    memories = next;
-    setText($('#updated-at'), t("示例数据 · 未连接云端"));
-    return renderPage();
-  }
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
@@ -118,6 +113,7 @@ async function reload() {
       serviceError = '后台服务版本已过期，请重新打开 Viewer 更新服务。';
       throw new Error(serviceError);
     }
+    if (name === 'memories') return loadMemoryTopics();
     const [nextState, nextConfig, nextAdapters] = await Promise.all([
       name === 'projects' ? api('/api/bind').then(bindings => ({ ...state, bindings })) : api('/api/state'),
       api('/api/config'), api('/api/adapters/installed'),
@@ -133,74 +129,185 @@ async function reload() {
     if (request === reloadRequest && name === pageName()) throw error;
   }
 }
-// Temporary display fixtures only; never enter the plugin's persistent memory store.
-async function loadMemories() {
-  const projects=[
-  {id:'8f2c6a10-4e7b-49d3-9a65-2c1b7e903d84',name:'MemOS 项目记忆插件'},
-  {id:'b73e9d25-6a40-4f18-8c02-d5e7a1963b40',name:'工程协作规范'},
-  {id:'c41a8f63-2d95-47e0-b618-9a3f5d72e046',name:'Viewer 工作台'}
-  ];
-  return [
-  [0,'项目空间的绑定范围','项目空间的绑定单位为 Agent 与项目目录。同一目录下的不同 Agent 独立维护各自的关联，查询和解绑均根据当前会话提供的身份定位项目。\n\n当会话位于项目子目录时，沿用现有的目录匹配规则。不能根据工具的临时工作目录或最近使用过的会话推测目标项目。'],
-  [0,'对话解绑：唯一空间直解绑，多空间按选择执行','用户明确要求解绑当前项目，但没有提供 Space ID 时，先查询当前项目的本地绑定。没有绑定时告知无需操作；只有一个绑定时直接解绑；存在多个绑定时展示列表，等待用户选择。\n\n用户可以回复编号、多个 ID 或“全部”。跨轮选择保留原列表中的 ID 映射，并使用当前轮入口重新核对项目范围。后续新增的空间不会自动加入此前的选择。\n\n多个目标复用现有单 ID 解绑接口，按顺序独立执行。已解绑和已无关联分别报告；遇到身份失效或结果未确认时，停止剩余操作并核对实际状态。'],
-  [1,'功能开发优先复用现有实现','新增功能前先阅读现有调用链，确认已有函数是否能满足需求。可以复用的查询、身份解析和事务逻辑应直接沿用。\n\n只有在已有实现无法表达新行为时才增加必要代码。避免重复复制工具，或引入没有实际用途的变量、常量和配置项。'],
-  [0,'跨轮选择保持原始 ID 映射','用户在下一轮回复编号时，编号对应的是之前展示的列表，而不是重新查询后的排序。\n\n执行前使用当前轮入口检查 Agent、项目和目标绑定。范围发生变化时重新展示列表；已消失的目标报告已无关联，不声称由本次请求删除。'],
-  [2,'记忆列表采用项目与话题的只读视图','记忆列表展示项目名称、项目 ID 和 Topic，支持按项目筛选，以及搜索项目名称、项目 ID 或话题。\n\n点击话题后展示完整记忆内容、创建时间和记忆 ID。详情保持只读，不提供编辑、删除或轨迹关联入口。'],
-  [1,'交付前执行测试与构建检查','开发完成后先运行相关测试，再执行项目已有的 lint、类型检查、完整测试和构建。\n\n汇报应说明修改文件、实际验证结果与剩余风险。自动测试未覆盖的真实宿主交互，需要单独列为验收边界。'],
-  [0,'解绑保留云端空间和已有记忆','解绑只移除当前 Agent 与项目的本地关联，并取消该目标尚未完成的投递。云端 Space、已有轨迹和发送回执继续保留。\n\n最后一个空间解绑后停止该范围的采集和记忆操作。重新绑定从新的采集边界恢复，不自动恢复已取消的队列。'],
-  [2,'相同项目下的 Agent 独立关联','相同项目目录可以分别被多个 Agent 使用。各 Agent 的绑定集合独立，操作其中一个 Agent 不应改变其他 Agent 的空间关联。\n\n界面展示和后台查询应遵循同一项目定位规则，避免将不同范围的数据合并为一次操作。'],
-  [1,'先阅读调用链再设计修改','实现前梳理入口、服务和存储层的调用关系，明确现有行为与新需求的差异。\n\n修改围绕具体差异展开，保留已验证的能力，避免为了单次需求扩展不必要的抽象层。'],
-  [0,'批量解绑准确报告部分完成','多个解绑请求是独立操作，不构成一个整批事务。前面的目标成功后，后续请求仍可能因为身份失效或本地服务异常而停止。\n\n结果汇总分别列出已解绑、已无关联、失败或未确认、未执行目标。响应丢失后查询不到绑定，仅能说明当前已无关联，不能证明本次调用成功。'],
-  [2,'项目身份在列表和详情中保持一致','列表同时展示项目名称和完整项目 ID，便于区分同名项目。进入记忆详情后，顶部继续保留同一项目上下文。\n\n话题标题用于快速浏览，详细记忆内容在独立阅读区域中展示，避免把全部正文堆在列表内。'],
-  [1,'先以独立 HTML 草图确认交互','界面设计阶段使用独立 HTML 和示例数据，先确认信息层级、列表字段和详情布局。\n\n草图不连接真实数据，也不触发任何业务写入。用户确认设计后，再单独实施正式 Viewer 功能。'],
-  [0,'保留工作区已有改动','实施需求前检查工作区状态，识别已有修改。在当前实现上追加任务所需差异，不回退其他工作。\n\n完成后核对改动范围，只提交与已授权需求有关的文件和行为。'],
-  [2,'长话题在详情中完整阅读','列表中的 Topic 使用单行省略，保持每一行的扫描效率。点击后在详情中展示完整标题和记忆正文。\n\n正文采用正常段落与留白，项目和记忆标识允许换行，避免长 ID 挤压阅读区域。']
-  ].map(([project,topic,content],index)=>({projectId:projects[project].id,projectName:projects[project].name,topic,content,createdAt:'2026-11-30T'+String(10+Math.floor(index/6)).padStart(2,'0')+':'+String((index*7)%60).padStart(2,'0')+':00+08:00',memoryId:projects[project].id+'::memory_'+String(index+1).padStart(6,'0')}));
+function topicId(topic) { return topic?.id || topic?.topic_id; }
+async function memoryPage(kind, params, page) {
+  const read = number => api('/api/memories/' + kind + '?' + new URLSearchParams({ ...params, page: number, size: 10 }));
+  const result = await read(page);
+  // A refresh can remove the last records from a page.
+  return page > 1 && page > result.pages ? read(Math.max(1, result.pages)) : result;
 }
-function renderMemories() {
-  const project = $('#memory-project').value, select = clear('#memory-project');
-  const all = el('option', t("全部项目")); all.value = ''; select.append(all);
-  for (const [id, name] of new Map(memories.map(record => [record.projectId, record.projectName]))) {
-    const option = el('option', name); option.value = id; select.append(option);
+async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
+  const request = ++memoryListRequest;
+  const current = () => request === memoryListRequest && pageName() === 'memories';
+  clearNotices();
+  if (!memory.topics) renderMemoryTable(t("正在读取…"));
+  attr($('#memory-topics'), 'aria-busy', 'true');
+  try {
+    const result = await memoryPage('topics', {}, page);
+    if (!current()) return;
+    memory.topics = result; renderMemoryTable();
+    setText($('#updated-at'), t("更新于 {0}", dateText(new Date(), true)));
+  } catch (error) {
+    if (current()) {
+      if (!memory.topics) renderMemoryTable(t("读取失败，请刷新重试。"));
+      notify(errorText(error.message), true);
+    }
+  } finally {
+    if (current()) attr($('#memory-topics'), 'aria-busy', 'false');
   }
-  select.value = memories.some(record => record.projectId === project) ? project : '';
-  const query = $('#memory-search').value.trim().toLocaleLowerCase();
-  const items = memories.filter(record => (!select.value || record.projectId === select.value)
-    && (!query || [record.projectName, record.projectId, record.topic].some(value => value.toLocaleLowerCase().includes(query))));
-  const pages = Math.max(1, Math.ceil(items.length / 8)); memoryPage = Math.min(memoryPage, pages);
-  const list = clear('#memory-list');
-  for (const record of items.slice((memoryPage - 1) * 8, memoryPage * 8)) {
-    const row = el('tr'), projectId = el('td'), topic = el('td');
-    projectId.append(el('span', record.projectId, 'mono memory-project-id'));
-    const open = button(record.topic, () => openMemoryDetail(record.memoryId), 'text-button memory-topic');
-    open.dataset.memoryId = record.memoryId;
-    attr(open, 'title', record.topic); attr(open, 'aria-label', t("查看记忆详情：{0}", record.topic));
-    topic.append(open); row.append(el('td', record.projectName, 'memory-project-name'), projectId, topic); list.append(row);
-  }
-  if (!items.length) { const row = el('tr'), cell = el('td', t("没有匹配的记忆，请调整搜索条件或项目筛选。"), 'empty'); attr(cell, 'colspan', '3'); row.append(cell); list.append(row); }
-  setText($('#memory-total'), t("共 {0} 条 Topic", items.length));
-  const pagination = clear('#memory-pagination');
-  if (pages > 1) {
-    const bar = el('div', '', 'pagination');
-    const prev = button(t("← 上一页"), () => { memoryPage--; renderMemories(); });
-    const next = button(t("下一页 →"), () => { memoryPage++; renderMemories(); });
-    prev.disabled = memoryPage <= 1; next.disabled = memoryPage >= pages;
-    bar.append(prev, el('span', t("第 {0} / {1} 页", memoryPage, pages)), next); pagination.append(bar);
-  }
-  if (selectedMemory) openMemoryDetail(selectedMemory);
 }
-function openMemoryDetail(id) {
-  const record = memories.find(item => item.memoryId === id), dialog = $('#memory-dialog');
-  if (!record) { dialog.close(); notify(t("该记忆已不在当前列表中。")); return; }
-  if (!dialog.open) memoryTrigger = document.activeElement;
-  selectedMemory = id;
-  const target = clear('#memory-detail'), project = el('div', '', 'memory-project-context');
-  info(project, [[t("项目名称"), record.projectName], [t("项目 ID"), record.projectId]]);
-  target.append(project, el('p', t("Topic · 记忆主题"), 'memory-topic-label'), el('h3', record.topic, 'memory-detail-topic'),
-    el('h3', t("记忆内容")), el('div', record.content, 'memory-content'), el('h3', t("记忆信息")));
-  info(target, [[t("创建时间"), formatDate(record.createdAt)], [t("记忆 ID"), record.memoryId]]);
-  target.append(el('p', t("示例记忆 · 仅用于界面预览"), 'hint'));
-  if (!dialog.open) { dialog.showModal(); $('#close-memory').focus(); }
+function openMemoryTopic(topic, trigger) {
+  memoryTrigger = trigger;
+  memory.topic = topic; memory.type = 'decision'; memory.entries = null; memory.pages = {};
+  setText($('#memory-context'), topic.space_name || topic.space_id || '');
+  setText($('#memory-entry-title'), topic.topic_name || topicId(topic));
+  setText($('#memory-summary'), topic.topic_description || topic.topic_summary || '');
+  $('#memory-dialog').showModal(); $('#close-memory').focus();
+  return loadMemoryEntries();
+}
+async function loadMemoryEntries(page = memory.pages[memory.type] ?? 1) {
+  if (!memory.topic) return;
+  const request = ++memoryDetailRequest;
+  const current = () => request === memoryDetailRequest && pageName() === 'memories' && $('#memory-dialog').open;
+  const notice = $('#memory-detail-notice'); notice.hidden = true;
+  renderMemoryEntries(t("正在读取…"));
+  try {
+    const result = await memoryPage('entries', { topic_id: topicId(memory.topic), type: memory.type }, page);
+    if (!current()) return;
+    memory.entries = result; memory.pages[memory.type] = result.current; renderMemoryEntries();
+  } catch (error) {
+    if (current()) {
+      setText(notice, errorText(error.message)); notice.hidden = false;
+      renderMemoryEntries(t("读取失败，请刷新重试。"));
+    }
+  }
+}
+function memoryPagination(selector, data, callback) {
+  const container = clear(selector);
+  if (!data || data.pages <= 1) return;
+  const bar = el('div', '', 'pagination');
+  const prev = button(t("← 上一页"), () => callback(data.current - 1)), next = button(t("下一页 →"), () => callback(data.current + 1));
+  prev.disabled = data.current <= 1; next.disabled = data.current >= data.pages;
+  attr(prev, 'data-memory-key', selector + '-prev'); attr(next, 'data-memory-key', selector + '-next');
+  bar.append(prev, el('span', t("第 {0} / {1} 页", data.current, data.pages)), next); container.append(bar);
+}
+function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
+  const focusKey = document.activeElement?.dataset?.memoryKey;
+  const list = clear('#memory-topics');
+  for (const item of memory.topics?.topic_detail_list ?? []) {
+    const row = el('tr'), space = el('td'), title = el('td');
+    space.append(el('strong', item.space_name || item.space_id || '—'));
+    for (const root of item.project_roots ?? []) space.append(el('small', root, 'memory-project-root'));
+    if (!item.project_roots?.length) space.append(el('small', t("未绑定项目"), 'memory-project-root'));
+    const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
+    opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
+    attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
+    opener.addEventListener('click', () => openMemoryTopic(item, opener));
+    title.append(opener); row.append(space, title, el('td', item.topic_description || item.topic_summary || '—')); list.append(row);
+  }
+  if (!list.children.length) {
+    const row = el('tr'), cell = el('td', placeholder, 'empty');
+    attr(cell, 'colspan', '3'); row.append(cell); list.append(row);
+  }
+  setText($('#memory-topic-count'), memory.topics ? t("共 {0} 个 Topic", memory.topics.total) : '');
+  memoryPagination('#memory-topic-pages', memory.topics, loadMemoryTopics);
+  if (focusKey) [...document.querySelectorAll('[data-memory-key]')].find(item => item.dataset.memoryKey === focusKey)?.focus({preventScroll:true});
+}
+const memoryFieldLabels = {
+  id: '记录 ID', content: '正文', time: '时间', chat_time: '消息时间', user_ids: '成员 ID', user_labels: '成员名称',
+  reason: '变更原因', quote: '引用原文', conversation_id: '会话 ID', message_id: '消息 ID', task_intent: '任务意图',
+  lifecycle: '生命周期', exp_status: '经验状态', confidence: '置信度', version: '版本', problem: '问题',
+  technical_context: '技术背景', failed_shape: '失败做法', principle: '经验原则', validation: '验证方式', anchors: '关联位置',
+  segment_id: '片段 ID', role_id: '角色 ID', signal: '证据信号', action: '动作', quality_score: '质量评分',
+  type: '类型', role: '角色', injected: '是否注入',
+};
+function memoryValueText(value) {
+  if (value == null) return '';
+  if (Array.isArray(value)) return value.map(memoryValueText).filter(Boolean).join('\n');
+  if (typeof value === 'object') {
+    return Object.entries(value).map(([key, item]) => {
+      const text = memoryValueText(item);
+      return text ? key + ' · ' + text : '';
+    }).filter(Boolean).join('\n');
+  }
+  return String(value);
+}
+function memoryFields(container, record, keys) {
+  const rows = [];
+  for (const key of keys) {
+    const value = record[key], text = memoryValueText(value);
+    if (!text) continue;
+    const label = Object.hasOwn(memoryFieldLabels, key) ? t(memoryFieldLabels[key]) : key;
+    const isDate = (key === 'time' || key === 'chat_time') && typeof value === 'string' && Number.isFinite(Date.parse(value));
+    rows.push([label, isDate ? formatDate(value) : text]);
+  }
+  if (rows.length) info(container, rows);
+}
+function memorySection(container, title, value, renderRecord) {
+  const records = (Array.isArray(value) ? value : [value]).filter(item => memoryValueText(item));
+  if (!records.length) return;
+  const section = el('details', '', 'memory-section');
+  section.append(el('summary', records.length > 1 ? t("{0}（{1}）", title, records.length) : title));
+  for (const record of records) {
+    const part = el('div', '', 'memory-section-item');
+    if (record && typeof record === 'object' && !Array.isArray(record)) renderRecord(part, record);
+    else part.append(el('p', memoryValueText(record)));
+    section.append(part);
+  }
+  container.append(section);
+}
+function memoryEvidence(container, title, sources) {
+  memorySection(container, title, sources, (part, source) => memoryFields(part, source, Object.keys(source)));
+}
+function decisionVersion(part, record) {
+  const content = memoryValueText(record.content);
+  if (content) part.append(el('p', content));
+  memoryFields(part, { ...record, time:record.time ?? record.chat_time, user_ids:record.user_ids ?? record.user_id }, ['time','user_ids','reason']);
+  memoryEvidence(part, t("原始来源"), record.source ?? record.sources);
+  memoryEvidence(part, t("变更来源"), record.change_source);
+}
+function memoryEntryDetail(item, kind) {
+  const article = el('article', '', 'memory-entry');
+  if (item == null || typeof item !== 'object' || Array.isArray(item)) {
+    article.append(el('p', memoryValueText(item)));
+    return article;
+  }
+  const record = { ...item.extra, ...item, time:item.time ?? item.chat_time, user_ids:item.user_ids ?? item.user_id };
+  const content = memoryValueText(record.content);
+  if (content) article.append(el('p', content, 'memory-entry-content'));
+  const common = ['id','time','user_ids'];
+  if (kind === 'decision') {
+    memoryFields(article, record, [...common,'user_labels']);
+    memoryEvidence(article, t("原始来源"), record.source ?? record.sources);
+    memorySection(article, t("决策历史"), record.history, decisionVersion);
+    memorySection(article, t("冲突记录"), record.conflicts, decisionVersion);
+  } else if (kind === 'experience') {
+    memoryFields(article, record, [...common,'task_intent','lifecycle','exp_status','confidence','version']);
+    const cardKeys = ['task_intent','problem','technical_context','failed_shape','principle','validation','anchors'];
+    const card = record.card ?? Object.fromEntries(cardKeys.filter(key => key !== 'task_intent').map(key => [key, record[key]]));
+    memorySection(article, t("经验卡片"), card, (part, fields) => memoryFields(part, fields, Object.keys(fields)));
+    memoryEvidence(article, t("证据来源"), record.sources ?? record.source);
+  } else {
+    memoryFields(article, record, common);
+  }
+  return article;
+}
+function renderMemoryEntries(placeholder = t("该分类暂无记录")) {
+  const focusKey = document.activeElement?.dataset?.memoryKey;
+  const types = clear('#memory-types'), entries = clear('#memory-entries');
+  for (const [type, label] of Object.entries(memoryTypes)) {
+    const tab = button(label, () => {
+      if (type !== memory.type) { memory.type = type; memory.entries = null; }
+      return loadMemoryEntries();
+    }, 'memory-type');
+    attr(tab, 'aria-pressed', String(type === memory.type)); attr(tab, 'data-memory-key', 'type-' + type); types.append(tab);
+  }
+  for (const item of memory.entries?.entry_detail_list ?? []) {
+    entries.append(memoryEntryDetail(item, memory.type));
+  }
+  if (!memory.entries?.entry_detail_list.length) empty(entries, placeholder);
+  memoryPagination('#memory-entry-pages', memory.entries, loadMemoryEntries);
+  if (focusKey) [...document.querySelectorAll('[data-memory-key]')].find(item => item.dataset.memoryKey === focusKey)?.focus({preventScroll:true});
 }
 
 function renderOverview() {
@@ -242,8 +349,6 @@ function renderOverview() {
   if (storage?.status === 'stopped') localStatus = t("存储容量不足，已暂停新增采集");
   setText($('#local-status'), localStatus);
   const processingLabels = [];
-  if (state.batches.some(batch => batch.processingStatus === 'accumulating')) processingLabels.push(t("消息积累中"));
-  if (state.batches.some(batch => batch.processingStatus === 'unknown')) processingLabels.push(t("整理状态待确认"));
   const deferred = state.batches.filter(batch => batch.status === 'deferred').length;
   if (deferred) processingLabels.push(t("等待入队：{0} 批次", deferred));
   if (retrying.length) processingLabels.push(t("等待重试：{0} 批次", retrying.length));
@@ -491,14 +596,14 @@ function updateProjectSelection() {
   form.elements.spaceName.disabled = projectSaving || !project || !!blocked || !create;
   form.elements.spaceId.disabled = projectSaving || !project || !!blocked || create;
   form.elements.domain.disabled = projectSaving || !project || !!blocked || !create;
-  form.elements.domain.required = create;
+  form.elements.domain.required = false;
   $('#project-domain-edit').hidden = form.elements.domain.value !== 'custom' || !customProjectDomain;
   $('#project-domain-edit').disabled = form.elements.domain.disabled;
-  form.elements.spaceName.required = create;
+  form.elements.spaceName.required = false;
   form.elements.spaceId.required = !create;
   for (const id of ['#space-mode-create', '#space-mode-bind']) $(id).disabled = projectSaving;
   const value = create ? form.elements.spaceName.value : form.elements.spaceId.value;
-  form.querySelector('button[type="submit"]').disabled = projectSaving || !project || !!blocked || !value.trim() || create && (!projectDomain() || $('#domain-custom-dialog').open);
+  form.querySelector('button[type="submit"]').disabled = projectSaving || !project || !!blocked || !create && !value.trim() || create && $('#domain-custom-dialog').open;
   setText($('#project-submit-label'), projectSaving ? create ? t("正在创建…") : t("正在绑定…") : create ? t("新建并绑定") : t("绑定 Space"));
   setText($('#project-space-help'), blocked ? t("空间创建结果尚待确认，暂不可绑定。") : '');
   $('#project-space-help').hidden = !blocked;
@@ -527,13 +632,15 @@ async function saveProjectBinding(input) {
   $('#space-create-cancel').disabled = true;
   setText($('#space-create-confirm'), t("正在创建…"));
   try {
-    await api('/api/projects', input);
+    const result = await api('/api/projects', input);
     // Creation is already committed; a failed refresh must not offer to create again.
     if (dialog.open) dialog.close();
     const form = $('#project-form');
     if (input.spaceName !== undefined) { form.elements.spaceName.value = ''; resetProjectDomain(); }
     else form.elements.spaceId.value = '';
-    report(input.spaceName !== undefined ? t("Space 已创建并绑定，已保存到本地。") : t("项目与 Space 已绑定并保存到本地。"));
+    report(input.spaceName !== undefined
+      ? result.spaceName ? t("Space“{0}”已创建并绑定，项目路径：{1}。", result.spaceName, result.root || input.root) : t("Space 已创建并绑定，已保存到本地。")
+      : t("项目与 Space 已绑定并保存到本地。"));
     void reload().catch(error => {
       if (!projectSaving) report(t("Space 已绑定并保存到本地，但刷新失败：{0}，请点击刷新查看。", errorText(error.message)), true);
     });
@@ -684,17 +791,27 @@ function renderSessionDetail(detail) {
   }
 }
 
+function codexHookStatus(authorization) {
+  if (authorization?.status === 'active') return { label: t("接入已生效"), tone: 'installed', message: t("MemOS Hook 已启用并受信任。") };
+  const guidance = t("请在 Codex Desktop 的 Settings → Hooks 或输入框的 Review hooks 中审核并信任 MemOS；CLI 使用 /hooks。完成后点击“重新检查授权”。");
+  return authorization?.status === 'pending'
+    ? { label: t("待授权"), tone: 'pending', message: t("配置已写入，MemOS Hook 尚未全部信任或启用。{0}", guidance) }
+    : { label: t("授权待核验"), tone: 'unverified', message: t("配置已写入，但无法确认 Hook 授权状态。{0}", guidance) };
+}
 function agentActionMessage(agent, operation) {
+  if (agent.id === 'codex-cli' && operation !== 'uninstall') {
+    const status = codexHookStatus(agent.authorization);
+    return t("{0}：{1}。{2}", agent.name ?? agent.id, status.label, status.message);
+  }
   const status = { install: t("已安装"), repair: t("已更新"), uninstall: t("已卸载") }[operation];
   const next = operation === 'uninstall' ? t("请重启 Agent。") : agent.id === 'prime-agent'
     ? t("请重启或执行 /reload。") : agent.id === 'deepseek-harness'
-      ? t("重启 DSH 后生效。") : agent.id === 'codex-cli'
-      ? t("请重新加载，并在 /hooks 启用 MemOS。") : t("请重新加载 Agent。");
+      ? t("重启 DSH 后生效。") : t("请重新加载 Agent。");
   return t("{0} 接入{1}。{2}", agent.name ?? agent.id, status, next);
 }
 function agentUsageNotes(agent) {
   const notes = {
-    'codex-cli': [t("在 /hooks 中信任并启用 MemOS。")],
+    'codex-cli': [t("在 Codex Desktop 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS；CLI 使用 /hooks。")],
     'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
     'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
     'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
@@ -715,24 +832,32 @@ async function changeAdapter(agent, operation, notice, skillDirectory) {
   const current = () => pageName() === 'agents' && generation === noticeGeneration;
   const label = { install: t("安装"), repair: t("更新"), uninstall: t("卸载") }[operation];
   if (current()) notifyAgent(t("{0} 接入正在{1}…", agent.name ?? agent.id, label), false, notice);
+  let result;
   try {
-    await api(`/api/adapters/${encodeURIComponent(agent.id)}/${operation}`, skillDirectory === undefined ? {} : { skillDirectory });
+    result = await api(`/api/adapters/${encodeURIComponent(agent.id)}/${operation}`, skillDirectory === undefined ? {} : { skillDirectory });
   } catch (error) {
     if (current()) notifyAgent(t("{0} 接入{1}失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true, notice);
     return;
   }
-  if (current()) notifyAgent(agentActionMessage(agent, operation));
+  if (current()) notifyAgent(agentActionMessage({ ...agent, ...result }, operation));
   try { await reload(); }
   catch (error) { if (current()) notifyAgent(t("{0} 接入{1}已完成，刷新失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true); }
 }
 
 async function renderAgents() {
   const request = reloadRequest, available = await api('/api/adapters');
+  const codex = available.find(agent => agent.id === 'codex-cli' && agent.installed);
+  if (codex) {
+    try { codex.authorization = await api('/api/adapters/codex-cli/authorization'); }
+    catch { codex.authorization = { status: 'unknown' }; }
+  }
   if (pageName() !== 'agents' || request !== reloadRequest) return;
   adapters = available;
   const list = clear('#agent-list');
   for (const agent of adapters) {
-    const card = el('section', '', 'card'), heading = el('div', '', 'agent-title'); heading.append(el('h2', agent.name ?? agent.id), badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已适配") : t("未适配"))); card.append(heading);
+    const authorization = agent.id === 'codex-cli' && agent.installed ? codexHookStatus(agent.authorization) : undefined;
+    const card = el('section', '', 'card'), heading = el('div', '', 'agent-title'); heading.append(el('h2', agent.name ?? agent.id), badge(authorization?.tone ?? (agent.installed ? 'installed' : 'unverified'), authorization?.label ?? (agent.installed ? t("已适配") : t("未适配")))); card.append(heading);
+    if (authorization) card.append(el('p', authorization.message, 'muted'));
     info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), agent.version], [t("适配版本"), Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null)], [t("兼容核对"), agent.support === 'version-matched' ? t("版本匹配") : agent.support === 'not-detected' ? t("未检测到宿主") : t("待核实")]]);
     const usageNotes = agentUsageNotes(agent);
     if (usageNotes.length) {
@@ -754,6 +879,12 @@ async function renderAgents() {
     for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("卸载 MemOS 接入"), 'uninstall']] : [[t("安装 MemOS 接入"), 'install']]) {
       controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value), operation === 'install' ? '' : 'secondary'));
     }
+    if (authorization) controls.append(button(t("重新检查授权"), async () => {
+      const generation = noticeGeneration;
+      await renderAgents();
+      const latest = adapters.find(item => item.id === 'codex-cli' && item.installed);
+      if (latest && pageName() === 'agents' && generation === noticeGeneration) notifyAgent(agentActionMessage(latest, 'repair'));
+    }));
     card.append(controls, notice); list.append(card);
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));
@@ -786,7 +917,6 @@ function renderSettings() {
 }
 function openSettings(trigger = $('#open-settings')) {
   return action(trigger, async () => {
-    // A direct visit to the example memories page has not loaded server configuration yet.
     if (!config.historyLimits) config = await api('/api/config');
     if (!config.historyLimits) throw new Error('后台服务版本已过期，请重新打开 Viewer 更新服务。');
     settingsTrigger = trigger;
@@ -861,33 +991,29 @@ window.addEventListener('hashchange', () => {
   window.scrollTo({ top: 0 }); return reload().catch(error => report(errorText(error.message), true));
 });
 document.querySelectorAll('[data-page]').forEach((node) => node.addEventListener('click', () => showPage(node.dataset.page)));
+$('#close-memory').addEventListener('click', () => $('#memory-dialog').close());
+$('#memory-dialog').addEventListener('close', () => {
+  if ($('#memory-dialog').open) return;
+  memoryDetailRequest++;
+  memory.topic = null; memory.entries = null; memory.pages = {};
+  clear('#memory-entries');
+  if (pageName() === 'memories' && memoryTrigger?.isConnected) memoryTrigger.focus();
+  memoryTrigger = null;
+});
+$('#refresh-memory-entries').addEventListener('click', event => action(event.currentTarget, () => loadMemoryEntries()));
 $('#refresh').addEventListener('click', (event) => {
   if (event.currentTarget.disabled) return;
   return action(event.currentTarget, async () => {
     if (pageName() === 'memories') {
-      const report = pageNotifier(), request = ++reloadRequest;
       setText($('#refresh-label'), t("刷新中…"));
-      try {
-        const next = await loadMemories();
-        if (request !== reloadRequest || pageName() !== 'memories') return;
-        memories = next; report(t("示例数据已刷新。")); renderMemories();
-      } finally { setText($('#refresh-label'), t("刷新")); }
+      try { await loadMemoryTopics(); }
+      finally { setText($('#refresh-label'), t("刷新")); }
       return;
     }
     if (pageName() === 'projects') await loadProjectOptions(true);
     await reload();
     if (pageName() === 'sessions' && selectedSession) await openSession(selectedSession, tracePage);
   });
-});
-for (const [selector, event] of [['#memory-search', 'input'], ['#memory-project', 'change']]) {
-  $(selector).addEventListener(event, () => { memoryPage = 1; renderMemories(); });
-}
-$('#close-memory').addEventListener('click', () => $('#memory-dialog').close());
-$('#memory-dialog').addEventListener('close', () => {
-  const trigger = [...document.querySelectorAll('.memory-topic')].find(node => node.dataset.memoryId === selectedMemory);
-  selectedMemory = undefined;
-  if (pageName() === 'memories') (trigger ?? (memoryTrigger?.isConnected ? memoryTrigger : $('#memory-search'))).focus();
-  memoryTrigger = undefined;
 });
 $('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
 $('#project-form select[name="agentType"]').addEventListener('change', () => { const report = pageNotifier(); void loadProjectOptions().catch(error => report(errorText(error.message), true)); });
@@ -934,13 +1060,13 @@ $('#project-form').addEventListener('submit', async (event) => {
   if (!project || !form.elements.agentType.value || ['creating', 'uncertain'].includes(project.bindingStatus)) return;
   const create = projectSpaceMode === 'create', value = (create ? form.elements.spaceName.value : form.elements.spaceId.value).trim();
   const domain = create ? projectDomain() : '';
-  if (!value || create && (!domain || $('#domain-custom-dialog').open)) return;
-  const input = { name: project.name, root: project.root, agentType: form.elements.agentType.value, ...(create ? { spaceName: value, domain } : { spaceId: value }) };
+  if (!create && !value || create && $('#domain-custom-dialog').open) return;
+  const input = { name: project.name, root: project.root, agentType: form.elements.agentType.value, ...(create ? { spaceName: value, ...(domain ? { domain } : {}) } : { spaceId: value }) };
   if (projectSpaceLimitReached(input)) return;
   if (!create) return saveProjectBinding(input);
   pendingProjectBinding = input;
-  setText($('#space-confirm-name'), value);
-  setText($('#space-confirm-domain'), form.elements.domain.value !== 'custom' ? t(domain) : domain);
+  setText($('#space-confirm-name'), value || project.root.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || project.root);
+  setText($('#space-confirm-domain'), domain ? form.elements.domain.value !== 'custom' ? t(domain) : domain : t("未指定"));
   setText($('#space-confirm-agent'), agentName(input.agentType));
   setText($('#space-confirm-project'), `${project.name} · ${project.root}`);
   dialog.showModal(); $('#space-create-cancel').focus();
@@ -993,6 +1119,12 @@ $('#config-form').addEventListener('submit', (event) => {
         body.authMode = 'token';
       }
       config = await api('/api/config', body, 'PUT');
+      if (Object.hasOwn(body, 'apiKey')) {
+        memoryListRequest++; memoryDetailRequest++;
+        if ($('#memory-dialog').open) $('#memory-dialog').close();
+        memory.topics = null;
+        if (pageName() === 'memories') renderMemoryTable(t("正在读取…"));
+      }
       renderSettings(); await reload(); setText($('#config-notice'), t("设置已保存。"));
     } catch (error) { setText($('#config-notice'), t("保存失败：{0}", errorText(error.message))); throw error; }
   });

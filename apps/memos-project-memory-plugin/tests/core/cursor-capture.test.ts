@@ -1,3 +1,4 @@
+import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, writeFile, appendFile, stat, rm } from 'node:fs/promises';
@@ -42,7 +43,7 @@ test('Cursor stop before answer flush never uploads a partial turn; long native 
   await appendFile(f.path, encoded.slice(encoded.length - 15) + line({ type: 'turn_ended', status: 'success' }));
   await f.service.sync();
   const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
+  assert.equal(batch.status, 'accepted');
   assert.equal(batch.messages.at(-1)?.content, answer);
   assert.doesNotMatch(JSON.stringify(batch.messages), /old task|old answer/);
   await f.hook('afterAgentResponse', { text: answer });
@@ -67,7 +68,7 @@ test('Cursor splits an identified native answer and multiple tool results withou
   ] } }, native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
   await f.hook('stop', { status: 'completed' }); await f.service.sync();
   const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
+  assert.equal(batch.status, 'accepted');
   assert.equal(new Set(batch.messages.map(message => message.id)).size, batch.messages.length);
   assert.deepEqual(batch.messages.filter(message => message.role === 'tool').map(message => message.tool_call_id), ['call-a', 'call-b']);
   const frozen = JSON.stringify(batch.messages);
@@ -111,7 +112,7 @@ test('Cursor joins anonymous skill reads and restores a hookless discovery resul
   ] } }, native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
   await f.hook('stop'); await f.service.sync();
   const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
+  assert.equal(batch.status, 'accepted');
   assert.deepEqual(batch.messages.flatMap(m => m.tool_calls ?? []).map(c => (c as {id: string}).id), ['read1', 'read2', 'dynamic']);
   assert.deepEqual(batch.messages.filter(m => m.role === 'tool').map(m => m.tool_call_id).sort(), ['dynamic', 'read1', 'read2']);
   assert.equal(batch.messages.find(m => m.tool_call_id === 'dynamic')?.content, 'native discovery result');
@@ -123,7 +124,7 @@ test('Cursor joins anonymous skill reads and restores a hookless discovery resul
     assert.deepEqual(JSON.parse(call.function.arguments), input);
     assert.equal(batch.messages.find(m => m.tool_call_id === id)?.content, 'private skill body');
   }
-  assert.deepEqual(f.uploads[0]!.messages, batch.messages);
+  assert.deepEqual(f.uploads[0]!.messages, cloudMessages(batch.messages));
 });
 
 test('Cursor preserves third-party Skill reads and uploads unresolved calls without inventing IDs', async t => {
@@ -138,9 +139,9 @@ test('Cursor preserves third-party Skill reads and uploads unresolved calls with
     await f.hook('stop'); await f.service.sync();
     const batch = f.service.store.batches()[0]!;
     const matched = count === 1 && limit === input.limit;
-    assert.equal(batch.status, 'completed');
+    assert.equal(batch.status, 'accepted');
     assert.equal(batch.error, null);
-    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['completed']);
+    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['accepted']);
     assert.equal(f.uploads.length, 1);
     const uploadedCalls = batch.messages.flatMap(m => m.tool_calls ?? []) as { id?: string; function: { name: string; arguments: string } }[];
     assert.ok(uploadedCalls.every(call => call.function.name === 'Read'));
@@ -148,7 +149,7 @@ test('Cursor preserves third-party Skill reads and uploads unresolved calls with
     assert.ok(uploadedCalls.every(call => call.id === undefined || call.id === 'known'));
     assert.ok(uploadedCalls.some(call => call.id === 'known' && JSON.stringify(JSON.parse(call.function.arguments)) === JSON.stringify(input)));
     assert.equal(batch.messages.find(m => m.tool_call_id === 'known')?.content, 'private');
-    assert.deepEqual(f.uploads[0]!.messages, batch.messages);
+    assert.deepEqual(f.uploads[0]!.messages, cloudMessages(batch.messages));
     const stored = f.service.store.rows('SELECT sourceId,message FROM traces').map(row => ({ sourceId: String(row.sourceId), message: JSON.parse(String(row.message)) }));
     const hookCall = stored.find(row => row.sourceId === 'hook:cursor-session:tool-call:known')?.message.tool_calls?.[0];
     assert.equal(hookCall?.function.name, 'Read');
@@ -213,7 +214,7 @@ test('Cursor joins Glob reported as Grep and three separate Grep calls by native
     native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
   await f.hook('stop'); await f.service.sync();
   const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
+  assert.equal(batch.status, 'accepted');
   assert.equal(batch.messages.find(message => message.role === 'user')?.chat_time, '2026-01-01T13:00:00.000Z');
   assert.deepEqual(batch.messages.filter(message => message.tool_calls?.length).map(message => message.chat_time), calls.map(() => '2026-01-01T13:00:15.000Z'));
   assert.deepEqual(batch.messages.flatMap(m => m.tool_calls ?? []).map(value => {
@@ -238,9 +239,9 @@ test('Cursor uploads ambiguous calls without borrowing tool IDs from another cal
       native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
     await f.hook('stop'); await f.service.sync();
     const batch = f.service.store.batches()[0]!;
-    assert.equal(batch.status, 'completed');
+    assert.equal(batch.status, 'accepted');
     assert.equal(batch.error, null);
-    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['completed']);
+    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['accepted']);
     assert.equal(f.uploads.length, 1);
     const calls = batch.messages.flatMap(m => m.tool_calls ?? []) as { id?: string; function: { name: string; arguments: string } }[];
     assert.ok(calls.every(call => call.function.name === 'Grep'));
@@ -248,7 +249,7 @@ test('Cursor uploads ambiguous calls without borrowing tool IDs from another cal
     assert.equal(calls.filter(call => call.id === undefined).length, repeated ? 2 : 1);
     assert.ok(!calls.some(call => call.id === 'previous-id'));
     assert.deepEqual(calls.flatMap(call => call.id ? [call.id] : []).sort(), repeated ? ['a', 'b'] : []);
-    assert.deepEqual(f.uploads[0]!.messages, batch.messages);
+    assert.deepEqual(f.uploads[0]!.messages, cloudMessages(batch.messages));
   }
 });
 

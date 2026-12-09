@@ -8,7 +8,7 @@ export function el(tag, text = '', className = '') {
   return element;
 }
 export function statusLabel(value) {
-  return ({ deferred: t("等待入队"), manual: t("仅手动上传"), skipped: t("已处理"), blocked: t("上传受阻"), accumulating: t("消息积累中"), unknown: t("整理状态待确认"), accepted: t("已接收"), 'processing-failed': t("云端处理失败"), prepared: t("已准备上下文"), returned: t("已返回检索结果"), pending: t("等待上传"), expired: t("已过期"), waiting_space: t("等待空间"), creating: t("创建空间中"), uncertain: t("创建结果待确认"), uploading: t("上传中"), received: t("已接收"), uploaded: t("已接收"), running: t("云端处理中"), processing: t("云端处理中"), completed: t("已完成"), failed: t("失败"), stopped: t("已停止重试"), installed: t("已安装"), unavailable: t("不可用"), FOUND: t("检索命中"), EMPTY: t("无匹配结果"), UNAVAILABLE: t("记忆暂不可用"), injected: t("已交付上下文"), CONTEXT_MISSING: t("当前轮标识无效") })[value] ?? value ?? '—';
+  return ({ deferred: t("等待入队"), manual: t("仅手动上传"), skipped: t("已处理"), blocked: t("上传受阻"), accepted: t("已接收"), 'processing-failed': t("云端处理失败"), prepared: t("已准备上下文"), returned: t("已返回检索结果"), pending: t("等待上传"), expired: t("已过期"), waiting_space: t("等待空间"), creating: t("创建空间中"), uncertain: t("创建结果待确认"), uploading: t("上传中"), received: t("已接收"), uploaded: t("已接收"), running: t("云端处理中"), processing: t("云端处理中"), completed: t("已完成"), failed: t("失败"), stopped: t("已停止重试"), installed: t("已安装"), unavailable: t("不可用"), FOUND: t("检索命中"), EMPTY: t("无匹配结果"), UNAVAILABLE: t("记忆暂不可用"), injected: t("已交付上下文"), CONTEXT_MISSING: t("当前轮标识无效") })[value] ?? value ?? '—';
 }
 export function filterSessions(sessions, filter, batches) {
   return sessions.filter((session) => {
@@ -349,7 +349,7 @@ export function taskTurnInline(group, number, time) {
 }
 
 export const cloudOperations = {
-  'create/space': t("新建 Space"), 'get/space': t("读取 Space"), 'list/domains': t("读取领域列表"), 'get/memory': t("读取记忆概览"),
+  'create/space': t("新建 Space"), 'get/space': t("读取 Space"), 'get/memory': t("读取记忆概览"),
   'search/memory': t("记忆检索"), 'add/message': t("轨迹上传"), 'get/status': t("查询处理状态"),
 };
 export function cloudDiagnosticDetail(record) {
@@ -370,7 +370,6 @@ export function cloudDiagnosticDetail(record) {
   association.append(ids);
   const request = section(t("云服务调用"));
   request.append(el('div', (record.method ?? 'POST') + ' ' + (record.url ?? record.endpoint), 'cloud-error-endpoint mono'));
-  if (record.apiMode) request.append(el('p', record.apiMode === 'algorithm' ? t("算法接口") : t("工程接口"), 'hint'));
   const dates = el('dl', '', 'cloud-error-ids');
   for (const [name, value] of [[t("首次发生"), record.createdAt], [t("最近发生"), record.lastSeenAt]])
     dates.append(el('dt', name), el('dd', value ? dateText(value) : '—'));

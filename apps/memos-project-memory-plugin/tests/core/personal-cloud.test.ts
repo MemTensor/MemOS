@@ -21,7 +21,7 @@ async function setup(t: TestContext) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   const config = new Configuration(directory);
-  Object.assign(config.value, {personalBaseUrl: `http://127.0.0.1:${address.port}/api/openmem/v1`, baseUrl: 'http://project.invalid/product', apiMode: 'algorithm', apiKey: 'fixture-private-key'});
+  Object.assign(config.value, {baseUrl: `http://127.0.0.1:${address.port}/api/openmem/v1`, apiKey: 'fixture-private-key'});
   const client = new PersonalCloud(config);
   t.after(async () => { client.close(); await new Promise<void>(resolve => server.close(() => resolve())); rmSync(directory, {recursive:true,force:true}); });
   return {client, calls, config, respond(fn: typeof reply) { reply = fn; }};
@@ -36,6 +36,55 @@ test('personal search and pagination accept personal envelopes and never project
   assert.equal((await f.client.execute('list', {page:2,size:3})).ok, true);
   assert.deepEqual(f.calls[1].body, {page:2,size:3,user_id:'memos-cli'});
   for (const call of f.calls) for (const key of ['space_ids','space_id','project_id','allow_memory_view','include_memory_view']) assert.ok(!(key in call.body));
+});
+
+test('engineering search and add accept omitted conversation IDs while messages still requires one', async t => {
+  const f = await setup(t);
+  assert.equal((await f.client.execute('search', { query: 'hello' })).ok, true);
+  assert.equal(Object.hasOwn(f.calls[0]!.body, 'conversation_id'), false);
+  f.respond(() => ({ status: 200, body: { code: 0, data: { success: true, task_id: 'receipt' } } }));
+  assert.equal((await f.client.execute('add', { messages: [{ role: 'user', content: 'remember' }] })).ok, true);
+  assert.equal(Object.hasOwn(f.calls[1]!.body, 'conversation_id'), false);
+  const before = f.calls.length;
+  assert.equal((await f.client.execute('messages', {})).status, 'INVALID_INPUT');
+  assert.equal(f.calls.length, before);
+});
+
+test('personal add projects long message IDs without changing source messages or retry identity', async t => {
+  const f = await setup(t);
+  f.respond(() => ({ status: 200, body: { code: 0, data: { success: true, task_id: 'receipt' } } }));
+  const messages = [{ id: 'memos:' + 'f'.repeat(64), role: 'user', content: 'fact', chat_time: '2026-12-09T03:49:26Z' },
+    { id: 'native-short', role: 'assistant', content: 'confirmed' }];
+  const original = structuredClone(messages);
+  for (let attempt = 0; attempt < 2; attempt++) assert.equal((await f.client.execute('add', { messages })).ok, true);
+  const uploaded = f.calls[0]!.body.messages;
+  assert.ok(uploaded[0].id.length <= 36);
+  assert.notEqual(uploaded[0].id, original[0]!.id);
+  assert.equal(uploaded[0].chat_time, original[0]!.chat_time);
+  assert.equal(uploaded[1].id, 'native-short');
+  assert.deepEqual(f.calls[1]!.body.messages, uploaded);
+  assert.deepEqual(messages, original);
+});
+
+test('engineering personal list enforces the fifty-item page limit before making a cloud request', async t => {
+  const f = await setup(t);
+  assert.equal((await f.client.execute('list', { size: 51 })).status, 'INVALID_INPUT');
+  assert.equal(f.calls.length, 0);
+  assert.equal((await f.client.execute('list', { size: 50 })).ok, true);
+  assert.equal(f.calls[0]!.body.size, 50);
+});
+
+test('personal cloud accepts only the engineering numeric zero success envelope', async t => {
+  const f = await setup(t);
+  for (const response of [
+    { code: 200, data: {} }, { code: '0', data: {} }, { code: '200', data: {} },
+    { success: true, data: {} }, { data: { task_id: 'task', status: 'completed' } },
+    { task_id: 'task', status: 'completed' },
+  ]) {
+    f.respond(() => ({ status: 200, body: response }));
+    const result = await f.client.execute('status', { task_id: 'task' });
+    assert.equal(result.ok, false, JSON.stringify(response));
+  }
 });
 
 test('all personal and knowledge-base routes preserve cloud CLI wire fields and defaults', async t => {
@@ -80,7 +129,7 @@ test('invalid or project-only inputs are rejected before cloud requests', async 
     ['search',{query:'q',conversation_id:'s',space_ids:['project']}], ['list',{user_id:'other'}], ['status',{task_id:''}],
     ['delete',{}], ['delete',{all:true,memory_ids:['m']}], ['rerank',{query:'q',documents:[]}],
     ['kb add-file',{knowledgebase_id:'k',file:['not-normalized']}], ['messages',{conversation_id:'s',message_limit_number:-1}],
-    ['correct',{memory_id:'m'}], ['search',{query:'q'}], ['list',{size:0}],
+    ['correct',{memory_id:'m'}], ['search',{}], ['list',{size:0}],
   ] as [string,Record<string,unknown>][]) {
     const result=await f.client.execute(command,input); assert.equal(result.ok,false,command); assert.equal(result.status,'INVALID_INPUT',command);
   }
@@ -89,7 +138,7 @@ test('invalid or project-only inputs are rejected before cloud requests', async 
 
 test('authentication fallback is bounded and prefixed keys are preserved', async t => {
   const f=await setup(t);
-  f.respond((_url,auth)=>auth?.startsWith('Token ')?{status:401,body:{message:'rejected'}}:{status:200,body:{code:200,data:{}}});
+  f.respond((_url,auth)=>auth?.startsWith('Token ')?{status:401,body:{message:'rejected'}}:{status:200,body:{code:0,data:{}}});
   assert.equal((await f.client.execute('list',{})).ok,true);
   assert.deepEqual(f.calls.map(c=>c.authorization),['Token fixture-private-key','Bearer fixture-private-key']);
   Object.assign(f.config.value,{apiKey:'Bearer fixture-private-key'});
@@ -177,16 +226,13 @@ test('each probe step has a five-second deadline', async t => {
   assert.deepEqual(deadlines,[5000,5000,5000]);
 });
 
-test('legacy codeless task responses retain valid statuses and reject a mismatched task', async t => {
+test('engineering task envelopes retain valid statuses and reject a mismatched task', async t => {
   const f=await setup(t);
-  for(const status of ['running','in_progress','completed','failed']) {
-    for(const nested of [false,true]) {
-      const task={task_id:'task',status};
-      const response=nested?{data:task}:task;
-      f.respond(()=>({status:200,body:response}));
-      const result=await f.client.execute('status',{task_id:'task'});
-      assert.equal(result.ok,true,JSON.stringify(response)); assert.equal(result.status,status==='failed'?'TASK_FAILED':'SUCCESS'); assert.deepEqual(result.data,response);
-    }
+  for(const status of ['running','completed','failed']) {
+    const response={code:0,data:{task_id:'task',status}};
+    f.respond(()=>({status:200,body:response}));
+    const result=await f.client.execute('status',{task_id:'task'});
+    assert.equal(result.ok,true,JSON.stringify(response)); assert.equal(result.status,status==='failed'?'TASK_FAILED':'SUCCESS'); assert.deepEqual(result.data,response);
   }
   f.respond(()=>({status:200,body:{code:0,data:{task_id:'wrong-task',status:'completed'}}}));
   assert.equal((await f.client.execute('status',{task_id:'task'})).ok,false);

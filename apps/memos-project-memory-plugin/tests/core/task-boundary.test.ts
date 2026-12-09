@@ -25,7 +25,7 @@ test('historical materialization preserves third-party Skill reads locally and i
   const sent: any[] = [];
   service.cloud.call = async (endpoint: string, body: unknown) => {
     if (endpoint === 'add/message') { sent.push(body); return { success: true, task_id: 'task' } as any; }
-    return (endpoint === 'get/status' ? { status: 'completed', memory_views: { project: { open_episode_messages: 0, memory_ids: [] } } } : { topic_detail_list: [] }) as any;
+    return (endpoint === 'get/status' ? { status: 'completed', memory_views: { project: { memory_ids: [] } } } : { topic_detail_list: [] }) as any;
   };
   await service.history.scan(project.scopeId);
   assert.equal(service.store.rows('SELECT * FROM traces').length, 0, 'scanning must not import bodies');

@@ -1,3 +1,4 @@
+import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdtemp, writeFile, rm } from 'node:fs/promises';
@@ -66,7 +67,8 @@ test('Copilot tool cycles remain in one user round with complete tool results an
   assert.deepEqual(JSON.parse(String(messages[3]!.content)), result);
   assert.ok(!JSON.stringify(messages).includes('not-readable'));
   assert.equal(new Set(messages.map(message => message.id)).size, messages.length);
-  const frozen = JSON.stringify(messages);
+  const frozen = JSON.stringify(f.service.store.batches()[0]!.messages);
+  assert.deepEqual(cloudMessages(JSON.parse(frozen)), messages);
   f.restart(); await f.service.sync();
   assert.equal(JSON.stringify(f.service.store.batches()[0]!.messages), frozen);
   assert.equal(f.service.store.rows('SELECT * FROM turns').length, 1);

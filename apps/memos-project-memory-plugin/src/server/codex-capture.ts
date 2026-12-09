@@ -373,7 +373,7 @@ export class CodexCapture {
     async sessionDirectory(nativeSessionId: string): Promise<string | undefined> {
         const headers: Header[] = [];
         for (const root of this.roots) for (const path of await sourceFiles(root)) {
-            try { const header = await sourceHeader(path); if (header) headers.push(header); } catch { /* An incomplete header grants no identity. */ }
+            try { const header = await sourceHeader(path); if (header) { headers.push(header); this.headers.set(path, header); } } catch { /* An incomplete header grants no identity. */ }
         }
         const seen = new Set<string>();
         let id: string | undefined = nativeSessionId;
@@ -387,6 +387,23 @@ export class CodexCapture {
             id = header.parent;
         }
         return undefined;
+    }
+    async initializationStart(nativeSessionId: string, nativeTurnId?: string): Promise<string | undefined> {
+        for (const source of this.headers.values()) {
+            if (source.id !== nativeSessionId || source.sourceKind !== 'user') continue;
+            let read: Awaited<ReturnType<typeof readCodexRollout>>;
+            try { read = await readCodexRollout(source.path); }
+            catch (error) { if (object(error).code === 'ENOENT') continue; throw error; }
+            const { snapshot, state } = read;
+            if (snapshot.nativeSessionId !== nativeSessionId || snapshot.cwd !== source.cwd) continue;
+            const turn = nativeTurnId ? snapshot.turns.find(turn => turn.nativeTurnId === nativeTurnId || turn.rootTurnId === nativeTurnId)
+                : snapshot.turns.findLast(turn => turn.status === 'running');
+            const pending = state.parser.pending.filter(record => object(object(record.raw).payload).role === 'user')
+                .map(record => this.store.memory.recordTime(record.raw));
+            const start = [turn?.startedAt, ...(turn?.records.map(record => record.message.chat_time) ?? pending)]
+                .filter((time): time is string => typeof time === 'string' && Number.isFinite(Date.parse(time))).sort()[0];
+            if (start) return start;
+        }
     }
     async activation(input: { agentType: string; cwd: string; nativeSessionId?: string; parentNativeSessionId?: string }): Promise<boolean> {
         if (this.closed || !input.nativeSessionId) return false;

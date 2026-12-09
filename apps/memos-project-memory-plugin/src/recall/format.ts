@@ -46,27 +46,33 @@ function projectHitContent(group: string, hit: Record<string, unknown>): string 
     return entry;
 }
 
+export function personalSearchContent(response: unknown): string {
+    const envelope = object(response), data = object(envelope.data ?? response);
+    const lists = ['memory_detail_list', 'preference_detail_list', 'tool_memory_detail_list', 'skill_detail_list', 'profile_detail_list', 'event_detail_list'];
+    const entries = Array.isArray(envelope.results) ? envelope.results : Array.isArray(envelope.data) ? envelope.data
+        : lists.flatMap(key => Array.isArray(data[key]) ? data[key] : []);
+    if (!entries.length && typeof data.content === 'string') entries.push({ content: data.content });
+    return entries.map(value => {
+        const entry = object(value);
+        const content = typeof value === 'string' ? value
+            : [entry.content, entry.memory, entry.text, entry.memory_value, entry.preference, entry.tool_value, entry.experience]
+                .find(text => typeof text === 'string' && text.trim());
+        if (typeof content !== 'string' || !content.trim()) return '';
+        const id = [entry.memory_id, entry.id].find(value => typeof value === 'string' && value.trim());
+        return '- [personal' + (id ? ' memory_id=' + JSON.stringify(id) : '') + '] ' + content.trim().replaceAll('\n', '\n  ');
+    }).filter(Boolean).join('\n\n');
+}
+
 export function projectSearchContent(projectMemory: unknown): string {
     const groups = object(projectMemory);
     const entries: string[] = [];
     for (const group of ['topics', 'decisions', 'experiences', 'timelines', 'episodes', 'messages']) {
         const hits = groups[group];
-        if (!Array.isArray(hits)) throw new Error('MemOS search 响应缺少结果数组 project_mem.' + group);
+        if (!Array.isArray(hits)) throw new Error('MemOS search 响应缺少结果数组 project_detail_list.' + group);
         for (const value of hits) {
             const entry = projectHitContent(group, object(value));
             if (entry) entries.push(entry);
         }
-    }
-    return entries.join('\n\n');
-}
-
-export function topicSearchContent(topics: unknown[]): string {
-    const entries: string[] = [];
-    for (const value of topics) {
-        const hit = object(value);
-        const content = typeof hit.content === 'string' && hit.content.trim() ? hit.content : topicText(hit);
-        const entry = projectHitContent('topics', { ...hit, content });
-        if (entry) entries.push(entry);
     }
     return entries.join('\n\n');
 }

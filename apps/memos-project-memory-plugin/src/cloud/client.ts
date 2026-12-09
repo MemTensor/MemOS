@@ -16,7 +16,6 @@ export interface CloudFailure {
     endpoint: string;
     method: 'GET' | 'POST';
     url?: string;
-    apiMode?: 'algorithm' | 'engineering';
     reason?: string;
     kind: 'http' | 'business' | 'timeout' | 'network' | 'response' | 'processing';
     message: string;
@@ -79,7 +78,7 @@ export class CloudClient {
         let responseBody: string | null = null, httpStatus: number | null = null, businessCode: string | number | null = null, reason: string | undefined;
         let retryAfterMs: number | undefined;
         const report = (kind: CloudFailure['kind'], message: string) => this.report?.({
-            endpoint, method: request.method, url: redactCloudText(request.url, apiKey), apiMode: config.apiMode,
+            endpoint, method: request.method, url: redactCloudText(request.url, apiKey),
             ...(reason ? { reason } : {}), kind, message: redactCloudText(message, apiKey), httpStatus, businessCode,
             responseBody: responseBody === null ? null : redactCloudText(responseBody, apiKey), context: identity,
         });
@@ -100,10 +99,10 @@ export class CloudClient {
             const detail = typeof result?.message === 'string' ? ': ' + result.message : '';
             if (!response.ok) throw new CloudRequestError('MemOS ' + endpoint + ' HTTP ' + response.status + detail, 'http');
             if (!result || typeof result.code !== 'number') throw new CloudRequestError('MemOS ' + endpoint + ' 响应格式无效', 'response');
-            if (result.code !== (config.apiMode === 'algorithm' ? 200 : 0)) throw new CloudRequestError('MemOS ' + endpoint + ' 业务错误 ' + result.code + detail, 'business');
+            if (result.code !== 0) throw new CloudRequestError('MemOS ' + endpoint + ' 业务错误 ' + result.code + detail, 'business');
             if (!Object.hasOwn(result, 'data')) throw new CloudRequestError('MemOS ' + endpoint + ' 响应缺少 data', 'response');
             let data: Record<string, any>;
-            try { data = responseData(config, endpoint, body, result.data); validateResponse(endpoint, body, data); }
+            try { data = responseData(endpoint, result.data); validateResponse(endpoint, body, data); }
             catch (error) { throw new CloudRequestError(error instanceof Error ? error.message : String(error), 'response'); }
             if (endpoint === 'get/status' && data.status === 'failed') report('processing', 'MemOS 云端任务处理失败');
             return data as T;
@@ -116,8 +115,8 @@ export class CloudClient {
             throw Object.assign(new Error(redactCloudText(message, apiKey), { cause: error }), { kind, httpStatus, businessCode, reason, uncertain, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
         } finally { this.release(); }
     }
-    async probe(spaceId?: string): Promise<{ ok: boolean; reachable: boolean; verified: boolean; message: string; apiMode: string; baseUrl: string }> {
-        const config = { ...this.config.value }, common = { apiMode: config.apiMode, baseUrl: config.baseUrl };
+    async probe(spaceId?: string): Promise<{ ok: boolean; reachable: boolean; verified: boolean; message: string; baseUrl: string }> {
+        const config = { ...this.config.value }, common = { baseUrl: config.baseUrl };
         const configurationError = connectionError(config);
         if (configurationError) return { ...common, ok: false, reachable: false, verified: false, message: configurationError };
         try {

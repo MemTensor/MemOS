@@ -36,14 +36,14 @@ async function harness() {
     return { ok: true, json: async () => ({ ...body, historyLimits: { days: 92, months: 3, turns: 50000 }, apiKey: undefined, apiKeyLength: savedKey.length, keyConfigured: !!savedKey }) };
   } };
   runInNewContext(source + `\nreload = async () => {}; globalThis.app = { setConfig(next) { config = next; }, renderSettings };`, context);
-  context.app.setConfig({ apiMode: 'algorithm', authMode: 'none', baseUrl: 'https://example.invalid/custom/product', cloudProjectId: 'test1', userId: 'user', uploadMaxBytes: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, historyUploadConfirmCount: 100, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 });
+  context.app.setConfig({ authMode: 'token', baseUrl: 'https://example.invalid/api/openmem/v1', userId: 'user', uploadMaxTokens: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, historyUploadConfirmCount: 100, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 });
   return { app: context.app, form, requests, clear: node('#clear-api-key'), toggle: node('#toggle-api-key'),
     dialog: node('#settings-dialog'), notice: node('#config-notice'), setReveal(fn: typeof revealKey) { revealKey = fn; } };
 }
 
 test('settings mask the saved Key and submit only an explicit replacement or clear', async () => {
   const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
-  assert.doesNotMatch(html, /name="(?:apiMode|baseUrl|connectionTestSpaceId|authMode|cloudProjectId|uploadMaxBytes)"|id="test-connection"/);
+  assert.doesNotMatch(html, /name="(?:apiMode|baseUrl|connectionTestSpaceId|authMode|cloudProjectId|uploadMaxTokens)"|id="test-connection"/);
   const h = await harness();
   h.app.renderSettings();
   const field = h.form.elements.apiKey!;

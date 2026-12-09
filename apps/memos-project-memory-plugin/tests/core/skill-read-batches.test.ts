@@ -17,7 +17,7 @@ const cases = [
 for (const sample of cases) test(`Codex uploads complete Skill ${sample.name} with call identity and exit status`, t => {
   const home = mkdtempSync(join(tmpdir(), 'pm-skill-batch-'));
   const config = new Configuration(join(home, 'config'));
-  config.update({ uploadMaxBytes: 2097152, baseUrl: 'http://127.0.0.1:1', authMode: 'none' });
+  config.update({ uploadMaxTokens: 2097152, baseUrl: 'http://127.0.0.1:1', authMode: 'none' });
   const store = new Store(':memory:', config, home);
   t.after(() => { store.db.close(); rmSync(home, { recursive: true, force: true }); });
   const output = JSON.stringify({ output: sample.output, exit_code: sample.exit });

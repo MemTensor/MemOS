@@ -8,25 +8,19 @@ export interface Config {
     userId: string;
     installationId: string;
     baseUrl: string;
-    personalBaseUrl: string;
     personalDefaults?: Record<string, unknown>;
     apiKey: string;
-    apiMode: 'algorithm' | 'engineering';
     authMode: 'none' | 'token' | 'bearer';
-    cloudProjectId: string;
     paused: boolean;
-    uploadMaxBytes: number;
+    uploadMaxTokens: number;
     historyUploadConfirmCount: number;
     historyLookback: HistoryLookback;
     historyTurnLimit: number;
 }
-const defaultBaseUrls = {
-    algorithm: 'https://test-memos-opensource.memtensor.cn/product',
-    engineering: 'https://memos.memtensor.cn/api/openmem/v1',
-};
-// "algorithm" is the legacy protocol selector, not a classification of its deployment URL.
-const defaultAlgorithmProjectId = 'test1';
-export const defaultUploadMaxBytes = 39000;
+const defaultDomain = 'https://test-memos-playgroud.memtensor.cn/api';
+const defaultPrefix = '/openmem/v1';
+const defaultBaseUrl = defaultDomain + defaultPrefix;
+export const defaultUploadMaxTokens = 19000;
 export const defaultHistoryUploadConfirmCount = 100;
 // Up to 92 days can fit into three calendar months. Binding time determines the exact cap.
 const historyLimits = { days: 92, months: 3, turns: 50_000 } as const;
@@ -48,24 +42,35 @@ export function shiftCalendarMonths(date: Date, months: number): Date {
 }
 
 export const defaultDataDir = () => process.env.MEMOS_PM_DATA_DIR ?? join(homedir(), '.memos-project-memory');
-export function connectionIdentity(config: Pick<Config, 'apiMode' | 'baseUrl' | 'cloudProjectId' | 'authMode' | 'apiKey' | 'userId' | 'installationId'>): string {
+export function connectionIdentity(config: Pick<Config, 'baseUrl' | 'authMode' | 'apiKey' | 'userId' | 'installationId'>): string {
     const credentials = createHmac('sha256', config.installationId)
         .update(JSON.stringify([config.authMode, config.authMode === 'none' ? '' : config.apiKey, config.userId])).digest('hex');
-    return JSON.stringify([config.apiMode, config.baseUrl.replace(/\/+$/, ''), config.apiMode === 'algorithm' ? config.cloudProjectId : '', credentials]);
+    // Keep the persisted connection namespace stable for existing engineering bindings.
+    return JSON.stringify(['engineering', config.baseUrl.replace(/\/+$/, ''), '', credentials]);
 }
 export function connectionError(config: Config): string | undefined {
     if (!config.baseUrl) return '请配置 MemOS API 基址';
-    if (config.apiMode === 'algorithm' && !config.cloudProjectId.trim()) return '请配置项目接口的云服务项目 ID';
     if (config.authMode !== 'none' && !config.apiKey.trim()) return '未配置 API Key，请先完成云连接配置';
     return undefined;
 }
-type SavedConfig = Config & { uploadPauses?: { start: number; end?: number }[]; identityMigration?: { previous: string; next: string } };
+type SavedConfig = Config & { cloudCliImported?: boolean; uploadPauses?: { start: number; end?: number }[]; identityMigration?: { previous: string; next: string } };
 function serviceUrl(input: string): string {
     if (typeof input !== 'string') throw new Error('服务地址无效');
     const url = new URL(input);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
         throw new Error('服务地址必须为HTTP或HTTPS且不能内嵌凭据、查询或片段');
     return url.href.replace(/\/+$/, '');
+}
+function unifiedUrl(domain: string, prefix: string): string {
+    const base = serviceUrl(domain);
+    if (typeof prefix !== 'string' || prefix && (!prefix.startsWith('/') || prefix.startsWith('//') || /[?#\\]/.test(prefix)))
+        throw new Error('MEMOS_API_PREFIX 须为以 / 开头的路径前缀');
+    let decoded: string;
+    try { decoded = decodeURIComponent(prefix); } catch { throw new Error('MEMOS_API_PREFIX 编码无效'); }
+    if (decoded.split('/').some(part => part === '.' || part === '..') || /[?#\\]/.test(decoded))
+        throw new Error('MEMOS_API_PREFIX 不能包含路径跳转、查询或片段');
+    const path = prefix.replace(/\/+$/, '');
+    return path && !base.endsWith(path) ? base + path : base;
 }
 export class Configuration {
     value: SavedConfig;
@@ -79,19 +84,27 @@ export class Configuration {
         this.env = options.env ?? process.env;
         mkdirSync(directory, { recursive: true, mode: 0o700 });
         this.path = join(directory, 'config.json');
-        this.value = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrls.engineering, apiKey: '', paused: false };
+        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown } = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
+        const hadSplitAddress = Object.hasOwn(saved, 'personalBaseUrl');
+        if (hadSplitAddress || ['https://test-memos-opensource.memtensor.cn/product', 'https://memos.memtensor.cn/api/openmem/v1'].includes(saved.baseUrl?.replace(/\/+$/, ''))) {
+            saved.baseUrl = defaultBaseUrl;
+        }
+        delete saved.personalBaseUrl;
+        delete saved.apiMode;
+        delete saved.cloudProjectId;
+        // An old byte limit is not a token budget. Use the current environment's default.
+        delete saved.uploadMaxBytes;
+        this.value = saved;
         // Import once. A later explicit key clear must not silently restore an old credential.
-        const migrateCloudCli = this.value.personalBaseUrl === undefined;
+        const migrateCloudCli = !this.value.cloudCliImported && !hadSplitAddress;
         const legacy = migrateCloudCli && (options.home !== undefined || directory === defaultDataDir()) ? cloudCliConfiguration(options.home ?? homedir()) : { defaults: {} };
         this.value.installationId ||= randomUUID();
-        this.value.apiMode ??= 'engineering';
         this.value.authMode ??= 'token';
         this.value.apiKey ??= '';
         if (migrateCloudCli && !this.value.apiKey) this.value.apiKey = legacy.apiKey ?? '';
-        this.value.personalBaseUrl ??= legacy.baseUrl ?? defaultBaseUrls.engineering;
+        this.value.cloudCliImported = true;
         this.value.personalDefaults = { ...legacy.defaults, ...this.value.personalDefaults };
-        if (!this.value.cloudProjectId) this.value.cloudProjectId = defaultAlgorithmProjectId;
-        this.value.uploadMaxBytes ??= defaultUploadMaxBytes;
+        this.value.uploadMaxTokens ??= defaultUploadMaxTokens;
         this.value.historyUploadConfirmCount ??= defaultHistoryUploadConfirmCount;
         if (!validLookback(this.value.historyLookback)) this.value.historyLookback = { count: 7, unit: 'days' };
         if (!validTurnLimit(this.value.historyTurnLimit)) this.value.historyTurnLimit = 1_000;
@@ -110,8 +123,9 @@ export class Configuration {
     private effective(value: SavedConfig): SavedConfig {
         const result = structuredClone(value), env = this.env;
         result.userId = 'memos-cli';
-        result.baseUrl = serviceUrl(env.MEMOS_PROJECT_BASE_URL || result.baseUrl);
-        result.personalBaseUrl = serviceUrl(env.MEMOS_PERSONAL_BASE_URL || env.MEMOS_BASE_URL || result.personalBaseUrl);
+        if (env.MEMOS_BASE_URL !== undefined || env.MEMOS_API_PREFIX !== undefined) {
+            result.baseUrl = unifiedUrl(env.MEMOS_BASE_URL ?? defaultDomain, env.MEMOS_API_PREFIX ?? defaultPrefix);
+        } else result.baseUrl = serviceUrl(result.baseUrl);
         if (env.MEMOS_API_KEY) {
             if (/[\r\n]/.test(env.MEMOS_API_KEY)) throw new Error('API Key 无效');
             result.apiKey = env.MEMOS_API_KEY;
@@ -156,48 +170,33 @@ export class Configuration {
     }
     update(input: {
         baseUrl?: string;
-        personalBaseUrl?: string;
         personalDefaults?: Record<string, unknown>;
         apiKey?: string;
-        apiMode?: Config['apiMode'];
         authMode?: Config['authMode'];
-        cloudProjectId?: string;
         paused?: boolean;
-        uploadMaxBytes?: number;
+        uploadMaxTokens?: number;
         historyUploadConfirmCount?: number;
         historyLookback?: HistoryLookback;
         historyTurnLimit?: number;
     }) {
+        if (Object.hasOwn(input, 'uploadMaxBytes')) throw new Error('上传容量已改为 token 计数，请使用 uploadMaxTokens');
+        if (Object.hasOwn(input, 'apiMode') || Object.hasOwn(input, 'cloudProjectId')) throw new Error('不再支持算法协议或云项目 ID 配置；请使用工程 API 地址');
         if (input.historyUploadConfirmCount !== undefined && (!Number.isSafeInteger(input.historyUploadConfirmCount) || input.historyUploadConfirmCount <= 0))
             throw new Error('历史上传确认条数须为正整数');
-        if (input.uploadMaxBytes !== undefined && (!Number.isSafeInteger(input.uploadMaxBytes) || input.uploadMaxBytes <= 0))
-            throw new Error('上传字节上限须为正整数');
+        if (input.uploadMaxTokens !== undefined && (!Number.isSafeInteger(input.uploadMaxTokens) || input.uploadMaxTokens <= 0))
+            throw new Error('上传 token 上限须为正整数');
         if (input.historyLookback !== undefined && !validLookback(input.historyLookback))
             throw new Error('历史时间范围超出允许范围');
         if (input.historyTurnLimit !== undefined && !validTurnLimit(input.historyTurnLimit))
             throw new Error('历史轮数超出允许范围');
         const next = structuredClone(this.persisted);
-        if (input.apiMode !== undefined) {
-            if (!['algorithm', 'engineering'].includes(input.apiMode)) throw new Error('未知接口类型');
-            if (input.baseUrl === undefined && next.baseUrl?.replace(/\/+$/, '') === defaultBaseUrls[next.apiMode])
-                next.baseUrl = defaultBaseUrls[input.apiMode];
-            next.authMode = input.authMode ?? 'token';
-            next.apiMode = input.apiMode;
-            if (input.apiMode === 'algorithm' && input.cloudProjectId === undefined && !next.cloudProjectId)
-                next.cloudProjectId = defaultAlgorithmProjectId;
-        }
         if (input.authMode !== undefined) {
             if (!['none', 'token', 'bearer'].includes(input.authMode)) throw new Error('未知鉴权方式');
             next.authMode = input.authMode;
         }
-        if (input.cloudProjectId !== undefined) {
-            if (typeof input.cloudProjectId !== 'string') throw new Error('云服务项目 ID 须为字符串');
-            next.cloudProjectId = input.cloudProjectId.trim();
-        }
         if (input.baseUrl !== undefined) {
             next.baseUrl = serviceUrl(input.baseUrl);
         }
-        if (input.personalBaseUrl !== undefined) next.personalBaseUrl = serviceUrl(input.personalBaseUrl);
         if (input.personalDefaults !== undefined) next.personalDefaults = { ...next.personalDefaults, ...personalDefaults(input.personalDefaults) };
         if (input.apiKey !== undefined) {
             if (typeof input.apiKey !== 'string' || /[\r\n]/.test(input.apiKey)) throw new Error('API Key 无效');
@@ -210,7 +209,7 @@ export class Configuration {
             if (next.paused) next.uploadPauses = [...pauses, { start: time }];
             else next.uploadPauses = [...pauses.slice(0, -1), { start: pauses.at(-1)?.start ?? 0, end: time }];
         }
-        if (input.uploadMaxBytes !== undefined) next.uploadMaxBytes = input.uploadMaxBytes;
+        if (input.uploadMaxTokens !== undefined) next.uploadMaxTokens = input.uploadMaxTokens;
         if (input.historyUploadConfirmCount !== undefined) next.historyUploadConfirmCount = input.historyUploadConfirmCount;
         if (input.historyLookback !== undefined) next.historyLookback = { count: input.historyLookback.count, unit: input.historyLookback.unit };
         if (input.historyTurnLimit !== undefined) next.historyTurnLimit = input.historyTurnLimit;
@@ -221,5 +220,5 @@ export class Configuration {
         this.revision++;
         return this.public();
     }
-    public() { const { apiKey, installationId: _installationId, uploadPauses: _pauses, identityMigration: _migration, ...rest } = this.value; const error = connectionError(this.value); return { ...rest, historyLimits, keyConfigured: !!apiKey, apiKeyLength: Array.from(apiKey).length, connectionConfigured: !error, connectionError: error ?? null }; }
+    public() { const { apiKey, installationId: _installationId, uploadPauses: _pauses, identityMigration: _migration, cloudCliImported: _imported, ...rest } = this.value; const error = connectionError(this.value); return { ...rest, historyLimits, keyConfigured: !!apiKey, apiKeyLength: Array.from(apiKey).length, connectionConfigured: !error, connectionError: error ?? null }; }
 }

@@ -55,10 +55,11 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
  const entry=fileURLToPath(new URL(`./${profile.id}/index.${suffix}`,import.meta.url));
  return Object.fromEntries((hookEvents[profile.id] ?? []).map(event=>{
   const command=`${quote(executable)} ${quote(entry)} ${quote(event)}`;
-  const handler={type:'command',command,timeout:profile.sessionStartBlocking&&event==='SessionStart'?20:10};
+  // Opening callbacks can initialize a Space using the existing 15-second cloud deadline.
+  const handler={type:'command',command,timeout:/^(sessionstart|userpromptsubmit|userprompttransformed|beforesubmitprompt|preinvocation)$/i.test(event)?20:10};
   if(profile.id==='cursor-cli')return [event,{command}];
-  if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:10}];
-  if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:10000}]}];
+  if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
+  if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:handler.timeout*1000}]}];
   if(profile.id==='antigravity-cli'&&!event.includes('ToolUse'))return [event,handler];
   return [event,{hooks:[handler]}];
  }));
@@ -121,7 +122,9 @@ async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
   }
   manifest.entries=entries;configs.push({path,text,before});
  }
- return {id,path,previous,manifest:{...manifest},writes,configs,instructions:[...(profile.limitations??[]),'请新建 Agent 会话或重新加载接入配置。如果宿主提示权限确认，请核对 MemOS 接入项并按提示授权。']};
+ return {id,path,previous,manifest:{...manifest},writes,configs,
+  ...(id==='codex-cli'?{skillRoots:[targetPath(profile,profile.skillPath,options),targetPath(profile,'.codex/skills',options)]}:{}),
+  instructions:[...(profile.limitations??[]),'请新建 Agent 会话或重新加载接入配置。如果宿主提示权限确认，请核对 MemOS 接入项并按提示授权。']};
 }
 
 /** Serialize deployment and Viewer installation, including their read/prepare phase. */

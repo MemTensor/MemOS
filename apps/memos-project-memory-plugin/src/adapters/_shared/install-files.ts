@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { object } from './transcript.ts';
 
 export interface InstallPlan {
@@ -11,6 +11,7 @@ export interface InstallPlan {
   writes: Array<{ path: string; text: string }>;
   configs: Array<{ path: string; text: string; before: string | null }>;
   instructions: string[];
+  skillRoots?: string[];
 }
 export const digest = (text: string): string => createHash('sha256').update(text).digest('hex');
 export async function readText(path: string): Promise<string | null> {
@@ -70,6 +71,7 @@ export async function unsharedFiles(manifest: Record<string, unknown>, others: R
 
 /** Commit one connected group. All validation precedes writes; manifests are published last. */
 export async function commitInstallPlans(plans: InstallPlan[], others: Record<string, unknown>[] = []): Promise<Set<string>> {
+  const skills = await prepareSkillTrees(plans, others);
   const originals = new Map<string, string | null>();
   const desired = new Map<string, string | null>();
   const affected = new Map<string, Set<string>>();
@@ -95,13 +97,14 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
     affected.get(path)!.add(plan.id);
   }
   for (const plan of plans) {
-    for (const file of plan.writes) await stage(file, plan);
+    for (const file of plan.writes) if (!await skills.owns(file.path)) await stage(file, plan);
     for (const file of plan.configs) {
       if (await snapshot(await installPath(file.path)) !== file.before) throw new Error(`Configuration changed during update: ${file.path}`);
       await stage(file, plan, true);
     }
   }
   for (const plan of plans) for (const file of ownedFiles(plan.previous)) {
+    if (await skills.owns(file.path)) continue;
     const path = await installPath(file.path);
     if (desired.has(path) || external.has(path)) continue;
     const link = await lstat(file.path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
@@ -112,7 +115,7 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
       affected.set(path, new Set(plans.filter(item => ownedFiles(item.previous).some(old => old.path === file.path)).map(item => item.id)));
     } else if (current !== null) plan.instructions.push(`保留已修改的旧文件：${file.path}`);
   }
-  const changed = new Set<string>();
+  const changed = new Set<string>(skills.changed);
   for (const [path, text] of desired) if (text !== originals.get(path)) for (const id of affected.get(path) ?? []) changed.add(id);
   for (const plan of plans) {
     const path = await installPath(plan.path), current = await snapshot(path);
@@ -140,6 +143,7 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
     } finally { await rm(staging, { recursive: true, force: true }); }
   }
   try {
+    await skills.apply();
     for (const [path, text] of desired) {
       if (text === originals.get(path)) continue;
       if (await readText(path) !== originals.get(path)) throw new Error(`File changed during update: ${path}`);
@@ -154,8 +158,123 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
       if (current !== desired.get(path)) throw new Error(`Cannot roll back a concurrently modified file: ${path}`);
       await replace(path, originals.get(path)!);
     } catch (rollbackError) { failures.push(rollbackError); }
+    try { await skills.rollback(); } catch (rollbackError) { failures.push(rollbackError); }
     if (failures.length > 1) throw new AggregateError(failures, failures.map(error => String(error)).join('\n'));
     throw error;
   }
+  await skills.finish();
   return changed;
+}
+
+/** MemOS owns its Skill directories as a complete bundle, including unrecorded legacy versions. */
+async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, unknown>[]) {
+  type Tree = { path: string; files: Map<string,string> | null; owners: Set<string>; original?: string | null; backup?: string; next?: string | null };
+  const roots = new Map<string,Set<string>>(), trees = new Map<string,Tree>();
+  const memos = (name: string) => name === 'memos' || name.startsWith('memos-');
+  for (const plan of plans) {
+    const directories = [...plan.skillRoots ?? [], ...plan.writes.filter(file => basename(file.path) === 'SKILL.md' && memos(basename(dirname(file.path))))
+      .map(file => dirname(dirname(file.path)))];
+    for (const directory of directories) {
+      const root = await installPath(directory), owners = roots.get(root) ?? new Set<string>();
+      owners.add(plan.id); roots.set(root, owners);
+    }
+  }
+  async function locate(path: string) {
+    for (let directory = dirname(path); dirname(directory) !== directory; directory = dirname(directory)) {
+      if (!memos(basename(directory))) continue;
+      const root = await installPath(dirname(directory));
+      if (roots.has(root)) return { path: join(root,basename(directory)), file: relative(directory,path) };
+    }
+  }
+  for (const [root, owners] of roots) {
+    const entries = await readdir(root,{withFileTypes:true}).catch(error => { if (error.code !== 'ENOENT') throw error; return []; });
+    for (const entry of entries) if (memos(entry.name) && (entry.isDirectory() || entry.isSymbolicLink())) {
+      const path = join(root,entry.name); trees.set(path,{path,files:null,owners});
+    }
+  }
+  for (const plan of plans) for (const file of plan.writes) {
+    const location = await locate(file.path); if (!location) continue;
+    const tree = trees.get(location.path) ?? {path:location.path,files:null,owners:roots.get(dirname(location.path))!};
+    tree.files ??= new Map();
+    if (tree.files.has(location.file) && tree.files.get(location.file) !== file.text) throw new Error(`Conflicting adapter contents for shared file: ${file.path}`);
+    tree.files.set(location.file,file.text); trees.set(tree.path,tree);
+  }
+  async function fingerprint(path: string): Promise<string | null> {
+    const hash = createHash('sha256');
+    async function visit(current: string) {
+      const stat = await lstat(current);
+      hash.update(JSON.stringify([relative(path,current),stat.mode]));
+      if (stat.isSymbolicLink()) hash.update(await readlink(current));
+      else if (stat.isDirectory()) for (const name of (await readdir(current)).sort()) await visit(join(current,name));
+      else if (stat.isFile()) hash.update(await readFile(current));
+    }
+    try { await visit(path); return hash.digest('hex'); }
+    catch (error) { if (object(error).code !== 'ENOENT') throw error; return null; }
+  }
+  async function matches(tree: Tree) {
+    if (!tree.files) return tree.original === null;
+    let count = 0;
+    async function visit(path: string): Promise<boolean> {
+      const stat = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+      if (!stat || stat.isSymbolicLink()) return false;
+      const name = relative(tree.path,path);
+      if (stat.isDirectory()) {
+        if (name && ![...tree.files!.keys()].some(file => file.startsWith(name + sep))) return false;
+        for (const child of await readdir(path)) if (!await visit(join(path,child))) return false;
+        return true;
+      }
+      const text = tree.files!.get(name);
+      if (!stat.isFile() || text === undefined || !(await readFile(path)).equals(Buffer.from(text))) return false;
+      count++; return true;
+    }
+    return await visit(tree.path) && count === tree.files.size;
+  }
+  const changed = new Set<string>(), replacements: Tree[] = [];
+  for (const tree of trees.values()) {
+    tree.original = await fingerprint(tree.path);
+    if (!await matches(tree)) { replacements.push(tree); for (const owner of tree.owners) changed.add(owner); }
+  }
+  for (const manifest of others) if (manifest.installed !== false) for (const file of ownedFiles(manifest)) {
+    const location = await locate(file.path), tree = location && replacements.find(tree => tree.path === location.path);
+    if (tree && (!tree.files?.has(location!.file) || digest(tree.files.get(location!.file)!) !== file.hash))
+      throw new Error(`Shared file requires updating its other configured Agent(s) together: ${file.path}`);
+  }
+  return {
+    changed,
+    owns: async (path: string) => !!await locate(path),
+    async apply() {
+      for (const tree of replacements) {
+        if (await fingerprint(tree.path) !== tree.original) throw new Error(`Skill changed during update: ${tree.path}`);
+        await mkdir(dirname(tree.path),{recursive:true});
+        tree.backup = await mkdtemp(join(dirname(tree.path),'.memos-skill-update-'));
+        const next = join(tree.backup,'new');
+        if (tree.files) {
+          await mkdir(next);
+          for (const [name,text] of tree.files) { const path=join(next,name); await mkdir(dirname(path),{recursive:true}); await writeFile(path,text,{mode:0o600}); }
+          tree.next = await fingerprint(next);
+        }
+        if (tree.original !== null) await rename(tree.path,join(tree.backup,'old'));
+        if (tree.files) await rename(next,tree.path);
+      }
+    },
+    async rollback() {
+      const failures: unknown[] = [];
+      for (const tree of [...replacements].reverse()) if (tree.backup) try {
+        const old = join(tree.backup,'old'), backup = await fingerprint(old), current = await fingerprint(tree.path);
+        if (backup !== null) {
+          if (current !== null && current !== tree.next && current !== tree.original) throw new Error(`Cannot roll back a concurrently modified Skill: ${tree.path}; backup: ${old}`);
+          await rm(tree.path,{recursive:true,force:true}); await rename(old,tree.path);
+        } else if (tree.original === null && current !== null) {
+          if (current !== tree.next) throw new Error(`Cannot roll back a concurrently modified Skill: ${tree.path}`);
+          await rm(tree.path,{recursive:true,force:true});
+        }
+        await rm(tree.backup,{recursive:true,force:true});
+      } catch (error) { failures.push(error); }
+      if (failures.length) throw new AggregateError(failures,'Skill rollback failed');
+    },
+    async finish() {
+      for (const tree of replacements) if (tree.backup) try { await rm(tree.backup,{recursive:true,force:true}); }
+      catch { for (const plan of plans) if (tree.owners.has(plan.id)) plan.instructions.push(`接入已更新，旧 Skill 备份清理未完成：${tree.backup}`); }
+    },
+  };
 }

@@ -1,7 +1,8 @@
-import { captureEvent } from '../../_shared/transcript.ts';
+import { captureEvent, messageMetadata } from '../../_shared/transcript.ts';
 import type { AgentEvent } from '../../types.ts';
 import { randomUUID } from 'node:crypto';
 import { normalizeTaskTrace } from '../../_shared/task-trace.ts';
+import { DshToolCalls } from '../tool-calls.ts';
 import { Bridge, message, sendEvent, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
 
 export const name = 'memos-project-memory';
@@ -31,6 +32,7 @@ interface SessionState {
   pending: Promise<void>;
   text: string;
   overview?: Overview;
+  toolCalls: DshToolCalls;
 }
 
 const unavailable = '项目记忆检索调用上下文（memos-memory）\n本轮项目记忆暂不可用，请勿复用历史调用标识。';
@@ -45,7 +47,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     let state = sessions.get(session.id);
     if (!state) {
       if (!session.id || !session.header?.cwd) throw new Error('DeepSeek session identity or cwd missing');
-      state = { session, pending: Promise.resolve(), text: '' };
+      state = { session, pending: Promise.resolve(), text: '', toolCalls: new DshToolCalls() };
       sessions.set(session.id, state);
     }
     return state;
@@ -68,10 +70,11 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
   const failed = (state: SessionState) => {
     // Bridge serializes requests; discard its rejected tail so a later turn can recover.
     state.bridge = undefined;
+    state.toolCalls.clear();
     state.text = unavailable;
     warn();
   };
-  const clear = (state: SessionState) => { state.text = ''; state.overview = undefined; state.turnKey = undefined; };
+  const clear = (state: SessionState) => { state.text = ''; state.overview = undefined; state.turnKey = undefined; state.toolCalls.clear(); };
   const queue = (state: SessionState, operation: () => Promise<unknown>) => {
     state.pending = state.pending.then(operation).then(result => { if (result && typeof result === 'object' && 'sessionId' in result && !result.sessionId) clear(state); }, () => { failed(state); });
   };
@@ -126,7 +129,8 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
         return;
       }
       if (!record) { await bridgeFor(state).dispatch(session.id, 'turn-end'); return; }
-      await bridgeFor(state).trace(session.id, record.raw, record.sourceId, record.message);
+      const [unique] = state.toolCalls.filter([{ ...record, nativeSessionId: session.id, nativeTurnId: state.turnKey }]);
+      if (unique) await bridgeFor(state).trace(session.id, unique.raw, unique.sourceId, unique.message);
     });
   });
   ctx.on('agent/pre-step', async (payload: Data, next: () => Promise<Data>) => {
@@ -137,8 +141,9 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     await state.pending;
     if (!isCurrent()) return next();
     const input = payload.messages.find((item: Data) => item.source?.kind === 'user');
+    if (input?.id && state.turnKey !== input.id) state.toolCalls.clear();
     try {
-      if (input?.id) await bridgeFor(state).prepareCreation(session.id, 'turn-start', input.id);
+      if (input?.id) await bridgeFor(state).prepareCreation(session.id, 'turn-start', input.id, messageMetadata(message(input) ?? {role:'user',content:''},input).chat_time);
       if (!await bridgeFor(state).active(session.id)) {
         clear(state); state.text = bridgeFor(state).creationContext(session.id);
         if (input?.id) state.turnKey = input.id;

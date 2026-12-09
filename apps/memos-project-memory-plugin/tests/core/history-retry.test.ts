@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
 import { PluginService } from '../../src/server/service.ts';
 
 async function setup(t: TestContext, huge = false) {
@@ -22,14 +23,14 @@ async function setup(t: TestContext, huge = false) {
     const data = join(dir, 'data');
     let service = new PluginService(data, { home: dir, codexRoots: [sources] });
     t.after(async () => { service.close(); await rm(dir, { recursive: true, force: true }); });
-    service.configure({ apiKey: 'fixture-key', uploadMaxBytes: 39000 });
+    service.configure({ apiKey: 'fixture-key', uploadMaxTokens: 39000 });
     for (const id of ['A', 'B']) service.store.setSpaceDomains(service.config.value.baseUrl, id, ['编程']);
     const project = service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'codex-cli');
     await service.history.scan(project.scopeId);
     const catalog = await service.history.materialize(project.scopeId);
     const uploads: any[] = [];
     const send = async (path: string, body: any): Promise<any> => {
-        if (path === 'get/status') return { status: 'completed', memory_views: { project: { open_episode_messages: 0, memory_ids: [] } } };
+        if (path === 'get/status') return { status: 'completed', memory_views: { project: { memory_ids: [] } } };
         assert.equal(path, 'add/message'); uploads.push(body);
         return { success: true, task_id: `task-${uploads.length}`, status: 'running' };
     };
@@ -42,21 +43,21 @@ async function setup(t: TestContext, huge = false) {
     } };
 }
 
-test('legacy unsent capacity failure can be explicitly retried and oversized messages stay local', async t => {
+test('legacy unsent capacity failure can be explicitly retried and oversized messages split without losing content', async t => {
     const { service, project, catalog, uploads } = await setup(t, true);
     service.deliveries.queueHistory(project.scopeId, ['A'], catalog);
     const old = service.store.row('SELECT * FROM batches')!;
     const error = '整轮轨迹超出保守上传容量；完整内容已保留';
     service.store.db.prepare("UPDATE batches SET status='blocked',error=? WHERE id=?").run(error, String(old.id));
     service.store.db.prepare("UPDATE batch_deliveries SET status='blocked',error=? WHERE batchId=?").run(error, String(old.id));
-    service.configure({ uploadMaxBytes: 800 });
+    service.configure({ uploadMaxTokens: 800 });
     assert.equal(service.bindingState()[0]!.history.canUpload, true);
     await service.uploadHistory(project.scopeId);
-    assert.equal(uploads.length, 3);
-    assert.ok(uploads.every(body => Buffer.byteLength(JSON.stringify(body)) <= 800));
+    assert.equal(uploads.length, 4);
+    assert.ok(uploads.every(body => uploadTokens(body.messages) <= 800));
     assert.equal(service.store.row('SELECT status,messages FROM batches WHERE id=?', String(old.id))?.status, 'cancelled');
     assert.equal(service.store.row('SELECT messages FROM batches WHERE id=?', String(old.id))?.messages, old.messages);
-    assert.equal(service.store.row("SELECT COUNT(*) AS count FROM batch_deliveries WHERE status='skipped'")?.count, 1);
+    assert.equal(service.store.row("SELECT COUNT(*) AS count FROM batch_deliveries WHERE status='skipped'")?.count, 0);
     assert.equal(service.deliveries.historyError(project.scopeId), undefined);
     assert.equal(service.bindingState()[0]!.history.pending, 0);
 });
@@ -74,20 +75,14 @@ test('manual retry spans multiple batches despite old failures and preserves suc
     const pending = service.store.row("SELECT * FROM batch_deliveries WHERE spaceId='B'")!;
     service.deliveries.update(pending, { status: 'failed', attempts: 2 });
     const old = service.store.row("SELECT * FROM batch_deliveries WHERE status='failed'")!;
-    service.configure({ uploadMaxBytes: 800 });
-    let running = true;
-    service.cloud.call = async (path, body) => path === 'get/status' && running ? { status: 'running' } as any : send(path, body);
+    service.configure({ uploadMaxTokens: 150 });
+    service.cloud.call = send;
     await service.uploadHistory(project.scopeId);
     const progress = service.bindingState()[0]!.history;
-    assert.equal(progress.uploading, true); assert.equal(progress.canUpload, false);
+    assert.equal(progress.uploading, false); assert.equal(progress.canUpload, false);
     assert.equal(progress.uploadError, undefined);
-    assert.equal(uploads.length, 2);
-    await service.uploadHistory(project.scopeId); assert.equal(uploads.length, 2);
-    running = false;
-    const accepted = service.store.row("SELECT nextRunAt FROM batch_deliveries WHERE status='accepted'")!;
-    t.mock.timers.tick(Number(accepted.nextRunAt) - Date.now());
-    await service.sync();
     assert.equal(uploads.length, 4);
+    await service.uploadHistory(project.scopeId); assert.equal(uploads.length, 4);
     assert.deepEqual(uploads.map(body => body.space_ids), [['A'], ['B'], ['B'], ['B']]);
     assert.equal(service.deliveries.historyError(project.scopeId), undefined);
     assert.equal(service.bindingState()[0]!.history.pending, 0);

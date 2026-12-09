@@ -1,5 +1,5 @@
 import { maxBodyBytes } from '../adapters/_shared/client.ts';
-import { readAddArgs } from './add-input.ts';
+import { readAddArgs, readCorrectArgs } from './add-input.ts';
 import { projectContext } from './context.ts';
 import type { Request } from './run.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
@@ -30,9 +30,9 @@ const usages: Record<string, string> = {
     'config show': 'memos config show',
     'config get': 'memos config get <配置项>',
     'config set': 'memos config set <配置项> <值>',
-    correct: 'correct 的项目修订语义暂未接入。',
+    correct: 'memos correct --memory-id <Memory ID> --input <JSON文件或 -> [--space-id <已绑定的 Space ID>]（追加修订消息）',
     'space list': 'memos space list（云端账户空间）',
-    'space create': 'memos space create --name <名称> --domain <领域>',
+    'space create': 'memos space create [--name <名称>] [--domain <领域>]',
     'space bind': 'memos space bind --space-id <ID>',
     'space unbind': 'memos space unbind --space-id <ID>',
 };
@@ -130,7 +130,8 @@ async function stdinText(): Promise<string> {
 
 export async function runPersonal(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<PersonalResult> {
     const fail = (message: string, status = 'INVALID_INPUT'): PersonalResult => ({ ok: false, status, data: null, error: { message } });
-    const command = commandName(args);
+    const requestedCommand = commandName(args);
+    const command = requestedCommand === 'correct' ? 'add' : requestedCommand;
     const rest = args.slice(['kb', 'config', 'space'].includes(args[0] ?? '') ? 2 : 1);
     let input: Record<string, unknown>;
     let admin = false;
@@ -156,7 +157,7 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
                 if (!value?.trim() || value.startsWith('--') || input.conversation_id !== undefined) throw new Error('--conversation-id 参数无效');
                 input.conversation_id = value;
             }
-            const material = await readAddArgs(materialArgs);
+            const material = await (requestedCommand === 'correct' ? readCorrectArgs : readAddArgs)(materialArgs);
             if (material.spaceId !== undefined) throw new Error('指定 Space 需要有效的项目宿主身份');
             if ('text' in material) input.messages = [{ role: 'user', content: material.text }];
             else {
@@ -170,6 +171,7 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
             if (rest.includes('--topic-id') || rest.includes('--type')) throw new Error('项目主题内条目查询暂未接入，本期仅支持个人记忆分页');
             const parsed = parse(rest, { '--page': option('page', 'number'), '--size': option('size', 'number'), '--include-preference': option('include_preference', 'boolean'), '--include-tool-memory': option('include_tool_memory', 'boolean') });
             exact(parsed.positionals, 0); input = parsed.input;
+            if (typeof input.size === 'number' && input.size > 50) throw new Error('--size 不能超过 50');
         } else if (command === 'show') {
             const parsed = parse(rest, { '--detail': option('detail') }); exact(parsed.positionals, 1);
             input = { memory_id: parsed.positionals[0], ...parsed.input };
@@ -230,8 +232,7 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
         } else if (['config show', 'config get', 'config set'].includes(command)) {
             const parsed = parse(rest); const count = command === 'config show' ? 0 : command === 'config get' ? 1 : 2; exact(parsed.positionals, count);
             input = count === 0 ? {} : count === 1 ? { key: parsed.positionals[0] } : { key: parsed.positionals[0], value: parsed.positionals[1] }; admin = true;
-        } else if (command === 'correct') throw new Error('correct 的项目修订语义暂未接入');
-        else throw new Error('未知命令；使用 memos --help 查看支持的操作');
+        } else throw new Error('未知命令；使用 memos --help 查看支持的操作');
     } catch (error) { return fail(error instanceof Error ? error.message : '无效参数'); }
     try {
         let context: { context: string } | undefined;

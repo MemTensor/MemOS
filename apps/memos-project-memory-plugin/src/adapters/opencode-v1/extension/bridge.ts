@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { messageMetadata } from '../../_shared/transcript.ts';
 import { isMemoryActive, serviceRequest } from '../../_shared/client.ts';
 import { createIdentity, requestCreateContext, type CreateCallContext, type CreateContextRequest } from '../../_shared/create-context.ts';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../../types.ts';
@@ -27,10 +28,10 @@ export class Bridge {
  }
  private clear(session: string) { this.contexts.delete(session);if(!this.send.createContext)this.turns.delete(session); }
  async start(session: string) { return this.dispatch(session,'session-start'); }
- async prepareCreation(session:string,event:AgentEvent['event'],turnKey?:string) {
+ async prepareCreation(session:string,event:AgentEvent['event'],turnKey?:string,createdAt?:string) {
   if(!this.send.createContext)return;
   this.creationContexts.delete(session);
-  const creation=await this.send.createContext(createIdentity({agentType:this.agent,nativeSessionId:session,cwd:this.cwd,event,turnKey,createdAt:new Date().toISOString()}));
+  const creation=await this.send.createContext(createIdentity({agentType:this.agent,nativeSessionId:session,cwd:this.cwd,event,turnKey,createdAt:createdAt ?? new Date().toISOString()}));
   if(creation.createContext)this.creationContexts.set(session,creation);
  }
  async turn(session: string, key: string, records: TraceInput[] = []) {
@@ -48,7 +49,8 @@ export class Bridge {
   const previous=this.pending.get(session);
   const dispatch=async():Promise<EventResult>=>{
    if(this.send.createContext&&event!=='trace-available') {
-    await this.prepareCreation(session,event,turnKey);
+    const startedAt = records?.map(record => messageMetadata(record.message ?? {role:'user',content:''},record.raw).chat_time).filter((time):time is string=>!!time).sort()[0];
+    await this.prepareCreation(session,event,turnKey,startedAt);
    }
    if (!await this.active(session)) {const identifiers=this.creationContext(session);return {sessionId:'',conversationId:null,context:identifiers,overview:'',identifiers};}
    const result=await this.send(input);

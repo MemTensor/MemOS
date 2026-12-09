@@ -14,14 +14,14 @@ async function fixture(t: TestContext) {
     const open = () => new PluginService(data, { home: dir, codexRoots: [roots] });
     let service = open();
     t.after(async () => { await service.stop(); await rm(dir, {recursive:true,force:true}); });
-    service.configure({ apiKey:'fixture', uploadMaxBytes:850 });
+    service.configure({ apiKey:'fixture', uploadMaxTokens:850 });
     const sent: {session:string; messages:any[]; space:string}[] = [];
     let failOnce = false;
     function mockCloud() {
         service.cloud.call = async (endpoint, input: any) => {
             switch (endpoint) {
             case 'get/memory': return {topic_detail_list:[]} as any;
-            case 'get/status': return {status:'completed',memory_views:{project:{open_episode_messages:0,memory_ids:[]}}} as any;
+            case 'get/status': return {status:'completed',memory_views:{project:{memory_ids:[]}}} as any;
             case 'add/message': {
                 sent.push({session:input.conversation_id,messages:input.messages,space:input.space_ids[0]});
                 if (failOnce) { failOnce = false; throw new Error('retry'); }
@@ -132,7 +132,7 @@ test('a new binding freezes the project-wide turn cap, and one large session spa
             {type:'event_msg',timestamp:time,payload:{type:'task_complete',turn_id:key}});
     }
     await writeFile(join(f.roots,'rollout-many.jsonl'),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
-    f.service.configure({historyTurnLimit:34, uploadMaxBytes:39000});
+    f.service.configure({historyTurnLimit:34, uploadMaxTokens:39000});
     await f.bind('one');
     f.service.configure({historyTurnLimit:1});
     await f.reopen(); await f.service.sync();
@@ -154,7 +154,7 @@ test('a local HTTP binding automatically uploads ordered timestamped batches ove
         case '/add/message':
             batches.push(input);
             data = {success:true,task_id:'local-'+batches.length}; break;
-        case '/get/status': data = {status:'completed',memory_views:{project:{open_episode_messages:0}}}; break;
+        case '/get/status': data = {status:'completed',memory_views:{project:{}}}; break;
         default: res.writeHead(404).end(); return;
         }
         res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({code:0,data}));

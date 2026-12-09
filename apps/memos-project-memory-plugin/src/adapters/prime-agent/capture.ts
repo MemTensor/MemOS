@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import type { AgentEvent } from '../types.ts';
 import { object } from '../_shared/transcript.ts';
 import type { Store } from '../../storage/store.ts';
+import type { CreationIdentity } from '../../storage/create-contexts.ts';
+import { connectionError } from '../../config/config.ts';
 import { primePaths, primeSources, readPrimeSession, type PrimeSession } from './sessions.ts';
 
 /** Official read-only roster; no TUI wrapping, hooks or model calls. */
@@ -37,8 +39,11 @@ export class PrimeCapture {
   private running?: Promise<void>;
   private scanned = new Map<string, string>();
   private errors = new Map<string, string>();
+  private initialize?: (identity: CreationIdentity) => Promise<void>;
+  private observingSince = Date.now();
+  private observed = new Map<string, string>();
   readStatus: () => Promise<Record<string, unknown>[]>;
-  constructor(store: Store, home?: string) { this.store = store; this.home = home; this.readStatus = () => primeStatus(home); }
+  constructor(store: Store, home?: string, initialize?: (identity: CreationIdentity) => Promise<void>) { this.store = store; this.home = home; this.initialize = initialize; this.readStatus = () => primeStatus(home); }
   close() { this.closed = true; }
   async flush() {
     if (this.running) return this.running;
@@ -55,16 +60,34 @@ export class PrimeCapture {
     return `${file.dev}:${file.ino}:${file.size}:${file.mtimeMs}`;
   }
   private async collect() {
-    if (this.closed || !this.store.memory.all().some(scope => scope.agentType === 'prime-agent' && scope.enabledAt && scope.spaceIds.length)) return;
+    if (this.closed || !this.initialize && !this.store.memory.all().some(scope => scope.agentType === 'prime-agent' && scope.enabledAt && scope.spaceIds.length)) return;
     // An uninstalled adapter must not keep collecting from the existing binding.
     try {
       const manifest = object(JSON.parse(await readFile(join(this.home ?? homedir(), '.memos-project-memory/adapters/prime-agent.json'), 'utf8')));
       if (manifest.installed === false) return;
     }
     catch { return; }
+    let roster: Record<string, unknown>[] | undefined;
     for (const source of await primeSources(this.home)) {
       if (this.closed) return;
-      const scope = this.store.memory.resolve('prime-agent', source.cwd);
+      let scope = this.store.memory.resolve('prime-agent', source.cwd);
+      if (!scope && this.initialize) {
+        if (this.store.config && (this.store.config.value.paused || connectionError(this.store.config.value))) continue;
+        roster ??= await this.readStatus();
+        const active = roster.some(row => row.sessionId === source.nativeSessionId && row.isSessionActive === true
+          && typeof row.sessionFile === 'string' && resolve(row.sessionFile) === source.path
+          && typeof row.cwd === 'string' && resolve(row.cwd) === source.cwd);
+        const snapshot = await readPrimeSession(source.path);
+        if (snapshot.partial || snapshot.nativeSessionId !== source.nativeSessionId || snapshot.cwd !== source.cwd) continue;
+        const current = snapshot.turns.find(turn => turn.key === snapshot.currentTurn);
+        const key = current?.key ?? '';
+        if (this.observed.get(source.path) === key || !active && (!current?.completedAt || Date.parse(current.completedAt) < this.observingSince)) continue;
+        await this.initialize({ agentType: 'prime-agent', nativeSessionId: source.nativeSessionId, cwd: source.cwd,
+          event: current ? 'turn-start' : 'session-start', nativeTurnId: current?.key,
+          createdAt: current?.records.map(record => record.message?.chat_time).filter((time): time is string => !!time).sort()[0] });
+        this.observed.set(source.path, key);
+        scope = this.store.memory.resolve('prime-agent', source.cwd);
+      }
       if (!scope?.enabledAt || scope.root !== source.cwd) continue;
       try {
         const before = await this.signature(source.path), signature = `${scope.id}:${scope.enabledAt}:${before}`;

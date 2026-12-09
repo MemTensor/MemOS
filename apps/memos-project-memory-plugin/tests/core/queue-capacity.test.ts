@@ -27,7 +27,7 @@ test('a full queue retains only a turn marker and restores its original binding 
     const first = store.batches()[0]!;
     store.db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<9998)
         INSERT INTO batch_deliveries(batchId,connectionId,baseUrl,spaceId,kind,status,taskId)
-        SELECT ?,?,?,'load-'||i,'live','accepted','fixture-task' FROM n`).run(first.id,first.connectionId,config.value.baseUrl);
+        SELECT ?,?,?,'load-'||i,'live','pending',NULL FROM n`).run(first.id,first.connectionId,config.value.baseUrl);
     record('deferred'); deliveries.queueLive();
     assert.equal(store.row('SELECT COUNT(*) AS n FROM batch_deliveries')!.n,10000);
     assert.equal(store.row('SELECT messages FROM batches WHERE id<>?',first.id)!.messages,'[]');

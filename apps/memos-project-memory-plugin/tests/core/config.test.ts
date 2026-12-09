@@ -6,55 +6,37 @@ import { tmpdir } from 'node:os';
 import { Configuration, connectionError, connectionIdentity } from '../../src/config/config.ts';
 import { prepareRequest, requestBody } from '../../src/cloud/protocol.ts';
 
-test('algorithm connections default to the required project ID and preserve custom IDs across protocol updates', t => {
+test('engineering connections reject retired protocol settings and keep the shared address', t => {
     const directory = mkdtempSync(join(tmpdir(), 'pm-config-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     const config = new Configuration(directory);
-    assert.equal(config.value.cloudProjectId, 'test1');
-    const configured = config.update({ apiMode: 'algorithm', apiKey: 'fixture-key' });
-    assert.equal(configured.connectionConfigured, true);
-    for (const endpoint of ['create/space', 'add/message'])
-        assert.equal(requestBody(config.value, endpoint, {}).project_id, 'test1');
-    config.update({ cloudProjectId: 'customer-project' });
+    config.update({ apiKey: 'fixture-key' });
     assert.equal(connectionError(config.value), undefined);
-    config.update({ apiMode: 'engineering' });
-    config.update({ apiMode: 'algorithm' });
-    assert.equal(config.value.cloudProjectId, 'customer-project');
-    assert.equal(new Configuration(directory).value.cloudProjectId, 'customer-project');
+    for (const input of [{ apiMode: 'algorithm' }, { apiMode: 'engineering' }, { cloudProjectId: 'project' }])
+        assert.throws(() => config.update(input as never), /不再支持/);
+    assert.equal(Object.hasOwn(config.value, 'apiMode'), false);
+    assert.equal(Object.hasOwn(config.public(), 'cloudProjectId'), false);
+    assert.deepEqual(requestBody('add/message', {}), {});
+    const custom = 'http://localhost/custom/openmem/v1';
+    config.update({ baseUrl: custom });
+    assert.equal(prepareRequest(config.value, 'search/memory', {}).url, custom + '/search/memory');
+    assert.equal(new Configuration(directory).value.baseUrl, custom);
 });
 
-test('selecting a protocol uses its default base URL and preserves an explicit service address', t => {
-    const directory = mkdtempSync(join(tmpdir(), 'pm-config-url-'));
+test('loading saved protocol settings removes them without changing current engineering connection identity', t => {
+    const directory = mkdtempSync(join(tmpdir(), 'pm-config-retired-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
-    const config = new Configuration(directory);
-    const engineering = 'https://memos.memtensor.cn/api/openmem/v1';
-    const algorithm = 'https://test-memos-opensource.memtensor.cn/product';
-    assert.equal(config.value.baseUrl, engineering);
-    assert.equal(config.update({ apiMode: 'algorithm' }).baseUrl, algorithm);
-    assert.equal(prepareRequest(config.value, 'search/memory', {}).url, algorithm + '/search');
-    assert.equal(new Configuration(directory).value.baseUrl, algorithm);
-    assert.equal(config.update({ apiMode: 'engineering' }).baseUrl, engineering);
-
-    const custom = 'http://localhost/custom/product';
-    assert.equal(config.update({ apiMode: 'algorithm', baseUrl: custom }).baseUrl, custom);
-    assert.equal(config.update({ apiMode: 'engineering' }).baseUrl, custom);
-    assert.equal(config.update({ apiMode: 'algorithm' }).baseUrl, custom);
-});
-
-test('legacy configuration restores missing and empty project defaults and preserves explicit IDs', t => {
-    const directory = mkdtempSync(join(tmpdir(), 'pm-config-legacy-'));
-    t.after(() => rmSync(directory, { recursive: true, force: true }));
-    const legacy = { userId: 'fixture-user', installationId: 'fixture-install', baseUrl: 'http://localhost/product', apiKey: 'fixture-key', paused: false, apiMode: 'algorithm' };
-    writeFileSync(join(directory, 'config.json'), JSON.stringify(legacy));
-    const missing = new Configuration(directory);
-    assert.equal(missing.value.cloudProjectId, 'test1');
-    assert.equal(missing.public().connectionConfigured, true);
-    writeFileSync(join(directory, 'config.json'), JSON.stringify({ ...legacy, cloudProjectId: '' }));
-    assert.equal(new Configuration(directory).value.cloudProjectId, 'test1');
-    writeFileSync(join(directory, 'config.json'), JSON.stringify({ ...legacy, cloudProjectId: 'customer-project' }));
-    const explicit = new Configuration(directory);
-    assert.equal(explicit.value.cloudProjectId, 'customer-project');
-    assert.equal(explicit.public().connectionConfigured, true);
+    const current = new Configuration(directory);
+    current.update({ apiKey: 'fixture-key' });
+    const identity = connectionIdentity(current.value);
+    writeFileSync(current.path, JSON.stringify({ ...current.value, apiMode: 'engineering', cloudProjectId: 'unused' }));
+    const loaded = new Configuration(directory);
+    assert.equal(connectionIdentity(loaded.value), identity);
+    const reloaded = new Configuration(directory);
+    for (const value of [loaded.value, reloaded.value, loaded.public()]) {
+        assert.equal(Object.hasOwn(value, 'apiMode'), false);
+        assert.equal(Object.hasOwn(value, 'cloudProjectId'), false);
+    }
 });
 
 test('new and legacy configs persist bounded automatic history settings independently of manual confirmation', t => {

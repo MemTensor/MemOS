@@ -10,7 +10,7 @@ import { Store } from '../../src/storage/store.ts';
 function setup(t: TestContext) {
     const directory = mkdtempSync(join(tmpdir(), 'pm-overview-store-'));
     const config = new Configuration(directory);
-    config.update({ baseUrl: 'http://localhost:9801/product', apiMode: 'algorithm', cloudProjectId: 'fixture' });
+    config.update({ baseUrl: 'http://localhost:9801/openmem/v1' });
     const path = join(directory, 'memory.sqlite');
     let store = new Store(path, config);
     t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
