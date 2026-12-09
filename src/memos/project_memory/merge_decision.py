@@ -22,6 +22,7 @@ from .merge_common import (
     _with_source,
     citation_keys,
     draft_source,
+    normalized_text,
 )
 from .types import Decision, DecisionDraft, Episode
 
@@ -69,6 +70,61 @@ def _revision_text(name: str, old: str, new: str, limit: int | None = None) -> s
     room = max((limit - count_units(f"{name} 将结论从「」改为「」")) // 2, 1)
     old, new = (cut_at_sentence(side, room)[0] for side in (old, new))
     return cut_at_sentence(f"{name} 将结论从「{old}」改为「{new}」", limit)[0]
+
+
+def _addition_text(name: str, content: str, limit: int | None = None) -> str:
+    """「name 新增结论「content」」within the timeline limit."""
+    limit = LIMITS.timeline if limit is None else limit
+    text = f"{name} 新增结论「{content}」"
+    if count_units(text) <= limit:
+        return text
+    room = max(limit - count_units(f"{name} 新增结论「」"), 1)
+    return cut_at_sentence(f"{name} 新增结论「{cut_at_sentence(content, room)[0]}」", limit)[0]
+
+
+def _progress_record(
+    topic_id: str,
+    item: dict,
+    episode: dict,
+    plan: Any,
+    *,
+    content: str,
+    decision_id: str,
+    text: str,
+) -> dict:
+    """The timeline entry of one decision change; `derived_from` ties it to the decision row."""
+    return {
+        "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:{plan.action}"),
+        "content": text,
+        "episode_id": episode["id"],
+        "time": item.get("chat_time"),
+        "user_ids": item["authors"],
+        "source_refs": item["source_refs"],
+        "sources": _timeline_sources(item, episode),
+        "derived_from": decision_id,
+        "derived_content": content,
+    }
+
+
+def _already_recorded(snapshot: dict, decision_id: str, content: str) -> bool:
+    """This decision change already has its timeline entry (a re-merge under another draft)."""
+    text = normalized_text(content)
+    return any(
+        row.get("derived_from") == decision_id
+        and normalized_text(row.get("derived_content")) == text
+        for row in snapshot.get("timeline") or []
+    )
+
+
+def _covered_by_timeline(snapshot: dict, episode_id: str, content: str) -> bool:
+    """An Agent report of this Episode already states the conclusion: no record is synthesized."""
+    text = normalized_text(content)
+    return bool(text) and any(
+        row.get("episode_id") == episode_id
+        and not row.get("derived_from")
+        and text in normalized_text(row.get("content"))
+        for row in snapshot.get("timeline") or []
+    )
 
 
 _SAME_OBJECT = (
@@ -168,6 +224,23 @@ def _prepare_decision(
         )
         if touched is not None:
             touched.add(memory.id)
+        if (
+            timeline
+            and not _already_recorded(snapshot, memory.id, memory.content)
+            and not _covered_by_timeline(snapshot, episode["id"], memory.content)
+        ):
+            record = _progress_record(
+                topic_id,
+                item,
+                episode,
+                plan,
+                content=memory.content,
+                decision_id=memory.id,
+                text=_addition_text(draft.name, memory.content),
+            )
+            snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
+            if touched is not None:
+                touched.add(record["id"])
         return
     home = homes.get(target.id, snapshot)
     index = next(i for i, row in enumerate(home["decisions"]) if row["id"] == target.id)
@@ -202,16 +275,21 @@ def _prepare_decision(
                 or source.quote != statement["quote"]
             ]
             sources = _with_source(adopted_sources, statement)
-        if timeline and memory.content != target.content:
-            record = {
-                "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:{plan.action}"),
-                "content": _revision_text(draft.name, target.content, memory.content),
-                "episode_id": episode["id"],
-                "time": item.get("chat_time"),
-                "user_ids": item["authors"],
-                "source_refs": item["source_refs"],
-                "sources": _timeline_sources(item, episode),
-            }
+        if (
+            timeline
+            and memory.content != target.content
+            and not _already_recorded(snapshot, memory.id, memory.content)
+            and not _covered_by_timeline(snapshot, episode["id"], memory.content)
+        ):
+            record = _progress_record(
+                topic_id,
+                item,
+                episode,
+                plan,
+                content=memory.content,
+                decision_id=memory.id,
+                text=_revision_text(draft.name, target.content, memory.content),
+            )
             snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
             if touched is not None:
                 touched.add(record["id"])
