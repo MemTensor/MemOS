@@ -347,7 +347,7 @@ class EpisodeAddRuntime:
         outcome = {"space_id": plan["space_id"], "ran": False}
         for _ in range(3):
             if plan.get("attachment"):
-                plan = refresh_topic_plan(self.store, plan)
+                plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
             changeset = index_changeset(
                 prepare_merge(self.hub, plan),
                 self.embedder,

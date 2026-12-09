@@ -69,6 +69,16 @@ def add_store_on(config: dict):
     return PostgresAddStore(config, pool=pool)
 
 
+def model_hub():
+    """A ModelHub double: the test configures `write`, and `judge` answers no question (so no
+    draft is filtered as a preference unless the test asks for it)."""
+    from unittest.mock import Mock
+
+    hub = Mock()
+    hub.judge.return_value = {}
+    return hub
+
+
 def drain(db, steps, *, lease_seconds: int = 600, limit: int = 200) -> int:
     """Run claimable Add jobs as the queue's Workers do, earliest stage first, until none is
     left; returns how many stage runs happened (failed ones included)."""
@@ -159,3 +169,14 @@ def insert_message(
     }
     assert isinstance(message["chat_time"], datetime)
     insert_message_rows(cursor, message_rows(message), schema)
+
+
+def extract_reply(scope, reply):
+    """Split one legacy `episode.extract` reply into the per-kind calls.
+
+    Extraction is one call per kind now (and the summary on its own); a hub written for the
+    single call answers `episode.summary` with the summary and each kind with its own drafts."""
+    if scope == "episode.summary":
+        return {"episode_summary": reply.get("episode_summary") or ""}
+    kind = scope.rsplit(".", 1)[-1]
+    return {"drafts": [d for d in reply.get("drafts") or [] if d.get("kind") == kind]}

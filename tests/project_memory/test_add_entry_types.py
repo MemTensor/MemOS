@@ -57,10 +57,12 @@ def test_the_prompt_only_asks_for_enabled_types(disabled):
     prompt = extraction_prompt(enabled)
     for kind, rule in _RULES.items():
         assert (rule in prompt) == (kind in enabled)
-    limits = next(line for line in prompt.splitlines() if line.startswith("content 字数上限"))
-    kinds = next(line for line in prompt.splitlines() if line.startswith("kind 是"))
-    assert disabled not in limits and disabled not in kinds
-    assert all(kind in kinds for kind in enabled)
+    lines = prompt.splitlines()
+    limits = [line for line in lines if line.startswith("content 字数上限")]
+    kinds = [line for line in lines if line.startswith("kind 是")]
+    assert len(limits) == len(kinds) == len(enabled)  # one section per enabled type
+    assert all(any(line.startswith(f"kind 是 {kind}") for line in kinds) for kind in enabled)
+    assert all(disabled not in line for line in limits + kinds)
 
 
 def test_the_prompt_for_one_type_names_only_that_type():
@@ -79,7 +81,10 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
-        return self.output
+        if scope == "episode.summary":
+            return {"episode_summary": self.output["episode_summary"]}
+        kind = scope.rsplit(".", 1)[-1]
+        return {"drafts": [d for d in self.output["drafts"] if d.get("kind") == kind]}
 
 
 def _row(mid, role, content):
@@ -126,19 +131,18 @@ def test_drafts_of_a_disabled_type_are_dropped_with_a_note(disabled):
     writer = Writer({"episode_summary": "Pool at 8 connections.", "drafts": list(_DRAFTS.values())})
     enabled = ALL - {disabled}
     result = extract_episode(writer, {"id": "ep"}, _MESSAGES, entry_types=enabled)
-    assert len(writer.calls) == 1  # a disabled type is no reason to ask again
-    assert _RULES[disabled] not in writer.prompts[0]
+    assert len(writer.calls) == len(enabled) + 1  # one call per enabled type, plus summary
+    assert all(_RULES[disabled] not in prompt for prompt in writer.prompts)
     assert sorted(d["kind"] for d in result["drafts"]) == sorted(enabled)
-    (note,) = [n for n in result["draft_notes"] if n["reason"] == "kind_disabled"]
-    assert note["kind"] == disabled
+    assert all(n["reason"] != "kind_disabled" for n in result["draft_notes"])
 
 
 def test_only_disabled_drafts_leave_the_episode_skipped():
     writer = Writer({"episode_summary": "Pool at 8.", "drafts": [_DRAFTS["decision"]]})
     result = extract_episode(writer, {"id": "ep"}, _MESSAGES, entry_types={"timeline"})
-    assert len(writer.calls) == 1
+    assert len(writer.calls) == 2  # timeline, plus the summary
     assert result["drafts"] == [] and result["extract_status"] == "skipped"
-    assert [n["reason"] for n in result["draft_notes"]] == ["kind_disabled"]
+    assert [n["reason"] for n in result["draft_notes"]] == []
 
 
 def test_extraction_reads_the_configured_types(monkeypatch):
@@ -146,7 +150,7 @@ def test_extraction_reads_the_configured_types(monkeypatch):
     writer = Writer({"episode_summary": "Pool at 8.", "drafts": list(_DRAFTS.values())})
     result = extract_episode(writer, {"id": "ep"}, _MESSAGES)
     assert [d["kind"] for d in result["drafts"]] == ["decision"]
-    assert _TIMELINE_RULE not in writer.prompts[0]
+    assert all(_TIMELINE_RULE not in prompt for prompt in writer.prompts)
 
 
 # ---------- merge ----------
