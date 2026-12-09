@@ -357,6 +357,52 @@ def test_accepts_nul_in_tool_output_and_stores_each_field_as_rows(add_store):
         ]
 
 
+def test_accepts_a_tool_reply_without_output(add_store):
+    """exec_command can succeed without printing anything; the reply is accepted and, having
+    no text, stores no row while the call's arguments row stays available."""
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    request = _request("task-a", "message-a", conversation_id=None)
+    request.messages.extend(
+        [
+            {
+                "role": "assistant",
+                "message_id": "call-message",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call",
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": '{"command":"mkdir out"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "message_id": "output-message",
+                "tool_call_id": "call",
+                "content": "",
+            },
+        ]
+    )
+
+    (closed,) = accept.accept(request).closed_episode_ids
+    episode = add_store.load_episode(closed)
+    assert [message["message_id"] for message in episode["messages"]] == [
+        "message-a",
+        "call-message",
+    ]
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT role, source_path, tool_name FROM messages ORDER BY chunk_seq")
+        assert [tuple(row.values()) for row in cursor.fetchall()] == [
+            ("user", "/content", None),
+            ("assistant", "/tool_calls/0/function/arguments", "exec_command"),
+        ]
+
+
 def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     from memos.project_memory.add_extraction import extract_episode
 
@@ -449,6 +495,19 @@ def test_a_rowless_message_does_not_split_the_open_episode(add_store):
     assert accept.accept(first).closed_episode_ids == []
     # The system message took seq 2 (no row); the user message of the next batch is seq 3.
     assert accept.accept(_request("task-b", "message-b")).closed_episode_ids == []
+    (job,) = _jobs(add_store)
+    assert (job["stage"], job["previous_episode_id"]) == (0, None)
+
+
+def test_a_batch_that_starts_with_a_rowless_message_continues_the_open_episode(add_store):
+    """A system message at the head of a batch takes the next seq but stores no row; the batch
+    still continues the Episode's range and is not another Space's interleaving."""
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    assert accept.accept(_request("task-a", "message-a")).closed_episode_ids == []
+    second = _request("task-b", "message-b")
+    second.messages.insert(0, {"role": "system", "message_id": "context", "content": "context"})
+    assert accept.accept(second).closed_episode_ids == []
     (job,) = _jobs(add_store)
     assert (job["stage"], job["previous_episode_id"]) == (0, None)
 
