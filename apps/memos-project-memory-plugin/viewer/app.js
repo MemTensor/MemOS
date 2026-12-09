@@ -391,7 +391,7 @@ function renderProjects() {
   return loading;
 }
 function renderBindings() {
-  const list = clear('#project-list'), bindings = (state.bindings ?? []).filter(scope => scope.spaceIds?.length);
+  const list = clear('#project-list'), bindings = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
   setText($('#binding-count'), bindings.length);
   if (bindings.length) list.append(projectBindingTable(bindings, adapters, openProjectSpaces,
     (scope, trigger) => changeHistory(scope, trigger, false), (scope, trigger) => changeHistory(scope, trigger, true)));

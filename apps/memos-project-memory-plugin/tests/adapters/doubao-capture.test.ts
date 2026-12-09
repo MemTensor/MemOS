@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serialize } from 'node:v8';
 import { cacheWrite, checksum, varint } from '../helpers/doubao-project-cache.ts';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { captureDoubaoTurn, doubaoSessionsPath, doubaoChatCachePath } from '../../src/adapters/doubao-work/capture.ts';
 
 async function fixture(t: TestContext) {

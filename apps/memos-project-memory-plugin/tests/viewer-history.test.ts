@@ -82,3 +82,23 @@ test('automatic status is per Space, shows skips and errors, and polls until all
   await poll;
   assert.equal(h.timers.size,0);
 });
+
+
+test('project and Space list hides disconnected Agents while preserving their stored binding', async () => {
+  const h = await harness();
+  const disconnected = { ...scope, name: '已断开 Codex', configured: false, active: false };
+  const configured = { ...scope, id: 'dsh/project', agentType: 'deepseek-harness', name: '当前 DSH', configured: true, active: true };
+  const snapshot = { ...state(disconnected), bindings: [disconnected, configured] };
+  h.app.setState(snapshot);
+  h.app.renderBindings();
+  assert.doesNotMatch(h.node('#project-list').text, /已断开 Codex/);
+  assert.match(h.node('#project-list').text, /当前 DSH/);
+  assert.equal(Number(h.node('#binding-count').text), 1);
+  assert.equal(snapshot.bindings.length, 2);
+  const reconnected = { ...disconnected, configured: true, active: true };
+  h.app.setState({ ...snapshot, bindings: [reconnected, configured] });
+  h.app.renderBindings();
+  assert.match(h.node('#project-list').text, /已断开 Codex/);
+  assert.match(h.node('#project-list').text, /当前 DSH/);
+  assert.equal(Number(h.node('#binding-count').text), 2);
+});

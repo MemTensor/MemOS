@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { run, type Request } from '../../src/cli/run.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 const execute = promisify(execFile);
 
@@ -22,6 +22,8 @@ for (const agentType of ['qwen-code', 'qwenwork-cn']) test(`${agentType}: dialog
     await new Promise<void>(resolve => server.close(() => resolve())); service.close();
     await rm(directory, { recursive: true, force: true });
   });
+  configureAgent(directory, agentType);
+  t.mock.method(service['automaticSpace'], 'ensure', async () => {});
   const identity = { agentType, nativeSessionId: 'dialog', cwd: '/current-project', event: 'turn-start', turnKey: 'one' };
   const context = await service.createContext(identity);
   assert.ok(context.createIdentifiers.includes(`MEMOS_PM_BIND_CONTEXT='${context.createContext}'`));

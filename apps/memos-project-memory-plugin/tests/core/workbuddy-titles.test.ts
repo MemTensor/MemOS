@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { installAdapter } from '../../src/adapters/installer.ts';
 
 test('WorkBuddy refresh backfills the host title, follows manual renames and respects scope and revision', async t => {

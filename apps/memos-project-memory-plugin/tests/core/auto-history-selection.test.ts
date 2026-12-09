@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { HistoryService } from '../../src/server/history.ts';

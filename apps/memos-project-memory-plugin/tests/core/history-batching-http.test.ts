@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {PluginService} from '../../src/server/service.ts';
+import {PluginService} from '../helpers/configured-service.ts';
 import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 

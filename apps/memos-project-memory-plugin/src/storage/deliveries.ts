@@ -610,6 +610,10 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
         }
         const config = this.store.config?.value;
         const scope = this.store.memory.get(String(current.objectId));
+        if (scope && !this.store.memory.configured(scope.agentType)) {
+            this.update(current, { status: 'cancelled', error: 'Agent 接入已断开' });
+            return undefined;
+        }
         if (Number(current.nextRunAt) > Date.now() || config && (config.paused || connectionError(config))
             || !this.store.matchesConnection(String(current.connectionId)) || !scope || scope.connectionId !== current.connectionId || !scope.spaceIds.includes(String(current.spaceId))) return undefined;
         const row = this.store.row('SELECT * FROM batches WHERE id=?', current.batchId)!;

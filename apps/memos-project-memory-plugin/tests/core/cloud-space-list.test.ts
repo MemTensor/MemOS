@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 import { run, type Request } from '../../src/cli/run.ts';
 
@@ -41,7 +41,7 @@ test('space list uses the engineering cloud route and current Key through local 
         assert.equal(result.ok, true, JSON.stringify(result));
         assert.deepEqual(result.data, { code: 0, data: [{ space_id: 'cloud-space', space_name: 'Cloud' }] });
     }
-    assert.deepEqual(requests, ['/api/personal-memory']);
+    assert.deepEqual(requests, ['/api/spaces/list']);
     assert.deepEqual(calls, [{ path: '/api/openmem/v1/list/space', method: 'POST', authorization: 'Token new-fixture', body: {} }]);
     code = 500;
     const failed = await run(['space', 'list'], request, {});

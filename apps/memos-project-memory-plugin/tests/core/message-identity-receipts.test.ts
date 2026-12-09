@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 
 for (const receiptId of ['execution', 'unrelated']) test(`legacy receipt ${receiptId} covers only its proven source identity after normalization`, () => {

@@ -5,12 +5,13 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 async function fixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'pm-dialog-bind-'));
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
+  t.mock.method(service['automaticSpace'], 'ensure', async () => {});
   service.configure({ apiKey: 'fixture-key' });
   const calls: string[] = [];
   service.cloud.call = async endpoint => {
@@ -31,6 +32,7 @@ async function fixture(t: TestContext) {
   };
   const identity = { agentType: 'qwen-code', nativeSessionId: 'dialog', cwd: '/work/dialog', event: 'turn-start', turnKey: 'first' };
   const context = (await post('create-context', identity)).createContext;
+  configureAgent(directory, identity.agentType);
   return { service, post, calls, identity, context };
 }
 

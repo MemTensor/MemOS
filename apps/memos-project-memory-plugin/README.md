@@ -12,7 +12,7 @@
 
 安装或更新 Agent 接入时，插件从 `skills/` 分发 `memos-memory`（记忆）、`memos-space`（空间）、`memos-kb`（知识库）和 `memos-admin`（接入与配置），包括各自的 `references/`。升级沿用已有安装目录和文件归属记录。
 
-本插件的 `memos` 提供个人／项目检索与写入、个人记忆浏览和来源、消息、任务状态、提取、反馈、删除、重排、对话、六个知识库命令及安装配置管理。旧云 CLI 的 `get/origin/message` 保留为 `list/show/messages` 别名。`memos correct --memory-id <ID> --input <JSON文件或 ->` 将 JSON 中的 `content`、`reason` 与原记忆 ID 组装成 `role: user` 消息，经 server 的 Add 链路追加上传；目标范围与 `add` 相同，不覆盖旧条目。项目主题浏览留待项目扩展阶段；`memos space list` 经本地 server 请求工程地址的 `POST /list/space`，默认完整路径为 `/api/openmem/v1/list/space`。本地绑定查询保留为 server 内部 API，不新增 CLI 参数。旧版 Skill 的本地备份存放在 `origin skill/`，Git 和插件包均排除该目录。
+本插件的 `memos` 提供个人／项目检索与写入、个人记忆浏览和来源、消息、任务状态、提取、反馈、删除、重排、对话、六个知识库命令及安装配置管理。旧云 CLI 的 `get/origin/message` 保留为 `list/show/messages` 别名。`memos correct --memory-id <ID> --input <JSON文件或 ->` 将 JSON 中的 `content`、`reason` 与原记忆 ID 组装成 `role: user` 消息，经 server 的 Add 链路追加上传；目标范围与 `add` 相同，不覆盖旧条目。项目主题浏览留待项目扩展阶段；`memos space list` 默认或指定 `--scope account` 时经本地 server 请求工程地址的 `POST /list/space`，默认完整路径为 `/api/openmem/v1/list/space`。`memos space list --scope project` 仅查当前项目目录的 SQLite 绑定，跨 Agent 合并并按 Space ID 去重；默认或 `--scope account` 查询云端账户空间。旧版 Skill 的本地备份存放在 `origin skill/`，Git 和插件包均排除该目录。
 
 ## 统一云服务配置与记忆范围
 
@@ -87,7 +87,7 @@ Hook 安装器在 Homebrew 环境优先保留指向当前 Node 的稳定 `opt/<f
 
 源码开发可执行 `npm run dev`。宿主接入的安装/修复/卸载都在 Viewer 操作；不会自动改动所有宿主配置。宿主须重启，原生信任确认仍由宿主处理。DSH 接入会写入 `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）的插件专属配置块，保留其他配置；安装后直接 `dsh web` 等正常启动即可。
 
-**豆包工作（macOS 2.38.3）** 在 Viewer 安装接入并重启豆包后，在项目的本机工具中使用 `memos space list` 查看云端账户空间。首次使用可用 `memos space create` 创建并绑定空间，或用 `memos space bind` 绑定已有空间。用 `memos space unbind` 解除绑定。`memos-memory` 提供项目检索和主动写入。各命令使用宿主核实的当前轮次和所选项目目录。后台采集由本地服务监听轮次结束及轨迹落盘，上传路径使用 Mock 验证。
+**豆包工作（macOS 2.38.3）** 在 Viewer 安装接入并重启豆包后，在项目的本机工具中使用 `memos space list --scope account` 查看云端账户空间。首次使用可用 `memos space create` 创建并绑定空间，或用 `memos space bind` 绑定已有空间。用 `memos space unbind` 解除绑定。`memos-memory` 提供项目检索和主动写入。各命令使用宿主核实的当前轮次和所选项目目录。后台采集由本地服务监听轮次结束及轨迹落盘，上传路径使用 Mock 验证。
 
 已接入 Agent 的真实会话启动和续聊可以自动创建并绑定 Space；Viewer 和 CLI 仍可按明确意图手动新增。并发 session 复用项目级初始化，创建中的项目不会再次发出创建请求。自动创建成功但绑定失败时持久化已知 Space ID，后续只恢复绑定；结果未知时保留待核对状态，重启或下一轮都不盲目重建。暂停期间不自动初始化；已绑定项目的采集继续，但与暂停时段重叠的完整轮次转为手动上传，恢复后需通过“上传历史”补传。上传按 Space 独立记录受理回执：云端返回成功且提供有效 task_id 即视为上传成功，记为 accepted；后续 Episode 处理状态不影响上传结果。失败 Space 不影响其他目标，也不导致成功目标重复发送。升级轨迹时间格式时，本机会一次性清除旧轨迹、相关上传批次和回执，保留项目与 Space 绑定。
 
@@ -199,15 +199,15 @@ memos space bind --space-id '用户提供的 Space ID'
 
 ## 对话查看当前项目的空间
 
-用户问“这个项目关联了哪个空间／项目／组织”“当前记忆保存在哪里”等问题时，`memos-space` 按上下文理解 MemOS 绑定查询意图，不要求准确说出 Space：
+查看项目目录与 Space 的对应关系、询问记忆存放位置、为解绑选择候选时：
 
 ```sh
-memos space list
+memos space list --scope project
 ```
 
-命令不接受参数，与绑定命令共用当前宿主身份解析和冲突校验。缺少原生身份桥时使用宿主交付的本轮身份前缀。
+server 从宿主自动关联解析项目目录，仅查询 SQLite，汇总该目录下各 Agent 的绑定并按 Space ID 去重。业务请求仅包含 `scope`，不接受目录、Agent 或 context 参数。原生身份或已有宿主环境自动用于请求路由，工具临时 cwd 不改变项目。返回顶层 `scope=project`，`data` 包含 `root`、`spaces`；有绑定返回 `FOUND`，无绑定返回 `EMPTY`，身份失效返回 `CONTEXT_MISSING`。名称未缓存时展示完整 ID。
 
-命令读取当前 Agent＋项目在 SQLite 中的绑定，返回空间名称和完整 ID。已绑定返回 `FOUND`，无绑定返回 `EMPTY`，身份失效返回 `CONTEXT_MISSING`。未缓存名称时直接展示 ID。详见[空间查询](skills/memos-space/references/discovery.md)。
+查看当前 Key 下全部云端空间、为新增绑定选择目标时，使用 `memos space list --scope account`，省略 `--scope` 也默认 account。server 请求 `/list/space` 并保留原始云响应，顶层标明 `scope=account`。两种查询失败均不切换数据源。详见 [空间查询](skills/memos-space/references/discovery.md)。
 
 ## 对话解除空间关联
 
@@ -217,7 +217,7 @@ memos space list
 memos space unbind --space-id '用户指定的 Space ID'
 ```
 
-只需 Space ID。沿用当前 Agent＋项目身份，不传目录或 context；宿主提供的本轮身份前缀同样适用于解绑。只操作本地 SQLite，不依赖云端 Key，不删除云端空间或其他项目关联。返回 `UNBOUND` 与解绑前缓存名称、解绑后剩余空间；未绑定或重复请求返回 `NOT_BOUND`，均退出0。身份、参数或服务错误退出1，不自动重试。
+只需 Space ID。宿主自动提供当前项目身份。缺少目标先执行 `memos space list --scope project`，仅从返回绑定中选择。server 按项目目录＋Space ID 原子移除该目录下各 Agent 的对应关联；只操作本地 SQLite，不依赖云端 Key，保留其他项目目录关联和云端空间。返回 `UNBOUND` 与解绑前缓存名称、解绑后剩余空间；未绑定或重复请求返回 `NOT_BOUND`，均退出0。身份、参数或服务错误退出1，不自动重试。
 
 复用已有解绑事务取消目标未完成的投递；已在网络中的请求无法撤回，仍保存真实回执。最后一个空间解绑后关闭采集窗口，停止该 Agent＋项目的记忆操作；历史轨迹和回执保留，重新绑定不自动恢复已取消队列。明确的独立解绑工具调用及对应结果沿用现有过滤，同轮业务保留，动态混合脚本无法可靠拆分时保守保留。更新接入配置并重新加载解绑 Skill 后使用，详见 [解绑 CLI 契约](skills/memos-space/SKILL.md)。
 

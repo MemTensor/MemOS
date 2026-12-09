@@ -3,8 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Store } from '../../src/storage/store.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { Store } from '../helpers/configured-service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { writeDoubaoProjects } from '../helpers/doubao-project-cache.ts';
 import { installAdapter } from '../../src/adapters/installer.ts';
 
