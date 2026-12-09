@@ -1,0 +1,158 @@
+"""规则判不了的几处核验，交给大模型。
+
+路径归一和引号归一由 `add_evidence` 的规则完成；这里处理规则做不到的：模型的引文和原文措辞
+不同、content 里出现了见证材料没有的取值、经验卡说的验证结果是否真被本段执行结果支持。
+这些题目要读整条消息、综合多段文本，`route=llm`：Jev 做不好这类题，不用它换速度。
+
+`hub.judge` 是唯一的调用入口；测试替身没有 judge 时调用方退回规则结论。
+"""
+
+from __future__ import annotations
+
+from difflib import SequenceMatcher
+from typing import TYPE_CHECKING, Any
+
+from memos.project_memory.add_evidence import field_texts, source_ref
+from memos.project_memory.judge import ROUTE_LLM
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from memos.project_memory.judge import Answer
+
+
+Judge = "Callable[[str, dict, dict], dict[str, Answer]] | None"
+
+_QUOTE_SCOPE = "episode.quote.semantic"
+_CONTENT_SCOPE = "episode.content.witnessed"
+_VALIDATION_SCOPE = "episode.experience.validation"
+
+_QUOTE_QUESTION = """材料里给出的消息是否在表达下面这句引文的意思？措辞、标点、语序可以不同，
+说的是同一件事就算。引文：{quote}"""
+
+_CONTENT_QUESTION = """结论里出现了见证材料没有直接写出的取值：{missing}。
+见证材料是否支持这些取值？同一取值的不同写法算支持，例如 500ms 与 500 ms、1.0 与 1、全角与半角标点。
+结论：{content}"""
+
+_VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{validation}
+本段 Episode 的 Agent 回复或工具输出里是否有这个验证结果？只在经验笔记里提到、没有实际执行结果
+记录的不算。"""
+
+
+def _noul(question: str) -> dict[str, Any]:
+    return {"type": "noul", "route": ROUTE_LLM, "question": question}
+
+
+def _yes(answers: dict[str, Answer], key: str, default: bool) -> bool:
+    answer = answers.get(key)
+    if answer is None or answer.value == "unsure":
+        return default
+    return answer.is_yes
+
+
+def quote_meaning(
+    judge: Callable | None, message: dict, quote: str, hint: Any | None = None
+) -> tuple[str, dict] | None:
+    """A field and span that carry the quote's meaning when the text differs from it.
+
+    The model first picks the field the quote paraphrases (the body or one attachment), then the
+    span is the longest stretch those two texts share. Nothing is guessed without a yes, and a
+    shared stretch shorter than a third of the quote is not treated as the same statement.
+    """
+    if judge is None or not quote.strip():
+        return None
+    fields = [
+        (pointer, text)
+        for pointer, text in field_texts(message, hint if isinstance(hint, str) else None)
+    ]
+    if not fields:
+        return None
+    questions = {
+        "same": _noul(_QUOTE_QUESTION.format(quote=quote[:400])),
+        "field": {
+            "type": "choice",
+            "route": ROUTE_LLM,
+            "question": "这句引文出自材料的哪个字段？",
+            "criteria": {pointer: text[:200] for pointer, text in fields},
+        },
+    }
+    answers = judge(
+        _QUOTE_SCOPE,
+        {
+            "message": {pointer: text[:2000] for pointer, text in fields},
+            "quote": quote[:400],
+        },
+        questions,
+    )
+    if not _yes(answers, "same", True):
+        return None
+    chosen = answers.get("field")
+    pointer = chosen.value if chosen is not None else ""
+    text = next((text for field, text in fields if field == pointer), None)
+    if text is None:
+        return None
+    span = _shared_span(text, quote)
+    if span is None:
+        return None
+    return pointer, source_ref(str(message["message_id"]), pointer, *span)
+
+
+_SENTENCE_END = "。！？!?;；\n"
+
+
+def _shared_span(text: str, quote: str) -> tuple[int, int] | None:
+    """The sentence the two texts share, when they share enough of it to be the same statement.
+
+    The shared stretch is grown to its sentence: a quote stored as its common middle
+    ("成 8 个连接") reads worse than the member's sentence it comes from.
+    """
+    match = SequenceMatcher(None, text, quote, autojunk=False).find_longest_match(
+        0, len(text), 0, len(quote)
+    )
+    if match.size < max(4, len(quote) // 3):
+        return None
+    start, end = match.a, match.a + match.size
+    while start > 0 and text[start - 1] not in _SENTENCE_END:
+        start -= 1
+    while end < len(text) and text[end] not in _SENTENCE_END:
+        end += 1
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
+def content_witnessed(
+    judge: Callable | None, content: str, witness: str, missing: list[str] | None = None
+) -> bool:
+    """Whether the content's values the rule could not find are still supported by the witness.
+
+    Without a judge the rule's answer stands (`False`), so a deployment with no model keeps
+    the episode's own words instead of the unsupported value.
+    """
+    if judge is None:
+        return False
+    answers = judge(
+        _CONTENT_SCOPE,
+        {"content": content[:800], "witness": witness[:4000]},
+        {
+            "faithful": _noul(
+                _CONTENT_QUESTION.format(missing="、".join(missing or []), content=content[:800])
+            )
+        },
+    )
+    return _yes(answers, "faithful", False)
+
+
+def validation_witnessed(judge: Callable | None, validation: str, episode_text: str) -> bool:
+    """Whether the Episode's reply or tool output actually shows the stated validation."""
+    if judge is None:
+        return False
+    answers = judge(
+        _VALIDATION_SCOPE,
+        {"validation": validation, "episode": episode_text[:6000]},
+        {"witnessed": _noul(_VALIDATION_QUESTION.format(validation=validation))},
+    )
+    return _yes(answers, "witnessed", False)

@@ -10,7 +10,7 @@ import pytest
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import ExtractStep, SegmentStep, StepContext
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain
+from tests.project_memory.helpers import drain, extract_reply, model_hub
 
 
 add_store = test_add_store.add_store
@@ -30,13 +30,14 @@ def _steps(project_db, store, hub, embedder=None):
 
 def _draft_writer(summary, message_id, quote):
     """An extraction that keeps one decision, so the Episode keeps its summary."""
-    hub = Mock()
-    hub.write.return_value = {
+    hub = model_hub()
+    reply = {
         "episode_summary": summary,
         "drafts": [
             {"kind": "decision", "message_id": message_id, "quote": quote, "content": quote}
         ],
     }
+    hub.write.side_effect = lambda scope, _prompt, _inputs: extract_reply(scope, reply)
     return hub
 
 
@@ -96,7 +97,7 @@ def test_extraction_writes_drafts_and_the_summary_vector(add_store, project_db, 
 def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, space):
     from memos.llms.usage import CHAT, record_usage
 
-    hub = Mock()
+    hub = model_hub()
 
     def write(scope, _prompt, _inputs):
         record_usage(CHAT, "chat-m", {"prompt_tokens": 40, "completion_tokens": 2})
@@ -128,14 +129,14 @@ def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, sp
     assert events[2]["detail"] == {"reason": "no_conversation"}
     done = events[-2]["detail"]
     assert done["next_stage"] == "done" and done["outcome"] == "skipped"
-    assert done["usage"][0]["total_tokens"] == 42 and done["run_ms"] >= 0
+    assert done["usage"][0]["total_tokens"] == 168 and done["run_ms"] >= 0
     assert events[-2]["detail"]["outcome"] == "skipped"
     metrics = status["memory_views"]["project"]["metrics"]
-    assert metrics["completed_at"] is not None and metrics["usage"]["total_tokens"] == 42
+    assert metrics["completed_at"] is not None and metrics["usage"]["total_tokens"] == 168
 
 
 def test_dropped_drafts_are_kept_with_the_episode(add_store, project_db, space):
-    hub = Mock()
+    hub = model_hub()
     # The quote is not in the message, so this draft cannot be kept.
     hub.write.return_value = {
         "episode_summary": "导出",
@@ -167,7 +168,8 @@ def test_a_summary_vector_failure_is_retried(add_store, project_db, space):
         assert cur.fetchall() == [{"turn_embed_status": "pending"}]  # S1 embeds nothing
         cur.execute("SELECT episode_summary, embedding::text FROM episodes")
         assert cur.fetchone() == {"episode_summary": "verify release", "embedding": "[0,1,0]"}
-    assert hub.write.call_count == 2
+    # One summary plus one call per kind, in each of the two extraction runs.
+    assert hub.write.call_count == 8
     episode = add_store.load_episode(episode_id)
     assert (episode["stage"], episode["attempt"], episode["warnings"]) == (3, 0, [])
 

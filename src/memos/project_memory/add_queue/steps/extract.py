@@ -20,6 +20,7 @@ from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import extract_episode, jsonable
 from memos.project_memory.add_index import summary_vector
 from memos.project_memory.add_layout import vector_values
+from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.judge import ModelError
 
 from .common import (
@@ -47,6 +48,11 @@ class ExtractStep(AddStep):
     stage = AddStage.EXTRACT
 
     def work(self, job: AddJob) -> AddResult:
+        data = organize_result(job)
+        if data.get("retry"):
+            # S4 could not commit some entries: repair just those drafts and go back to S4
+            # through S3, which skips its own work while the plan exists.
+            return self._repair(job, data)
         pending = ensure_attachments(self.ctx.attachments, job.episode_id)
         if pending:
             # Extraction reads the parsed text: re-deliver in ~30s until the Episode's
@@ -60,7 +66,6 @@ class ExtractStep(AddStep):
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
         previous = episode.get("previous") or {}
-        data = organize_result(job)
         # An interrupted run resumes at the first window its checkpoint has not completed;
         # the drafts it kept are the ones already verified.
         checkpoint = {
@@ -135,7 +140,54 @@ class ExtractStep(AddStep):
         target = AddStage.ORGANIZE_TOPICS if job.drafts else AddStage.DONE
         return AddResult(target=target, data={"summary": summary, "embedding": vector})
 
+    def _repair(self, job: AddJob, data: dict[str, Any]) -> AddResult:
+        """Fix the drafts S4 reported as failed and keep the rest marked committed.
+
+        The plan carries every draft S4 merges; a repaired draft replaces its stored copy (in
+        whatever Episode it belongs to), and the other drafts of the plan are marked committed
+        so the next S4 does not merge them a second time."""
+        retry = data["retry"]
+        reasons = {
+            item["draft_id"]: item.get("reason") or ""
+            for item in retry.get("drafts") or []
+            if isinstance(item, dict) and item.get("draft_id")
+        }
+        plan = data.get("topic_plan") or {}
+        repaired: dict[str, dict] = {}
+        for assignment in plan.get("assignments") or []:
+            for episode in assignment.get("episodes") or []:
+                for draft in episode.get("drafts") or []:
+                    draft_id = draft.get("draft_id")
+                    if draft_id in reasons:
+                        repaired[draft_id] = repair_draft(self.ctx.hub, draft, reasons[draft_id])
+        for assignment in plan.get("assignments") or []:
+            for episode in assignment.get("episodes") or []:
+                drafts = []
+                for draft in episode.get("drafts") or []:
+                    draft_id = draft.get("draft_id")
+                    draft = repaired.get(draft_id, draft)
+                    # Only the repaired ones are merged again; the rest already committed.
+                    draft["committed"] = draft_id not in repaired
+                    drafts.append(draft)
+                episode["drafts"] = drafts
+        data["topic_plan"] = plan
+        current = [part.model_dump(mode="json") for part in job.drafts]
+        job.drafts = [
+            JsonPart.model_validate(repaired.get(part.get("draft_id"), part)) for part in current
+        ]
+        data["retry"] = {
+            **retry,
+            "status": "repaired",
+            "at": self.ctx.clock().isoformat(),
+            "repaired": sorted(repaired),
+        }
+        set_organize_result(job, jsonable(data))
+        # S3 sees the stored plan and hands the job straight to S4.
+        return AddResult(target=AddStage.ORGANIZE_TOPICS)
+
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
+        if result.data.get("summary") is None:
+            return  # a repair run keeps the summary extracted earlier
         self.db.update_episode(
             tx, job.episode_id, result.data["summary"], vector_values(result.data["embedding"])
         )

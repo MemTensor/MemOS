@@ -101,9 +101,6 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         embedder = shared.get("project_embedder")
         project_embed = embedder.embed if embedder is not None else None
         llm = shared.get("project_llm") or pm_config.build_llm() or shared.get("llm")
-        judge_llm = shared.get("project_judge_llm") or pm_config.build_llm(
-            "PROJECT_MEMORY_JUDGE_LLM"
-        )
         project_db = shared.get("project_db")
         if project_db is None:
             raise RuntimeError(
@@ -119,7 +116,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         try:
             view = RelationalProjectView(postgres)
             service = ProjectMemoryService(view, project_db)
-            hub = ModelHub(llm=llm, judge_llm=judge_llm)
+            hub = ModelHub(llm=llm)
             self._runtime = EpisodeAddRuntime(
                 postgres,
                 hub,
