@@ -46,9 +46,25 @@ _KEY_TOKEN = re.compile(
 )
 
 
+_UNIT = re.compile(r"^(?P<number>\d+(?:\.\d+)?)(?:\s*(?P<unit>%|ms|kB|MB|GB|MiB|GiB))?$")
+
+
+def _canonical(token: str) -> str:
+    """The same value written differently: ``500 ms`` and ``500ms``, ``1.0`` and ``1``."""
+    number = _UNIT.match(token)
+    if number is None:
+        return token.rstrip(".-")
+    value = number["number"]
+    if "." in value:
+        whole, _, fraction = value.partition(".")
+        if not fraction.strip("0"):
+            value = whole
+    return value + (number["unit"] or "")
+
+
 def key_tokens(text: str) -> set[str]:
     """Return exact values, error codes, and paths that can be checked against a witness."""
-    return set(_KEY_TOKEN.findall(text))
+    return {_canonical(token) for token in _KEY_TOKEN.findall(text)}
 
 
 def unwitnessed_tokens(text: str, witness: str) -> set[str]:
@@ -58,11 +74,12 @@ def unwitnessed_tokens(text: str, witness: str) -> set[str]:
     prefix onto them (``non-skipped/non-todo``), so they only need to occur in the witness text.
     Numbers and codes keep exact token matching, so ``1`` is never witnessed by ``10``.
     """
-    supported = {token.rstrip(".-") for token in key_tokens(witness)}
+    supported = key_tokens(witness)
     return {
         token
-        for token in (raw.rstrip(".-") for raw in key_tokens(text))
-        if token not in supported and not ("/" in token and _occurs_whole(token, witness))
+        for token in key_tokens(text)
+        if token not in supported
+        and not ("/" in token and _occurs_whole(token.replace(" ", ""), witness))
     }
 
 
@@ -91,14 +108,16 @@ def message_witnesses(messages: list[dict]) -> dict[str, dict]:
     a decision on its own.
     """
     members = {
-        row.get("turn_id") or row["message_id"]: row for row in messages if row["role"] == "user"
+        row.get("turn_id") or row["message_id"]: row
+        for row in messages
+        if row["role"] in ("user", "member")
     }
     witnesses = {}
     previous = None
     for row in messages:
         if row["role"] == "system":
             continue
-        if row["role"] == "user":
+        if row["role"] in ("user", "member"):
             previous = row
             witness = row
         else:
@@ -146,26 +165,136 @@ def quote_ref(message: dict[str, Any], quote: Any, pointer: str = "/content") ->
     return source_ref(str(message["message_id"]), pointer, *span)
 
 
+# Quote marks, full-width punctuation and ellipses differ between a model's quote and the
+# original without changing what the message says. Each maps to one character (or none) so
+# the offsets still point into the original text.
+_QUOTE_NORMALIZE = str.maketrans(
+    {
+        '"': "",
+        "“": "",
+        "”": "",
+        "„": "",
+        "‟": "",
+        "「": "",
+        "」": "",
+        "『": "",
+        "』": "",
+        "‘": "'",
+        "’": "'",
+        "‚": "'",
+        "‛": "'",
+        "（": "(",
+        "）": ")",
+        "【": "[",
+        "】": "]",
+        "《": "<",
+        "》": ">",
+        "，": ",",
+        "。": ".",
+        "、": ",",
+        "：": ":",
+        "；": ";",
+        "！": "!",
+        "？": "?",
+        "－": "-",
+        "–": "-",
+        "—": "-",
+        "～": "~",
+        "　": " ",
+        "…": "",
+        "⋯": "",
+        "·": "",
+    }
+)
+
+
+def _cjk(char: str) -> bool:
+    return "\u4e00" <= char <= "\u9fff"
+
+
+def _glued(left: str, right: str) -> bool:
+    """Two characters a space may sit between without changing the value: ``500 ms``, 中文."""
+    if left.isdigit() and right.isalpha():
+        return True  # a number and its unit
+    return _cjk(left) or _cjk(right)  # Chinese text spaces its terms freely
+
+
+def _string_leaves(value: object, pointer: str) -> list[tuple[str, str]]:
+    if isinstance(value, str):
+        return [(pointer, value)]
+    if isinstance(value, dict):
+        return [
+            leaf
+            for key, item in value.items()
+            for leaf in _string_leaves(
+                item, f"{pointer}/{str(key).replace('~', '~0').replace('/', '~1')}"
+            )
+        ]
+    if isinstance(value, list):
+        return [
+            leaf
+            for index, item in enumerate(value)
+            for leaf in _string_leaves(item, f"{pointer}/{index}")
+        ]
+    return []
+
+
+def field_texts(message: dict[str, Any], hint: str | None = None) -> list[tuple[str, str]]:
+    """Where a draft's quote may really live: the body, the parsed attachments, tool arguments.
+
+    A model often puts a file name into `source_path` ("/content/report.ts", an absolute path);
+    that is a location hint, not a field, so the caller tries it and then every real field.
+    """
+    fields: list[tuple[str, str]] = []
+    for pointer in (hint, "/content"):
+        if pointer and (text := text_at(message, pointer)) is not None:
+            fields.append((pointer, text))
+    for index, item in enumerate(message.get("attachments") or []):
+        if isinstance(item, dict) and item.get("status") == "done":
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                fields.append((f"/attachments/{index}/text", text))
+    fields.extend(_string_leaves(message.get("tool_calls") or [], "/tool_calls"))
+    seen: set[str] = set()
+    return [
+        (pointer, text) for pointer, text in fields if not (pointer in seen or seen.add(pointer))
+    ]
+
+
+def resolve_quote(
+    message: dict[str, Any], quote: Any, hint: Any | None = None
+) -> tuple[str, dict] | None:
+    """The field a quote really lives in, with its ref, or None when no field contains it."""
+    for pointer, _text in field_texts(message, hint if isinstance(hint, str) else None):
+        if (ref := quote_ref(message, quote, pointer)) is not None:
+            return pointer, ref
+    return None
+
+
 def _squash(text: str) -> tuple[str, list[int]]:
-    """Collapse whitespace runs, keeping each kept character's offset in the original."""
+    """Collapse whitespace runs and unify quotes and punctuation, keeping each offset."""
     chars: list[str] = []
     offsets: list[int] = []
     pending = False
     for index, char in enumerate(text):
+        char = char.translate(_QUOTE_NORMALIZE)
+        if not char:
+            continue
         if char.isspace():
             pending = bool(chars)
             continue
-        if pending:
+        if pending and not _glued(chars[-1] if chars else "", char):
             chars.append(" ")
             offsets.append(index - 1)
-            pending = False
-        chars.append(char)
+        pending = False
+        lowered = char.lower()
+        chars.append(lowered if len(lowered) == 1 else char)
         offsets.append(index)
     return "".join(chars), offsets
 
 
 def _loose_span(text: str, quote: str) -> tuple[int, int] | None:
-    """Find a quote that differs from the original only in whitespace layout."""
+    """Find a quote that differs from the original only in layout and punctuation."""
     flat, offsets = _squash(text)
     needle, _ = _squash(quote)
     if not needle:

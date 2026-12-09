@@ -18,6 +18,7 @@ from memos.api.product_models import GetMemoryResponse, ProjectSearchResponse, S
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.views import budget
 from tests.project_memory.helpers import add_store_on, project_db_on
 
 
@@ -58,15 +59,15 @@ def service():
             '[{"user_ids":["author"],"conversation_id":"builder","internal":true}]','{builder}',now(),now(),
             now(),now());
           UPDATE topics SET first_chat_time='2020-01-01T01:00:00Z', last_chat_time='2020-01-02T01:00:00Z',
-                            extra='{"rank_time":"2030-01-01T00:00:00Z"}';
+                            extra='{"rank_time":"2030-01-01T00:00:00Z","committed_at":"2020-01-01T00:00:00Z"}';
           UPDATE topics SET embedding='[0,1,0]';
-          INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
-          VALUES ('decision-1','topic_db','A','decision','release now',now(),'{}'),
-                 ('exp-1','topic_db','A','experience','test｜build｜cache',now(),
+          INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
+          VALUES ('decision-1',ARRAY['topic_db'],'A','decision','release now',now(),'{}'),
+                 ('exp-1',ARRAY['topic_db'],'A','experience','test｜build｜cache',now(),
                    '{"card":{"task_intent":"test","problem":"build","principle":"cache"},"exp_status":"verified","confidence":0.8}'),
-                 ('event-1','topic_db','A','timeline','release complete',now(),'{}');
-          INSERT INTO project_entries(id,topic_id,space_id,entry_type,status,parent_decision_id,content,chat_time)
-          VALUES ('old','topic_db','A','decision',1,'decision-1','release later',now());
+                 ('event-1',ARRAY['topic_db'],'A','timeline','release complete',now(),'{}');
+          INSERT INTO project_entries(id,topic_ids,space_id,entry_type,status,parent_decision_id,content,chat_time)
+          VALUES ('old',ARRAY['topic_db'],'A','decision',1,'decision-1','release later',now());
           UPDATE project_entries SET version=4 WHERE id='exp-1';
           INSERT INTO messages(id,project_id,conversation_key,message_id,message_seq,turn_seq,
                                chunk_seq,role,tool_name,tool_call_id,chunk_kind,prefix,source_path,
@@ -85,11 +86,11 @@ def service():
                  ('row-u3','other','builder','u',1,1,1,'user',NULL,NULL,'dialog','','/content',
                    0,15,'foreign release',2,now(),now(),'job');
           INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,message_seq_end,
-                               topic_id,episode_summary,embedding,first_chat_time,last_chat_time)
-          VALUES ('ep','A','builder',1,3,'topic_db','release summary','[1,0,0]',now(),now()),
-                 ('ep2','A','second',1,1,'topic_db','lexical only',NULL,now(),now()),
-                 ('other-ep','C','builder',1,1,NULL,'foreign summary','[1,0,0]',now(),now()),
-                 ('partial','B','builder',2,4,NULL,NULL,NULL,now(),now());
+                               topic_ids,episode_summary,embedding,first_chat_time,last_chat_time)
+          VALUES ('ep','A','builder',1,3,ARRAY['topic_db'],'release summary','[1,0,0]',now(),now()),
+                 ('ep2','A','second',1,1,ARRAY['topic_db'],'lexical only',NULL,now(),now()),
+                 ('other-ep','C','builder',1,1,'{}','foreign summary','[1,0,0]',now(),now()),
+                 ('partial','B','builder',2,4,'{}',NULL,NULL,now(),now());
         """)
     retrieval = ProjectRetrieval(store, lambda _: VECTOR)
     try:
@@ -255,9 +256,9 @@ def test_project_search_contract(client, service):
     )
     assert topic["sources"] == [{"conversation_id": "builder", "user_ids": ["author"]}]
     (decision,) = project["decisions"]
-    assert (decision["id"], decision["topic_id"], decision["content"]) == (
+    assert (decision["id"], decision["topic_ids"], decision["content"]) == (
         "decision-1",
-        "topic_db",
+        ["topic_db"],
         "release now",
     )
     assert decision["sources"] == [
@@ -265,7 +266,7 @@ def test_project_search_contract(client, service):
     ]
     assert set(decision) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
         "content",
         "create_time",
@@ -287,7 +288,7 @@ def test_project_search_contract(client, service):
     ]
     assert set(experience) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
         "content",
         "create_time",
@@ -480,8 +481,13 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     ).json()["data"]
     assert filtered["total"] == 1
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,create_time,update_time)
-          SELECT 'page-'||n,'A','topic','','',now(),now() FROM generate_series(1,51) n""")
+        # Published memory is listed: Add marks a Topic with committed_at once its first
+        # Episode is committed, so fixture Topics carry it too.
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                          create_time,update_time,extra)
+          SELECT 'page-'||n,'A','topic','','',now(),now(),
+                 '{"committed_at":"2020-01-01T00:00:00Z"}'::jsonb
+          FROM generate_series(1,51) n""")
     all_topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
     assert set(all_topics) == {"topic_detail_list", "total"}
     assert len(all_topics["topic_detail_list"]) == 10 and all_topics["total"] == 52
@@ -614,11 +620,11 @@ def test_read_and_list_contract(client, service):
     (topic,) = project["topics"]
     (decision,) = project["decisions"]
     assert (decision["id"], topic["id"]) == ("decision-1", "topic_db")
-    assert decision["topic_id"] == topic["id"]
+    assert decision["topic_ids"] == [topic["id"]]
     (timeline,) = project["timelines"]
     assert set(timeline) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
         "content",
         "create_time",
@@ -712,7 +718,9 @@ def test_project_search_latency(client, service):
         assert data["project_mem"]["topics"][0]["id"] == "topic_db"
     p95 = sorted(samples[1:])[47]
     print(f"Project HTTP search (10,000 topics): p95 {p95:.1f} ms")
-    assert p95 <= 500
+    # A shared remote database pays a network round trip per query: the same scale that
+    # widens the retrieval budget widens this bound, so it still catches real regressions.
+    assert p95 <= budget(500)
 
 
 def test_mixed_request_preserves_core_result_buckets_and_personal_id_fallback(client):
@@ -774,10 +782,11 @@ def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
     service.embed = None
     with sql(service.store) as cur:
         cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
-                          conversation_ids,create_time,update_time)
+                          conversation_ids,create_time,update_time,extra)
                        SELECT 't-'||n,'A','repair','', '',
                               CASE WHEN n=29 THEN '{builder}'::text[] ELSE '{}'::text[] END,
-                              now(), now() FROM generate_series(1,29) n""")
+                              now(), now(), '{"committed_at":"2020-01-01T00:00:00Z"}'::jsonb
+                       FROM generate_series(1,29) n""")
 
     def items(**kwargs):
         return search(client, "repair", **kwargs).json()["data"]["project_mem"]["topics"]
@@ -815,8 +824,8 @@ def test_project_tool_input_survives_api_validation():
 
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,update_time,extra)
-                       SELECT kind||n, 'topic_db', 'A', kind, 'entry '||n, now()+n*interval '1 day',
+        cur.execute("""INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,update_time,extra)
+                       SELECT kind||n, ARRAY['topic_db'], 'A', kind, 'entry '||n, now()+n*interval '1 day',
                               now()+(8-n)*interval '1 day',
                               CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END
                        FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n;
@@ -876,7 +885,7 @@ def test_entry_list_time_filter_and_direct_detail(client, kind):
     assert "user_labels" not in entry
     assert get(client, entry["id"]).json()["data"] == {
         **entry,
-        "topic_id": "topic_db",
+        "topic_ids": ["topic_db"],
         "space_id": "A",
         "topic_name": "release",
     }

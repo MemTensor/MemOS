@@ -28,7 +28,7 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
 - lanes         {"decision" | "experience" | "timeline": "committed" | "skipped"}: S4's entry
                 lanes; a type switched off by PROJECT_MEMORY_ENTRY_TYPES is skipped;
 - staged        {"status", "reason", "at", "attempts", "moved_to"}: Default Topic
-                state; status active (staged), moved (committed: episodes.topic_id set and
+                state; status active (staged), moved (committed: episodes.topic_ids set and
                 add_jobs.topic_ids once its entries are committed), archived /
                 long_unassigned (skipped: its drafts are dropped);
 - topic_plan S3's Topic assignments (with the attachment key) that S4 merges into;
@@ -75,10 +75,10 @@ KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::
     FROM jsonb_each(COALESCE(organize_result, '{}'::jsonb)) kv WHERE kv.key = ANY(%s::text[]))"""
 
 EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end, e.content,
-       e.previous_episode_id, e.topic_id, e.episode_summary, e.first_chat_time, e.last_chat_time,
+       e.previous_episode_id, e.topic_ids, e.episode_summary, e.first_chat_time, e.last_chat_time,
        e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage,
        j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
-       j.organize_result, j.topic_ids, j.error, j.update_time"""
+       j.organize_result, j.topic_ids AS receipt_topic_ids, j.error, j.update_time"""
 # The tenant of an Episode is the project of its Space.
 EPISODE_FROM = (
     "episodes e JOIN add_jobs j ON j.episode_id = e.id JOIN spaces sp ON sp.id = e.space_id"
@@ -147,7 +147,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **row,
         # Not a column any more: the result of the stage, topic_ids and drafts.
-        "outcome": add_outcome(row["stage"], row["topic_ids"], row["drafts"]).value,
+        "outcome": add_outcome(row["stage"], row.get("receipt_topic_ids"), row["drafts"]).value,
         "organize_result": data,
         "conversation_id": conversation_id_of(row["conversation_key"]),
         "state": state,
@@ -167,7 +167,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "boundary": kept.get("boundary"),
         "topic_plan": kept.get("topic_plan"),
         "commit_key": receipt.get("commit_key"),
-        "result": {**receipt, "topic_ids": list(row["topic_ids"] or [])},
+        "result": {**receipt, "topic_ids": list(row.get("receipt_topic_ids") or [])},
         "created_topic_ids": receipt.get("created_topic_ids") or [],
         "warnings": kept.get("warnings") or [],
         "last_error": kept.get("last_error"),
@@ -468,7 +468,7 @@ class PostgresAddStore:
                                AND m.conversation_key = e.conversation_key
                                AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
                                AND m.agent_id IS NOT NULL ORDER BY m.message_seq LIMIT 1) AS agent_id,
-                           p.topic_id AS previous_topic_id, pj.topic_ids AS previous_topic_ids,
+                           p.topic_ids AS previous_topic_ids, pj.topic_ids AS previous_receipt,
                            pj.organize_result->'staged' AS previous_staged
                     FROM {EPISODE_FROM}
                       LEFT JOIN episodes p ON p.id = e.previous_episode_id
@@ -480,13 +480,14 @@ class PostgresAddStore:
             rows = cursor.fetchall()
         staged = []
         for row in rows:
-            previous_topic = row.pop("previous_topic_id")
-            previous_receipt = row.pop("previous_topic_ids")
+            previous_topics = list(row.pop("previous_topic_ids") or [])
+            previous_receipt = row.pop("previous_receipt")
             previous_staged = row.pop("previous_staged") or {}
             episode = episode_view(row)
             episode["previous"] = (
                 {
-                    "topic_id": previous_topic,
+                    "topic_ids": previous_topics,
+                    "topic_id": previous_topics[0] if previous_topics else None,
                     "result": {"topic_ids": list(previous_receipt or [])},
                     "staged_status": previous_staged.get("status"),
                     "moved_to_topic_id": previous_staged.get("moved_to"),
@@ -505,7 +506,9 @@ def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[st
         f"""SELECT {EPISODE_COLUMNS}, sp.instructions, sp.resource_bindings,
                    sp.clear_time AS cleared_at, tp.topic_name
             FROM {EPISODE_FROM}
-              LEFT JOIN topics tp ON tp.id = e.topic_id
+              LEFT JOIN LATERAL (
+                  SELECT topic_name FROM topics WHERE id = ANY(e.topic_ids)
+                  ORDER BY id LIMIT 1) tp ON true
             WHERE e.id = %s {"FOR UPDATE OF j" if lock else ""}""",
         (episode_id,),
     )

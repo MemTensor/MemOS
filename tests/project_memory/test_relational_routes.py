@@ -100,9 +100,9 @@ def add_topic(http, topic_id, space_id):
             (topic_id, space_id),
         )
         cursor.execute(
-            """INSERT INTO project_entries (id, topic_id, space_id, entry_type, content,
+            """INSERT INTO project_entries (id, topic_ids, space_id, entry_type, content,
                                            chat_time, user_ids)
-               VALUES (%s, %s, %s, 'decision', 'D', now(), '{member}')""",
+               VALUES (%s, ARRAY[%s], %s, 'decision', 'D', now(), '{member}')""",
             ("decision_of_" + topic_id, topic_id, space_id),
         )
 

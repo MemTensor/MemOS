@@ -4697,9 +4697,12 @@
             "type": "array",
             "title": "Sources"
           },
-          "topic_id": {
-            "type": "string",
-            "title": "Topic Id"
+          "topic_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Topic Ids"
           },
           "history": {
             "items": {
@@ -4725,7 +4728,7 @@
           "create_time",
           "user_ids",
           "sources",
-          "topic_id"
+          "topic_ids"
         ],
         "title": "ProjectDecisionHit"
       },
@@ -4767,9 +4770,12 @@
             "type": "array",
             "title": "Sources"
           },
-          "topic_id": {
-            "type": "string",
-            "title": "Topic Id"
+          "topic_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Topic Ids"
           }
         },
         "type": "object",
@@ -4781,7 +4787,7 @@
           "create_time",
           "user_ids",
           "sources",
-          "topic_id"
+          "topic_ids"
         ],
         "title": "ProjectEntryHit"
       },
@@ -4853,16 +4859,12 @@
             "type": "string",
             "title": "Id"
           },
-          "topic_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Topic Id"
+          "topic_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Topic Ids"
           },
           "space_id": {
             "type": "string",
@@ -4878,7 +4880,7 @@
           "content",
           "relativity",
           "id",
-          "topic_id",
+          "topic_ids",
           "space_id",
           "create_time"
         ],
@@ -4922,9 +4924,12 @@
             "type": "array",
             "title": "Sources"
           },
-          "topic_id": {
-            "type": "string",
-            "title": "Topic Id"
+          "topic_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Topic Ids"
           },
           "task_intent": {
             "type": "string",
@@ -4961,7 +4966,7 @@
           "create_time",
           "user_ids",
           "sources",
-          "topic_id",
+          "topic_ids",
           "task_intent",
           "exp_status",
           "confidence",
@@ -5344,6 +5349,35 @@
             },
             "type": "array",
             "title": "Memory Ids"
+          },
+          "open_episode_messages": {
+            "type": "integer",
+            "title": "Open Episode Messages",
+            "default": 0
+          },
+          "metrics": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metrics"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
           }
         },
         "type": "object",

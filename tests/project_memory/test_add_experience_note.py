@@ -37,13 +37,21 @@ MESSAGES = [
 class Writer:
     def __init__(self, drafts):
         self.output = {"episode_summary": "连接池改成 8。", "drafts": drafts}
-        self.inputs = []
+        self.calls = []
         self.prompts = []
 
     def write(self, scope, prompt, inputs):
-        self.inputs.append(inputs)
+        self.calls.append((scope, inputs))
         self.prompts.append(prompt)
-        return self.output
+        if scope == "episode.summary":
+            return {"episode_summary": self.output["episode_summary"]}
+        kind = scope.rsplit(".", 1)[-1]
+        return {"drafts": [d for d in self.output["drafts"] if d.get("kind") == kind]}
+
+    @property
+    def inputs(self):
+        """The extraction inputs; every kind and the summary see the same ones."""
+        return [inputs for scope, inputs in self.calls if scope.startswith("episode.extract.")]
 
 
 def test_notes_are_found_case_insensitively_with_their_source_ref():
@@ -64,7 +72,7 @@ def test_only_assistant_notes_count():
 def test_notes_are_a_separate_input_and_not_fed_twice():
     writer = Writer([])
     extract_episode(writer, {"id": "ep"}, MESSAGES)
-    (inputs,) = writer.inputs
+    inputs = writer.inputs[0]
     assert [(n["id"], n["message_id"], n["text"]) for n in inputs["experience_notes"]] == [
         ("n1", "reply", NOTE),
         ("n2", "reply", "重启前先 drain 队列"),
@@ -74,13 +82,13 @@ def test_notes_are_a_separate_input_and_not_fed_twice():
     assert "[experience_note n1]" in reply["content"]
     assert "[experience_note n2]" in reply["content"]
     assert "已把连接池改成 8。" in reply["content"]
-    assert "experience_notes" in writer.prompts[0] and "<experience_note>" in writer.prompts[0]
+    assert any("experience_notes" in p and "<experience_note>" in p for p in writer.prompts)
 
 
 def test_without_experience_the_notes_stay_in_the_text():
     writer = Writer([])
     extract_episode(writer, {"id": "ep"}, MESSAGES, entry_types={"timeline"})
-    (inputs,) = writer.inputs
+    inputs = writer.inputs[0]
     assert "experience_notes" not in inputs
     reply = next(row for row in inputs["episode"] if row["id"] == "reply")
     assert NOTE in reply["content"]
