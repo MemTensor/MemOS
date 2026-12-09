@@ -40,9 +40,9 @@ test('QwenWork first installation creates an absent personal root through the Vi
   await writeFile(config, JSON.stringify({ theme: 'dark', hooks: { Stop: [other] } }));
   const installed = await post('install', { skillDirectory: skills });
   assert.equal(installed.status, 200); assert.equal(installed.body.installed, true);
-  assert.equal(installed.body.files.filter((path: string) => path.endsWith('/SKILL.md')).length, 5);
+  assert.equal(installed.body.files.filter((path: string) => path.endsWith('/SKILL.md')).length, 4);
   assert.ok(installed.body.files.filter((path: string) => path.endsWith('.md')).every((path: string) => path.startsWith(skills + '/')));
-  assert.match(await readFile(join(skills, 'memos-project-memory/SKILL.md'), 'utf8'), /project/i);
+  assert.match(await readFile(join(skills, 'memos-memory/SKILL.md'), 'utf8'), /^name: memos-memory$/m);
   assert.equal((await post('repair')).status, 200);
   assert.equal((await updateInstalledAdapters({ home }))[0]?.status, 'unchanged');
   const settings = JSON.parse(await readFile(config, 'utf8'));
@@ -84,12 +84,12 @@ test('QwenWork requires an explicit personal target, accepts host layouts withou
   const config = join(sdk, 'settings.json');
   await writeFile(config, '{"disableAllHooks":true}');
   await assert.rejects(installAdapter('qwenwork-cn', { home, skillDirectory: personal }), /disabled/);
-  await assert.rejects(readFile(join(personal, 'memos-project-memory/SKILL.md')), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(personal, 'memos-memory/SKILL.md')), { code: 'ENOENT' });
   assert.equal(await readFile(config, 'utf8'), '{"disableAllHooks":true}');
   await writeFile(config, '{}');
   for (const skillDirectory of [join(sdk, 'skills'), personal, join(sdk, 'identity-data/v1', 'b'.repeat(64), 'skills')]) {
     const result = await installAdapter('qwenwork-cn', { home, skillDirectory });
-    assert.ok(result.files.includes(join(skillDirectory, 'memos-project-memory/SKILL.md')));
+    assert.ok(result.files.includes(join(skillDirectory, 'memos-memory/SKILL.md')));
     await uninstallAdapter('qwenwork-cn', { home });
   }
   for (const skillDirectory of ['', 'relative/skills', join(sdk, 'skills/builtin'), join(home, 'other/skills'), 42, null]) {
@@ -104,7 +104,7 @@ test('shared identity reader preserves Antigravity identities and ignores tool-r
     { uuid: 'user', timestamp: '2026-11-30T00:00:00Z', message: { role: 'user', content: 'task' } },
     { uuid: 'tool', message: { role: 'user', content: [{ type: 'tool_result', content: 'result' }] } },
   ].map(row => JSON.stringify(row)).join('\n'));
-  assert.deepEqual(await readUserIdentity(path, 'session'), { nativeTurnId: 'antigravity:user:user', occurredAt: '2026-11-30T00:00:00.000Z' });
+  assert.deepEqual(await readUserIdentity(path, 'session'), { nativeTurnId: 'antigravity:user:user' });
   assert.equal(await readUserIdentity(path, 'wrong-session'), undefined);
 });
 

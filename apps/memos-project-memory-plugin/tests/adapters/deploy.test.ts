@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { lstat, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { installAdapter, updateInstalledAdapters } from '../../src/adapters/installer.ts';
@@ -32,7 +32,7 @@ async function readManifest(home: string, id: string): Promise<Manifest> {
 async function saveManifest(home: string, id: string, manifest: Manifest) {
   await writeFile(manifestPath(home, id), JSON.stringify(manifest, null, 2) + '\n');
 }
-async function makeOld(home: string, id: string, suffix = '/memos-unbind-project-space/SKILL.md') {
+async function makeOld(home: string, id: string, suffix = '/memos-kb/SKILL.md') {
   const manifest = await readManifest(home, id);
   const file = [...(manifest.skillFiles ?? []), ...(manifest.files ?? [])].find(file => file.path.endsWith(suffix))!;
   assert.ok(file, `${id} has ${suffix}`);
@@ -55,11 +55,41 @@ test('deployment updates only recorded active adapters and never installs detect
   assert.deepEqual(await readManifest(options.home, 'codex-cli'), { installed: false });
 });
 
+test('deployment replaces the legacy Skill set in its recorded directory and preserves customized old references', async t => {
+  const options = await fixture(t);
+  const root = join(options.home, 'custom-skills');
+  const files: InstalledFile[] = [];
+  for (const skill of ['project-memory', 'create-project-space', 'bind-project-space', 'list-project-spaces', 'unbind-project-space']) {
+    const directory = join(root, `memos-${skill}`);
+    await mkdir(join(directory, 'references'), { recursive: true });
+    for (const name of ['SKILL.md', 'references/cli-contract.md']) {
+      const path = join(directory, name);
+      const content = `Legacy ${skill} ${name}`;
+      await writeFile(path, content);
+      files.push({ path, hash: hash(content) });
+    }
+  }
+  const customized = files.at(-1)!.path;
+  await writeFile(customized, 'local changes');
+  await mkdir(dirname(manifestPath(options.home, 'claude-code')), { recursive: true });
+  await saveManifest(options.home, 'claude-code', { skillFile: files[0]!.path, skillHash: files[0]!.hash, skillFiles: files });
+  const [result] = await updateInstalledAdapters(options);
+  assert.equal(result?.status, 'updated');
+  const current = await readManifest(options.home, 'claude-code');
+  assert.deepEqual(current.skillFiles!.filter(file => file.path.endsWith('/SKILL.md')).map(file => file.path).sort(),
+    ['memos-admin', 'memos-kb', 'memos-memory', 'memos-space'].map(name => join(root, name, 'SKILL.md')));
+  for (const file of files.slice(0, -1)) await assert.rejects(readFile(file.path), { code: 'ENOENT' });
+  assert.equal(await readFile(customized, 'utf8'), 'local changes');
+  assert.ok(!current.skillFiles!.some(file => file.path === customized));
+  assert.equal((await updateInstalledAdapters(options))[0]?.status, 'unchanged');
+});
+
 test('deployment upgrades owned skills, repairs missing files and removes only unchanged obsolete files', async t => {
   const options = await fixture(t);
   await installAdapter('claude-code', options);
   const old = await makeOld(options.home, 'claude-code');
-  const missing = old.manifest.skillFiles!.find(file => file.path.endsWith('/memos-bind-project-space/SKILL.md'))!.path;
+  const missing = old.manifest.skillFiles!.find(file => file.path.endsWith('/memos-admin/references/installation.md'))!.path;
+  const expectedReference = await readFile(missing, 'utf8');
   await rm(missing);
   const obsolete = join(dirname(old.path), 'old-helper.md');
   const customized = join(dirname(old.path), 'old-customized.md');
@@ -71,7 +101,7 @@ test('deployment upgrades owned skills, repairs missing files and removes only u
   const result = await updateInstalledAdapters(options);
   assert.equal(result[0]?.status, 'updated');
   assert.equal(await readFile(old.path, 'utf8'), old.expected);
-  assert.match(await readFile(missing, 'utf8'), /memos-pm bind/);
+  assert.equal(await readFile(missing, 'utf8'), expectedReference);
   await assert.rejects(readFile(obsolete), { code: 'ENOENT' });
   assert.equal(await readFile(customized, 'utf8'), 'user changed the retired file');
   const current = await readManifest(options.home, 'claude-code');
@@ -83,7 +113,7 @@ test('deployment retains user-edited current skills and leaves the entire adapte
   const options = await fixture(t);
   await installAdapter('claude-code', options);
   const old = await makeOld(options.home, 'claude-code');
-  const edited = old.manifest.skillFiles!.find(file => file.path.endsWith('/memos-create-project-space/SKILL.md'))!.path;
+  const edited = old.manifest.skillFiles!.find(file => file.path.endsWith('/memos-space/SKILL.md'))!.path;
   await writeFile(edited, 'My custom skill text');
   const previousManifest = await readFile(manifestPath(options.home, 'claude-code'), 'utf8');
   const previousConfig = await readFile(old.manifest.configPath!, 'utf8');

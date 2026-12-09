@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { defaultDataDir } from '../../config/config.ts';
 import { LOCAL_API_VERSION, currentRuntimeRevision } from '../../runtime/revision.ts';
+export const maxBodyBytes = 2 * 1024 * 1024;
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 interface Endpoint { url: string; pid: number }
 interface Health { service?: string; apiVersion?: number; runtimeRevision?: string; pid?: number }
@@ -139,7 +140,8 @@ export async function ensureService(): Promise<string> {
 }
 export async function serviceRequest<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
     const url = await ensureService();
-    const response = await fetch(url + path, { method: method ?? (body === undefined ? 'GET' : 'POST'), headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) });
+    // An explicit add waits for a separately time-limited cloud receipt from each bound Space.
+    const response = await fetch(url + path, { method: method ?? (body === undefined ? 'GET' : 'POST'), headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: path === '/api/add' ? undefined : AbortSignal.timeout(path === '/api/admin' ? 60000 : 20000) });
     const result = await response.json() as T & {
         error?: unknown;
     };

@@ -5,7 +5,7 @@
   "private": true,
   "description": "Local project memory capture and search for coding agents",
   "bin": {
-    "memos-pm": "dist/cli/index.js"
+    "memos": "dist/cli/index.js"
   },
   "engines": {
     "node": ">=24.12.0"
@@ -15,7 +15,6 @@
     "viewer",
     "skills",
     "README.md",
-    "docs",
     "LICENSE"
   ],
   "scripts": {

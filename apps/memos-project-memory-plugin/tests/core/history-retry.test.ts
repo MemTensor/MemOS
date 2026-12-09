@@ -62,13 +62,17 @@ test('legacy unsent capacity failure can be explicitly retried and oversized mes
 });
 
 test('manual retry spans multiple batches despite old failures and preserves successful destinations and receipts', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const fixture = await setup(t), { service, project, catalog, uploads, send } = fixture;
     service.deliveries.queueHistory(project.scopeId, ['A'], catalog); await service.sync();
     service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
     let failures = 0;
     service.cloud.call = async () => { failures++; throw new Error('offline'); };
     service.deliveries.queueHistory(project.scopeId, ['B'], catalog); await service.sync();
-    assert.equal(failures, 2);
+    assert.equal(failures, 1);
+    // Simulate a terminal row left by the old two-attempt policy.
+    const pending = service.store.row("SELECT * FROM batch_deliveries WHERE spaceId='B'")!;
+    service.deliveries.update(pending, { status: 'failed', attempts: 2 });
     const old = service.store.row("SELECT * FROM batch_deliveries WHERE status='failed'")!;
     service.configure({ uploadMaxBytes: 800 });
     let running = true;
@@ -79,7 +83,10 @@ test('manual retry spans multiple batches despite old failures and preserves suc
     assert.equal(progress.uploadError, undefined);
     assert.equal(uploads.length, 2);
     await service.uploadHistory(project.scopeId); assert.equal(uploads.length, 2);
-    running = false; await service.sync();
+    running = false;
+    const accepted = service.store.row("SELECT nextRunAt FROM batch_deliveries WHERE status='accepted'")!;
+    t.mock.timers.tick(Number(accepted.nextRunAt) - Date.now());
+    await service.sync();
     assert.equal(uploads.length, 4);
     assert.deepEqual(uploads.map(body => body.space_ids), [['A'], ['B'], ['B'], ['B']]);
     assert.equal(service.deliveries.historyError(project.scopeId), undefined);

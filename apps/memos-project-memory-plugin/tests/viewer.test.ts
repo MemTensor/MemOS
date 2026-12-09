@@ -41,3 +41,16 @@ test('the Agent project picker shows the scoped name while the shared group keep
   assert.equal(view.traceScopeGroups(state, 'codex-cli')[0].name, 'Shared');
   assert.equal(view.traceScopeGroups(state)[0].name, 'Shared');
 });
+
+test('trace cards show the source message time and leave missing times explicit', () => {
+  const capture = '2026-12-08T12:00:00Z', chat = '2026-10-01T12:00:00Z';
+  const base = { createdAt: capture, message: { role: 'user', content: 'hello' } };
+  const card = view.taskTurnInline({ traces: [
+    { ...base, message: { ...base.message, chat_time: chat } },
+    { ...base, message: { ...base.message, chat_time: 'invalid' } },
+    base,
+  ] }, 1, '');
+  assert.deepEqual(all(card).filter(node => node.tagName === 'time').slice(1).map(node => node.text), [
+    view.dateText(new Date(chat)).toString(), view.t('原始时间缺失').toString(), view.t('原始时间缺失').toString(),
+  ]);
+});

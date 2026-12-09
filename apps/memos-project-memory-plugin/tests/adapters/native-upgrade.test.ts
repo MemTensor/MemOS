@@ -24,14 +24,27 @@ function file(path: string, text = 'old') {
   return { path, hash: createHash('sha256').update(text).digest('hex') };
 }
 
-test('native preparation leaves the filesystem untouched and retains the Doubao-only skill', async t => {
+test('native preparation leaves the filesystem untouched and uses the same Skill suite for Doubao', async t => {
   const options = await fixture(t);
   const native = await prepareNative(getProfile('cline-cli'), options);
-  assert.equal(native.writes.filter(item => item.path.endsWith('/SKILL.md')).length, 5);
+  assert.equal(native.writes.filter(item => item.path.endsWith('/SKILL.md')).length, 4);
   const doubao = await prepareNative(getProfile('doubao-work'), options);
-  assert.deepEqual(doubao.writes.map(item => item.path), [join(options.home, 'DoubaoWork/skills/memos-doubao-project-memory/SKILL.md')]);
+  assert.deepEqual(doubao.writes.map(item => item.text), native.writes.slice(1).map(item => item.text));
   assert.doesNotMatch(doubao.writes[0]!.text, /\{\{command\}\}/);
   assert.deepEqual(await readdir(options.home), []);
+});
+
+test('Doubao upgrades an owned single-Skill manifest in its recorded directory', async t => {
+  const options = await fixture(t);
+  const root = join(options.home, 'custom-doubao/skills');
+  const entry = join(root, 'memos-memory/SKILL.md');
+  await mkdir(dirname(entry), { recursive: true });
+  await writeFile(entry, 'old');
+  await manifest(options.home, 'doubao-work', { installed: true, files: [file(entry)] });
+  assert.equal((await updateInstalledAdapters(options))[0]?.status, 'updated');
+  assert.deepEqual((await readdir(root)).sort(), ['memos-admin', 'memos-kb', 'memos-memory', 'memos-space']);
+  assert.match(await readFile(entry, 'utf8'), /memos add/);
+  assert.equal((await updateInstalledAdapters(options))[0]?.status, 'unchanged');
 });
 
 test('native upgrade preserves recorded skill and wrapper directories', async t => {
@@ -44,13 +57,14 @@ test('native upgrade preserves recorded skill and wrapper directories', async t 
   assert.match(plan.writes[0]!.text, /cline-cli\/extension\/index\.ts/);
 });
 
-test('Prime upgrade generates helper commands using the recorded skill directory', async t => {
+test('Prime upgrade retires its helpers and installs unified commands in the recorded skill directory', async t => {
   const options = await fixture(t), root = join(options.home, 'custom-prime/skills');
   await manifest(options.home, 'prime-agent', { installed: true, files: [file(join(root, 'memos-project-memory/SKILL.md'))] });
   const plan = await preparePrime(options);
   assert.ok(plan.writes.every(item => item.path.startsWith(root + '/')));
-  assert.ok(plan.writes.find(item => item.path.endsWith('/memos-create-project-space/SKILL.md'))!.text.includes(join(root, 'memos-create-project-space/create.mjs')));
-  assert.ok(plan.writes.find(item => item.path.endsWith('/memos-project-memory/SKILL.md'))!.text.includes(join(root, 'memos-project-memory/search.mjs')));
+  assert.ok(plan.writes.every(item => !item.path.endsWith('.mjs')));
+  assert.match(plan.writes.find(item => item.path.endsWith('/memos-space/SKILL.md'))!.text, /memos space create/);
+  assert.match(plan.writes.find(item => item.path.endsWith('/memos-memory/SKILL.md'))!.text, /memos search/);
   await assert.rejects(readFile(plan.writes[0]!.path), { code: 'ENOENT' });
 });
 

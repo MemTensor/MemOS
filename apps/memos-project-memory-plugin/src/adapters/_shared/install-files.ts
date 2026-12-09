@@ -29,7 +29,7 @@ export function skillRoot(manifest: Record<string, unknown>, fallback: string): 
   const roots = new Set(ownedFiles(manifest).flatMap(file => {
     let directory = dirname(file.path);
     const name = basename(file.path);
-    if (name === 'cli-contract.md' && basename(directory) === 'references') directory = dirname(directory);
+    if (name.endsWith('.md') && basename(directory) === 'references') directory = dirname(directory);
     else if (!['SKILL.md', 'search.mjs', 'create.mjs'].includes(name)) return [];
     return basename(directory).startsWith('memos-') ? [dirname(directory)] : [];
   }));
@@ -51,6 +51,21 @@ export async function installPath(path: string): Promise<string> {
 }
 export function recordedPaths(manifest: Record<string, unknown>): string[] {
   return [...ownedFiles(manifest).map(file => file.path), ...[manifest.configPath, object(manifest.dshConfig).path].filter((path): path is string => typeof path === 'string')];
+}
+
+/** Resolve every owner before uninstall changes configuration or removes files. */
+export async function unsharedFiles(manifest: Record<string, unknown>, others: Record<string, unknown>[]): Promise<Array<{ path: string; hash: string }>> {
+  const shared = new Set<string>();
+  for (const other of others) {
+    if (other.installed === false) continue;
+    for (const path of recordedPaths(other)) shared.add(await installPath(path));
+  }
+  const files = new Map<string, { path: string; hash: string }>();
+  for (const file of ownedFiles(manifest)) {
+    const path = await installPath(file.path);
+    if (!shared.has(path)) files.set(path, file);
+  }
+  return [...files.values()];
 }
 
 /** Commit one connected group. All validation precedes writes; manifests are published last. */

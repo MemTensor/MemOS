@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { Message, TraceInput } from '../../src/adapters/types.ts';
 import { filterBindRecords, isBindControl, isTraceControl } from '../../src/adapters/_shared/bind-records.ts';
 
-const call = (id: string, cmd = 'memos-pm bind --space-id private') => ({ id, type: 'function', function: { name: 'exec_command', arguments: { cmd } } });
+const call = (id: string, cmd = 'memos space bind --space-id private') => ({ id, type: 'function', function: { name: 'exec_command', arguments: { cmd } } });
 const record = (sourceId: string, message: Message, session = 'session', turn = 'turn'): TraceInput & { originSessionId: string } => ({
   sourceId, nativeTurnId: turn, originSessionId: session, raw: { timestamp: '2026-01-01T00:00:00Z', privateBody: 'RAW_PRIVATE', message }, message,
 });
@@ -64,7 +64,7 @@ test('conflicting bind and unrelated invocations remain intact', () => {
 
 test('bind blocks are removed individually without deleting text or Skill results', () => {
   const rows = [
-    record('calls', { role: 'assistant', content: [{ type: 'text', text: 'KEEP' }, { type: 'tool_use', id: 'bind', name: 'Bash', input: { command: 'memos-pm bind --space-id private' } }, { type: 'tool_use', id: 'skill', name: 'Read', input: { path: '/fixture/skills/memos-project-memory/SKILL.md' } }] }),
+    record('calls', { role: 'assistant', content: [{ type: 'text', text: 'KEEP' }, { type: 'tool_use', id: 'bind', name: 'Bash', input: { command: 'memos space bind --space-id private' } }, { type: 'tool_use', id: 'skill', name: 'Read', input: { path: '/fixture/skills/memos-project-memory/SKILL.md' } }] }),
     record('results', { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'bind', content: 'BIND_BODY' }, { type: 'tool_result', tool_use_id: 'skill', content: 'SKILL_BODY' }] }),
   ];
   const filtered = filterBindRecords(rows);

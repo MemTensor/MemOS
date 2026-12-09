@@ -1,4 +1,4 @@
-import { el, statusLabel, sessionTitle, projectBindingTable, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceOccurredAt, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations } from './view.js';
+import { el, statusLabel, sessionTitle, projectBindingTable, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations } from './view.js';
 
 const $ = (selector) => document.querySelector(selector);
 initTranslations();
@@ -62,7 +62,7 @@ async function action(button, callback) {
 function clear(selector) { const target = $(selector); setText(target, ''); target.replaceChildren(); return target; }
 function empty(target, message) { target.append(el('div', message, 'empty')); }
 function badge(status, override) {
-  const tone = ['failed', 'blocked', 'processing-failed', 'UNAVAILABLE', 'unavailable'].includes(status) ? ' error' : ['pending', 'waiting_space', 'uncertain', 'unverified', 'paused'].includes(status) ? ' warning' : '';
+  const tone = ['failed', 'blocked', 'processing-failed', 'UNAVAILABLE', 'unavailable'].includes(status) ? ' error' : ['pending', 'deferred', 'expired', 'waiting_space', 'uncertain', 'unverified', 'paused'].includes(status) ? ' warning' : '';
   return el('span', override ?? statusLabel(status), `badge${tone}`);
 }
 function button(text, callback, className = 'secondary') {
@@ -114,7 +114,7 @@ async function reload() {
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
-    if (health.apiVersion !== 10) {
+    if (health.apiVersion !== 12) {
       serviceError = '后台服务版本已过期，请重新打开 Viewer 更新服务。';
       throw new Error(serviceError);
     }
@@ -207,12 +207,14 @@ function renderOverview() {
   const metrics = clear('#metrics');
   const sessions = projectSessionGroups(state).flatMap(group => group.sessions);
   const pending = state.batches.filter(batch => !batch.uploaded && batch.status === 'pending');
-  const failed = state.batches.filter(batch => ['failed', 'blocked', 'processing-failed'].includes(batch.status) || batch.processingStatus === 'failed');
+  const retrying = pending.filter(batch => batch.attempts > 0);
+  const expired = state.batches.filter(batch => batch.status === 'expired');
+  const failed = state.batches.filter(batch => ['failed', 'blocked', 'processing-failed', 'expired'].includes(batch.status) || batch.processingStatus === 'failed');
   for (const [title, value, helpId, helpText] of [
     [t("已启用绑定"), (state.bindings ?? []).filter(scope => scope.active === true).length],
     [t("采集会话"), sessions.length],
     [t("待上传批次"), pending.length, 'pending-batches-help', t("会话消息按批上传。这里是正在排队的批次数，通常无需操作。")],
-    [t("需关注批次"), failed.length, 'attention-batches-help', t("上传受阻、上传失败或云端处理失败的批次数。可在「需处理事项」或「诊断记录」查看详情。")],
+    [t("需关注批次"), failed.length, 'attention-batches-help', t("上传受阻、上传失败、云端处理失败或已过期的批次数。可在「需处理事项」或「诊断记录」查看详情。")],
   ]) {
     const card = el('section', '', 'metric'), label = el('p', '', 'metric-label');
     label.append(el('span', title));
@@ -234,10 +236,18 @@ function renderOverview() {
     }
     metrics.append(card);
   }
-  setText($('#local-status'), t("运行正常"));
+  const storage = state.captureCapacity;
+  let localStatus = t("运行正常");
+  if (storage?.status === 'warning') localStatus = t("本地数据库及 WAL 已达 2 GiB");
+  if (storage?.status === 'stopped') localStatus = t("存储容量不足，已暂停新增采集");
+  setText($('#local-status'), localStatus);
   const processingLabels = [];
   if (state.batches.some(batch => batch.processingStatus === 'accumulating')) processingLabels.push(t("消息积累中"));
   if (state.batches.some(batch => batch.processingStatus === 'unknown')) processingLabels.push(t("整理状态待确认"));
+  const deferred = state.batches.filter(batch => batch.status === 'deferred').length;
+  if (deferred) processingLabels.push(t("等待入队：{0} 批次", deferred));
+  if (retrying.length) processingLabels.push(t("等待重试：{0} 批次", retrying.length));
+  if (expired.length) processingLabels.push(t("已过期：{0} 批次", expired.length));
   setText($('#upload-status'), config.paused ? t("已暂停") : joinText([t("自动上传中"), ...processingLabels]));
   setText($('#pause-overview'), config.paused ? t("恢复上传") : t("暂停上传"));
   setText($('#diagnostic-count'), String(state.cloudDiagnosticCount ?? 0));
@@ -245,7 +255,8 @@ function renderOverview() {
   for (const batch of failed.slice().reverse().slice(0, 4)) {
     const session = sessions.find(item => item.id === batch.sessionId), row = el('div', '', 'attention-row'), content = el('div', '', 'row-main');
     content.append(badge(batch.status), el('strong', session ? sessionTitle(session) : t("上传批次")));
-    if (batch.status !== 'blocked') content.append(el('small', errorText(batch.error) || t("云端处理失败，详情见诊断记录。")));
+    if (batch.status === 'expired') content.append(el('small', t("入队已满 7 天，已停止上传；本地轨迹仍保留。")));
+    else if (batch.status !== 'blocked') content.append(el('small', errorText(batch.error) || t("云端处理失败，详情见诊断记录。")));
     row.append(content);
     if (session) row.append(button(t("查看会话 →"), () => openSession(session.id), 'text-button'));
     attention.append(row);
@@ -284,7 +295,9 @@ function renderBindings() {
 function pollProjects() {
   if (projectPoll) clearTimeout(projectPoll);
   projectPoll = undefined;
-  if (pageName() !== 'projects' || !(state.bindings ?? []).some(scope => scope.history?.uploading || ['pending', 'scanning'].includes(scope.history?.status))) return;
+  if (pageName() !== 'projects' || !(state.bindings ?? []).some(({history}) => history?.uploading
+    || ['pending', 'scanning'].includes(history?.status)
+    || history?.automatic?.some(job => job.phase === 'scan' || job.phase === 'upload'))) return;
   projectPoll = setTimeout(async () => {
     projectPoll = undefined;
     const request = reloadRequest;
@@ -657,7 +670,7 @@ function renderSessionDetail(detail) {
   const total = detail.total ?? 0, size = detail.size ?? 10, current = detail.page ?? tracePage, pages = Math.max(1, Math.ceil(total / size));
   for (const [index, group] of (detail.groups ?? []).entries()) {
     const number = group.roundNumber ?? ((current - 1) * size + index + 1);
-    const startedAt = Object.hasOwn(group, 'startedAt') ? group.startedAt : traceOccurredAt(group.traces[0] ?? {});
+    const startedAt = Object.hasOwn(group, 'startedAt') ? group.startedAt : traceChatTime(group.traces[0] ?? {});
     target.append(taskTurnInline(group, number, traceDate(startedAt)));
   }
   const syncExpansion = () => { const items = [...target.querySelectorAll('.trace-execution')]; setText(expand, items.length && items.every(item => item.open) ? t("收起全部执行过程") : t("展开全部执行过程")); };
@@ -745,20 +758,41 @@ async function renderAgents() {
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));
 }
-let clearSavedKey = false;
+let clearSavedKey = false, revealedSavedKey = null, keyVisibilityRequest = 0;
+function updateApiKeyVisibility(visible = false) {
+  const key = $('#config-form').elements.apiKey, toggle = $('#toggle-api-key');
+  key.type = visible ? 'text' : 'password';
+  setText(toggle, t(visible ? "隐藏" : "显示"));
+  attr(toggle, 'aria-label', t(visible ? "隐藏 API Key" : "显示 API Key"));
+  attr(toggle, 'aria-pressed', String(visible));
+  toggle.disabled = !key.value && (!config.keyConfigured || clearSavedKey);
+}
 function renderSettings() {
   const form = $('#config-form');
   form.elements.userId.value = config.userId ?? '';
   form.elements.historyUploadConfirmCount.value = config.historyUploadConfirmCount ?? '';
+  form.elements.historyLookbackUnit.value = config.historyLookback.unit;
+  form.elements.historyLookbackCount.value = config.historyLookback.count;
+  form.elements.historyLookbackCount.max = config.historyLimits[config.historyLookback.unit];
+  form.elements.historyTurnLimit.value = config.historyTurnLimit;
+  form.elements.historyTurnLimit.max = config.historyLimits.turns;
+  setText($('#history-upload-settings-hint'), t("新绑定的 Space 会自动上传所选范围内最近完成的对话，最多回溯 {0} 个月。", config.historyLimits.months));
   clearSavedKey = false;
+  keyVisibilityRequest++; revealedSavedKey = null;
   form.elements.apiKey.value = '';
-  form.elements.apiKey.placeholder = '*'.repeat(config.apiKeyLength ?? 0);
+  form.elements.apiKey.placeholder = config.keyConfigured ? '*****' : '';
+  updateApiKeyVisibility();
   $('#clear-api-key').disabled = !config.keyConfigured;
 }
 function openSettings(trigger = $('#open-settings')) {
-  settingsTrigger = trigger;
-  renderSettings(); setText($('#config-notice'), '');
-  if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
+  return action(trigger, async () => {
+    // A direct visit to the example memories page has not loaded server configuration yet.
+    if (!config.historyLimits) config = await api('/api/config');
+    if (!config.historyLimits) throw new Error('后台服务版本已过期，请重新打开 Viewer 更新服务。');
+    settingsTrigger = trigger;
+    renderSettings(); setText($('#config-notice'), '');
+    if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
+  });
 }
 function selectOverviewTab(name, load = true) {
   overviewTab = name;
@@ -781,7 +815,7 @@ async function loadDiagnostics(page = 1) {
     table.replaceChildren(); setText($('#diagnostic-total'), t("共 {0} 条失败记录", result.total));
     for (const record of result.items) {
       const row = el('tr'), operation = el('td'), summary = el('td');
-      row.append(el('td', formatDate(record.lastOccurredAt), 'diagnostic-time'));
+      row.append(el('td', formatDate(record.lastSeenAt), 'diagnostic-time'));
       operation.append(el('strong', cloudOperations[record.endpoint] ?? record.endpoint));
       summary.append(el('strong', errorText(record.message)), el('small', [record.context?.agentType, record.context?.projectName].filter(Boolean).join(' · ') || t("空间管理操作")));
       row.append(operation, summary, el('td', String(record.occurrences)));
@@ -949,8 +983,12 @@ $('#config-form').addEventListener('submit', (event) => {
   event.preventDefault(); const form = event.currentTarget;
   return action(form.querySelector('button[type="submit"]'), async () => {
     try {
-      const body = { historyUploadConfirmCount: Number(form.elements.historyUploadConfirmCount.value) };
-      if (form.elements.apiKey.value || clearSavedKey) {
+      const body = {
+        historyUploadConfirmCount: Number(form.elements.historyUploadConfirmCount.value),
+        historyLookback: { count: Number(form.elements.historyLookbackCount.value), unit: form.elements.historyLookbackUnit.value },
+        historyTurnLimit: Number(form.elements.historyTurnLimit.value),
+      };
+      if (form.elements.apiKey.value && form.elements.apiKey.value !== revealedSavedKey || clearSavedKey) {
         body.apiKey = form.elements.apiKey.value;
         body.authMode = 'token';
       }
@@ -959,19 +997,56 @@ $('#config-form').addEventListener('submit', (event) => {
     } catch (error) { setText($('#config-notice'), t("保存失败：{0}", errorText(error.message))); throw error; }
   });
 });
+$('#toggle-api-key').addEventListener('click', async () => {
+  const key = $('#config-form').elements.apiKey, toggle = $('#toggle-api-key');
+  if (key.type === 'text') {
+    keyVisibilityRequest++;
+    if (revealedSavedKey !== null && key.value === revealedSavedKey) key.value = '';
+    revealedSavedKey = null; updateApiKeyVisibility(); return;
+  }
+  if (key.value) { updateApiKeyVisibility(true); return; }
+  if (!config.keyConfigured || clearSavedKey) return;
+  const request = ++keyVisibilityRequest;
+  toggle.disabled = true;
+  try {
+    const result = await api('/api/config/reveal-key', {});
+    if (request !== keyVisibilityRequest) return;
+    if (typeof result.apiKey !== 'string') throw new Error(t("无法读取已保存的 API Key"));
+    revealedSavedKey = result.apiKey; key.value = result.apiKey;
+    updateApiKeyVisibility(true);
+  } catch (error) {
+    if (request === keyVisibilityRequest) setText($('#config-notice'), errorText(error.message));
+  } finally {
+    if (request === keyVisibilityRequest) updateApiKeyVisibility(key.type === 'text');
+  }
+});
 $('#clear-api-key').addEventListener('click', () => {
   const key = $('#config-form').elements.apiKey;
+  keyVisibilityRequest++; revealedSavedKey = null;
   key.value = ''; key.placeholder = ''; clearSavedKey = true;
+  updateApiKeyVisibility();
   $('#clear-api-key').disabled = true;
   key.focus();
 });
+$('#config-form').addEventListener('change', event => {
+  if (event.target.name === 'historyLookbackUnit')
+    $('#config-form').elements.historyLookbackCount.max = config.historyLimits[event.target.value];
+});
 $('#config-form').addEventListener('input', event => {
-  if (event.target.name === 'apiKey') $('#clear-api-key').disabled = !event.target.value && !event.target.placeholder;
+  if (event.target.name === 'apiKey') {
+    keyVisibilityRequest++; revealedSavedKey = null;
+    $('#clear-api-key').disabled = !event.target.value && !event.target.placeholder;
+    updateApiKeyVisibility(event.target.type === 'text');
+  }
 });
 $('#open-settings').addEventListener('click', event => openSettings(event.currentTarget));
 $('#connection-settings').addEventListener('click', event => openSettings(event.currentTarget));
 $('#close-settings').addEventListener('click', () => $('#settings-dialog').close());
-$('#settings-dialog').addEventListener('close', () => settingsTrigger?.focus());
+$('#settings-dialog').addEventListener('close', () => {
+  keyVisibilityRequest++; revealedSavedKey = null;
+  $('#config-form').elements.apiKey.value = ''; updateApiKeyVisibility();
+  settingsTrigger?.focus();
+});
 $('#close-diagnostic').addEventListener('click', () => $('#diagnostic-dialog').close());
 $('#diagnostic-dialog').addEventListener('close', () => { diagnosticRequest++; selectedDiagnostic = null; diagnosticTrigger?.focus(); });
 for (const [id, name] of [['#overview-summary-tab', 'summary'], ['#overview-diagnostics-tab', 'diagnostics']]) {

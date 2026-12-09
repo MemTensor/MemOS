@@ -78,7 +78,7 @@ test('OpenCode V1 filters before SQLite and uploads task content with source met
     ] };
     const records = [user, { info: { id: 'a', parentID: 'u', role: 'assistant', tokens: { total: 123 }, system: 'SYSTEM SECRET', time: { created: 2000, completed: 3000 } }, parts: [
       { type: 'step-start', snapshot: 'SNAPSHOT' },
-      { type: 'tool', callID: 'call', tool: 'bash', state: { status: 'completed', input: { command: 'pwd' }, output: 'tool-catalog is legitimate tool output', metadata: { secret: 'TOOL METADATA' } } },
+      { type: 'tool', callID: 'call', tool: 'bash', state: { status: 'completed', time: {start: 2050,end: 2100}, input: { command: 'pwd' }, output: 'tool-catalog is legitimate tool output', metadata: { secret: 'TOOL METADATA' } } },
       { id: 'text', type: 'text', text: 'answer' },
       { type: 'step-finish', tokens: { total: 123 } },
     ] }];
@@ -100,7 +100,7 @@ test('OpenCode V1 filters before SQLite and uploads task content with source met
     assert.equal(messages[0].id, 'u'); assert.equal(messages[3].id, 'a:part:text:text');
     assert.equal(messages[0].chat_time, '1970-01-01T00:16:40.000Z');
     assert.equal(messages[3].chat_time, '1970-01-01T00:33:20.000Z');
-    for (const message of messages) assert.ok(Number.isFinite(Date.parse(message.chat_time)));
+    assert.deepEqual(messages.slice(1,3).map(message => message.chat_time), ['1970-01-01T00:34:10.000Z','1970-01-01T00:35:00.000Z']);
     const uploaded = store.batches()[0]!.messages;
     assert.deepEqual(uploaded.map(taskFields), messages.map(taskFields));
     assert.deepEqual(uploaded.map(message => message.chat_time), messages.map(message => message.chat_time));

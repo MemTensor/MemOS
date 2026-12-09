@@ -1,9 +1,8 @@
-import { observed } from '../../_shared/transcript.ts';
+import { captureEvent } from '../../_shared/transcript.ts';
 import type { AgentEvent } from '../../types.ts';
 import { randomUUID } from 'node:crypto';
 import { normalizeTaskTrace } from '../../_shared/task-trace.ts';
 import { Bridge, message, sendEvent, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
-import { createOccurredAt } from '../../_shared/create-context.ts';
 
 export const name = 'memos-project-memory';
 export const inject = ['sessions', 'systemPrompt'];
@@ -34,7 +33,7 @@ interface SessionState {
   overview?: Overview;
 }
 
-const unavailable = '项目记忆检索调用上下文（memos-project-memory）\n本轮项目记忆暂不可用，请勿复用历史调用标识。';
+const unavailable = '项目记忆检索调用上下文（memos-memory）\n本轮项目记忆暂不可用，请勿复用历史调用标识。';
 
 /** Async identity preparation is refreshed by DSH before admitting its runtime snapshot. */
 export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEvent) {
@@ -118,7 +117,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       queue(state, () => bridgeFor(state).dispatch(session.id, 'trace-available'));
       return;
     }
-    const record = normalizeTaskTrace('deepseek-harness', { sourceId: `event:${event.seq}`, raw: observed(event) });
+    const record = normalizeTaskTrace('deepseek-harness', { sourceId: `event:${event.seq}`, raw: captureEvent(event) });
     if (!record && event.type !== 'turn/end') return;
     const state = known ?? get(session);
     queue(state, async () => {
@@ -139,7 +138,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     if (!isCurrent()) return next();
     const input = payload.messages.find((item: Data) => item.source?.kind === 'user');
     try {
-      if (input?.id) await bridgeFor(state).prepareCreation(session.id, 'turn-start', input.id, createOccurredAt(input));
+      if (input?.id) await bridgeFor(state).prepareCreation(session.id, 'turn-start', input.id);
       if (!await bridgeFor(state).active(session.id)) {
         clear(state); state.text = bridgeFor(state).creationContext(session.id);
         if (input?.id) state.turnKey = input.id;
@@ -155,14 +154,14 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       try {
         if (!input.id) throw new Error('DeepSeek user message identity missing');
         state.turnKey = input.id;
-        const result = await bridgeFor(state).turn(session.id, input.id, [{ sourceId: `message:${input.id}`, raw: observed(input), message: message(input) }]);
+        const result = await bridgeFor(state).turn(session.id, input.id, [{ sourceId: `message:${input.id}`, raw: captureEvent(input), message: message(input) }]);
         if (!isCurrent()) return next();
         if (!result.sessionId && !result.conversationId && !result.context && !result.identifiers) { clear(state); return next(); }
         if (typeof result.sessionId !== 'string' || !result.sessionId.trim()
           || typeof result.conversationId !== 'string' || !result.conversationId.trim()) {
           throw new Error('MemOS local session or user turn identity missing');
         }
-        state.text = [`项目记忆检索调用上下文（memos-project-memory）\n以下是本轮 search 的调用参数；使用本次运行上下文中的当前值。\nsession-id: ${result.sessionId}\nconversation-id: ${result.conversationId}\n检索时按 memos-project-memory Skill 的说明调用 memos-pm search。`, bridgeFor(state).creationContext(session.id)].filter(Boolean).join('\n\n');
+        state.text = [`项目记忆检索调用上下文（memos-memory）\n以下是本轮 search 的调用参数；使用本次运行上下文中的当前值。\nsession-id: ${result.sessionId}\nconversation-id: ${result.conversationId}\n检索时按 memos-memory Skill 的说明调用 memos search。`, bridgeFor(state).creationContext(session.id)].filter(Boolean).join('\n\n');
         if (!result.overviewDelivered) { overviewText = result.overview; localSessionId = result.sessionId; }
       } catch {
         failed(state);
