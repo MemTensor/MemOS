@@ -72,9 +72,15 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
-    hub.judge.side_effect = lambda scope, state, questions: {
-        q: Answer(q, continues if scope == "episode.boundary" else "no") for q in questions
-    }
+
+    def judge(scope, _state, questions):
+        # The statements under test are decisions; every other question stays "no".
+        answer = continues if scope == "episode.boundary" else "no"
+        if scope == "episode.decision.judgment":
+            answer = "yes"
+        return {q: Answer(q, answer) for q in questions}
+
+    hub.judge.side_effect = judge
     hub.calls = calls
     return hub
 
@@ -162,9 +168,11 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     _add(acceptance, "two", "We ship on Friday.")
     drain(project_db, steps)
     # The third Episode continues the second; every other question stays "no" (a "yes" on
-    # is_preference would drop the Decision draft as a preference).
+    # is_preference would drop the Decision draft as a preference), except the judgment
+    # question: the statements above are decisions.
     hub.judge.side_effect = lambda scope, state, questions: {
-        q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions
+        q: Answer(q, "yes" if scope in {"episode.boundary", "episode.decision.judgment"} else "no")
+        for q in questions
     }
     _add(acceptance, "three", "We keep shipping on Friday.")
     drain(project_db, steps)

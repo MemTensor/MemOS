@@ -264,7 +264,14 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
         }
         if role == "tool" and not message["tool_call_id"]:
             raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
-        if not message["content"] and not message["tool_calls"] and not attachments:
+        if (
+            role != "tool"
+            and not message["content"]
+            and not message["tool_calls"]
+            and not attachments
+        ):
+            # A tool reply is identified by its tool_call_id, not its text: exec_command can
+            # succeed without printing anything, and an empty output is still a valid reply.
             raise AddRequestError("INVALID_PARAM", "message content cannot be empty")
         message["tool_calls"] = _tool_calls(message["tool_calls"], position)
         message["content"] = strip_injection(message["content"])
