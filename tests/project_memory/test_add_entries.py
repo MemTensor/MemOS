@@ -21,6 +21,9 @@ from tests.project_memory.test_add_topics import _add, hub_for
 
 add_store = test_add_store.add_store
 space = test_add_topics.space
+# The judge double answers "yes" here: the statements these tests extract are decisions, and
+# an Episode continues the one before it.
+_KEEP_SCOPES = frozenset({"episode.boundary", "episode.decision.judgment"})
 
 
 def _all_steps(project_db, store, hub, **settings):
@@ -142,8 +145,11 @@ def _lane_hub():
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
+    # Continuation and judgment questions are answered "yes": the statements these tests
+    # extract are decisions, and every other question stays "no" (a "yes" on is_preference
+    # would drop the Decision draft as a preference).
     hub.judge.side_effect = lambda scope, state, questions: {
-        q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions
+        q: Answer(q, "yes" if scope in _KEEP_SCOPES else "no") for q in questions
     }
     return hub
 
