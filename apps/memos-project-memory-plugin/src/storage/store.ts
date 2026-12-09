@@ -489,7 +489,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         const binding = this.binding(objectId);
         if (!binding) throw new Error('空间关联不存在');
         if (binding.status === 'creating' || binding.status === 'uncertain') throw new Error('空间创建结果尚待确认');
-        this.db.exec('BEGIN');
+        this.db.exec('SAVEPOINT unbind_space');
         try {
             const removed = this.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId=?').run(objectId, spaceId.trim());
             if (removed.changes) this.db.prepare(`UPDATE batches SET spaceIds=(SELECT json_group_array(value) FROM json_each(spaceIds) WHERE value<>?)
@@ -503,9 +503,9 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                 this.memory.deactivate(objectId, now());
             }
             if (removed.changes) this.db.prepare('UPDATE sessions SET overview=NULL WHERE objectId=?').run(objectId);
-            this.db.exec('COMMIT');
+            this.db.exec('RELEASE unbind_space');
             return this.binding(objectId)!;
-        } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+        } catch (error) { this.db.exec('ROLLBACK TO unbind_space; RELEASE unbind_space'); throw error; }
     }
     setCreating(objectId: string, baseUrl: string, status = 'creating') {
         const binding = this.binding(objectId);

@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { processHook } from '../../src/adapters/_shared/hooks.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 

@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 import { profile } from '../../src/adapters/qwen-code/profile.ts';
 
@@ -77,7 +77,9 @@ async function fixture(t: TestContext) {
         const response = await fetch(`http://127.0.0.1:${address.port}/api/${path}`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(2000),
         });
-        return { http: response.status, body: await response.json() as any };
+        const result = { http: response.status, body: await response.json() as any };
+        if (path === 'create-context') configureAgent(directory, (body as any).agentType);
+        return result;
     };
     const start = (nativeSessionId: string) => post('events', { agentType: 'qwen-code', nativeSessionId, cwd: '/fixture/project', event: 'session-start' });
     const bind = async (spaceId = 'space') => {

@@ -5,10 +5,10 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 import { Configuration, connectionIdentity } from '../../src/config/config.ts';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { personalSearchContent } from '../../src/server/personal.ts';
 
 async function fixture(t: TestContext) {
@@ -26,6 +26,9 @@ async function fixture(t: TestContext) {
     cloud.listen(0, '127.0.0.1'); await once(cloud, 'listening');
     const address = cloud.address(); assert.ok(address && typeof address !== 'string');
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
+    configureAgent(directory, 'qwen-code');
+    // These fixtures exercise explicit commands without automatic Space creation.
+    t.mock.method(service['automaticSpace'], 'ensure', async () => {});
     service.configure({ apiKey: 'fixture-key', baseUrl: `http://127.0.0.1:${address.port}/api/openmem/v1` });
     const local = createLocalServer(service); local.listen(0, '127.0.0.1'); await once(local, 'listening');
     const localAddress = local.address(); assert.ok(localAddress && typeof localAddress !== 'string');
@@ -146,6 +149,9 @@ test('fixed user upgrade preserves same-account bindings and restartability with
     store.close();
     writeFileSync(config.path, JSON.stringify(config.value));
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
+    configureAgent(directory, 'qwen-code');
+    // These fixtures exercise explicit commands without automatic Space creation.
+    t.mock.method(service['automaticSpace'], 'ensure', async () => {});
     assert.equal(service.config.value.userId, 'memos-cli');
     assert.equal(service.store.binding(scopeId)!.connectionId, connectionIdentity(service.config.value));
     assert.ok(service.store.memory.get(scopeId)?.enabledAt);

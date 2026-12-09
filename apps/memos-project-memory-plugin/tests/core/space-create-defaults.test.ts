@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 async function listen(server: Server) {
@@ -31,6 +31,9 @@ async function fixture(t: TestContext) {
   });
   const cloudUrl = await listen(cloud);
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
+    configureAgent(directory, 'qwen-code');
+    // These fixtures exercise explicit commands without automatic Space creation.
+    t.mock.method(service['automaticSpace'], 'ensure', async () => {});
   service.configure({ baseUrl: cloudUrl, apiKey: 'fixture-key' });
   const local = createLocalServer(service), localUrl = await listen(local);
   t.after(async () => {

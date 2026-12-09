@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs, { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { captureCapacity, CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
 
 test('database and WAL share the warning and stop thresholds; space is rechecked after recovery', t => {

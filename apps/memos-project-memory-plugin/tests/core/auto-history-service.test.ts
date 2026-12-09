@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer, type Server } from 'node:http';
 import { createLocalServer } from '../../src/server/http.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
 async function fixture(t: TestContext) {
     const dir = await mkdtemp(join(tmpdir(), 'pm-automatic-'));

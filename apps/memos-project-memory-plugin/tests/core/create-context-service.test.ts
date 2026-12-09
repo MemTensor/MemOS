@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 async function fixture(t: TestContext) {
@@ -17,7 +17,10 @@ async function fixture(t: TestContext) {
     rmSync(directory, { recursive: true, force: true });
   });
   async function start() {
-    const service = new PluginService(directory, { home: directory, codexRoots: [] }); services.push(service);
+    const service = new PluginService(directory, { home: directory, codexRoots: [] });
+    configureAgent(directory, 'qwen-code');
+    // These fixtures exercise explicit commands without automatic Space creation.
+    t.mock.method(service['automaticSpace'], 'ensure', async () => {}); services.push(service);
     service.configure({ apiKey: 'fixture-key' });
     service.cloud.call = async <T>(endpoint: string) => {
       if (endpoint === 'create/space') return { space_id: 'space-' + ++creationCount } as T;

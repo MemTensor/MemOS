@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import type { Message } from '../../src/adapters/types.ts';
 import { countUploadText, uploadTokens, splitUploadRows, splitRejectedUpload, pendingUploadRows, restoreUploadFragments, uploadFragmentKey } from '../../src/cloud/upload-capacity.ts';
 import { messageRequest } from '../../src/cloud/upload.ts';

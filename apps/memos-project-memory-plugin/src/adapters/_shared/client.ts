@@ -138,10 +138,10 @@ export async function ensureService(): Promise<string> {
     if (!starting) starting = startService().finally(() => { starting = null; });
     return starting;
 }
-export async function serviceRequest<T = any>(path: string, body?: unknown, method?: string): Promise<T> {
+export async function serviceRequest<T = any>(path: string, body?: unknown, method?: string, headers: Record<string, string> = {}): Promise<T> {
     const url = await ensureService();
     // An explicit add waits for a separately time-limited cloud receipt from each bound Space.
-    const response = await fetch(url + path, { method: method ?? (body === undefined ? 'GET' : 'POST'), headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: path === '/api/add' ? undefined : AbortSignal.timeout(path === '/api/admin' ? 60000 : 20000) });
+    const response = await fetch(url + path, { method: method ?? (body === undefined ? 'GET' : 'POST'), headers: { ...headers, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: path === '/api/add' ? undefined : AbortSignal.timeout(path === '/api/admin' ? 60000 : 20000) });
     const result = await response.json() as T & {
         error?: unknown;
     };
