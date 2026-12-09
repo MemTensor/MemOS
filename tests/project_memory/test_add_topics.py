@@ -171,3 +171,25 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     # First Episode: nothing before it; second: does not continue; third: continues.
     assert seen[0] is None and seen[1] is None
     assert seen[2]["outcome"] == "staged"
+
+
+def test_formation_can_repair_duplicate_episode_ids_before_assigning():
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_algorithm import _formation_topics
+
+    hub = Mock()
+    duplicate = {"episode_ids": ["episode"]}
+    hub.write.side_effect = [{"clusters": [duplicate, duplicate]}, {"clusters": []}]
+    result = _formation_topics(
+        hub,
+        [{"id": "episode", "space_id": "space", "episode_summary": "Cache release notes"}],
+        {},
+        {"id": "space"},
+    )
+    assert result == []
+    assert hub.write.call_count == 2
+    assert (
+        hub.write.call_args.args[2]["validation_error"]
+        == "Formation assigns an Episode more than once"
+    )

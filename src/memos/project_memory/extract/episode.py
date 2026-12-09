@@ -88,7 +88,13 @@ def _summary_once(
     output = hub.write(summary.SCOPE, prompt, inputs)
     candidate = output.get("episode_summary")
     if not isinstance(candidate, str):
-        raise ModelError("Episode summary requires episode_summary")
+        # A missing field is repaired with feedback like any other schema error; `_summary`
+        # raises once the attempts are spent.
+        return (
+            "",
+            carry,
+            {"reason": "summary_invalid_schema", "expected": "episode_summary string"},
+        )
     candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
     if missing := unwitnessed_tokens(candidate, corpus):
         return (
@@ -127,6 +133,8 @@ def _summary(
         if failure["reason"] == "summary_empty" and not expect_content:
             return "", carry, None, True
         error = failure
+    if error is not None and error["reason"] == "summary_invalid_schema":
+        raise ModelError("Episode summary requires episode_summary")
     return "", carry, error, True
 
 
@@ -143,23 +151,29 @@ def _kind(
     notes: list[dict] = []
     dropped = 0
     failed = False
-    for _ in range(_EXTRACTION_ATTEMPTS):
-        # A round is asked again only after one of its drafts was dropped; a window the model
-        # found nothing in is not a failure, and is not asked again.
+    schema_error = False
+    for attempt in range(_EXTRACTION_ATTEMPTS):
+        # Repair malformed output or rejected drafts. A valid empty array ends the lane.
         feedback = [
             {"reason": note["reason"], "message_id": note.get("message_id")}
             for note in notes
             if note["reason"] != "kind_mismatch"
         ][:8]
-        inputs = (
-            {**model_inputs, "validation_errors": {"drafts": feedback}}
-            if feedback
-            else model_inputs
-        )
+        errors: dict[str, Any] = {"drafts": feedback} if feedback else {}
+        if schema_error:
+            errors["schema"] = {
+                "reason": "drafts_invalid_schema",
+                "expected": "drafts array (use [] when empty)",
+            }
+        inputs = {**model_inputs, "validation_errors": errors} if errors else model_inputs
         output = hub.write(spec.SCOPE, prompt, inputs)
         raw = output.get("drafts")
         if not isinstance(raw, list):
-            raise ModelError(f"Episode {kind} extraction requires drafts")
+            if attempt + 1 == _EXTRACTION_ATTEMPTS:
+                raise ModelError(f"Episode {kind} extraction requires drafts")
+            schema_error = True
+            continue
+        schema_error = False
         drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
         # nor is it fed back.
