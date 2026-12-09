@@ -84,17 +84,33 @@ def _assistant_precedes(proposal: dict, authorization: dict) -> bool:
 
 
 def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict]) -> bool:
+    cited = [c for c in draft.get("agent_citations") or [] if isinstance(c, dict)]
     for evidence in draft.get("evidence") or []:
         ref = evidence.get("ref") or {}
-        if (
-            evidence.get("kind") == "assistant_proposal"
-            and ref in (draft.get("context_refs") or [])
-            and ref.get("source_path") == "/content"
-            and (proposal := rows.get(ref.get("message_id"))) is not None
-            and _assistant_precedes(proposal, authorization)
-            and _quote_matches(proposal, ref, evidence.get("quote"))
+        if evidence.get("kind") == "assistant_proposal" and ref in (
+            draft.get("context_refs") or []
         ):
-            return True
+            proposal = rows.get(ref.get("message_id"))
+            if (
+                ref.get("source_path") == "/content"
+                and proposal is not None
+                and _assistant_precedes(proposal, authorization)
+                and _quote_matches(proposal, ref, evidence.get("quote"))
+            ):
+                return True
+        elif evidence.get("kind") == "agent_citation" and any(
+            other.get("ref") == ref and other.get("quote") == evidence.get("quote")
+            for other in cited
+        ):
+            # The member's judgment cites the Agent proposal as an explicit Agent citation
+            # instead of repeating it in context.
+            proposal = rows.get(ref.get("message_id"))
+            if (
+                proposal is not None
+                and proposal["role"] in _AGENT_ROLES
+                and _quote_matches(proposal, ref, evidence.get("quote"))
+            ):
+                return True
     return False
 
 
@@ -144,6 +160,18 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                 raise DraftWitnessError(
                     "Adoption requires an earlier assistant proposal in the same Space and conversation"
                 )
+        # Optional Agent citations authorize content values, so each one is re-checked against
+        # the committed trajectory like the member's own quote.
+        for citation in draft.get("agent_citations") or []:
+            ref = citation.get("ref") or {}
+            row = rows.get(ref.get("message_id"))
+            if (
+                row is None
+                or row["witness_episode_id"] != episode["id"]
+                or row["role"] not in _AGENT_ROLES
+                or not _quote_matches(row, ref, citation.get("quote") or "")
+            ):
+                raise DraftWitnessError("Agent citation must quote an Agent message in its Episode")
 
 
 def _check_scope(edit: dict, space: str) -> None:

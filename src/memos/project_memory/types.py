@@ -345,6 +345,7 @@ class DecisionDraft:
     time: str = ""
     submitter_ids: list[str] = field(default_factory=list)
     episode_id: str | None = None
+    message_text: str | None = None  # 引用所在消息的全文：判断是否明确要求修改时读它
 
 
 @dataclass
