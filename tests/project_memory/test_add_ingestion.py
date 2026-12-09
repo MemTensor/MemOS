@@ -272,3 +272,29 @@ def test_request_keeps_one_turn_with_multiple_users_and_a_standalone_tool_result
     )
     assert [row["message_id"] for row in turn] == ["u1", "result", "u2"]
     assert turn[1]["tool_calls"] is None
+
+
+def test_a_tool_reply_without_output_is_accepted():
+    """A tool reply is identified by tool_call_id, not by its text: exec_command can succeed
+    without printing anything, so empty output must not reject the request."""
+    call = {
+        "id": "call",
+        "type": "function",
+        "function": {"name": "exec_command", "arguments": '{"command":"mkdir out"}'},
+    }
+    (turn,) = _normalize(
+        [
+            {"role": "user", "message_id": "u", "content": "Create the directory"},
+            {"role": "assistant", "message_id": "a", "tool_calls": [call]},
+            {"role": "tool", "message_id": "r", "tool_call_id": "call", "content": ""},
+        ]
+    )
+    result = turn[-1]
+    assert (result["message_id"], result["tool_call_id"], result["content"]) == ("r", "call", "")
+    assert turn[1]["tool_calls"] == [call]
+
+
+@pytest.mark.parametrize("role", ["user", "assistant", "system"])
+def test_a_message_without_text_or_calls_is_still_rejected(role):
+    with pytest.raises(AddRequestError, match="message content cannot be empty"):
+        _normalize([{"role": "user", "content": "Start"}, {"role": role, "content": ""}])
