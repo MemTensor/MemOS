@@ -75,7 +75,7 @@ for (const sample of suite.cases) test(`${sample.id}: retain and upload the comp
 
   const batches = service.store.batches();
   assert.equal(batches.length, 1);
-  assert.equal(batches[0]!.status, 'completed', batches[0]!.error ?? sample.id);
+  assert.equal(batches[0]!.status, 'accepted', batches[0]!.error ?? sample.id);
   assert.equal(uploads.length, 1);
   const uploaded = uploads[0]!.messages;
   assert.equal(uploaded.length, 6, 'keep user, Skill and search call/result pairs, and final answer');
@@ -144,7 +144,7 @@ test('a complete installed Skill call and delayed result survive restart and upl
   await service.event(await normalizeHook('codex-cli', { session_id: 'late-skill', turn_id: 'turn', cwd: project, transcript_path: path, hook_event_name: 'Stop' }));
   await service.sync();
   assert.equal(service.store.batches().length, 1);
-  assert.equal(service.store.batches()[0]!.status, 'completed');
+  assert.equal(service.store.batches()[0]!.status, 'accepted');
   assert.equal(uploads.length, 1);
   assert.equal(uploads[0]!.messages.length, 4);
   assert.equal(uploads[0]!.messages[0]!.content, 'Keep the project task.');

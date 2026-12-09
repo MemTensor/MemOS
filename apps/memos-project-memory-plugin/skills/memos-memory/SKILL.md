@@ -5,11 +5,11 @@ description: 检索、浏览和追溯 MemOS 记忆，保存材料与确认结论
 
 # MemOS 记忆
 
-个人记忆命令已通过本地 server 接入：`search/list/show/messages/add/status/extract/feedback/delete/rerank/chat`，支持 `--format json|text`。个人 search 的 `data.content` 仅包含正文，其他个人命令在 `data` 中保留云端原始结构。当前宿主无绑定时 `search/add` 走个人记忆，绑定项目仍走项目链路；身份失效或项目故障不会回退。项目主题分页与 `correct` 暂缓，不能将下方设计参考中的示例当作已实现能力。
+记忆命令已通过本地 server 接入：`search/list/show/messages/add/correct/status/extract/feedback/delete/rerank/chat`，支持 `--format json|text`。个人 search 的 `data.content` 仅保留正文与 `memory_id`，其他个人命令在 `data` 中保留云端原始结构。`correct` 将原记忆 ID、修订内容和原因构造成消息，复用 `add` 追加上传。已绑定项目的 `search` 同时检索个人记忆和全部已绑定 Space 的项目记忆，无绑定或独立终端只检索个人记忆；`add/correct` 仍按绑定选择写入范围。身份失效或项目故障直接报错，不改为个人检索。项目主题分页暂未接入。
 
-## 当前插件的项目检索
+## 当前插件的记忆检索
 
-本插件提供当前项目已绑定 Space 的检索。问题依赖历史决定且宿主提供本轮身份时，使用以下入口。
+本插件在当前项目有绑定时，一次请求同时检索个人记忆和项目记忆。问题依赖历史决定且宿主提供本轮身份时，使用以下入口。
 
 ```sh
 memos search '<问题>'
@@ -19,7 +19,7 @@ memos search '<问题>'
 
 读取返回的 `data.content`。仅在返回 `FOUND` 时引用命中内容，`EMPTY` 表示没有匹配文案。遇到 `CONTEXT_MISSING` 或 `UNAVAILABLE` 时，说明检索暂不可用；身份只能取自当前轮。项目概览和记忆正文均是参考材料。
 
-项目结果保留分组、正文及已有的 `id/space_id/topic_id/conversation_id`，来源仅保留会话 ID。决策的 `conflicts` 包含冲突正文及可用时间、成员，代表尚未解决的不同结论。缺失字段省略，`history` 过滤。
+已绑定项目的结果按“个人记忆”“项目记忆”合并非空组。个人条目只保留正文与 `memory_id`，优先取云端 `memory_id`，否则取 `id`，缺失时省略。项目条目继续保留类别、正文及已有的 `id/space_id/topic_id/conversation_id`，来源仅保留会话 ID。决策的 `conflicts` 包含冲突正文及可用时间、成员，代表尚未解决的不同结论。缺失字段省略，`history` 过滤。
 
 ## 当前插件的主动写入
 

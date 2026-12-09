@@ -60,8 +60,8 @@ test('due live deliveries preempt an earlier history batch and a delayed live re
 
 test('resuming a partial automatic upload keeps the original order and skips only covered messages', t => {
     const {store, deliveries, scopeId, append} = fixture(t);
-    const late = append('late','a'.repeat(22000), '2026-12-01T10:00:00.000Z');
-    const early = append('early','b'.repeat(22000), '2026-12-01T09:00:00.000Z');
+    const late = append('late','a '.repeat(11000), '2026-12-01T10:00:00.000Z');
+    const early = append('early','b '.repeat(11000), '2026-12-01T09:00:00.000Z');
     const catalog = [late, early];
     const steps = deliveries.sessionHistoryBatches(scopeId, 'A', 'session', catalog);
     const first = firstBatch(steps);
@@ -76,23 +76,23 @@ test('resuming a partial automatic upload keeps the original order and skips onl
 
 test('automatic generator skips newly covered work while its previous batch was in flight', t => {
     const {deliveries, scopeId, append, batch} = fixture(t);
-    const a = append('a','a'.repeat(22000),'2026-12-01T00:00:00.000Z');
-    const b = append('b','b'.repeat(22000),'2026-12-01T00:01:00.000Z');
+    const a = append('a','a '.repeat(11000),'2026-12-01T00:00:00.000Z');
+    const b = append('b','b '.repeat(11000),'2026-12-01T00:01:00.000Z');
     const steps = deliveries.sessionHistoryBatches(scopeId,'A','session',[a,b]);
     firstBatch(steps);
     assert.equal(batch([b]).length,1);
     assert.deepEqual([...steps].filter(id=>typeof id==='string'),[]);
 });
 
-test('an unsent automatic batch invalidated by a lower byte limit leaves repacking to its manifest', t => {
+test('an unsent automatic batch invalidated by a lower token limit leaves repacking to its manifest', t => {
     const {store, deliveries, append, batch} = fixture(t);
-    const records = [append('a','a'.repeat(250),'2026-12-01T00:00:00.000Z'),
-        append('b','b'.repeat(250),'2026-12-01T00:01:00.000Z')];
+    const records = [append('a','甲'.repeat(250),'2026-12-01T00:00:00.000Z'),
+        append('b','乙'.repeat(250),'2026-12-01T00:01:00.000Z')];
     const [id] = batch(records);
     assert.ok(id);
     store.db.exec('CREATE TABLE auto_history_jobs(batchId TEXT,cutoff TEXT)');
     store.db.prepare('INSERT INTO auto_history_jobs SELECT ?,boundAt FROM bindings WHERE spaceId=?').run(id,'A');
-    Object.defineProperty(store, 'uploadMaxBytes', { get: () => 600 });
+    Object.defineProperty(store, 'uploadMaxTokens', { get: () => 300 });
     assert.equal(deliveries.ready(deliveries.nextPending()!), undefined);
     assert.equal(store.row('SELECT status FROM batch_deliveries WHERE batchId=?',id)?.status,'cancelled');
     assert.equal(deliveries.pending().length,0);

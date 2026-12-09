@@ -4,9 +4,9 @@ import { join } from 'node:path';
 const defaultKeys = new Set(['conversation_id', 'framework', 'agent_id', 'app_id', 'run_id', 'multi_view_enabled']);
 
 /** Read the two-level scalar YAML written by the original CLI without executing YAML tags. */
-export function cloudCliConfiguration(home: string): { apiKey?: string; baseUrl?: string; defaults: Record<string, unknown> } {
+export function cloudCliConfiguration(home: string): { apiKey?: string; defaults: Record<string, unknown> } {
     const path = join(home, '.memos', 'config.yaml');
-    const result: { apiKey?: string; baseUrl?: string; defaults: Record<string, unknown> } = { defaults: {} };
+    const result: { apiKey?: string; defaults: Record<string, unknown> } = { defaults: {} };
     if (!existsSync(path)) return result;
     let section = '';
     for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
@@ -17,10 +17,10 @@ export function cloudCliConfiguration(home: string): { apiKey?: string; baseUrl?
         const entry = /^\s+([a-z_]+):\s*(.*?)\s*$/.exec(line);
         if (!entry) continue;
         const [, key, raw] = entry;
-        if (!(section === 'platform' && ['api_key', 'base_url'].includes(key!) || section === 'defaults' && defaultKeys.has(key!))) continue;
+        if (!(section === 'platform' && key === 'api_key' || section === 'defaults' && defaultKeys.has(key!))) continue;
         const value = scalar(raw!);
         if (section === 'platform') {
-            if (value !== null) result[key === 'api_key' ? 'apiKey' : 'baseUrl'] = String(value);
+            if (value !== null) result.apiKey = String(value);
         } else result.defaults[key!] = key === 'multi_view_enabled' ? booleanValue(value) : value === null ? null : String(value);
     }
     return result;

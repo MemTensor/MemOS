@@ -28,6 +28,14 @@ test('trace details preserve full malicious-looking content as text', () => {
 
 const all=(node:Node):Node[]=>[node,...node.children.flatMap(all)];
 
+test('the binding table displays the persisted project directory', () => {
+  const table = view.projectBindingTable([
+    { id: 'scope', name: 'Project', root: '/work/Project', agentType: 'codex-cli', spaceIds: ['created-space'] },
+  ], [{ agentId: 'codex-cli', name: 'Codex CLI' }], () => {}, () => {}, () => {});
+  const directory = all(table).find(node => node.className.includes('binding-project-directory'));
+  assert.equal(directory?.textContent, '/work/Project');
+});
+
 test('the Agent project picker shows the scoped name while the shared group keeps its name', () => {
   const state = {
     projects: [{ id: 'p', name: 'Shared', root: '/work' }],

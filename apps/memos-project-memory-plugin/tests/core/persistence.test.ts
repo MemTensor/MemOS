@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { PluginService } from '../../src/server/service.ts';
 
-test('uncertain uploads stop after one send across restart; new batches continue and processing failure keeps confirmation', async t=>{
+test('uncertain uploads stop across restart while valid acceptance receipts finish without processing checks', async t=>{
  const directory=mkdtempSync(join(tmpdir(),'memos-persist-'));
  let sends=0,fail=true,reads=0;
  const cloud=createServer(async(req,res)=>{
@@ -33,7 +33,8 @@ test('uncertain uploads stop after one send across restart; new batches continue
  assert.equal((service.store.sessionDetail(first.sessionId).traces[0]!.raw as any).message.content,'full original');
  fail=false;await service.event({...input,turnKey:'input2'});await service.event({...input,turnKey:'input2',event:'turn-end',records:[{sourceId:'source2',raw:{timestamp:new Date().toISOString(),content:'new'},message:{role:'assistant',content:'new'}}]});
  await service.sync();assert.equal(sends,2);
- const accepted=service.store.batches()[1]!;assert.equal(accepted.uploaded,true);assert.equal(accepted.status,'processing-failed');assert.equal(accepted.attempts,1);
+ const accepted=service.store.batches()[1]!;assert.equal(accepted.uploaded,true);assert.equal(accepted.status,'accepted');assert.equal(accepted.attempts,1);
+ const retry=service.store.row('SELECT taskId,nextRunAt FROM batch_deliveries WHERE batchId=?',accepted.id)!;assert.equal(retry.taskId,'task1');assert.equal(Number(retry.nextRunAt),0);
  assert.deepEqual(service.store.binding(project.scopeId)?.spaceIds,['fixed']);
  const next=await service.event({...input,nativeSessionId:'native2'});assert.match(next.overview,/Full overview/);assert.equal(reads,1);assert.equal(next.overviewDelivered,false);
  service.store.markContextDelivered(next.sessionId);service.close();service=new PluginService(directory);

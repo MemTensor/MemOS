@@ -22,7 +22,7 @@ test('space list uses the engineering cloud route and current Key through local 
     cloud.listen(0, '127.0.0.1'); await once(cloud, 'listening');
     const address = cloud.address(); assert.ok(address && typeof address !== 'string');
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
-    service.configure({ personalBaseUrl: `http://127.0.0.1:${address.port}/api/openmem/v1`, baseUrl: 'http://project.invalid/product', apiKey: 'old-fixture' });
+    service.configure({ baseUrl: `http://127.0.0.1:${address.port}/api/openmem/v1`, apiKey: 'old-fixture' });
     service.store.bindProject('Local', directory, 'local-space', service.config.value.baseUrl, 'qwen-code');
     service.configure({ apiKey: 'new-fixture' });
     const local = createLocalServer(service); local.listen(0, '127.0.0.1'); await once(local, 'listening');

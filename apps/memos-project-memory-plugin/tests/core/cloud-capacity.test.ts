@@ -19,6 +19,10 @@ function directory(t: TestContext) {
     return path;
 }
 
+function searchData() {
+    return { project_detail_list: { topics: [], decisions: [], experiences: [], timelines: [], episodes: [], messages: [] } };
+}
+
 test('direct probe and response body share the four cloud slots until completion', async t => {
     const config = new Configuration(directory(t));
     config.update({ apiKey: 'fixture' });
@@ -30,7 +34,7 @@ test('direct probe and response body share the four cloud slots until completion
         return new Response(new ReadableStream({
             async start(controller) {
                 await body.promise;
-                controller.enqueue(new TextEncoder().encode(JSON.stringify({ code: 0, data: { topic_detail_list: [] } })));
+                controller.enqueue(new TextEncoder().encode(JSON.stringify({ code: 0, data: searchData() })));
                 controller.close();
             },
         }));
@@ -69,7 +73,7 @@ test('a cold 20-Space project refresh leaves a slot for search and completes eve
             await release.promise;
         } else search++;
         active--;
-        return Response.json({ code: 0, data: { topic_detail_list: [] } });
+        return Response.json({ code: 0, data: url.endsWith('get/memory') ? { topic_detail_list: [] } : searchData() });
     });
     const refresh = service.event({ event: 'session-start', agentType: 'claude-code', cwd: '/project', nativeSessionId: 'session' });
     try {
@@ -101,7 +105,7 @@ test('a saturated cloud leaves deliveries unclaimed and rechecks binding before 
     t.mock.method(globalThis, 'fetch', async (url: string) => {
         if (url.endsWith('add/message')) uploads++;
         await release.promise;
-        return Response.json({ code: 0, data: { topic_detail_list: [] } });
+        return Response.json({ code: 0, data: searchData() });
     });
     const reads = Array.from({ length: 4 }, () => service.cloud.call('search/memory', {}));
     const flushing = service.sync();

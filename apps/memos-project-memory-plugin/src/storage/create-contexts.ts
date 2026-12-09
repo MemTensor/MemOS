@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
         }
         const current = this.store.row('SELECT token FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1', input.agentType, input.nativeSessionId);
         const token = current ? String(current.token) : '';
-        return { createContext: token, createIdentifiers: token ? `MemOS 本轮空间操作身份（仅用于用户请求的操作）：\ncreate-context: ${token}\n工具未自动提供身份时，将本轮身份加在命令前，例如 MEMOS_PM_BIND_CONTEXT='${token}' memos space list。创建时由用户明确名称和领域。` : '' };
+        return { createContext: token, createIdentifiers: token ? `MemOS 本轮空间操作身份（仅用于用户请求的操作）：\ncreate-context: ${token}\n工具未自动提供身份时，将本轮身份加在命令前，例如 MEMOS_PM_BIND_CONTEXT='${token}' memos space list。创建名称和领域均为选填，缺少时直接执行，不发起补参询问；省略名称时由服务使用项目文件夹名。` : '' };
     }
     get(token: string): CreationContext | undefined {
         return this.store.row('SELECT * FROM create_contexts WHERE token=? AND current=1', token) as unknown as CreationContext | undefined;

@@ -26,7 +26,7 @@ async function fixture(t: TestContext) {
     cloud.listen(0, '127.0.0.1'); await once(cloud, 'listening');
     const address = cloud.address(); assert.ok(address && typeof address !== 'string');
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
-    service.configure({ apiKey: 'fixture-key', personalBaseUrl: `http://127.0.0.1:${address.port}/api/openmem/v1`, baseUrl: 'http://127.0.0.1:1/project' });
+    service.configure({ apiKey: 'fixture-key', baseUrl: `http://127.0.0.1:${address.port}/api/openmem/v1` });
     const local = createLocalServer(service); local.listen(0, '127.0.0.1'); await once(local, 'listening');
     const localAddress = local.address(); assert.ok(localAddress && typeof localAddress !== 'string');
     t.after(async () => {
@@ -43,7 +43,7 @@ async function fixture(t: TestContext) {
     return { service, calls, post, directory };
 }
 
-test('personal commands travel through local server with independent URL, response and shared Key', async t => {
+test('personal commands travel through local server with shared URL and Key with independent responses', async t => {
     const f = await fixture(t);
     const result = await f.post('/api/personal-memory', { command: 'list', input: { page: 2, size: 3 } });
     assert.equal(result.ok, true, JSON.stringify(result));
@@ -53,22 +53,53 @@ test('personal commands travel through local server with independent URL, respon
     assert.equal(result.data.data.memory_detail_list[0].memory, 'personal fact');
 });
 
+test('search never infers cloud Agent or conversation fields from host or configured defaults', async t => {
+    const f = await fixture(t);
+    f.service.configure({ personalDefaults: { agent_id: 'default-agent', conversation_id: 'default-conversation' } });
+    assert.equal((await f.post('/api/personal-memory', { command: 'search', input: { query: 'standalone' } })).ok, true);
+    const { createContext: context } = await f.service.createContext({ agentType: 'qwen-code', nativeSessionId: 'search-host',
+        cwd: f.directory, event: 'turn-start', turnKey: 'one' });
+    assert.equal((await f.post('/api/search', { context, query: 'host' })).ok, true);
+    for (const { body } of f.calls) {
+        assert.equal(Object.hasOwn(body, 'conversation_id'), false);
+        assert.equal(Object.hasOwn(body, 'agent_id'), false);
+        assert.equal(body.user_id, 'memos-cli');
+    }
+    const explicit = await f.post('/api/personal-memory', { command: 'search', input: { query: 'explicit', conversation_id: 'source' } });
+    assert.equal(explicit.ok, true);
+    assert.equal(f.calls.at(-1)!.body.conversation_id, 'source');
+});
+
+test('standalone add does not fabricate a default conversation while host add retains provenance', async t => {
+    const f = await fixture(t);
+    assert.equal((await f.post('/api/personal-memory', { command: 'add', input: { messages: [{ role: 'user', content: 'remember' }] } })).ok, true);
+    assert.equal(Object.hasOwn(f.calls[0]!.body, 'conversation_id'), false);
+    const { createContext: context } = await f.service.createContext({ agentType: 'qwen-code', nativeSessionId: 'add-host',
+        cwd: f.directory, event: 'turn-start', turnKey: 'one' });
+    assert.equal((await f.post('/api/add', { context, text: 'host fact' })).ok, true);
+    assert.equal(f.calls[1]!.body.conversation_id, 'qwen-code:add-host');
+    assert.equal(f.calls[1]!.body.agent_id, 'qwen-code');
+});
+
 test('unbound host search and add use personal memory while stale contexts and explicit Spaces never fall back', async t => {
     const f = await fixture(t);
     const identity = { agentType: 'qwen-code', nativeSessionId: 'host-session', cwd: f.directory, event: 'turn-start', turnKey: 'one' };
     const { createContext: context } = await f.service.createContext(identity);
     const search = await f.post('/api/search', { context, query: 'fact' });
     assert.equal(search.ok, true, JSON.stringify(search));
-    assert.deepEqual(search.data, { content: 'personal fact' });
+    assert.deepEqual(search.data, { content: '- [personal memory_id="memory"] personal fact' });
     const add = await f.post('/api/add', { context, text: 'remember' });
     assert.equal(add.ok, true, JSON.stringify(add));
     assert.equal(add.data.taskId, 'personal-task');
     for (const { body } of f.calls) {
         assert.equal(body.user_id, 'memos-cli');
-        assert.equal(body.conversation_id, 'qwen-code:host-session');
         assert.equal('space_ids' in body, false);
         assert.equal('allow_memory_view' in body, false);
     }
+    assert.equal(Object.hasOwn(f.calls[0]!.body, 'conversation_id'), false);
+    assert.equal(Object.hasOwn(f.calls[0]!.body, 'agent_id'), false);
+    assert.equal(f.calls[1]!.body.conversation_id, 'qwen-code:host-session');
+    assert.equal(f.calls[1]!.body.agent_id, 'qwen-code');
     const count = f.calls.length;
     assert.equal((await f.post('/api/add', { context, text: 'bad', spaceId: 'unbound' })).ok, false);
     await f.service.createContext({ ...identity, turnKey: 'two' });
@@ -85,15 +116,15 @@ test('a bound project cannot silently use personal list and a connection failure
     assert.deepEqual(f.calls, []);
 });
 
-test('admin exposes cloud CLI keys without credentials and changing personal URL leaves project binding active', async t => {
+test('admin exposes cloud CLI keys without credentials and changing the shared URL deactivates old-connection bindings', async t => {
     const f = await fixture(t);
     const { scopeId } = f.service.store.bindProject('Project', f.directory, 'space', f.service.config.value.baseUrl, 'qwen-code');
     const connection = f.service.store.binding(scopeId)!.connectionId;
-    const set = await f.post('/api/admin', { command: 'config set', input: { key: 'platform.base_url', value: 'http://localhost/new-personal' } });
+    const set = await f.post('/api/admin', { command: 'config set', input: { key: 'platform.base_url', value: 'http://localhost/new-cloud' } });
     assert.equal(set.ok, true, JSON.stringify(set));
-    assert.equal(f.service.config.value.personalBaseUrl, 'http://localhost/new-personal');
+    assert.equal(f.service.config.value.baseUrl, 'http://localhost/new-cloud');
     assert.equal(f.service.store.binding(scopeId)!.connectionId, connection);
-    assert.ok(f.service.store.memory.get(scopeId)?.enabledAt);
+    assert.equal(f.service.store.memory.get(scopeId)?.enabledAt, null);
     const key = await f.post('/api/admin', { command: 'config get', input: { key: 'platform.api_key' } });
     assert.equal(key.ok, true);
     assert.equal(JSON.stringify(key).includes('fixture-key'), false);
@@ -126,9 +157,12 @@ test('fixed user upgrade preserves same-account bindings and restartability with
     await reloaded.stop();
 });
 
-test('personal search exposes only body text across supported response envelopes', () => {
+test('personal search retains body and only memory ID across supported response envelopes', () => {
     const entries = [
-        { memory_id: 'hidden-id', memory: 'fact', sources: [{ conversation_id: 'hidden-source' }] },
+        { memory_id: 'memory-id', id: 'ignored-id', memory: 'fact', sources: [{ conversation_id: 'hidden-source' }] },
+        { id: 'fallback-id', content: 'id fallback\ncontinued', space_id: 'hidden-space', conversation_id: 'hidden-conversation' },
+        { memory_id: ' ', id: 'valid-id', text: 'blank primary ID' },
+        { memory_id: 42, id: 'string-id', content: 'invalid primary ID' },
         { content: 'current body', metadata: { private: 'hidden-metadata' } },
         { content: '  ', memory: 'legacy body' },
         { text: 'text body' },
@@ -143,7 +177,10 @@ test('personal search exposes only body text across supported response envelopes
         null,
         { content: { text: 'hidden object body' } },
     ];
-    const expected = 'fact\n\ncurrent body\n\nlegacy body\n\ntext body\n\nmemory value\n\npreference body\n\ntool body\n\nexperience body\n\nplain body';
+    const expected = '- [personal memory_id="memory-id"] fact\n\n- [personal memory_id="fallback-id"] id fallback\n  continued'
+        + '\n\n- [personal memory_id="valid-id"] blank primary ID\n\n- [personal memory_id="string-id"] invalid primary ID'
+        + '\n\n- [personal] current body\n\n- [personal] legacy body\n\n- [personal] text body\n\n- [personal] memory value'
+        + '\n\n- [personal] preference body\n\n- [personal] tool body\n\n- [personal] experience body\n\n- [personal] plain body';
     for (const response of [{ code: 0, results: entries }, { code: 0, data: entries },
         { code: 0, data: { memory_detail_list: entries } }])
         assert.equal(personalSearchContent(response), expected);
@@ -152,21 +189,24 @@ test('personal search exposes only body text across supported response envelopes
         preference_detail_list: [{ preference: 'preference' }],
         tool_memory_detail_list: [{ tool_value: 'tool' }],
         skill_detail_list: [{ content: 'skill' }],
-    } }), 'memory\n\npreference\n\ntool\n\nskill');
-    assert.equal(personalSearchContent({ content: 'direct body', metadata: { content: 'hidden' } }), 'direct body');
+        profile_detail_list: [{ id: 'profile-id', content: 'profile' }],
+        event_detail_list: [{ memory_id: 'event-id', content: 'event' }],
+    } }), '- [personal] memory\n\n- [personal] preference\n\n- [personal] tool\n\n- [personal] skill'
+        + '\n\n- [personal memory_id="profile-id"] profile\n\n- [personal memory_id="event-id"] event');
+    assert.equal(personalSearchContent({ content: 'direct body', metadata: { content: 'hidden' } }), '- [personal] direct body');
     for (const response of [{ code: 0, data: [] }, { code: 0, results: [] },
         { code: 0, data: { memory_detail_list: [{ id: 'no-body' }, { content: '  ' }] } },
         { code: 0, data: { content: '  ' } }])
         assert.equal(personalSearchContent(response), '');
 });
 
-test('terminal personal search projects body text while list and show retain their response', async t => {
+test('terminal personal search projects body and memory ID while list and show retain their response', async t => {
     const f = await fixture(t);
     const result = await f.post('/api/personal-memory', { command: 'search', input: { query: 'fact' } });
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.deepEqual(result.data, { content: 'personal fact' });
+    assert.deepEqual(result.data, { content: '- [personal memory_id="memory"] personal fact' });
     assert.equal(f.calls[0]?.path, '/api/openmem/v1/search/memory');
-    assert.equal(f.calls[0]?.body.conversation_id, 'memos-cli-default');
+    assert.equal(Object.hasOwn(f.calls[0]!.body, 'conversation_id'), false);
     for (const [command, input] of [['list', {}], ['show', { memory_id: 'memory' }]] as const) {
         const response = await f.post('/api/personal-memory', { command, input });
         assert.equal(response.ok, true, JSON.stringify(response));

@@ -59,9 +59,9 @@
               </div>
               <div id="project-space-panel" role="tabpanel" aria-labelledby="space-mode-create">
                 <div class="project-space-entry" id="project-space-entry">
-                  <label id="space-create-field">Space 名称<input name="spaceName" required disabled placeholder="例如：MemOS 开发记忆" autocomplete="off" aria-describedby="project-space-help"></label>
+                  <label id="space-create-field">Space 名称（选填）<input name="spaceName" disabled placeholder="留空使用项目文件夹名" autocomplete="off" aria-describedby="project-space-help"></label>
                   <label id="space-bind-field" hidden>Space ID<input name="spaceId" disabled placeholder="输入要绑定的 Space ID" spellcheck="false" autocomplete="off" aria-describedby="project-space-help"></label>
-                  <label id="space-domain-field">Domain<div class="project-domain-control"><select name="domain" required disabled aria-describedby="project-space-help"><option value="">请选择 Domain</option><option value="编程">编程</option><option value="办公">办公</option><option id="project-domain-custom-option" value="custom">自定义…</option></select><button id="project-domain-edit" class="secondary" type="button" hidden aria-label="编辑自定义 Domain">编辑</button></div></label>
+                  <label id="space-domain-field">Domain（选填）<div class="project-domain-control"><select name="domain" disabled aria-describedby="project-space-help"><option value="">不指定 Domain</option><option value="编程">编程</option><option value="办公">办公</option><option id="project-domain-custom-option" value="custom">自定义…</option></select><button id="project-domain-edit" class="secondary" type="button" hidden aria-label="编辑自定义 Domain">编辑</button></div></label>
                   <button type="submit" disabled><span id="project-submit-label">新建并绑定</span></button>
                 </div>
                 <p id="project-space-help" class="hint" role="status" hidden></p>
@@ -89,11 +89,13 @@
       </form>
     </dialog>
     <section id="memories" class="page" hidden>
-      <div class="memory-intro"><p>按项目浏览话题与完整记忆内容</p><span class="badge">只读</span></div>
-      <p class="hint memory-demo">当前为示例数据，云端记忆同步尚未接入。</p>
-      <div class="memory-toolbar"><strong id="memory-total" aria-live="polite"></strong><div class="memory-filters"><input id="memory-search" type="search" placeholder="搜索项目名称、项目 ID 或 Topic" aria-label="搜索项目名称、项目 ID 或 Topic"><select id="memory-project" aria-label="筛选项目"><option value="">全部项目</option></select></div></div>
-      <div class="memory-table-wrap"><table class="memory-table"><thead><tr><th scope="col">项目名称</th><th scope="col">项目 ID</th><th scope="col">Topic <span>记忆主题</span></th></tr></thead><tbody id="memory-list"></tbody></table></div>
-      <div id="memory-pagination"></div><p class="hint">点击 Topic 查看记忆详情</p>
+      <div class="memory-table-scroll">
+        <table class="memory-table" aria-label="记忆列表">
+          <thead><tr><th scope="col">Space 名称</th><th scope="col">Topic</th><th scope="col">Topic 描述</th></tr></thead>
+          <tbody id="memory-topics"></tbody>
+        </table>
+      </div>
+      <div class="memory-table-footer"><span id="memory-topic-count" class="hint" aria-live="polite"></span><div id="memory-topic-pages"></div></div>
     </section>
     <section id="sessions" class="page" hidden>
       <form id="session-filters" class="trace-scopebar" aria-label="会话范围筛选">
@@ -110,9 +112,14 @@
     <section id="agents" class="page" hidden><div id="agent-notice" class="notice" role="status" aria-live="polite" hidden></div><div id="agent-list" class="card-grid"></div></section>
     <footer><span id="updated-at"></span></footer>
   </main>
-  <dialog id="memory-dialog" class="viewer-drawer memory-drawer" aria-labelledby="memory-title">
-    <div class="viewer-drawer-header"><div class="memory-detail-heading"><h2 id="memory-title">记忆详情</h2><span class="badge">只读</span></div><button id="close-memory" class="text-button" type="button" aria-label="关闭记忆详情">关闭 ×</button></div>
-    <div id="memory-detail" class="viewer-drawer-body"></div>
+  <dialog id="memory-dialog" class="viewer-drawer memory-drawer" aria-labelledby="memory-entry-title">
+    <div class="viewer-drawer-header"><div><p id="memory-context" class="hint"></p><h2 id="memory-entry-title">Topic 详情</h2></div><button id="close-memory" type="button" class="text-button">关闭 ×</button></div>
+    <div class="viewer-drawer-body">
+      <p id="memory-summary"></p>
+      <div class="memory-detail-controls"><div id="memory-types" role="group" aria-label="记录分类"></div><button id="refresh-memory-entries" type="button" class="text-button">刷新</button></div>
+      <div id="memory-detail-notice" class="notice error" role="alert" hidden></div>
+      <div id="memory-entries" aria-live="polite"></div><div id="memory-entry-pages"></div>
+    </div>
   </dialog>
   <dialog id="settings-dialog" class="viewer-drawer" aria-labelledby="settings-title">
     <div class="viewer-drawer-header"><h2 id="settings-title">设置</h2><button id="close-settings" class="text-button" type="button" aria-label="关闭设置">关闭 ×</button></div>

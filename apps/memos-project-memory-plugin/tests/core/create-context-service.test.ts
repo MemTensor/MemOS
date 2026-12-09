@@ -40,10 +40,10 @@ async function fixture(t: TestContext) {
 
 const identity = { agentType: 'qwen-code', nativeSessionId: 'native-main', cwd: '/work/dialog-project', event: 'turn-start', turnKey: 'input-1' };
 
-test('concurrent and restarted retries return the original creation result without making another Space', async t => {
+for (const parameters of [{}, { name: '唯一空间', domain: '编程' }]) test(`concurrent and restarted retries ${Object.keys(parameters).length ? 'with explicit options' : 'without options'} return the original creation result without making another Space`, async t => {
   const { service, server, post, start, creationCount } = await fixture(t);
   const context = (await post('create-context', identity)).body.createContext;
-  const input = { context, name: '唯一空间', domain: '编程' };
+  const input = { context, ...parameters };
   const [first, second] = await Promise.all([post('create', input), post('create', input)]);
   assert.equal(first.body.status, 'CREATED'); assert.deepEqual(second.body, first.body);
   await new Promise<void>(resolve => server.close(() => resolve())); service.close();

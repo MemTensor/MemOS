@@ -46,13 +46,13 @@ async function setup(t: test.TestContext, targets = ['A', 'B']) {
     await rm(home, {recursive: true, force: true});
   });
   const source = {agentType: 'copilot-cli', nativeSessionId: 'current-session', nativeTurnId: 'current-turn', cwd: home, event: 'turn-start' as const};
-  service.configure({baseUrl: cloudUrl, personalBaseUrl: cloudUrl, apiKey: 'fixture-key', apiMode: 'engineering', authMode: 'none'});
+  service.configure({baseUrl: cloudUrl, apiKey: 'fixture-key', authMode: 'none'});
   for (const id of targets) service.store.bindProject('fixture', home, id, cloudUrl, source.agentType);
   const token = (await service.createContext(source)).createContext;
   await service.event(source);
   const defaultEnv = {PATH: process.env.PATH, MEMOS_PM_URL: url, MEMOS_PM_DATA_DIR: home, COPILOT_AGENT_SESSION_ID: source.nativeSessionId};
-  async function invoke(args: string[], stdin?: string, env: NodeJS.ProcessEnv = defaultEnv) {
-    const proc = spawn(process.execPath, [cli, 'add', ...args], {env, cwd: home, stdio: ['pipe', 'pipe', 'pipe']});
+  async function invoke(args: string[], stdin?: string, env: NodeJS.ProcessEnv = defaultEnv, command = 'add') {
+    const proc = spawn(process.execPath, [cli, command, ...args], {env, cwd: home, stdio: ['pipe', 'pipe', 'pipe']});
     let stdout = '', stderr = '';
     proc.stdout.on('data', chunk => stdout += chunk);
     proc.stderr.on('data', chunk => stderr += chunk);
@@ -63,6 +63,60 @@ async function setup(t: test.TestContext, targets = ['A', 'B']) {
   }
   return {home, url, token, service, source, defaultEnv, writes, responses, invoke};
 }
+
+test('correct wraps the original ID, correction and reason in a user message and uses bound add deliveries', async t => {
+  const f = await setup(t);
+  const correction = {content: "规则改为 '400 不重试'\n保留 $HOME 原文", reason: '依据：已核对测试结果'};
+  const result = await f.invoke(['--memory-id', 'memory::cube', '--input', '-', '--space-id', 'B'], JSON.stringify(correction), f.defaultEnv, 'correct');
+  assert.equal(result.code, 0, JSON.stringify(result.value));
+  assert.equal(result.value.status, 'ACCEPTED');
+  assert.deepEqual(result.value.data.deliveries, [{spaceId: 'B', status: 'accepted', taskId: 'task-B'}]);
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(f.writes[0]!.space_ids, ['B']);
+  assert.deepEqual(f.writes[0]!.messages, [{role: 'user', content: `记忆修订\n原记忆 ID：memory::cube\n修订内容：${correction.content}\n修订原因：${correction.reason}`}]);
+
+  f.responses.set('A', 400);
+  const partial = await f.invoke(['--memory-id', 'memory::cube', '--input', '-'], JSON.stringify(correction), f.defaultEnv, 'correct');
+  assert.equal(partial.code, 1);
+  assert.equal(partial.value.status, 'PARTIAL');
+  assert.ok(partial.value.data.deliveries.some((d: {taskId?: string}) => d.taskId === 'task-B'));
+  assert.equal(f.writes.length, 3);
+});
+
+test('correct reuses personal add without bindings or host identity and reads JSON files', async t => {
+  const f = await setup(t, []);
+  const file = join(f.home, 'correction.json');
+  await writeFile(file, JSON.stringify({content: '当前事实', reason: '用户提供的新依据'}));
+  const args = ['--memory-id', 'original-id', '--input', file];
+  for (const env of [f.defaultEnv, {PATH: process.env.PATH, MEMOS_PM_URL: f.url, MEMOS_PM_DATA_DIR: f.home}]) {
+    const result = await f.invoke(args, undefined, env, 'correct');
+    assert.equal(result.code, 0, JSON.stringify(result.value));
+    assert.ok(JSON.stringify(result.value).includes('task-personal'));
+  }
+  assert.equal(f.writes.length, 2);
+  for (const write of f.writes) {
+    assert.equal(write.space_ids, undefined);
+    assert.deepEqual(write.messages, [{role: 'user', content: '记忆修订\n原记忆 ID：original-id\n修订内容：当前事实\n修订原因：用户提供的新依据'}]);
+  }
+});
+
+test('correct rejects malformed materials, unauthorized targets and expired host identity without uploading', async t => {
+  const f = await setup(t);
+  for (const input of ['{invalid', '{}', '[]', '{"content":"x"}', '{"content":" ","reason":"y"}', '{"content":"x","reason":1}', '{"content":"x","reason":"y","space_ids":["foreign"]}']) {
+    const result = await f.invoke(['--memory-id', 'm', '--input', '-'], input, f.defaultEnv, 'correct');
+    assert.equal(result.value.status, 'INVALID_INPUT');
+  }
+  const input = JSON.stringify({content: 'x', reason: 'y'});
+  for (const args of [['--input', '-'], ['--memory-id', 'm', '--memory-id', 'n', '--input', '-']]) {
+    const result = await f.invoke(args, input, f.defaultEnv, 'correct');
+    assert.equal(result.value.status, 'INVALID_INPUT');
+  }
+  const foreign = await f.invoke(['--memory-id', 'm', '--input', '-', '--space-id', 'foreign'], input, f.defaultEnv, 'correct');
+  assert.equal(foreign.value.status, 'NOT_BOUND');
+  const stale = await f.invoke(['--memory-id', 'm', '--input', '-'], input, {...f.defaultEnv, MEMOS_PM_BIND_SESSION: 'invalid-json'}, 'correct');
+  assert.equal(stale.value.status, 'CONTEXT_MISSING');
+  assert.equal(f.writes.length, 0);
+});
 
 test('add text submits once to every bound Space and returns the actual per-Space task IDs', async t => {
   const f = await setup(t);

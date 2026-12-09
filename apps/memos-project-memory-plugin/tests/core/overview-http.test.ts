@@ -26,6 +26,7 @@ async function fixture(t: TestContext) {
     const previousBlocking = (profile as any).sessionStartBlocking;
     (profile as any).sessionStartBlocking = false;
     let reads = 0;
+    const searchRequests: Record<string, unknown>[] = [];
     let overviewText = 'cached overview';
     let failedSpace: string | undefined;
     let held: { started: ReturnType<typeof deferred<void>>; result: ReturnType<typeof deferred<ReturnType<typeof overview>>> } | undefined;
@@ -47,11 +48,12 @@ async function fixture(t: TestContext) {
             if (pending) { pending.started.resolve(); data = await pending.result.promise; }
             else data = { topic_detail_list: [{ ...overview(overviewText).topic_detail_list[0], id: 'topic:' + body.space_id }] };
         } else if (endpoint === 'search/memory') {
-            data = { topic_detail_list: body.query === 'missing' ? [{ topic_name: 'title only' }] : [
-                { id: 'shared', topic_summary: '摘要', topic_description: '第一行\n第二行', decisions: ['private metadata'],
+            searchRequests.push(body);
+            data = { project_detail_list: { topics: body.query === 'missing' ? [{ topic_name: 'title only' }] : [
+                { id: 'shared', content: '摘要\n第一行\n第二行', decisions: ['private metadata'],
                     sources: [{conversation_id: 'source-chat', message_id: 'private-message'}], history: [{content: 'private-history'}] },
-                { id: 'shared', topic_summary: '', topic_description: '只有描述' },
-            ] };
+                { id: 'shared', content: '只有描述' },
+            ], decisions: [], experiences: [], timelines: [], episodes: [], messages: [] } };
         } else { response.writeHead(404); response.end(); return; }
         response.writeHead(200, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({ code: 0, data }));
@@ -88,7 +90,7 @@ async function fixture(t: TestContext) {
         const next = { started: deferred<void>(), result: deferred<ReturnType<typeof overview>>() }; held = next;
         return { started: next.started.promise, release: (text: string) => next.result.resolve(overview(text)) };
     };
-    return { service, post, start, bind, expire, hold, url: `http://127.0.0.1:${address.port}`, directory, reads: () => reads,
+    return { service, post, start, bind, expire, hold, url: `http://127.0.0.1:${address.port}`, directory, reads: () => reads, searchRequests,
         failNextOverview: (spaceId = '*') => { failedSpace = spaceId; },
         setOverview: (text: string) => { overviewText = text; } };
 }
@@ -157,7 +159,7 @@ test('search CLI returns and stores the same compact text from the cloud once, i
     });
     const entry = fileURLToPath(new URL('../../src/cli/index.ts', import.meta.url));
     for (const [query, status, content] of [
-        ['match', 'FOUND', '- [topics id="shared"] 摘要\n  第一行\n  第二行\n  来源 conversation_id="source-chat"\n\n- [topics id="shared"] 只有描述'],
+        ['match', 'FOUND', '项目记忆\n- [topics id="shared"] 摘要\n  第一行\n  第二行\n  来源 conversation_id="source-chat"\n\n- [topics id="shared"] 只有描述'],
         ['missing', 'EMPTY', ''],
     ] as const) {
         const { stdout } = await promisify(execFile)(process.execPath, [
@@ -167,4 +169,5 @@ test('search CLI returns and stores the same compact text from the cloud once, i
         const rows = f.service.store.rows("SELECT content,data,status FROM recalls WHERE kind='search' AND query=?", query);
         assert.deepEqual(rows.map(row => ({ ...row })), [{ content, data: null, status: 'returned' }]);
     }
+    assert.deepEqual(f.searchRequests, ['match', 'missing'].map(query => ({ user_id: 'memos-cli', query, space_ids: ['space'], include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] })));
 });

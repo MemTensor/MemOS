@@ -193,6 +193,14 @@ export class DoubaoHost {
     if (conversation && singleton(conversation.roots) === cwd) return conversation.title;
   }
   active(sessionId: string, answerId: string) { return this.index.resolve(sessionId,answerId,true); }
+  activeTurns(): DoubaoTurn[] {
+    const turns: DoubaoTurn[] = [];
+    for (const [sid, conversation] of this.index.conversations) for (const aid of conversation.answers.keys()) {
+      const turn = this.active(sid, aid);
+      if (turn) turns.push(turn);
+    }
+    return turns;
+  }
   completed(sessionId?: string): CompletedDoubaoTurn[] {
     const turns: CompletedDoubaoTurn[] = [];
     const ids = sessionId === undefined ? this.index.conversations.keys() : [sessionId];

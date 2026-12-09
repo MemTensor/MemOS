@@ -14,7 +14,7 @@ import { getProfile } from '../../../src/adapters/registry.ts';
 const exec = promisify(execFile);
 const cli = new URL('../../../src/cli/index.ts', import.meta.url);
 
-test('Doubao installs the full Skill suite, preserves user edits, and detects missing or edited files', async t => {
+test('Doubao repairs the bundled Skill suite and preserves subsequent user edits on uninstall', async t => {
   const home = await mkdtemp(join(tmpdir(), "memos-doubao's home-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const profile = getProfile('doubao-work');
@@ -36,9 +36,14 @@ test('Doubao installs the full Skill suite, preserves user edits, and detects mi
   await writeFile(skill, 'user-owned');
   assert.equal(await adapterInstalled(profile, options), true);
   assert.equal(await isNativeInstalled(profile, options), false);
-  await assert.rejects(installAdapter(profile.id, options), /not owned/);
+  await installAdapter(profile.id, options);
+  assert.equal(await readFile(skill, 'utf8'), await readFile(new URL('../../../skills/memos-memory/SKILL.md', import.meta.url), 'utf8'));
+  assert.equal(await isNativeInstalled(profile, options), true);
+  await writeFile(skill, 'new user edit after repair');
+  assert.equal(await isNativeInstalled(profile, options), false);
   await uninstallAdapter(profile.id, options);
-  assert.equal(await readFile(skill, 'utf8'), 'user-owned');
+  assert.equal(await readFile(skill, 'utf8'), 'new user edit after repair');
+  assert.equal(await adapterInstalled(profile, options), false);
 });
 
 test('installed Doubao CLI resolves native identity before submitting the literal question to shared search', async t => {

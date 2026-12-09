@@ -88,7 +88,7 @@ test('uninstalling an absent adapter is a no-op even if another manifest needs r
 });
 
 for (const id of ['doubao-work', 'deepseek-harness']) {
-  test(`${id} stays discoverable when missing or edited files need repair or uninstall`, async t => {
+  test(`${id} stays discoverable for repair and preserves subsequent user edits on uninstall`, async t => {
     const options = await fixture(t), profile = getProfile(id);
     const installed = await installAdapter(id, options);
     const skill = installed.files.find(path => path.endsWith('/memos-memory/SKILL.md'))!;
@@ -101,9 +101,13 @@ for (const id of ['doubao-work', 'deepseek-harness']) {
     await writeFile(skill, 'user edit');
     assert.equal(await adapterInstalled(profile, options), true);
     assert.equal(await isNativeInstalled(profile, options), false);
-    await assert.rejects(installAdapter(id, options), /not owned/);
+    await installAdapter(id, options);
+    assert.equal(await readFile(skill, 'utf8'), await readFile(new URL('../../skills/memos-memory/SKILL.md', import.meta.url), 'utf8'));
+    assert.equal(await isNativeInstalled(profile, options), true);
+    await writeFile(skill, 'new user edit after repair');
+    assert.equal(await isNativeInstalled(profile, options), false);
     await uninstallAdapter(id, options);
-    assert.equal(await readFile(skill, 'utf8'), 'user edit');
+    assert.equal(await readFile(skill, 'utf8'), 'new user edit after repair');
     assert.equal(await adapterInstalled(profile, options), false);
   });
 }

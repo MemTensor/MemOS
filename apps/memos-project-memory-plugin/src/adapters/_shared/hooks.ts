@@ -5,7 +5,7 @@ import { join, resolve, sep, basename } from 'node:path';
 import { appendFile, readFile, readdir } from 'node:fs/promises';
 import { statSync, type Stats } from 'node:fs';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../types.ts';
-import { object, textField, readTranscript, captureEvent } from './transcript.ts';
+import { object, textField, readTranscript, captureEvent, isoTime } from './transcript.ts';
 import { normalizeTaskTrace } from './task-trace.ts';
 import { claudeNotification } from '../claude-code/hooks.ts';
 import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
@@ -229,7 +229,7 @@ export async function processHook(agentType:string,input:unknown,options:{event?
  const rawInput=object(input),nativeTurnId=textField(rawInput,'prompt_id','promptId','generation_id','turn_id','turnId');
  const submissionKey=isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(receipt.timestamp??receipt.createdAt)}`:undefined;
  let metadata=createIdentity({agentType,...identity,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',
-  nativeTurnId,turnKey:submissionKey,createdAt:receipt.createdAt});
+  nativeTurnId,turnKey:submissionKey,createdAt:isoTime(rawInput.chat_time ?? rawInput.timestamp ?? object(rawInput.message).chat_time) ?? receipt.createdAt});
 
  let creation:CreateCallContext|undefined;
  if(createRequest) {

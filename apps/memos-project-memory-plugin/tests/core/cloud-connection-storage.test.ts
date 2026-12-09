@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Configuration } from '../../src/config/config.ts';
@@ -36,7 +36,7 @@ CREATE TABLE delivery_old(batchId TEXT NOT NULL REFERENCES batches(id),baseUrl T
 INSERT INTO delivery_old SELECT batchId,baseUrl,spaceId,kind,status,attempts,taskId,processingStatus,error FROM batch_deliveries;
 DROP TABLE batch_deliveries; ALTER TABLE delivery_old RENAME TO batch_deliveries;`);
     db.close();
-    Object.assign(config.value, { apiMode: 'algorithm', authMode: 'none', cloudProjectId: 'test1' });
+    config.update({ authMode: 'none' });
     store = new Store(path, config); new Deliveries(store);
     t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
     const legacyIdentity = JSON.stringify(['engineering', config.value.baseUrl, '']);
@@ -140,4 +140,26 @@ test('snapshots with unknown legacy connection identity remain unavailable after
     const deliveries = new Deliveries(store);
     deliveries.queueLive();
     assert.deepEqual(deliveries.pending(), []);
+});
+
+
+test('retiring saved algorithm settings does not acquire their bindings as engineering bindings', t => {
+    const directory = mkdtempSync(join(tmpdir(), 'pm-retired-protocol-'));
+    let config = new Configuration(directory);
+    config.update({ baseUrl: 'http://localhost/openmem/v1', apiKey: 'fixture-key' });
+    const path = join(directory, 'memory.sqlite');
+    let store = new Store(path, config);
+    const project = store.bindProject('Project', '/fixture/project', 'space', config.value.baseUrl, 'qwen-code');
+    const parts = JSON.parse(store.connectionId());
+    parts[0] = 'algorithm'; parts[2] = 'old-project';
+    const previous = JSON.stringify(parts);
+    store.db.prepare('UPDATE bindings SET connectionId=? WHERE objectId=?').run(previous, project.scopeId);
+    store.close();
+    writeFileSync(config.path, JSON.stringify({ ...config.value, apiMode: 'algorithm', cloudProjectId: 'old-project' }));
+    config = new Configuration(directory);
+    store = new Store(path, config);
+    t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+    assert.equal(store.binding(project.scopeId)!.connectionId, previous);
+    assert.equal(store.memory.resolve('qwen-code', '/fixture/project'), undefined);
+    assert.notEqual(store.connectionId(), previous);
 });

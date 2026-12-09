@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/storage/store.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
-import { requestBodyBytes } from '../../src/cloud/protocol.ts';
+import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
 import { Configuration } from '../../src/config/config.ts';
 
 const week = 7 * 24 * 60 * 60 * 1000;
@@ -158,7 +158,7 @@ test('automatic history repacking retains the original expiry instead of extendi
     const messages = JSON.parse(String(task.messages));
     assert.equal(messages.length, 2);
     t.mock.timers.tick(week - 1000);
-    f.config.update({ uploadMaxBytes: Math.max(...messages.map((message: any) => requestBodyBytes(f.config.value, f.deliveries.request(task.sessionId, 'A', [message])))) });
+    f.config.update({ uploadMaxTokens: Math.max(...messages.map((message: any) => uploadTokens([message]))) });
     assert.ok(f.deliveries.ready(task));
     assert.equal(f.deliveries.pending().length, 2);
     assert.ok(f.deliveries.pending().every(row => row.enqueuedAt === task.enqueuedAt));

@@ -69,8 +69,8 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   let resume!: () => void, arrived!: () => void;
   const delayed = new Promise<void>(done => { resume = done; });
   const received = new Promise<void>(done => { arrived = done; });
-  const searches: {query:string; space_ids:string[]; conversation_id:string}[] = [];
-  const uploads: {space_ids:string[]; messages:{role:string; content:string}[]}[] = [];
+  const searches: {query:string; space_ids:string[]}[] = [];
+  const uploads: {space_ids:string[]; messages:{role:string; content:string | unknown[]}[]}[] = [];
   const mock = createServer(async (req,res) => {
     let text = ''; for await (const chunk of req) text += chunk;
     const input = JSON.parse(text);
@@ -81,7 +81,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
       case '/search/memory':
         searches.push(input);
         if (input.query === 'delayed') { arrived(); await delayed; }
-        data = {topic_detail_list:[{topic_summary:input.space_ids.join(',')}]}; break;
+        data = {project_detail_list:{topics:[{content:input.space_ids.join(',')}],decisions:[],experiences:[],timelines:[],episodes:[],messages:[]}}; break;
       case '/add/message': uploads.push(input); data = {success:true,task_id:'task-' + uploads.length}; break;
       case '/get/status': data = {status:'completed',task_id:input.task_id}; break;
       default: res.writeHead(404); res.end(); return;
@@ -115,12 +115,15 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   const query = (sid:string,aid:string,text:string) => invoke(url,dataDir,sid,aid,['search',text]);
   const hits = await Promise.all([query('100','301','A'),query('101','302','B'),query('102','303','also A')]);
   assert.deepEqual(hits.map(hit=>hit.status),['FOUND','FOUND','FOUND']);
+  assert.deepEqual(hits.map(hit=>hit.data.content),['项目记忆\n- [topics] alpha,alpha-copy','项目记忆\n- [topics] beta','项目记忆\n- [topics] alpha,alpha-copy']);
   const byQuery = new Map(searches.map(hit=>[hit.query,hit]));
   assert.deepEqual(byQuery.get('A')!.space_ids,['alpha','alpha-copy']);
   assert.deepEqual(byQuery.get('B')!.space_ids,['beta']);
   assert.deepEqual(byQuery.get('also A')!.space_ids,['alpha','alpha-copy']);
-  assert.notEqual(byQuery.get('also A')!.conversation_id,byQuery.get('A')!.conversation_id);
+  for (const hit of searches) assert.equal(Object.hasOwn(hit,'conversation_id'),false);
   const stored = service.store.row("SELECT id,currentTurnId FROM sessions WHERE agentType='doubao-work' AND nativeSessionId='100'")!;
+  const concurrent = service.store.row("SELECT id FROM sessions WHERE agentType='doubao-work' AND nativeSessionId='102'")!;
+  assert.notEqual(concurrent.id,stored.id,'concurrent sessions keep distinct local identities despite sharing the cloud Space');
   assert.equal((await post(url,'/api/search',{sessionId:stored.id,conversationId:stored.currentTurnId,query:'raw session IDs'})).status,'CONTEXT_MISSING');
   assert.equal((await query('100','302','wrong session')).status,'CONTEXT_MISSING');
   assert.equal((await query('103','304','unbound')).ok,false);
@@ -161,9 +164,9 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   await t.waitFor(()=>assert.equal(service.store.batches().length,3));
   await service.sync();
   const deliveries = () => uploads.map(({space_ids,messages})=>[space_ids.join(','),messages.map(m=>m.content)]).sort();
-  const first = ['A first','','selected A','A first done'], second = ['A second','A second done'];
+  const first = ['A first',[],'selected A','A first done'], second = ['A second','A second done'];
   assert.deepEqual(deliveries(),[['alpha',first],['alpha',second],['alpha-copy',first],['alpha-copy',second],
-    ['beta',['B first','','selected B','B done']]].sort());
+    ['beta',['B first',[],'selected B','B done']]].sort());
   const old = service.store.row("SELECT t.nativeKey FROM sessions s JOIN turns t ON t.id=s.currentTurnId WHERE s.nativeSessionId='100'");
   assert.equal(old?.nativeKey,'205');
   // The service misses the end event while down. Startup replays it from the log.
@@ -199,7 +202,8 @@ test('Doubao starts space management before the first binding, writes to the exa
   const server = createLocalServer(service), url = await listen(server);
   t.after(async () => { await closeServer(server); service.close(); await rm(home,{recursive:true,force:true}); });
   await service.changeAdapter('doubao-work',false);
-  service.configure({baseUrl:'http://127.0.0.1:1',authMode:'none'});
+  // Pause automatic initialization while exercising the explicit space-management workflow.
+  service.configure({baseUrl:'http://127.0.0.1:1',authMode:'none',paused:true});
   const creations: unknown[] = [], writes: string[][] = [];
   let afterWrite: (() => Promise<void>) | undefined;
   service.cloud.call = async <T>(endpoint: string, raw:unknown) => {

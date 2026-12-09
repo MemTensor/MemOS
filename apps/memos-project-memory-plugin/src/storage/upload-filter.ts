@@ -4,6 +4,7 @@ import { uploadMessages } from '../adapters/_shared/message-content.ts';
 import type { Message } from '../adapters/types.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
+import { DshToolCalls } from '../adapters/deepseek-harness/tool-calls.ts';
 
 type Trace = { sourceId?: unknown; message?: unknown; raw?: unknown; originSessionId?: unknown; nativeSessionId?: unknown; sessionId?: unknown; nativeTurnId?: unknown; conversationId?: unknown };
 type Call = { id: string; name: string; args: unknown };
@@ -43,6 +44,7 @@ function executionCommands(code: string): string[] {
 }
 /** Upload-only projection. Original rows, visible thinking and business bodies are never modified. */
 export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): T[] {
+    const dshCalls = agentType === 'deepseek-harness' ? new DshToolCalls() : undefined;
     const omitted = new Set<string>(), results = new Map<string, number>();
     const messages = rows.map(row => normalizeTaskTrace('', { sourceId: '', raw: parse(row.raw), message: object(row.message) as Message })?.message ?? { role: '', content: '' });
     for (let index = 0; index < rows.length; index++) {
@@ -109,6 +111,7 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): 
         const normalized = changed ? { ...message, content, ...(toolCalls ? { tool_calls: toolCalls } : {}) } : message;
         const id = normalized.id === undefined ? sourceMessageId(row) : undefined;
         const identified = id ? { ...normalized, id } : normalized;
-        return uploadMessages(identified).map(projected => ({ ...row, message: projected }));
+        const projected = uploadMessages(identified).map(message => ({ ...row, message }));
+        return dshCalls ? dshCalls.filter(projected) : projected;
     });
 }
