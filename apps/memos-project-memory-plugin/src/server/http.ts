@@ -58,7 +58,7 @@ export function createLocalServer(service: PluginService) {
                 }
                 body = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8') || '{}');
             }
-            await dispatchApi(service, req.method, url, body, json, runtimeRevision);
+            await dispatchApi(service, req.method, url, body, json, runtimeRevision, req.headers['x-memos-context']);
         } catch (error) {
             if (res.destroyed) return;
             if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
@@ -96,7 +96,7 @@ function pagination(params: URLSearchParams) {
     };
 }
 
-async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, runtimeRevision: string) {
+async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, runtimeRevision: string, hostContext?: unknown) {
     const path = url.pathname;
     if (path === '/api/health')
         return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION, runtimeRevision, pid: process.pid });
@@ -121,6 +121,8 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.bindDialog(body));
     if (path === '/api/unbind-project' && method === 'POST')
         return json(await service.unbindDialog(body));
+    if (path === '/api/spaces/list' && method === 'POST')
+        return json(await service.listSpaces(body, hostContext));
     if (path === '/api/project-spaces' && method === 'POST')
         return json(await service.projectSpacesDialog(body));
     if (path === '/api/bind-context' && method === 'POST')

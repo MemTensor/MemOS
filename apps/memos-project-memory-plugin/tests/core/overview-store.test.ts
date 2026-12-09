@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { Configuration } from '../../src/config/config.ts';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 
 function setup(t: TestContext) {
     const directory = mkdtempSync(join(tmpdir(), 'pm-overview-store-'));

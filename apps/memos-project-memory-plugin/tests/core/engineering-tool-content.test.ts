@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { messageRequest } from '../../src/cloud/upload.ts';
+import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
 import { requestBodyBytes } from '../../src/cloud/protocol.ts';
 import { CloudClient } from '../../src/cloud/client.ts';
 import { PersonalCloud } from '../../src/cloud/personal.ts';
@@ -74,13 +75,38 @@ test('project and personal HTTP uploads both deliver tool calls with array conte
         apiKey: 'fixture-key', authMode: 'token' } } as Configuration;
     const project = new CloudClient(config), personal = new PersonalCloud(config);
     t.after(() => { project.close(); personal.close(); });
-    const messages = failedBatch(), before = structuredClone(messages);
+    const messages = failedBatch();
+    messages[3]!.content = '';
+    const before = structuredClone(messages);
     await project.call('add/message', messageRequest('user', { id: 'session', agentType: 'deepseek-harness' }, 'space', messages));
     assert.equal((await personal.execute('add', { messages, conversation_id: 'session', async_mode: true })).ok, true);
     assert.equal(received.length, 2);
     for (const body of received) {
-        assert.deepEqual(body.messages, before.map((message, index) => index === 2 ? { ...message, content: [] } : message));
+        assert.deepEqual(body.messages, before.map((message, index) => {
+            if (index === 2) return { ...message, content: [] };
+            if (index === 3) return { ...message, content: [{ type: 'text', text: '**' }] };
+            return message;
+        }));
         assert.equal(body.async_mode, true);
     }
     assert.deepEqual(messages, before);
+});
+
+
+test('empty native tool returns use a temporary placeholder only in the upload body', () => {
+    const emptyBodies = ['', ' \n', [], [{ type: 'text', text: '' }], [{ type: 'text', text: '  ' }]];
+    for (const content of emptyBodies) {
+        const messages: Message[] = [
+            { id: 'call', role: 'assistant', content: '', tool_calls: [call], chat_time: time },
+            { id: 'empty-result', role: 'tool', content, tool_call_id: call.id, chat_time: time },
+        ];
+        const original = structuredClone(messages);
+        const request = messageRequest('user', { id: 'session', agentType: 'codex-cli' }, 'space', messages);
+        assert.deepEqual(request.messages[1], { ...original[1], content: [{ type: 'text', text: '**' }] });
+        assert.deepEqual(request.messages[0]!.tool_calls, original[0]!.tool_calls);
+        assert.deepEqual(messages, original);
+        assert.deepEqual(cloudMessages(request.messages), request.messages);
+        assert.equal(uploadTokens(messages), uploadTokens(request.messages));
+        assert.equal(uploadTokens([messages[1]!]), 1, 'the placeholder is included in the packing budget');
+    }
 });

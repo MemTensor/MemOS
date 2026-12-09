@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { mkdtempSync,rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 async function fixture(t: TestContext) {
  const dir = mkdtempSync(join(tmpdir(), 'pm-http-'));

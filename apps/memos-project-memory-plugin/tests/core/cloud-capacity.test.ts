@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { Configuration } from '../../src/config/config.ts';
 import { CloudClient } from '../../src/cloud/client.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
 function deferred() {
     let resolve!: () => void;

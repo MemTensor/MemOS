@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 function recorder() {
@@ -164,6 +164,8 @@ test('real CLI subprocesses send stdin and KB JSON via local server and support 
     });
     const cloudUrl = await listen(cloud);
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
+    configureAgent(directory, 'copilot-cli');
+    t.mock.method(service['automaticSpace'], 'ensure', async () => {});
     service.configure({ baseUrl: cloudUrl, apiKey: 'fixture-key' });
     const local = createLocalServer(service);
     const localUrl = await listen(local);

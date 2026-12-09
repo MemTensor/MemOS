@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { installAdapter, uninstallAdapter } from '../../src/adapters/installer.ts';
 import { doubaoSessionsPath } from '../../src/adapters/doubao-work/capture.ts';
 import { HistoryService } from '../../src/server/history.ts';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { ack, lifecycle, logName, metadata } from '../helpers/doubao-log.ts';
 
 async function fixture(t: TestContext) {

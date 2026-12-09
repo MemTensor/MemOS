@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Configuration } from '../../src/config/config.ts';
 import { CloudClient, type CloudFailure } from '../../src/cloud/client.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { requestBodyBytes, prepareRequest } from '../../src/cloud/protocol.ts';
 
 async function setup(t: TestContext) {

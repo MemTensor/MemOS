@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 
 function setup(t: { after: (fn: () => void) => void }) {
     const home = mkdtempSync(join(tmpdir(), 'pm-overview-service-'));
@@ -20,6 +20,7 @@ test('a creation receipt keeps no overview copy and a replay reads only the curr
         return { topic_detail_list: [{ id: 'topic', topic_summary: overview }] } as any;
     };
     const context = await service.createContext({ agentType: 'qwen-code', nativeSessionId: 'session', cwd: '/fixture/project', event: 'turn-start', turnKey: 'first' });
+    configureAgent(service['home']!, 'qwen-code');
     const input = { context: context.createContext, name: 'Space', domain: '编程' };
     const created = await service.create(input);
     assert.match(created.data!.overview!, /Sensitive old overview/);

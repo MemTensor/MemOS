@@ -1,3 +1,4 @@
+import { adapterConfigured } from '../adapters/installer.ts';
 import { isoTime } from '../adapters/_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, realpathSync } from 'node:fs';
@@ -81,12 +82,14 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         WHERE a.id=known.id AND a.localName IS NOT (s.value->>'$.name')`).run(JSON.stringify(projects));
     }
 
+    configured(agentType: string): boolean { return adapterConfigured(agentType, this.store.home); }
+
     get(id: string): MemoryScope | undefined {
         const scope = this.store.row('SELECT a.id,a.projectId,a.agentType,COALESCE(a.localName,p.name) AS name,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=?', id);
         if (!scope) return undefined;
         const binding = this.store.binding(id);
         const open = this.store.row('SELECT startedAt FROM capture_windows WHERE scopeId=? AND endedAt IS NULL', id);
-        return { ...scope, baseUrl: binding?.baseUrl ?? '', connectionId: binding?.connectionId ?? '', spaceIds: binding?.spaceIds ?? [], enabledAt: open ? String(open.startedAt) : null } as MemoryScope;
+        return { ...scope, baseUrl: binding?.baseUrl ?? '', connectionId: binding?.connectionId ?? '', spaceIds: binding?.spaceIds ?? [], enabledAt: open && this.configured(String(scope.agentType)) ? String(open.startedAt) : null } as MemoryScope;
     }
 
     all(): MemoryScope[] {
@@ -114,17 +117,17 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         if (!projectId) return undefined;
         const row = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
         const scope = row?.id ? this.get(String(row.id)) : undefined;
-        return scope?.spaceIds.length && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
+        return scope?.spaceIds.length && this.configured(agentType) && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
     }
 
     forSession(session: Pick<Session, 'objectId' | 'agentType'>): MemoryScope | undefined {
         const scope = this.get(session.objectId);
-        return scope?.agentType === session.agentType && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
+        return scope?.agentType === session.agentType && this.configured(session.agentType) && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
     }
 
     allows(scopeId: string, sourceTime: string | undefined): boolean {
         const scope = this.get(scopeId);
-        if (!sourceTime || !scope?.spaceIds.length || !this.store.matchesConnection(scope.connectionId)) return false;
+        if (!sourceTime || !scope?.spaceIds.length || !this.configured(scope.agentType) || !this.store.matchesConnection(scope.connectionId)) return false;
         const milliseconds = Date.parse(sourceTime);
         if (!Number.isFinite(milliseconds)) return false;
         const time = new Date(milliseconds).toISOString();

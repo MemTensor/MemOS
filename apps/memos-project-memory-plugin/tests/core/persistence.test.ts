@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
 test('uncertain uploads stop across restart while valid acceptance receipts finish without processing checks', async t=>{
  const directory=mkdtempSync(join(tmpdir(),'memos-persist-'));
@@ -21,10 +21,10 @@ test('uncertain uploads stop across restart while valid acceptance receipts fini
  let service=new PluginService(directory);
  t.after(async()=>{service.close();rmSync(directory,{recursive:true});await new Promise<void>(r=>cloud.close(()=>r()));});
  service.configure({baseUrl:`http://127.0.0.1:${address.port}`,apiKey:'test'});
- const project=await service.bindProject({name:'Persistence',root:'/persist',spaceId:'fixed',agentType:'test-host'});
- await service.event({agentType:'test-host',nativeSessionId:'opening',cwd:'/persist',event:'session-start'});
+ const project=await service.bindProject({name:'Persistence',root:'/persist',spaceId:'fixed',agentType:'pi'});
+ await service.event({agentType:'pi',nativeSessionId:'opening',cwd:'/persist',event:'session-start'});
  await t.waitFor(()=>assert.match(service.store.projectOverviewContent(project.scopeId)??'',/Full overview/));
- const input={agentType:'test-host',nativeSessionId:'native',cwd:'/persist',event:'turn-start' as const,turnKey:'input1'};
+ const input={agentType:'pi',nativeSessionId:'native',cwd:'/persist',event:'turn-start' as const,turnKey:'input1'};
  const first=await service.event({...input,records:[{sourceId:'source1',raw:{timestamp:new Date().toISOString(),content:'full original'},message:{role:'user',content:'full original'}}]});
  await service.event({...input,event:'turn-end'});
  await service.sync();assert.equal(sends,1);

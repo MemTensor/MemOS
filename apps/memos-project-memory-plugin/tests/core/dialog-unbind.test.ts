@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 async function fixture(t: TestContext) {
@@ -30,7 +30,7 @@ async function fixture(t: TestContext) {
   return {service,post,identity,context,bind,cloudCalls:()=>cloudCalls};
 }
 
-test('dialog unbind isolates Agents and projects, uses longest matching directory and protects unbound nested roots',async t=>{
+test('dialog unbind covers all Agents in the directory, uses longest matching directory and protects nested roots',async t=>{
   const {service,post,identity,bind,cloudCalls}=await fixture(t);
   const parent=bind('/work',identity.agentType,'same','父项目');
   const child=bind(identity.cwd,identity.agentType,'same','当前项目');
@@ -39,7 +39,7 @@ test('dialog unbind isolates Agents and projects, uses longest matching director
   assert.equal((await post({context:nested.createContext,spaceId:'same'})).status,'UNBOUND');
   assert.deepEqual(service.store.spaces(child.scopeId),[]);
   assert.deepEqual(service.store.spaces(parent.scopeId),[{spaceId:'same',name:'父项目'}]);
-  assert.deepEqual(service.store.spaces(otherAgent.scopeId),[{spaceId:'same',name:'另一个 Agent'}]);
+  assert.deepEqual(service.store.spaces(otherAgent.scopeId),[]);
   bind(identity.cwd,identity.agentType,'same','当前项目');
   service.store.createProject('未绑定子项目',identity.cwd+'/src');
   const unbound=await service.createContext({...identity,nativeSessionId:'unbound',cwd:identity.cwd+'/src/deeper'});

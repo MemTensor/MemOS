@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { access, mkdir, readFile, readdir, writeFile, rm, realpath, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -223,9 +224,17 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
  return {installed:false,files,instructions:id==='deepseek-harness'?['请重新启动 DSH，使卸载生效。']:[]};
 }
 
+export function adapterConfigured(agentType: string, home = homedir()): boolean {
+ const profile = profiles.find(profile => profile.agentId === agentType);
+ if (!profile) return false;
+ try {
+  const manifest = JSON.parse(readFileSync(manifestPath(profile, home), 'utf8'));
+  return !!manifest && typeof manifest === 'object' && !Array.isArray(manifest)
+   && Object.keys(manifest).length > 0 && manifest.installed !== false;
+ } catch { return false; }
+}
 export async function adapterInstalled(profile:AdapterProfile,options:Options={}):Promise<boolean>{
- const manifest=await json(manifestPath(profile,options.home??homedir()));
- return Object.keys(manifest).length>0&&manifest.installed!==false;
+ return adapterConfigured(profile.agentId, options.home);
 }
 /** Project discovery needs installation metadata, not host process/version probes. */
 export async function listInstalledAgents(options:Options={}):Promise<Array<AdapterProfile&{installed:true}>>{

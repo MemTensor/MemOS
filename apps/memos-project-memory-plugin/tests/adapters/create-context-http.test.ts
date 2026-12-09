@@ -7,12 +7,14 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 for (const agent of ['qwen-code', 'qwenwork-cn']) test(`${agent}: real Hook subprocess creates context while unbound and only the following user turn reaches add/message`, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'memos-hook-create-'));
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
+  configureAgent(directory, agent);
+  t.mock.method(service['automaticSpace'], 'ensure', async () => {});
   service.configure({ apiKey: 'fixture-key' });
   const calls: string[] = [];
   service.cloud.call = async <T>(endpoint: string) => {

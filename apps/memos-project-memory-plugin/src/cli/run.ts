@@ -11,15 +11,15 @@ export interface CreateResult {
     error: { message: string; spaceId?: string } | null;
 }
 export type CliResult = AddResult | SearchResult | CreateResult | BindResult | UnbindResult | SpacesResult | PersonalResult;
-export type Request = <T>(path: string, body: unknown) => Promise<T>;
-export async function run(args: string[], request: Request = serviceRequest, env: NodeJS.ProcessEnv = process.env): Promise<CliResult> {
+export type Request = <T>(path: string, body: unknown, headers?: Record<string, string>) => Promise<T>;
+export async function run(args: string[], request: Request = (path, body, headers) => serviceRequest(path, body, undefined, headers), env: NodeJS.ProcessEnv = process.env): Promise<CliResult> {
     try { args = outputOptions(args).args; }
     catch (error) { return { ok: false, status: 'INVALID_INPUT', data: null, error: { message: error instanceof Error ? error.message : '无效输出格式' } }; }
     if (!args.length || args.includes('--help') || args.includes('-h')) return { ok: true, status: 'HELP', data: { text: help(args) }, error: null };
     if (args[0] === 'space') {
         const options = args.slice(2);
         switch (args[1]) {
-            case 'list': return runPersonal(args, request, env);
+            case 'list': return listSpaces(options, request, env);
             case 'bind': return bind(options, request, env);
             case 'unbind': return unbind(options, request, env);
             case 'create': return create(options, request, env);
@@ -28,6 +28,23 @@ export async function run(args: string[], request: Request = serviceRequest, env
     if ((args[0] === 'add' || args[0] === 'correct') && hasHostIdentity(env)) return add(args.slice(1), request, env, args[0]);
     if (args[0] === 'search' && (hasHostIdentity(env) || args.includes('--session-id'))) return search(args.slice(1), request, env);
     return runPersonal(args, request, env);
+}
+
+async function listSpaces(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<PersonalResult> {
+    const fail = (status: string, message: string): PersonalResult => ({ ok: false, status, data: null, error: { message } });
+    if (args.length !== 0 && (args.length !== 2 || args[0] !== '--scope' || !['account', 'project'].includes(args[1]!)))
+        return fail('INVALID_INPUT', '用法: memos space list [--scope account|project]');
+    const scope = args[1] ?? 'account';
+    try {
+        // Host metadata selects the workspace; business input contains only scope.
+        let headers: Record<string, string> | undefined;
+        if (scope === 'project') {
+            const identity = await projectContext(request, env);
+            if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
+            headers = { 'x-memos-context': identity.context };
+        }
+        return await request<PersonalResult>('/api/spaces/list', { scope }, headers);
+    } catch { return fail('UNAVAILABLE', '空间查询暂不可用'); }
 }
 
 async function search(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<SearchResult> {

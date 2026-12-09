@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
 test('the clock upgrade discards old traces and queue state once, without rebinding or replaying', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'memos-clock-upgrade-'));

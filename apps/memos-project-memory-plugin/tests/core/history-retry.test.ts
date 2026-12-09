@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
 async function setup(t: TestContext, huge = false) {
     const dir = await mkdtemp(join(tmpdir(), 'pm-history-retry-')), sources = join(dir, 'sources');

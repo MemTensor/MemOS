@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { LOCAL_API_VERSION, currentRuntimeRevision } from '../../src/runtime/revision.ts';
 
 const run = promisify(execFile);
