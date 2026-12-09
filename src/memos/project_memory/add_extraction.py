@@ -39,6 +39,7 @@ _EXTRACT_HEAD = """[系统]
 episode_summary 开头先写成员本段要交付的具体对象（功能、接口、配置项、规则或产出物），保留原文标识符；
 成员一段里提出多项独立要求时逐项点名，不能只写其中一项。之后写成员的结论和相关资源，不写推测，{summary_limit} 字以内。
 不要补“仅为规则说明”“未见后续进展”这类对状态的套话，摘要只陈述这一段实际出现的内容。
+同一段既有团队长期约定也有本次、个人或某个分支的例外时，逐条保留原文适用范围和有依据的生效时间。不要把例外合并进团队约定。
 闲聊或没可保留的事实输出空数组。prior 只帮助理解，不能为新结论授权。
 drafts 每项给出 kind、content、message_id、quote、origin，可附 source_path（默认 /content）。
 消息的 attachments 是图片描述或文件解析文本：引用其中内容时 source_path 写该项给出的 /attachments/<i>/text，quote 取自该文本。
@@ -63,6 +64,8 @@ _KIND_RULES = {
 以下也不是 decision：复述已有的结论，或要求在 README、文档、注释里写明已有结论（如“README 里写明金额还在 journal 正文”）；
 对记忆系统本身或 Agent 记录方式的规定（如“只要改了文件就算冲突”“哪些事该记、哪些不记”）；
 实现时的执行步骤（如“目录没有就先建，再写文件”）。
+明确只在本次、当前分支或某成员个人环境生效的例外留在摘要及原文，不写成团队 decision。
+正式更新团队约定则保留新的取值、适用范围与原话给出的生效时间，用宣布变更的成员原文作证。
 成员一句话里给出几条能各自改动的规则或取值（不同对象或条件，如顺序和例外处理、温度和保存时长），
 每条单独输出一个 decision，content 只写这一条；“先到为准”这类连接条件随相关的那条保留。
 content 可以改用同一轮 Agent 回复里的规范写法或示例（如把“东八区”写成 UTC+8，写出示例文件名），
@@ -786,12 +789,17 @@ def extract_episode(
         window_carry = carry
         summary_error = None
         feedback: dict[str, Any] = {}
-        for _ in range(_EXTRACTION_ATTEMPTS):
+        for attempt in range(_EXTRACTION_ATTEMPTS):
             inputs = {**model_inputs, "validation_errors": feedback} if feedback else model_inputs
             output = hub.write("episode.extract", prompt, inputs)
             candidate, raw_drafts = output.get("episode_summary"), output.get("drafts")
             if not isinstance(candidate, str) or not isinstance(raw_drafts, list):
-                raise ModelError("Episode extraction requires episode_summary and drafts")
+                if attempt + 1 == _EXTRACTION_ATTEMPTS:
+                    raise ModelError("Episode extraction requires episode_summary and drafts")
+                feedback["schema"] = (
+                    "Return episode_summary as a string and drafts as an array (use [] when empty)."
+                )
+                continue
 
             # A repair only replaces the part of the result that has yet to pass validation.
             if not window_drafts and raw_drafts:

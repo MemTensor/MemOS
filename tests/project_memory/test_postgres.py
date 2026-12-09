@@ -48,7 +48,8 @@ def service():
         # upstream fixture had when it added these columns.
         cur.execute("""
           ALTER TABLE topics ALTER COLUMN first_chat_time SET DEFAULT now(),
-              ALTER COLUMN last_chat_time SET DEFAULT now();
+              ALTER COLUMN last_chat_time SET DEFAULT now(),
+              ALTER COLUMN extra SET DEFAULT jsonb_build_object('committed_at', now());
           INSERT INTO spaces(id,project_id,space_name)
           VALUES ('A','tenant','A'),('B','tenant','B'),('C','other','C'),('empty','tenant','Empty');
           INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
@@ -58,7 +59,7 @@ def service():
             '[{"user_ids":["author"],"conversation_id":"builder","internal":true}]','{builder}',now(),now(),
             now(),now());
           UPDATE topics SET first_chat_time='2020-01-01T01:00:00Z', last_chat_time='2020-01-02T01:00:00Z',
-                            extra='{"rank_time":"2030-01-01T00:00:00Z"}';
+                            extra=extra || '{"rank_time":"2030-01-01T00:00:00Z"}';
           UPDATE topics SET embedding='[0,1,0]';
           INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
           VALUES ('decision-1','topic_db','A','decision','release now',now(),'{}'),
@@ -281,7 +282,14 @@ def test_project_search_contract(client, service):
     assert datetime.fromisoformat(decision["history"][0]["create_time"]) == datetime.fromisoformat(
         "2021-05-01T00:00:00+00:00"
     )
-    assert project["episodes"] == project["messages"] == []
+    (episode,) = project["episodes"]
+    assert (episode["id"], episode["topic_id"], episode["content"]) == (
+        "ep",
+        "topic_db",
+        "release summary",
+    )
+    assert get(client, episode["id"]).json()["data"]["item_type"] == "episode"
+    assert project["messages"] == []
     (experience,) = search(client, "cache", relativity=0).json()["data"]["project_mem"][
         "experiences"
     ]
@@ -909,6 +917,8 @@ def test_project_search_time_window(client, service):
             UPDATE project_entries SET create_time='2021-01-01Z', update_time='2021-02-01Z';
             UPDATE messages SET create_time='2021-01-01Z', update_time='2021-02-01Z',
                                 embedding='[1,0,0]';
+            UPDATE episodes SET create_time='2021-01-01Z',
+                                first_chat_time='2021-01-01Z', last_chat_time='2021-02-01Z';
         """)
 
     def hits(condition):
@@ -918,7 +928,7 @@ def test_project_search_time_window(client, service):
 
     matched = hits({"and": [{"created_at": {"lt": "2021-02-01"}}, {"updated_at": "2021-02-01"}]})
     assert [row["id"] for row in matched["topics"]] == ["topic_db"]
-    assert matched["decisions"] and matched["messages"]
+    assert matched["decisions"] and matched["messages"] and matched["episodes"]
     for condition in (
         {"created_at": {"gte": "2021-02-01"}},
         {"or": [{"updated_at": {"gt": "2021-02-01"}}, {"updated_at": {"lt": "2021-02-01"}}]},
