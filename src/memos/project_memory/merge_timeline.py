@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from memos.project_dbs.postgres_writer import stable_entry_id
 
-from .merge_common import _extend, _timeline_sources
+from .merge_common import _extend, _timeline_sources, normalized_text
 
 
 def _timeline_refs(row: dict) -> tuple:
@@ -22,12 +22,30 @@ def _timeline_refs(row: dict) -> tuple:
     )
 
 
+def _covered_by_progress(topic: dict, draft: dict, episode_id: str) -> bool:
+    """The Episode's own decision change already states this report: one event, one entry."""
+    text = normalized_text(draft.get("content"))
+    if not text:
+        return False
+    for row in topic.get("timeline") or []:
+        if not row.get("derived_from") or row.get("episode_id") != episode_id:
+            continue
+        derived = normalized_text(row.get("derived_content"))
+        if derived and (derived in text or text in derived):
+            return True
+    return False
+
+
 def prepare_timeline(
     topic: dict, episode: dict, draft: dict, touched: set[str] | None = None
 ) -> bool:
     """Append one timeline draft to `topic`; False when the same statement is already there.
 
+    A draft repeating a decision change of the same Episode is that change's progress entry,
+    which the decision merge already wrote (`derived_from`); it is not appended twice.
     `touched` receives the id of the appended entry, for the entry-level retry."""
+    if _covered_by_progress(topic, draft, episode["id"]):
+        return False
     refs = _timeline_refs(draft)
     if refs and any(_timeline_refs(row) == refs for row in topic.get("timeline") or []):
         return False
