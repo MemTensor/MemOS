@@ -150,7 +150,7 @@ def test_create_then_get_full_topic(db, space):
     ]
     (d,) = topic.decisions
     assert d.id and d.version == 1 and d.create_time and d.update_time
-    assert (d.topic_id, d.space_id, d.status) == (topic_id, space.id, EntryStatus.ACTIVE)
+    assert (d.topic_ids, d.space_id, d.status) == ([topic_id], space.id, EntryStatus.ACTIVE)
     (h,) = d.history
     assert h.id and h.id != d.id and h.reason == "改用B" and h.change_source.message_id == "m7"
     (c,) = d.conflicts
@@ -186,7 +186,7 @@ def test_get_entry_returns_decision_for_child_ids(db, space):
     (d,), (t,) = topic.decisions, topic.timeline
     for entry_id in (d.id, d.history[0].id, d.conflicts[0].id):
         got = db.get_entry(entry_id)
-        assert got == d and (got.topic_id, got.space_id) == (topic_id, space.id)
+        assert got == d and (got.topic_ids, got.space_id) == ([topic_id], space.id)
     assert db.get_entry(t.id) == t
     assert db.get_entry("missing") is None
 

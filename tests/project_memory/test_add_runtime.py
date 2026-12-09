@@ -17,7 +17,14 @@ from memos.project_memory.add_queue import worker as worker_module
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import ModelError
 from memos.project_memory.store import RetrievalStore, Scope
-from tests.project_memory.helpers import add_store_on, drain, project_db_on
+from memos.project_memory.views import budget
+from tests.project_memory.helpers import (
+    add_store_on,
+    drain,
+    extract_reply,
+    model_hub,
+    project_db_on,
+)
 
 
 @pytest.fixture
@@ -61,22 +68,25 @@ def _drain(runtime):
 
 def _staging_hub(*, cluster=True, formation_error=False):
     """A hub that stages every Episode and clusters all of them when asked."""
-    hub = Mock()
+    hub = model_hub()
 
     def write(scope, _prompt, inputs):
-        if scope == "episode.extract":
+        if scope == "episode.summary" or scope.startswith("episode.extract."):
             (message,) = inputs["episode"]
-            return {
-                "episode_summary": "connection pool sizing " + message["content"],
-                "drafts": [
-                    {
-                        "kind": "decision",
-                        "message_id": message["id"],
-                        "quote": message["content"],
-                        "content": message["content"],
-                    }
-                ],
-            }
+            return extract_reply(
+                scope,
+                {
+                    "episode_summary": "connection pool sizing " + message["content"],
+                    "drafts": [
+                        {
+                            "kind": "decision",
+                            "message_id": message["id"],
+                            "quote": message["content"],
+                            "content": message["content"],
+                        }
+                    ],
+                },
+            )
         if scope in {"episode.assign", "episode.assign.batch"}:
             rows = inputs.get("episodes")
             if rows is None:
@@ -153,7 +163,7 @@ def test_accepted_messages_wait_in_add_jobs_for_a_worker(store, project_db):
 def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch):
     """A sync Add waits for the Workers; the timer closes due Episodes; stop leaves no thread."""
     monkeypatch.setattr(worker_module, "IDLE_SECONDS", 0.05)
-    hub = Mock()
+    hub = model_hub()
     hub.write.return_value = {"episode_summary": "", "drafts": []}
     # One connection per Worker thread in a stage transaction, plus the timer and requests.
     project_db = project_db_on(os.environ["PG_TEST_DSN"], store.schema_name, maxconn=12)
@@ -167,7 +177,7 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
         # async_mode is ignored: the request returns at once and the Workers finish it.
         assert (sync["status"], sync["success"]) == ("running", True)
         assert "memory_view" not in sync
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + budget(10)
         while runtime.status(sync["task_id"], "member")["status"] != "completed":
             assert time.monotonic() < deadline, "the Workers did not finish the Add"
             time.sleep(0.05)
@@ -176,7 +186,7 @@ def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch
         assert runtime.status(task, "alice")["status"] == "completed"
         with store.transaction() as cur:
             cur.execute("UPDATE add_jobs SET close_due_time = now() WHERE stage = 0")
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + budget(10)
         while runtime.status(task, "alice")["memory_views"]["project"]["open_episode_messages"]:
             assert time.monotonic() < deadline, "the timer did not close the due Episode"
             time.sleep(0.05)
@@ -281,6 +291,8 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
         patch.setattr(add_runtime, "prepare_merge", interrupt)
         with pytest.raises(ConnectionError):
             runtime.flush("test")
+    # The moved Episodes stay staged: their receipt is written by the carrier's S4, which the
+    # interruption skipped.
     assert store.staged_count("test") == 2
     assert len(add_runtime.pending_formation_plans(store, "test")) == 1
     assert store.read_topics("test")[0]["decisions"] == []
@@ -289,6 +301,7 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
 
     assert result["ran"] and result["created_topic_ids"] == [store.read_topics("test")[0]["id"]]
     assert len(store.read_topics("test")[0]["decisions"]) == 2
+    # The carrier's S4 wrote the receipts: nothing is left staged.
     assert store.staged_count("test") == 0
     assert add_runtime.pending_formation_plans(store, "test") == []
     assert [call.args[0] for call in hub.write.call_args_list].count("episode.formation") == 1
@@ -299,18 +312,21 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     """Formation attaches a staged disagreement and writes both users' positions."""
     original = "We set the connection pool size to 8."
     conflict = "I confirm the connection pool size should be 16."
-    hub = Mock()
+    hub = model_hub()
 
     def write(scope, _prompt, inputs):
-        if scope == "episode.extract":
+        if scope == "episode.summary" or scope.startswith("episode.extract."):
             (message,) = inputs["episode"]
-            return {
-                "episode_summary": message["content"],
-                "drafts": [{"kind": "decision", "message_id": message["id"],
-                            "quote": message["content"], "content": message["content"]}],
-            }  # fmt: skip
+            return extract_reply(
+                scope,
+                {
+                    "episode_summary": message["content"],
+                    "drafts": [{"kind": "decision", "message_id": message["id"],
+                                "quote": message["content"], "content": message["content"]}],
+                },
+            )  # fmt: skip
         if scope == "episode.assign":
-            return {"action": "stage"}
+            return {"attachments": []}
         if scope == "episode.formation":
             target = next(iter(inputs["existing_topics"]), None)
             pool = [ep["id"] for ep in inputs["episodes"] if "pool" in ep["summary"]]
@@ -360,6 +376,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert decision["history"] == []
     (dissent,) = decision["conflicts"]
     assert (dissent["content"], dissent["user_ids"]) == (conflict, ["member"])
+    # A conflict child row carries the one statement behind it.
     assert dissent["source"]["message_id"] == "member"
     assert dissent["source"]["quote"] == conflict
 
@@ -368,7 +385,6 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     (public_conflict,) = detail["conflicts"]
     assert public_conflict["sources"][0]["message_id"] == "member"
     assert public_conflict["sources"][0]["quote"] == conflict
-
     moved = store.load_episode(old["id"])
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]
@@ -437,26 +453,29 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
 
 
 def test_extraction_first_parses_attachments_still_pending(store, project_db):
-    hub = Mock()
+    hub = model_hub()
     episodes = []
 
     def write(scope, _prompt, inputs):
-        if scope != "episode.extract":
+        if not (scope == "episode.summary" or scope.startswith("episode.extract.")):
             return {"action": "stage"}
         episodes.append(inputs)
         (message,) = inputs["episode"]
-        return {
-            "episode_summary": "Latency chart reviewed",
-            "drafts": [
-                {
-                    "kind": "timeline",
-                    "content": "Reviewed a p95 latency chart.",
-                    "message_id": message["id"],
-                    "quote": "p95 latency chart",
-                    "source_path": "/attachments/0/text",
-                }
-            ],
-        }
+        return extract_reply(
+            scope,
+            {
+                "episode_summary": "Latency chart reviewed",
+                "drafts": [
+                    {
+                        "kind": "timeline",
+                        "content": "Reviewed a p95 latency chart.",
+                        "message_id": message["id"],
+                        "quote": "p95 latency chart",
+                        "source_path": "/attachments/0/text",
+                    }
+                ],
+            },
+        )
 
     hub.write.side_effect = write
     runtime = EpisodeAddRuntime(

@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs.item import AddStage
+from memos.project_dbs.postgres_writer import forget_topics
 
 from .add_attachment import reconcile_formation_plans
 from .add_store import json_value, record_event, stage_name, staged_jobs
@@ -91,6 +92,7 @@ class RelationalProjectView:
         )
         cursor.execute("DELETE FROM topics WHERE space_id = %s RETURNING id", (space_id,))
         removed = sorted(row["id"] for row in cursor.fetchall())
+        forget_topics(cursor, removed, self.store.schema_name)
         reconcile_formation_plans(cursor, space_id)
         return removed
 
@@ -117,6 +119,7 @@ class RelationalProjectView:
                 (list(topic_ids),),
             )
             removed = cursor.fetchall()
+            forget_topics(cursor, [row["id"] for row in removed], self.store.schema_name)
             for space_id in sorted({row["space_id"] for row in removed}):
                 reconcile_formation_plans(cursor, space_id)
             return sorted(row["id"] for row in removed)

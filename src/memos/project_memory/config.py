@@ -1,7 +1,7 @@
 """项目记忆自己的配置：模型、向量模型、存储。全部走 MemOS 现成的工厂（LLMFactory / EmbedderFactory）。
 
-为什么单独配：核心的 `llm` 温度是 `MOS_CHAT_TEMPERATURE`（默认 0.8），项目记忆的提示词要求温度 0；
-判别题可以用更便宜的模型。没配的项一律退回核心的配置。
+为什么单独配：核心的 `llm` 温度是 `MOS_CHAT_TEMPERATURE`（默认 0.8），项目记忆的提示词要求温度 0。
+没配的项一律退回核心的配置。一个部署只有一个大模型和一个 Jev，不按调用点分模型。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -12,8 +12,10 @@
 | PROJECT_MEMORY_LLM_TEMPERATURE | 0 | |
 | PROJECT_MEMORY_LLM_MAX_TOKENS | 4096 | |
 | PROJECT_MEMORY_LLM_THINKING_MODE | 提供方默认 | OpenAI 兼容 Chat Completions 的 thinking.type，可设 enabled 或 disabled |
-| PROJECT_MEMORY_JUDGE_LLM_THINKING_MODE | 提供方默认 | 判别模型单独设置 thinking.type |
-| PROJECT_MEMORY_JUDGE_LLM_* | 同上一组 | 判别题（段关系）用的模型，可换小模型；同名后缀 |
+| PROJECT_MEMORY_JEV_URL | 无 | Jev 判定服务的地址；不设则判定全部走大模型 |
+| PROJECT_MEMORY_JEV_API_KEY | 无 | Jev 的 Bearer token |
+| PROJECT_MEMORY_JEV_MODEL | 无 | Jev 侧要选的模型名 |
+| PROJECT_MEMORY_JEV_TIMEOUT | 30 | Jev 单次请求超时（秒） |
 | PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION |
 | PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | 见 memos.api.config | 连接存储层 memos.project_dbs；Add 共用它的连接池 |
 | PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
@@ -50,32 +52,32 @@ def _env(name: str, *fallbacks: str, default: str | None = None) -> str | None:
     return default
 
 
-def llm_config(prefix: str = "PROJECT_MEMORY_LLM") -> dict[str, Any] | None:
-    """返回 LLMConfigFactory 的入参；没有任何可用的模型配置时返回 None。"""
-    base = "PROJECT_MEMORY_LLM"
-    model = _env(f"{prefix}_MODEL", f"{base}_MODEL", "MOS_CHAT_MODEL")
-    api_key = _env(f"{prefix}_API_KEY", f"{base}_API_KEY", "OPENAI_API_KEY")
+def llm_config() -> dict[str, Any] | None:
+    """返回 LLMConfigFactory 的入参；没有任何可用的模型配置时返回 None。
+
+    一个部署只有一个大模型：生成、以及 Jev 做不好的判定，都归它。
+    """
+    p = "PROJECT_MEMORY_LLM"
+    model = _env(f"{p}_MODEL", "MOS_CHAT_MODEL")
+    api_key = _env(f"{p}_API_KEY", "OPENAI_API_KEY")
     if not model or not api_key:
         return None
-    backend = _env(f"{prefix}_BACKEND", f"{base}_BACKEND", default="openai")
+    backend = _env(f"{p}_BACKEND", default="openai")
     options: dict[str, Any] = {
         "backend": backend,
         "config": {
             "model_name_or_path": model,
             "api_key": api_key,
             "api_base": _env(
-                f"{prefix}_API_BASE",
-                f"{base}_API_BASE",
-                "OPENAI_API_BASE",
-                default="https://api.openai.com/v1",
+                f"{p}_API_BASE", "OPENAI_API_BASE", default="https://api.openai.com/v1"
             ),
-            "temperature": float(_env(f"{prefix}_TEMPERATURE", f"{base}_TEMPERATURE", default="0")),
-            "max_tokens": int(_env(f"{prefix}_MAX_TOKENS", f"{base}_MAX_TOKENS", default="4096")),
+            "temperature": float(_env(f"{p}_TEMPERATURE", default="0")),
+            "max_tokens": int(_env(f"{p}_MAX_TOKENS", default="4096")),
             "top_p": 1.0,
             "remove_think_prefix": True,
         },
     }
-    mode_key = f"{prefix}_THINKING_MODE"
+    mode_key = f"{p}_THINKING_MODE"
     if mode := _env(mode_key):
         if mode not in {"enabled", "disabled"} or backend != "openai":
             raise ValueError(
@@ -85,8 +87,21 @@ def llm_config(prefix: str = "PROJECT_MEMORY_LLM") -> dict[str, Any] | None:
     return options
 
 
-def build_llm(prefix: str = "PROJECT_MEMORY_LLM") -> Any | None:
-    cfg = llm_config(prefix)
+def jev_config() -> dict[str, Any] | None:
+    """`JevBackend` 的入参；没配 `PROJECT_MEMORY_JEV_URL` 时返回 None（判定全部走大模型）。"""
+    url = _env("PROJECT_MEMORY_JEV_URL")
+    if not url:
+        return None
+    return {
+        "url": url,
+        "api_key": _env("PROJECT_MEMORY_JEV_API_KEY"),
+        "model": _env("PROJECT_MEMORY_JEV_MODEL"),
+        "timeout": float(_env("PROJECT_MEMORY_JEV_TIMEOUT", default="30")),
+    }
+
+
+def build_llm() -> Any | None:
+    cfg = llm_config()
     if cfg is None:
         return None
     from memos.configs.llm import LLMConfigFactory
@@ -94,7 +109,9 @@ def build_llm(prefix: str = "PROJECT_MEMORY_LLM") -> Any | None:
 
     llm = LLMFactory.from_config(LLMConfigFactory.model_validate(cfg))
     logger.info(
-        "[ProjectMemory] %s = %s/%s", prefix, cfg["backend"], cfg["config"]["model_name_or_path"]
+        "[ProjectMemory] PROJECT_MEMORY_LLM = %s/%s",
+        cfg["backend"],
+        cfg["config"]["model_name_or_path"],
     )
     return llm
 
