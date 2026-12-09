@@ -198,10 +198,10 @@ class AddAcceptance:
                 now,
             )
             messages = normalize_turns(request.messages, task_id, now)[0]
-            turns, rows = self._store_messages(cursor, ctx, messages)
+            turns, rows, batch_start = self._store_messages(cursor, ctx, messages)
             closed = []
             for space in scopes:
-                closed.extend(self._append_space(cursor, ctx, space, turns))
+                closed.extend(self._append_space(cursor, ctx, space, turns, batch_start))
             return AcceptedAdd(task_id, closed, project_id, conversation_key, tuple(rows))
 
     def _lock(self, cursor: Any, key_type: str, key: str) -> None:
@@ -241,13 +241,15 @@ class AddAcceptance:
         cursor: Any,
         ctx: _Request,
         messages: list[dict[str, Any]],
-    ) -> tuple[list[_Turn], list[Message]]:
+    ) -> tuple[list[_Turn], list[Message], int | None]:
         """Number the batch, group it into turns and insert the rows of every message.
 
         A message takes the conversation's next message_seq even when it produces no row (a
         system message, or nothing left once injected blocks were removed), so seqs can have
         holes. The turn of a row-producing message is a new one when it is a user message or
         the request's first row-producing message; assistant and tool messages continue it.
+        Returns the batch's first message_seq as well: it, not the first row, is what tells
+        whether the batch continues the open Episode.
         """
         cursor.execute(
             """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
@@ -263,8 +265,11 @@ class AddAcceptance:
         rows: list[Message] = []
         current: _Turn | None = None
         first = True
+        batch_start: int | None = None
         for message in messages:
             seq += 1
+            if batch_start is None:
+                batch_start = seq
             message["project_id"] = ctx.project_id
             message["conversation_key"] = ctx.conversation_key
             message["message_seq"] = seq
@@ -286,7 +291,7 @@ class AddAcceptance:
                 {call["id"]: call for call in message.get("tool_calls") or [] if call.get("id")}
             )
         insert_message_rows(cursor, rows)
-        return turns, rows
+        return turns, rows, batch_start
 
     def _append_space(
         self,
@@ -294,6 +299,7 @@ class AddAcceptance:
         ctx: _Request,
         space: dict[str, Any],
         turns: list[_Turn],
+        batch_start: int | None,
     ) -> list[str]:
         """Append this request's turns to the Space's open Episode, closing it at every reason
         M02 gives here (`CloseRules`): idle, a batch that does not continue the range, turn
@@ -315,8 +321,10 @@ class AddAcceptance:
                 episode = None
         if episode and turns:
             # The batch must continue the open Episode: no other Space's messages in between.
+            # The batch's first message counts even when it stores no row (a system message),
+            # so a rowless head does not look like another Space's interleaving.
             reason = self.settings.before_turn(
-                contiguous=turns[0].start == episode["message_seq_end"] + 1
+                contiguous=batch_start is not None and batch_start == episode["message_seq_end"] + 1
             )
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
