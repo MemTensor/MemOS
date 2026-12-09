@@ -157,7 +157,9 @@ class RecordingHub:
         self.records.append(
             {"scope": scope, "prompt": None, "inputs": state, "questions": questions}
         )
-        return {q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions}
+        # Continuation and decision judgment are "yes"; every other question stays "no".
+        answer = "yes" if scope in {"episode.boundary", "episode.decision.judgment"} else "no"
+        return {q: Answer(q, answer) for q in questions}
 
 
 def _expected(rec):
