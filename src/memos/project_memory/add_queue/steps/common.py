@@ -171,13 +171,16 @@ class AddStep(BaseStep):
                 else:
                     cur.execute("RELEASE SAVEPOINT add_step")
             if result.error is not None:
-                # advance_job cleared the error and set the target: end the job failed here,
-                # keeping the stage that failed for the claim gates of later Episodes.
+                # advance_job cleared the error and set the target: end the job failed here.
+                # failed_stage keeps the stage that failed for the claim gates of later
+                # Episodes, which stage 6 on its own no longer says.
                 cur.execute(
-                    """UPDATE add_jobs SET stage = %s, error = %s WHERE episode_id = %s""",
+                    """UPDATE add_jobs SET stage = %s, failed_stage = %s, error = %s
+                       WHERE episode_id = %s""",
                     (
                         int(AddStage.FAILED),
-                        json_value({**result.error, "stage": int(job.stage)}),
+                        int(job.stage),
+                        json_value(result.error),
                         job.episode_id,
                     ),
                 )
