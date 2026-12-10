@@ -5,6 +5,9 @@ import os
 from datetime import datetime, time, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo
 
+from memos.project_dbs.evidence import source_records, source_user_ids
+from memos.project_dbs.item import TimeRange, TopicFilter
+
 
 ENTRY_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
 
@@ -30,30 +33,34 @@ def timestamp(value: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=default_timezone())
 
 
-def parse_topic_filters(filters: dict) -> tuple[str | None, list[tuple[str, str, datetime]]]:
-    if set(filters) - {"related_id", "create_time", "update_time"}:
-        raise ValueError("Unsupported project topic filter")
-    related = filters.get("related_id")
-    if "related_id" in filters:
-        if isinstance(related, dict) and set(related) == {"contains"}:
-            related = related["contains"]
-        if not isinstance(related, str) or not related.strip():
-            raise ValueError("related_id must be a member or agent ID")
-    time_bounds = []
-    for field in ("create_time", "update_time"):
-        if field in filters:
-            bounds = filters[field]
-            if (
-                not isinstance(bounds, dict)
-                or not bounds
-                or set(bounds) - {"gte", "gt", "lte", "lt", "eq"}
-            ):
-                raise ValueError("Invalid topic time filter")
-            for op, value in bounds.items():
-                if not isinstance(value, str):
-                    raise ValueError("Expected an ISO date or timestamp")
-                time_bounds.append((field, op, timestamp(value)))
-    return related, time_bounds
+def parse_time_filter(condition: dict) -> TopicFilter:
+    """Translate a MemOS filter expression, preserving its AND/OR grouping."""
+    if not isinstance(condition, dict) or not condition:
+        raise ValueError("Expected a non-empty project filter condition")
+    for operator, field in (("and", "all_of"), ("or", "any_of")):
+        if operator in condition:
+            children = condition[operator]
+            if len(condition) != 1 or not isinstance(children, list) or not children:
+                raise ValueError(f"Expected a non-empty list of conditions under '{operator}'")
+            return TopicFilter(**{field: [parse_time_filter(child) for child in children]})
+
+    fields = {"created_at": "create_time", "updated_at": "update_time"}
+    ranges = {}
+    for key, bounds in condition.items():
+        if key not in fields:
+            raise ValueError("Project filters support only created_at and updated_at")
+        if isinstance(bounds, str):
+            bounds = {"eq": bounds}
+        if (
+            not isinstance(bounds, dict)
+            or not bounds
+            or bounds.keys() - TimeRange.model_fields.keys()
+        ):
+            raise ValueError("Invalid project time filter comparison")
+        if not all(isinstance(value, str) for value in bounds.values()):
+            raise ValueError("Expected an ISO date or timestamp")
+        ranges[fields[key]] = TimeRange(**{op: timestamp(value) for op, value in bounds.items()})
+    return TopicFilter(**ranges)
 
 
 def time_key(row: dict) -> tuple:
@@ -64,15 +71,21 @@ def time_key(row: dict) -> tuple:
         return 0, value
 
 
-def decision_source(source: dict) -> dict:
-    return {field: source.get(field) for field in ("conversation_id", "message_id", "quote")}
+def quote_sources(record: dict, field: str = "sources") -> list[dict]:
+    return [
+        {
+            **{key: source.get(key) for key in ("conversation_id", "message_id", "quote")},
+            "user_ids": source_user_ids(source),
+        }
+        for source in source_records(record, field)
+    ]
 
 
 def topic_sources(sources: list[dict]) -> list[dict]:
     return [
         {
             "conversation_id": source.get("conversation_id"),
-            "user_id": source["user_id"],
+            "user_ids": source_user_ids(source),
             "agent_id": source.get("agent_id"),
         }
         for source in sources
@@ -83,7 +96,6 @@ def experience_sources(sources: list[dict]) -> list[dict]:
     fields = (
         "message_id",
         "conversation_id",
-        "role_id",
         "chat_time",
         "content",
         "segment_id",
@@ -94,16 +106,23 @@ def experience_sources(sources: list[dict]) -> list[dict]:
         "role",
         "injected",
     )
-    return [{field: source[field] for field in fields if field in source} for source in sources]
+    return [
+        {
+            **{field: source[field] for field in fields if field in source},
+            "user_ids": source_user_ids(source),
+        }
+        for source in sources
+    ]
 
 
 def entry_view(kind: str, payload: dict, full: bool) -> dict:
     common = ("id", "content", "time", "user_ids")
     data = {k: payload[k] for k in common if k in payload}
+    if full and kind in ("decision", "timeline"):
+        data["sources"] = quote_sources(payload)
     if kind == "decision":
-        data["user_labels"] = payload.get("user_labels", {})
-        if full:
-            data["source"] = decision_source(payload.get("source") or {})
+        if "update_time" in payload:
+            data["update_time"] = payload["update_time"]
         for key in ("history", "conflicts"):
             versions = payload.get(key, [])
             if versions:
@@ -111,13 +130,11 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                 for version in sorted(versions, key=time_key):
                     item = {k: version[k] for k in ("content", "time", "user_ids")}
                     if full:
-                        item["source"] = decision_source(version.get("source") or {})
+                        item["sources"] = quote_sources(version)
                     if key == "history":
                         item["reason"] = version.get("reason") or None
                         if full:
-                            item["change_source"] = decision_source(
-                                version.get("change_source") or {}
-                            )
+                            item["change_sources"] = quote_sources(version, "change_sources")
                     rendered.append(item)
                 data[key] = rendered
     elif kind == "experience":

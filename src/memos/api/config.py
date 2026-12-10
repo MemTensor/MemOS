@@ -941,7 +941,8 @@ class APIConfig:
             # Same schema as the Add plugin's store: both read and write the same tables.
             "schema_name": os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA") or "project_memory",
             "minconn": int(os.getenv("PROJECT_DB_MIN_CONN", "1")),
-            "maxconn": int(os.getenv("PROJECT_DB_MAX_CONN", "10")),
+            "maxconn": int(os.getenv("PROJECT_DB_MAX_CONN", "20")),
+            "connection_wait_timeout": int(os.getenv("PROJECT_DB_WAIT_TIMEOUT", "30")),
             "embedding_dimension": int(os.getenv("EMBEDDING_DIMENSION", "1024")),
             "text_search_parser": (os.getenv("PROJECT_DB_TEXT_SEARCH_PARSER") or "zhparser")
             .strip()

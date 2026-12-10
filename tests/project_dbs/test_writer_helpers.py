@@ -11,22 +11,22 @@ from memos.project_dbs.postgres_writer import (
 
 
 def test_merge_sources_one_item_per_conversation():
-    existing = [{"conversation_id": "c1", "user_id": ["a"], "agent_id": None, "note": 1}]
+    existing = [{"conversation_id": "c1", "user_ids": ["a"], "agent_id": None, "note": 1}]
     merged = merge_sources(
         existing,
         [
-            Source(conversation_id="c1", user_id=["b", "a"]),
-            Source(conversation_id="c1", user_id=["c"], agent_id="codex"),  # other agent
-            Source(user_id=["a"]),
-            Source(user_id=["a"]),  # duplicate without a conversation
-            Source(user_id=["b"]),  # other member without a conversation
+            Source(conversation_id="c1", user_ids=["b", "a"]),
+            Source(conversation_id="c1", user_ids=["c"], agent_id="codex"),  # other agent
+            Source(user_ids=["a"]),
+            Source(user_ids=["a"]),  # duplicate without a conversation
+            Source(user_ids=["b"]),  # other member without a conversation
         ],
     )
     assert merged == [
-        {"conversation_id": "c1", "user_id": ["a", "b"], "agent_id": None, "note": 1},
-        {"conversation_id": "c1", "user_id": ["c"], "agent_id": "codex"},
-        {"conversation_id": None, "user_id": ["a"], "agent_id": None},
-        {"conversation_id": None, "user_id": ["b"], "agent_id": None},
+        {"conversation_id": "c1", "user_ids": ["a", "b"], "agent_id": None, "note": 1},
+        {"conversation_id": "c1", "user_ids": ["c"], "agent_id": "codex"},
+        {"conversation_id": None, "user_ids": ["a"], "agent_id": None},
+        {"conversation_id": None, "user_ids": ["b"], "agent_id": None},
     ]
 
 

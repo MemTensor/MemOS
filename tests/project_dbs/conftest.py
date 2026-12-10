@@ -102,7 +102,6 @@ def add_topic(db, space_id: str, domain: str) -> str:
             accept_time=now,
             creates=[
                 TopicCreate(
-                    domain=domain,
                     topic_name="n",
                     topic_summary="s",
                     topic_description="d",

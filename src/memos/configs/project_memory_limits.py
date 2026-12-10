@@ -1,4 +1,5 @@
-"""Length limits for project memory, measured in 字, from a config file and the environment.
+"""Length limits for project memory, measured in 字 (source chunk sizes in tokens), from a
+config file and the environment.
 
 Defaults live in ``project_memory_limits.yaml`` next to this module. A deployment overrides
 them with a YAML or JSON file named by ``PROJECT_MEMORY_LIMITS_FILE`` and then with one
@@ -73,7 +74,7 @@ def cut_at_sentence(text: str, limit: int) -> tuple[str, bool]:
 class LengthSettings:
     """Topic, entry and model-input sizes in 字; see project_memory_limits.yaml."""
 
-    topic_name: int = 30
+    topic_name: int = 20
     topic_summary: int = 160
     description_base: int = 800
     description_per_entry: int = 80
@@ -84,6 +85,14 @@ class LengthSettings:
     episode_summary: int = 400
     quote: int = 400
     metadata_input: int = 8000
+    # Source chunks (message_chunks), in tokens (count_tokens_text) unless named otherwise.
+    chunk_dialog_tokens: int = 1024
+    chunk_split_tokens: int = 2048
+    chunk_overlap_percent: int = 12
+    chunk_tool_tokens: int = 2048
+    chunk_code_chars: int = 2000
+    chunk_section_min_tokens: int = 512
+    chunk_section_max_tokens: int = 1024
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -92,6 +101,10 @@ class LengthSettings:
                 raise ValueError(f"Project memory limit {field.name} must be a positive integer")
         if self.description_cap < self.description_base:
             raise ValueError("description_cap must not be below description_base")
+        if self.chunk_overlap_percent >= 100:
+            raise ValueError("chunk_overlap_percent must be below 100")
+        if self.chunk_section_max_tokens < self.chunk_section_min_tokens:
+            raise ValueError("chunk_section_max_tokens must not be below chunk_section_min_tokens")
 
     def description(self, active_entries: int) -> int:
         """Room for a Topic description: a base plus some per current decision or experience."""

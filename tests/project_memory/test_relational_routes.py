@@ -1,11 +1,4 @@
-"""Space, Domain, delete/memory and the project routing of add/search over HTTP on the
-relational store.
-
-These pin the behaviour of the interfaces served by project_dbs. Storage does not check that
-a space exists: get_space reads it (404) and create_domains learns it from the insert (404);
-the other writes do nothing on a missing space, and update/delete_space answer data null.
-Add goes through the plugin's acceptance hook; its runtime is replaced by the acceptance alone.
-"""
+"""HTTP Space management, memory deletion and project routing on PostgreSQL."""
 
 from __future__ import annotations
 
@@ -40,9 +33,9 @@ def http(add_store, project_db):
     service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
     reset_project_hooks()
     plugin = CommunityProjectMemoryPlugin()
-    plugin.on_load()  # registers the plugin's hooks: accept, delete, task status, Add stages
+    plugin.on_load()  # registers the plugin's hooks: accept, delete, task status
     plugin._service = service
-    acceptance = AddAcceptance(add_store)
+    acceptance = AddAcceptance(add_store, db=project_db)
     plugin._runtime = SimpleNamespace(
         accept=lambda request: {"task_id": acceptance.accept(request).task_id},
     )
@@ -86,32 +79,30 @@ def post(http, path, **body):
     return http.client.post("/product/" + path, json=body)
 
 
-def create(http, name="Memmy", domains=("开发", "运维"), **extra):
+def create(http, name="Memmy", **extra):
     response = post(
         http,
         "create_space",
         project_id="project-a",
         space_name=name,
-        domains=[{"name": d, "description": f"{d}说明"} for d in domains],
         **extra,
     )
     assert response.status_code == 200, response.text
     return response.json()["data"]
 
 
-def add_topic(http, topic_id, space_id, domain_name):
+def add_topic(http, topic_id, space_id):
     with http.store.transaction() as cursor:
         cursor.execute(
-            """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
+            """INSERT INTO topics (id, space_id, topic_name, topic_summary,
                                    topic_description, first_chat_time, last_chat_time)
-               SELECT %s, %s, id, 'T', '', '', now(), now() FROM domains
-               WHERE space_id = %s AND domain = %s""",
-            (topic_id, space_id, space_id, domain_name),
+               VALUES (%s, %s, 'T', '', '', now(), now())""",
+            (topic_id, space_id),
         )
         cursor.execute(
-            """INSERT INTO project_entries (id, topic_id, space_id, entry_type, content,
+            """INSERT INTO project_entries (id, topic_ids, space_id, entry_type, content,
                                            chat_time, user_ids)
-               VALUES (%s, %s, %s, 'decision', 'D', now(), '{member}')""",
+               VALUES (%s, ARRAY[%s], %s, 'decision', 'D', now(), '{member}')""",
             ("decision_of_" + topic_id, topic_id, space_id),
         )
 
@@ -126,18 +117,17 @@ def open_task(
     http,
     space_id,
     *,
-    project_id="project-a",
     user_id="member",
     task_id="task",
     stage=0,
-    outcome="pending",
     seq=(1, 1),
     topic_ids=(),
+    drafts=(),
     conversation="chat",
     error=None,
 ):
-    """An Episode with its add_jobs row, as acceptance leaves it. Status tests seed the row:
-    acceptance itself is not migrated to the reviewed add_jobs layout on this branch."""
+    """Seed an Episode and its job for status aggregation cases. The outcome is derived from
+    the stage, the Topic ids and the drafts (item.add_outcome), so the defaults are pending."""
     episode_id = f"episode_{uuid.uuid4().hex}"
     with http.store.transaction() as cursor:
         cursor.execute(
@@ -147,20 +137,19 @@ def open_task(
             (episode_id, space_id, conversation, seq[0], seq[1]),
         )
         cursor.execute(
-            """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key,
-                   user_id, task_ids, domain_ids, stage, outcome, accept_time, topic_ids,
+            """INSERT INTO add_jobs (episode_id, space_id, conversation_key,
+                   user_id, task_ids, stage, accept_time, topic_ids, drafts,
                    organize_result, error)
-               VALUES (%s, %s, %s, %s, %s, %s, '{}', %s, %s, now(), %s, %s, %s)""",
+               VALUES (%s, %s, %s, %s, %s, %s, now(), %s, %s, %s, %s)""",
             (
                 episode_id,
-                project_id,
                 space_id,
                 conversation,
                 user_id,
                 [task_id],
                 int(stage),
-                outcome,
                 list(topic_ids),
+                json_value(list(drafts)),
                 json_value(
                     {
                         "task_ranges": {task_id: list(seq)},
@@ -176,16 +165,10 @@ def open_task(
 def test_space_create_get_update_delete(http):
     space = create(http, instructions="先写测试")
     assert space["space_name"] == "Memmy" and space["instructions"] == "先写测试"
-    assert [(d["name"], d["description"]) for d in space["domains"]] == [
-        ("开发", "开发说明"),
-        ("运维", "运维说明"),
-    ]
-    assert all(d["domain_id"] for d in space["domains"])
     assert set(space) == {
         "space_id",
         "space_name",
         "instructions",
-        "domains",
         "create_time",
         "update_time",
     }
@@ -197,7 +180,6 @@ def test_space_create_get_update_delete(http):
         "space_name": "Memmy",
         "instructions": "先写测试",
     }
-    assert got["domains"] == space["domains"]
 
     response = post(http, "update_space", space_id=sid, space_name=" MemOS ")
     assert response.status_code == 200 and response.json()["data"] is None
@@ -215,34 +197,11 @@ def test_space_create_get_update_delete(http):
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
 
 
-def test_create_space_lists_domains_in_request_order(http):
-    space = create(http, domains=("运维", "开发", "测试"))
-    assert [d["name"] for d in space["domains"]] == ["运维", "开发", "测试"]
-
-
-@pytest.mark.parametrize(
-    ("body", "reason"),
-    [
-        ({"project_id": " ", "space_name": "A"}, "FIELD_EMPTY"),
-        ({"project_id": "p", "space_name": " "}, "FIELD_EMPTY"),
-        ({"project_id": "p", "space_name": "A", "domains": [{"name": " "}]}, "FIELD_EMPTY"),
-        (
-            {"project_id": "p", "space_name": "A", "domains": [{"name": "甲"}, {"name": "甲"}]},
-            "DOMAIN_DUPLICATE",
-        ),
-        (
-            {
-                "project_id": "p",
-                "space_name": "A",
-                "domains": [{"name": f"d{i}"} for i in range(21)],
-            },
-            "DOMAIN_LIMIT_EXCEEDED",
-        ),
-    ],
-)
-def test_create_space_rejects_invalid_input(http, body, reason):
+@pytest.mark.parametrize("field", ["project_id", "space_name"])
+def test_create_space_rejects_invalid_input(http, field):
+    body = {"project_id": "p", "space_name": "A", field: " "}
     response = post(http, "create_space", **body)
-    assert response.status_code == 400 and response.json()["reason"] == reason
+    assert response.status_code == 400 and response.json()["reason"] == "FIELD_EMPTY"
     with http.store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT count(*) AS n FROM spaces")
         assert cursor.fetchone()["n"] == 0
@@ -252,17 +211,8 @@ def test_create_space_rejects_invalid_input(http, body, reason):
     ("path", "body", "status", "expected"),
     [
         ("get_space", {}, 404, "Space 不存在：nope"),
-        ("create_domains", {"domains": [{"name": "x"}]}, 404, "Space 不存在：nope"),
         ("update_space", {"space_name": "x"}, 200, None),
         ("delete_space", {}, 200, None),
-        (
-            "update_domains",
-            {"domains": [{"domain_id": "d", "new_name": "x"}]},
-            400,
-            "领域未登记：d",
-        ),
-        ("delete_domains", {"domain_ids": ["d"]}, 200, None),
-        ("list_domains", {}, 200, {"domains": []}),
     ],
 )
 def test_missing_space(http, path, body, status, expected):
@@ -272,168 +222,38 @@ def test_missing_space(http, path, body, status, expected):
         assert response.json()["data"] == expected
     else:
         assert response.json()["message"] == expected
-    assert post(http, "get_space", space_id="nope").status_code == 404  # nothing was created
+    assert post(http, "get_space", space_id="nope").status_code == 404
 
 
-@pytest.mark.parametrize(
-    ("path", "body", "message"),
-    [
-        ("update_space", {"space_name": " "}, "space_name 不能为空"),
-        ("create_domains", {"domains": [{"name": " "}]}, "领域名称不能为空"),
-        (
-            "create_domains",
-            {"domains": [{"name": "甲"}, {"name": "甲"}]},
-            "同一批里领域重名：['甲']",
-        ),
-        ("update_domains", {"domains": [{"domain_id": " "}]}, "domain_id 不能为空"),
-        (
-            "update_domains",
-            {"domains": [{"domain_id": "d"}, {"domain_id": "d"}]},
-            "同一批里 domain_id 重复：['d']",
-        ),
-        ("delete_domains", {"domain_ids": ["d", "d"]}, "同一批里 domain_id 重复：['d']"),
-    ],
-)
-def test_invalid_input_is_reported_without_checking_the_space(http, path, body, message):
-    response = post(http, path, space_id="nope", **body)
+def test_invalid_update_input_is_reported_without_checking_the_space(http):
+    response = post(http, "update_space", space_id="nope", space_name=" ")
     assert response.status_code == 400, response.text
-    assert response.json()["message"] == message
-
-
-def test_domain_create_update_delete_list(http):
-    space = create(http)
-    sid = space["space_id"]
-    ids = {d["name"]: d["domain_id"] for d in space["domains"]}
-
-    # An existing name is skipped and keeps its description; only new domains come back,
-    # in request order.
-    created = post(
-        http,
-        "create_domains",
-        space_id=sid,
-        domains=[{"name": "测试"}, {"name": "开发", "description": "改不了"}, {"name": "文档"}],
-    ).json()["data"]["domains"]
-    assert [(d["name"], d["description"]) for d in created] == [("测试", ""), ("文档", "")]
-    ids["测试"] = created[0]["domain_id"]
-    ids["文档"] = created[1]["domain_id"]
-
-    # Rename keeps the ID; description alone leaves the name; empty string clears it.
-    assert (
-        post(
-            http,
-            "update_domains",
-            space_id=sid,
-            domains=[
-                {"domain_id": ids["开发"], "new_name": "研发"},
-                {"domain_id": ids["运维"], "description": ""},
-            ],
-        ).json()["data"]
-        is None
-    )
-    listed = post(http, "list_domains", space_id=sid).json()["data"]["domains"]
-    assert [(d["domain_id"], d["name"], d["description"]) for d in listed] == [
-        (ids["开发"], "研发", "开发说明"),
-        (ids["运维"], "运维", ""),
-        (ids["文档"], "文档", ""),
-        (ids["测试"], "测试", ""),
-    ]
-    assert post(http, "get_space", space_id=sid).json()["data"]["domains"] == listed
-
-    # Unknown IDs are ignored; deleting leaves the others in place.
-    assert (
-        post(http, "delete_domains", space_id=sid, domain_ids=[ids["测试"], "gone"]).json()["data"]
-        is None
-    )
-    assert [
-        d["name"] for d in post(http, "list_domains", space_id=sid).json()["data"]["domains"]
-    ] == [
-        "研发",
-        "运维",
-        "文档",
-    ]
-
-
-def test_domain_rename_reaches_topics(http):
-    space = create(http)
-    sid = space["space_id"]
-    add_topic(http, "topic_a", sid, "开发")
-    dev = space["domains"][0]["domain_id"]
-    post(http, "update_domains", space_id=sid, domains=[{"domain_id": dev, "new_name": "研发"}])
-    with http.store.transaction(readonly=True) as cursor:
-        cursor.execute(
-            "SELECT d.domain FROM topics t JOIN domains d ON d.id = t.domain_id WHERE t.id = %s",
-            ("topic_a",),
-        )
-        assert cursor.fetchone()["domain"] == "研发"
+    assert response.json()["message"] == "space_name 不能为空"
 
 
 @pytest.mark.parametrize(
-    ("path", "items", "reason"),
-    [
-        ("create_domains", [{"name": "甲"}, {"name": "甲"}], "DOMAIN_DUPLICATE"),
-        ("create_domains", [{"name": " "}], "FIELD_EMPTY"),
-        ("create_domains", [{"name": f"d{i}"} for i in range(19)], "DOMAIN_LIMIT_EXCEEDED"),
-        ("update_domains", [{"domain_id": "unknown", "new_name": "x"}], "DOMAIN_NOT_REGISTERED"),
-        ("update_domains", [{"domain_id": " ", "new_name": "x"}], "FIELD_EMPTY"),
-        ("update_domains", "rename_to_existing", "DOMAIN_RENAME_CONFLICT"),
-        ("update_domains", "swap", "DOMAIN_RENAME_CONFLICT"),
-        ("update_domains", "rename_to_blank", "DOMAIN_RENAME_CONFLICT"),
-        ("update_domains", "duplicate_ids", "DOMAIN_DUPLICATE"),
-        ("delete_domains", "duplicate_ids", "DOMAIN_DUPLICATE"),
-        ("delete_domains", "in_use", "DOMAIN_IN_USE"),
-    ],
+    "path", ["create_domains", "update_domains", "delete_domains", "list_domains"]
 )
-def test_domain_errors_leave_the_space_unchanged(http, path, items, reason):
-    space = create(http)
-    sid = space["space_id"]
-    dev, ops = (d["domain_id"] for d in space["domains"])
-    original = items
-    if items == "rename_to_existing":
-        items = [{"domain_id": dev, "new_name": "运维"}]
-    elif items == "swap":
-        items = [{"domain_id": ops, "new_name": "开发"}, {"domain_id": dev, "new_name": "运维"}]
-    elif items == "rename_to_blank":
-        items = [{"domain_id": dev, "description": "x"}, {"domain_id": ops, "new_name": "  "}]
-    elif items == "duplicate_ids":
-        items = (
-            [{"domain_id": dev, "description": "a"}, {"domain_id": dev, "description": "b"}]
-            if path == "update_domains"
-            else [dev, dev]
-        )
-    elif items == "in_use":
-        add_topic(http, "topic_a", sid, "开发")
-        items = [ops, dev]
-    key = "domain_ids" if path == "delete_domains" else "domains"
-    response = post(http, path, space_id=sid, **{key: items})
-    assert response.status_code == 400 and response.json()["reason"] == reason
-    message = {"swap": "领域改名冲突：运维 → 开发", "rename_to_blank": "领域改名冲突：运维 → "}
-    if isinstance(original, str) and original in message:
-        assert response.json()["message"] == message[original]
-    assert post(http, "list_domains", space_id=sid).json()["data"]["domains"] == space["domains"]
+def test_domain_routes_are_retired(http, path):
+    assert post(http, path, space_id="nope").status_code == 404
 
 
 def test_delete_memory_by_topic_ids_and_by_space(http):
     first = create(http, "A")["space_id"]
     second = create(http, "B")["space_id"]
     for topic_id, sid in (("topic_a", first), ("topic_keep", first), ("topic_b", second)):
-        add_topic(http, topic_id, sid, "开发")
+        add_topic(http, topic_id, sid)
 
     response = post(http, "delete_memory", memory_ids=["topic_b", "topic_a", "topic_gone"])
     assert response.status_code == 200
-    assert response.json()["data"] is None
+    assert response.json()["data"] == {"status": "success"}
     assert topic_ids(http) == ["topic_keep"]
 
     cleared = post(http, "delete_memory", space_id=first)
     assert cleared.status_code == 200
-    assert cleared.json()["data"] is None
+    assert cleared.json()["data"] == {"status": "success"}
     assert topic_ids(http) == []
-    # Clearing keeps the space and its domains.
-    assert [
-        d["name"] for d in post(http, "list_domains", space_id=first).json()["data"]["domains"]
-    ] == [
-        "开发",
-        "运维",
-    ]
+    assert post(http, "get_space", space_id=first).status_code == 200
     missing = post(http, "delete_memory", space_id="nope")
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
 
@@ -462,50 +282,12 @@ def test_plugin_needs_project_db_on_the_relational_path():
         reset_project_hooks()
 
 
-def test_plugin_hands_the_service_status_to_the_runtime(monkeypatch):
-    """The runtime's sync replay reads the Task status through the service."""
-    from memos.project_memory import plugin as plugin_module
-
-    built = {}
-
-    class Runtime:
-        def __init__(self, *_args, **kwargs):
-            built.update(kwargs)
-
-        def start(self):
-            pass
-
-        def stop(self):
-            pass
-
-    monkeypatch.setattr(plugin_module, "EpisodeAddRuntime", Runtime)
-    plugin = CommunityProjectMemoryPlugin()
-    plugin.on_load()
-    shared = {
-        "redis_client": Mock(),
-        "mem_scheduler": SimpleNamespace(use_redis_queue=True, disabled_handlers=()),
-        "submit_scheduler_messages": Mock(),
-        "project_add_store": Mock(),
-        "project_db": Mock(),
-    }
-    try:
-        service = plugin._build_service(shared)
-        assert built["task_status"] == service.task_status
-    finally:
-        if plugin._add_queue is not None:
-            plugin._add_queue.stop()
-        reset_project_hooks()
-
-
-# ── add / search routing of the project view ────────────────────────────────
-
-
 def add(http, space_ids, **extra):
     return post(
         http,
         "add",
         user_id="member",
-        conversation_id="chat",
+        session_id="chat",
         allow_memory_view=["project"],
         messages=[{"role": "user", "content": "Project notes"}],
         **({"space_ids": space_ids} if space_ids is not None else {}),
@@ -516,15 +298,9 @@ def add(http, space_ids, **extra):
 def test_add_errors_carry_reason(http):
     missing = add(http, "no-such-space")
     assert missing.status_code == 404 and missing.json()["reason"] == "SPACE_NOT_FOUND"
-    empty = create(http, "Empty", domains=())["space_id"]
-    response = add(http, empty)
-    assert response.status_code == 400
-    assert response.json()["reason"] == "SPACE_DOMAIN_NOT_CONFIGURED"
-    space_id = create(http)["space_id"]
-    response = add(http, space_id, domains="没有这个领域")
-    assert response.status_code == 400 and response.json()["reason"] == "DOMAIN_NOT_REGISTERED"
     response = add(http, None)
     assert response.status_code == 422 and response.json()["reason"] == "SCOPE_REQUIRED"
+    space_id = create(http)["space_id"]
     assert add(http, space_id).status_code == 200
 
 
@@ -554,13 +330,21 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
         return response.json()
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="task-1")
+    open_task(http, space_id, task_id="task-1", stage=5, topic_ids=["topic_shared"])
     # Personal memory has nothing for the task (core 404): the project status alone.
     core["task-1", "member"] = HTTPException(404, "not found")
     (task,) = status("task-1")["data"]
     assert task["task_id"] == "task-1" and task["status"] == "completed"
     project = task["memory_views"]["project"]
-    assert project == {"memory_ids": [], "open_episode_messages": 1}
+    assert project["memory_ids"] == ["topic_shared"]
+    assert project["open_episode_messages"] == 0
+    assert project["metrics"]["completed_at"] is not None
+    assert project["error"] is None
+    assert {k: task["memory_views"][k] for k in ("added", "updated", "deleted")} == {
+        "added": 0,
+        "updated": 1,
+        "deleted": 0,
+    }
     assert seen[-1]["prefer_running"] is True
 
     # The same add also wrote personal memory that is still running: the merged task runs.
@@ -568,7 +352,7 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
         data=[{"status": "in_progress", "memory_views": {"added": 2, "updated": 1, "deleted": 0}}]
     )
     (merged,) = status("task-1")["data"]
-    assert merged["status"] == "in_progress"
+    assert merged["status"] == "running"
     assert {k: merged["memory_views"][k] for k in ("added", "updated", "deleted")} == {
         "added": 2,
         "updated": 1,
@@ -597,8 +381,10 @@ def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypa
 
 
 def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypatch):
-    """No user_id: the project-memory task, found by task_id alone (no owner check, no
-    metrics, nothing personal). An unknown task is a 404; no task_id is a 422."""
+    """Without user_id, look up the project task and its metrics by task_id alone.
+
+    An unknown task is a 404. Omitting both IDs is a 422.
+    """
     import memos.api.routers.server_router as server_router
 
     def no_core(**_kw):
@@ -612,18 +398,19 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
         return http.client.get("/product/scheduler/status", params=params)
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="pm_task-1", project_id="project-a", user_id="member")
+    accepted = add(http, space_id, task_id="pm_task-1")
+    assert accepted.status_code == 200, accepted.text
     for params in ({}, {"user_id": ""}):
         response = status(task_id="pm_task-1", **params)
         assert response.status_code == 200, (params, response.text)
         (task,) = response.json()["data"]
         assert task["task_id"] == "pm_task-1" and task["status"] == "completed"
-        assert task["memory_views"] == {
-            "added": 0,
-            "updated": 0,
-            "deleted": 0,
-            "project": {"memory_ids": [], "open_episode_messages": 1},  # no metrics
-        }
+        assert task["memory_views"]["updated"] == 0
+        project = task["memory_views"]["project"]
+        assert project["memory_ids"] == []
+        assert project["open_episode_messages"] == 1
+        assert project["metrics"]["completed_at"] is None
+        assert project["error"] is None
 
     # An unknown task: 404. No task_id: 422.
     assert status(task_id="missing").status_code == 404
@@ -632,7 +419,7 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
 
 def test_scheduler_status_aggregates_the_task_episodes(http):
     """A Task spread over Episodes: any Episode still running makes the Task run; otherwise a
-    failed one makes it fail and its error is returned; memory_ids are unioned."""
+    failed one makes it fail; memory_ids are unioned."""
 
     def status(task_id):
         response = http.client.get("/product/scheduler/status", params={"task_id": task_id})
@@ -640,39 +427,70 @@ def test_scheduler_status_aggregates_the_task_episodes(http):
         return response.json()["data"][0]
 
     space_id = create(http)["space_id"]
-    open_task(http, space_id, task_id="running", stage=2, outcome="pending", conversation="a")
-    open_task(http, space_id, task_id="running", stage=5, outcome="failed", conversation="b")
-    assert status("running")["status"] == "in_progress"  # running wins over failed
+    open_task(http, space_id, task_id="running", stage=2, conversation="a")
+    open_task(http, space_id, task_id="running", stage=6, conversation="b")
+    running = status("running")
+    assert running["status"] == "running"  # running wins over failed
+    assert running["memory_views"]["project"]["metrics"]["accepted_at"] is None
 
     open_task(
         http,
         space_id,
         task_id="failed",
-        stage=5,
-        outcome="failed",
+        stage=6,
         conversation="c",
         topic_ids=["topic_kept"],
         error={"code": "EXTRACT_FAILED", "message": "model unavailable"},
     )
-    open_task(http, space_id, task_id="failed", stage=5, outcome="committed",
+    open_task(http, space_id, task_id="failed", stage=5,
               conversation="d", topic_ids=["topic_kept", "topic_second"])  # fmt: skip
     failed = status("failed")
     assert failed["status"] == "failed"
     project = failed["memory_views"]["project"]
     assert project["memory_ids"] == ["topic_kept", "topic_second"]
-    assert project["error"] == {"code": "EXTRACT_FAILED", "message": "model unavailable"}
     assert failed["memory_views"]["updated"] == 2
+    assert project["error"] == {"code": "EXTRACT_FAILED", "message": "model unavailable"}
 
-    open_task(http, space_id, task_id="staged", stage=5, outcome="staged", conversation="e")
-    assert status("staged")["status"] == "completed"
-    assert "error" not in status("staged")["memory_views"]["project"]
+    open_task(http, space_id, task_id="staged", stage=5, conversation="e",
+              drafts=[{"kind": "decision"}])  # fmt: skip
+    staged = status("staged")
+    assert staged["status"] == "completed"
+    assert staged["memory_views"]["project"]["error"] is None
 
-    # A failure counts in any stage, an open Episode included; an empty error is not returned.
-    open_task(http, space_id, task_id="open-failed", stage=0, outcome="failed",
-              conversation="f", error={})  # fmt: skip
-    open_failed = status("open-failed")
-    assert open_failed["status"] == "failed"
-    assert "error" not in open_failed["memory_views"]["project"]
+    # Failed is a stage of its own (6). Empty error details are returned as null.
+    open_task(http, space_id, task_id="failed-at-open", stage=6, conversation="f", error={})  # fmt: skip
+    failed_at_open = status("failed-at-open")
+    assert failed_at_open["status"] == "failed"
+    assert failed_at_open["memory_views"]["project"]["error"] is None
+
+
+def test_scheduler_status_keeps_known_acceptance_time_across_spaces(http):
+    first_space = create(http, "first")["space_id"]
+    second_space = create(http, "second")["space_id"]
+    response = add(http, [first_space, second_space])
+    assert response.status_code == 200, response.text
+    (task,) = response.json()["data"]
+    task_id = task["task_id"]
+
+    def status():
+        response = http.client.get("/product/scheduler/status", params={"task_id": task_id})
+        assert response.status_code == 200, response.text
+        (task,) = response.json()["data"]
+        return task["memory_views"]["project"]["metrics"]
+
+    accepted_at = status()["accepted_at"]
+    assert accepted_at is not None
+    with http.store.transaction() as cursor:
+        cursor.execute(
+            """UPDATE add_jobs SET organize_result = organize_result #- %s
+               WHERE space_id = %s AND task_ids @> ARRAY[%s]::text[]""",
+            (["task_owners", task_id, "accepted_at"], first_space, task_id),
+        )
+        assert cursor.rowcount == 1
+
+    metrics = status()
+    assert len(metrics["episodes"]) == 2
+    assert metrics["accepted_at"] == accepted_at
 
 
 def test_project_scope_is_checked_on_add_and_search(http):
@@ -704,6 +522,7 @@ def test_project_view_disabled_returns_400(http):
     reset_project_hooks()
     response = add(http, space_id)
     assert response.status_code == 400 and "not enabled" in response.text
+    assert response.json()["reason"] == "PROJECT_MEMORY_DISABLED"
 
 
 def test_expected_4xx_are_not_logged_as_hook_failures(http, monkeypatch):
@@ -765,20 +584,30 @@ def test_delete_memory_routes_by_space_id_or_topic_ids(http, monkeypatch):
 def test_every_service_message_has_a_reason():
     messages = [
         "Space 不存在：x",
-        "领域未登记：['a']",
-        "同一批里领域重名：['a']",
-        "同一批里 domain_id 重复：['d1']",
-        "domain_id 不能为空",
-        "每个 Space 最多 20 个领域",
-        "领域改名冲突：a → b",
-        "领域仍被主题引用，不能删除：['a']",
         "project_id 不能为空",
         "space_name 不能为空",
-        "领域名称不能为空",
         "user_id and space_ids are required when using project memory",
         "space_ids accepts at most 20 spaces",
         "space_ids must not contain null or empty values",
-        "domains must not contain null or empty values",
     ]
     assert [m for m in messages if not reason_of(m)] == []
     assert {reason_of(m) for m in messages} == {r for _, _, r in REASONS}
+
+
+@pytest.mark.parametrize(
+    ("members", "status"), [("alice", 200), (["alice"], 422), (["alice", "bob"], 422), ([], 422)]
+)
+def test_project_add_member_contract(http, members, status):
+    space = create(http)["space_id"]
+    response = http.client.post(
+        "/product/add",
+        json={
+            "allow_memory_view": ["project"],
+            "messages": [{"role": "user", "content": "Record this decision."}],
+            "user_id": members,
+            "project_id": "project-a",
+            "space_ids": [space],
+            "task_id": "evidence-members",
+        },
+    )
+    assert response.status_code == status, response.text

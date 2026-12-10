@@ -88,7 +88,7 @@ desc: "`PreferenceTextMemory` 是MemOS中用于存储和管理用户偏好的明
 | `original_text`        | `str`                                    | 原始文本，包含用户偏好信息                         |
 | `embedding`        | `str`                                    | 嵌入向量，用于语义搜索和检索                         |
 | `preference`        | `str`                                    | 用户偏好信息              |
-| `create_at`        | `str`                                    | 创建时间戳 (ISO 8601)                         |
+| `created_at`        | `str`                                    | 创建时间戳 (ISO 8601)                         |
 | `mem_cube_id`        | `str`                                    | 记忆立方ID，用于关联偏好记忆与特定记忆立方                         |
 | `score`        | `float `                                | 检索结果中偏好记忆和query的相似度评分   |
 

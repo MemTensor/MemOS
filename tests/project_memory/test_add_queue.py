@@ -12,10 +12,15 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from memos.project_dbs.item import AddOutcome, AddStage, JsonPart
+from memos.project_dbs.item import AddStage, JsonPart
 from memos.project_memory.add_queue import AddQueue, BaseStep, QueueSettings, StepResult, Worker
-from memos.project_memory.add_queue import worker as worker_module
-from memos.project_memory.add_queue.steps import EntryStep, ExtractStep, SegmentStep, TopicStep
+from memos.project_memory.add_queue.steps import (
+    EntryStep,
+    ExtractStep,
+    SegmentStep,
+    StepContext,
+    TopicStep,
+)
 from tests.project_dbs.conftest import pg_conn, pg_db  # noqa: F401
 from tests.project_dbs.test_add_jobs import add_job, job_row
 from tests.project_memory.helpers import reset_project_hooks
@@ -33,7 +38,7 @@ def no_other_jobs(pg_db):  # noqa: F811
 
 @pytest.fixture
 def space(pg_db):  # noqa: F811
-    space, _ = pg_db.create_space(f"queue-{uuid.uuid4().hex}", "s")
+    space = pg_db.create_space(f"queue-{uuid.uuid4().hex}", "s")
     yield space.id
     pg_db.delete_space(space.id)
 
@@ -57,7 +62,6 @@ class FakeExtract(BaseStep):
     def run(self, job):
         if self.fail_run:
             raise RuntimeError("model down")
-        job.outcome = AddOutcome.STAGED
         job.drafts = [JsonPart.model_validate({"draft": job.episode_id})]
         return SummaryResult(AddStage.ORGANIZE_TOPICS, summary=f"sum {job.episode_id}")
 
@@ -86,7 +90,8 @@ def test_run_job_advances_with_the_job_fields_and_the_business_writes(pg_db, spa
     Worker(pg_db, step, 1, LEASE).run_job(claim(pg_db))
 
     stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
-    assert (stage, outcome, attempt, token, leased, error) == (3, "staged", 0, None, False, None)
+    # In stage 3 the derived outcome is pending; only a finished job has committed/staged.
+    assert (stage, outcome, attempt, token, leased, error) == (3, "pending", 0, None, False, None)
     assert drafts == [{"draft": episode}]  # set on the job in run, written by advance_job
     assert summary_of(pg_db, episode) == f"sum {episode}"
     assert step.saved == [episode]
@@ -109,9 +114,118 @@ def test_the_third_failure_marks_the_job_failed(pg_db, space):  # noqa: F811
     for attempt in (1, 2, 3):
         worker.run_job(claim(pg_db))
         assert job_row(pg_db, episode)[:3] == (
-            2, "failed" if attempt == 3 else "pending", attempt
+            6 if attempt == 3 else 2, "failed" if attempt == 3 else "pending", attempt
         )  # fmt: skip
     assert claim(pg_db) is None  # a failed job is not claimed again
+
+
+class RetryingExtract(FakeExtract):
+    """S2 stand-in whose run raises the retry the caller chose."""
+
+    def __init__(self, db, error):
+        super().__init__(db)
+        self.error = error
+
+    def run(self, job):
+        raise self.error
+
+
+def retry_row(pg_db, episode_id):  # noqa: F811
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT stage, attempt, lease_token, error, next_retry_time > now()
+               FROM project_memory.add_jobs WHERE episode_id = %s""",
+            (episode_id,),
+        )
+        return cur.fetchone()
+
+
+def test_a_retry_later_waits_without_counting_an_attempt(pg_db, space):  # noqa: F811
+    from memos.project_memory.add_queue.steps.common import RetryLaterError
+
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    step = RetryingExtract(
+        pg_db, RetryLaterError(timedelta(minutes=1), count_attempt=False, reason="ct_jobs")
+    )
+    Worker(pg_db, step, 1, LEASE).run_job(claim(pg_db))
+
+    stage, attempt, token, error, delayed = retry_row(pg_db, episode)
+    assert (stage, attempt, token, delayed) == (2, 0, None, True)
+    assert error is None  # a deferral that counts no attempt is not a failure
+    assert claim(pg_db) is None  # not claimable before next_retry_time
+
+
+def test_a_model_error_retries_with_an_attempt(pg_db, space):  # noqa: F811
+    from memos.project_memory.judge import ModelError
+
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    Worker(pg_db, RetryingExtract(pg_db, ModelError("model down")), 1, LEASE).run_job(claim(pg_db))
+
+    stage, attempt, token, error, delayed = retry_row(pg_db, episode)
+    assert (stage, attempt, token, delayed) == (2, 1, None, True)
+    assert error["type"] == "ModelError"
+
+
+def test_a_version_conflict_retries_with_an_attempt(pg_db, space):  # noqa: F811
+    from memos.project_memory.add_commit import VersionConflictError
+
+    episode = add_job(pg_db, space, AddStage.EXTRACT)
+    Worker(pg_db, RetryingExtract(pg_db, VersionConflictError("changed")), 1, LEASE).run_job(
+        claim(pg_db)
+    )
+
+    stage, attempt, token, error, delayed = retry_row(pg_db, episode)
+    assert (stage, attempt, token, delayed) == (2, 1, None, True)
+    assert error["type"] == "VersionConflictError"
+
+
+def test_a_concurrent_formation_reclaims_s3_without_an_attempt():
+    from memos.project_memory.add_commit import VersionConflictError
+    from memos.project_memory.add_queue.steps import topics as topics_module
+    from memos.project_memory.add_queue.steps.common import AddResult, RetryLaterError
+
+    step = TopicStep(Mock(), Mock())
+    job = SimpleNamespace(episode_id="ep", lease_token="tok", topic_ids=[])
+    with patch.object(
+        topics_module, "commit_changeset", side_effect=VersionConflictError("moved on")
+    ):
+        stale_formation = AddResult(
+            AddStage.DONE, data={"changeset": {"formation": {"version": 1}}}
+        )
+        with pytest.raises(RetryLaterError) as retry:
+            step.write(None, None, job, stale_formation)
+        assert retry.value.count_attempt is False
+        assert retry.value.delay > timedelta(0)
+        # An Episode's own staging (no Formation) still surfaces the conflict as a failure.
+        own_staging = AddResult(AddStage.DONE, data={"changeset": {"formation": None}})
+        with pytest.raises(VersionConflictError):
+            step.write(None, None, job, own_staging)
+
+
+def test_s2_waits_for_pending_attachments():
+    from datetime import timedelta as delay
+
+    from pytest import raises
+
+    from memos.project_memory.add_queue.steps import extract as extract_module
+    from memos.project_memory.add_queue.steps.common import RetryLaterError
+
+    parser = SimpleNamespace(claim_seconds=120)
+    step = ExtractStep(Mock(), SimpleNamespace(attachments=parser, store=Mock()))
+    job = SimpleNamespace(episode_id="ep")
+    with (
+        patch.object(extract_module, "ensure_attachments", return_value=2),
+        raises(RetryLaterError) as retry,
+    ):
+        step.work(job)
+    assert retry.value.count_attempt is False
+    assert retry.value.delay == delay(seconds=30)
+    from memos.project_memory.add_commit import EpisodeFenceError
+
+    with patch.object(extract_module, "ensure_attachments", return_value=0):
+        step.ctx.store.load_episode = Mock(return_value=None)
+        with raises(EpisodeFenceError):  # nothing pending: extraction goes on
+            step.work(job)
 
 
 def test_a_lost_lease_drops_the_result(pg_db, space):  # noqa: F811
@@ -143,7 +257,9 @@ def test_worker_threads_drain_the_stage_and_stop_promptly(pg_db, space):  # noqa
 
 
 def test_settings_from_env(monkeypatch):
-    assert QueueSettings.from_env().worker is False  # off unless switched on
+    assert QueueSettings.from_env().worker is True  # on unless switched off
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", "false")
+    assert QueueSettings.from_env().worker is False
     monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", "true")
     monkeypatch.setenv("PROJECT_MEMORY_ADD_S3_THREADS", "5")
     monkeypatch.setenv("PROJECT_MEMORY_ADD_LEASE_SECONDS", "30")
@@ -164,15 +280,17 @@ def test_settings_from_env(monkeypatch):
 
 
 def test_queue_needs_one_step_per_stage_and_honours_the_switch(pg_db):  # noqa: F811
-    steps = [SegmentStep(pg_db), ExtractStep(pg_db), TopicStep(pg_db), EntryStep(pg_db)]
+    ctx = StepContext(store=Mock(), hub=None)
+    steps = [SegmentStep(pg_db, ctx), ExtractStep(pg_db, ctx), TopicStep(pg_db, ctx),
+             EntryStep(pg_db, ctx)]  # fmt: skip
     with pytest.raises(ValueError, match="One step per stage"):
         AddQueue(pg_db, steps[:3], QueueSettings())
     with pytest.raises(ValueError, match="One step per stage"):
-        AddQueue(pg_db, [*steps[:3], SegmentStep(pg_db)], QueueSettings())
+        AddQueue(pg_db, [*steps[:3], SegmentStep(pg_db, ctx)], QueueSettings())
 
-    queue = AddQueue(pg_db, steps[::-1], QueueSettings(s2_threads=3))
+    queue = AddQueue(pg_db, steps[::-1], QueueSettings(worker=False, s2_threads=3))
     assert [(w.step.stage, w.threads) for w in queue.workers] == [(1, 2), (2, 3), (3, 2), (4, 2)]
-    queue.start()  # the switch is off by default: no threads
+    queue.start()  # the switch is off: no threads
     assert all(w._executor is None for w in queue.workers)
     queue.stop()
 
@@ -194,7 +312,7 @@ class FlakyDB:
         self.claims = 0
         self.failed = []
 
-    def claim_job(self, stage, lease):
+    def claim_job(self, stage, lease, *, user_inflight_limit=None):
         self.claims += 1
         if self.claims == 1:
             raise RuntimeError("database down")
@@ -211,10 +329,10 @@ class FlakyDB:
         raise RuntimeError("database down")
 
 
-def test_the_loop_survives_claim_and_failure_errors(monkeypatch):
-    monkeypatch.setattr(worker_module, "IDLE_SECONDS", 0.01)
+def test_the_loop_survives_claim_and_failure_errors():
     db = FlakyDB()
-    worker = Worker(db, FakeExtract(db, fail_run=True), 1, LEASE)
+    settings = QueueSettings(idle_seconds=1, idle_max_seconds=1)
+    worker = Worker(db, FakeExtract(db, fail_run=True), 1, LEASE, settings)
     worker.start()
     try:
         deadline = time.monotonic() + 5
@@ -241,18 +359,31 @@ def test_bad_queue_settings_fail_the_plugin_before_anything_starts(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_ADD_S1_THREADS", "abc")
     plugin = CommunityProjectMemoryPlugin()
     plugin.on_load()
-    shared = {
-        "project_db": Mock(),
-        "redis_client": Mock(),
-        "mem_scheduler": SimpleNamespace(use_redis_queue=True, disabled_handlers=()),
-        "submit_scheduler_messages": Mock(),
-        "project_add_store": Mock(),
-    }
+    shared = {"project_db": Mock(), "project_add_store": Mock()}  # no Redis or scheduler needed
     try:
         with patch("memos.project_memory.plugin.EpisodeAddRuntime") as runtime:
             with pytest.raises(ValueError, match="PROJECT_MEMORY_ADD_S1_THREADS"):
                 plugin._build_service(shared)
             runtime.assert_not_called()
-        assert plugin._add_queue is None
+        assert plugin._runtime is None
+    finally:
+        reset_project_hooks()
+
+
+def test_the_plugin_runs_add_on_the_queue_without_redis(monkeypatch):
+    from memos.project_memory.plugin import CommunityProjectMemoryPlugin
+
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_WORKER", "false")
+    plugin = CommunityProjectMemoryPlugin()
+    plugin.on_load()
+    shared = {"project_db": Mock(), "project_add_store": Mock(dim=3, schema_name="s")}
+    try:
+        plugin._build_service(shared)
+        runtime = plugin._runtime
+        assert [int(step.stage) for step in runtime.steps] == [1, 2, 3, 4]
+        assert runtime.queue.settings.worker is False
+        assert all(w._executor is None for w in runtime.queue.workers)  # switched off
+        plugin.on_shutdown()
+        assert plugin._runtime is None
     finally:
         reset_project_hooks()

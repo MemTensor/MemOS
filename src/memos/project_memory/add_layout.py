@@ -2,7 +2,8 @@
 
 The organize algorithm keeps working with one in-memory Topic dict per Topic: `decisions`,
 `experiences` and `timeline` lists of entry dicts plus the Add fields `committed_at`,
-`last_commit_key`, `created_by_episode_id` and `embedding_model_id` (kept in `topics.extra`).
+`last_commit_key`, `created_by_episode_id`, `embedding_model_id` and the `deliverable` Formation
+named it after (kept in `topics.extra`).
 This module is the adapter between that representation and the storage layer:
 
 - read: topic and entry rows are assembled into the item models of `memos.project_dbs.item`
@@ -19,21 +20,23 @@ Topic times: `first_chat_time` / `last_chat_time` are the conversation times the
 works with; `create_time` / `update_time` are read only (modification times written by
 storage, used by the public read projection).
 
-Field mapping (spec item.py): entry `time` <-> `chat_time`; a decision's `source` is the first
-of `extra.sources`; experience evidence `content` / `segment_id` <-> `quote` / `episode_id`; a
+Field mapping (spec item.py): entry `time` <-> `chat_time`; decision evidence is stored in
+`extra.sources`; experience evidence `content` / `segment_id` <-> `quote` / `episode_id`; a
 retired experience (confidence below the floor) is stored ARCHIVED with its confidence clamped
 to the model's range. Keys the models do not declare stay in `extra` (JsonPart keeps them);
-Add's own entry counter (`version` in the dicts) is `extra.item_version`.
+Add's own entry counter (`version` in the dicts) is `extra.item_version`, while `row_version` is
+the row's `version` column as read: an entry-lane commit checks experience and decision rows
+against it.
 """
 
 from __future__ import annotations
 
 import json
-import uuid
 
 from datetime import datetime, timezone
 from typing import Any
 
+from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.item import (
     ConflictCard,
     Decision,
@@ -51,16 +54,8 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.postgres_rows import _ENTRY_COLS, TOPIC_ORDER, entries_from_rows
 from memos.project_dbs.postgres_writer import (
-    _card_values,
-    _entry_values,
-    _insert_rows,
-    conversation_ids,
-    entry_status,
-    merge_sources,
-    refresh_topic_ranks,
     tuple_cursor,
 )
-from memos.project_dbs.postgres_writer import anchor_keys as storage_anchor_keys
 
 from .add_entry_fields import experience_retired, experience_status
 from .add_evidence import anchor_keys
@@ -74,26 +69,9 @@ TOPIC_EXTRA_FIELDS = (
     "last_commit_key",
     "created_by_episode_id",
     "embedding_model_id",
+    "deliverable",
 )
 ITEM_VERSION = "item_version"
-
-ADD_TABLES = """
--- add_jobs is created by memos.project_dbs (postgres_init.sql) in the reviewed layout.
--- One row per Episode lifecycle step: opened, turn, closed, published, claimed, stage_done,
--- finished. stage_done carries the stage's run time and provider-reported usage, so Add timing
--- and token cost can be derived per Episode and attributed to the Turns of each Add request.
-CREATE TABLE IF NOT EXISTS add_episode_events (
-  id          bigserial PRIMARY KEY,
-  project_id  text NOT NULL,
-  episode_id  text NOT NULL REFERENCES episodes (id) ON DELETE CASCADE,
-  event       text NOT NULL,
-  at          timestamptz NOT NULL,
-  stage       text,
-  attempt     int,
-  detail      jsonb NOT NULL DEFAULT '{}'
-);
-CREATE INDEX IF NOT EXISTS add_episode_events_episode ON add_episode_events (episode_id, at, id);
-"""
 
 
 # ---------- values ----------
@@ -131,10 +109,6 @@ def current_schema(cursor: Any) -> str:
 
 
 # ---------- read: models -> Add dicts ----------
-def _source_dict(source: EntrySource | None) -> dict:
-    return source.model_dump(mode="json") if source is not None else {}
-
-
 def _decision_item(entry: Decision) -> dict:
     extra = entry.extra.model_dump(mode="json")
     sources = extra.pop("sources", [])
@@ -146,10 +120,11 @@ def _decision_item(entry: Decision) -> dict:
         "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
-        "source": sources[0] if sources else {},
+        "source": sources[0] if sources else None,
         "sources": sources,
         "user_labels": labels,
         "version": version,
+        "row_version": entry.version,
         "history": [
             {
                 "id": card.id,
@@ -158,8 +133,8 @@ def _decision_item(entry: Decision) -> dict:
                 "time": _iso(card.chat_time),
                 "user_ids": list(card.user_ids),
                 "reason": card.reason or "",
-                "source": _source_dict(card.source),
-                "change_source": _source_dict(card.change_source),
+                "source": _card_source(card.source),
+                "change_source": _card_source(card.change_source),
             }
             for seq, card in enumerate(entry.history, 1)
         ],
@@ -170,7 +145,7 @@ def _decision_item(entry: Decision) -> dict:
                 "content": card.content,
                 "time": _iso(card.chat_time),
                 "user_ids": list(card.user_ids),
-                "source": _source_dict(card.source),
+                "source": _card_source(card.source),
             }
             for seq, card in enumerate(entry.conflicts, 1)
         ],
@@ -195,6 +170,7 @@ def _experience_item(entry: Experience) -> dict:
         "user_ids": list(entry.user_ids),
         "sources": [_experience_evidence(s) for s in extra.get("sources") or []],
         "version": version,
+        "row_version": entry.version,
     }
     if entry.status == EntryStatus.ARCHIVED:
         item["archived"] = True
@@ -208,6 +184,7 @@ def _timeline_item(entry: Timeline) -> dict:
         "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
+        "row_version": entry.version,
     }
 
 
@@ -220,19 +197,18 @@ def entry_item(entry: Any) -> dict:
     return _timeline_item(entry)
 
 
-_TOPIC_SELECT = """SELECT t.id, t.space_id, t.domain_id, d.domain, t.topic_name, t.topic_summary,
+_TOPIC_SELECT = """SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
        t.topic_description, t.sources, t.anchors, t.extra, t.embedding::text AS embedding,
        t.version, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time,
        t.commit_time
   FROM topics t
-  JOIN spaces s ON s.id = t.space_id
-  JOIN domains d ON d.space_id = t.space_id AND d.id = t.domain_id"""
+  JOIN spaces s ON s.id = t.space_id"""
 
 
 def load_topics(
     cursor: Any, where: str, params: tuple, *, entry_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Topics matching `where` (over `topics t`, `spaces s`, `domains d`) as Add dicts.
+    """Topics matching `where` (over `topics t`, `spaces s`) as Add dicts.
 
     Entries are the ACTIVE rows plus retired (ARCHIVED) experiences in chat-time order;
     decisions carry their history and conflicts. Retrieval can restrict entries to matched IDs.
@@ -261,7 +237,7 @@ def load_topics(
     with tuple_cursor(cursor) as cur:
         cur.execute(
             f"""SELECT {_ENTRY_COLS} FROM project_entries e
-                WHERE e.topic_id = ANY(%s) AND e.parent_decision_id IS NULL
+                WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
                   AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
                 {entry_filter} ORDER BY e.chat_time, e.id COLLATE "C" """,
             (list(by_id), int(EntryStatus.ACTIVE), int(EntryStatus.ARCHIVED))
@@ -270,7 +246,9 @@ def load_topics(
         entries = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=schema)
     fields = dict(ENTRY_FIELDS)
     for entry in entries:
-        by_id[entry.topic_id][fields[entry.entry_type]].append(entry_item(entry))
+        for topic_id in entry.topic_ids:
+            if topic_id in by_id:  # an entry of several Topics is read with each of them
+                by_id[topic_id][fields[entry.entry_type]].append(entry_item(entry))
     return [by_id[row["id"]] for row in topics]
 
 
@@ -284,23 +262,26 @@ def _entry_source(raw: Any) -> EntrySource | None:
         return None
     data = {key: value for key, value in raw.items() if key not in _SOURCE_KEYS}
     data.update({key: raw.get(key) or None for key in _SOURCE_KEYS})
-    if not any(data[key] for key in _SOURCE_KEYS):
+    if not any(data[key] for key in _SOURCE_KEYS) and not source_user_ids(data):
         return None
     return EntrySource.model_validate(data)
 
 
-def _decision_sources(item: dict) -> list[EntrySource]:
-    """`extra.sources`: the stored list while its first item is still the current source, else
-    the current source alone (a rewrite replaces them; a resolution sets them explicitly)."""
-    current = _entry_source(item.get("source"))
-    listed = [s for s in (_entry_source(raw) for raw in item.get("sources") or []) if s]
-    if listed and current and _same_quote(listed[0], current):
-        return listed
-    return [current] if current else []
+def _entry_sources(record: dict, field: str = "sources") -> list[EntrySource]:
+    return [s for raw in source_records(record, field) if (s := _entry_source(raw)) is not None]
 
 
-def _same_quote(left: EntrySource, right: EntrySource) -> bool:
-    return all(getattr(left, key) == getattr(right, key) for key in ("message_id", "quote"))
+def _card_source(source: EntrySource | None) -> dict | None:
+    return source.model_dump(mode="json") if source is not None else None
+
+
+def _first_source(record: dict, *fields: str) -> EntrySource | None:
+    """The child row's single source: the reviewed shape, with the list fields accepted."""
+    for field in fields:
+        for raw in source_records(record, field):
+            if (source := _entry_source(raw)) is not None:
+                return source
+    return None
 
 
 def child_key(decision_id: str, kind: str, seq: int) -> str:
@@ -326,8 +307,8 @@ def _cards(
                 chat_time=aware_time(raw.get("time"), fallback),
                 user_ids=list(raw.get("user_ids") or []),
                 reason=raw.get("reason") or None,
-                source=_entry_source(raw.get("source")),
-                change_source=_entry_source(raw.get("change_source")),
+                source=_first_source(raw, "source", "sources"),
+                change_source=_first_source(raw, "change_source", "change_sources"),
                 # History is append-only: only a new child row takes a vector.
                 embedding=None if card_id else _vector(vectors, child_key(decision_id, "h", seq)),
             )
@@ -338,7 +319,7 @@ def _cards(
             content=raw.get("content") or "",
             chat_time=aware_time(raw.get("time"), fallback),
             user_ids=list(raw.get("user_ids") or []),
-            source=_entry_source(raw.get("source")),
+            source=_first_source(raw, "source", "sources"),
             # Conflicts are rewritten wholesale, so every item takes its vector.
             embedding=_vector(vectors, child_key(decision_id, "c", raw.get("seq") or seq)),
         )
@@ -358,7 +339,8 @@ _DECISION_KEYS = {
     "history",
     "conflicts",
     "version",
-    "topic_id",
+    "row_version",
+    "topic_ids",
     "space_id",
     "rev",
 }
@@ -366,8 +348,11 @@ _DECISION_KEYS = {
 
 def _decision_model(item: dict, fallback: datetime, vectors: dict, *, new: bool) -> Decision:
     extra = {key: value for key, value in item.items() if key not in _DECISION_KEYS}
+    sources = _entry_sources(item)
+    if not sources and (source := _entry_source(item.get("source"))) is not None:
+        sources = [source]
     extra.update(
-        sources=_decision_sources(item),
+        sources=sources,
         user_labels=dict(item.get("user_labels") or {}),
         **{ITEM_VERSION: item.get("version") or 1},
     )
@@ -393,11 +378,12 @@ _EXPERIENCE_KEYS = {
     "sources",
     "archived",
     "version",
+    "row_version",
     "content",
-    "topic_id",
+    "topic_ids",
     "space_id",
 }
-_SIGNALS = {"test", "build", "review", "user", "none"}
+_SIGNALS = {"test", "build", "review", "user", "agent_note", "none"}
 _ACTIONS = {"add", "confirm", "update", "refute"}
 _CARD_TEXT = ("task_intent", "problem", "principle")
 _EVIDENCE_MAPPED = {"content", "segment_id", *_SOURCE_KEYS, "chat_time", "signal", "action"}
@@ -431,7 +417,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
         card=ExperienceCard.model_validate(card),
         exp_status=status if status in ("verified", "candidate", "failed_attempt") else "candidate",
         confidence=min(CONF_MAX, max(CONF_MIN, confidence)),
-        sources=[_evidence(raw) for raw in item.get("sources") or [] if isinstance(raw, dict)],
+        sources=[_evidence(raw) for raw in source_records(item)],
         **{ITEM_VERSION: item.get("version") or 1},
     )
     return Experience(
@@ -444,7 +430,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
     )
 
 
-_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "topic_id", "space_id"}
+_TIMELINE_KEYS = {"id", "content", "time", "user_ids", "row_version", "topic_ids", "space_id"}
 
 
 def _timeline_model(item: dict, fallback: datetime) -> Timeline:
@@ -484,28 +470,33 @@ def entry_model(
         model = _timeline_model(item, fallback)
     if not new:
         model.id = item.get("id")
+        model.version = int(item.get("row_version") or 1)
     model.embedding = _vector(vectors, item.get("id") or "")
     return model
 
 
 def _comparable(model: Any) -> str:
     data = model.model_dump(
-        mode="json", exclude={"version", "create_time", "update_time", "topic_id", "space_id"}
+        mode="json", exclude={"version", "create_time", "update_time", "topic_ids", "space_id"}
     )
     return json.dumps(data, sort_keys=True, ensure_ascii=False)
 
 
 def topic_sources(topic: dict) -> list[Source]:
-    """`sources` items: {conversation_id, user_id: [role ids], agent_id: first agent or None}."""
+    """`sources` items: {conversation_id, user_ids: [role ids], agent_id: first agent or None}."""
     sources = []
     for raw in topic.get("sources") or []:
         if not isinstance(raw, dict):
             continue
         agents = as_list(raw.get("agent_id"))
-        data = {k: v for k, v in raw.items() if k not in ("conversation_id", "user_id", "agent_id")}
+        data = {
+            k: v
+            for k, v in raw.items()
+            if k not in ("conversation_id", "user_ids", "user_id", "agent_id")
+        }
         data.update(
             conversation_id=raw.get("conversation_id") or None,
-            user_id=list(dict.fromkeys(as_list(raw.get("user_id")))),
+            user_ids=source_user_ids(raw),
             agent_id=agents[0] if agents else None,
         )
         sources.append(Source.model_validate(data))
@@ -539,7 +530,6 @@ def topic_create(
     """A new Topic from the proposed snapshot; every entry is new and gets a storage id."""
     fallback = _fallback_time(topic)
     return TopicCreate(
-        domain=topic["domain"],
         topic_name=topic["topic_name"],
         topic_summary=topic.get("topic_summary") or "",
         topic_description=topic.get("topic_description") or "",
@@ -562,11 +552,14 @@ def topic_update(
     *,
     vectors: dict[str, Any] | None = None,
     embedding: list[float] | str | None = None,
+    keep_new_ids: bool = False,
 ) -> TopicUpdate:
     """The change from the committed `base` snapshot to `proposed`, guarded by its version:
     entries whose id storage does not hold are new, entries that differ are replaced by id,
     ACTIVE entries no longer proposed are deleted; sources are appended (storage merges them);
-    header fields are sent only when they differ."""
+    header fields are sent only when they differ. Replaced entries carry the row version they
+    were read at; `keep_new_ids` keeps the ids Add gave new entries (entry lanes insert them
+    under those stable ids instead of generating new ones)."""
     fallback = _fallback_time(proposed)
     base_fallback = _fallback_time(base)
     upserts, keep = [], set()
@@ -575,7 +568,10 @@ def topic_update(
         for item in proposed.get(field) or []:
             current = stored.get(item.get("id"))
             if current is None:
-                upserts.append(entry_model(kind, item, fallback, vectors, new=True))
+                model = entry_model(kind, item, fallback, vectors, new=True)
+                if keep_new_ids:
+                    model.id = item.get("id") or None
+                upserts.append(model)
                 continue
             keep.add(item["id"])
             model = entry_model(kind, item, fallback, vectors)
@@ -601,7 +597,6 @@ def topic_update(
     return TopicUpdate(
         topic_id=base["id"],
         expected_version=int(base["version"]),
-        domain=changed("domain"),
         topic_summary=changed("topic_summary"),
         topic_description=changed("topic_description"),
         upsert_entries=upserts,
@@ -613,80 +608,26 @@ def topic_update(
     )
 
 
-def mark_topics(cursor: Any, topic_ids: list[str], marks: dict[str, Any]) -> None:
-    """Merge Add's own fields into topics.extra; committed_at is the database clock."""
+def mark_topics(
+    cursor: Any, topic_ids: list[str], marks: dict[str, Any], *, committed: bool = True
+) -> None:
+    """Merge Add's own fields into topics.extra; `committed` stamps the publication time.
+
+    S3's attach_plan marks a new Topic with its planning fields only: its summary and entries
+    are published by S4, which is when `committed_at` (List's visibility mark) is written."""
     if not topic_ids:
         return
     from psycopg2.extras import Json
 
     cursor.execute(
         """UPDATE topics SET extra = extra || %s::jsonb
-                                   || jsonb_build_object('committed_at', clock_timestamp())
+                                   || CASE WHEN %s THEN
+                                          jsonb_build_object('committed_at', clock_timestamp())
+                                      ELSE '{}'::jsonb END
            WHERE id = ANY(%s::text[])""",
-        (Json({key: value for key, value in marks.items() if value is not None}), topic_ids),
+        (
+            Json({key: value for key, value in marks.items() if value is not None}),
+            committed,
+            topic_ids,
+        ),
     )
-
-
-def import_topics(cursor: Any, topics: list[dict]) -> None:
-    """Insert Topics with the ids they already have (legacy import), in the caller's transaction.
-
-    Organize writes go through `write_change_set`, which generates ids; an import keeps the
-    source ids that Tasks and clients already hold, so it converts the dicts with the same
-    models and row serialization as the writer and inserts them under their ids. Legacy dicts
-    carry their chat times as `create_time` / `update_time`; they fill the conversation times
-    and, as before the split, the stored create_time / update_time."""
-    if not topics:
-        return
-    with tuple_cursor(cursor) as cur:
-        schema = current_schema(cur)
-        for topic in topics:
-            sources = merge_sources([], topic_sources(topic))
-            anchors = [anchor.model_dump(mode="json") for anchor in topic_anchors(topic)]
-            fallback = _fallback_time(topic, "create_time", "update_time")
-            first = aware_time(topic.get("create_time"), fallback)
-            last = aware_time(topic.get("update_time"), fallback)
-            cur.execute(
-                """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
-                       topic_description, sources, conversation_ids, anchors, anchor_keys,
-                       first_chat_time, last_chat_time, create_time, update_time)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::jsonb, %s::text[],
-                           %s, %s, %s, %s)""",
-                (
-                    topic["id"],
-                    topic["space_id"],
-                    topic["domain_id"],
-                    topic["topic_name"],
-                    topic.get("topic_summary") or "",
-                    topic.get("topic_description") or "",
-                    json.dumps(sources),
-                    conversation_ids(sources),
-                    json.dumps(anchors),
-                    storage_anchor_keys(anchors),
-                    first,
-                    last,
-                    first,
-                    last,
-                ),
-            )
-            rows: list[tuple] = []
-            children: list[tuple] = []
-            for kind, field in ENTRY_FIELDS:
-                for item in topic.get(field) or []:
-                    model = entry_model(kind, item, fallback, new=True)
-                    entry_type, content, chat_time, users, extra, vector = _entry_values(model)
-                    rows.append(
-                        (item["id"], topic["id"], topic["space_id"], entry_type,
-                         entry_status(model), None, content, chat_time, users, extra, vector,
-                         fallback, fallback)
-                    )  # fmt: skip
-                    if kind != "decision":
-                        continue
-                    cards = [(EntryStatus.ARCHIVED, card) for card in model.history]
-                    cards += [(EntryStatus.CONFLICT, card) for card in model.conflicts]
-                    for status, card in cards:
-                        children.append(
-                            (str(uuid.uuid4()), topic["id"], topic["space_id"], "decision",
-                             int(status), item["id"], *_card_values(card), fallback, fallback)
-                        )  # fmt: skip
-            _insert_rows(cur, rows + children, schema)
-        refresh_topic_ranks(cur, [topic["id"] for topic in topics], schema)

@@ -27,13 +27,12 @@ AT = datetime(2026, 11, 19, 1, tzinfo=timezone.utc)
 TOPIC = {
     "id": "placeholder-topic",
     "space_id": "space",
-    "domain": "dev",
     "topic_name": "Exports",
     "topic_summary": "Export daily",
     "topic_description": "",
     "first_chat_time": "2026-11-18T01:00:00+00:00",
     "last_chat_time": "2026-11-19T05:00:00+00:00",
-    "sources": [{"conversation_id": "c", "user_id": ["alice"], "agent_id": ["codex", "other"]}],
+    "sources": [{"conversation_id": "c", "user_ids": ["alice"], "agent_id": ["codex", "other"]}],
     "anchors": [{"path": "src/export.py", "kind": "file"}],
     "decisions": [
         {
@@ -43,7 +42,7 @@ TOPIC = {
             "user_ids": ["alice"],
             "user_labels": {"alice": "Alice"},
             "category": "共同约定",
-            "source": {"conversation_id": "c", "message_id": "m", "quote": "Export daily."},
+            "sources": [{"conversation_id": "c", "message_id": "m", "quote": "Export daily."}],
             "history": [
                 {
                     "content": "Export weekly.",
@@ -58,7 +57,7 @@ TOPIC = {
                     "content": "Export hourly.",
                     "time": "2026-11-19T02:00:00+00:00",
                     "user_ids": ["bob"],
-                    "source": {"conversation_id": "c", "message_id": "m2", "quote": "Hourly."},
+                    "sources": [{"conversation_id": "c", "message_id": "m2", "quote": "Hourly."}],
                 }
             ],
             "_member_stance_times": {"alice": "2026-11-19T01:00:00+00:00"},
@@ -108,9 +107,6 @@ def store():
         cursor.execute(
             "INSERT INTO spaces (id, project_id, space_name) VALUES ('space', 'project', 'S')"
         )
-        cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('domain', 'space', 'dev')"
-        )
     try:
         yield db
     finally:
@@ -135,12 +131,17 @@ def test_entries_round_trip_with_storage_ids_and_chat_time_order(store):
     assert created.topic_id.startswith("topic_") and len(created.topic_id) == 38
     (topic,) = store.read_topics("space")
     assert topic["id"] == created.topic_id
-    assert topic["first_chat_time"].isoformat() == TOPIC["first_chat_time"]
-    assert topic["sources"] == [{"conversation_id": "c", "user_id": ["alice"], "agent_id": "codex"}]
+    # timestamptz renders in the session's zone; compare the instant.
+    assert topic["first_chat_time"].astimezone(timezone.utc).isoformat() == (
+        datetime.fromisoformat(TOPIC["first_chat_time"]).astimezone(timezone.utc).isoformat()
+    )
+    assert topic["sources"] == [
+        {"conversation_id": "c", "user_ids": ["alice"], "agent_id": "codex"}
+    ]
     assert "path:src/export.py" in topic["anchor_keys"]
     (decision,) = topic["decisions"]
     assert decision["id"] != "placeholder-decision"
-    assert decision["source"]["message_id"] == "m"
+    assert decision["sources"][0]["message_id"] == "m"
     assert decision["category"] == "共同约定"
     assert decision["_member_stance_times"] == {"alice": "2026-11-19T01:00:00+00:00"}
     (old,) = decision["history"]
@@ -185,24 +186,27 @@ def test_update_writes_only_changed_entries_and_deletes_removed_ones(store):
     (topic,) = store.read_topics("space")
     assert topic["version"] == 2
     assert [row["content"] for row in topic["timeline"]] == ["First, revised", "Third"]
-    assert topic["last_chat_time"].isoformat() == "2026-11-19T06:00:00+00:00"
+    assert topic["last_chat_time"].astimezone(timezone.utc).isoformat() == (
+        "2026-11-19T06:00:00+00:00"
+    )
 
 
-def test_conflict_ids_survive_the_decision_rules(store):
-    """The decision module labels conflicts c1..cn; the child row id travels with the item."""
+def test_legacy_conflict_ids_survive_the_decision_rules(store):
+    """Reaffirming the current decision preserves the unrelated conflict row ID."""
     _write(store, creates=[topic_create(TOPIC)])
     (base,) = store.read_topics("space")
     stored = base["decisions"][0]
     decision = Decision.from_node(stored["id"], stored["content"], {"project": stored})
     draft = DecisionDraft(
         message_id="m3",
-        quote="Hourly is right.",
-        content="Export hourly.",
+        quote="Daily is right.",
+        content="Export daily.",
         user_id="carol",
         name="Carol",
         time="2026-11-19T07:00:00+00:00",
     )
-    joined, _ = apply(decision, Plan(action=OP_JOIN, same_as="c1"), draft, "c")
+    joined, _ = apply(decision, Plan(action=OP_JOIN), draft, "c")
+    assert joined is not None
     proposed = deepcopy(base)
     proposed["decisions"] = [{"id": joined.id, **joined.to_project()}]
     vectors = {child_key(joined.id, "c", 1): [0.0, 1.0, 0.0]}
@@ -212,7 +216,8 @@ def test_conflict_ids_survive_the_decision_rules(store):
     (topic,) = store.read_topics("space")
     (conflict,) = topic["decisions"][0]["conflicts"]
     assert conflict["id"] == stored["conflicts"][0]["id"]
-    assert conflict["user_ids"] == ["bob", "carol"]
+    assert conflict["user_ids"] == ["bob"]
+    assert topic["decisions"][0]["user_ids"] == ["alice", "carol"]
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
             "SELECT embedding::text AS vector FROM project_entries WHERE id = %s", (conflict["id"],)

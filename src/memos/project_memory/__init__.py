@@ -7,7 +7,7 @@
 - `service`     Space 与领域的 8 个接口、清空与删除主题
 - `add_*`       Add 流水线：受理 → Episode → 抽取 → 归主题 → 合并 → 提交
 - `decision` / `experience`  决策与经验的合并规则（Add 的 merge 阶段用）
-- `retrieval` / `store` / `views`  检索服务（search、get_memory、get_message 的项目部分）
+- `retrieval` / `store` / `views`  检索服务（search 和 get_memory 的项目部分）
 - `judge`       判定与生成的统一接口 judge() / write()
 - `types`       数据结构（决策、经验、主题、动作）
 

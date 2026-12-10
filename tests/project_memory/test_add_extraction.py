@@ -4,19 +4,46 @@ import pytest
 
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 
 
 class Writer:
-    def __init__(self, output):
-        self.output = output
+    """A fake hub answering each scope on its own: the summary call takes `episode_summary`,
+    a kind call takes the drafts of that kind. `retries` answer later calls of any scope, in
+    order, so a summary repair does not consume the drafts' answers."""
+
+    def __init__(self, output, *retries):
+        self.answers = (output, *retries)
         self.calls = []
         self.prompts = []
+        self.served = {}
+
+    def _answer(self, scope, index):
+        source = self.answers[min(index, len(self.answers) - 1)]
+        if scope == "episode.summary":
+            if "episode_summary" not in source:
+                return source  # the model's invalid output reaches the caller as it is
+            answer = {"episode_summary": source["episode_summary"]}
+            if "carry" in source:
+                answer["carry"] = source["carry"]
+            return answer
+        if "drafts" not in source:
+            return source
+        kind = scope.rsplit(".", 1)[-1]
+        return {"drafts": [d for d in source.get("drafts") or [] if d.get("kind") == kind]}
 
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
-        return self.output
+        index = self.served.get(scope, 0)
+        self.served[scope] = index + 1
+        return self._answer(scope, index)
+
+    def inputs(self, scope):
+        return [inputs for mine, inputs in self.calls if mine == scope]
+
+    def prompts_for(self, scope):
+        return [prompt for mine, prompt in self.calls if mine == scope]
 
 
 def row(mid, role, content, task="task-current", **extra):
@@ -53,7 +80,7 @@ def test_decision_authorization_is_current_task_owned_and_quote_is_exact():
     }
     writer = Writer(output)
     result = extract_episode(writer, {"id": "episode"}, [current], [prior])
-    assert len(writer.calls) == 1
+    assert len(writer.inputs("episode.extract.decision")) == 1
     assert result["extract_status"] == "drafted"
     (draft,) = result["drafts"]
     assert draft["origin_task_id"] == "task-current"
@@ -63,6 +90,28 @@ def test_decision_authorization_is_current_task_owned_and_quote_is_exact():
     ]
     assert draft["context_refs"][0]["message_id"] == "prior"
     assert not draft["reason_quote"]
+
+
+def test_timeline_keeps_turn_attribution_when_the_quote_is_from_another_task():
+    member = row("ask", "user", "Update the pool.", "request-task", role_id="alice")
+    reply = row("reply", "assistant", "Updated the pool.", "reply-task")
+    output = {
+        "episode_summary": "Pool update",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "Updated the pool.",
+                "message_id": "reply",
+                "quote": "Updated the pool.",
+            }
+        ],
+    }
+
+    (draft,) = extract_episode(Writer(output), {"id": "episode"}, [member, reply])["drafts"]
+
+    assert draft["origin_task_id"] == draft["sources"][0]["task_id"] == "request-task"
+    assert draft["authors"] == ["alice"]
+    assert draft["source_refs"][0]["message_id"] == "reply"
 
 
 def test_truncation_preserves_original_and_revalidates_anchor_source():
@@ -97,7 +146,160 @@ def test_invalid_model_result_does_not_turn_into_a_skip():
         extract_episode(writer, {"id": "episode"}, [row("msg", "user", "更新项目版本")])
 
 
-def test_draft_rejects_numeric_value_missing_from_the_witness():
+class SoftJudge(Writer):
+    """Answers the soft checks by scope; the extraction answers stay in `answers[0]`."""
+
+    def __init__(self, output, answers):
+        super().__init__(output)
+        self.by_scope = answers
+        self.asked = []
+
+    def judge(self, scope, state, questions):
+        self.asked.append((scope, state, questions))
+        answers = self.by_scope.get(scope, {})
+        known = {key: answers[key] for key in questions if key in answers}
+        if len(known) < len(questions) and len(answers) == 1:
+            # One answer for the scope: the code may key a batched question per draft.
+            (only,) = answers.values()
+            known.update({key: only for key in questions if key not in known})
+        return known
+
+
+def test_key_tokens_tolerate_written_forms_of_the_same_value():
+    from memos.project_memory.add_evidence import unwitnessed_tokens
+
+    assert not unwitnessed_tokens("超时 500ms，阈值 1.0", "超时 500 ms，阈值 1")
+    assert unwitnessed_tokens("阈值 1", "阈值 10") == {"1"}
+
+
+def test_a_path_like_source_path_is_a_hint_and_the_quote_is_found_in_the_attachment():
+    message = row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[{"part_index": 1, "type": "file", "filename": "spec.md",
+                      "status": "done", "text": "连接池大小固定为 8。"}],
+    )  # fmt: skip
+    output = {
+        "episode_summary": "按规范调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池大小固定为 8", "message_id": "ask",
+            "source_path": "/content/spec.md", "quote": "连接池大小固定为 8",
+        }],
+    }  # fmt: skip
+
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [message])["drafts"]
+
+    assert draft["source_refs"][0]["source_path"] == "/attachments/0/text"
+
+
+def test_a_member_attachment_statement_authorizes_a_decision():
+    message = row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[{"part_index": 1, "type": "file", "filename": "spec.md",
+                      "status": "done", "text": "连接池大小固定为 8。"}],
+    )  # fmt: skip
+    output = {
+        "episode_summary": "按规范调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池大小固定为 8", "message_id": "ask",
+            "source_path": "/attachments/0/text", "quote": "连接池大小固定为 8",
+        }],
+    }  # fmt: skip
+
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [message])["drafts"]
+
+    assert draft["origin"] == "member"
+
+
+def test_a_quote_written_differently_is_still_the_same_statement():
+    message = row("ask", "user", "他说：“按 PG17 做”，先把 500 ms 的超时改掉。", role_id="alice")
+    output = {
+        "episode_summary": "版本与超时",
+        "drafts": [{
+            "kind": "decision", "content": "按 PG17 做", "message_id": "ask",
+            "quote": "按 pg17 做，先把500ms的超时改掉",
+        }],
+    }  # fmt: skip
+
+    result = extract_episode(Writer(output), {"id": "e"}, [message])
+
+    (draft,) = result["drafts"]
+    assert draft["quote"] == message["content"][4:29]
+
+
+def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
+    message = row("ask", "user", "连接池改成 8 个连接，超时就没了。", role_id="alice")
+    output = {
+        "episode_summary": "调池",
+        "drafts": [{
+            "kind": "decision", "content": "连接池 8 个", "message_id": "ask",
+            "quote": "把连接池设成 8 个连接",
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(
+        output,
+        {
+            "episode.quote.semantic": {
+                "same": Answer("same", "yes"),
+                "field": Answer("field", "/content"),
+            }
+        },
+    )
+
+    (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
+
+    assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
+        "episode.quote.semantic"
+    ]
+    assert draft["source_refs"][0]["message_id"] == "ask"
+    assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
+
+
+def test_a_missing_value_the_model_confirms_is_not_replaced():
+    message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
+    output = {
+        "episode_summary": "超时时间",
+        "drafts": [{
+            "kind": "decision", "content": "超时时间设为 500ms", "message_id": "one",
+            "quote": "超时时间设成 500 毫秒",
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(
+        output, {"episode.content.witnessed": {"faithful": Answer("faithful", "yes")}}
+    )
+
+    result = extract_episode(judge, {"id": "e"}, [message])
+
+    (draft,) = result["drafts"]
+    assert draft["content"] == "超时时间设为 500ms"
+    assert all(note["reason"] != "content_replaced_by_quote" for note in result["draft_notes"])
+
+
+def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
+    ask = row("ask", "user", "导出偶尔超时，先查连接池再改", role_id="alice")
+    reply = row("fix", "assistant", "连接池上限调到 16 后不再超时")
+    tool = row("run", "tool", "pytest tests/export ... 12 passed in 0.8s")
+    output = {
+        "episode_summary": "导出超时排查",
+        "drafts": [{
+            "kind": "experience", "content": "导出超时先查连接池上限", "message_id": "fix",
+            "quote": "连接池上限调到 16 后不再超时", "origin": "delegated",
+            "card": {"principle": "先查连接池上限", "validation": "导出用例全部通过", "signal": "test"},
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(output, {"episode.experience.validation": {"witnessed": Answer("w", "yes")}})
+
+    (draft,) = extract_episode(judge, {"id": "e"}, [ask, reply, tool])["drafts"]
+
+    assert draft["card"]["validation_witnessed"] is True
+
+
+def test_unwitnessed_value_falls_back_to_the_source_words():
     writer = Writer(
         {
             "episode_summary": "调整池容量",
@@ -114,9 +316,14 @@ def test_draft_rejects_numeric_value_missing_from_the_witness():
     result = extract_episode(
         writer, {"id": "episode"}, [row("one", "user", "确认限制为 32 个连接")]
     )
-    assert result["drafts"] == []
-    assert result["extract_status"] == "skipped"
-    assert result["dropped_drafts"] == 1
+    # The invented 64 is never stored; the member's own conclusion is.
+    (draft,) = result["drafts"]
+    assert draft["content"] == "确认限制为 32 个连接"
+    assert result["extract_status"] == "drafted"
+    assert result["dropped_drafts"] == 0
+    (note,) = result["draft_notes"]
+    assert note["reason"] == "content_replaced_by_quote"
+    assert note["unwitnessed"] == ["64"]
 
 
 @pytest.mark.parametrize("role", ["user", "tool"])
@@ -146,43 +353,6 @@ def test_adoption_requires_a_prior_assistant_proposal(role):
     assert result["dropped_drafts"] == 1
 
 
-def test_listed_disclosures_use_actual_assistant_text_before_authorization():
-    first = "Use a single large export."
-    second = "Use multiple small exports."
-    future = "Use a timed export."
-    decision = "Choose multiple small exports."
-    earlier = row(
-        "earlier",
-        "assistant",
-        f"Alternatives: {first} {second}",
-        chat_time="2026-11-19T09:00:00+08:00",
-        turn_id="turn-1",
-    )
-    arrived_late = row(
-        "future", "assistant", future, chat_time="2026-11-19T09:05:00+08:00", turn_id="turn-2"
-    )
-    author = row("member", "user", decision, role_id="owner", chat_time="2026-11-19T09:04:00+08:00")
-    writer = Writer(
-        {
-            "episode_summary": decision,
-            "drafts": [
-                {
-                    "kind": "decision",
-                    "message_id": "member",
-                    "content": decision,
-                    "quote": decision,
-                    "final": True,
-                    "listed": [first, second, future, "A nonexistent option."],
-                }
-            ],
-        }
-    )
-
-    result = extract_episode(writer, {"id": "episode"}, [earlier, arrived_late, author])
-
-    assert result["drafts"][0]["listed"] == [first, second]
-
-
 def test_extraction_prompt_preserves_the_source_numeral_and_unit():
     quote = "重试次数限制为三次"
     current = row("member", "user", quote)
@@ -198,12 +368,18 @@ def test_extraction_prompt_preserves_the_source_numeral_and_unit():
 
     result = extract_episode(writer, {"id": "episode"}, [current, later])
 
-    assert "原样保留数量和单位" in writer.prompts[0]
+    assert any("原样保留数量和单位" in prompt for prompt in writer.prompts)
     assert result["drafts"][0]["content"] == quote
     assert result["drafts"][0]["key_values"] == ["三次"]
-    for unsupported in ("重试次数限制为 3 次", "重试次数限制为 4 次"):
-        draft["content"] = unsupported
-        assert extract_episode(writer, {"id": "episode"}, [current, later])["drafts"] == []
+    # The same Turn's reply states "3 次"; as an explicit Agent citation it supports that
+    # wording. "4 次" is in no citation, so the member's own words are stored instead.
+    draft["content"] = "重试次数限制为 3 次"
+    draft["agent_citations"] = [{"message_id": later["message_id"], "quote": "限制为 3 次"}]
+    (kept,) = extract_episode(writer, {"id": "episode"}, [current, later])["drafts"]
+    assert kept["content"] == "重试次数限制为 3 次"
+    draft["content"] = "重试次数限制为 4 次"
+    (fallback,) = extract_episode(writer, {"id": "episode"}, [current, later])["drafts"]
+    assert fallback["content"] == quote
 
 
 def test_quote_ref_tolerates_whitespace_layout_but_never_guesses():
@@ -309,6 +485,33 @@ def test_agent_decision_without_the_member_instruction_is_still_dropped():
     assert result["dropped_drafts"] == 1
 
 
+def test_delegated_result_cannot_use_a_different_callers_member_witness():
+    member = row("ask", "user", "Update the pool.")
+    reply = row(
+        "reply",
+        "assistant",
+        "Updated the pool.",
+        turn_id="another-turn",
+        origin_user_id="other-caller",
+    )
+    writer = Writer(
+        {
+            "episode_summary": "Pool update",
+            "drafts": [
+                {
+                    "kind": "timeline",
+                    "content": reply["content"],
+                    "message_id": "reply",
+                    "quote": reply["content"],
+                }
+            ],
+        }
+    )
+    result = extract_episode(writer, {"id": "episode"}, [member, reply])
+    assert result["drafts"] == []
+    assert result["dropped_drafts"] == 1
+
+
 @pytest.mark.parametrize(
     ("content", "quote"),
     [
@@ -336,7 +539,7 @@ def test_draft_accepts_path_tokens_across_source_punctuation(content, quote):
     assert result["episode_summary"] == content
 
 
-def test_draft_still_rejects_a_path_token_absent_from_the_witness():
+def test_draft_never_stores_a_path_token_absent_from_the_witness():
     writer = Writer(
         {
             "episode_summary": "改用 src/cache.py",
@@ -351,12 +554,21 @@ def test_draft_still_rejects_a_path_token_absent_from_the_witness():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", "改用 src/store.py")])
-    assert result["drafts"] == []
+    (draft,) = result["drafts"]
+    assert draft["content"] == "改用 src/store.py"
+    assert "src/cache.py" not in json.dumps(result["drafts"], ensure_ascii=False)
 
 
-def test_unverifiable_summary_token_is_removed_without_discarding_the_summary():
+@pytest.mark.parametrize(
+    ("summary", "reason"),
+    [
+        ("新增 safe_bulk_insert/upsert 两个安全批量接口", "summary_unwitnessed_tokens"),
+        ("", "summary_empty"),
+    ],
+)
+def test_retries_invalid_summary_and_keeps_verified_drafts(summary, reason):
     quote = "Add `safe_bulk_insert` and `safe_bulk_upsert` on `Database`."
-    summary = "成员要求在 Database 上新增 safe_bulk_insert/upsert 两个安全批量接口"
+    repaired = "在 Database 上新增 safe_bulk_insert 和 safe_bulk_upsert 两个安全批量接口"
     writer = Writer(
         {
             "episode_summary": summary,
@@ -368,10 +580,17 @@ def test_unverifiable_summary_token_is_removed_without_discarding_the_summary():
                     "quote": quote,
                 }
             ],
-        }
+        },
+        {"episode_summary": repaired, "drafts": []},
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", quote)])
-    assert result["episode_summary"] == "成员要求在 Database 上新增  两个安全批量接口"
+    assert result["episode_summary"] == repaired
+    assert [draft["content"] for draft in result["drafts"]] == ["新增安全批量接口"]
+    assert len(writer.inputs("episode.summary")) == 2
+    feedback = writer.inputs("episode.summary")[1]["validation_errors"]["summary"]
+    assert feedback["reason"] == reason
+    if summary:
+        assert feedback["unwitnessed"] == ["safe_bulk_insert/upsert"]
 
 
 def test_extraction_summary_leads_with_every_requested_deliverable():
@@ -399,7 +618,7 @@ def test_path_tokens_still_need_their_own_boundaries(claimed, source):
     assert unwitnessed_tokens(claimed, source)
 
 
-def test_summary_stripping_removes_whole_tokens_only():
+def test_summary_stays_empty_when_repairs_exhausted():
     quote = "重试次数改为 10，接口 api/v10，另记 3 次"
     writer = Writer(
         {
@@ -410,7 +629,13 @@ def test_summary_stripping_removes_whole_tokens_only():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", quote)])
-    assert result["episode_summary"] == "重试次数从 10 改为  次，接口"
+    assert result["episode_summary"] == ""
+    assert result["extract_status"] == "drafted"
+    assert [draft["content"] for draft in result["drafts"]] == ["重试 10 次"]
+    assert len(writer.inputs("episode.summary")) == 3
+    last = writer.inputs("episode.summary")[2]["validation_errors"]["summary"]
+    assert last["unwitnessed"] == ["1", "api/v1"]
+    assert result["draft_notes"][-1]["reason"] == "summary_unwitnessed_tokens"
 
 
 def _timezone_decision(context):
@@ -433,11 +658,12 @@ def _timezone_decision(context):
     ("context", "kept"),
     [
         ([{"message_id": "reply", "quote": "按 UTC+8 算月初月末"}], True),
-        ([], False),
-        ([{"message_id": "reply", "quote": "不在原文里的 UTC+8"}], False),
+        # The same Turn's reply supports the value even when the model cites nothing.
+        ([], True),
+        ([{"message_id": "reply", "quote": "不在原文里的 UTC+8"}], True),
     ],
 )
-def test_same_turn_agent_quote_can_witness_a_normalized_value(context, kept):
+def test_same_turn_agent_reply_witnesses_a_normalized_value(context, kept):
     member = row("ask", "user", "月报的月初月末按东八区算，别用 UTC。", role_id="lin")
     reply = row("reply", "assistant", "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。")
     drafts = extract_episode(
@@ -485,3 +711,512 @@ def test_experience_validation_is_witnessed_by_the_whole_episode(validation, wit
     result = extract_episode(Writer(output), {"id": "episode"}, [ask, reply, tool])
     (draft,) = result["drafts"]
     assert draft["card"]["validation_witnessed"] is witnessed
+
+
+def test_example_value_from_the_same_turn_reply_keeps_the_decision():
+    """v3 t_ledger_loc: the member names the rule, the Agent gives the example file name."""
+    member = row("ask", "user", "月报结果写到 reports 目录下，按月份命名。", role_id="lin")
+    reply = row("reply", "assistant", "月报结果写到 reports/ 下，文件名按月份，比如 2026-10.txt。")
+    output = {
+        "episode_summary": "月报输出位置",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "月报结果写到 reports 目录下，文件名按月份命名，例如 2026-10.txt。",
+                "message_id": "ask",
+                "quote": "月报结果写到 reports 目录下，按月份命名。",
+                "origin": "member",
+                "agent_citations": [
+                    {"message_id": "reply", "quote": "文件名按月份，比如 2026-10.txt"}
+                ],
+            }
+        ],
+    }
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
+    assert "2026-10.txt" in draft["content"]
+    assert draft["source_refs"][0]["message_id"] == "ask"
+
+
+def test_file_name_in_source_path_falls_back_to_the_message_body():
+    """v3 t_ledger_tz: the model wrote the file the reply is about as source_path."""
+    member = row("ask", "user", "月报的月初月末按东八区算，别用 UTC。", role_id="lin")
+    reply = row("reply", "assistant", "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。")
+    output = {
+        "episode_summary": "月报时区",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "report.ts 切月份时已改为按 UTC+8 计算月初月末。",
+                "message_id": "reply",
+                "quote": "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。",
+                "origin": "delegated",
+                "source_path": "/content/report.ts",
+            }
+        ],
+    }
+    (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
+    assert draft["source_refs"][0]["source_path"] == "/content"
+
+
+def test_dropped_drafts_say_why():
+    member = row("ask", "user", "导出价格表。", role_id="lin")
+    output = {
+        "episode_summary": "导出",
+        "drafts": [
+            {"kind": "decision", "content": "导出价格表", "message_id": "ask", "quote": "不在原文"},
+            {
+                "kind": "decision",
+                "content": "导出价格表",
+                "message_id": "gone",
+                "quote": "导出价格表",
+            },
+        ],
+    }
+    writer = Writer(output)
+    result = extract_episode(writer, {"id": "e"}, [member])
+    assert result["drafts"] == []
+    assert result["episode_summary"] == ""
+    assert len(writer.inputs("episode.extract.decision")) == 3
+    assert [note["reason"] for note in result["draft_notes"]] == [
+        "quote_not_found",
+        "message_not_in_episode",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("invalid", "reason", "message_id"),
+    [
+        (
+            {"kind": "decision", "content": "导出价格表", "message_id": "ask", "quote": "不在原文"},
+            "quote_not_found",
+            "ask",
+        ),
+        ({"kind": "decision", "quote": "导出价格表"}, "invalid_draft_structure", None),
+    ],
+)
+def test_retries_all_invalid_drafts_with_feedback(invalid, reason, message_id):
+    member = row("ask", "user", "导出价格表。")
+    draft = {"kind": "decision", "content": "导出价格表", "message_id": "ask"}
+    writer = Writer(
+        {"episode_summary": "导出价格表", "drafts": [invalid]},
+        {"episode_summary": "", "drafts": []},
+        {"episode_summary": "导出价格表", "drafts": [{**draft, "quote": "导出价格表"}]},
+    )
+
+    result = extract_episode(writer, {"id": "e"}, [member])
+
+    assert result["episode_summary"] == "导出价格表"
+    assert [item["content"] for item in result["drafts"]] == ["导出价格表"]
+    assert len(writer.inputs("episode.extract.decision")) == 3
+    assert writer.inputs("episode.extract.decision")[1]["validation_errors"]["drafts"] == [
+        {"reason": reason, "message_id": message_id}
+    ]
+
+
+def test_empty_extraction_without_validation_errors_is_skipped():
+    writer = Writer({"episode_summary": "", "drafts": []})
+
+    result = extract_episode(writer, {"id": "e"}, [row("ask", "user", "请重复刚才的话。")])
+
+    assert result["extract_status"] == "skipped"
+    assert result["episode_summary"] == ""
+    assert len({scope for scope, _ in writer.calls}) == len(writer.calls)  # each kind once
+
+
+def test_extraction_prompt_states_the_v3_review_rules():
+    """Restatements, rules about memory itself and execution steps are not decisions; an
+    Agent describing delivered behaviour with “会” reports a result, a wait is a plan."""
+    from memos.project_memory.add_extraction import _EXTRACT
+
+    for phrase in (
+        "复述已有的结论",
+        "README 里写明金额还在 journal 正文",
+        "对记忆系统本身或 Agent 记录方式的规定",
+        "目录没有就先建，再写文件",
+        "描述代码或产出已经具备的行为",
+        "保留路径、文件名和格式",
+        "等 dry-run 报告",
+        "没有被任何引文支持的 Agent 回复里的取值不要写",
+        "agent_citations",
+        "不要把一条更正拆成丢掉修改说法",
+        "content 里的路径写相对位置",
+    ):
+        assert phrase in _EXTRACT
+
+
+def _with_attachment(text, status="done"):
+    return row(
+        "ask",
+        "user",
+        "按附件里的规范做。",
+        role_id="alice",
+        attachments=[
+            {
+                "part_index": 1,
+                "type": "file",
+                "filename": "spec.md",
+                "status": status,
+                "text": text,
+            },  # fmt: skip
+        ],
+    )
+
+
+def test_parsed_attachment_text_is_extraction_input_and_a_citable_source():
+    member = _with_attachment("# 规范\n接口超时统一为 30 秒。")
+    output = {
+        "episode_summary": "按附件规范统一接口超时",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "接口超时统一为 30 秒。",
+                "message_id": "ask",
+                "quote": "接口超时统一为 30 秒。",
+                "source_path": "/attachments/0/text",
+            }
+        ],
+    }
+    writer = Writer(output)
+    result = extract_episode(writer, {"id": "episode"}, [member])
+    (sent,) = writer.calls[0][1]["episode"]
+    assert sent["attachments"] == [
+        {
+            "source_path": "/attachments/0/text",
+            "name": "spec.md",
+            "text": "# 规范\n接口超时统一为 30 秒。",
+        },  # fmt: skip
+    ]
+    assert any("/attachments/<i>/text" in prompt for prompt in writer.prompts)
+    (draft,) = result["drafts"]
+    assert draft["source_refs"] == [
+        {"message_id": "ask", "source_path": "/attachments/0/text", "start": 5, "end": 18}
+    ]
+
+
+def test_unparsed_attachments_are_not_sent_and_long_ones_are_trimmed_first():
+    pending = _with_attachment("not yet", status="pending")
+    writer = Writer({"episode_summary": "", "drafts": []})
+    extract_episode(writer, {"id": "episode"}, [pending])
+    assert "attachments" not in writer.calls[0][1]["episode"][0]
+
+    long = _with_attachment("段落。" * 3000)
+    reply = row("reply", "assistant", "收到，按规范改。")
+    writer = Writer({"episode_summary": "", "drafts": []})
+    result = extract_episode(writer, {"id": "episode"}, [long, reply], input_budget=1000)
+    member, agent = writer.calls[0][1]["episode"]
+    assert len(member["attachments"][0]["text"]) < 3000
+    assert agent["content"] == "收到，按规范改。"  # the attachment gave way before the reply
+    assert member["content"] == "按附件里的规范做。"
+    assert "ask" in result["input_truncations"]
+
+
+def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
+    body = "x" * 200
+    messages = [row(f"m{i}", "user", body, role_id="alice", turn_id=f"t{i}") for i in range(1, 6)]
+    first = {
+        "episode_summary": "先按 x 做",
+        "drafts": [
+            {"kind": "decision", "content": "先按 X 做", "message_id": "m1", "quote": body[:40]}
+        ],
+        "carry": {"unresolved": ["是否采用 x"]},
+    }
+    second = {
+        "episode_summary": "先按 x 做，再看后续",
+        "drafts": [
+            {"kind": "decision", "content": "再看后续", "message_id": "m5", "quote": body[:40]}
+        ],
+    }
+    writer = Writer(first, second)
+
+    result = extract_episode(writer, {"id": "episode"}, messages, input_budget=400)
+
+    summaries = writer.inputs("episode.summary")
+    assert summaries[0]["window"] == {"index": 1, "total": 2}
+    assert summaries[1]["window"]["carry"] == {"unresolved": ["是否采用 x"]}
+    assert summaries[1]["running_summary"] == "先按 x 做"
+    assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
+    assert result["episode_summary"] == "先按 x 做，再看后续"
+    assert result["windows_done"] == 2
+    assert result["carry"] == {"unresolved": ["是否采用 x"]}
+
+
+def test_an_episode_without_messages_has_no_window():
+    from unittest.mock import Mock
+
+    writer = Mock()
+    result = extract_episode(writer, {"id": "episode"}, [])
+
+    assert not writer.write.called
+    assert (result["windows_done"], result["carry"]) == (0, None)
+
+
+def test_extraction_windows_keep_a_multiple_user_request_intact():
+    text = "x" * 170
+    messages = [
+        row("request", "user", text, turn_id="request"),
+        row("follow", "user", text, turn_id="request"),
+        row("result", "assistant", "Done.", turn_id="request"),
+        row("first", "user", text, turn_id="first", chat_time="2026-11-19T08:00:00+08:00"),
+        row("last", "user", "Thanks.", turn_id="last"),
+    ]
+    previous = row("earlier", "user", "An earlier task.", turn_id="earlier")
+    writer = Writer({"episode_summary": "", "drafts": []})
+
+    extract_episode(
+        writer,
+        {"id": "episode", "previous": {"episode_summary": "Earlier summary."}},
+        messages,
+        [previous],
+        input_budget=300,
+    )
+
+    first, second = writer.inputs("episode.extract.decision")  # one call per window
+    assert [row["id"] for row in first["episode"]] == ["first"]
+    assert [row["id"] for row in second["episode"]] == ["request", "follow", "result", "last"]
+    assert first["previous_summary"] == "Earlier summary."
+    assert [row["id"] for row in first["prior"]] == ["earlier"]
+    assert not second["prior"]
+    assert "previous_summary" not in second
+
+
+def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits():
+    from memos.project_memory.add_extraction import extraction_prompt
+    from memos.project_memory.add_limits import LIMITS
+
+    prompt = extraction_prompt()
+    for name in (
+        "task_intent",
+        "problem",
+        "technical_context",
+        "failed_shape",
+        "principle",
+        "validation",
+        "signal",
+        "status",
+    ):
+        assert f"- {name}（" in prompt, name
+    for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
+        assert value in prompt
+    for kind in ("decision", "timeline", "experience"):
+        assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
+
+
+class BarrierWriter(Writer):
+    """The summary and every kind wait on one barrier: they must be in flight together."""
+
+    def __init__(self, output, *retries, barrier=None, delays=None):
+        super().__init__(output, *retries)
+        self.barrier = barrier
+        self.delays = delays or {}
+
+    def write(self, scope, prompt, inputs):
+        import time
+
+        time.sleep(self.delays.get(scope, 0))
+        if self.barrier is not None:
+            self.barrier.wait(timeout=2)
+        return super().write(scope, prompt, inputs)
+
+
+def _three_drafts():
+    return {
+        "episode_summary": "导出改成 CSV。",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "导出用 CSV",
+                "message_id": "m1",
+                "quote": "导出用 CSV",
+            },
+            {
+                "kind": "experience",
+                "content": "先跑测试再提交",
+                "message_id": "m2",
+                "quote": "先跑测试再提交",
+                "card": {
+                    "task_intent": "提交前检查",
+                    "problem": "没跑测试就提交",
+                    "principle": "1. 先跑测试",
+                },
+            },
+            {
+                "kind": "timeline",
+                "content": "已完成导出",
+                "message_id": "m2",
+                "quote": "已完成导出",
+            },
+        ],
+    }
+
+
+def test_the_window_kinds_and_summary_run_concurrently():
+    import threading
+
+    writer = BarrierWriter(
+        _three_drafts(),
+        barrier=threading.Barrier(4, timeout=2),
+    )
+
+    result = extract_episode(
+        writer,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+
+    assert {kind for kind, _ in writer.calls} == {
+        "episode.summary",
+        "episode.extract.decision",
+        "episode.extract.experience",
+        "episode.extract.timeline",
+    }
+    assert result["windows_done"] == 1
+
+
+def test_window_drafts_keep_kind_order_when_calls_finish_out_of_order():
+    writer = BarrierWriter(
+        _three_drafts(),
+        delays={
+            "episode.extract.timeline": 0.05,
+            "episode.extract.experience": 0.02,
+        },
+    )
+
+    result = extract_episode(
+        writer,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+
+    assert [draft["kind"] for draft in result["drafts"]] == [
+        "decision",
+        "experience",
+        "timeline",
+    ]
+
+
+def test_a_failed_kind_keeps_the_other_kinds_checkpointed():
+    class FailingWriter(Writer):
+        def write(self, scope, prompt, inputs):
+            if scope == "episode.extract.timeline":
+                raise ModelError("timeline unavailable")
+            return super().write(scope, prompt, inputs)
+
+    states = []
+    writer = FailingWriter(_three_drafts())
+
+    with pytest.raises(ModelError, match="timeline unavailable"):
+        extract_episode(
+            writer,
+            {"id": "episode"},
+            [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+            on_window=states.append,
+        )
+
+    window = states[-1]["window"]
+    assert window["kinds"] == ["decision", "experience"]
+    assert [draft["kind"] for draft in window["drafts"]] == ["decision", "experience"]
+
+
+def test_a_resumed_window_reasks_only_the_unfinished_kinds():
+    writer = Writer(_three_drafts())
+    checkpoint = {
+        "windows_done": 0,
+        "window": {
+            "index": 1,
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "draft_id": "kept",
+                    "content": "导出用 CSV",
+                    "source_refs": [{"message_id": "m1", "source_path": "/content"}],
+                }
+            ],
+            "notes": [],
+            "dropped": 0,
+            "summary": "",
+            "carry": None,
+            "kinds": ["decision"],
+            "summary_done": False,
+        },
+    }
+
+    result = extract_episode(
+        writer,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+        checkpoint=checkpoint,
+    )
+
+    assert writer.inputs("episode.extract.decision") == []
+    assert len(writer.inputs("episode.extract.experience")) == 1
+    assert len(writer.inputs("episode.extract.timeline")) == 1
+    assert len(writer.inputs("episode.summary")) == 1
+    assert any(draft.get("draft_id") == "kept" for draft in result["drafts"])
+
+
+def test_an_empty_summary_is_repaired_only_when_the_window_drafted():
+    drafted = Writer(
+        {
+            "episode_summary": "",
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "content": "导出用 CSV",
+                    "message_id": "m1",
+                    "quote": "导出用 CSV",
+                }
+            ],
+        },
+        {"episode_summary": "导出改成 CSV。", "drafts": []},
+    )
+    result = extract_episode(
+        drafted,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+    assert len(drafted.inputs("episode.summary")) == 2
+    assert result["episode_summary"] == "导出改成 CSV。"
+
+    quiet = Writer({"episode_summary": "", "drafts": []})
+    extract_episode(
+        quiet,
+        {"id": "episode"},
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
+    )
+    assert len(quiet.inputs("episode.summary")) == 1
+
+
+@pytest.mark.parametrize(
+    ("scope", "field", "feedback"),
+    [
+        ("episode.summary", "episode_summary", "summary"),
+        ("episode.extract.decision", "drafts", "schema"),
+    ],
+)
+def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope, field, feedback):
+    statement = "The team agreed to cap the connection pool at 16."
+    valid = {
+        "episode_summary": statement,
+        "drafts": [
+            {"kind": "decision", "content": statement, "message_id": "msg", "quote": statement}
+        ],
+    }
+
+    class SchemaRepairWriter(Writer):
+        def _answer(self, current_scope, index):
+            output = super()._answer(current_scope, index)
+            if current_scope == scope and index == 0:
+                output.pop(field)
+            return output
+
+    writer = SchemaRepairWriter(valid)
+    result = extract_episode(
+        writer, {"id": "episode"}, [row("msg", "user", statement)], entry_types=["decision"]
+    )
+    assert result["episode_summary"] == statement
+    assert len(result["drafts"]) == 1
+    first, repaired = writer.inputs(scope)
+    assert "validation_errors" not in first
+    assert feedback in repaired["validation_errors"]
+    other = "episode.extract.decision" if scope == "episode.summary" else "episode.summary"
+    assert len(writer.inputs(other)) == 1

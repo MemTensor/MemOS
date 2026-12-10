@@ -3,6 +3,8 @@
 from datetime import datetime
 from typing import Any
 
+from memos.project_dbs.evidence import source_records
+
 from .add_entry_fields import experience_retired, experience_status
 from .index import Topic
 from .types import time_key
@@ -16,6 +18,8 @@ def _statement(item: dict, *keys: str) -> dict:
     data = {
         "content": item.get("content") or "",
         "time": _iso(item.get("time")),
+        # The current decision lists its sources; a child row carries one.
+        "sources": source_records(item) or source_records(item, "source"),
         "user_ids": list(item.get("user_ids") or []),
     }
     data.update({key: item[key] for key in keys if item.get(key) is not None})
@@ -47,13 +51,17 @@ def topic_snapshot(row: dict) -> Topic:
     decisions = [
         {
             "id": item["id"],
-            **_statement(item, "source"),
+            **_statement(item, "update_time"),
             "user_labels": item.get("user_labels") or {},
             "history": [
-                _statement(h, "reason", "source", "change_source")
+                {
+                    **_statement(h, "reason"),
+                    "change_sources": source_records(h, "change_source")
+                    or source_records(h, "change_sources"),
+                }
                 for h in item.get("history") or []
             ],
-            "conflicts": [_statement(c, "source") for c in item.get("conflicts") or []],
+            "conflicts": [_statement(c) for c in item.get("conflicts") or []],
         }
         for item in sorted(row["decisions"] or [], key=_decision_order)
     ]
@@ -73,7 +81,7 @@ def topic_snapshot(row: dict) -> Topic:
                 "confidence": item.get("confidence"),
                 "card": card,
                 "version": item.get("version"),
-                "sources": item.get("sources") or [],
+                "sources": source_records(item),
             }
         )
     timeline = [
@@ -84,7 +92,6 @@ def topic_snapshot(row: dict) -> Topic:
     return Topic.model_validate(
         {
             "id": row["id"],
-            "domain": row["domain"],
             "topic_name": row["topic_name"],
             "topic_summary": row["topic_summary"] or "",
             "topic_description": row["topic_description"] or "",

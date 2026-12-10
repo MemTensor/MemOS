@@ -25,7 +25,14 @@ class PostgresProjectDBConfig(BaseConfig):
         description="Schema holding the project memory tables; a lowercase SQL identifier",
     )
     minconn: int = Field(default=1, ge=1, description="Minimum pooled connections")
-    maxconn: int = Field(default=10, ge=1, description="Maximum pooled connections")
+    maxconn: int = Field(
+        default=20, ge=1, description="Maximum pooled connections; the Add queue shares the pool"
+    )
+    connection_wait_timeout: int = Field(
+        default=30,
+        ge=0,
+        description="Seconds a caller waits for a pooled connection; 0 waits indefinitely",
+    )
     embedding_dimension: int = Field(
         default=1024, ge=1, le=16000, description="Dimension of vector embedding"
     )
