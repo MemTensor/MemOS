@@ -274,6 +274,41 @@ export class PluginService {
         const ids = new Set(sessions.map(session => session.id));
         return { ...state, deliveryCapacity: this.deliveries.queueUsage(), captureCapacity: this.store.captureCapacity(), sessions, batches: state.batches.filter(batch => ids.has(batch.sessionId)), recalls: state.recalls.filter(recall => ids.has(recall.sessionId)), bindings: this.bindingState() };
     }
+    sessionIndex() {
+        const all = this.store.orderedSessions();
+        const projects = this.store.rows('SELECT id,name,root FROM projects').map(project => {
+            const first = all.find(session => session.projectId === project.id);
+            return { ...project, firstActivityAt: first?.sourceStartedAt ?? first?.createdAt ?? null };
+        });
+        const bindings = this.store.memory.all().map(scope => ({
+            id: scope.id, projectId: scope.projectId, name: scope.name, agentType: scope.agentType, spaceIds: scope.spaceIds,
+            active: !!scope.enabledAt && scope.spaceIds.length > 0 && scope.connectionId === connectionIdentity(this.config.value),
+        }));
+        const sessions = all.filter(s => this.visibleSession(String(s.id))).map(s => ({
+            id: s.id, nativeSessionId: s.nativeSessionId, projectId: s.projectId, objectId: s.objectId, agentType: s.agentType,
+            title: s.title, cwd: s.cwd, createdAt: s.createdAt, updatedAt: s.updatedAt, turnCount: s.turnCount,
+            sourceStartedAt: s.sourceStartedAt, lastActivityAt: s.lastActivityAt, sourceKind: s.sourceKind,
+        }));
+        return { projects, bindings, sessions };
+    }
+    viewerOverview() {
+        const index = this.sessionIndex();
+        const visible = JSON.stringify(index.sessions.map(session => session.id));
+        const needsAttention = "(status IN ('failed','blocked','processing-failed','expired') OR processingStatus='failed')";
+        const where = 'FROM batches WHERE sessionId IN (SELECT value FROM json_each(?))';
+        const counts = this.store.row(`SELECT count(*) FILTER (WHERE status='pending' AND uploaded=0) pending,
+            count(*) FILTER (WHERE status='pending' AND uploaded=0 AND attempts>0) retrying,
+            count(*) FILTER (WHERE status='expired') expired, count(*) FILTER (WHERE status='deferred') deferred,
+            count(*) FILTER (WHERE ${needsAttention}) failed ${where}`, visible)!;
+        const attention = this.store.rows(`SELECT sessionId,status,error ${where} AND ${needsAttention} ORDER BY createdAt DESC,rowid DESC LIMIT 4`, visible);
+        const hidden = new Set(index.bindings.filter(scope => !scope.spaceIds.length).map(scope => scope.id));
+        const sessions = index.sessions.filter(session => !hidden.has(String(session.objectId)));
+        const recent = sessions.slice().sort((a,b) => String(b.sourceStartedAt ?? b.createdAt).localeCompare(String(a.sourceStartedAt ?? a.createdAt))).slice(0,5);
+        const linked = new Set([...recent.map(s => s.id), ...attention.map(b => b.sessionId)]);
+        return { ...index, sessions: sessions.filter(s => linked.has(s.id)), recent: recent.map(s => s.id), attention,
+            counts: { ...counts, sessions: sessions.length, active: index.bindings.filter(scope => scope.active).length },
+            captureCapacity: this.store.captureCapacity(), cloudDiagnosticCount: this.store.row('SELECT count(*) n FROM cloud_diagnostics')!.n };
+    }
     bindingState() {
         return this.store.memory.all().map(scope => {
             const configured = this.store.memory.configured(scope.agentType);
