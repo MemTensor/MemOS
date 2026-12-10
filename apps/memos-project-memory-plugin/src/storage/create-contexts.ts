@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, mkdirSync, writeFileSync, renameSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { chmodSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import type { Store } from './store.ts';
 import { profiles } from '../adapters/registry.ts';
@@ -13,7 +12,7 @@ export interface CreationIdentity {
     nativeTurnId?: string;
     turnKey?: string;
     parentNativeSessionId?: string;
-    occurredAt?: string;
+    createdAt?: string;
 }
 export interface CreationContext {
     token: string;
@@ -21,6 +20,7 @@ export interface CreationContext {
     nativeSessionId: string;
     cwd: string;
     nativeTurnId: string;
+    nativeAnswerId: string | null;
     startedAt: string;
     endedAt: string | null;
     current: number;
@@ -32,83 +32,79 @@ export interface CreationContext {
 /** Identity-only records are independent of the consent-gated task/session tables. */
 export class CreateContexts {
     private store: Store;
-    private directory: string | undefined;
-    constructor(store: Store, path: string) {
+    constructor(store: Store, path?: string) {
         this.store = store;
-        this.directory = path === ':memory:' ? undefined : dirname(path);
+        if (path === undefined) return;
         if (!store.row("SELECT 1 FROM sqlite_master WHERE name='create_contexts'") && path !== ':memory:'
             && (store.row('SELECT 1 FROM sessions LIMIT 1') || store.row('SELECT 1 FROM bindings LIMIT 1'))) {
             const backup = `${path}.before-create-contexts-${Date.now()}.sqlite`;
             store.db.prepare('VACUUM INTO ?').run(backup); chmodSync(backup, 0o600);
         }
         store.db.exec(`CREATE TABLE IF NOT EXISTS create_hosts(agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,cwd TEXT NOT NULL,parentNativeSessionId TEXT,PRIMARY KEY(agentType,nativeSessionId));
-CREATE TABLE IF NOT EXISTS create_contexts(token TEXT PRIMARY KEY,agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,cwd TEXT NOT NULL,nativeTurnId TEXT NOT NULL,startedAt TEXT NOT NULL,endedAt TEXT,current INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL DEFAULT 'ready',request TEXT,result TEXT,UNIQUE(agentType,nativeSessionId,nativeTurnId));
+CREATE TABLE IF NOT EXISTS create_contexts(token TEXT PRIMARY KEY,agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,cwd TEXT NOT NULL,nativeTurnId TEXT NOT NULL,startedAt TEXT NOT NULL,endedAt TEXT,current INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL DEFAULT 'ready',request TEXT,result TEXT,nativeAnswerId TEXT,UNIQUE(agentType,nativeSessionId,nativeTurnId));
 CREATE UNIQUE INDEX IF NOT EXISTS create_current ON create_contexts(agentType,nativeSessionId) WHERE current=1;
 CREATE TABLE IF NOT EXISTS create_space_boundaries(scopeId TEXT NOT NULL,spaceId TEXT NOT NULL,baseUrl TEXT NOT NULL,startedAfter TEXT NOT NULL,PRIMARY KEY(scopeId,spaceId,baseUrl));
 CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,nativeTurnId TEXT NOT NULL,token TEXT NOT NULL,PRIMARY KEY(agentType,nativeSessionId,nativeTurnId));`);
+        if (!store.rows('PRAGMA table_info(create_contexts)').some(column => column.name === 'nativeAnswerId'))
+            store.db.exec('ALTER TABLE create_contexts ADD COLUMN nativeAnswerId TEXT');
         if (!store.rows('PRAGMA table_info(create_hosts)').some(column => column.name === 'overviewDelivered'))
             store.db.exec('ALTER TABLE create_hosts ADD COLUMN overviewDelivered INTEGER NOT NULL DEFAULT 0');
     }
-    observe(input: CreationIdentity): { createContext: string; createIdentifiers: string } {
+    observe(input: CreationIdentity, nativeAnswerId?: string): { createContext: string } {
         if (!input || typeof input.agentType !== 'string' || !profiles.some(profile => profile.agentId === input.agentType)
             || typeof input.nativeSessionId !== 'string' || !input.nativeSessionId.trim()
             || typeof input.cwd !== 'string' || !isAbsolute(input.cwd)
             || !['session-start', 'turn-start', 'trace-available', 'turn-end', 'session-end'].includes(input.event))
-            throw new Error('创建上下文缺少可靠宿主身份或项目目录');
+            throw new Error('Creation context lacks reliable host identity or a project directory');
         const known = this.store.row('SELECT cwd FROM sessions WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId);
         const parent = typeof input.parentNativeSessionId === 'string' ? this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', input.agentType, input.parentNativeSessionId) : undefined;
         this.store.db.prepare('INSERT OR IGNORE INTO create_hosts(agentType,nativeSessionId,cwd,parentNativeSessionId) VALUES(?,?,?,?)')
             .run(input.agentType, input.nativeSessionId, String(known?.cwd ?? parent?.cwd ?? resolve(input.cwd)), input.parentNativeSessionId ?? null);
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId)!;
-        const previousContext = this.store.row('SELECT token FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1', input.agentType, input.nativeSessionId);
         const key = input.nativeTurnId ?? input.turnKey;
         if (input.event === 'turn-start') {
-            if (typeof key !== 'string' || !key.trim()) throw new Error('创建上下文缺少当前用户轮标识');
+            if (typeof key !== 'string' || !key.trim()) throw new Error('Creation context lacks the current user-turn identity');
             const prior = this.store.row('SELECT * FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND nativeTurnId=?', input.agentType, input.nativeSessionId, key);
-            if (prior && !prior.current) return { createContext: '', createIdentifiers: '' };
+            if (prior && !prior.current) return { createContext: '' };
             if (!prior) {
-                const time = input.occurredAt && Number.isFinite(Date.parse(input.occurredAt)) ? new Date(input.occurredAt).toISOString() : new Date().toISOString();
+                const time = input.createdAt && Number.isFinite(Date.parse(input.createdAt)) ? new Date(input.createdAt).toISOString() : new Date().toISOString();
                 const latest = this.store.row('SELECT startedAt FROM create_contexts WHERE agentType=? AND nativeSessionId=? ORDER BY startedAt DESC LIMIT 1', input.agentType, input.nativeSessionId);
-                if (latest && time < String(latest.startedAt)) return { createContext: '', createIdentifiers: '' };
+                if (latest && time < String(latest.startedAt)) return { createContext: '' };
                 this.store.db.prepare('UPDATE create_contexts SET current=0,endedAt=COALESCE(endedAt,?) WHERE agentType=? AND nativeSessionId=? AND endedAt IS NULL').run(time, input.agentType, input.nativeSessionId);
-                this.store.db.prepare('INSERT INTO create_contexts(token,agentType,nativeSessionId,cwd,nativeTurnId,startedAt) VALUES(?,?,?,?,?,?)')
-                    .run(randomUUID(), input.agentType, input.nativeSessionId, String(host.cwd), key, time);
+                this.store.db.prepare('INSERT INTO create_contexts(token,agentType,nativeSessionId,cwd,nativeTurnId,startedAt,nativeAnswerId) VALUES(?,?,?,?,?,?,?)')
+                    .run(randomUUID(), input.agentType, input.nativeSessionId, String(host.cwd), key, time, nativeAnswerId ?? null);
             }
         }
         if (input.event === 'session-end' || input.event === 'turn-end') {
-            const time = input.occurredAt && Number.isFinite(Date.parse(input.occurredAt)) ? new Date(input.occurredAt).toISOString() : new Date().toISOString();
-            this.store.db.prepare('UPDATE create_contexts SET current=0 WHERE agentType=? AND nativeSessionId=? AND current=1 AND startedAt<=? AND (? IS NULL OR nativeTurnId=?)')
-                .run(input.agentType, input.nativeSessionId, time, key ?? null, key ?? null);
+            const time = input.createdAt && Number.isFinite(Date.parse(input.createdAt)) ? new Date(input.createdAt).toISOString() : new Date().toISOString();
+            this.store.db.prepare('UPDATE create_contexts SET current=0,endedAt=COALESCE(endedAt,?) WHERE agentType=? AND nativeSessionId=? AND current=1 AND startedAt<=? AND (? IS NULL OR nativeTurnId=?)')
+                .run(time, input.agentType, input.nativeSessionId, time, key ?? null, key ?? null);
         }
-        const current = this.store.row('SELECT token FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1', input.agentType, input.nativeSessionId);
+        const current = this.store.row('SELECT token FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1 AND (? IS NULL OR nativeTurnId=?)', input.agentType, input.nativeSessionId, key ?? null, key ?? null);
         const token = current ? String(current.token) : '';
-        const binding = this.bindingLauncher(token, previousContext ? String(previousContext.token) : '');
-        return { createContext: token, createIdentifiers: token ? `MemOS 项目空间创建调用上下文（仅在用户明确要求创建时使用）：\ncreate-context: ${token}\n调用 memos-pm create 时将此值传给 --context；name 和 domain 均须由用户明确。${binding}` : '' };
-    }
-    private bindingLauncher(token: string, previous: string): string {
-        if (!this.directory) return '';
-        const directory = join(this.directory, 'bind');
-        // Retire the previous entry without scanning session history on every Hook.
-        if (previous && previous !== token) rmSync(join(directory, previous + '.mjs'), { force: true });
-        if (!token) return '';
-        mkdirSync(directory, { recursive: true, mode: 0o700 });
-        const path = join(directory, token + '.mjs');
-        const entry = new URL('../cli/run.ts', import.meta.url).href;
-        const text = `import { run } from ${JSON.stringify(entry)};\nprocess.env.MEMOS_PM_DATA_DIR = ${JSON.stringify(this.directory)};\nconst args = process.argv.slice(2);\nconst result = await run(['spaces', 'unbind'].includes(args[0]) ? args : ['bind', ...args], undefined, { MEMOS_PM_BIND_CONTEXT: ${JSON.stringify(token)} });\nprocess.stdout.write(JSON.stringify(result) + '\\n');\nprocess.exitCode = result.ok ? 0 : 1;\n`;
-        // Refresh legacy entry points in-place when the same active round is observed after an update.
-        if (!existsSync(path) || readFileSync(path, 'utf8') !== text) {
-            const temporary = `${path}.${process.pid}.tmp`;
-            try {
-                writeFileSync(temporary, text, { mode: 0o600 });
-                renameSync(temporary, path);
-            } finally { rmSync(temporary, { force: true }); }
-        }
-        const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-        return `\n\nMemOS 当前轮绑定入口（仅在用户明确要求绑定已有 Space 时使用；只替换 Space ID，不传身份参数）：\n${quote(process.execPath)} ${quote(path)} --space-id '<用户提供的 Space ID>'\n入口已固定当前 Agent、项目和轮次；不要复用历史入口。\n\nMemOS 当前轮空间查询入口（查看本地绑定名称和 ID；无需参数）：\n${quote(process.execPath)} ${quote(path)} spaces\n\nMemOS 当前轮解绑入口（仅在用户明确要求解除指定空间关联时使用；只替换 Space ID）：\n${quote(process.execPath)} ${quote(path)} unbind --space-id '<用户提供的 Space ID>'`;
-
+        return { createContext: token };
     }
     get(token: string): CreationContext | undefined {
-        return this.store.row('SELECT * FROM create_contexts WHERE token=? AND current=1', token) as unknown as CreationContext | undefined;
+        const context = this.store.row('SELECT * FROM create_contexts WHERE token=? AND current=1 AND endedAt IS NULL', token) as unknown as CreationContext | undefined;
+        if (!context || context.agentType === 'doubao-work') return context;
+        const mapped = context.agentType === 'codex-cli'
+            ? this.store.contextForCodex(context.nativeSessionId, context.nativeTurnId) : undefined;
+        const turn = mapped ? this.store.row('SELECT completedAt FROM turns WHERE id=?', mapped.conversationId)
+            : this.store.row(`SELECT t.completedAt FROM sessions s JOIN turns t ON t.sessionId=s.id
+                WHERE s.agentType=? AND s.nativeSessionId=? AND t.nativeKey=turn_key(?)`, context.agentType, context.nativeSessionId, context.nativeTurnId);
+        return turn?.completedAt ? undefined : context;
+    }
+    memoryTurn(context: CreationContext) {
+        const known = this.store.row(`SELECT s.id AS sessionId,t.id AS conversationId,t.completedAt FROM sessions s JOIN turns t ON t.sessionId=s.id
+            WHERE s.agentType=? AND s.nativeSessionId=? AND t.nativeKey=turn_key(?)`, context.agentType, context.nativeSessionId, context.nativeTurnId);
+        if (known) return known.completedAt ? undefined : { sessionId: String(known.sessionId), conversationId: String(known.conversationId) };
+        // A host-verified native answer runs without a turn-start hook. Register it only when project memory is used.
+        if (!context.nativeAnswerId) return;
+        const scope = this.store.memory.resolve(context.agentType, context.cwd);
+        if (!scope) return;
+        const session = this.store.registerSession(context);
+        if (session.objectId !== scope.id || session.cwd !== scope.root) return;
+        return { sessionId: session.id, conversationId: this.store.startTurn(session.id, context.nativeTurnId).id };
     }
     private hasExclusions(agentType: string, nativeSessionId: string): boolean {
         const seen = new Set<string>();
@@ -121,15 +117,16 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
         }
         return false;
     }
-    excluded(agentType: string, nativeSessionId: string, nativeTurnId?: string, occurredAt?: string): boolean {
+    excluded(agentType: string, nativeSessionId: string, nativeTurnId?: string, sourceTime?: string): boolean {
         const origin = nativeSessionId;
         if (nativeTurnId && this.store.row('SELECT 1 FROM create_turn_exclusions WHERE agentType=? AND nativeSessionId=? AND nativeTurnId=?', agentType, origin, nativeTurnId)) return true;
         const seen = new Set<string>();
         while (nativeSessionId && !seen.has(nativeSessionId)) {
             seen.add(nativeSessionId);
-            const rows = this.store.rows("SELECT token,nativeTurnId,startedAt,endedAt FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND state<>'ready'", agentType, nativeSessionId);
-            const match = rows.find(row => nativeTurnId === row.nativeTurnId || occurredAt && Date.parse(occurredAt) >= Date.parse(String(row.startedAt))
-                && (!row.endedAt || Date.parse(occurredAt) < Date.parse(String(row.endedAt))));
+            const rows = this.store.rows("SELECT token,nativeTurnId,nativeAnswerId,startedAt,endedAt FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND state<>'ready'", agentType, nativeSessionId);
+            // Native question/answer evidence supplies the exact turn, even if no command runs in the following turn.
+            const match = rows.find(row => nativeTurnId === row.nativeTurnId || !row.nativeAnswerId && sourceTime && Date.parse(sourceTime) >= Date.parse(String(row.startedAt))
+                && (!row.endedAt || Date.parse(sourceTime) < Date.parse(String(row.endedAt))));
             if (match) {
                 if (nativeTurnId) this.store.db.prepare('INSERT OR IGNORE INTO create_turn_exclusions VALUES(?,?,?,?)').run(agentType, origin, nativeTurnId, String(match.token));
                 return true;
@@ -146,19 +143,19 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
         if (!session || !turn) return undefined;
         const round = this.store.row('SELECT rootTurnId,startedAt,completedAt FROM codex_rounds WHERE conversationId=?', conversationId);
         const context = this.store.row('SELECT startedAt,state FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND nativeTurnId=?', session.agentType, session.nativeSessionId, String(round?.rootTurnId ?? turn.nativeKey));
-        const raw = this.store.row("SELECT raw FROM traces WHERE sessionId=? AND conversationId=? AND json_extract(message,'$.role')='user' ORDER BY id LIMIT 1", sessionId, conversationId)?.raw;
-        const time = context?.startedAt ?? round?.startedAt ?? (raw ? this.store.memory.recordTime(JSON.parse(String(raw))) : undefined);
+        const first = this.store.row("SELECT coalesce(json_extract(message,'$.chat_time'),createdAt) AS time FROM traces WHERE sessionId=? AND conversationId=? AND json_extract(message,'$.role')='user' ORDER BY id LIMIT 1", sessionId, conversationId);
+        const time = context?.startedAt ?? round?.startedAt ?? first?.time;
         return { session, nativeTurnId: String(round?.rootTurnId ?? turn.nativeKey), time: time ? String(time) : undefined,
             completedAt: round?.completedAt ?? turn.completedAt, registered: !!context };
     }
-    recordExcluded(sessionId: string, nativeTurnId: string | undefined, occurredAt: string | undefined): boolean {
+    recordExcluded(sessionId: string, nativeTurnId: string | undefined, sourceTime: string | undefined): boolean {
         const session = this.store.session(sessionId);
         if (!session) return false;
         if (!this.hasExclusions(session.agentType, session.nativeSessionId)) return false;
-        const turn = nativeTurnId ? this.store.row('SELECT id FROM turns WHERE sessionId=? AND nativeKey=?', sessionId, nativeTurnId)
+        const turn = nativeTurnId ? this.store.row('SELECT id FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', sessionId, nativeTurnId)
             : session.currentTurnId ? { id: session.currentTurnId } : undefined;
         if (turn && this.turnIdentity(sessionId, String(turn.id))?.time) return this.turnExcluded(sessionId, String(turn.id));
-        return this.excluded(session.agentType, session.nativeSessionId, nativeTurnId, occurredAt);
+        return this.excluded(session.agentType, session.nativeSessionId, nativeTurnId, sourceTime);
     }
     turnExcluded(sessionId: string, conversationId: string): boolean {
         const session = this.store.session(sessionId);
@@ -172,9 +169,12 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
         // so late records cannot be reassigned when the next prompt arrives.
         if (!turn.time) return false;
         const start = Date.parse(turn.time), end = turn.completedAt ? Date.parse(String(turn.completedAt)) : Infinity;
-        const nextUser = this.store.rows("SELECT raw FROM traces WHERE sessionId=? AND conversationId<>? AND json_extract(message,'$.role')='user'", sessionId, conversationId)
-            .reduce((next, row) => { const time = this.store.memory.recordTime(JSON.parse(String(row.raw))); const value = time ? Date.parse(time) : NaN; return value > start ? Math.min(next, value) : next; }, Infinity);
-        const context = this.store.rows('SELECT token,startedAt,state FROM create_contexts WHERE agentType=? AND nativeSessionId=? ORDER BY startedAt', turn.session.agentType, turn.session.nativeSessionId)
+        const nextUser = this.store.rows("SELECT coalesce(json_extract(message,'$.chat_time'),createdAt) AS time FROM traces WHERE sessionId=? AND conversationId<>? AND json_extract(message,'$.role')='user'", sessionId, conversationId)
+            .reduce((next, row) => { const value = Date.parse(String(row.time)); return value > start ? Math.min(next, value) : next; }, Infinity);
+        // A context already matched to another native turn cannot identify this one, even when timestamps tie.
+        const context = this.store.rows(`SELECT c.token,c.startedAt,c.state FROM create_contexts c WHERE c.agentType=? AND c.nativeSessionId=? AND c.nativeAnswerId IS NULL
+            AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.sessionId=? AND u.nativeKey=turn_key(c.nativeTurnId) AND u.id<>?) ORDER BY c.startedAt`,
+            turn.session.agentType, turn.session.nativeSessionId, sessionId, conversationId)
             .find(context => Date.parse(String(context.startedAt)) >= start && Date.parse(String(context.startedAt)) < nextUser
                 && (end < start || Date.parse(String(context.startedAt)) <= end));
         if (!context || context.state === 'ready') return false;
@@ -183,7 +183,7 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
     }
     markBinding(scopeId: string, spaceId: string, baseUrl: string) {
         const binding = this.store.row('SELECT boundAt,connectionId FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', scopeId, spaceId, baseUrl);
-        if (!binding?.boundAt) throw new Error('创建后的绑定边界缺失');
+        if (!binding?.boundAt) throw new Error('The post-creation binding boundary is missing');
         this.store.db.prepare('INSERT OR REPLACE INTO create_space_boundaries(scopeId,spaceId,baseUrl,connectionId,startedAfter) VALUES(?,?,?,?,?)').run(scopeId, spaceId, baseUrl, String(binding.connectionId), String(binding.boundAt));
     }
     liveRowsAllowed(sessionId: string, spaceId: string, baseUrl: string, rows: { conversationId?: unknown }[]): boolean {

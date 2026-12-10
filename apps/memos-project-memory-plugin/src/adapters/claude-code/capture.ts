@@ -26,7 +26,7 @@ export class ClaudeCapture {
     // Keep only the source address and completion evidence, never tool output or injected context.
     const receipt: AgentEvent = { ...event, records: undefined, raw: {
       hook_event_name: raw.hook_event_name, transcript_path: raw.transcript_path,
-      tool_use_id: raw.tool_use_id, occurredAt: this.store.memory.recordTime(raw),
+      tool_use_id: raw.tool_use_id, createdAt: this.store.memory.recordTime(raw),
       ...(event.event === 'turn-end' || event.event === 'session-end' ? { last_assistant_message: raw.last_assistant_message } : {}),
     } };
     const id = JSON.stringify([event.nativeSessionId, event.nativeTurnId ?? event.turnKey, event.event, raw.hook_event_name, raw.tool_use_id]);
@@ -45,7 +45,7 @@ export class ClaudeCapture {
     const childId = textField(raw, 'agent_id', 'agentId'), childPath = textField(raw, 'agent_transcript_path');
     if (childId && childPath) this.enqueue({ agentType: 'claude-code', nativeSessionId: childId, cwd: event.cwd,
       parentNativeSessionId: event.nativeSessionId, event: raw.hook_event_name === 'SubagentStop' ? 'session-end' : 'trace-available',
-      raw: { hook_event_name: raw.hook_event_name, transcript_path: childPath, last_assistant_message: raw.last_assistant_message, occurredAt: raw.occurredAt ?? raw.timestamp },
+      raw: { hook_event_name: raw.hook_event_name, transcript_path: childPath, last_assistant_message: raw.last_assistant_message, createdAt: this.store.memory.recordTime(raw) },
     });
     await this.flush();
     const session = this.session(event.nativeSessionId);
@@ -85,7 +85,7 @@ export class ClaudeCapture {
         const terminal = event.event === 'turn-end' || event.event === 'session-end';
         if (terminal) {
           const key = event.nativeTurnId ?? event.turnKey ?? records.at(-1)!.nativeTurnId;
-          if (event.event === 'turn-end' && this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=?', session.id, key!)?.completedAt) {
+          if (event.event === 'turn-end' && this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, key!)?.completedAt) {
             this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id));
             continue;
           }
@@ -98,7 +98,7 @@ export class ClaudeCapture {
           if (raw.hook_event_name === 'Stop' && (!final || !source.slice(source.findIndex(record => record.sourceId === final.sourceId) + 1).some(record => {
             const row = object(record.raw);
             return row.type === 'system' && row.subtype === 'stop_hook_summary'
-              && typeof row.timestamp === 'string' && typeof raw.occurredAt === 'string' && Date.parse(row.timestamp) >= Date.parse(raw.occurredAt);
+              && typeof row.timestamp === 'string' && typeof raw.createdAt === 'string' && Date.parse(row.timestamp) >= Date.parse(raw.createdAt);
           }))) throw new Error('Claude 等待 Stop 完成后的会话落盘');
           const keys = event.event === 'session-end' ? new Set(records.map(record => record.nativeTurnId!)) : new Set([key!]);
           for (const nativeKey of keys) {

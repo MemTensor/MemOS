@@ -5,7 +5,7 @@
   "private": true,
   "description": "Local project memory capture and search for coding agents",
   "bin": {
-    "memos-pm": "dist/cli/index.js"
+    "memos": "dist/cli/index.js"
   },
   "engines": {
     "node": ">=24.12.0"
@@ -15,13 +15,13 @@
     "viewer",
     "skills",
     "README.md",
-    "docs",
     "LICENSE"
   ],
   "scripts": {
     "test": "node --test \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
+    "deploy": "npm run build && npm link && node dist/runtime/deploy.js",
     "lint": "node scripts/check.mjs",
     "start": "node dist/runtime/main.js",
     "prepack": "npm run build",
@@ -33,5 +33,8 @@
     "typescript": "^6.0.3",
     "@types/node": "^25.9.1"
   },
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "dependencies": {
+    "tiktoken": "1.0.22"
+  }
 }

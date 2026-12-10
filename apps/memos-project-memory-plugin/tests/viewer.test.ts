@@ -1,43 +1,354 @@
-import { test } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
+import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
 
-// Minimal DOM checks text-only rendering without adding a browser runtime dependency.
-class Node {
-  tagName: string; children: Node[] = []; attributes: Record<string, string> = {}; textContent = ''; className = ''; hidden = false; open?: boolean;
-  listeners: Record<string, (...args: any[]) => any> = {};
-  constructor(tag: string) { this.tagName = tag; }
-  append(...children: Node[]) { this.children.push(...children); }
-  addEventListener(name: string, callback: (...args: any[]) => any) { this.listeners[name] = callback; }
-  setAttribute(name: string, value: string) { this.attributes[name] = value; }
-  set innerHTML(_value: string) { throw new Error('Unsafe HTML write'); }
-  get text(): string { return this.textContent + this.children.map((child) => child.text).join(''); }
+// viewer
+{
+  // Minimal DOM checks text-only rendering without adding a browser runtime dependency.
+  class Node {
+    tagName: string; children: Node[] = []; attributes: Record<string, string> = {}; textContent = ''; className = ''; hidden = false; open?: boolean;
+    listeners: Record<string, (...args: any[]) => any> = {};
+    constructor(tag: string) { this.tagName = tag; }
+    append(...children: Node[]) { this.children.push(...children); }
+    addEventListener(name: string, callback: (...args: any[]) => any) { this.listeners[name] = callback; }
+    setAttribute(name: string, value: string) { this.attributes[name] = value; }
+    set innerHTML(_value: string) { throw new Error('Unsafe HTML write'); }
+    get text(): string { return this.textContent + this.children.map((child) => child.text).join(''); }
+  }
+  (globalThis as any).document = { createElement: (tag: string) => new Node(tag), createElementNS: (_namespace: string, tag: string) => new Node(tag) };
+  // @ts-expect-error viewer is deliberately plain browser JavaScript
+  const view = await import('../viewer/view.js');
+  const { taskTraceEntries } = view;
+
+  test('trace details preserve full malicious-looking content as text', () => {
+    const payload = { message: '<img src=x onerror="alert(1)">', tool: 'complete\n'.repeat(15000), nested: { secretLookingText: '<script>test</script>' } };
+    const [rendered] = taskTraceEntries({ message: { role: 'tool', tool_call_id: 'call-1', content: JSON.stringify(payload) } }, '') as Node[];
+    assert.ok(rendered);
+    assert.equal(rendered.tagName, 'details');
+    assert.ok(all(rendered).some(node => node.tagName === 'pre' && node.textContent === JSON.stringify(payload, null, 2)));
+    assert.ok(!all(rendered).some((child) => child.tagName === 'img' || child.tagName === 'script'));
+  });
+
+  const all=(node:Node):Node[]=>[node,...node.children.flatMap(all)];
+
+  test('trace cards show the source message time and leave missing times explicit', () => {
+    const capture = '2026-12-08T12:00:00Z', chat = '2026-10-01T12:00:00Z';
+    const base = { createdAt: capture, message: { role: 'user', content: 'hello' } };
+    const card = view.taskTurnInline({ traces: [
+      { ...base, message: { ...base.message, chat_time: chat } },
+      { ...base, message: { ...base.message, chat_time: 'invalid' } },
+      base,
+    ] }, 1, '');
+    assert.deepEqual(all(card).filter(node => node.tagName === 'time').slice(1).map(node => node.text), [
+      view.dateText(new Date(chat)).toString(), view.t('原始时间缺失').toString(), view.t('原始时间缺失').toString(),
+    ]);
+  });
 }
-(globalThis as any).document = { createElement: (tag: string) => new Node(tag), createElementNS: (_namespace: string, tag: string) => new Node(tag) };
-// @ts-expect-error viewer is deliberately plain browser JavaScript
-const view = await import('../viewer/view.js');
-const { taskTraceEntries } = view;
 
-test('trace details preserve full malicious-looking content as text', () => {
-  const payload = { message: '<img src=x onerror="alert(1)">', tool: 'complete\n'.repeat(15000), nested: { secretLookingText: '<script>test</script>' } };
-  const [rendered] = taskTraceEntries({ message: { role: 'tool', tool_call_id: 'call-1', content: JSON.stringify(payload) } }, '') as Node[];
-  assert.ok(rendered);
-  assert.equal(rendered.tagName, 'details');
-  assert.ok(all(rendered).some(node => node.tagName === 'pre' && node.textContent === JSON.stringify(payload, null, 2)));
-  assert.ok(!all(rendered).some((child) => child.tagName === 'img' || child.tagName === 'script'));
-});
+// viewer-memories
+{
+  class Element {
+    children: Element[] = []; value = ''; className = ''; hidden = false; disabled = false; open = false; focused = false; isConnected = true;
+    attributes: Record<string, string> = {}; dataset: Record<string, string> = {}; elements: Record<string, Element> = {};
+    listeners: Record<string, (...args: any[]) => any> = {}; classList = { toggle() {} }; private content = '';
+    tagName: string;
+    constructor(tagName = 'div') { this.tagName = tagName; }
+    set textContent(value: string) { this.content = value; this.children = []; }
+    get textContent(): string { return this.content + this.children.map(child => child.textContent).join(''); }
+    set innerHTML(_value: string) { throw new Error('Unsafe HTML write'); }
+    append(...children: Element[]) { this.children.push(...children); }
+    replaceChildren(...children: Element[]) { this.content = ''; this.children = children; }
+    addEventListener(name: string, callback: (...args: any[]) => any) { this.listeners[name] = callback; }
+    setAttribute(name: string, value: string) {
+      this.attributes[name] = value;
+      if (name.startsWith('data-')) this.dataset[name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = value;
+    }
+    getAttribute(name: string) { return this.attributes[name]; }
+    removeAttribute(name: string) { delete this.attributes[name]; }
+    querySelectorAll(selector: string): Element[] {
+      const match = (node: Element) => selector.split(',').some(part => {
+        part = part.trim();
+        if (part.startsWith('.')) return node.className.split(' ').includes(part.slice(1));
+        const attribute = part.match(/^\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]$/);
+        if (attribute) return attribute[2] === undefined ? attribute[1]! in node.attributes : node.attributes[attribute[1]!] === attribute[2];
+        return node.tagName.toLowerCase() === part.toLowerCase();
+      });
+      return this.children.flatMap(child => [...(match(child) ? [child] : []), ...child.querySelectorAll(selector)]);
+    }
+    querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
+    contains(node: Element): boolean { return this === node || this.children.some(child => child.contains(node)); }
+    showModal() { this.open = true; }
+    close() { this.open = false; this.listeners.close?.({ target: this }); }
+    focus() { this.focused = true; }
+    click() { if (!this.disabled) return this.listeners.click?.({ currentTarget: this, target: this }); }
+  }
 
-const all=(node:Node):Node[]=>[node,...node.children.flatMap(all)];
+  const page = (field: string, items: unknown[], current = 1, total = items.length) =>
+    ({ [field]: items, current, size: 10, pages: Math.ceil(total / 10), total });
+  const topics = page('topic_detail_list', [
+    {id:'topic_1', space_id:'space/a', space_name:'研发', project_roots:['/dev/first','/dev/second'], topic_name:'版本发布', topic_description:'发布说明', topic_summary:'发布摘要'},
+    {id:'topic_2', space_id:'b', space_name:'运营', project_roots:[], topic_name:'上线通知', topic_summary:'上线摘要'},
+  ]);
+  const entry = (label: string) => page('entry_detail_list', [{id:'entry',content:label,time:'2026-01-01T00:00:00Z'}]);
+  const filterOptions = {agents:['codex','claude'],agent_names:{codex:'Codex CLI'},projects:[
+    {id:'p1',name:'工程',root:'/dev/one',agent_types:['codex']}, {id:'p2',name:'工程',root:'/dev/two',agent_types:['claude']},
+  ]};
+  async function harness(handler: (path: string) => unknown) {
+    const nodes = new Map<string, Element>(), requests: string[] = [];
+    const node = (selector: string) => {
+      if (!nodes.has(selector)) nodes.set(selector, new Element());
+      return nodes.get(selector)!;
+    };
+    const document = {querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => new Element(tag),
+      createElementNS: (_ns: string, tag: string) => new Element(tag), addEventListener() {}, body: new Element('body')};
+    (globalThis as any).document = document;
+    // @ts-expect-error viewer intentionally uses plain browser JavaScript
+    const view = await import('../viewer/view.js');
+    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8'))
+      .replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+    const context: any = {...view, document, Date, URLSearchParams, window:{location:{hash:'#memories'}, addEventListener(){}},
+      fetch: async (path: string) => {
+        requests.push(path);
+        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? {apiVersion:LOCAL_API_VERSION} : path === '/api/memories/filters' ? filterOptions : await handler(path);
+        return {ok: true, json: async () => data};
+      }};
+    runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery;', context);
+    const click = (selector: string, label: string) => {
+      const target = node(selector).querySelectorAll('button').find(item => item.textContent.includes(label));
+      assert.ok(target, label); return target.click();
+    };
+    return {start: context.start, queryAt: context.queryAt, node, requests, click, window: context.window};
+  }
+  test('Viewer accepts the current backend API version and loads page data', async () => {
+    const h = await harness(() => topics);
+    await h.start();
+    assert.ok(h.requests.some(path => path.startsWith('/api/memories/topics?')));
+  });
+  test('space cells span all rows in their page group, list uses only topic_summary, and the drawer shows topic dates and ID', async () => {
+    const records = [{id:'a1',space_id:'a',space_name:'共享名称',project_roots:['/p'],topic_name:'第一项',topic_summary:'真正摘要',topic_description:'详细描述',create_time:'2026-12-09T12:00:00Z'},
+      {id:'b1',space_id:'b',space_name:'共享名称',topic_name:'第二个空间',topic_summary:'其他摘要'},
+      {id:'a2',space_id:'a',space_name:'共享名称',topic_name:'第二项',topic_description:'不得用作摘要'}];
+    const h = await harness(path => path.includes('/topics?') ? page('topic_detail_list',records) : entry('e'));
+    await h.start();
+    const rows = h.node('#memory-topics').children;
+    assert.deepEqual(rows.map(row => row.children.length), [3,2,3]);
+    assert.equal(rows[0]!.children[0]!.getAttribute('rowspan'), '2');
+    assert.equal(rows[0]!.children[2]!.textContent,'真正摘要');
+    assert.equal(rows[1]!.children[1]!.textContent,'—');
+    await h.click('#memory-topics','第一项');
+    assert.equal(h.node('#memory-topic-id').textContent,'a1');
+    assert.match(h.node('#memory-created').textContent,/2026/);
+    assert.equal(h.node('#memory-updated').textContent,'—');
+  });
 
-test('the Agent project picker shows the scoped name while the shared group keeps its name', () => {
-  const state = {
-    projects: [{ id: 'p', name: 'Shared', root: '/work' }],
-    bindings: [{ id: 'scope', projectId: 'p', agentType: 'doubao-work', name: 'Renamed', spaceIds: ['space'] }],
-    sessions: [
-      { id: 'a', projectId: 'p', objectId: 'scope', agentType: 'doubao-work' },
-      { id: 'b', projectId: 'p', agentType: 'codex-cli' },
-    ],
-  };
-  assert.equal(view.traceScopeGroups(state, 'doubao-work')[0].name, 'Renamed');
-  assert.equal(view.traceScopeGroups(state, 'codex-cli')[0].name, 'Shared');
-  assert.equal(view.traceScopeGroups(state)[0].name, 'Shared');
-});
+  test('agent narrows projects and resets the list, Shanghai date filters reach cloud pagination and survive refresh', async () => {
+    const h = await harness(path => page('topic_detail_list',[{space_id:'s',id:'a',topic_name:path}],1,25));
+    const change = (id: string, value: string) => { const field=h.node(id); field.value=value; return field.listeners.change!({target:field}); };
+    const params = () => new URL(h.requests.filter(path=>path.includes('topics?')).at(-1)!, 'http://viewer').searchParams;
+    await h.start(); await h.click('#memory-topic-pages','下一页');
+    assert.match(h.node('#memory-agent').textContent,/Codex CLI/);
+    await change('#memory-agent','codex');
+    assert.equal(params().get('page'),'1'); assert.equal(params().get('agent'),'codex');
+    assert.deepEqual(h.node('#memory-project').children.map(node=>node.value),['','p1']);
+    await change('#memory-project','p1'); assert.equal(params().get('project'),'p1');
+    await change('#memory-time','week');
+    const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+    assert.equal(params().get('to'), today);
+    assert.equal(Date.parse(today)-Date.parse(params().get('from')!), 6*86400000);
+    assert.equal(h.queryAt(Date.parse('2026-12-09T16:01:00Z')).to, '2026-12-10');
+    assert.equal(h.queryAt(Date.parse('2026-12-09T15:59:00Z')).from, '2026-12-03');
+    await change('#memory-time','custom');
+    h.node('#memory-from').value='2026-01-02'; h.node('#memory-to').value='2026-01-01';
+    const before=h.requests.length; await h.node('#memory-date-apply').click();
+    assert.equal(before,h.requests.length);
+    h.node('#memory-to').value='2026-01-11'; await h.node('#memory-date-apply').click();
+    await h.node('#refresh').click(); assert.equal(params().get('from'),'2026-01-02'); assert.equal(params().get('to'),'2026-01-11');
+    assert.equal(params().get('agent'),'codex'); assert.equal(params().get('project'),'p1');
+    await change('#memory-agent','claude'); assert.equal(params().has('project'),false);
+  });
+  test('a slow page for the previous agent cannot replace the current filter results', async () => {
+    let finish!: (body: unknown) => void;
+    const h = await harness(path => path.includes('agent=codex') ? new Promise(resolve => {finish = resolve;}) :
+      page('topic_detail_list',[{id:'current',space_id:'s',topic_name:path}]));
+    await h.start();
+    const agent=h.node('#memory-agent');
+    agent.value='codex'; const slow=agent.listeners.change!({target:agent});
+    agent.value='claude'; await agent.listeners.change!({target:agent});
+    finish(page('topic_detail_list',[{id:'stale',space_id:'s',topic_name:'旧筛选已过期'}])); await slow;
+    assert.match(h.node('#memory-topics').textContent,/agent=claude/);
+    assert.doesNotMatch(h.node('#memory-topics').textContent,/旧筛选已过期/);
+  });
+  test('tabs retain independent pages, late responses cannot overwrite the active tab, and a failed refresh preserves records', async () => {
+    let fail = false, slow = false, finish: (body: unknown) => void = () => {};
+    const h = await harness(path => {
+      if (fail) throw new Error('云端暂不可用');
+      if (path.includes('/topics?')) return topics;
+      if (slow && path.includes('type=experience')) return new Promise(resolve => {finish = resolve;});
+      return page('entry_detail_list', [{id: 'e', content: path}], path.includes('page=2') ? 2 : 1, 14);
+    });
+    await h.start(); await h.click('#memory-topics', '版本发布');
+    await h.click('#memory-entry-pages', '下一页');
+    assert.match(h.node('#memory-entries').textContent, /page=2/);
+    slow = true;
+    const pending = h.click('#memory-types', '经验');
+    await h.click('#memory-types', '时间线');
+    finish(entry('陈旧响应')); await pending;
+    assert.match(h.node('#memory-entries').textContent, /type=timeline/);
+    await h.click('#memory-types', '决策');
+    assert.match(h.node('#memory-entries').textContent, /page=2/);
+    fail = true; await h.node('#refresh-memory-entries').click();
+    assert.match(h.node('#memory-entries').textContent, /page=2/);
+    assert.match(h.node('#memory-detail-notice').textContent, /云端暂不可用/);
+  });
+
+  test('closing the topic cancels pending results arriving for that dialog instance', async () => {
+    let finish: (body: unknown) => void = () => {};
+    const h = await harness(path => path.includes('/topics?') ? topics :
+      path.includes('topic_id=topic_1') ? new Promise(resolve => {finish = resolve;}) : entry('新话题内容'));
+    await h.start();
+    const pending = h.click('#memory-topics', '版本发布');
+    h.node('#close-memory').click();
+    await h.click('#memory-topics', '上线通知');
+    finish(entry('过期话题内容')); await pending;
+    assert.equal(h.node('#memory-entry-title').textContent,'上线通知');
+    assert.match(h.node('#memory-entries').textContent, /新话题内容/);
+    assert.doesNotMatch(h.node('#memory-entries').textContent, /过期话题内容/);
+  });
+
+  test('topic details preserve decision evidence, historical changes, conflicts and their distinct authors', async () => {
+    const decision = {id:'dec-17',content:'采用离线模式',time:'2026-01-01T00:00:00Z',user_ids:['current-user'],
+      user_labels:{'current-user':'名字 <svg/onload=alert(1)>'},
+      source:{quote:'<script>alert("current")</script>',message_id:'message-now',conversation_id:'conversation-now'},
+      history:[{content:'之前使用联网模式',time:'legacy-time',user_ids:['old-user'],reason:'移动网络不稳定',
+        source:{quote:'旧引文',message_id:'message-old'},change_source:{quote:'修改依据',conversation_id:'conversation-change'}}],
+      conflicts:[{content:'需要实时同步', time:'conflict-time',user_ids:['conflict-user'],source:{quote:'冲突引文'}}]};
+    const h = await harness(path => path.includes('/topics?') ? topics : page('entry_detail_list',[decision]));
+    await h.start(); await h.click('#memory-topics','版本发布');
+    const list = h.node('#memory-entries');
+    for (const value of ['dec-17','采用离线模式','current-user','名字 <svg/onload=alert(1)>','<script>alert("current")</script>',
+      'message-now','conversation-now','之前使用联网模式','legacy-time','old-user','移动网络不稳定','旧引文','message-old',
+      '修改依据','conversation-change','需要实时同步','conflict-time','conflict-user','冲突引文']) assert.ok(list.textContent.includes(value), value);
+    for (const label of ['决策历史','冲突记录','原始来源','变更来源']) assert.ok(list.querySelectorAll('summary').some(node => node.textContent.includes(label)),label);
+    assert.deepEqual(list.querySelectorAll('svg,script,img'), []);
+  });
+}
+
+// viewer-navigation
+{
+  class Element {
+    children: Element[] = []; textContent = ''; className = ''; title = ''; value = ''; max = ''; hidden = false; disabled = false; open = false;
+    attributes: Record<string, string> = {}; listeners: Record<string, (...args: any[]) => any> = {}; dataset: Record<string, string> = {};
+    elements: Record<string, Element> = {};
+    classList = { toggle() {} };
+    tagName: string;
+    constructor(tagName: string) { this.tagName = tagName; }
+    append(...nodes: Element[]) { const wasEmpty = !this.children.length; this.children.push(...nodes); if (this.tagName === 'select' && wasEmpty) this.value = nodes[0]?.value ?? ''; }
+    replaceChildren(...nodes: Element[]) { this.children = []; this.textContent = ''; if (this.tagName === 'select') this.value = ''; this.append(...nodes); }
+    addEventListener(type: string, callback: (...args: any[]) => any) { this.listeners[type] = callback; }
+    setAttribute(name: string, value: string) { this.attributes[name] = value; }
+    contains(node: Element): boolean { return this === node || this.children.some(child => child.contains(node)); }
+    querySelectorAll(selector: string): Element[] {
+      return this.children.flatMap(child => [...(selector.startsWith('.') ? child.className.split(' ').includes(selector.slice(1)) : child.tagName === selector) ? [child] : [], ...child.querySelectorAll(selector)]);
+    }
+    querySelector(selector: string) { return this.querySelectorAll(selector)[0] ?? null; }
+    click() { if (!this.disabled) return this.listeners.click?.({ currentTarget: this, target: this }); }
+    get text(): string { return this.textContent + this.children.map(node => node.text).join(''); }
+  }
+  const agentSelector = '#session-filters select[name="agent"]';
+  async function harness() {
+    const nodes = new Map<string, Element>();
+    const node = (selector: string) => {
+      if (!nodes.has(selector)) nodes.set(selector, new Element(selector === agentSelector || selector === '#trace-time' ? 'select' : 'div'));
+      return nodes.get(selector)!;
+    };
+    node('#session-filters').elements = { from: new Element('input'), to: new Element('input') };
+    const document = { createElement: (tag: string) => new Element(tag), createElementNS: (_ns: string, tag: string) => new Element(tag), querySelector: node, querySelectorAll: () => [], addEventListener() {}, body: new Element('body') };
+    (globalThis as any).document = document;
+    // @ts-expect-error browser module intentionally has no separate declaration file
+    const view = await import('../viewer/view.js');
+    const requests: Array<{ path: string; options?: any; finish(body: unknown, status?: number): void }> = [];
+    const fetch = (path: string, options: any) => new Promise(resolve => requests.push({ path, options, finish: (body, status = 200) => resolve({ ok: status < 400, status, json: async () => body }) }));
+    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+    const context: any = { ...view, document, fetch, Date, window: { location: { hash: '' }, scrollTo() {}, addEventListener() {} } };
+    runInNewContext(source + `\nglobalThis.testApp = {
+    setState(next) { state = next; }, setPage(next) { window.location.hash = '#' + next; }, openSession, renderSessions, renderAgents,
+    agentReload() { reload = renderAgents; },
+    selection() { return {project: selectedProject,session: selectedSession,page: tracePage}; }
+  };`, context);
+    const state = {
+      bindings: [
+        { id: 'codex-one', agentType: 'codex-cli', spaceIds: ['A'] },
+        { id: 'claude-one', agentType: 'claude-code', spaceIds: ['B'] },
+        { id: 'codex-two', agentType: 'codex-cli', spaceIds: ['C'] },
+      ],
+      projects: [{id:'p1',name:'同名项目',root:'/one'}, {id:'p2',name:'同名项目',root:'/two'}], tasks: [], batches: [], recalls: [], diagnostics: [],
+      sessions: [
+        {id:'new',objectId:'codex-one',projectId:'p1',agentType:'codex-cli',title:'较晚任务',sourceStartedAt:'2026-11-18T12:00:00Z',cwd:'/one',turnCount:1},
+        {id:'old',objectId:'claude-one',projectId:'p1',agentType:'claude-code',title:'较早任务',sourceStartedAt:'2026-11-18T09:00:00Z',cwd:'/one',turnCount:1},
+        {id:'other',objectId:'codex-two',projectId:'p2',agentType:'codex-cli',title:'另一个项目任务',sourceStartedAt:'2026-11-18T10:00:00Z',cwd:'/two',turnCount:1},
+      ],
+    };
+    context.testApp.setState(state); context.testApp.setPage('sessions'); context.testApp.renderSessions(false);
+    const changeAgent = (value: string) => { node(agentSelector).value=value; node(agentSelector).listeners.change(); };
+    const chooseProject = (root: string) => { const button=node('#trace-project-options').children.find(option=>option.text.includes(root)); assert.ok(button, `project option ${root}`); button.click(); };
+    return { app: context.testApp, node, requests, state, changeAgent, chooseProject };
+  }
+
+  test('Agent then project selection isolates equal names, scopes options and restores each Agent project', async () => {
+    const h=await harness();
+    assert.equal(h.app.selection().project,undefined);
+    assert.match(h.node('#session-list').text,/较晚任务.*另一个项目任务.*较早任务/);
+    h.changeAgent('codex-cli');
+    assert.match(h.node('#trace-project-options').text,/\/one.*\/two/);
+    assert.ok(!h.node('#session-list').text.includes('较早任务'));
+    h.chooseProject('/two');
+    assert.equal(h.app.selection().project,'p2');
+    assert.match(h.node('#session-list').text,/另一个项目任务/);
+    assert.ok(!h.node('#session-list').text.includes('较晚任务'));
+    h.changeAgent('claude-code');
+    assert.ok(!h.node('#trace-project-options').text.includes('/two'));
+    h.chooseProject('/one');
+    h.changeAgent('codex-cli');
+    assert.equal(h.app.selection().project,'p2');
+    assert.equal(h.app.selection().session,'other');
+    assert.equal(h.app.selection().page,1);
+  });
+
+  test('Agent installation shows pending and failure at its own card, then changes state after a successful retry', async () => {
+    const h = await harness();
+    h.app.setPage('agents'); h.app.agentReload();
+    const agent = { id: 'qwenwork-cn', name: '千问办公', installed: false, detected: true, versions: ['2.3.4'] };
+    const loading = h.app.renderAgents(); h.requests.at(-1)!.finish([agent]); await loading;
+    const card = h.node('#agent-list').children[0]!;
+    const directory = card.querySelector('input');
+    assert.ok(directory, 'first installation must accept the host-provided directory before it exists');
+    directory.value = '/Users/example/.qwenworkcn/identities/' + 'a'.repeat(64) + '/skills';
+    const install = card.querySelector('button')!;
+    const pending = install.click();
+    assert.equal(install.disabled, true);
+    const notice = card.querySelector('.notice');
+    assert.ok(notice, 'installation feedback must be visible inside the clicked Agent card');
+    assert.equal(notice.hidden, false);
+    assert.match(notice.text, /正在安装/);
+    assert.equal(h.requests.at(-1)!.path, '/api/adapters/qwenwork-cn/install');
+    assert.equal(JSON.parse(h.requests.at(-1)!.options.body).skillDirectory, directory.value);
+    h.requests.at(-1)!.finish({ error: '请指定千问办公当前账号的个人 Skill 目录。' }, 400);
+    await pending;
+    assert.equal(install.disabled, false);
+    assert.match(notice.text, /失败.*指定/);
+    assert.match(notice.className, /error/);
+    assert.ok(directory.value.endsWith('/skills'));
+    directory.value = '/Users/example/.qwenworkcn/identities/' + 'b'.repeat(64) + '/skills';
+    const retry = install.click();
+    assert.match(notice.text, /正在安装/);
+    assert.equal(JSON.parse(h.requests.at(-1)!.options.body).skillDirectory, directory.value);
+    h.requests.at(-1)!.finish({ installed: true });
+    await new Promise(resolve => setImmediate(resolve));
+    h.requests.at(-1)!.finish([{ ...agent, installed: true }]);
+    await retry;
+    assert.match(h.node('#agent-list').text, /已适配/);
+    assert.doesNotMatch(h.node('#agent-list').text, /安装 MemOS 接入/);
+  });
+}

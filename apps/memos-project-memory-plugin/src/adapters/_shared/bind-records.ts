@@ -25,7 +25,8 @@ function words(command: string): string[] | undefined {
         const next = command[++index]; if (next === undefined) return;
         token += ['"', '\\', '$', '`'].includes(next) ? next : '\\' + next;
       } else token += char;
-    } else if (/\s/.test(char)) {
+    } else if (/[\r\n]/.test(char)) return;
+    else if (/\s/.test(char)) {
       if (started) { tokens.push(token); token = ''; started = false; }
     } else {
       started = true;
@@ -52,12 +53,17 @@ export function isBindCommand(value: unknown): boolean {
   return !!tokens && isBindWords(tokens);
 }
 function isBindWords(tokens: string[]): boolean {
-  const executable = tokens[0]?.replace(/^.*[\\/]/, '');
-  if (executable === 'memos-pm' && ['bind', 'unbind'].includes(tokens[1] ?? '')) return tokens.length === 4 && tokens[2] === '--space-id' && !!tokens[3]?.trim();
-  if (!executable || !['node', 'node.exe'].includes(executable)
-    || !/[\\/]bind[\\/][\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.mjs$/i.test(tokens[1] ?? '')) return false;
-  const args = tokens.slice(tokens[2] === 'unbind' ? 3 : 2);
-  return args.length === 2 && args[0] === '--space-id' && !!args[1]?.trim();
+  if (/^MEMOS_PM_BIND_CONTEXT=[\w-]+$/.test(tokens[0] ?? '')) tokens = tokens.slice(1);
+  return tokens[0]?.replace(/^.*[\\/]/, '') === 'memos' && tokens[1] === 'space'
+    && ['bind', 'unbind'].includes(tokens[2] ?? '') && tokens.length === 5 && tokens[3] === '--space-id' && !!tokens[4]?.trim();
+}
+
+/** Restrict host identity injection to one literal project CLI invocation. */
+export function projectCommand(command: string): 'search' | 'add' | 'space' | undefined {
+  const tokens = words(command.trim());
+  if (!tokens || tokens[0]?.replace(/^.*[\\/]/, '') !== 'memos') return;
+  if (tokens[1] === 'search' || tokens[1] === 'add') return tokens[1];
+  if (tokens[1] === 'space' && ['bind', 'unbind', 'list', 'create'].includes(tokens[2] ?? '')) return 'space';
 }
 function bindingCall(tool: string, args: unknown): boolean {
   const name = tool.split(/[.:/]/).at(-1)?.toLowerCase();
@@ -90,14 +96,12 @@ export function filterBindRecords<T extends TraceInput>(records: T[]): T[] {
 
 /** A control row occupies the original record's position, so incremental readers
  * can correlate late results without retaining excluded commands or bodies. */
-export function filterToolRecords<T extends TraceInput>(records: T[], identify: (tool: string, args: unknown, value?: unknown) => boolean, kind: 'memos-bind-operation' | 'memos-skill-read'): T[] {
+export function filterToolRecords<T extends TraceInput>(records: T[], identify: (tool: string, args: unknown, value?: unknown) => boolean, kind: 'memos-bind-operation'): T[] {
   const decisions = new Map<string, boolean>();
-  const field = kind === 'memos-bind-operation' ? 'bindCallIds' : 'skillCallIds';
+  const field = 'bindCallIds';
   const key = (record: TraceInput, id: string) => scope(record) + '\0' + id;
   const remember = (record: TraceInput, id: string, excluded: boolean) => {
     const idKey = key(record, id);
-    if (kind === 'memos-skill-read' && decisions.has(idKey) && decisions.get(idKey) !== excluded)
-      throw new Error(`Conflicting tool call identity: ${id}`);
     decisions.set(idKey, decisions.has(idKey) ? decisions.get(idKey)! && excluded : excluded);
   };
   for (const record of records) {
@@ -132,10 +136,10 @@ function ids(value: unknown): string[] { return Array.isArray(value) ? value.fil
 function metadata(raw: unknown): Record<string, unknown> {
   const row = object(raw);
   return {
-    ...Object.fromEntries(['timestamp', 'occurredAt', 'createdAt', 'time', 'type', 'id', 'sourceOrdinal', 'sourcePart'].filter(key => ['string', 'number'].includes(typeof row[key])).map(key => [key, row[key]])),
+    ...Object.fromEntries(['createdAt', 'type', 'id', 'sourceOrdinal', 'sourcePart'].filter(key => ['string', 'number'].includes(typeof row[key])).map(key => [key, row[key]])),
     ...Object.fromEntries(['bindCallIds', 'skillCallIds'].filter(key => Array.isArray(row[key])).map(key => [key, ids(row[key])])),
   };
 }
-function control<T extends TraceInput>(record: T, callIds: string[], kind: 'memos-bind-operation' | 'memos-skill-read'): T {
-  return { ...record, raw: { ...metadata(record.raw), type: kind, callIds: [...new Set(callIds)] }, message: { role: 'system', content: '' } };
+function control<T extends TraceInput>(record: T, callIds: string[], kind: 'memos-bind-operation'): T {
+  return { ...record, raw: { ...metadata(record.raw), type: kind, callIds: [...new Set(callIds)] }, message: { role: 'system', content: '', ...(record.message?.chat_time ? {chat_time: record.message.chat_time} : {}) } };
 }

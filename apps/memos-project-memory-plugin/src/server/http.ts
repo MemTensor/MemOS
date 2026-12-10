@@ -2,10 +2,21 @@ import { createServer, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { PluginService } from './service.ts';
+import { CaptureCapacityError } from '../storage/capture-capacity.ts';
 import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, currentRuntimeRevision } from '../runtime/revision.ts';
+import { maxBodyBytes } from '../adapters/_shared/client.ts';
+import { personalMemory, adminCommand } from './personal.ts';
+import { memoryFilters, memorySpaces, memoryPage } from './memory-browser.ts';
+import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
+
+const maxBusinessRequests = 16;
+const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
+
 export function createLocalServer(service: PluginService) {
     const runtimeRevision = currentRuntimeRevision();
+    let active = 0;
+    let ordinary = 0;
     return createServer(async (req, res) => {
         const json = (value: unknown, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
         const host = req.headers.host ?? '';
@@ -14,6 +25,18 @@ export function createLocalServer(service: PluginService) {
         if (req.headers.origin && req.headers.origin !== `http://${host}`)
             return json({ error: 'Cross-origin access denied' }, 403);
         const url = new URL(req.url ?? '/', `http://${host}`), path = url.pathname;
+        const business = !(req.method === 'GET' && (path === '/api/health' || !path.startsWith('/api/')));
+        const hook = req.method === 'POST' ? hookPosts.has(path) : req.method === 'GET' && path === '/api/activation';
+        // Leave the last business slot available to the existing hook protocol.
+        if (business && (active >= maxBusinessRequests || (!hook && ordinary >= maxBusinessRequests - 1))) {
+            req.resume();
+            res.setHeader('Retry-After', '1');
+            return json({ error: 'The local service is busy; retry later' }, 503);
+        }
+        if (business) {
+            active++;
+            if (!hook) ordinary++;
+        }
         try {
             if (req.method === 'GET' && !path.startsWith('/api/'))
                 return await serveAsset(path, res, json);
@@ -21,14 +44,38 @@ export function createLocalServer(service: PluginService) {
             if (req.method !== 'GET') {
                 if (!req.headers['content-type']?.startsWith('application/json'))
                     return json({ error: 'JSON required' }, 415);
+                const tooLarge = () => {
+                    // Discard the remaining stream so the sender can read the early response.
+                    req.resume();
+                    json({ error: 'Local request body exceeds 2 MiB' }, 413);
+                };
+                if (Number(req.headers['content-length']) > maxBodyBytes) return tooLarge();
                 const chunks: Buffer[] = [];
-                for await (const chunk of req)
-                    chunks.push(Buffer.from(chunk));
-                body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                let bytes = 0;
+                for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+                    bytes += chunk.length;
+                    if (bytes > maxBodyBytes) return tooLarge();
+                    chunks.push(chunk);
+                }
+                body = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8') || '{}');
             }
-            await dispatchApi(service, req.method, url, body, json, runtimeRevision);
+            const rawDeadline = req.headers['x-memos-deadline-at'];
+            if (hookPosts.has(path) && typeof rawDeadline === 'string') {
+                const deadlineAt = Number(rawDeadline);
+                if (!Number.isFinite(deadlineAt)) return json({ error: 'Invalid context preparation deadline' }, 400);
+                body.deadlineAt = Math.min(deadlineAt, Date.now() + contextWorkMs);
+                throwIfExpired(body.deadlineAt);
+            }
+            await dispatchApi(service, req.method, url, body, json, runtimeRevision, req.headers['x-memos-context']);
         } catch (error) {
+            if (res.destroyed) return;
+            if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
             json(requestError(service, error), 400);
+        } finally {
+            if (business) {
+                active--;
+                if (!hook) ordinary--;
+            }
         }
     });
 }
@@ -57,10 +104,16 @@ function pagination(params: URLSearchParams) {
     };
 }
 
-async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, runtimeRevision: string) {
+async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, runtimeRevision: string, hostContext?: unknown) {
     const path = url.pathname;
     if (path === '/api/health')
         return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION, runtimeRevision, pid: process.pid });
+    if (method === 'GET' && path === '/api/memories/filters')
+        return json(memoryFilters(service));
+    if (method === 'GET' && path === '/api/memories/spaces')
+        return json(await memorySpaces(service));
+    if (method === 'GET' && (path === '/api/memories/topics' || path === '/api/memories/entries'))
+        return json(await memoryPage(service, url.searchParams, path === '/api/memories/topics' ? 'topics' : 'entries'));
     if (path === '/api/diagnostics' && method === 'GET')
         return json(service.store.cloudDiagnostics.list({ endpoint: url.searchParams.get('endpoint') ?? '', page: Number(url.searchParams.get('page') ?? 1), size: Number(url.searchParams.get('size') ?? 50) }));
     if (path === '/api/diagnostics/export' && method === 'GET')
@@ -68,7 +121,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     const diagnostic = path.match(/^\/api\/diagnostics\/([^/]+)$/);
     if (diagnostic && method === 'GET') {
         const record = service.store.cloudDiagnostics.detail(decodeURIComponent(diagnostic[1]!));
-        return record ? json(record) : json({ error: '诊断记录不存在' }, 404);
+        return record ? json(record) : json({ error: 'Diagnostic record not found' }, 404);
     }
     if (path === '/api/create-context' && method === 'POST')
         return json(await service.createContext(body as import('../storage/create-contexts.ts').CreationIdentity));
@@ -77,13 +130,30 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     if (path === '/api/bind-project' && method === 'POST')
         return json(await service.bindDialog(body));
     if (path === '/api/unbind-project' && method === 'POST')
-        return json(service.unbindDialog(body));
+        return json(await service.unbindDialog(body));
+    if (path === '/api/spaces/list' && method === 'POST')
+        return json(await service.listSpaces(body, hostContext));
     if (path === '/api/project-spaces' && method === 'POST')
-        return json(service.projectSpacesDialog(body));
+        return json(await service.projectSpacesDialog(body));
+    if (path === '/api/codex-shell-call' && method === 'POST')
+        return json(await service.codexShell.register(body));
+    if (path === '/api/codex-shell-context' && method === 'POST')
+        return json(await service.codexShell.redeem(body));
+    if (path === '/api/codex-shell-call/end' && method === 'POST')
+        return json(service.codexShell.end(body));
     if (path === '/api/bind-context' && method === 'POST')
-        return json(service.bindContext(body));
+        return json(await service.bindContext(body));
     if (path === '/api/config' && method === 'GET')
         return json(service.config.public());
+    if (path === '/api/config/reveal-key' && method === 'POST') {
+        if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length)
+            return json({ error: 'This operation does not accept arguments' }, 400);
+        return json({ apiKey: service.config.value.apiKey });
+    }
+    if (path === '/api/personal-memory' && method === 'POST')
+        return json(await personalMemory(service, body));
+    if (path === '/api/admin' && method === 'POST')
+        return json(await adminCommand(service, body, hostContext));
     if (path === '/api/activation' && method === 'GET')
         return json({ active: await service.activation({ agentType: url.searchParams.get('agentType') ?? '', cwd: url.searchParams.get('cwd') ?? '',
             nativeSessionId: url.searchParams.get('nativeSessionId') ?? undefined, parentNativeSessionId: url.searchParams.get('parentNativeSessionId') ?? undefined }) });
@@ -91,7 +161,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(service.configure(body));
     if (path === '/api/connection-test' && method === 'POST') {
         if (body.spaceId !== undefined && typeof body.spaceId !== 'string')
-            return json({ error: 'Space ID 须为字符串' }, 400);
+            return json({ error: 'Space ID must be a string' }, 400);
         return json(await service.cloud.probe(body.spaceId));
     }
     if (path === '/api/projects' && method === 'GET')
@@ -120,6 +190,10 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(service.bindingState());
     if (path === '/api/bind' && method === 'DELETE')
         return json(service.unbind(String(body.objectId ?? ''), String(body.spaceId ?? '')));
+    if ((path === '/api/session-index' || path === '/api/overview') && method === 'GET') {
+        await service.refreshSessionTitles();
+        return json(path === '/api/overview' ? service.viewerOverview() : service.sessionIndex());
+    }
     if (path === '/api/state' && method === 'GET') {
         await service.refreshSessionTitles();
         return json(service.state());
@@ -128,15 +202,15 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         await service.refreshSessionTitles();
         const projectId = url.searchParams.get('projectId');
         if (Boolean(projectId) === (url.searchParams.get('scope') === 'unassigned'))
-            return json({ error: '请选择项目或未归属范围' }, 400);
+            return json({ error: 'Select a project or the unassigned scope' }, 400);
         const { page, size } = pagination(url.searchParams);
         const result = service.sessionPage(projectId, page, size);
-        return result ? json(result) : json({ error: '项目不存在' }, 404);
+        return result ? json(result) : json({ error: 'Project not found' }, 404);
     }
     if (path.startsWith('/api/sessions/') && method === 'GET') {
         await service.refreshSessionTitles();
         const id = decodeURIComponent(path.slice('/api/sessions/'.length));
-        if (!service.visibleSession(id)) return json({ error: '会话不存在' }, 404);
+        if (!service.visibleSession(id)) return json({ error: 'Session not found' }, 404);
         const { page, size } = pagination(url.searchParams);
         return json(service.store.sessionDetail(id, page, size, url.searchParams.get('unit') === 'turn' ? 'turn' : 'trace'));
     }
@@ -146,15 +220,20 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         service.markContextDelivered(body);
         return json({ ok: true });
     }
-    if (path === '/api/doubao/search' && method === 'POST')
-        return json(await service.searchDoubao(body));
-    if (path === '/api/search' && method === 'POST')
+    if (path === '/api/add' && method === 'POST')
+        return json(await service.add(body));
+    if (path === '/api/search' && method === 'POST') {
+        if (typeof body.context !== 'string' || !body.context.trim() || 'sessionId' in body || 'conversationId' in body)
+            return json({ ok: false, status: 'CONTEXT_MISSING', data: null, error: { message: 'Retrieval requires valid context supplied by the current tool execution' } });
         return json(await service.search(body));
+    }
     if (path === '/api/sync' && method === 'POST') {
         await service.sync();
         return json({ ok: true });
     }
     if (path.startsWith('/api/adapters')) {
+        if (path === '/api/adapters/codex-cli/authorization' && method === 'GET')
+            return json(await service.codexAuthorization());
         if (path === '/api/adapters/installed' && method === 'GET')
             return json(await service.installedAdapters());
         const installer = await import('../adapters/installer.ts');
@@ -162,7 +241,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
             return json(await installer.listAgents());
         const match = path.match(/^\/api\/adapters\/([^/]+)\/(install|repair|uninstall)$/);
         if (match && method === 'POST')
-            return json(await service.changeAdapter(decodeURIComponent(match[1]!), match[2] === 'uninstall'));
+            return json(await service.changeAdapter(decodeURIComponent(match[1]!), match[2] === 'uninstall', body.skillDirectory));
     }
     return json({ error: 'Not found' }, 404);
 }
