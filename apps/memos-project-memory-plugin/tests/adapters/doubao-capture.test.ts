@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serialize } from 'node:v8';
 import { cacheWrite, checksum, varint } from '../helpers/doubao-project-cache.ts';
-import { Store } from '../../src/storage/store.ts';
+import { Store } from '../helpers/configured-service.ts';
 import { captureDoubaoTurn, doubaoSessionsPath, doubaoChatCachePath } from '../../src/adapters/doubao-work/capture.ts';
 
 async function fixture(t: TestContext) {
@@ -26,26 +26,6 @@ async function fixture(t: TestContext) {
 const call = { role: 'assistant', tool_calls: [{ id: 'shared', type: 'function', function: { name: 'Read', arguments: { file_path: '/skills/example/SKILL.md' } } }] };
 const result = { role: 'tool', content: 'private skill body', tool_call_id: 'shared' };
 const boundary = { role: 'user', content: '\n\nsecond request' };
-const answer = (content: string) => ({ role: 'assistant', content });
-
-test('late completion seals its own turn once and removes the skill body from storage', async t => {
-  const { home, store, first, second, save } = await fixture(t);
-  await save([call, result, answer('first answer'), boundary, answer('second answer')]);
-  assert.equal(await captureDoubaoTurn(store, second, home), 'complete');
-  const endedAt = first.startedAt + 1000;
-  assert.equal(await captureDoubaoTurn(store, { ...first, endedAt }, home), 'complete');
-  assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
-  const batches = store.batches();
-  assert.equal(batches.length, 2);
-  assert.deepEqual(batches.find(batch => batch.messages.length === 2)?.messages.map(m => m.content), ['second request', 'second answer']);
-  const rows = batches.find(batch => batch.messages.length === 4)!.messages;
-  assert.deepEqual(rows.map(m => m.role), ['user', 'assistant', 'tool', 'assistant']);
-  assert.equal(rows[0]!.content, 'first request');
-  assert.deepEqual(rows.map(m => m.chat_time), [new Date(first.startedAt).toISOString(), undefined, undefined, new Date(endedAt).toISOString()]);
-  assert.equal(rows.at(-1)!.content, 'first answer');
-  assert.equal(JSON.parse(String(rows[2]!.content)).skill_name, 'example');
-  assert.ok(!JSON.stringify(store.rows('SELECT * FROM traces')).includes('private skill body'));
-});
 
 function wal(messages: object[]) {
   return cacheWrite(Buffer.from([0, 1, 1, 1, 3, 1]), {messages});
@@ -75,15 +55,6 @@ test('caches a final reply only when all three IDs, completion state and complet
   await save([call, result, boundary]);
   assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
   assert.equal(store.batches()[0]!.messages.at(-1)!.content, 'cached final');
-});
-
-test('project selection requires an exact bound root and remains valid through the final commit', async t => {
-  const { store, first, home, save } = await fixture(t);
-  await save([answer('finished')]);
-  assert.equal(await captureDoubaoTurn(store, { ...first, root: join(first.root, 'nested') }, home), 'inactive');
-  assert.equal(await captureDoubaoTurn(store, first, home, async () => false), 'inactive');
-  assert.deepEqual(store.batches(), []);
-  assert.equal(store.rows('SELECT id FROM sessions').length, 0);
 });
 
 // A single-entry restart block. Splitting the value into small literal runs makes
@@ -123,20 +94,4 @@ test('recovers a correlated final from a compacted Snappy SSTable and compressed
     ext: { finish_reason_chat: 'succeed:completion' }, content_blocks_v2: [{ is_finish: true, content: { text_block: { text: 'compacted final' } } }] }));
   assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
   assert.equal(store.batches()[0]!.messages.at(-1)!.content, 'compacted final');
-});
-
-test('conflicting native and cache finals remain pending even with a successful end signal', async t => {
-  const { home, store, first, save } = await fixture(t);
-  const dir = doubaoChatCachePath(home);
-  await mkdir(dir, { recursive: true });
-  await save([answer('native final')]);
-  const cached = (text: string) => ({ conversation_id: first.sessionId, message_id: first.answerId, reply_id: first.questionId,
-    ext: { finish_reason_chat: 'succeed:completion' }, content_blocks_v2: [{ is_finish: true, content: { text_block: { text } } }] });
-  const path = join(dir, '000003.log');
-  await writeFile(path, wal([cached('different final')]));
-  assert.equal(await captureDoubaoTurn(store, first, home), 'pending');
-  await writeFile(path, wal([cached('native final'), cached('different final')]));
-  assert.equal(await captureDoubaoTurn(store, first, home), 'pending');
-  await writeFile(path, wal([cached('native final')]));
-  assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
 });

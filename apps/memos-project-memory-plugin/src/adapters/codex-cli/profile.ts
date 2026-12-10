@@ -10,7 +10,6 @@ export const profile: AdapterProfile = {
   ],
   "skillPath": ".agents/skills",
   "retention": "history",
-  "sessionStartBlocking": true,
-  "limitations": ["安装后，在 Codex 中打开 /hooks，按提示信任并启用 MemOS 的 Hook，才能采集会话和提供项目记忆。"],
+  "limitations": ["After installation or update, review and trust MemOS in Codex Desktop Settings → Hooks or Review hooks; use /hooks in the CLI. Then recheck authorization in the Viewer. MCP supplies the native MemOS tool; restart the session after installation or update."],
   "configPath": ".codex/hooks.json"
 };

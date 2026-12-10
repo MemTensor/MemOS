@@ -2,8 +2,7 @@ import { readFile, readdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Store } from '../../storage/store.ts';
-import { filterSkillRecords, hasIncompleteSkill, parseSkillArgs, skillCommand, skillFileName } from '../_shared/skill-records.ts';
-import { object } from '../_shared/transcript.ts';
+import { object, messageMetadata, sourceRow } from '../_shared/transcript.ts';
 import type { Message, TraceInput } from '../types.ts';
 import { cachedDoubaoReply, doubaoChatCachePath } from './cache.ts';
 export { doubaoChatCachePath } from './cache.ts';
@@ -21,7 +20,7 @@ function turnRows(assignment: string, trajectory: string, startedAt: number): Me
   if (index < 0 || requests.some((r, i) => !r.text || !Number.isFinite(r.time) || i > 0 && r.time <= requests[i - 1].time)) return;
   // Only complete, newline-committed records establish a turn boundary.
   if (!trajectory.endsWith('\n')) return;
-  const lines = trajectory.trimEnd().split('\n').map(line => object(JSON.parse(line)));
+  const lines = trajectory.trimEnd().split('\n').map(line => sourceRow(object(JSON.parse(line))));
   let group = 0;
   const selected: Message[] = [{ role: 'user', content: requests[index].text }];
   for (const [ordinal, row] of lines.entries()) {
@@ -33,6 +32,7 @@ function turnRows(assignment: string, trajectory: string, startedAt: number): Me
       if (ordinal || text !== requests[0].text) group++;
       if (text !== requests[group]?.text) return;
       if (group > index) break;
+      if (group === index) selected[0] = messageMetadata(selected[0]!, row);
       continue;
     }
     if (group !== index) continue;
@@ -47,7 +47,7 @@ function turnRows(assignment: string, trajectory: string, startedAt: number): Me
       return { id: call.id, type: call.type, function: { name: fn.name, ...(Object.hasOwn(fn, 'arguments') ? { arguments: fn.arguments } : {}) } };
     });
     if (row.role === 'assistant' && typeof row.reasoning_content === 'string') message.reasoning_content = row.reasoning_content;
-    selected.push(message);
+    selected.push(messageMetadata(message, row));
   }
   return group >= index && selected.length > 1 ? selected : undefined;
 }
@@ -105,22 +105,13 @@ export async function readDoubaoTurn(turn: DoubaoTurn & { endedAt?: number }, ho
     }
     selected[0].id = turn.questionId;
     selected.at(-1)!.id = turn.answerId;
-    if (turn.endedAt !== undefined) selected.at(-1)!.chat_time = new Date(turn.endedAt).toISOString();
-    selected[0].chat_time = new Date(turn.startedAt).toISOString();
-    // The journal has no per-tool timestamps. Use the verified request time
-    // only for capture-window admission, while preserving native message times.
+    if (turn.endedAt !== undefined) selected.at(-1)!.chat_time ??= new Date(turn.endedAt).toISOString();
+    selected[0].chat_time ??= new Date(turn.startedAt).toISOString();
     const records = selected.map((message, i) => ({
       sourceId: 'doubao:' + turn.questionId + ':' + i, nativeTurnId: turn.questionId,
-      raw: { type: 'doubao-work.trajectory', occurredAt: new Date(turn.startedAt).toISOString() }, message,
+      raw: { type: 'doubao-work.trajectory' }, message,
     }));
-    const filtered = filterSkillRecords(records, (tool, raw) => {
-      const args = parseSkillArgs(raw);
-      if (tool === 'Bash') return skillCommand(args.command);
-      if (tool === 'Read') { const name = skillFileName(args.file_path); if (name) return { name }; }
-      if (tool === 'Skill') return { name: typeof args.skill === 'string' ? args.skill : 'unknown' };
-    });
-    if (filtered.some(record => hasIncompleteSkill(record.message))) return;
-    return filtered;
+    return records;
   } catch (error) {
     if (error instanceof SyntaxError || ['ENOENT', 'ENOTDIR', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
     throw error;
@@ -132,7 +123,7 @@ export async function captureDoubaoTurn(store: Store, turn: DoubaoTurn & { ended
   const scope = store.memory.resolve('doubao-work', turn.root);
   if (!scope || scope.root !== turn.root || !store.memory.allows(scope.id, time)) return 'inactive';
   const completed = () => store.row(`SELECT t.completedAt FROM sessions s JOIN turns t ON t.sessionId=s.id
-    WHERE s.agentType='doubao-work' AND s.nativeSessionId=? AND s.cwd=? AND s.objectId=? AND t.nativeKey=?`, turn.sessionId, turn.root, scope.id, turn.questionId)?.completedAt;
+    WHERE s.agentType='doubao-work' AND s.nativeSessionId=? AND s.cwd=? AND s.objectId=? AND t.nativeKey=turn_key(?)`, turn.sessionId, turn.root, scope.id, turn.questionId)?.completedAt;
   if (completed()) return 'complete';
   const records = await readDoubaoTurn(turn, home);
   if (!await stillEnabled()) return 'inactive';
@@ -146,7 +137,8 @@ export async function captureDoubaoTurn(store: Store, turn: DoubaoTurn & { ended
     const session = store.registerSession({ agentType: 'doubao-work', nativeSessionId: turn.sessionId, cwd: turn.root });
     if (session.cwd !== turn.root || session.objectId !== scope.id) { store.db.exec('ROLLBACK'); return 'inactive'; }
     store.startTurn(session.id, turn.questionId, false);
-    store.capture(session.id, records);
+    const createdAt = new Date().toISOString();
+    store.capture(session.id, records.map(record => ({ ...record, raw: { ...object(record.raw), createdAt } })));
     store.finalizeTurn(session.id, turn.questionId, turn.endedAt === undefined ? undefined : new Date(turn.endedAt).toISOString());
     store.db.exec('COMMIT');
     return 'complete';

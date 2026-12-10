@@ -8,13 +8,14 @@
     <nav aria-label="工作台导航">
       <button type="button" class="nav active" data-page="overview"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>运行概览</button>
       <button type="button" class="nav" data-page="projects"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>项目与空间</button>
+      <button type="button" class="nav" data-page="memories"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5c-3-2-6-2-9-1v15c3-1 6-1 9 1 3-2 6-2 9-1V4c-3-1-6-1-9 1Zm0 0v15"/></svg>记忆列表</button>
       <button type="button" class="nav" data-page="sessions"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4h12M8 12h12M8 20h12M3 4h.01M3 12h.01M3 20h.01"/></svg>会话轨迹</button>
       <button type="button" class="nav" data-page="agents"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 3 6 3v6l-6 3-6-3V6l6-3Zm6 9 6 3v6l-6 3-6-3v-6" transform="translate(0 -1) scale(.92)"/><path d="m9 5 0 8m-5-6 5 3 5-3m1 7v7m-5-5 5 3 5-3"/></svg>Agent 接入</button>
     </nav>
     <button id="open-settings" type="button" class="settings-entry secondary">⚙ 设置</button>
   </aside>
   <main>
-    <header class="topbar"><div><h1 id="page-title">运行概览</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg>刷新</button></div></header>
+    <header class="topbar"><div><h1 id="page-title">运行概览</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span id="refresh-label">刷新</span></button></div></header>
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
     <section id="overview" class="page">
       <section class="card runtime-status" aria-label="运行状态">
@@ -58,9 +59,9 @@
               </div>
               <div id="project-space-panel" role="tabpanel" aria-labelledby="space-mode-create">
                 <div class="project-space-entry" id="project-space-entry">
-                  <label id="space-create-field">Space 名称<input name="spaceName" required disabled placeholder="例如：MemOS 开发记忆" autocomplete="off" aria-describedby="project-space-help"></label>
+                  <label id="space-create-field">Space 名称（选填）<input name="spaceName" disabled placeholder="留空使用项目文件夹名" autocomplete="off" aria-describedby="project-space-help"></label>
                   <label id="space-bind-field" hidden>Space ID<input name="spaceId" disabled placeholder="输入要绑定的 Space ID" spellcheck="false" autocomplete="off" aria-describedby="project-space-help"></label>
-                  <label id="space-domain-field">Domain<div class="project-domain-control"><select name="domain" required disabled aria-describedby="project-space-help"><option value="">请选择 Domain</option><option value="编程">编程</option><option value="办公">办公</option><option id="project-domain-custom-option" value="custom">自定义…</option></select><button id="project-domain-edit" class="secondary" type="button" hidden aria-label="编辑自定义 Domain">编辑</button></div></label>
+                  <label id="space-domain-field">Domain（选填）<div class="project-domain-control"><select name="domain" disabled aria-describedby="project-space-help"><option value="">不指定 Domain</option><option value="编程">编程</option><option value="办公">办公</option><option id="project-domain-custom-option" value="custom">自定义…</option></select><button id="project-domain-edit" class="secondary" type="button" hidden aria-label="编辑自定义 Domain">编辑</button></div></label>
                   <button type="submit" disabled><span id="project-submit-label">新建并绑定</span></button>
                 </div>
                 <p id="project-space-help" class="hint" role="status" hidden></p>
@@ -87,6 +88,25 @@
         <div class="space-create-actions"><button id="domain-custom-cancel" class="secondary" type="button">取消</button><button id="domain-custom-confirm" type="submit" disabled>确认选择</button></div>
       </form>
     </dialog>
+    <section id="memories" class="page" hidden>
+      <form id="memory-filters" class="trace-scopebar" aria-label="Topic 筛选">
+        <label class="trace-scope-field">Agent<select id="memory-agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select></label>
+        <label class="trace-scope-field">项目<select id="memory-project" aria-label="选择项目"><option value="">全部项目</option></select></label>
+        <label class="trace-scope-field" title="按 Topic 更新时间筛选（上海时间）">时间<select id="memory-time" aria-label="Topic 更新时间"><option value="all">全部时间</option><option value="today">今天</option><option value="week">最近 7 天</option><option value="custom">自定义</option></select></label>
+        <div id="memory-date-range" class="trace-date-range" hidden>
+          <label>开始日期<input id="memory-from" type="date"></label><label>结束日期<input id="memory-to" type="date"></label>
+          <button id="memory-date-apply" type="button">应用</button><button id="memory-date-cancel" type="button" class="text-button">取消</button>
+          <span id="memory-date-error" role="alert"></span>
+        </div>
+      </form>
+      <div class="memory-table-scroll">
+        <table class="memory-table" aria-label="记忆列表">
+          <thead><tr><th scope="col">Space 名称</th><th scope="col">Topic</th><th scope="col">Topic 摘要</th></tr></thead>
+          <tbody id="memory-topics"></tbody>
+        </table>
+      </div>
+      <div class="memory-table-footer"><span id="memory-topic-count" class="hint" aria-live="polite"></span><div id="memory-topic-pages"></div></div>
+    </section>
     <section id="sessions" class="page" hidden>
       <form id="session-filters" class="trace-scopebar" aria-label="会话范围筛选">
         <label class="trace-scope-field">Agent<select name="agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select></label>
@@ -102,16 +122,33 @@
     <section id="agents" class="page" hidden><div id="agent-notice" class="notice" role="status" aria-live="polite" hidden></div><div id="agent-list" class="card-grid"></div></section>
     <footer><span id="updated-at"></span></footer>
   </main>
+  <dialog id="memory-dialog" class="viewer-drawer memory-drawer" aria-labelledby="memory-entry-title">
+    <div class="viewer-drawer-header"><div><p id="memory-context" class="hint"></p><h2 id="memory-entry-title">Topic 详情</h2>
+      <dl class="memory-topic-times"><div><dt>Topic ID</dt><dd id="memory-topic-id"></dd></div><div><dt>创建时间</dt><dd id="memory-created"></dd></div><div><dt>更新时间</dt><dd id="memory-updated"></dd></div></dl></div><button id="close-memory" type="button" class="text-button">关闭 ×</button></div>
+    <div class="viewer-drawer-body">
+      <p id="memory-summary"></p>
+      <div class="memory-detail-controls"><div id="memory-types" role="group" aria-label="记录分类"></div><button id="refresh-memory-entries" type="button" class="text-button">刷新</button></div>
+      <div id="memory-detail-notice" class="notice error" role="alert" hidden></div>
+      <div id="memory-entries" aria-live="polite"></div><div id="memory-entry-pages"></div>
+    </div>
+  </dialog>
   <dialog id="settings-dialog" class="viewer-drawer" aria-labelledby="settings-title">
     <div class="viewer-drawer-header"><h2 id="settings-title">设置</h2><button id="close-settings" class="text-button" type="button" aria-label="关闭设置">关闭 ×</button></div>
     <div class="viewer-drawer-body"><h3>云连接</h3>
       <form id="config-form" class="stack-form">
         <div class="api-key-field">
           <label for="settings-api-key">MemOS API Key</label>
-          <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
+          <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="toggle-api-key" type="button" class="secondary" aria-label="显示 API Key" aria-controls="settings-api-key" aria-pressed="false">显示</button><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
         </div>
         <label>用户标识<input name="userId" readonly></label>
-        <label>历史上传确认条数<input name="historyUploadConfirmCount" type="number" min="1" step="1" required></label>
+        <h3>历史会话上传</h3>
+        <p class="hint" id="history-upload-settings-hint"></p>
+        <div class="inline-form">
+          <label class="grow">时间范围<input name="historyLookbackCount" type="number" min="1" step="1" required></label>
+          <label>单位<select name="historyLookbackUnit"><option value="days">天</option><option value="months">个月</option></select></label>
+        </div>
+        <label>最多上传轮数<input name="historyTurnLimit" type="number" min="1" step="1" required></label>
+        <label>手动上传确认条数<input name="historyUploadConfirmCount" type="number" min="1" step="1" required></label>
         <button type="submit">保存设置</button>
         <p id="config-notice" class="hint" role="status" aria-live="polite"></p>
       </form>

@@ -4,7 +4,6 @@ export type CodexSourceKind = 'user' | 'subagent' | 'background' | 'unknown';
 export type CodexTurnStatus = 'running' | 'completed' | 'interrupted' | 'failed' | 'cancelled';
 export interface CodexRecord extends TraceInput {
     message: Message;
-    occurredAt?: string;
     sourceOrdinal: number;
     originSessionId: string;
     agentPath?: string;
@@ -16,7 +15,7 @@ export interface CodexExpectedChild {
     agentPath?: string;
     kind: 'spawn' | 'followup';
     status: 'pending' | 'started' | 'failed';
-    occurredAt?: string;
+    dispatchedAt?: string;
     sourceOrdinal?: number;
 }
 export interface CodexTurn {
@@ -49,8 +48,9 @@ export interface CodexParserState {
     lineNumber: number;
     historyStartOrdinal?: number;
 }
+export const codexReaderVersion = 5;
 export interface CodexReaderState {
-    version: 2 | 3 | 4;
+    version: typeof codexReaderVersion;
     byteOffset: number;
     fileIdentity: string;
     observedSize: number;

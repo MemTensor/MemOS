@@ -1,11 +1,11 @@
 import type { Message, TraceInput } from '../types.ts';
-import { asMessage, messagePart, object, textField } from '../_shared/transcript.ts';
+import { asMessage, isoTime, messagePart, sourceRow, object, textField } from '../_shared/transcript.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
 import { hasTaskContent } from '../_shared/message-content.ts';
 
 type TurnIdentity = { nativeTurnId: string; nativeSessionId: string; submittedAt: string };
 export type TurnIssue = { kind: 'waiting' | 'conflict'; message: string };
-export type ParsedTurn = { kind: 'parsed'; readOffset: number; records: TraceInput[]; prose: string[]; terminal: Record<string, unknown> };
+export type ParsedTurn = { kind: 'parsed'; readOffset: number; records: TraceInput[]; prose: string[]; user?: Message; terminal: Record<string, unknown> };
 
 export const waiting = (message: string): TurnIssue => ({ kind: 'waiting', message });
 export const conflict = (message: string): TurnIssue => ({ kind: 'conflict', message });
@@ -24,7 +24,7 @@ function prompt(message: Message): string {
 function appendMessage(records: TraceInput[], receipt: TurnIdentity, raw: Record<string, unknown>, message: Message, at: number) {
   // The generation's persisted source interval proves these are new task
   // records. Its admission timestamp is provenance, not a replay-time guess.
-  const record: TraceInput = { sourceId: `cursor:${receipt.nativeSessionId}:${receipt.nativeTurnId}:${at}`, nativeTurnId: receipt.nativeTurnId, raw: { ...raw, occurredAt: receipt.submittedAt }, message };
+  const record: TraceInput = { sourceId: `cursor:${receipt.nativeSessionId}:${receipt.nativeTurnId}:${at}`, nativeTurnId: receipt.nativeTurnId, raw: { ...raw, createdAt: receipt.submittedAt }, message };
   const append = (body: Message, part: number, sourceId = `${record.sourceId}:${part}`) => records.push({ ...record, sourceId,
     raw: { ...object(record.raw), sourceOrdinal: at, sourcePart: part }, message: messagePart(body, part, message) });
   if (message.role === 'tool' && typeof message.tool_call_id === 'string') {
@@ -55,24 +55,32 @@ export function parseTurn(
 ): ParsedTurn | TurnIssue {
   const records: TraceInput[] = [];
   const prose: string[] = [];
-  let userSeen = false, terminal: Record<string, unknown> | undefined, offset = readOffset;
+  let user: Message | undefined, terminal: Record<string, unknown> | undefined, offset = readOffset;
   for (const line of completeLines.toString('utf8').split('\n')) {
     const at = offset; offset += Buffer.byteLength(line, 'utf8') + 1;
     if (!line.trim()) continue;
     let raw: Record<string, unknown>;
-    try { raw = object(JSON.parse(line)); } catch { return conflict('Cursor 原生记录格式无效，等待核对来源'); }
+    try { raw = sourceRow(object(JSON.parse(line))); } catch { return conflict('Cursor 原生记录格式无效，等待核对来源'); }
     const nativeKey = textField(raw, 'generation_id', 'turn_id', 'prompt_id');
     if (nativeKey && nativeKey !== receipt.nativeTurnId) return conflict('Cursor 原生轮次标识与通知不一致');
     if (raw.type === 'turn_ended') { terminal = raw; break; }
     const message = normalizeTaskTrace('cursor-cli', { sourceId: String(at), raw, message: asMessage(raw) })?.message;
     if (!message) continue;
     if (message.role === 'user' && !(Array.isArray(message.content) && message.content.every(block => object(block).type === 'tool_result'))) {
-      if (userSeen || expected && prompt(message) !== prompt(expected) || !expected && !isChild) return conflict('Cursor 原生用户轮次无法唯一关联');
-      userSeen = true;
+      if (user || expected && prompt(message) !== prompt(expected) || !expected && !isChild) return conflict('Cursor 原生用户轮次无法唯一关联');
+      user = message;
+      if (!message.chat_time) {
+        // The host clock precedes the native user_query wrapper and carries an explicit UTC offset.
+        const clock = /^<timestamp>([A-Z][a-z]+, [A-Z][a-z]+ \d{1,2}, \d{4}, \d{1,2}:\d{2} [AP]M) \(UTC([+-])(\d{1,2})(?::([0-5]\d))?\)<\/timestamp>\s*<user_query>[^]*<\/user_query>\s*$/.exec(cursorText(message.content).trim());
+        if (clock && Number(clock[3]) <= 14) {
+          const time = isoTime(clock[1] + ' GMT' + clock[2] + clock[3]!.padStart(2, '0') + (clock[4] ?? '00'));
+          if (time) message.chat_time = time;
+        }
+      }
       if (expected) continue; // The submitted input already has its stable Hook identity.
       message.content = prompt(message); // A proven child source owns its delegated input.
     }
-    if (!userSeen) return waiting('Cursor 等待本轮原生用户输入');
+    if (!user) return waiting('Cursor 等待本轮原生用户输入');
     // Match Hook text against whole native messages before splitting them for ordering.
     if (message.role === 'assistant') {
       const response = cursorText(message.content);
@@ -80,6 +88,6 @@ export function parseTurn(
     }
     appendMessage(records, receipt, raw, message, at);
   }
-  if (!userSeen || !terminal) return waiting('Cursor 等待本轮 turn_ended 完整落盘');
-  return { kind: 'parsed', readOffset, terminal, records, prose };
+  if (!user || !terminal) return waiting('Cursor 等待本轮 turn_ended 完整落盘');
+  return { kind: 'parsed', readOffset, terminal, records, prose, user };
 }

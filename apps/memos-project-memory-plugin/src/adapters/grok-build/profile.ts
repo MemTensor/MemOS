@@ -6,10 +6,10 @@ export const profile: AdapterProfile = {
   "kind": "hook",
   "command": "grok",
   "versions": [
-    "1.0.77"
+    "1.0.92"
   ],
   "skillPath": ".grok/skills",
   "retention": "history",
-  "limitations": ["首条模型请求不会自动附带项目概览；可让 Agent 使用项目记忆 Skill 主动检索。"],
+  "limitations": ["Verified in 1.0.92: the allow branch of UserPromptSubmit does not consume context output. Automatic pre-model recall injection is unavailable; use the project memory Skill for proactive retrieval."],
   "configPath": ".grok/hooks/memos-project-memory.json"
 };

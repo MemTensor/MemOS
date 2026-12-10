@@ -1,36 +1,137 @@
+import { sourceRow } from '../../_shared/transcript.ts';
+import { guidanceStart, memoryGuidance } from '../../_shared/memory-guidance.ts';
 import { randomUUID } from 'node:crypto';
+import { userInputText } from '../../_shared/user-input.ts';
+import { nativeContextEnvironment } from '../../_shared/native-memos-tool.ts';
 import { Bridge, message, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
-interface Context {cwd:string;sessionManager:{getSessionId():string;getEntries():Data[]}}
-interface API {on(name:string,callback:(event:Data,ctx:Context)=>Promise<unknown>):void}
-export default function extension(pi:API, send?:Send) {
- const bridges=new Map<string,Bridge>(); const inputs=new Map<string,string>(); const seen=new Map<string,Set<string>>();
+interface Context {cwd:string;sessionManager:{getSessionId():string;getEntries():Data[];getBranch?():Data[]}}
+interface Tool {name:string;execute(id:string,params:Data,signal:AbortSignal|undefined,onUpdate:unknown,ctx:Context):Promise<unknown>;[key:string]:unknown}
+type BashFactory=(cwd:string,options?:{spawnHook?:(spawn:{command:string;cwd:string;env:NodeJS.ProcessEnv})=>{command:string;cwd:string;env:NodeJS.ProcessEnv}})=>Tool;
+interface API {on(name:string,callback:(event:Data,ctx:Context)=>Promise<unknown>):void;registerTool?(tool:Tool):void}
+/** The optional factory is the host SDK seam, also used by dependency-free adapter tests. */
+export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):void|Promise<void> {
+ const bridges=new Map<string,Bridge>(); const inputs=new Map<string,{key:string;text:string}>(); const seen=new Map<string,Set<string>>();
+ const calls=new Map<string,Readonly<{sid:string;key:string;context:string}>>();
+ const userTurns=new Map<string,Map<string,string>>(),contexts=new Map<string,{key:string;context:string}>();
+ const callKey=(sid:string,id:string)=>JSON.stringify([sid,id]);
  const get=(ctx:Context)=>{const id=ctx.sessionManager.getSessionId();let b=bridges.get(id);if(!b){b=new Bridge('pi',ctx.cwd,send);bridges.set(id,b);}return b;};
  const replay=async(ctx:Context,key=get(ctx).turns.get(ctx.sessionManager.getSessionId()))=>{
   const b=get(ctx),sid=ctx.sessionManager.getSessionId(),ids=seen.get(sid)??new Set<string>();seen.set(sid,ids);
-  if(!await b.active(sid))return;
-  for(const entry of ctx.sessionManager.getEntries())if(entry.id&&!ids.has(entry.id)){
-   await b.trace(sid,entry,`entry:${entry.id}`,message(entry.message??{}),key);ids.add(entry.id);
+  // getEntries includes abandoned tree branches. Only the host's current
+  // parent chain can establish a newly delivered user or a tool owner.
+  for(const entry of ctx.sessionManager.getBranch?.()??[])if(entry.id&&!ids.has(entry.id)){
+   if(entry.type==='message'&&entry.message?.role==='user'){
+    const turns=userTurns.get(sid)??new Map<string,string>(),prepared=contexts.get(sid);userTurns.set(sid,turns);
+    const known=turns.get(entry.id);
+    if(known)key=known;
+    else if(prepared&&![...turns.values()].includes(prepared.key))key=prepared.key;
+    else {
+     // steer/followUp delivers another real user inside the running agent.
+     // Its durable ID, not text or the latest input slot, owns the turn.
+     if(key)await b.dispatch(sid,'turn-end',undefined,key);
+     const nextKey=String(entry.id);key=nextKey;contexts.delete(sid);
+     // Lifecycle time is delivery time: an earlier queued followUp can be
+     // delivered after a later steer. Preserve its original clock in trace.
+     await b.turn(sid,nextKey,[],userInputText(entry.message.content??''));
+     const context=b.creationContexts.get(sid)?.createContext;
+     if(context&&b.turns.get(sid)===nextKey)contexts.set(sid,{key:nextKey,context});
+    }
+    if(key)turns.set(entry.id,key);
+   }
+   if(key&&await b.active(sid))await b.trace(sid,sourceRow(entry),`entry:${entry.id}`,message(entry.message??{}),key);
+   ids.add(entry.id);
   }
  };
- pi.on('session_start',async(_event,ctx)=>{await get(ctx).start(ctx.sessionManager.getSessionId());});
- pi.on('input',async(event,ctx)=>{if(event.source!=='extension')inputs.set(ctx.sessionManager.getSessionId(),randomUUID());return {action:'continue'};});
- pi.on('before_agent_start',async(event,ctx)=>{
-  const sid=ctx.sessionManager.getSessionId();const b=get(ctx);const key=inputs.get(sid);
-  if(!key)return;
+ pi.on('session_start',async(_event,ctx)=>{
+  // Existing transcript history is not evidence for a newly submitted turn.
+  seen.set(ctx.sessionManager.getSessionId(),new Set(ctx.sessionManager.getEntries().map(entry=>entry.id).filter(Boolean)));
+  await get(ctx).start(ctx.sessionManager.getSessionId());
+ });
+ pi.on('input',async(event,ctx)=>{if(event.source!=='extension'&&!event.streamingBehavior)inputs.set(ctx.sessionManager.getSessionId(),{key:randomUUID(),text:userInputText(typeof event.text==='string'?event.text:'')});return {action:'continue'};});
+ pi.on('before_agent_start',async(_event,ctx)=>{
+  const sid=ctx.sessionManager.getSessionId();const b=get(ctx);const input=inputs.get(sid);
+  if(!input)return;
   inputs.delete(sid);
-  await b.turn(sid,key);
-  const content=b.historyContext(sid);if(!content)return;await b.delivered(sid);
+  await replay(ctx);
+  // An idle prompt reserves its turn before its durable user entry exists.
+  // Queued users are identified from the delivered branch in replay above.
+  contexts.delete(sid);
+  await b.turn(sid,input.key,[],input.text);
+  const context=b.creationContexts.get(sid)?.createContext;
+  if(context&&b.turns.get(sid)===input.key)contexts.set(sid,{key:input.key,context});
+  if(!b.contexts.has(sid))return;
+  const recall=b.historyContext(sid);
+  const hasGuidance=ctx.sessionManager.getEntries().some(entry=>entry.message?.customType==='memos-project-memory'&&typeof entry.message.content==='string'&&entry.message.content.includes(guidanceStart));
+  const content=[hasGuidance?'':memoryGuidance,recall].filter(Boolean).join('\n\n');
+  if(!content)return;if(recall)await b.delivered(sid);
   return {message:{customType:'memos-project-memory',content,display:false}};
  });
- // message_end precedes SessionManager persistence. Replay existing durable rows now;
- // agent_settled catches the final persisted row. Never store streaming snapshots twice.
+ pi.on('context',async(event,ctx)=>{
+  const sid=ctx.sessionManager.getSessionId(),b=get(ctx);
+  const messages=(event.messages??[]).filter((item:Data)=>item.customType!=='memos-project-memory');
+  try{await replay(ctx);}catch{contexts.delete(sid);b.contexts.delete(sid);return {messages};}
+  if(!b.contexts.has(sid))return {messages};
+  // This also runs for queued users. Replace only our carrier so the current
+  // recall reaches the next request without growing the persisted history.
+  const content=[memoryGuidance,b.overview(sid),b.context(sid)].filter(Boolean).join('\n\n');
+  await b.delivered(sid);
+  const index=messages.findLastIndex((item:Data)=>item.role==='user');
+  if(index<0)return;
+  // Custom messages become user-role model messages. Place recall before its
+  // genuine user, not after a tool result as another apparent user request.
+  const carrier={role:'custom',customType:'memos-project-memory',content,display:false,timestamp:Date.now()};
+  return {messages:[...messages.slice(0,index),carrier,...messages.slice(index)]};
+ });
+ pi.on('tool_call',async(event,ctx)=>{
+  if(typeof event.toolCallId!=='string')return;
+  const sid=ctx.sessionManager.getSessionId(),id=callKey(sid,event.toolCallId);
+  calls.delete(id);
+  if(typeof event.parentToolCallId==='string'){
+   const parent=calls.get(callKey(sid,event.parentToolCallId));
+   if(parent)calls.set(id,parent);
+   return;
+  }
+  try{await replay(ctx);}catch{return;}
+  const entries=ctx.sessionManager.getBranch?.()??[];
+  // Provider call IDs can repeat in later requests; the current durable
+  // assistant is the last matching owner, not an older turn's first match.
+  const index=entries.findLastIndex(entry=>entry.type==='message'&&entry.message?.role==='assistant'
+   &&Array.isArray(entry.message.content)&&entry.message.content.some((part:Data)=>part.type==='toolCall'&&part.id===event.toolCallId));
+  if(index<0)return;
+  const user=entries.slice(0,index).findLast(entry=>entry.type==='message'&&entry.message?.role==='user');
+  const key=user&&userTurns.get(sid)?.get(user.id),prepared=contexts.get(sid);
+  if(key&&prepared?.key===key)calls.set(id,Object.freeze({sid,key,context:prepared.context}));
+ });
+ // message_end precedes persistence; agent_settled captures the final durable row.
  for(const name of ['message_end','tool_execution_start','tool_execution_end']) {
-  pi.on(name,async(_event,ctx)=>{await replay(ctx);});
+  pi.on(name,async(event,ctx)=>{await replay(ctx);if(name==='tool_execution_end'&&typeof event.toolCallId==='string')calls.delete(callKey(ctx.sessionManager.getSessionId(),event.toolCallId));});
  }
  pi.on('agent_settled',async(_event,ctx)=>{
-  const b=get(ctx),sid=ctx.sessionManager.getSessionId(),key=b.turns.get(sid);
-  await replay(ctx,key);
+  const b=get(ctx),sid=ctx.sessionManager.getSessionId();
+  await replay(ctx);
+  const key=b.turns.get(sid);
   await b.dispatch(sid,'turn-end',undefined,key);
+  contexts.delete(sid);
+  for(const [id,call] of calls)if(call.sid===sid)calls.delete(id);
  });
- pi.on('session_shutdown',async(_event,ctx)=>{await get(ctx).dispatch(ctx.sessionManager.getSessionId(),'session-end');});
+ pi.on('session_shutdown',async(_event,ctx)=>{
+  const sid=ctx.sessionManager.getSessionId();await get(ctx).dispatch(sid,'session-end');
+  for(const [id,call] of calls)if(call.sid===sid)calls.delete(id);
+  bridges.delete(sid);inputs.delete(sid);seen.delete(sid);userTurns.delete(sid);contexts.delete(sid);
+ });
+ if(!pi.registerTool)return;
+ const register=(factory:BashFactory)=>{
+  const original=factory(process.cwd());
+  pi.registerTool!({...original,async execute(toolCallId,params,signal,onUpdate,ctx){
+   const sid=ctx.sessionManager.getSessionId(),id=callKey(sid,toolCallId),snapshot=calls.get(id);
+   const tool=factory(ctx.cwd,{spawnHook:spawn=>({...spawn,env:nativeContextEnvironment(spawn.env,snapshot?.context??'')})});
+   try{return await tool.execute(toolCallId,params,signal,onUpdate,ctx);}
+   finally{calls.delete(id);}
+  }});
+ };
+ if(bashFactory){register(bashFactory);return;}
+ // Pi's extension loader resolves this host-owned SDK, including bundled builds.
+ // It is not a plugin dependency and is never installed by the adapter.
+ const sdk='@earendil-works/pi-coding-agent';
+ return import(sdk).then(module=>{if(typeof module.createBashToolDefinition!=='function')throw new Error('Pi host lacks native bash spawnHook support');register(module.createBashToolDefinition);});
 }

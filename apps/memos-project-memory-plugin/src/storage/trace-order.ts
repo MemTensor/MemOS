@@ -1,4 +1,4 @@
-/** Stable chronological merge which never reverses an individual execution's source order. */
+/** Preserve the input order among records available after enforcing native order and causal edges. */
 export function orderTraceRecords<T extends Record<string, unknown>>(records: T[], extraEdges: [string, string][] = []): { records: T[]; cyclic: boolean } {
     const key = (row: T) => String(row.sourceId ?? row.id);
     const byId = new Map(records.map(row => [key(row), row]));
@@ -13,10 +13,8 @@ export function orderTraceRecords<T extends Record<string, unknown>>(records: T[
         const source = `${row.originSessionId ?? row.sessionId}\0${row.nativeTurnId ?? ''}`;
         const group = sources.get(source) ?? []; group.push(row); sources.set(source, group);
     }
-    const compare = (left: T, right: T) => String(left.occurredAt ?? '\uffff').localeCompare(String(right.occurredAt ?? '\uffff'))
-        || String(left.originSessionId ?? '').localeCompare(String(right.originSessionId ?? ''))
-        || Number(left.sourceOrdinal ?? 0) - Number(right.sourceOrdinal ?? 0)
-        || key(left).localeCompare(key(right));
+    const positions = new Map(records.map((row, index) => [row, index]));
+    const compare = (left: T, right: T) => positions.get(left)! - positions.get(right)!;
     const calls = new Map<string, string>();
     const callKey = (row: T, id: unknown) => `${row.originSessionId}\0${row.nativeTurnId}\0${id}`;
     for (const group of sources.values()) {
