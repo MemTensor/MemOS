@@ -117,19 +117,24 @@ def has_project_view(request: Any) -> bool:
     )
 
 
+DISABLED_REASON = "PROJECT_MEMORY_DISABLED"
+
+
+def disabled_error() -> ProjectHTTPError:
+    """The 400 for a request that asks for the project view on a server without it."""
+    return ProjectHTTPError(
+        400,
+        "memory view `project` is not enabled on this server; "
+        "set MEMOS_ENABLED_PLUGINS=project_memory",
+        DISABLED_REASON,
+    )
+
+
 def require_plugin_or_400(request: Any) -> None:
     """When the request asks for project memory but the plugin is not loaded,
-    raise 400.  Called by the hookable intercept guard."""
+    raise 400 (reason PROJECT_MEMORY_DISABLED). Called by the hookable intercept guard."""
     if has_project_view(request) and not project_enabled():
-        from fastapi import HTTPException
-
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "memory view `project` is not enabled on this server; "
-                "set MEMOS_ENABLED_PLUGINS=project_memory"
-            ),
-        )
+        raise disabled_error()
 
 
 def _single(hook: str, **kwargs: Any) -> Any:
@@ -147,13 +152,7 @@ def _single(hook: str, **kwargs: Any) -> Any:
 
 def _require_plugin() -> None:
     if not project_enabled():
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "memory view `project` is not enabled on this server; "
-                "set MEMOS_ENABLED_PLUGINS=project_memory"
-            ),
-        )
+        raise disabled_error()
 
 
 def _call(hook: str, **kwargs: Any) -> Any:
@@ -176,7 +175,11 @@ def delete_topics(request: Any) -> dict[str, Any] | None:
 
 
 def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]:
-    """Combine both memory views, giving running work priority over a failure."""
+    """Combine both memory views, giving running work priority over a failure.
+
+    The merged status uses the project-status vocabulary ("running"/"completed"/"failed");
+    a personal-only answer keeps its own "in_progress"/"waiting" words.
+    """
     items = getattr(core, "data", None) or []
     if not items:
         return project_task
@@ -185,8 +188,10 @@ def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]
         item.get("status") if isinstance(item, dict) else None
     )
     statuses = {project_task.get("status"), core_status}
-    if statuses & {"in_progress", "waiting"}:
-        merged = "in_progress"
+    if statuses & {"running", "in_progress", "waiting"}:
+        # The response contract has one running word; personal memory's "in_progress" and
+        # "waiting" both read as running here.
+        merged = "running"
     elif statuses & {"failed", "cancelled"}:
         merged = "failed"
     else:
@@ -196,12 +201,7 @@ def merge_task_status(project_task: dict[str, Any], core: Any) -> dict[str, Any]
     if isinstance(item, dict):
         core_views = item.get("memory_views", core_views)
     if isinstance(core_views, dict):
-        views = dict(core_views)
-        project_views = project_task.get("memory_views") or {}
-        for k in ("added", "updated", "deleted"):
-            views[k] = int(views.get(k) or 0) + int(project_views.get(k) or 0)
-        views["project"] = project_views.get("project")
-        out["memory_views"] = views
+        out["memory_views"] = {**core_views, "project": project_task["memory_views"]["project"]}
     return out
 
 

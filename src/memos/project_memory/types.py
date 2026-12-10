@@ -14,7 +14,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from memos.project_dbs.evidence import source_records, source_user_ids
 
 
 # ── memory_type ────────────────────────────────────────────────────────────
@@ -30,13 +32,6 @@ PROJECT_TASK = "ProjectTaskMemory"
 ROLE_MEMBER = "member"
 ROLE_AGENT = "agent"
 ROLE_TOOL = "tool"
-
-# 决策动作（决策方案 §5.2）
-OP_ADD = "add"
-OP_JOIN = "join"
-OP_CONFLICT = "conflict"
-OP_REWRITE = "rewrite"
-OP_RESOLVE = "resolve"
 
 # 经验动作（经验方案 §5.2）
 EXP_ADD = "add"
@@ -96,31 +91,16 @@ def now_iso() -> str:
 
 
 @dataclass
-class Domain:
-    name: str
-    description: str = ""
-    # 领域的稳定标识：改名不变，修改、删除按它定位
-    domain_id: str = ""
-
-    def to_api(self) -> dict[str, Any]:
-        return {"domain_id": self.domain_id, "name": self.name, "description": self.description}
-
-
-@dataclass
 class Space:
     space_id: str
     space_name: str
     instructions: str = ""
     # 所属项目：建空间时取自请求，之后不变
     project_id: str = ""
-    domains: list[Domain] = field(default_factory=list)
     # 清空主题时加 1；受理时记下，整理写库前核对，清空前提交的任务不再写回（PRD）
     epoch: int = 0
     create_time: str = field(default_factory=now_iso)
     update_time: str = field(default_factory=now_iso)
-
-    def domain_names(self) -> list[str]:
-        return [d.name for d in self.domains]
 
     def to_props(self) -> dict[str, Any]:
         return {
@@ -128,7 +108,6 @@ class Space:
             "project_id": self.project_id,
             "space_name": self.space_name,
             "instructions": self.instructions,
-            "domains": [asdict(d) for d in self.domains],
             "epoch": self.epoch,
             "create_time": self.create_time,
             "update_time": self.update_time,
@@ -141,16 +120,6 @@ class Space:
             space_name=p.get("space_name", ""),
             instructions=p.get("instructions", "") or "",
             project_id=p.get("project_id", "") or "",
-            domains=[
-                Domain(
-                    name=d.get("name", ""),
-                    description=d.get("description") or "",
-                    # 加 domain_id 之前写入的领域没有 ID：按空间和名称给一个固定的，下次写回时落库
-                    domain_id=d.get("domain_id")
-                    or stable_uuid(f"project-domain:{p.get('space_id', '')}:{d.get('name', '')}"),
-                )
-                for d in p.get("domains") or []
-            ],
             epoch=int(p.get("epoch") or 0),
             create_time=p.get("create_time") or now_iso(),
             update_time=p.get("update_time") or now_iso(),
@@ -161,7 +130,6 @@ class Space:
             "space_id": self.space_id,
             "space_name": self.space_name,
             "instructions": self.instructions,
-            "domains": [d.to_api() for d in self.domains],
             "create_time": self.create_time,
             "update_time": self.update_time,
         }
@@ -198,23 +166,24 @@ class Msg:
 
 @dataclass
 class Source:
-    """一项结论出自哪里：哪个会话、哪条消息、哪句原话。"""
-
     conversation_id: str = ""
     message_id: str = ""
     quote: str = ""
+    user_ids: list[str] = field(default_factory=list)
+    episode_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
-            "conversation_id": self.conversation_id,
-            "message_id": self.message_id,
-            "quote": self.quote,
-        }
+        return asdict(self)
 
     @classmethod
-    def from_json(cls, d: dict[str, Any] | None) -> Source:
-        d = d or {}
-        return cls(d.get("conversation_id", ""), d.get("message_id", ""), d.get("quote", ""))
+    def from_json(cls, data: dict[str, Any]) -> Source:
+        return cls(
+            data.get("conversation_id") or "",
+            data.get("message_id") or "",
+            data.get("quote") or "",
+            source_user_ids(data),
+            data.get("episode_id"),
+        )
 
 
 @dataclass
@@ -229,20 +198,19 @@ class Episode:
     # 等同一会话的下一段一起判 | discarded 清空或删除后丢弃
     state: str = "open"
     closed_reason: str = ""
-    topic_id: str = ""
+    topic_ids: list[str] = field(default_factory=list)  # 归属的 Topic，可多个
     prev_message_ids: list[str] = field(default_factory=list)  # 上一段最后一轮
     prev_space_id: str = ""  # 上一轮借自别的 Space 时（会话首次写入这个 Space）
     epoch: int = 0  # 受理时 Space 的 epoch
     retries: int = 0  # 整理失败的次数
     deferred: bool = False  # 已经因归属不清暂缓过一次
-    domains: list[str] = field(default_factory=list)
     task_ids: list[str] = field(default_factory=list)
     agent_id: Any = ""  # 字符串，或群聊多 Agent 时的数组（PRD：原样记录）
     create_time: str = field(default_factory=now_iso)
     # 运行时填充
     messages: list[Msg] = field(default_factory=list)
     prev: list[Msg] = field(default_factory=list)
-    skip_reason: str = ""  # 归主题跳过的原因：out_of_domain / unclear
+    skip_reason: str = ""  # 归主题跳过的原因，如 unclear
     fence: Any = None  # 写库前调用，返回 False 表示 Space 已删除或已清空、主题已删除
 
     @property
@@ -270,13 +238,12 @@ class Episode:
             "message_ids": list(self.message_ids),
             "episode_state": self.state,
             "closed_reason": self.closed_reason,
-            "topic_id": self.topic_id,
+            "topic_ids": list(self.topic_ids),
             "prev_message_ids": list(self.prev_message_ids),
             "prev_space_id": self.prev_space_id,
             "epoch": self.epoch,
             "retries": self.retries,
             "deferred": self.deferred,
-            "domains": list(self.domains),
             "task_ids": list(self.task_ids),
             "agent_id": self.agent_id,
             "create_time": self.create_time,
@@ -291,13 +258,12 @@ class Episode:
             message_ids=list(p.get("message_ids") or []),
             state=p.get("episode_state", "open"),
             closed_reason=p.get("closed_reason", ""),
-            topic_id=p.get("topic_id", ""),
+            topic_ids=list(p.get("topic_ids") or ([p["topic_id"]] if p.get("topic_id") else [])),
             prev_message_ids=list(p.get("prev_message_ids") or []),
             prev_space_id=p.get("prev_space_id") or "",
             epoch=int(p.get("epoch") or 0),
             retries=int(p.get("retries") or 0),
             deferred=bool(p.get("deferred")),
-            domains=list(p.get("domains") or []),
             task_ids=list(p.get("task_ids") or []),
             agent_id=p.get("agent_id") or "",
             create_time=p.get("create_time") or now_iso(),
@@ -311,7 +277,6 @@ class Episode:
 class Topic:
     id: str = field(default_factory=new_uuid)
     space_id: str = ""
-    domain: str = ""
     name: str = ""
     summary: str = ""
     description: str = ""
@@ -325,14 +290,7 @@ class Topic:
         return f"{self.name}\n{self.summary}\n{self.description}"
 
     def related_user_ids(self) -> set[str]:
-        out: set[str] = set()
-        for s in self.sources:
-            uid = s.get("user_id")
-            if isinstance(uid, list):
-                out.update(uid)
-            elif uid:
-                out.add(uid)
-        return out
+        return {user for source in self.sources for user in source_user_ids(source)}
 
     def related_agent_ids(self) -> set[str]:
         out: set[str] = set()
@@ -343,7 +301,6 @@ class Topic:
     def to_props(self) -> dict[str, Any]:
         return {
             "space_id": self.space_id,
-            "domain": self.domain,
             "topic_name": self.name,
             "topic_summary": self.summary,
             "topic_description": self.description,
@@ -358,7 +315,6 @@ class Topic:
         return cls(
             id=node_id,
             space_id=p.get("space_id", ""),
-            domain=p.get("domain", ""),
             name=p.get("topic_name", ""),
             summary=p.get("topic_summary", ""),
             description=p.get("topic_description", ""),
@@ -382,13 +338,14 @@ class DecisionDraft:
     category: str = ""
     change_reason: str | None = None
     sure: bool = True
-    final: bool = False
-    approved_by: list[str] = field(default_factory=list)
     listed: list[str] = field(default_factory=list)
     # 代码补
     user_id: str = ""
     name: str = ""
     time: str = ""
+    submitter_ids: list[str] = field(default_factory=list)
+    episode_id: str | None = None
+    message_text: str | None = None  # 引用所在消息的全文：判断是否明确要求修改时读它
 
 
 @dataclass
@@ -397,7 +354,7 @@ class ConflictItem:
     content: str
     time: str
     user_ids: list[str] = field(default_factory=list)
-    source: Source = field(default_factory=Source)
+    sources: list[Source] = field(default_factory=list)
     id: str | None = None  # stored child row; None until storage writes it
 
     def to_json(self) -> dict[str, Any]:
@@ -407,17 +364,20 @@ class ConflictItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
-            "source": self.source.to_json(),
+            # The child row carries one source; the list is kept for the in-memory snapshot.
+            "source": self.sources[0].to_json() if self.sources else None,
+            "sources": [s.to_json() for s in self.sources],
         }
 
     @classmethod
     def from_json(cls, d: dict[str, Any]) -> ConflictItem:
+        records = source_records(d, "sources") or source_records(d, "source")
         return cls(
             seq=int(d.get("seq", 0)),
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            source=Source.from_json(d.get("source")),
+            sources=[Source.from_json(s) for s in records],
             id=d.get("id"),
         )
 
@@ -428,9 +388,9 @@ class HistoryItem:
     content: str
     time: str
     user_ids: list[str] = field(default_factory=list)
-    source: Source = field(default_factory=Source)
+    sources: list[Source] = field(default_factory=list)
     reason: str = ""
-    change_source: Source = field(default_factory=Source)
+    change_sources: list[Source] = field(default_factory=list)
     id: str | None = None  # stored child row; None until storage writes it
 
     def to_json(self) -> dict[str, Any]:
@@ -440,21 +400,27 @@ class HistoryItem:
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
-            "source": self.source.to_json(),
+            # The child row carries one source and one change source; the lists stay in the
+            # in-memory snapshot.
+            "source": self.sources[0].to_json() if self.sources else None,
+            "sources": [s.to_json() for s in self.sources],
             "reason": self.reason,
-            "change_source": self.change_source.to_json(),
+            "change_source": self.change_sources[0].to_json() if self.change_sources else None,
+            "change_sources": [s.to_json() for s in self.change_sources],
         }
 
     @classmethod
     def from_json(cls, d: dict[str, Any]) -> HistoryItem:
+        sources = source_records(d, "sources") or source_records(d, "source")
+        changes = source_records(d, "change_sources") or source_records(d, "change_source")
         return cls(
             seq=int(d.get("seq", 0)),
             content=d.get("content", ""),
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            source=Source.from_json(d.get("source")),
+            sources=[Source.from_json(s) for s in sources],
             reason=d.get("reason", "") or "",
-            change_source=Source.from_json(d.get("change_source")),
+            change_sources=[Source.from_json(s) for s in changes],
             id=d.get("id"),
         )
 
@@ -469,11 +435,11 @@ class Decision:
 
     id: str = field(default_factory=new_uuid)
     space_id: str = ""
-    topic_id: str = ""
+    topic_ids: list[str] = field(default_factory=list)
     content: str = ""
     time: str = ""
     user_ids: list[str] = field(default_factory=list)
-    source: Source = field(default_factory=Source)
+    sources: list[Source] = field(default_factory=list)
     conflicts: list[ConflictItem] = field(default_factory=list)
     history: list[HistoryItem] = field(default_factory=list)
     version: int = 1
@@ -485,7 +451,7 @@ class Decision:
     def items(self) -> dict[str, ConflictItem]:
         """在用的各项 I(D)：current、c1、c2……（给第二次调用、也给代码护栏用）。"""
         out = {
-            "current": ConflictItem(0, self.content, self.time, list(self.user_ids), self.source)
+            "current": ConflictItem(0, self.content, self.time, list(self.user_ids), self.sources)
         }
         for c in self.conflicts:
             out[f"c{c.seq}"] = c
@@ -513,16 +479,17 @@ class Decision:
                     raise InvariantError(f"不变式 1：成员 {u} 同时属于两项结论")
                 seen.add(u)
         if not self.user_ids:
-            raise InvariantError("不变式 3：当前结论的负责人不能为空")
+            raise InvariantError("不变式 3：当前结论至少有一位支持者")
 
     def to_project(self) -> dict[str, Any]:
         return {
-            "topic_id": self.topic_id,
+            "topic_ids": list(self.topic_ids),
             "space_id": self.space_id,
             "content": self.content,
             "time": self.time,
             "user_ids": list(self.user_ids),
-            "source": self.source.to_json(),
+            "source": self.sources[0].to_json() if self.sources else None,
+            "sources": [s.to_json() for s in self.sources],
             "conflicts": [c.to_json() for c in self.conflicts],
             "history": [h.to_json() for h in self.history],
             "version": self.version,
@@ -534,14 +501,15 @@ class Decision:
     @classmethod
     def from_node(cls, node_id: str, memory: str, p: dict[str, Any]) -> Decision:
         d = p.get("project") or {}
+        records = source_records(d, "sources") or source_records(d, "source")
         return cls(
             id=node_id,
             space_id=d.get("space_id", ""),
-            topic_id=d.get("topic_id", "") or p.get("topic_id", ""),
+            topic_ids=list(d.get("topic_ids") or ([d["topic_id"]] if d.get("topic_id") else [])),
             content=d.get("content") or memory,
             time=d.get("time", ""),
             user_ids=list(d.get("user_ids") or []),
-            source=Source.from_json(d.get("source")),
+            sources=[Source.from_json(s) for s in records],
             conflicts=[ConflictItem.from_json(c) for c in d.get("conflicts") or []],
             history=[HistoryItem.from_json(h) for h in d.get("history") or []],
             version=int(d.get("version", 1)),
@@ -673,7 +641,7 @@ class ExperienceCard:
             last_supported_at=info.get("last_supported_at", ""),
             merged_into=info.get("merged_into", ""),
             node_status=p.get("status", "activated"),
-            sources=list(p.get("sources") or []),
+            sources=source_records(p),
             history=list(p.get("history") or []),
         )
 
@@ -691,18 +659,19 @@ class ProjectTaskView(BaseModel):
     """任务在这个项目里留下的记忆视图（memory_views.project）。"""
 
     memory_ids: list[str] = Field(default_factory=list)  # 提交回执里的主题
-    open_episode_messages: int = 0  # 仍在积累中的 Episode 里本任务的消息数（多 Space 去重）
-    error: dict[str, Any] | None = None  # failed 时的第一个错误
+    # Messages of this Task still waiting in an open Episode (0 once every Episode closed).
+    open_episode_messages: int = 0
+    metrics: dict[str, Any] | None = None  # timing and attributed model usage
+    error: dict[str, Any] | None = None  # the first failed Episode's error, when failed
 
 
 class ProjectMemoryViews(BaseModel):
-    added: int = 0
-    updated: int = 0
-    deleted: int = 0
+    # A mixed task also carries the personal scheduler's original views.
+    model_config = ConfigDict(extra="allow")
     project: ProjectTaskView
 
 
 class ProjectTaskStatus(BaseModel):
     task_id: str
-    status: Literal["in_progress", "completed", "failed"]
+    status: Literal["running", "completed", "failed"]
     memory_views: ProjectMemoryViews

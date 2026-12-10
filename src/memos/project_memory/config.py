@@ -1,7 +1,7 @@
 """项目记忆自己的配置：模型、向量模型、存储。全部走 MemOS 现成的工厂（LLMFactory / EmbedderFactory）。
 
-为什么单独配：核心的 `llm` 温度是 `MOS_CHAT_TEMPERATURE`（默认 0.8），项目记忆的提示词要求温度 0；
-判别题可以用更便宜的模型。没配的项一律退回核心的配置。
+为什么单独配：核心的 `llm` 温度是 `MOS_CHAT_TEMPERATURE`（默认 0.8），项目记忆的提示词要求温度 0。
+没配的项一律退回核心的配置。一个部署只有一个大模型和一个 Jev，不按调用点分模型。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -12,15 +12,18 @@
 | PROJECT_MEMORY_LLM_TEMPERATURE | 0 | |
 | PROJECT_MEMORY_LLM_MAX_TOKENS | 4096 | |
 | PROJECT_MEMORY_LLM_THINKING_MODE | 提供方默认 | OpenAI 兼容 Chat Completions 的 thinking.type，可设 enabled 或 disabled |
-| PROJECT_MEMORY_JUDGE_LLM_THINKING_MODE | 提供方默认 | 判别模型单独设置 thinking.type |
-| PROJECT_MEMORY_JUDGE_LLM_* | 同上一组 | 判别题（段关系）用的模型，可换小模型；同名后缀 |
-| PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION |
+| PROJECT_MEMORY_JEV_URL | 无 | Jev 判定服务的地址；不设则判定全部走大模型 |
+| PROJECT_MEMORY_JEV_API_KEY | 无 | Jev 的 Bearer token |
+| PROJECT_MEMORY_JEV_MODEL | 无 | Jev 侧要选的模型名 |
+| PROJECT_MEMORY_JEV_TIMEOUT | 30 | Jev 单次请求超时（秒） |
+| PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION / SEND_DIMENSIONS |
 | PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | 见 memos.api.config | 连接存储层 memos.project_dbs；Add 共用它的连接池 |
 | PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
 | PROJECT_MEMORY_LIMITS_FILE | 无 | 长度上限的 YAML/JSON 文件，只写要改的键；默认值见 memos/configs/project_memory_limits.yaml |
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
-| PROJECT_MEMORY_NAIVE_TZ | 见说明 | 没带时区的时间按这个时区理解：Add 受理的 chat_time 只认偏移写法（如 `+08:00`，默认 `+00:00`）；读取时的日期 filter 按时区名（默认 `Asia/Shanghai`） |
+| PROJECT_MEMORY_ENTRY_TYPES | decision,experience,timeline | 启用的条目类型（逗号分隔，至少一个）；关闭的类型不抽取、不合并、不提交，也不计入 Topic 新建条件和 summary 输入，用于消融实验 |
+| PROJECT_MEMORY_NAIVE_TZ | UTC | Add 的无时区 chat_time 和读取时的无时区日期筛选共用该配置，可用 `Asia/Shanghai` 等时区名或 `+08:00` 等 UTC 偏移 |
 """
 
 from __future__ import annotations
@@ -28,10 +31,17 @@ from __future__ import annotations
 import logging
 import os
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 logger = logging.getLogger(__name__)
+
+ENTRY_TYPE_NAMES = ("decision", "experience", "timeline")
+ENTRY_TYPES_ENV = "PROJECT_MEMORY_ENTRY_TYPES"
 
 
 def _env(name: str, *fallbacks: str, default: str | None = None) -> str | None:
@@ -42,32 +52,32 @@ def _env(name: str, *fallbacks: str, default: str | None = None) -> str | None:
     return default
 
 
-def llm_config(prefix: str = "PROJECT_MEMORY_LLM") -> dict[str, Any] | None:
-    """返回 LLMConfigFactory 的入参；没有任何可用的模型配置时返回 None。"""
-    base = "PROJECT_MEMORY_LLM"
-    model = _env(f"{prefix}_MODEL", f"{base}_MODEL", "MOS_CHAT_MODEL")
-    api_key = _env(f"{prefix}_API_KEY", f"{base}_API_KEY", "OPENAI_API_KEY")
+def llm_config() -> dict[str, Any] | None:
+    """返回 LLMConfigFactory 的入参；没有任何可用的模型配置时返回 None。
+
+    一个部署只有一个大模型：生成、以及 Jev 做不好的判定，都归它。
+    """
+    p = "PROJECT_MEMORY_LLM"
+    model = _env(f"{p}_MODEL", "MOS_CHAT_MODEL")
+    api_key = _env(f"{p}_API_KEY", "OPENAI_API_KEY")
     if not model or not api_key:
         return None
-    backend = _env(f"{prefix}_BACKEND", f"{base}_BACKEND", default="openai")
+    backend = _env(f"{p}_BACKEND", default="openai")
     options: dict[str, Any] = {
         "backend": backend,
         "config": {
             "model_name_or_path": model,
             "api_key": api_key,
             "api_base": _env(
-                f"{prefix}_API_BASE",
-                f"{base}_API_BASE",
-                "OPENAI_API_BASE",
-                default="https://api.openai.com/v1",
+                f"{p}_API_BASE", "OPENAI_API_BASE", default="https://api.openai.com/v1"
             ),
-            "temperature": float(_env(f"{prefix}_TEMPERATURE", f"{base}_TEMPERATURE", default="0")),
-            "max_tokens": int(_env(f"{prefix}_MAX_TOKENS", f"{base}_MAX_TOKENS", default="4096")),
+            "temperature": float(_env(f"{p}_TEMPERATURE", default="0")),
+            "max_tokens": int(_env(f"{p}_MAX_TOKENS", default="4096")),
             "top_p": 1.0,
             "remove_think_prefix": True,
         },
     }
-    mode_key = f"{prefix}_THINKING_MODE"
+    mode_key = f"{p}_THINKING_MODE"
     if mode := _env(mode_key):
         if mode not in {"enabled", "disabled"} or backend != "openai":
             raise ValueError(
@@ -77,8 +87,21 @@ def llm_config(prefix: str = "PROJECT_MEMORY_LLM") -> dict[str, Any] | None:
     return options
 
 
-def build_llm(prefix: str = "PROJECT_MEMORY_LLM") -> Any | None:
-    cfg = llm_config(prefix)
+def jev_config() -> dict[str, Any] | None:
+    """`JevBackend` 的入参；没配 `PROJECT_MEMORY_JEV_URL` 时返回 None（判定全部走大模型）。"""
+    url = _env("PROJECT_MEMORY_JEV_URL")
+    if not url:
+        return None
+    return {
+        "url": url,
+        "api_key": _env("PROJECT_MEMORY_JEV_API_KEY"),
+        "model": _env("PROJECT_MEMORY_JEV_MODEL"),
+        "timeout": float(_env("PROJECT_MEMORY_JEV_TIMEOUT", default="30")),
+    }
+
+
+def build_llm() -> Any | None:
+    cfg = llm_config()
     if cfg is None:
         return None
     from memos.configs.llm import LLMConfigFactory
@@ -86,7 +109,9 @@ def build_llm(prefix: str = "PROJECT_MEMORY_LLM") -> Any | None:
 
     llm = LLMFactory.from_config(LLMConfigFactory.model_validate(cfg))
     logger.info(
-        "[ProjectMemory] %s = %s/%s", prefix, cfg["backend"], cfg["config"]["model_name_or_path"]
+        "[ProjectMemory] PROJECT_MEMORY_LLM = %s/%s",
+        cfg["backend"],
+        cfg["config"]["model_name_or_path"],
     )
     return llm
 
@@ -99,13 +124,16 @@ def embedder_config() -> dict[str, Any] | None:
     key = _env(f"{p}_API_KEY", "MOS_EMBEDDER_API_KEY")
     if not key:
         return None
+    send_dimensions = _env(f"{p}_SEND_DIMENSIONS", default="true").lower() not in {"0", "false"}
     return {
         "backend": "universal_api",
         "config": {
             "provider": _env(f"{p}_PROVIDER", "MOS_EMBEDDER_PROVIDER", default="openai"),
             "api_key": key,
             "model_name_or_path": _env(f"{p}_MODEL", "MOS_EMBEDDER_MODEL", default="bge-m3"),
-            "embedding_dims": int(_env(f"{p}_DIMENSION", "EMBEDDING_DIMENSION", default="1024")),
+            "embedding_dims": int(_env(f"{p}_DIMENSION", "EMBEDDING_DIMENSION", default="1024"))
+            if send_dimensions
+            else None,
             "base_url": _env(f"{p}_API_BASE", "MOS_EMBEDDER_API_BASE"),
         },
     }
@@ -138,3 +166,33 @@ def postgres_config(embedding_dimension: int | None = None) -> dict[str, Any]:
         .strip()
         .lower(),
     }
+
+
+# ---------- entry types ----------
+def _checked_types(names: Iterable[str]) -> frozenset[str]:
+    selected = frozenset(names)
+    if unknown := sorted(selected - set(ENTRY_TYPE_NAMES)):
+        raise ValueError(
+            f"{ENTRY_TYPES_ENV} has unknown entry types {unknown}; "
+            f"choose from {', '.join(ENTRY_TYPE_NAMES)}"
+        )
+    if not selected:
+        raise ValueError(f"{ENTRY_TYPES_ENV} must enable at least one entry type")
+    return selected
+
+
+def parse_entry_types(raw: str | None) -> frozenset[str]:
+    """The entry types `PROJECT_MEMORY_ENTRY_TYPES` enables: a comma list of decision,
+    experience and timeline (case and spaces ignored); unset or blank enables all three."""
+    if raw is None or not raw.strip():
+        return frozenset(ENTRY_TYPE_NAMES)
+    return _checked_types(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+# Read once: a deployment switches types with a restart, never per request.
+ENTRY_TYPES = parse_entry_types(os.getenv(ENTRY_TYPES_ENV))
+
+
+def enabled_entry_types(selected: Iterable[str] | None = None) -> frozenset[str]:
+    """`selected` checked, or the configured types when None (Add's default everywhere)."""
+    return ENTRY_TYPES if selected is None else _checked_types(selected)

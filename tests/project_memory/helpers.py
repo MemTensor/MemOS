@@ -12,7 +12,7 @@ def reset_project_hooks() -> None:
         _hooks.pop(name, None)
 
 
-def project_db_on(dsn: str, schema: str):
+def project_db_on(dsn: str, schema: str, *, maxconn: int = 4):
     """连到 `dsn` 所指数据库里 Add 存储已装好的 `schema` 的 PostgresProjectDB，与生产同一套表
     （调用方负责 close）。"""
     from psycopg2.extensions import parse_dsn
@@ -32,7 +32,7 @@ def project_db_on(dsn: str, schema: str):
             password=params.get("password", ""),
             db_name=params.get("dbname", "postgres"),
             minconn=1,
-            maxconn=4,
+            maxconn=maxconn,
         )
     )
 
@@ -69,6 +69,45 @@ def add_store_on(config: dict):
     return PostgresAddStore(config, pool=pool)
 
 
+def model_hub():
+    """A ModelHub double: the test configures `write`, and `judge` answers no question (so no
+    draft is filtered as a preference unless the test asks for it)."""
+    from unittest.mock import Mock
+
+    hub = Mock()
+    hub.judge.return_value = {}
+    return hub
+
+
+def drain(db, steps, *, lease_seconds: int = 600, limit: int = 200) -> int:
+    """Run claimable Add jobs as the queue's Workers do, earliest stage first, until none is
+    left; returns how many stage runs happened (failed ones included)."""
+    from datetime import timedelta
+
+    from memos.project_memory.add_queue import Worker
+
+    lease = timedelta(seconds=lease_seconds)
+    workers = sorted((Worker(db, step, 1, lease) for step in steps), key=lambda w: w.step.stage)
+    runs = 0
+    while runs < limit:
+        # The helper plays the clock forward: a retry that waits for next_retry_time is due
+        # on the next loop, as it would be once the delay passed.
+        with db._tx() as cur:
+            cur.execute(
+                f"UPDATE {db.schema}.add_jobs SET next_retry_time = NULL "
+                "WHERE next_retry_time IS NOT NULL"
+            )
+        for worker in workers:
+            job = db.claim_job(worker.step.stage, lease)
+            if job is not None:
+                worker.run_job(job)
+                runs += 1
+                break
+        else:
+            return runs
+    raise AssertionError("Add jobs kept running")
+
+
 def task_status(add_store, project_db, task_id):
     """一个任务的状态，和服务的读法一样：按 task_id 读 project_dbs 里的 jobs。"""
     from memos.project_memory.add_view import RelationalProjectView
@@ -76,3 +115,68 @@ def task_status(add_store, project_db, task_id):
 
     service = ProjectMemoryService(RelationalProjectView(add_store), project_db)
     return service.task_status(task_id)
+
+
+def insert_message(
+    cursor,
+    project_id: str,
+    conversation_key: str,
+    message_id: str,
+    message_seq: int,
+    role: str,
+    content: str,
+    *,
+    turn_seq: int | None = None,
+    chat_time=None,
+    accept_time=None,
+    task_id: str = "task",
+    agent_id: str | None = None,
+    tool_calls: list | None = None,
+    tool_call_id: str | None = None,
+    attachments: list | None = None,
+    schema: str = "",
+) -> None:
+    """Store one message the way acceptance does: as the rows of its fields (Add 04).
+
+    Times default to the database clock; turn_seq defaults to message_seq.
+    """
+    from datetime import datetime, timezone
+
+    from memos.project_dbs.postgres import insert_message_rows
+    from memos.project_memory.add_rows import message_rows
+
+    if chat_time is None or accept_time is None:
+        cursor.execute("SELECT now() AS now")
+        row = cursor.fetchone()
+        now = row["now"] if isinstance(row, dict) else row[0]
+        chat_time = chat_time or now
+        accept_time = accept_time or now
+    message = {
+        "project_id": project_id,
+        "conversation_key": conversation_key,
+        "message_id": message_id,
+        "message_seq": message_seq,
+        "turn_seq": message_seq if turn_seq is None else turn_seq,
+        "role": role,
+        "agent_id": agent_id,
+        "content": content,
+        "tool_calls": tool_calls,
+        "tool_call_id": tool_call_id,
+        "attachments": attachments or [],
+        "chat_time": chat_time if chat_time.tzinfo else chat_time.replace(tzinfo=timezone.utc),
+        "accept_time": accept_time,
+        "task_id": task_id,
+    }
+    assert isinstance(message["chat_time"], datetime)
+    insert_message_rows(cursor, message_rows(message), schema)
+
+
+def extract_reply(scope, reply):
+    """Split one legacy `episode.extract` reply into the per-kind calls.
+
+    Extraction is one call per kind now (and the summary on its own); a hub written for the
+    single call answers `episode.summary` with the summary and each kind with its own drafts."""
+    if scope == "episode.summary":
+        return {"episode_summary": reply.get("episode_summary") or ""}
+    kind = scope.rsplit(".", 1)[-1]
+    return {"drafts": [d for d in reply.get("drafts") or [] if d.get("kind") == kind]}

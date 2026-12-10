@@ -286,8 +286,10 @@ class MemOSClient:
         space_id: str | None = None,
         topic_id: str | None = None,
         type: str | None = None,
+        *,
+        page_size: int | None = None,
     ) -> MemOSGetMemoryResponse | None:
-        """get memories"""
+        """Get a page of memories. page_size takes precedence over size."""
         # Validate required parameters
         if topic_id is not None or type is not None:
             if (
@@ -300,6 +302,8 @@ class MemOSClient:
             self._validate_profile_subject(user_id, agent_id)
         elif not space_id.strip() or user_id or agent_id:
             raise ValueError("Supply exactly one of space_id, user_id or agent_id")
+        if page_size is not None:
+            size = page_size
         if size > 50:
             raise ValueError("size must be less than or equal to 50")
 

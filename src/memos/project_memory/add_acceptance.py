@@ -1,69 +1,70 @@
-"""Receipt, Turn ownership, and closure for the project Add endpoint.
+"""Receipt, turn ownership and closure for the project Add endpoint.
 
-Acceptance is synchronous and model-free. Each message is stored once per conversation
-(`messages`, keyed by project, conversation key and message id) with a conversation-wide
-`msg_seq` assigned in arrival order; a replay with the same id and content keeps its seq and a
-different content is MESSAGE_ID_CONFLICT. A Turn is a user message plus the non-user messages
-after it. In each Space the Turns join the conversation's open Episode, a contiguous msg_seq
-range (`episodes`) with its `add_jobs` row; the Task that sent them is recorded in
-`add_jobs.task_ids` and its range in `organize_result.task_ranges`.
+Acceptance is synchronous and model-free. It writes the request's messages as `messages` rows:
+every message takes the conversation's next `message_seq` in chat_time order (an RFC 3339
+date-time stored in UTC; ties keep the input order), every row-producing message takes a
+`turn_seq` (a user message opens one, the first row-producing message of the request always
+does, assistant and tool messages continue it), and each field of a message is cut into rows by
+the rules of `add_rows`. A re-delivered message is stored again with new seqs: replay is the
+caller's concern, not ours.
 
-An Episode closes on budgets only: idle and maximum wait (close_due_time), Turn count, input
-volume, a change of the domain set, a Turn that does not continue its range (another Space's
-messages in between, or an older message), the end of a request without a conversation id, and
-flush. Whether the member switched tasks is judged by the model before extraction
-(add_boundary).
+In each Space the request's turns join the conversation's open Episode, a contiguous
+message_seq range (`episodes`) with its `add_jobs` row at stage 0 (EPISODE_OPEN); the Task that
+sent them is recorded in `add_jobs.task_ids` and its range in `organize_result.task_ranges`.
+
+Whether an Episode closes is decided by M02 (add_boundary.CloseRules): its turn count (distinct
+`turn_seq`), the raw-text volume, a batch that does not continue its range and the end of a
+request without a conversation id close it here (stage 1, SEGMENT); idle and maximum wait
+(close_due_time) and flush close it through the storage (`close_due_episodes`,
+`close_open_episodes`). Whether the member switched work is judged by S1 after the Episode
+closed, so acceptance calls no model. Domains play no part in Add.
 """
 
 from __future__ import annotations
 
 import json
-import os
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
+from memos.project_dbs.item import AddStage, Message, add_status
+from memos.project_dbs.postgres import insert_message_rows
 
+from .add_boundary import CloseRules
+from .add_chunks import ChunkSettings
 from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
-from .add_store import json_value, record_event
+from .add_metrics import task_metrics
+from .add_rows import message_rows, produces_rows
+from .add_store import json_value, record_event, stage_name
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import datetime
+
+    from memos.project_dbs.base import BaseProjectDB
+    from memos.project_dbs.item import AddJob
 
     from .add_store import PostgresAddStore
 
-
-@dataclass(frozen=True)
-class AcceptanceSettings:
-    idle_seconds: int = 15 * 60
-    wait_seconds: int = 30 * 60
-    max_turns: int = 8
-    max_characters: int = 12_000 * 2
-
-    def __post_init__(self) -> None:
-        if min(self.idle_seconds, self.wait_seconds, self.max_turns, self.max_characters) <= 0:
-            raise ValueError("Project memory Episode thresholds must be positive")
-
-    @classmethod
-    def from_env(cls) -> AcceptanceSettings:
-        return cls(
-            idle_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_IDLE_SECONDS", str(15 * 60))),
-            wait_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_WAIT_SECONDS", str(30 * 60))),
-            max_turns=int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", "8")),
-            max_characters=2 * int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TOKENS", "12000")),
-        )
+OPEN = int(AddStage.EPISODE_OPEN)
+SEGMENT = int(AddStage.SEGMENT)
+# 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
+_STATUS_PRIORITY = ("running", "failed", "completed")
 
 
 @dataclass(frozen=True)
 class AcceptedAdd:
     task_id: str
     closed_episode_ids: list[str]
-    duplicate: bool = False
+    project_id: str = ""
+    conversation_key: str = ""
+    # Every row this request wrote, in write order: the fast path after the commit embeds them
+    # and the turns they closed, then their pending attachments go to the background parser.
+    rows: tuple[Message, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class _Request:
 
 @dataclass
 class _Turn:
+    turn_seq: int
     messages: list[dict[str, Any]]
 
     @property
@@ -87,41 +89,75 @@ class _Turn:
 
     @property
     def start(self) -> int:
-        return self.messages[0]["msg_seq"]
+        return min(message["message_seq"] for message in self.messages)
 
     @property
     def end(self) -> int:
-        return self.messages[-1]["msg_seq"]
+        return max(message["message_seq"] for message in self.messages)
 
     @property
     def chars(self) -> int:
-        return sum(_chars(message) for message in self.messages if message["role"] != "system")
+        """Raw text of the turn: the length of every field of every message, in code points."""
+        return field_lengths(self.messages)
 
 
-def _chars(message: dict[str, Any]) -> int:
-    calls = message.get("tool_calls")
-    return len(message.get("content") or "") + (
-        len(json.dumps(calls, ensure_ascii=False)) if calls else 0
-    )
+def field_lengths(messages: list[dict[str, Any]]) -> int:
+    """Raw text of these messages: content, each call's arguments and each attachment's text,
+    counted once (the rows of a field overlap, so the longest row gives its length)."""
+    lengths: dict[tuple[str, str], int] = {}
+    for message in messages:
+        for path, text in _fields(message):
+            lengths[(message["message_id"], path)] = len(text)
+    return sum(lengths.values())
 
 
-def _first_agent(agent_id: Any) -> str | None:
-    """messages.agent_id is text: the first of a list."""
-    if isinstance(agent_id, list):
-        agent_id = next((agent for agent in agent_id if isinstance(agent, str) and agent), None)
-    return agent_id if isinstance(agent_id, str) and agent_id else None
+def _fields(message: dict[str, Any]) -> list[tuple[str, str]]:
+    out = [("/content", message.get("content") or "")]
+    out += [
+        (f"/tool_calls/{index}/function/arguments", (call.get("function") or {}).get("arguments") or "")
+        for index, call in enumerate(message.get("tool_calls") or [])
+    ]  # fmt: skip
+    out += [
+        (f"/attachments/{index}/text", item.get("text") or "")
+        for index, item in enumerate(message.get("attachments") or [])
+    ]  # fmt: skip
+    return out
+
+
+def request_agent(request: Any) -> str | None:
+    """The Agent of the request: `info.related_id`, which the gateway sets to the Agent's
+    internal id; messages.agent_id is NULL without one."""
+    info = getattr(request, "info", None)
+    agent = info.get("related_id") if isinstance(info, dict) else None
+    return agent.strip() if isinstance(agent, str) and agent.strip() else None
+
+
+def request_conversation(request: Any) -> str | None:
+    """The conversation is the request's session_id; empty or the core's `default_session`
+    means none. The `task:` prefix is reserved for requests without one."""
+    conversation_id = getattr(request, "session_id", None)
+    if conversation_id is not None and not isinstance(conversation_id, str):
+        raise AddRequestError("INVALID_PARAM", "session_id must be a string")
+    if conversation_id in (None, "", "default_session"):
+        return None
+    if conversation_id.startswith("task:"):
+        raise AddRequestError("INVALID_PARAM", "session_id uses a reserved prefix")
+    return conversation_id
 
 
 class AddAcceptance:
     def __init__(
         self,
         store: PostgresAddStore,
-        settings: AcceptanceSettings | None = None,
+        settings: CloseRules | None = None,
         clock: Callable[[], datetime] | None = None,
+        db: BaseProjectDB | None = None,
     ) -> None:
         self.store = store
-        self.settings = settings or AcceptanceSettings.from_env()
+        self.settings = settings or CloseRules.from_env()
         self.clock = clock
+        # Storage of the shared add_jobs: closing due or flushed Episodes and task status.
+        self.db = db
 
     def accept(self, request: Any) -> AcceptedAdd:
         """Commit messages and ownership before handing any closed Episode to the scheduler."""
@@ -136,60 +172,37 @@ class AddAcceptance:
         task_id = getattr(request, "task_id", None) or str(uuid4())
         try:
             spaces = normalize_str_list(getattr(request, "space_ids", None), "space_ids")
-            domains = normalize_str_list(getattr(request, "domains", None), "domains")
         except (TypeError, ValueError) as exc:
-            raise AddRequestError("INVALID_PARAMS", str(exc)) from exc
+            raise AddRequestError("INVALID_PARAM", str(exc)) from exc
         if not isinstance(user_id, str) or not user_id.strip() or not spaces:
             raise AddRequestError("SCOPE_REQUIRED", "user_id and space_ids are required")
         if len(spaces) > PROJECT_MAX_SPACES:
             raise AddRequestError(
-                "INVALID_PARAMS", f"space_ids accepts at most {PROJECT_MAX_SPACES} IDs"
+                "INVALID_PARAM", f"space_ids accepts at most {PROJECT_MAX_SPACES} IDs"
             )
-        conversation_id = getattr(request, "conversation_id", None) or getattr(
-            request, "session_id", None
-        )
-        if conversation_id in ("", "default_session"):
-            conversation_id = None
-        if conversation_id and conversation_id.startswith("task:"):
-            raise AddRequestError("INVALID_PARAMS", "conversation_id uses a reserved prefix")
-
-        member_map = getattr(request, "project_member_map", None) or {}
-        agent_id = getattr(request, "agent_id", None)
-        if isinstance(agent_id, list):
-            agent_id = [member_map.get(agent, agent) for agent in agent_id]
-        elif isinstance(agent_id, str):
-            agent_id = member_map.get(agent_id, agent_id)
+        conversation_id = request_conversation(request)
         conversation_key = conversation_id or f"task:{task_id}"
         with self.store.transaction() as cursor:
             self._lock(cursor, "task", task_id)
             self._lock(cursor, "conversation", conversation_key)
-            scopes = self._scopes(cursor, spaces, domains)
+            scopes = self._scopes(cursor, spaces)
             project_id = self._project(scopes, requested_project)
             now = self._now(cursor)
             ctx = _Request(
                 project_id,
                 task_id,
                 user_id,
-                _first_agent(agent_id),
+                request_agent(request),
                 conversation_id,
                 conversation_key,
                 now,
             )
-            raw_turns = normalize_turns(request.messages, task_id, user_id, member_map, now)
-            stored = self._stored(cursor, ctx, raw_turns)
-            owners = self._owners(cursor, ctx, spaces, raw_turns, stored)
-            exact_replay = self._replayed_task(
-                cursor, ctx, len(scopes), raw_turns, stored, owners, set(domains)
-            )
-            turns = self._store_messages(cursor, ctx, raw_turns, stored)
-            if exact_replay:
-                return AcceptedAdd(exact_replay, [], duplicate=True)
+            messages = normalize_turns(request.messages, task_id, now)[0]
+            turns, rows, batch_start = self._store_messages(cursor, ctx, messages)
             closed = []
             for space in scopes:
-                new_turns = [turn for turn in turns if (space["id"], turn.start) not in owners]
-                if new_turns:
-                    closed.extend(self._append_space(cursor, ctx, space, new_turns))
-            return AcceptedAdd(task_id, closed)
+                closed.extend(self._append_space(cursor, ctx, space, turns, batch_start))
+            return AcceptedAdd(task_id, closed, project_id, conversation_key, tuple(rows))
 
     def _lock(self, cursor: Any, key_type: str, key: str) -> None:
         lock_id = json.dumps([self.store.schema_name, key_type, key])
@@ -201,11 +214,9 @@ class AddAcceptance:
         cursor.execute("SELECT clock_timestamp() AS current_time")
         return cursor.fetchone()["current_time"]
 
-    def _scopes(self, cursor: Any, spaces: list[str], domains: list[str]) -> list[dict[str, Any]]:
+    def _scopes(self, cursor: Any, spaces: list[str]) -> list[dict[str, Any]]:
         cursor.execute(
-            """SELECT s.id, s.project_id, s.resource_bindings,
-                      ARRAY(SELECT domain FROM domains d WHERE d.space_id = s.id ORDER BY domain)
-                      AS domains
+            """SELECT s.id, s.project_id, s.resource_bindings
                FROM spaces s WHERE s.id = ANY(%s::text[])
                ORDER BY s.id FOR SHARE OF s""",
             (spaces,),
@@ -213,225 +224,93 @@ class AddAcceptance:
         scopes = cursor.fetchall()
         if len(scopes) != len(spaces):
             raise AddRequestError("SPACE_NOT_FOUND", "Project memory Space was not found", 404)
-        for scope in scopes:
-            if not scope["domains"]:
-                raise AddRequestError(
-                    "SPACE_DOMAIN_NOT_CONFIGURED", "Space has no configured domains", 400
-                )
-            if set(domains) - set(scope["domains"]):
-                raise AddRequestError(
-                    "DOMAIN_NOT_REGISTERED", "Space does not contain every requested domain", 400
-                )
-            scope["domains"] = sorted(domains) if domains else scope["domains"]
         return scopes
 
     @staticmethod
     def _project(scopes: list[dict[str, Any]], requested: str | None) -> str:
         """The project the Spaces belong to; a request naming another project sees no Space."""
         projects = {scope["project_id"] for scope in scopes}
+        if len(projects) != 1:
+            raise AddRequestError("INVALID_PARAM", "space_ids must belong to one project")
         if requested is not None and projects != {requested}:
             raise AddRequestError("SPACE_NOT_FOUND", "Project memory Space was not found", 404)
-        if len(projects) != 1:
-            raise AddRequestError("INVALID_PARAMS", "space_ids must belong to one project")
         return projects.pop()
 
-    @staticmethod
-    def _stored(
-        cursor: Any, ctx: _Request, turns: list[list[dict[str, Any]]]
-    ) -> dict[str, dict[str, Any]]:
-        """Messages of this request already stored, checked against their content: a Turn is
-        stored whole, with its messages in consecutive seqs, or not at all."""
-        cursor.execute(
-            """SELECT message_id, msg_seq, content_sha256 FROM messages
-               WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s::text[])""",
-            (
-                ctx.project_id,
-                ctx.conversation_key,
-                [message["message_id"] for turn in turns for message in turn],
-            ),
-        )
-        stored = {row["message_id"]: row for row in cursor.fetchall()}
-        for turn in turns:
-            found = [message for message in turn if message["message_id"] in stored]
-            for message in found:
-                if stored[message["message_id"]]["content_sha256"] != message["content_sha256"]:
-                    raise AddRequestError(
-                        "MESSAGE_ID_CONFLICT",
-                        f"message {message['message_id']} conflicts with stored source",
-                        409,
-                    )
-            if not found:
-                continue
-            seqs = [stored.get(message["message_id"], {}).get("msg_seq") for message in turn]
-            first = seqs[0]
-            if first is None or seqs != list(range(first, first + len(turn))):
-                raise AddRequestError(
-                    "MESSAGE_ID_CONFLICT",
-                    f"Turn {turn_source(turn)['message_id']} conflicts with stored source",
-                    409,
-                )
-        return stored
-
-    @staticmethod
-    def _owners(
-        cursor: Any,
-        ctx: _Request,
-        spaces: list[str],
-        turns: list[list[dict[str, Any]]],
-        stored: dict[str, dict[str, Any]],
-    ) -> dict[tuple[str, int], dict[str, Any]]:
-        """(space, first seq of a stored Turn) -> the Task that put it in that Space's Episode."""
-        starts = [
-            stored[turn[0]["message_id"]]["msg_seq"]
-            for turn in turns
-            if turn[0]["message_id"] in stored
-        ]
-        if not starts:
-            return {}
-        cursor.execute(
-            """SELECT e.space_id, e.message_seq_start, e.message_seq_end, j.domains, j.task_ids,
-                      j.organize_result->'task_ranges' AS task_ranges,
-                      j.organize_result->'task_owners' AS task_owners
-               FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
-               WHERE j.project_id = %s AND e.conversation_key = %s
-                 AND e.space_id = ANY(%s::text[])
-                 AND int8range(e.message_seq_start, e.message_seq_end, '[]')
-                     && int8range(%s, %s, '[]')""",
-            (ctx.project_id, ctx.conversation_key, spaces, min(starts), max(starts)),
-        )
-        owners = {}
-        for row in cursor.fetchall():
-            ranges = row["task_ranges"] or {}
-            for seq in starts:
-                if not row["message_seq_start"] <= seq <= row["message_seq_end"]:
-                    continue
-                task = next(
-                    (t for t, (lo, hi) in ranges.items() if lo <= seq <= hi), row["task_ids"][0]
-                )
-                owners[(row["space_id"], seq)] = {
-                    "task_id": task,
-                    "user_id": ((row["task_owners"] or {}).get(task) or {}).get("user_id"),
-                    "domains": row["domains"],
-                }
-        return owners
-
-    @staticmethod
-    def _replayed_task(
-        cursor: Any,
-        ctx: _Request,
-        space_count: int,
-        turns: list[list[dict[str, Any]]],
-        stored: dict[str, dict[str, Any]],
-        owners: dict[tuple[str, int], dict[str, Any]],
-        explicit_domains: set[str],
-    ) -> str | None:
-        """The original Task when this request replays one exactly; a Task id already used
-        for other messages is a conflict."""
-        cursor.execute(
-            """SELECT space_id, conversation_key,
-                      organize_result->'task_ranges'->%s AS task_range,
-                      organize_result->'task_owners'->%s->>'user_id' AS user_id
-               FROM add_jobs WHERE project_id = %s AND task_ids @> ARRAY[%s]::text[]""",
-            (ctx.task_id, ctx.task_id, ctx.project_id, ctx.task_id),
-        )
-        previous = cursor.fetchall()
-        complete = len(owners) == space_count * len(turns)
-        matched_tasks = {row["task_id"] for row in owners.values()}
-        if previous:
-            # A caller-supplied Task ID cannot authorize writes to a second request.
-            request_seqs = {row["msg_seq"] for row in stored.values()}
-            own_spaces = {
-                space for (space, _), row in owners.items() if row["task_id"] == ctx.task_id
-            }
-            if not complete or any(
-                row["conversation_key"] != ctx.conversation_key
-                or row["user_id"] != ctx.user_id
-                or row["space_id"] not in own_spaces
-                or not row["task_range"]
-                or not set(range(row["task_range"][0], row["task_range"][1] + 1)) <= request_seqs
-                for row in previous
-            ):
-                raise AddRequestError(
-                    "TASK_ID_CONFLICT", "task_id is already used by another request", 409
-                )
-        if not complete:
-            return None
-        if len(matched_tasks) != 1 or any(row["user_id"] != ctx.user_id for row in owners.values()):
-            raise AddRequestError(
-                "TASK_REPLAY_CONFLICT", "replay does not identify a single owned Task", 409
-            )
-        if explicit_domains and any(
-            set(row["domains"]) != explicit_domains for row in owners.values()
-        ):
-            raise AddRequestError(
-                "TASK_REPLAY_CONFLICT", "replay does not match the original domains", 409
-            )
-        return next(iter(matched_tasks))
-
-    @staticmethod
     def _store_messages(
+        self,
         cursor: Any,
         ctx: _Request,
-        turns: list[list[dict[str, Any]]],
-        stored: dict[str, dict[str, Any]],
-    ) -> list[_Turn]:
-        """Insert the new messages with the next seqs of the conversation, in arrival order;
-        stored ones keep theirs. Returns the request's Turns with seqs."""
+        messages: list[dict[str, Any]],
+    ) -> tuple[list[_Turn], list[Message], int | None]:
+        """Number the batch, group it into turns and insert the rows of every message.
+
+        A message takes the conversation's next message_seq even when it produces no row (a
+        system message, or nothing left once injected blocks were removed), so seqs can have
+        holes. The turn of a row-producing message is a new one when it is a user message or
+        the request's first row-producing message; assistant and tool messages continue it.
+        Returns the batch's first message_seq as well: it, not the first row, is what tells
+        whether the batch continues the open Episode.
+        """
         cursor.execute(
-            """SELECT COALESCE(MAX(msg_seq), 0) AS last_seq FROM messages
-               WHERE project_id = %s AND conversation_key = %s""",
+            """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
+                      COALESCE(MAX(turn_seq), 0) AS last_turn
+               FROM messages WHERE project_id = %s AND conversation_key = %s""",
             (ctx.project_id, ctx.conversation_key),
         )
-        seq = cursor.fetchone()["last_seq"]
-        out = []
-        for turn in turns:
-            rows = []
-            for message in turn:
-                row = dict(message)
-                rows.append(row)
-                if message["message_id"] in stored:
-                    row["msg_seq"] = stored[message["message_id"]]["msg_seq"]
-                    continue
-                seq += 1
-                row["msg_seq"] = seq
-                cursor.execute(
-                    """INSERT INTO messages (
-                        project_id, conversation_key, message_id, msg_seq, role, role_id,
-                        role_name, agent_id, content, tool_calls, tool_call_id, chat_time,
-                        accept_time, task_id, experience_notes, content_sha256
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (
-                        ctx.project_id,
-                        ctx.conversation_key,
-                        message["message_id"],
-                        seq,
-                        message["role"],
-                        message["role_id"],
-                        message["role_name"],
-                        ctx.agent_id,
-                        message["content"],
-                        json_value(message["tool_calls"]),
-                        message["tool_call_id"],
-                        message["chat_time"],
-                        ctx.now,
-                        ctx.task_id,
-                        json_value(message["experience_notes"]),
-                        message["content_sha256"],
-                    ),
-                )
-            out.append(_Turn(rows))
-        return out
+        found = cursor.fetchone()
+        seq, turn_seq = found["last_seq"], found["last_turn"]
+        settings = ChunkSettings.from_limits()
+        calls: dict[str, Any] = {}
+        turns: list[_Turn] = []
+        rows: list[Message] = []
+        current: _Turn | None = None
+        first = True
+        batch_start: int | None = None
+        for message in messages:
+            seq += 1
+            if batch_start is None:
+                batch_start = seq
+            message["project_id"] = ctx.project_id
+            message["conversation_key"] = ctx.conversation_key
+            message["message_seq"] = seq
+            message["agent_id"] = ctx.agent_id
+            message["accept_time"] = ctx.now
+            message["task_id"] = ctx.task_id
+            if not produces_rows(message):
+                continue
+            if message["role"] == "user" or first:
+                turn_seq += 1
+                current = _Turn(turn_seq, [])
+                turns.append(current)
+            first = False
+            message["turn_seq"] = turn_seq
+            current.messages.append(message)  # type: ignore[union-attr]
+            written = message_rows(message, calls=calls, settings=settings)
+            rows.extend(written)
+            calls.update(
+                {call["id"]: call for call in message.get("tool_calls") or [] if call.get("id")}
+            )
+        insert_message_rows(cursor, rows)
+        return turns, rows, batch_start
 
     def _append_space(
-        self, cursor: Any, ctx: _Request, space: dict[str, Any], turns: list[_Turn]
+        self,
+        cursor: Any,
+        ctx: _Request,
+        space: dict[str, Any],
+        turns: list[_Turn],
+        batch_start: int | None,
     ) -> list[str]:
+        """Append this request's turns to the Space's open Episode, closing it at every reason
+        M02 gives here (`CloseRules`): idle, a batch that does not continue the range, turn
+        count and volume. A request without a conversation id closes after its last Turn."""
         cursor.execute(
-            """SELECT j.episode_id AS id, j.domains, j.accept_time, j.close_due_time,
-                      e.message_seq_start, e.message_seq_end
-               FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-               WHERE j.project_id = %s AND j.space_id = %s AND j.conversation_key = %s
-                 AND j.stage = 'episode_open' FOR UPDATE OF j""",
-            (ctx.project_id, space["id"], ctx.conversation_key),
+            f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
+                       e.message_seq_start, e.message_seq_end
+                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+                WHERE j.space_id = %s AND j.conversation_key = %s
+                  AND j.stage = {OPEN} FOR UPDATE OF j""",
+            (space["id"], ctx.conversation_key),
         )
         episode = cursor.fetchone()
         closed = []
@@ -440,17 +319,18 @@ class AddAcceptance:
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
+        if episode and turns:
+            # The batch must continue the open Episode: no other Space's messages in between.
+            # The batch's first message counts even when it stores no row (a system message),
+            # so a rowless head does not look like another Space's interleaving.
+            reason = self.settings.before_turn(
+                contiguous=batch_start is not None and batch_start == episode["message_seq_end"] + 1
+            )
+            if reason:
+                closed.append(self._close(cursor, episode["id"], reason, ctx.now))
+                episode = None
         count, size = self._current_volume(cursor, ctx, episode) if episode else (0, 0)
         for turn in turns:
-            if episode:
-                reason = None
-                if episode["domains"] != space["domains"]:
-                    reason = "domain_change"
-                elif turn.start != episode["message_seq_end"] + 1:
-                    reason = "interleaved"
-                if reason:
-                    closed.append(self._close(cursor, episode["id"], reason, ctx.now))
-                    episode = None
             if episode is None:
                 episode = self._open(cursor, ctx, space, turn)
                 count, size = 0, 0
@@ -459,29 +339,28 @@ class AddAcceptance:
             count += 1
             size += turn.chars
             self._turn_event(cursor, ctx, episode["id"], turn)
-            reason = None
-            if ctx.conversation_id:
-                if count >= self.settings.max_turns:
-                    reason = "turn_count"
-                elif size >= self.settings.max_characters:
-                    reason = "volume"
+            reason = self.settings.after_turn(turns=count, characters=size)
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
-        if episode and not ctx.conversation_id:
+        if episode is not None and turns and not ctx.conversation_id:
+            # A request without a conversation id is one independent conversation: it closes
+            # after the request's last message, not after every Turn.
             closed.append(self._close(cursor, episode["id"], "no_conversation", ctx.now))
         return closed
 
     @staticmethod
     def _current_volume(cursor: Any, ctx: _Request, episode: dict[str, Any]) -> tuple[int, int]:
-        """Turns (user messages) and input size of the open Episode's range."""
+        """Turns (distinct turn_seq) and raw text of the open Episode's range."""
         cursor.execute(
-            """SELECT COUNT(*) FILTER (WHERE role = 'user') AS turns,
-                      COALESCE(SUM(char_length(content)
-                                   + COALESCE(char_length(tool_calls::text), 0)), 0) AS size
-               FROM messages
-               WHERE project_id = %s AND conversation_key = %s AND role <> 'system'
-                 AND msg_seq BETWEEN %s AND %s""",
+            """SELECT COUNT(DISTINCT field.turn_seq) AS turns,
+                      COALESCE(SUM(field.length), 0) AS size
+               FROM (SELECT m.turn_seq, m.message_seq, m.source_path,
+                            MAX(m.source_end) AS length
+                     FROM messages m
+                     WHERE m.project_id = %s AND m.conversation_key = %s
+                       AND m.message_seq BETWEEN %s AND %s
+                     GROUP BY m.turn_seq, m.message_seq, m.source_path) field""",
             (
                 ctx.project_id,
                 ctx.conversation_key,
@@ -490,13 +369,11 @@ class AddAcceptance:
             ),
         )
         row = cursor.fetchone()
-        return max(1, row["turns"]), row["size"]
+        return max(1, row["turns"]), int(row["size"])
 
     def _close_due(self, ctx: _Request, accept_time: datetime) -> datetime:
-        return min(
-            ctx.now + timedelta(seconds=self.settings.idle_seconds),
-            accept_time + timedelta(seconds=self.settings.wait_seconds),
-        )
+        """M02 owns the idle and maximum-wait windows."""
+        return self.settings.close_due(accept_time, ctx.now)
 
     def _open(
         self, cursor: Any, ctx: _Request, space: dict[str, Any], turn: _Turn
@@ -504,19 +381,19 @@ class AddAcceptance:
         episode_id = str(uuid4())
         times = [message["chat_time"] for message in turn.messages]
         # reopen: the latest closed Episode of this Space and conversation (a clear deletes the
-        # Episodes from before it).
+        # Episodes from before it); the S1 / S3 / S4 claim gates of the job follow it.
         cursor.execute(
-            """INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
-                                     message_seq_end, previous_episode_id, first_chat_time,
-                                     last_chat_time, create_time)
-               VALUES (%s, %s, %s, %s, %s, (
-                    SELECT e.id FROM episodes e
-                      JOIN add_jobs j ON j.episode_id = e.id
-                    WHERE e.space_id = %s AND e.conversation_key = %s
-                      AND j.stage <> 'episode_open'
-                      AND e.message_seq_end < %s AND %s
-                    ORDER BY e.message_seq_end DESC LIMIT 1
-               ), %s, %s, %s)""",
+            f"""INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
+                                      message_seq_end, previous_episode_id, first_chat_time,
+                                      last_chat_time, create_time)
+                VALUES (%s, %s, %s, %s, %s, (
+                     SELECT e.id FROM episodes e
+                       JOIN add_jobs j ON j.episode_id = e.id
+                     WHERE e.space_id = %s AND e.conversation_key = %s
+                       AND j.stage <> {OPEN}
+                       AND e.message_seq_end < %s AND %s
+                     ORDER BY e.message_seq_end DESC LIMIT 1
+                ), %s, %s, %s)""",
             (
                 episode_id,
                 space["id"],
@@ -540,28 +417,25 @@ class AddAcceptance:
         }
         close_due = self._close_due(ctx, ctx.now)
         cursor.execute(
-            """INSERT INTO add_jobs (episode_id, project_id, space_id, conversation_key, user_id,
-                                     task_ids, domains, stage, accept_time, close_due_time,
-                                     organize_result, update_time)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'episode_open', %s, %s, %s, %s)""",
+            f"""INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+                                      stage, accept_time, close_due_time, organize_result,
+                                      update_time)
+                VALUES (%s, %s, %s, %s, %s, {OPEN}, %s, %s, %s, %s)""",
             (
                 episode_id,
-                ctx.project_id,
                 space["id"],
                 ctx.conversation_key,
                 ctx.user_id,
                 [ctx.task_id],
-                space["domains"],
                 ctx.now,
                 close_due,
                 json_value(organize),
                 ctx.now,
             ),
         )
-        record_event(cursor, ctx.project_id, episode_id, "opened", ctx.now, stage="episode_open")
+        record_event(cursor, ctx.project_id, episode_id, "opened", ctx.now, stage=stage_name(OPEN))
         return {
             "id": episode_id,
-            "domains": space["domains"],
             "accept_time": ctx.now,
             "close_due_time": close_due,
             "message_seq_start": turn.start,
@@ -613,7 +487,7 @@ class AddAcceptance:
             episode_id,
             "turn",
             ctx.now,
-            stage="episode_open",
+            stage=stage_name(OPEN),
             detail={
                 "task_id": ctx.task_id,
                 "turn_id": turn.source["message_id"],
@@ -622,61 +496,128 @@ class AddAcceptance:
         )
 
     def _due_reason(self, episode: dict[str, Any], now: datetime) -> str | None:
-        if episode["close_due_time"] is None or episode["close_due_time"] > now:
-            return None
-        waited = episode["accept_time"] + timedelta(seconds=self.settings.wait_seconds)
-        return "max_wait" if waited <= now else "idle"
+        """M02 owns the idle and maximum-wait windows."""
+        return self.settings.due_reason(episode["accept_time"], episode["close_due_time"], now)
 
     @staticmethod
     def _close(cursor: Any, episode_id: str, reason: str, now: datetime) -> str:
         cursor.execute(
-            """UPDATE add_jobs SET stage = 'extracting', close_due_time = NULL,
-                      organize_result = COALESCE(organize_result, '{}'::jsonb)
-                          || jsonb_build_object('close',
-                                 jsonb_build_object('reason', %s::text, 'at', %s::text)),
-                      update_time = %s
-               WHERE episode_id = %s AND stage = 'episode_open'""",
+            f"""UPDATE add_jobs SET stage = {SEGMENT}, close_due_time = NULL,
+                       organize_result = COALESCE(organize_result, '{{}}'::jsonb)
+                           || jsonb_build_object('close',
+                                  jsonb_build_object('reason', %s::text, 'at', %s::text)),
+                       update_time = %s
+                WHERE episode_id = %s AND stage = {OPEN}""",
             (reason, now.isoformat(), now, episode_id),
         )
         if cursor.rowcount == 1:
-            record_event(
-                cursor,
-                None,
-                episode_id,
-                "closed",
-                now,
-                stage="extracting",
-                detail={"reason": reason},
-            )
+            _closed_event(cursor, episode_id, reason, now)
         return episode_id
 
+    def _require_db(self) -> BaseProjectDB:
+        if self.db is None:
+            raise RuntimeError("Closing Episodes and task status need the project_db storage")
+        return self.db
+
     def close_due(self, limit: int = 100) -> list[str]:
+        """Close the open Episodes whose idle or maximum wait has passed (database clock)."""
         with self.store.transaction() as cursor:
-            now = self._now(cursor)
-            cursor.execute(
-                """SELECT episode_id AS id, accept_time, close_due_time FROM add_jobs
-                   WHERE stage = 'episode_open' AND close_due_time <= %s
-                   ORDER BY close_due_time, episode_id LIMIT %s FOR UPDATE SKIP LOCKED""",
-                (now, limit),
-            )
-            closed = []
-            for episode in cursor.fetchall():
-                reason = self._due_reason(episode, now)
-                if reason:
-                    closed.append(self._close(cursor, episode["id"], reason, now))
+            closed = self._require_db().close_due_episodes(limit, cur=cursor)
+            self._record_closures(cursor, closed)
             return closed
 
     def close_open(self, space_id: str, conversation_id: str | None = None) -> list[str]:
         """Close a Space's open Episodes now, as if they had gone idle (flush)."""
         with self.store.transaction() as cursor:
-            now = self._now(cursor)
-            cursor.execute(
-                """SELECT episode_id FROM add_jobs
-                   WHERE space_id = %s AND stage = 'episode_open'
-                     AND (%s::text IS NULL OR conversation_key = %s)
-                   ORDER BY accept_time, episode_id FOR UPDATE SKIP LOCKED""",
-                (space_id, conversation_id, conversation_id),
-            )
-            return [
-                self._close(cursor, row["episode_id"], "idle", now) for row in cursor.fetchall()
-            ]
+            closed = self._require_db().close_open_episodes(space_id, conversation_id, cur=cursor)
+            self._record_closures(cursor, closed, reason="idle")
+            return closed
+
+    def _record_closures(
+        self, cursor: Any, episode_ids: list[str], *, reason: str | None = None
+    ) -> None:
+        """Commit the close reason and event with the stage change, before S1 can claim."""
+        if not episode_ids:
+            return
+        now = self._now(cursor)
+        cursor.execute(
+            """UPDATE add_jobs SET organize_result =
+                   COALESCE(organize_result, '{}'::jsonb) || jsonb_build_object('close',
+                       jsonb_build_object('reason', COALESCE(%s::text,
+                           CASE WHEN accept_time + %s * interval '1 second' <= %s
+                                THEN 'max_wait' ELSE 'idle' END),
+                           'at', %s::text))
+               WHERE episode_id = ANY(%s)
+               RETURNING episode_id, organize_result->'close'->>'reason' AS reason""",
+            (reason, self.settings.wait_seconds, now, now.isoformat(), episode_ids),
+        )
+        for row in cursor.fetchall():
+            _closed_event(cursor, row["episode_id"], row["reason"], now)
+
+    def status(self, task_id: str, user_id: str) -> dict[str, Any] | None:
+        """get/status of a Task from its jobs (`get_task_jobs`), for the caller who sent it."""
+        jobs = [
+            job
+            for job in self._require_db().get_task_jobs(task_id)
+            if _owner(job, task_id) == user_id
+        ]
+        if not jobs:
+            return None
+        with self.store.transaction(readonly=True) as cursor:
+            cursor.execute("SELECT project_id FROM spaces WHERE id = %s", (jobs[0].space_id,))
+            space = cursor.fetchone()
+            metrics = task_metrics(cursor, space and space["project_id"], task_id, user_id)
+        status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)
+        memory_ids = sorted({topic for job in jobs for topic in job.topic_ids})
+        # A message accepted into several Spaces counts once.
+        open_messages = {
+            (job.conversation_key, seq)
+            for job in jobs
+            if job.stage == OPEN and (span := _task_range(job, task_id))
+            for seq in range(span[0], span[1] + 1)
+        }
+        project = {
+            "memory_ids": memory_ids,
+            "open_episode_messages": len(open_messages),
+            # Timing and attributed model usage; completed_at stays null while an Episode is open.
+            "metrics": metrics,
+        }
+        if status == "failed":
+            first_error = next((job.error for job in jobs if job.error is not None), None)
+            if first_error is not None:
+                project["error"] = first_error.model_dump(mode="json")
+        return {
+            "task_id": task_id,
+            "status": status,
+            "memory_views": {
+                "added": 0,
+                "updated": len(memory_ids),
+                "deleted": 0,
+                "project": project,
+            },
+        }
+
+
+def _closed_event(cursor: Any, episode_id: str, reason: str, now: datetime) -> None:
+    record_event(
+        cursor,
+        None,
+        episode_id,
+        "closed",
+        now,
+        stage=stage_name(SEGMENT),
+        detail={"reason": reason},
+    )
+
+
+def _organize(job: AddJob) -> dict[str, Any]:
+    return job.organize_result.model_dump(mode="json") if job.organize_result else {}
+
+
+def _owner(job: AddJob, task_id: str) -> str | None:
+    """The caller who sent the Task, from organize_result.task_owners."""
+    return ((_organize(job).get("task_owners") or {}).get(task_id) or {}).get("user_id")
+
+
+def _task_range(job: AddJob, task_id: str) -> list[int] | None:
+    return (_organize(job).get("task_ranges") or {}).get(task_id)

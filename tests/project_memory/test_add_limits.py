@@ -41,7 +41,7 @@ def test_cut_without_a_sentence_end_marks_the_ellipsis():
 def test_defaults_come_from_the_packaged_yaml_and_exceed_the_prd_sizes():
     limits = load_limits({})
     assert limits == LengthSettings()
-    assert (limits.topic_name, limits.topic_summary) == (30, 160)
+    assert (limits.topic_name, limits.topic_summary) == (20, 160)
     assert (limits.decision, limits.timeline, limits.experience) == (200, 200, 400)
     assert limits.description(0) == 800
     assert limits.description(10) == 1600

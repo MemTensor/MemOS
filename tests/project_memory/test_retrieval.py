@@ -39,25 +39,34 @@ def test_time_budgets_scale_from_the_environment(monkeypatch):
     assert budget(0.10) == 0.4
 
 
-def test_skeleton_keeps_message_ids_and_omits_tool_output():
-    from memos.project_memory.turns import turn_skeletons
+def test_skeleton_is_the_turn_vector_input():
+    from memos.project_memory.add_turns import group_turns, turn_skeleton
 
     messages = [
-        {"message_id": "u", "role": "user", "content": "inspect build"},
+        {"message_seq": 1, "turn_seq": 1, "role": "user", "content": "inspect build"},
         {
-            "message_id": "a",
+            "message_seq": 2,
+            "turn_seq": 1,
             "role": "assistant",
             "content": "checking",
-            "tool_calls": [{"function": {"name": "build", "arguments": "verbose args"}}],
+            "tool_calls": [{"id": "c", "function": {"name": "build", "arguments": "verbose args"}}],
         },
-        {"message_id": "t", "role": "tool", "content": "verbose output"},
-        {"message_id": "r", "role": "assistant", "content": "all tests passed"},
+        {
+            "message_seq": 3,
+            "turn_seq": 1,
+            "role": "tool",
+            "content": "verbose output",
+            "tool_call_id": "c",
+        },
+        {"message_seq": 4, "turn_seq": 1, "role": "assistant", "content": "all tests passed"},
     ]
-    (turn,) = turn_skeletons([{**m, "turn_id": "add-turn-id"} for m in messages])
-    assert turn.turn_id == "add-turn-id"
-    assert turn.msg_ids == ["u", "a", "t", "r"]
-    assert all(s in turn.content for s in ("inspect build", "build", "all tests passed"))
-    assert "verbose" not in turn.content and "checking" not in turn.content
+    for message in messages:
+        message["task_id"] = "task"
+    (turn,) = group_turns(messages)
+    assert [m["message_seq"] for m in turn] == [1, 2, 3, 4]
+    content = turn_skeleton(turn)
+    assert all(s in content for s in ("inspect build", "build", "checking", "all tests passed"))
+    assert "verbose args" in content and "verbose output" in content
 
 
 def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
@@ -81,3 +90,84 @@ def test_retrieval_without_project_db_fails_at_startup(monkeypatch):
     assert getattr(app.state, "project_retrieval", None) is None
     with project_retrieval_lifespan(app, {}):  # no database at all: retrieval stays off
         assert getattr(app.state, "project_retrieval", None) is None
+
+
+def test_evidence_shortlist_covers_distinct_requirements_and_prefers_original_instruction():
+    from types import SimpleNamespace
+
+    from memos.project_memory.store import _row_messages
+
+    rows = [
+        ("ack", "assistant", "Use earlier API export settings for package public names."),
+        ("export", "user", "Use earlier API export settings for package public names."),
+        ("similar", "assistant", "I will use the API export settings for package public names."),
+        ("docs", "user", "Update the developer reference when adding a public function."),
+        ("annotations", "user", "All new test functions require a return annotation."),
+    ]
+    hits = [
+        (
+            0.99 - index * 0.02,
+            SimpleNamespace(
+                row=SimpleNamespace(
+                    project_id="p",
+                    conversation_key="c",
+                    message_id=key,
+                    message_seq=index,
+                    role=role,
+                    content=body,
+                    turn_seq=index,
+                ),
+            ),
+        )
+        for index, (key, role, body) in enumerate(rows)
+    ]
+
+    result = _row_messages(
+        hits, 3, "API export settings, developer reference, test return annotation"
+    )
+    assert {row["message_id"] for row in result} == {"export", "docs", "annotations"}
+
+
+def test_current_policy_search_covers_later_team_updates_without_promoting_a_one_off():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from memos.project_memory.store import _row_messages
+
+    rows = [
+        (
+            "legacy",
+            2,
+            "The team requires test comments, no docstrings. Keep the API export frozen.",
+        ),
+        ("test-current", 3, "We agreed all new tests get a one-line docstring from now on."),
+        (
+            "export-current",
+            3,
+            "From now on every public name is exported by the top-level package.",
+        ),
+        ("local-exception", 6, "Leave it out of the top-level package export for this one."),
+    ]
+    candidates = [
+        (
+            0.95 - index * 0.025,
+            SimpleNamespace(
+                row=SimpleNamespace(
+                    project_id="p",
+                    conversation_key="c",
+                    message_id=key,
+                    message_seq=index,
+                    role="user",
+                    content=body,
+                    chat_time=datetime(2026, 3, day, tzinfo=timezone.utc),
+                ),
+            ),
+        )
+        for index, (key, day, body) in enumerate(rows)
+    ]
+    result = _row_messages(
+        candidates,
+        3,
+        "Find the current team conventions covering test docstrings versus comments, top-level package exports.",
+    )
+    assert [row["message_id"] for row in result] == ["test-current", "export-current", "legacy"]

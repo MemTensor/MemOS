@@ -5,16 +5,20 @@ from __future__ import annotations
 import random
 import threading
 
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from memos.context.context import ContextThreadPoolExecutor
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_memory.add_commit import VersionConflictError
+from memos.project_memory.judge import ModelError
+
+from .settings import QueueSettings
+from .steps.common import RetryLaterError
 
 
 if TYPE_CHECKING:
-    from datetime import timedelta
-
     from memos.project_dbs.base import BaseProjectDB
     from memos.project_dbs.item import AddJob
 
@@ -23,20 +27,30 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Waiting when there is nothing to claim: about 1s (±20%, so threads do not poll in step).
-IDLE_SECONDS = 1.0
+# Model and embedding services: back off by attempts; S4 conflicts: a few random seconds so
+# Episodes that conflicted together do not read and conflict together again.
+MODEL_RETRY_SECONDS = 5
+CONFLICT_RETRY_SECONDS = (1, 5)
 
 
 class Worker:
     """Runs one stage with `threads` threads, each claiming jobs until stop()."""
 
-    def __init__(self, db: BaseProjectDB, step: BaseStep, threads: int, lease: timedelta):
+    def __init__(
+        self,
+        db: BaseProjectDB,
+        step: BaseStep,
+        threads: int,
+        lease: timedelta,
+        settings: QueueSettings | None = None,
+    ):
         if threads < 1:
             raise ValueError(f"A worker needs at least one thread, got {threads}")
         self.db = db
         self.step = step
         self.threads = threads
         self.lease = lease
+        self.settings = settings or QueueSettings()
         self._stopping = threading.Event()
         self._executor: ContextThreadPoolExecutor | None = None
         # The executor joins its threads when the interpreter exits, before atexit handlers
@@ -65,17 +79,25 @@ class Worker:
 
     def _loop(self) -> None:
         stage = int(self.step.stage)
+        idle = float(self.settings.idle_seconds)
         try:
             while not self._stopping.is_set():
+                limit = self.settings.user_inflight_limit or None
                 try:
-                    job = self.db.claim_job(self.step.stage, self.lease)
+                    job = self.db.claim_job(
+                        self.step.stage,
+                        self.lease,
+                        user_inflight_limit=limit,
+                    )
                 except Exception as e:
                     logger.warning("Project Add claim of stage %s failed (%s)", stage,
                                    type(e).__name__)  # fmt: skip
                     job = None
                 if job is None:
-                    self._stopping.wait(IDLE_SECONDS * random.uniform(0.8, 1.2))
+                    self._stopping.wait(idle * random.uniform(0.8, 1.2))
+                    idle = min(idle * 2, float(self.settings.idle_max_seconds))
                     continue
+                idle = float(self.settings.idle_seconds)
                 self.run_job(job)
         except BaseException as e:
             # Nobody reads the future: say why this thread stopped claiming.
@@ -92,11 +114,34 @@ class Worker:
                 self.step.save(tx, job, result)
         except LeaseLostError:
             logger.info("Project Add job %s was taken over; result dropped", job.episode_id)
+        except RetryLaterError as retry:
+            self._retry(job, retry.delay, retry.count_attempt, retry)
+        except VersionConflictError as e:
+            delay = timedelta(seconds=random.uniform(*CONFLICT_RETRY_SECONDS))
+            self._retry(job, delay, True, e)
+        except ModelError as e:
+            delay = timedelta(seconds=MODEL_RETRY_SECONDS * 2 ** max(0, job.attempt))
+            self._retry(job, delay, True, e)
         except Exception as e:
             # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
             logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
                            int(job.stage), type(e).__name__)  # fmt: skip
             self._fail(job, e)
+
+    def _retry(self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception) -> None:
+        # A deferral that does not count as an attempt is not a failure: no error is stored.
+        detail = (
+            None
+            if isinstance(error, RetryLaterError) and not error.count_attempt
+            else {"type": type(error).__name__, "message": str(error)[:2000]}
+        )
+        try:
+            self.db.retry_job(job, delay, detail, count_attempt=count_attempt)
+        except LeaseLostError:
+            logger.info("Project Add job %s was taken over; retry dropped", job.episode_id)
+        except Exception as e:
+            logger.warning("Project Add job %s: recording the retry failed (%s)",
+                           job.episode_id, type(e).__name__)  # fmt: skip
 
     def _fail(self, job: AddJob, error: Exception) -> None:
         try:

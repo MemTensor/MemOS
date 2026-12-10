@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from memos.project_memory.add_acceptance import AcceptanceSettings, AddAcceptance
+from memos.project_memory.add_acceptance import AddAcceptance, CloseRules
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_store import PostgresAddStore, json_value
 from tests.project_memory.helpers import add_store_on, project_db_on, task_status
@@ -35,12 +35,9 @@ def test_schema_and_rollback(add_store):
         cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
         assert {row["tablename"] for row in cursor.fetchall()} == {
             "spaces",
-            "domains",
             "topics",
-            "turns",
             "project_entries",
             "add_jobs",
-            "add_episode_events",
             "messages",
             "episodes",
         }
@@ -63,28 +60,22 @@ def test_reads_follow_the_space_across_projects(add_store):
                 (space, project, space),
             )
             cursor.execute(
-                "INSERT INTO domains (id, space_id, domain) VALUES (%s, %s, 'development')",
-                (f"{space}-domain", space),
-            )
-            cursor.execute(
-                """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
+                """INSERT INTO topics (id, space_id, topic_name, topic_summary,
                                        topic_description, first_chat_time, last_chat_time)
-                   VALUES (%s, %s, %s, 'Release', '', '', now(), now())""",
-                (f"{space}-topic", space, f"{space}-domain"),
+                   VALUES (%s, %s, 'Release', '', '', now(), now())""",
+                (f"{space}-topic", space),
             )
 
     assert add_store.read_space("space-a")["project_id"] == "project-a"
     assert add_store.read_space("space-b")["project_id"] == "project-b"
     assert add_store.read_space("missing") is None
-    assert [topic["id"] for topic in add_store.read_topics("space-a", ["development"])] == [
-        "space-a-topic"
-    ]
+    assert [topic["id"] for topic in add_store.read_topics("space-a")] == ["space-a-topic"]
     assert add_store.read_topics("space-a", topic_ids=[]) == []
     assert [topic["id"] for topic in add_store.read_topics("space-b")] == ["space-b-topic"]
 
 
 @pytest.mark.parametrize("moved", [False, True], ids=["committed", "moved"])
-def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
+def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_topic(
     add_store, project_db, moved
 ):
     with add_store.transaction() as cursor:
@@ -92,16 +83,13 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
             "INSERT INTO spaces (id, project_id, space_name) VALUES ('space-a', 'project-a', 'A')"
         )
         cursor.execute(
-            "INSERT INTO domains (id, space_id, domain) VALUES ('dev', 'space-a', 'development')"
-        )
-        cursor.execute(
-            """INSERT INTO topics (id, space_id, domain_id, topic_name, topic_summary,
+            """INSERT INTO topics (id, space_id, topic_name, topic_summary,
                                    topic_description, first_chat_time, last_chat_time)
-               VALUES ('prior-topic', 'space-a', 'dev', 'Database caching', '', '', now(), now()),
-                      ('older-topic', 'space-a', 'dev', 'Database logging', '', '', now(), now())"""
+               VALUES ('prior-topic', 'space-a', 'Database caching', '', '', now(), now()),
+                      ('older-topic', 'space-a', 'Database logging', '', '', now(), now())"""
         )
 
-    acceptance = AddAcceptance(add_store, AcceptanceSettings(max_turns=1))
+    acceptance = AddAcceptance(add_store, CloseRules(max_turns=1), db=project_db)
 
     def accept(task_id):
         (eid,) = acceptance.accept(
@@ -110,7 +98,7 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
                 task_id=task_id,
                 user_id="member",
                 space_ids=["space-a"],
-                conversation_id="session",
+                session_id="session",
                 messages=[{"message_id": task_id, "role": "user", "content": "Check the result."}],
             )
         ).closed_episode_ids
@@ -122,41 +110,40 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
     prior_topics = [] if moved else ["prior-topic"]
     with add_store.transaction() as cursor:
 
-        def finish(episode_id, outcome, topic_ids, staged=None, summary=None):
-            result = {"extraction": {"at": "2026-11-19T00:00:00+00:00"}}
+        def finish(episode_id, topic_ids, staged=None, summary=None):
+            result = {"extract": {"at": "2026-11-19T00:00:00+00:00", "windows_done": 1}}
             if staged:
                 result["staged"] = {"status": staged, "at": "2026-11-19T00:00:00+00:00"}
+            # The outcome is derived: Topic ids mean committed; a staged Episode keeps drafts.
             cursor.execute(
-                """UPDATE add_jobs SET stage = 'done', outcome = %s, topic_ids = %s,
+                """UPDATE add_jobs SET stage = 5, topic_ids = %s,
+                          drafts = CASE WHEN %s THEN '[{"kind": "decision"}]'::JSONB
+                                        ELSE '[]'::JSONB END,
                           organize_result = organize_result || %s WHERE episode_id = %s""",
-                (outcome, topic_ids, json_value(result), episode_id),
+                (topic_ids, bool(staged), json_value(result), episode_id),
             )
             cursor.execute(
-                "UPDATE episodes SET topic_id = %s, episode_summary = %s WHERE id = %s",
-                (topic_ids[0] if topic_ids else None, summary, episode_id),
+                "UPDATE episodes SET topic_ids = %s, episode_summary = %s WHERE id = %s",
+                (list(topic_ids[:1]), summary, episode_id),
             )
 
-        finish(older_id, "committed", ["older-topic"])
-        finish(
-            prior_id,
-            "staged" if moved else "committed",
-            prior_topics,
-            staged="active" if moved else None,
-        )
-        finish(staged_id, "staged", [], staged="active", summary="Follow-up notes")
+        finish(older_id, ["older-topic"])
+        finish(prior_id, prior_topics, staged="active" if moved else None)
+        finish(staged_id, [], staged="active", summary="Follow-up notes")
     original_status = task_status(add_store, project_db, "original-task")
     assert original_status["memory_views"]["project"]["memory_ids"] == prior_topics
     if moved:
         # Formation moves the prior Episode: outcome committed, its Topic set, receipt kept.
         with add_store.transaction() as cursor:
             cursor.execute(
-                """UPDATE add_jobs SET outcome = 'committed', organize_result = organize_result
-                          || '{"staged": {"status": "moved", "moved_to": "prior-topic"}}'
+                """UPDATE add_jobs SET topic_ids = ARRAY['prior-topic'],
+                          organize_result = organize_result
+                              || '{"staged": {"status": "moved", "moved_to": "prior-topic"}}'
                    WHERE episode_id = %s""",
                 (prior_id,),
             )
             cursor.execute(
-                "UPDATE episodes SET topic_id = 'prior-topic' WHERE id = %s", (prior_id,)
+                "UPDATE episodes SET topic_ids = ARRAY['prior-topic'] WHERE id = %s", (prior_id,)
             )
 
     (staged,) = add_store.read_staged("space-a")
@@ -167,22 +154,13 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
     assert direct["id"] == "prior-topic"
     assert direct["recall"]["previous"]
     writer = Mock()
+    # One Formation round: the staged Episode names the Topic its predecessor was moved to.
     writer.write.side_effect = [
         {
-            "assignments": [
-                {
-                    "episode_id": staged_id,
-                    "action": "attach",
-                    "topic_id": "prior-topic",
-                    "relationship": "same_work",
-                    "same_deliverable": True,
-                    "positive_basis": "previous_episode",
-                    "independently_deliverable": False,
-                    "affects_existing_decisions": True,
-                }
+            "clusters": [
+                {"episode_ids": [staged_id], "topic_id": "prior-topic", "same_deliverable": True}
             ]
-        },
-        {"clusters": []},
+        }
     ]
     plan = organize_episode(
         writer,
@@ -194,25 +172,32 @@ def test_formation_recalls_immediate_predecessor_without_changing_task_receipt(
         formation_count=1,
         all_topics=topics,
     )
-    assert [args.args[0] for args in writer.write.call_args_list] == [
-        "episode.assign.batch",
-        "episode.formation",
-    ]
-    (candidate,) = writer.write.call_args_list[0].args[2]["episodes"][0]["candidates"]
-    assert candidate["recall"]["previous"] and candidate["recall"]["must_consider"]
+    assert [args.args[0] for args in writer.write.call_args_list] == ["episode.formation"]
+    existing = writer.write.call_args_list[0].args[2]["existing_topics"]
+    assert {row["id"]: row["episode_ids"] for row in existing}["prior-topic"] == [staged_id]
     (assignment,) = plan["assignments"]
     assert assignment["topic"]["id"] == "prior-topic"
     assert [episode["id"] for episode in assignment["episodes"]] == [staged_id]
-    # The move changes the Episode's outcome, not the Task's receipt.
+    # Moving the Episode files it: the derived outcome becomes committed because its Topic
+    # ids are the receipt (a committed Episode always has them). The Task's status stays.
     after = task_status(add_store, project_db, "original-task")
     assert after["status"] == original_status["status"]
-    assert after["memory_views"]["project"]["memory_ids"] == prior_topics
+    assert after["memory_views"]["project"]["memory_ids"] == (
+        ["prior-topic"] if moved else prior_topics
+    )
 
 
 def test_an_installed_zh_configuration_is_used_without_zhparser():
     dsn = os.getenv("PG_TEST_DSN")
     if not dsn:
         pytest.skip("PG_TEST_DSN is required for the relational project memory tests")
+    from psycopg2 import connect
+
+    with connect(dsn) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT 1 FROM pg_extension WHERE extname = 'zhparser'")
+        if cursor.fetchone():
+            # The database has the extension, so the missing-parser path cannot be exercised.
+            pytest.skip("zhparser is installed in this database")
     schema = f"test_add_{uuid.uuid4().hex}"
     config = {"dsn": dsn, "schema_name": schema, "embedding_dimension": 3}
     pool = project_db_on(dsn, schema).pool

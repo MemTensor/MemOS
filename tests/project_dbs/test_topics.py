@@ -8,7 +8,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from memos.project_dbs.exceptions import (
-    DomainNotFoundError,
     EntryNotFoundError,
     SpaceClearedError,
     SpaceNotFoundError,
@@ -21,7 +20,6 @@ from memos.project_dbs.item import (
     Decision,
     DecisionCard,
     DecisionExtra,
-    Domain,
     EntrySource,
     EntryStatus,
     Experience,
@@ -51,9 +49,7 @@ def now() -> datetime:
 
 @pytest.fixture
 def space(db):
-    return db.create_space(
-        f"project_{uuid.uuid4().hex}", "s", domains=[Domain(domain="开发"), Domain(domain="运维")]
-    )[0]
+    return db.create_space(f"project_{uuid.uuid4().hex}", "s")
 
 
 def decision(content="采用方案B", minute=10, users=("user_a",), **kw):
@@ -73,9 +69,8 @@ def timeline(content="完成评审", minute=30):
     return Timeline(content=content, chat_time=at(minute), user_ids=[])
 
 
-def topic_create(entries=(), sources=(), domain="开发", name="存储选型", updated=60, **kw):
+def topic_create(entries=(), sources=(), name="存储选型", updated=60, **kw):
     return TopicCreate(
-        domain=domain,
         topic_name=name,
         topic_summary="摘要",
         topic_description="描述",
@@ -121,7 +116,7 @@ def test_create_then_get_full_topic(db, space):
                 chat_time=at(5),
                 user_ids=["user_a"],
                 reason="改用B",
-                change_source=EntrySource(message_id="m7"),
+                change_sources=[EntrySource(message_id="m7")],
             )
         ],
         conflicts=[ConflictCard(content="方案C", chat_time=at(11), user_ids=["user_b"])],
@@ -132,17 +127,16 @@ def test_create_then_get_full_topic(db, space):
         space,
         entries=[full, experience(), timeline()],
         sources=[
-            Source(user_id=["u1"], conversation_id="c1"),
-            Source(user_id=["u2"], conversation_id="c1"),  # same conversation: users merge
-            Source(user_id=["u1"], agent_id="codex"),
-            Source(user_id=["u1"], agent_id="codex"),  # duplicate
+            Source(user_ids=["u1"], conversation_id="c1"),
+            Source(user_ids=["u2"], conversation_id="c1"),  # same conversation: users merge
+            Source(user_ids=["u1"], agent_id="codex"),
+            Source(user_ids=["u1"], agent_id="codex"),  # duplicate
         ],
     )
     assert re.fullmatch(r"topic_[0-9a-f]{32}", topic_id)
     topic = detail(db, topic_id)
-    assert (topic.space_id, topic.domain, topic.topic_name, topic.version) == (
+    assert (topic.space_id, topic.topic_name, topic.version) == (
         space.id,
-        "开发",
         "存储选型",
         1,
     )
@@ -151,12 +145,12 @@ def test_create_then_get_full_topic(db, space):
     assert topic.create_time == topic.update_time == topic.decisions[0].create_time
     assert topic.create_time.tzinfo is not None
     assert topic.sources == [
-        Source(user_id=["u1", "u2"], conversation_id="c1"),
-        Source(user_id=["u1"], agent_id="codex"),
+        Source(user_ids=["u1", "u2"], conversation_id="c1"),
+        Source(user_ids=["u1"], agent_id="codex"),
     ]
     (d,) = topic.decisions
     assert d.id and d.version == 1 and d.create_time and d.update_time
-    assert (d.topic_id, d.space_id, d.status) == (topic_id, space.id, EntryStatus.ACTIVE)
+    assert (d.topic_ids, d.space_id, d.status) == ([topic_id], space.id, EntryStatus.ACTIVE)
     (h,) = d.history
     assert h.id and h.id != d.id and h.reason == "改用B" and h.change_source.message_id == "m7"
     (c,) = d.conflicts
@@ -176,19 +170,6 @@ def test_get_topics_detail_keeps_order_and_skips_unknown(db, space):
     assert header.topic_name == "a" and header.decisions == []
 
 
-def test_create_with_unknown_domain_rolls_back(db, space):
-    with pytest.raises(DomainNotFoundError):
-        db.apply_changes(
-            None,
-            TopicChangeSet(
-                space_id=space.id,
-                accept_time=now(),
-                creates=[topic_create(name="ok"), topic_create(name="x", domain="不存在")],
-            ),
-        )
-    assert db.list_topics(space.id).total == 0
-
-
 def test_get_entry_returns_decision_for_child_ids(db, space):
     topic_id = create(
         db,
@@ -205,7 +186,7 @@ def test_get_entry_returns_decision_for_child_ids(db, space):
     (d,), (t,) = topic.decisions, topic.timeline
     for entry_id in (d.id, d.history[0].id, d.conflicts[0].id):
         got = db.get_entry(entry_id)
-        assert got == d and (got.topic_id, got.space_id) == (topic_id, space.id)
+        assert got == d and (got.topic_ids, got.space_id) == ([topic_id], space.id)
     assert db.get_entry(t.id) == t
     assert db.get_entry("missing") is None
 
@@ -236,7 +217,7 @@ def test_entry_ids_carry_their_type(db, space):
 # ---------- update ----------
 def test_update_fields_entries_and_sources(db, space):
     keep, replace, drop = decision("保留", 1), decision("旧结论", 2), decision("删除", 3)
-    topic_id = create(db, space, entries=[keep, replace, drop], sources=[Source(user_id=["u1"])])
+    topic_id = create(db, space, entries=[keep, replace, drop], sources=[Source(user_ids=["u1"])])
     by_content = {d.content: d for d in detail(db, topic_id).decisions}
 
     results = update(
@@ -244,7 +225,6 @@ def test_update_fields_entries_and_sources(db, space):
         space,
         topic_id=topic_id,
         expected_version=1,
-        domain="运维",
         topic_summary="新摘要",
         last_chat_time=at(90),
         upsert_entries=[
@@ -252,12 +232,11 @@ def test_update_fields_entries_and_sources(db, space):
             timeline("新进展", 40),
         ],
         delete_entry_ids=[by_content["删除"].id],
-        add_sources=[Source(user_id=["u1"]), Source(user_id=["u2"], agent_id="codex")],
+        add_sources=[Source(user_ids=["u1"]), Source(user_ids=["u2"], agent_id="codex")],
     )
     assert [(r.topic_id, r.operation) for r in results] == [(topic_id, "UPDATE")]
     topic = detail(db, topic_id)
-    assert (topic.domain, topic.topic_summary, topic.topic_description, topic.version) == (
-        "运维",
+    assert (topic.topic_summary, topic.topic_description, topic.version) == (
         "新摘要",
         "描述",
         2,
@@ -267,7 +246,7 @@ def test_update_fields_entries_and_sources(db, space):
     assert topic.update_time > created
     assert {d.content: d.version for d in topic.decisions} == {"保留": 1, "新结论": 2}
     assert [t.content for t in topic.timeline] == ["新进展"]
-    assert topic.sources == [Source(user_id=["u1"]), Source(user_id=["u2"], agent_id="codex")]
+    assert topic.sources == [Source(user_ids=["u1"]), Source(user_ids=["u2"], agent_id="codex")]
     before = topic.update_time
     update(db, space, topic_id=topic_id, expected_version=2, topic_summary="x")
     after = detail(db, topic_id)
@@ -321,7 +300,6 @@ def test_version_conflict_rolls_back_whole_batch(db, space):
     ("kwargs", "error"),
     [
         ({"topic_id": "topic_missing", "expected_version": 1}, TopicNotFoundError),
-        ({"expected_version": 1, "domain": "不存在"}, DomainNotFoundError),
         ({"expected_version": 1, "upsert_entries": [decision(id="missing")]}, EntryNotFoundError),
     ],
 )
@@ -333,7 +311,7 @@ def test_update_errors(db, space, kwargs, error):
 
 
 def test_update_cannot_touch_topic_of_another_space(db, space):
-    other, _ = db.create_space("p", "other", domains=[Domain(domain="开发")])
+    other = db.create_space("p", "other")
     foreign = create(db, other)
     with pytest.raises(TopicNotFoundError):
         update(db, space, topic_id=foreign, expected_version=1, topic_summary="x")
@@ -489,7 +467,7 @@ def test_clear_space_rejects_older_tasks(db, space):
     assert db.list_topics(space.id).total == 0
     cleared = db.assert_spaces([space.id])[0].clear_time
     assert cleared is not None
-    assert [d.domain for d in db.list_domains(space.id)]  # domains kept
+    assert db.get_space(space.id) is not None
     # before and equal are both rejected (stamps derive from the DB clock, not the host's)
     for accept_time in (cleared - timedelta(seconds=1), cleared):
         with pytest.raises(SpaceClearedError):
@@ -606,26 +584,31 @@ def test_list_topics_previews_latest_chat_time_entries_per_type(db, space):
     assert empty.decisions == [] and empty.timeline == []
 
 
-def test_list_topics_filters_compare_conversation_times(db, space):
-    a = create(db, space, name="a", updated=600)  # modification times play no part
+def test_list_topics_filters_compare_stored_timestamps(db, space):
+    a = create(db, space, name="a", updated=600)
     b = create(db, space, name="b", updated=10)
-    ta, tb, start = at(600), at(10), at(0)  # last_chat_time of a, b; first_chat_time of both
+    row_a, row_b = db.get_topics_detail(None, [a, b], with_entries=False)
 
     def ids(filters):
         return {t.id for t in db.list_topics(space.id, filters=filters).items}
 
     assert ids(None) == ids([]) == {a, b}
-    assert ids([TopicFilter(update_time=TimeRange(gt=tb))]) == {a}
-    both = TopicFilter(create_time=TimeRange(lte=start), update_time=TimeRange(lte=tb))
+    assert ids([TopicFilter(update_time=TimeRange(lt=row_b.update_time))]) == {a}
+    both = TopicFilter(
+        create_time=TimeRange(gte=row_b.create_time), update_time=TimeRange(lte=row_b.update_time)
+    )
     assert ids([both]) == {b}
     assert ids(
-        [TopicFilter(update_time=TimeRange(lt=tb)), TopicFilter(update_time=TimeRange(gte=ta))]
-    ) == {a}
-    assert ids([TopicFilter(update_time=TimeRange(eq=ta))]) == {a}
-    assert ids([TopicFilter(create_time=TimeRange(gt=start))]) == set()
+        [
+            TopicFilter(update_time=TimeRange(eq=row_a.update_time)),
+            TopicFilter(update_time=TimeRange(eq=row_b.update_time)),
+        ]
+    ) == {a, b}
+    assert ids([TopicFilter(create_time=TimeRange(eq=row_a.create_time))]) == {a}
+    assert ids([TopicFilter(update_time=TimeRange(eq=row_a.last_chat_time))]) == set()
     assert ids([TopicFilter()]) == {a, b}
-    assert ids([TopicFilter(update_time=TimeRange(gt=ta))]) == set()
-    assert db.list_topics(space.id, filters=[TopicFilter(update_time=TimeRange(gt=tb))]).total == 1
+    assert ids([TopicFilter(update_time=TimeRange(gt=row_b.update_time))]) == set()
+    assert db.list_topics(space.id, filters=[both]).total == 1
 
 
 # ---------- list_entries ----------

@@ -38,12 +38,12 @@ class AddQueue:
         self.settings = settings or QueueSettings.from_env()
         lease = timedelta(seconds=self.settings.lease_seconds)
         self.workers = [
-            Worker(db, step, self.settings.threads(step.stage), lease)
+            Worker(db, step, self.settings.threads(step.stage), lease, self.settings)
             for step in sorted(steps, key=lambda s: s.stage)
         ]
 
     def start(self) -> None:
-        """Start the workers, unless PROJECT_MEMORY_ADD_WORKER is off."""
+        """Start the workers, unless PROJECT_MEMORY_ADD_WORKER=false."""
         if not self.settings.worker:
             logger.info("Project Add workers are off in this process")
             return

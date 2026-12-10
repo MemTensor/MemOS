@@ -1,5 +1,6 @@
 """HTTP retrieval against isolated schemas on PostgreSQL with pgvector and btree_gist."""
 
+import json
 import os
 import time
 
@@ -13,10 +14,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from memos.api.product_models import GetMemoryResponse, SearchResponse
+from memos.api.product_models import GetMemoryResponse, ProjectSearchResponse, SearchResponse
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
-from memos.project_memory.store import EvidenceUnavailableError, RetrievalStore, Scope
+from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.views import budget
 from tests.project_memory.helpers import add_store_on, project_db_on
 
 
@@ -50,41 +52,45 @@ def service():
               ALTER COLUMN last_chat_time SET DEFAULT now();
           INSERT INTO spaces(id,project_id,space_name)
           VALUES ('A','tenant','A'),('B','tenant','B'),('C','other','C'),('empty','tenant','Empty');
-          INSERT INTO domains(id,space_id,domain) VALUES ('dev','A','开发'),('ops','A','运维'),('b','B','开发');
-          INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
+          INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
                              sources,conversation_ids,create_time,update_time,
                              first_chat_time,last_chat_time)
-          VALUES ('topic_db','A','dev','release','build summary','release notes',
-            '[{"user_id":["author"],"conversation_id":"builder","internal":true}]','{builder}',now(),now(),
+          VALUES ('topic_db','A','release','build summary','release notes',
+            '[{"user_ids":["author"],"conversation_id":"builder","internal":true}]','{builder}',now(),now(),
             now(),now());
           UPDATE topics SET first_chat_time='2020-01-01T01:00:00Z', last_chat_time='2020-01-02T01:00:00Z',
-                            extra='{"rank_time":"2030-01-01T00:00:00Z"}';
+                            extra='{"rank_time":"2030-01-01T00:00:00Z","committed_at":"2020-01-01T00:00:00Z"}';
           UPDATE topics SET embedding='[0,1,0]';
-          INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,extra)
-          VALUES ('decision-1','topic_db','A','decision','release now',now(),'{}'),
-                 ('exp-1','topic_db','A','experience','test｜build｜cache',now(),
+          INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
+          VALUES ('decision-1',ARRAY['topic_db'],'A','decision','release now',now(),'{}'),
+                 ('exp-1',ARRAY['topic_db'],'A','experience','test｜build｜cache',now(),
                    '{"card":{"task_intent":"test","problem":"build","principle":"cache"},"exp_status":"verified","confidence":0.8}'),
-                 ('event-1','topic_db','A','timeline','release complete',now(),'{}');
-          INSERT INTO project_entries(id,topic_id,space_id,entry_type,status,parent_decision_id,content,chat_time)
-          VALUES ('old','topic_db','A','decision',1,'decision-1','release later',now());
+                 ('event-1',ARRAY['topic_db'],'A','timeline','release complete',now(),'{}');
+          INSERT INTO project_entries(id,topic_ids,space_id,entry_type,status,parent_decision_id,content,chat_time)
+          VALUES ('old',ARRAY['topic_db'],'A','decision',1,'decision-1','release later',now());
           UPDATE project_entries SET version=4 WHERE id='exp-1';
-          INSERT INTO messages(project_id,conversation_key,message_id,msg_seq,role,content,chat_time,accept_time,task_id,content_sha256)
-          VALUES ('tenant','builder','u',1,'user','release plan',now(),now(),'job','fixture'),
-                 ('tenant','builder','t',2,'tool','verbose output ERR409',now(),now(),'job','fixture'),
-                 ('tenant','builder','a',3,'assistant','done',now(),now(),'job','fixture'),
-                 ('tenant','builder','x',4,'user','hidden release',now(),now(),'job','fixture'),
-                 ('tenant','second','u',1,'user','release release release',now(),now(),'job','fixture'),
-                 ('other','builder','u',1,'user','foreign release',now(),now(),'job','fixture');
+          INSERT INTO messages(id,project_id,conversation_key,message_id,message_seq,turn_seq,
+                               chunk_seq,role,tool_name,tool_call_id,chunk_kind,prefix,source_path,
+                               source_start,source_end,content,token_count,chat_time,accept_time,
+                               task_id)
+          VALUES ('row-u','tenant','builder','u',1,1,1,'user',NULL,NULL,'dialog','','/content',
+                   0,12,'release plan',2,now(),now(),'job'),
+                 ('row-t','tenant','builder','t',2,1,2,'tool','build','call','tool','','/content',
+                   0,21,'verbose output ERR409',4,now(),now(),'job'),
+                 ('row-a','tenant','builder','a',3,1,3,'assistant',NULL,NULL,'dialog','','/content',
+                   0,4,'done',1,now(),now(),'job'),
+                 ('row-x','tenant','builder','x',4,2,4,'user',NULL,NULL,'dialog','','/content',
+                   0,14,'hidden release',2,now(),now(),'job'),
+                 ('row-u2','tenant','second','u',1,1,1,'user',NULL,NULL,'dialog','','/content',
+                   0,23,'release release release',3,now(),now(),'job'),
+                 ('row-u3','other','builder','u',1,1,1,'user',NULL,NULL,'dialog','','/content',
+                   0,15,'foreign release',2,now(),now(),'job');
           INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,message_seq_end,
-                               topic_id,episode_summary,embedding,first_chat_time,last_chat_time)
-          VALUES ('ep','A','builder',1,3,'topic_db','release summary','[1,0,0]',now(),now()),
-                 ('ep2','A','second',1,1,'topic_db','lexical only',NULL,now(),now()),
-                 ('other-ep','C','builder',1,1,NULL,'foreign summary','[1,0,0]',now(),now()),
-                 ('partial','B','builder',2,4,NULL,NULL,NULL,now(),now());
-          UPDATE messages SET tool_calls='[{"type":"function","id":"call","function":{"name":"build","arguments":"{}"}}]',tool_call_id='call'
-            WHERE message_id='t' AND role='tool';
-          INSERT INTO turns(project_id,conversation_key,turn_id,msg_ids,content,embedding)
-          VALUES ('tenant','builder','u','{u,t,a}','release plan — build — done','[1,0,0]');
+                               topic_ids,episode_summary,embedding,first_chat_time,last_chat_time)
+          VALUES ('ep','A','builder',1,3,ARRAY['topic_db'],'release summary','[1,0,0]',now(),now()),
+                 ('ep2','A','second',1,1,ARRAY['topic_db'],'lexical only',NULL,now(),now()),
+                 ('other-ep','C','builder',1,1,'{}','foreign summary','[1,0,0]',now(),now()),
+                 ('partial','B','builder',2,4,'{}',NULL,NULL,now(),now());
         """)
     retrieval = ProjectRetrieval(store, lambda _: VECTOR)
     try:
@@ -168,13 +174,15 @@ def test_source_operations_are_internal(client):
         assert client.post(path).status_code == 404
 
 
-def test_space_date_filter_accepts_the_docker_timezone(client, monkeypatch):
+def test_space_date_filter_accepts_the_docker_timezone(client, service, monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_NAIVE_TZ", "+08:00")
+    with sql(service.store) as cur:
+        cur.execute("UPDATE topics SET update_time='2020-01-01T17:00:00Z'")
     response = client.post(
         "/product/get_memory",
         json={
             "space_id": "A",
-            "filter": {"update_time": {"gte": "2020-01-02", "lt": "2020-01-03"}},
+            "filter": {"and": [{"updated_at": {"gte": "2020-01-02", "lt": "2020-01-03"}}]},
         },
     )
     assert response.status_code == 200
@@ -196,7 +204,7 @@ def test_get_memory_by_id_rejects_undocumented_query_parameters(client, params):
     assert response.status_code == 400
     assert response.json() == {
         "code": 400,
-        "message": "Memory detail accepts only its path ID",
+        "message": "Memory detail accepts only its path ID and an optional project filter",
         "data": None,
         "reason": "INVALID_PARAM",
     }
@@ -207,9 +215,13 @@ def test_project_search_contract(client, service):
         cur.execute("""UPDATE project_entries SET content='xyzzy', create_time='2021-05-01Z' WHERE id='old';
             UPDATE project_entries SET extra='{"sources":[{"conversation_id":"builder","message_id":"a","quote":"done"}]}',
                                        create_time='2021-05-02Z' WHERE id='decision-1';
-            UPDATE topics SET create_time='2021-05-03Z' WHERE id='topic_db';""")
+            UPDATE topics SET create_time='2021-05-03Z', update_time='2021-05-04Z' WHERE id='topic_db';""")
     response = search(client, "xyzzy", relativity=0)
     assert response.status_code == 200
+    assert (
+        ProjectSearchResponse.model_validate(response.json()).model_dump(exclude_unset=True)
+        == response.json()
+    )
     data = response.json()["data"]
     assert set(data) == {"project_mem"}
     project = data["project_mem"]
@@ -226,8 +238,8 @@ def test_project_search_contract(client, service):
     assert set(topic) == {
         "id",
         "space_id",
-        "domain",
         "topic_name",
+        "update_time",
         "content",
         "topic_description",
         "user_ids",
@@ -235,23 +247,27 @@ def test_project_search_contract(client, service):
         "relativity",
         "create_time",
     }
+    assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
+        "2021-05-04T00:00:00Z"
+    )
     assert topic["user_ids"] == ["author"]
     assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
         "2021-05-03T00:00:00+00:00"
     )
-    assert topic["sources"] == [{"conversation_id": "builder"}]
+    assert topic["sources"] == [{"conversation_id": "builder", "user_ids": ["author"]}]
     (decision,) = project["decisions"]
-    assert (decision["id"], decision["topic_id"], decision["content"]) == (
+    assert (decision["id"], decision["topic_ids"], decision["content"]) == (
         "decision-1",
-        "topic_db",
+        ["topic_db"],
         "release now",
     )
-    assert decision["sources"] == [{"conversation_id": "builder", "message_id": "a"}]
+    assert decision["sources"] == [
+        {"conversation_id": "builder", "message_id": "a", "user_ids": []}
+    ]
     assert set(decision) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
-        "domain",
         "content",
         "create_time",
         "user_ids",
@@ -266,15 +282,23 @@ def test_project_search_contract(client, service):
     assert datetime.fromisoformat(decision["history"][0]["create_time"]) == datetime.fromisoformat(
         "2021-05-01T00:00:00+00:00"
     )
-    assert project["episodes"] == project["messages"] == []
+    (episode,) = project["episodes"]
+    assert (episode["id"], episode["topic_ids"], episode["content"]) == (
+        "ep",
+        ["topic_db"],
+        "release summary",
+    )
+    episode_detail = get(client, episode["id"]).json()["data"]
+    assert episode_detail["item_type"] == "episode"
+    assert episode_detail["topic_ids"] == episode["topic_ids"]
+    assert project["messages"] == []
     (experience,) = search(client, "cache", relativity=0).json()["data"]["project_mem"][
         "experiences"
     ]
     assert set(experience) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
-        "domain",
         "content",
         "create_time",
         "user_ids",
@@ -298,44 +322,153 @@ def test_project_search_contract(client, service):
         assert field in rejected.json()["message"]
 
 
+def test_search_topic_sources_preserve_known_message_ids(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""UPDATE topics SET sources='[
+            {"conversation_id":"builder","message_id":"m1","user_ids":["first","second"]},
+            {"conversation_id":"builder","message_id":"m2"},
+            {"conversation_id":null}]' WHERE id='topic_db'""")
+    (topic,) = search(client).json()["data"]["project_mem"]["topics"]
+    assert topic["sources"] == [
+        {"conversation_id": "builder", "message_id": "m1", "user_ids": ["first", "second"]},
+        {"conversation_id": "builder", "message_id": "m2", "user_ids": []},
+        {"conversation_id": None, "user_ids": []},
+    ]
+
+
+def test_experience_source_submitters_across_queries(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+          UPDATE project_entries SET extra = extra || '{"sources":[
+            {"conversation_id":"builder","message_id":"u","user_ids":["stored"],"role_id":"speaker"},
+            {"episode_id":"ep","message_id":"a","role_id":"another-speaker"},
+            {"conversation_id":"builder","message_id":"t"},
+            {"conversation_id":"second","message_id":"u","role_id":"unknown-speaker"},
+            {"user_ids":[]}
+          ]}'::jsonb WHERE id='exp-1';
+          INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id,
+                                task_ids, stage, accept_time, organize_result)
+          VALUES ('ep','A','builder','first-caller','{job,space-job}',5,now(),
+                  '{"task_owners":{"job":{"user_id":"first-caller"},"space-job":{"user_id":"message-submitter"}},
+                    "task_ranges":{"job":[1,2],"space-job":[3,3]}}');
+        """)
+    topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
+    entries = client.post(
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "experience"}
+    ).json()["data"]
+    for experience in (
+        topics["topic_detail_list"][0]["experiences"][0],
+        get(client, "topic_db").json()["data"]["experiences"][0],
+        entries["entry_detail_list"][0],
+        get(client, "exp-1").json()["data"],
+    ):
+        sources = experience["sources"]
+        expected = [["stored"], ["message-submitter"], ["first-caller"], [], []]
+        assert [source["user_ids"] for source in sources] == expected
+        assert all("role_id" not in source and "user_id" not in source for source in sources)
+    (hit,) = search(client, "cache", relativity=0).json()["data"]["project_mem"]["experiences"]
+    assert [source["user_ids"] for source in hit["sources"]] == expected
+    assert [{k: v for k, v in source.items() if k != "user_ids"} for source in hit["sources"]] == [
+        {"conversation_id": "builder", "message_id": "u"},
+        {"conversation_id": None, "message_id": "a"},
+        {"conversation_id": "builder", "message_id": "t"},
+        {"conversation_id": "second", "message_id": "u"},
+        {"conversation_id": None},
+    ]
+
+
+def test_decision_history_and_progress_keep_per_message_members(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET extra =
+                '{"sources":[{"conversation_id":"builder","message_id":"a","user_ids":["alice","bob"]},
+                             {"conversation_id":"builder","message_id":"u","user_ids":["carol"]}]}'
+            WHERE id IN ('decision-1','event-1');
+            UPDATE project_entries SET extra =
+                '{"sources":[{"conversation_id":"builder","message_id":"u","user_ids":["carol"]}],
+                  "change_sources":[{"conversation_id":"builder","message_id":"a","user_ids":["alice","bob"]}]}'
+            WHERE id='old';
+        """)
+    topic = get(client, "topic_db").json()["data"]
+    ranked = search(client, "release", relativity=0).json()["data"]["project_mem"]
+    for decision in (
+        topic["decisions"][0],
+        get(client, "decision-1").json()["data"],
+        ranked["decisions"][0],
+    ):
+        assert "source" not in decision
+        assert [s["user_ids"] for s in decision["sources"]] == [["alice", "bob"], ["carol"]]
+        prior = decision["history"][0]
+        assert "change_source" not in prior
+        assert prior["sources"][0]["user_ids"] == ["carol"]
+        assert prior["change_sources"][0]["user_ids"] == ["alice", "bob"]
+    for event in (
+        topic["timeline"][0],
+        get(client, "event-1").json()["data"],
+        ranked["timelines"][0],
+    ):
+        assert [s["user_ids"] for s in event["sources"]] == [["alice", "bob"], ["carol"]]
+
+
+@pytest.mark.parametrize("scope", [{"space_id": "A"}, {"topic_id": "topic_db", "type": "decision"}])
+def test_project_list_accepts_both_page_size_names(client, scope):
+    def page(**pagination):
+        response = client.post("/product/get_memory", json={**scope, **pagination})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    assert page(size=1) == page(page_size=1) == page(page_size=1, size=51)
+
+
+@pytest.mark.parametrize("key", ["size", "page_size"])
+def test_personal_list_accepts_page_size_and_keeps_metadata_filter(client, key):
+    condition = {"related_id": {"in": ["author"]}}
+    with patch(
+        "memos.api.handlers.memory_handler.handle_get_memories",
+        return_value=GetMemoryResponse(message="Personal lookup", data={}),
+    ) as handler:
+        response = client.post(
+            "/product/get_memory", json={"mem_cube_id": "cube", key: 3, "filter": condition}
+        )
+    assert response.status_code == 200, response.text
+    req = handler.call_args.kwargs["get_mem_req"]
+    assert req.page_size == 3 and req.filter == condition
+
+
 def test_final_detail_envelopes_and_space_pagination(client, service):
     schema = client.get("/openapi.json").json()
     paths = schema["paths"]
     assert [p["name"] for p in paths["/product/get_memory/{memory_id}"]["get"]["parameters"]] == [
-        "memory_id"
+        "memory_id",
+        "filter",
     ]
     models = schema["components"]["schemas"]
     assert "space_id" not in models["GetMemoryRequest"]["properties"]
     assert set(models["ProjectListRequest"]["properties"]) == {
         "space_id",
         "page",
-        "size",
+        "page_size",
         "filter",
     }
     assert set(models["ProjectEntryListRequest"]["properties"]) == {
         "topic_id",
         "type",
         "page",
-        "size",
+        "page_size",
         "filter",
     }
-    assert set(models["ProjectMessagesRequest"]["properties"]) == {
-        "conversation_id",
-        "space_id",
-        "message_limit_number",
-        "user_id",
-    }
-    topic = client.get("/product/get_memory/topic_db").json()["data"]["topic_detail_list"][0]
+    assert "/product/get_message" not in paths
+    topic = client.get("/product/get_memory/topic_db").json()["data"]
     assert topic["id"] == "topic_db" and topic["sources"] == [
-        {"user_id": ["author"], "conversation_id": "builder", "agent_id": None}
+        {"user_ids": ["author"], "conversation_id": "builder", "agent_id": None}
     ]
-    assert datetime.fromisoformat(topic["create_time"]) == datetime.fromisoformat(
-        "2020-01-01T01:00:00+00:00"
-    )
-    assert datetime.fromisoformat(topic["update_time"]) == datetime.fromisoformat(
-        "2020-01-02T01:00:00+00:00"
-    )
-    assert "rank_time" not in topic and "relativity" not in topic
+    with sql(service.store) as cur:
+        cur.execute("SELECT create_time, update_time FROM topics WHERE id='topic_db'")
+        created, updated = cur.fetchone()
+    assert datetime.fromisoformat(topic["create_time"]) == created
+    assert datetime.fromisoformat(topic["update_time"]) == updated
+    assert not {"domain", "rank_time", "relativity"} & topic.keys()
+    assert "user_labels" not in topic["decisions"][0]
     (experience,) = topic["experiences"]
     assert experience["content"] == "test｜build｜cache" and experience["version"] == 4
     assert set(experience["card"]) == {
@@ -347,22 +480,27 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
         "validation",
         "anchors",
     }
-    item = client.get("/product/get_memory/old").json()["data"]["entry_detail_list"][0]
+    item = client.get("/product/get_memory/old").json()["data"]
     assert item["id"] == "decision-1" and item["history"]
-    assert set(item["source"]) == {"conversation_id", "message_id", "quote"}
-    assert "item_type" not in item
+    assert item["sources"] == [] and "source" not in item
+    assert not {"user_labels", "domain", "item_type"} & item.keys()
     filtered = client.post(
         "/product/get_memory",
-        json={"space_id": "A", "filter": {"update_time": {"lt": "2020-01-03T00:00:00Z"}}},
+        json={"space_id": "A", "filter": {"updated_at": updated.isoformat()}},
     ).json()["data"]
     assert filtered["total"] == 1
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,create_time,update_time)
-          SELECT 'page-'||n,'A','dev','topic','','',now(),now() FROM generate_series(1,51) n""")
+        # Published memory is listed: Add marks a Topic with committed_at once its first
+        # Episode is committed, so fixture Topics carry it too.
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                          create_time,update_time,extra)
+          SELECT 'page-'||n,'A','topic','','',now(),now(),
+                 '{"committed_at":"2020-01-01T00:00:00Z"}'::jsonb
+          FROM generate_series(1,51) n""")
     all_topics = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
     assert set(all_topics) == {"topic_detail_list", "total"}
     assert len(all_topics["topic_detail_list"]) == 10 and all_topics["total"] == 52
-    for params in ({"size": 51}, {"page_size": 10}):
+    for params in ({"size": 51}, {"page_size": 51}):
         assert (
             client.post("/product/get_memory", json={"space_id": "A", **params}).status_code == 422
         )
@@ -370,76 +508,20 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert mixed.status_code == 400
 
 
-@pytest.fixture
-def published_windows(service):
-    """Use the final Add layout while exercising the independent read side."""
-    with sql(service.store) as cur:
-        cur.execute("""
-          ALTER TABLE messages RENAME COLUMN msg_seq TO message_seq;
-          ALTER TABLE messages ADD COLUMN turn_id text, ADD COLUMN chunk_map jsonb DEFAULT '{}';
-          DROP TABLE add_jobs;
-          CREATE TABLE add_jobs (
-             job_kind text, project_id text, conversation_key text, accept_time timestamptz,
-             scope_ranges jsonb, index_progress jsonb, window_key text, window_data jsonb, embedding vector(3)
-          );
-          INSERT INTO add_jobs(job_kind,project_id,conversation_key,accept_time,scope_ranges,index_progress)
-          VALUES ('accept','tenant','builder',now(),
-             '[{"space_id":"A","domain_id":"dev","first_seq":1,"last_seq":2},
-               {"space_id":"A","domain_id":"ops","first_seq":3,"last_seq":3},
-               {"space_id":"B","domain_id":"b","first_seq":2,"last_seq":4}]',
-             '{"window_keys":["all","first-two","other-model","no-vector"]}');
-          UPDATE messages SET turn_id='u' WHERE conversation_key='builder';
-          UPDATE messages SET chunk_map='{"/content":[
-              {"chunk_index":0,"start_offset":0,"end_offset":18,"content":"verbose output ERR"},
-              {"chunk_index":1,"start_offset":16,"end_offset":21,"content":"RR409"}
-          ]}' WHERE message_id='t';
-          UPDATE messages SET tool_calls='[{"id":"call","function":{"name":"build","arguments":"𠮷路径-ERR409"}}]'
-            WHERE message_id='t';
-          INSERT INTO add_jobs(job_kind,project_id,conversation_key,window_key,window_data,embedding)
-          SELECT 'window','tenant','builder',key,
-            jsonb_build_object('content',key,'model_id',model_id,'source_refs',refs::jsonb,
-                               'first_seq',1,'last_seq',3),vec::vector
-          FROM (VALUES
-             ('all','fixture','[{"message_id":"u","source_path":"/content","start":0,"end":3},
-                                {"message_id":"a","source_path":"/content","start":0,"end":4}]','[1,0,0]'),
-             ('first-two','fixture','[{"message_id":"u","source_path":"/content","start":0,"end":3},
-                     {"message_id":"t","source_path":"/tool_calls/0/function/arguments","start":0,"end":3}]','[1,0,0]'),
-             ('other-model','other','[{"message_id":"t","source_path":"/content","start":0,"end":3}]','[1,0,0]'),
-             ('unlinked','fixture','[{"message_id":"t","source_path":"/content","start":0,"end":3}]','[1,0,0]'),
-             ('no-vector','fixture','[{"message_id":"t","source_path":"/content","start":0,"end":3}]',NULL)
-          ) rows(key,model_id,refs,vec);
-        """)
-    return service
-
-
-def test_published_windows_require_all_sources_in_one_authorized_space_and_domain(
-    client, published_windows
-):
-    data = search(client, space_ids=["A", "B"]).json()["data"]["project_mem"]
-    hits = {row["message_id"]: row for row in data["messages"]}
-    assert hits == {
-        "u": {"message_id": "u", "conversation_id": "builder", "content": "rel", "relativity": 1},
-        "t": {
-            "message_id": "t",
-            "conversation_id": "builder",
-            "content": "𠮷路径",
-            "relativity": 1,
-        },
-    }
-    assert not search(client, space_ids="B").json()["data"]["project_mem"]["messages"]
+def test_grep_and_read_source_authorization_pagination_and_unicode(service):
+    store = service.store
     scope = Scope("tenant", ("A",))
-    detail = published_windows.store.get(scope, "first-two", "window", "builder")
-    assert {ref["message_id"] for ref in detail["source_refs"]} == hits.keys()
-    with sql(published_windows.store) as cur:
-        cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='A'")
-    assert published_windows.store.get(scope, "first-two", "window", "builder") is None
-
-
-def test_grep_and_read_source_authorization_pagination_and_unicode(published_windows):
-    store = published_windows.store
-    scope = Scope("tenant", ("A",), domain_ids=frozenset({"dev"}))
     with sql(store) as cur:
-        cur.execute("UPDATE messages SET content=repeat('ERR409 ', 20) WHERE message_id='u'")
+        cur.execute("""
+          UPDATE messages SET content=repeat('ERR409 ', 20), source_end=140
+          WHERE id='row-u';
+          INSERT INTO messages(id,project_id,conversation_key,message_id,message_seq,turn_seq,
+                               chunk_seq,role,tool_name,tool_call_id,chunk_kind,prefix,source_path,
+                               source_start,source_end,content,token_count,chat_time,accept_time,
+                               task_id)
+          VALUES ('row-t-call','tenant','builder','t',2,1,5,'tool','build','call','tool','',
+                  '/tool_calls/0/function/arguments',0,10,'𠮷路径-ERR409',5,now(),now(),'job');
+        """)
     assert store.grep_messages(scope, "err409") == {"matches": [], "next_cursor": None}
     body = {"conversation_id": "builder", "pattern": "err409", "ignore_case": True}
     result = store.grep_messages(scope, **body)
@@ -462,7 +544,8 @@ def test_grep_and_read_source_authorization_pagination_and_unicode(published_win
         limit=2,
     )
     assert page["content"] == "路径" and page["next_start"] == 3
-    assert store.read_message(scope, "builder", "a", "/content") is None
+    # Space B's Episode covers message_seq 2..4 of the conversation, not u (seq 1).
+    assert store.read_message(Scope("tenant", ("B",)), "builder", "u", "/content") is None
     assert store.read_message(Scope("other", ("C",)), "builder", "t", "/content") is None
 
 
@@ -471,31 +554,87 @@ def test_lexical_survives_unavailable_or_wrong_dimension_embedding(client, servi
     service.embed = embedding
     data = search(client).json()["data"]["project_mem"]
     assert data["topics"]
-    assert not data["messages"]
+    # Message rows are matched lexically even when the query vector cannot be used.
+    assert {hit["message_id"] for hit in data["messages"]} == {"u"}
 
 
-def test_domain_tenant_clear_and_partial_scope(client, service):
+@pytest.mark.parametrize("embedding", [None, lambda _: Vector(model="fixture", values=[1, 0])])
+def test_search_reads_open_episode_rows_without_working_embeddings(client, service, embedding):
+    service.embed = embedding
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE messages SET content='前缀𠮷 release plan', source_end=16
+            WHERE project_id='tenant' AND conversation_key='builder' AND message_id='u';
+            INSERT INTO add_jobs
+                (episode_id,space_id,conversation_key,user_id,task_ids,accept_time)
+            VALUES ('ep','A','builder','author',ARRAY['job'],now());
+            INSERT INTO messages
+                (id,project_id,conversation_key,message_id,message_seq,turn_seq,chunk_seq,role,
+                 tool_name,tool_call_id,chunk_kind,prefix,source_path,source_start,source_end,
+                 content,token_count,attachment,chat_time,accept_time,task_id)
+            VALUES ('row-t-attachment','tenant','builder','t',2,1,5,'tool','build','call',
+                    'attachment','','/attachments/0/text',8,20,'lanternstamp',1,
+                    '{"part_index":0,"type":"file","status":"done"}',now(),now(),'job');
+        """)
+
+    response = search(client, space_ids=["A", "B"])
+    assert response.status_code == 200
+    messages = response.json()["data"]["project_mem"]["messages"]
+    assert {(hit["conversation_id"], hit["message_id"]): hit["content"] for hit in messages} == {
+        ("builder", "u"): "前缀𠮷 release plan",
+        ("second", "u"): "release release release",
+        ("builder", "x"): "hidden release",
+    }
+    for query, content in (("ERR409", "verbose output ERR409"), ("lanternstamp", "lanternstamp")):
+        response = search(client, query=query, memory_limit_number=1)
+        assert response.status_code == 200
+        [hit] = response.json()["data"]["project_mem"]["messages"]
+        assert (hit["message_id"], hit["content"]) == ("t", content)
+    # Space B's partial Episode covers builder messages 2..4, so only x is visible there.
+    response = search(client, space_ids="B")
+    assert response.status_code == 200
+    assert [hit["message_id"] for hit in response.json()["data"]["project_mem"]["messages"]] == [
+        "x"
+    ]
+    # Like Topic reads, message rows follow the requested Spaces, so C only shows its own
+    # project's row and never the tenant's.
+    response = search(client, space_ids="C")
+    assert response.status_code == 200
+    assert [
+        (hit["conversation_id"], hit["content"])
+        for hit in response.json()["data"]["project_mem"]["messages"]
+    ] == [("builder", "foreign release")]
+
+
+def test_tenant_clear_and_partial_scope(client, service):
     assert search(client, space_ids=["A", "C"]).status_code == 200
     assert search(client, space_ids=["A", "missing"]).status_code == 404
     with sql(service.store) as cur:
+        # clear_space stamps clear_time, drops the Topics and the Episodes that granted reads.
         cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='A'")
         cur.execute("DELETE FROM topics WHERE space_id='A'")
+        cur.execute("DELETE FROM episodes WHERE space_id='A'")
     data = search(client).json()["data"]
     assert all(not hits for hits in data["project_mem"].values())
-    assert "topic_detail_list" not in (get(client, "topic_db").json().get("data") or {})
+    assert get(client, "topic_db").json()["data"] == {}
 
 
-def test_read_and_list_contract(client):
+def test_read_and_list_contract(client, service):
+    with sql(service.store) as cur:
+        cur.execute(
+            "UPDATE topics SET create_time='2020-01-01T05:00:00Z', "
+            "update_time='2020-01-02T05:00:00Z'"
+        )
     project = search(client).json()["data"]["project_mem"]
     (topic,) = project["topics"]
     (decision,) = project["decisions"]
-    assert (decision["id"], topic["domain"]) == ("decision-1", "开发")
+    assert (decision["id"], topic["id"]) == ("decision-1", "topic_db")
+    assert decision["topic_ids"] == [topic["id"]]
     (timeline,) = project["timelines"]
     assert set(timeline) == {
         "id",
-        "topic_id",
+        "topic_ids",
         "space_id",
-        "domain",
         "content",
         "create_time",
         "user_ids",
@@ -503,10 +642,16 @@ def test_read_and_list_contract(client):
         "relativity",
     }
     assert decision["history"][0]["reason"] is None
-    detail = get(client, "topic_db").json()["data"]["topic_detail_list"][0]
+    detail = get(client, "topic_db").json()["data"]
     assert detail["experiences"][0]["card"]["principle"] == "cache"
     listing = client.post(
-        "/product/get_memory", json={"space_id": "A", "filter": {"related_id": "author"}}
+        "/product/get_memory",
+        json={
+            "space_id": "A",
+            "filter": {
+                "and": [{"created_at": {"gte": "2020-01-01"}}, {"updated_at": {"lt": "2020-01-03"}}]
+            },
+        },
     ).json()["data"]
     assert listing["total"] == 1 and listing["topic_detail_list"][0]["id"] == "topic_db"
     assert listing["topic_detail_list"][0]["sources"]
@@ -524,54 +669,20 @@ def test_read_and_list_contract(client):
     assert search(client, views=["trajectory"]).status_code == 400
 
 
-def test_conversation_message_read_is_scoped(client, published_windows):
-    msgs = client.post(
-        "/product/get_message",
-        json={"conversation_id": "builder", "space_id": "A", "message_limit_number": 2},
-    ).json()["data"]
-    tool, reply = msgs["message_detail_list"]
-    assert [tool["message_id"], reply["message_id"]] == ["t", "a"]
-    assert (tool["tool_name"], tool["tool_args"]) == ("build", "𠮷路径-ERR409")
-    assert (
-        client.post(
-            "/product/get_message", json={"space_id": "missing", "conversation_id": "builder"}
-        ).status_code
-        == 404
+def test_conversation_reads_go_through_episode_grants(client, service):
+    removed = client.post(
+        "/product/get_message", json={"conversation_id": "builder", "space_id": "A"}
     )
-
-
-def test_conversation_read_reports_cross_project_ambiguity(client, published_windows):
-    with sql(published_windows.store) as cur:
-        cur.execute("""INSERT INTO domains(id, space_id, domain) VALUES ('c', 'C', '开发');
-            INSERT INTO add_jobs(job_kind, project_id, conversation_key, accept_time, scope_ranges)
-            VALUES ('accept', 'other', 'builder', now(),
-                '[{"space_id":"C","domain_id":"c","first_seq":1,"last_seq":1}]')""")
-    response = client.post("/product/get_message", json={"conversation_id": "builder"})
-    assert response.status_code == 409
-    assert "reason" not in response.json()
-    response = client.post(
-        "/product/get_message", json={"conversation_id": "builder", "space_id": "C"}
-    )
-    assert [m["content"] for m in response.json()["data"]["message_detail_list"]] == [
-        "foreign release"
-    ]
-
-
-def test_conversation_reads_require_published_source_grants(client, service):
-    response = client.post(
-        "/product/get_message", json={"space_id": "A", "conversation_id": "builder"}
-    )
-    assert response.status_code == 500
-    assert response.json() == {
-        "code": 500,
-        "message": "Project source data is unavailable",
-        "data": None,
-    }
+    assert removed.status_code == 404
     scope = Scope("tenant", ("A",))
-    with pytest.raises(EvidenceUnavailableError):
-        service.store.read_message(scope, "builder", "u", "/content")
-    with pytest.raises(EvidenceUnavailableError):
-        service.store.grep_messages(scope, "release")
+    page = service.store.read_message(scope, "builder", "u", "/content")
+    assert page["content"] == "release plan" and page["next_start"] is None
+    found = service.store.grep_messages(scope, "release")["matches"]
+    # x (seq 4) lies outside Space A's Episodes; second/u is granted by ep2.
+    assert {(m["conversation_key"], m["source_ref"]["message_id"]) for m in found} == {
+        ("builder", "u"),
+        ("second", "u"),
+    }
 
 
 def test_timeout_in_personal_recall_keeps_project_results(client):
@@ -601,9 +712,9 @@ def test_project_search_latency(client, service):
     with sql(service.store) as cur:
         # The request's SQL timeout does not apply to building the benchmark fixture.
         cur.execute("SET LOCAL statement_timeout=0")
-        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
                           create_time,update_time,embedding)
-                       SELECT 'bench-'||n, 'A','dev','bench-'||n,'bench','',now(),now(),
+                       SELECT 'bench-'||n, 'A','bench-'||n,'bench','',now(),now(),
                               ARRAY[0,1,n/10000.0]::vector
                        FROM generate_series(1,10000) n""")
         cur.execute("ANALYZE topics")
@@ -612,11 +723,13 @@ def test_project_search_latency(client, service):
         start = time.perf_counter()
         data = search(client).json()["data"]
         samples.append((time.perf_counter() - start) * 1000)
-        assert data["project_mem"]["messages"] == []
+        assert data["project_mem"]["messages"]
         assert data["project_mem"]["topics"][0]["id"] == "topic_db"
     p95 = sorted(samples[1:])[47]
     print(f"Project HTTP search (10,000 topics): p95 {p95:.1f} ms")
-    assert p95 <= 500
+    # A shared remote database pays a network round trip per query: the same scale that
+    # widens the retrieval budget widens this bound, so it still catches real regressions.
+    assert p95 <= budget(500)
 
 
 def test_mixed_request_preserves_core_result_buckets_and_personal_id_fallback(client):
@@ -677,11 +790,12 @@ def test_mixed_request_preserves_core_result_buckets_and_personal_id_fallback(cl
 def test_topic_current_session_boost_threshold_and_page_bounds(client, service):
     service.embed = None
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO topics(id,space_id,domain_id,topic_name,topic_summary,topic_description,
-                          conversation_ids,create_time,update_time)
-                       SELECT 't-'||n,'A','dev','repair','', '',
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                          conversation_ids,create_time,update_time,extra)
+                       SELECT 't-'||n,'A','repair','', '',
                               CASE WHEN n=29 THEN '{builder}'::text[] ELSE '{}'::text[] END,
-                              now(), now() FROM generate_series(1,29) n""")
+                              now(), now(), '{"committed_at":"2020-01-01T00:00:00Z"}'::jsonb
+                       FROM generate_series(1,29) n""")
 
     def items(**kwargs):
         return search(client, "repair", **kwargs).json()["data"]["project_mem"]["topics"]
@@ -719,8 +833,8 @@ def test_project_tool_input_survives_api_validation():
 
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     with sql(service.store) as cur:
-        cur.execute("""INSERT INTO project_entries(id,topic_id,space_id,entry_type,content,chat_time,update_time,extra)
-                       SELECT kind||n, 'topic_db', 'A', kind, 'entry '||n, now()+n*interval '1 day',
+        cur.execute("""INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,update_time,extra)
+                       SELECT kind||n, ARRAY['topic_db'], 'A', kind, 'entry '||n, now()+n*interval '1 day',
                               now()+(8-n)*interval '1 day',
                               CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END
                        FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n;
@@ -760,3 +874,184 @@ def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
 )
 def test_invalid_listing_does_not_fall_through_to_personal_memory(client, params):
     assert client.post("/product/get_memory", json=params).status_code == 422
+
+
+@pytest.mark.parametrize("kind", ["decision", "experience", "timeline"])
+def test_entry_list_time_filter_and_direct_detail(client, kind):
+    body = {"topic_id": "topic_db", "type": kind}
+    before = {"updated_at": {"lt": "2000-01-01"}}
+    after = {"created_at": {"gte": "2000-01-01"}}
+
+    def page(filters):
+        response = client.post("/product/get_memory", json={**body, "filter": filters})
+        assert response.status_code == 200
+        return response.json()["data"]
+
+    assert page({"and": [after, before]}) == {"total": 0, "entry_detail_list": []}
+    result = page({"and": [after, {"or": [before, after]}]})
+    assert result["total"] == 1
+    (entry,) = result["entry_detail_list"]
+    assert "user_labels" not in entry
+    assert get(client, entry["id"]).json()["data"] == {
+        **entry,
+        "topic_ids": ["topic_db"],
+        "space_id": "A",
+        "topic_name": "release",
+    }
+
+
+@pytest.mark.parametrize("scope", [{"space_id": "A"}, {"topic_id": "topic_db", "type": "decision"}])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"related_id": "author"},
+        {"create_time": {"gte": "2020-01-01"}},
+        {"or": [{"domain": "dev"}]},
+        {"and": "invalid"},
+        {"updated_at": {"in": []}},
+        {"related_id": {"in": ["author"]}},
+        {"or": [{"created_at": "2019-01-01"}, {"related_id": "author"}]},
+        {"and": [{"created_at": {"gte": "yesterday"}}]},
+    ],
+)
+def test_invalid_project_time_filter(client, scope, invalid):
+    response = client.post("/product/get_memory", json={**scope, "filter": invalid})
+    assert response.status_code == 400
+    assert response.json()["reason"] == "INVALID_FILTER"
+
+
+def test_project_search_time_window(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET create_time='2021-01-01Z', update_time='2021-02-01Z';
+            UPDATE project_entries SET create_time='2021-01-01Z', update_time='2021-02-01Z';
+            UPDATE messages SET create_time='2021-01-01Z', update_time='2021-02-01Z',
+                                embedding='[1,0,0]';
+            UPDATE episodes SET create_time='2021-01-01Z',
+                                first_chat_time='2021-01-01Z', last_chat_time='2021-02-01Z';
+        """)
+
+    def hits(condition):
+        response = search(client, filter=condition)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]["project_mem"]
+
+    matched = hits({"and": [{"created_at": {"lt": "2021-02-01"}}, {"updated_at": "2021-02-01"}]})
+    assert [row["id"] for row in matched["topics"]] == ["topic_db"]
+    assert matched["decisions"] and matched["messages"] and matched["episodes"]
+    for condition in (
+        {"created_at": {"gte": "2021-02-01"}},
+        {"or": [{"updated_at": {"gt": "2021-02-01"}}, {"updated_at": {"lt": "2021-02-01"}}]},
+    ):
+        assert not any(hits(condition).values())
+
+
+def test_project_filter_uses_the_returned_decision_and_message_timestamps(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET update_time='2021-02-01Z';
+            UPDATE project_entries SET update_time='2021-02-01Z';
+            UPDATE project_entries SET update_time='2020-01-01Z' WHERE id='decision-1';
+            UPDATE messages SET update_time='2020-01-01Z';
+        """)
+    condition = {"project": {"and": [{"updated_at": {"gte": "2021-02-01"}}]}}
+    result = search(client, filter=condition).json()["data"]["project_mem"]
+    assert [row["id"] for row in result["topics"]] == ["topic_db"]
+    assert result["timelines"]
+    assert not result["decisions"] and not result["messages"]
+
+
+def test_project_search_rejects_unsupported_filter(client):
+    response = search(client, filter={"and": [{"related_id": "fixture"}]})
+    assert response.status_code == 400
+    assert response.json()["reason"] == "INVALID_FILTER"
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_project_search_does_not_filter_entries_by_parent_topic(client, service, semantic):
+    if not semantic:
+        service.embed = None
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET create_time='2020-01-01Z', update_time='2020-02-01Z';
+            UPDATE project_entries SET create_time='2021-01-01Z', update_time='2021-02-01Z',
+                content='release ' || content, embedding='[1,0,0]' WHERE parent_decision_id IS NULL;
+            UPDATE project_entries SET create_time='2019-01-01Z' WHERE id='old';
+        """)
+    response = search(
+        client,
+        query="lemniscate" if semantic else "release",
+        filter={
+            "and": [
+                {"created_at": {"gte": "2021-01-01T00:00:00Z"}},
+                {"updated_at": "2021-02-01T00:00:00Z"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["data"]["project_mem"]
+    assert result["topics"] == []
+    assert [row["id"] for row in result["decisions"]] == ["decision-1"]
+    assert result["decisions"][0]["history"][0]["create_time"].startswith("2019-")
+    assert [row["id"] for row in result["experiences"]] == ["exp-1"]
+    assert [row["id"] for row in result["timelines"]] == ["event-1"]
+
+
+def test_project_detail_and_topic_list_filter_only_the_returned_object(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET create_time='2021-01-01Z', update_time='2021-02-01Z';
+            UPDATE project_entries SET create_time='2019-01-01Z', update_time='2019-02-01Z';
+        """)
+    topic_time = {
+        "and": [{"created_at": "2021-01-01T00:00:00Z"}, {"updated_at": "2021-02-01T00:00:00Z"}]
+    }
+    entry_time = {"created_at": "2019-01-01T00:00:00Z"}
+
+    def detail(memory_id, condition):
+        return client.get(
+            f"/product/get_memory/{memory_id}", params={"filter": json.dumps(condition)}
+        )
+
+    topic = detail("topic_db", topic_time)
+    assert topic.status_code == 200, topic.text
+    assert topic.json()["data"] == get(client, "topic_db").json()["data"]
+    assert topic.json()["data"]["decisions"][0]["id"] == "decision-1"
+    assert detail("topic_db", entry_time).status_code == 404
+    assert detail("decision-1", topic_time).status_code == 404
+    decision = detail("decision-1", entry_time)
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["data"] == get(client, "decision-1").json()["data"]
+    assert detail("topic_db", {"other": "unexpected"}).json()["reason"] == "INVALID_FILTER"
+
+    page = client.post("/product/get_memory", json={"space_id": "A", "filter": topic_time})
+    assert page.status_code == 200, page.text
+    (preview,) = page.json()["data"]["topic_detail_list"]
+    assert preview["decisions"][0]["id"] == "decision-1"
+    for field in ("create_time", "update_time"):
+        assert preview[field] == topic.json()["data"][field]
+
+
+def test_topic_and_decision_detail_return_stored_update_time(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET update_time='2021-05-03T01:02:03.123456Z';
+            UPDATE project_entries SET update_time='2021-05-04T01:02:03.654321Z'
+            WHERE id='decision-1';
+        """)
+    topic = get(client, "topic_db").json()["data"]
+    decision = get(client, "decision-1").json()["data"]
+    decision_page = client.post(
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "decision"}
+    ).json()["data"]["entry_detail_list"]
+    preview = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
+        "topic_detail_list"
+    ][0]
+    for view in (topic, preview):
+        assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
+            "2021-05-03T01:02:03.123456Z"
+        )
+    for view in (decision, topic["decisions"][0], preview["decisions"][0], decision_page[0]):
+        assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
+            "2021-05-04T01:02:03.654321Z"
+        )

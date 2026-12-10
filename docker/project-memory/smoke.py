@@ -49,11 +49,9 @@ def post(client: httpx.Client, path: str, payload: dict) -> dict | list:
     return response_data(client.post(path, json=payload))
 
 
-def status_response(client: httpx.Client, task_id: str, project_id: str = PROJECT):
+def status_response(client: httpx.Client, task_id: str):
     # Without user_id the endpoint reads the project-memory task (the gateway's lookup).
-    return client.get(
-        "/product/scheduler/status", params={"task_id": task_id, "project_id": project_id}
-    )
+    return client.get("/product/scheduler/status", params={"task_id": task_id})
 
 
 def task_status(client: httpx.Client, task_id: str) -> dict:
@@ -65,17 +63,12 @@ def project_result(status: dict) -> dict:
 
 
 def wait_closed(client: httpx.Client, task_id: str, timeout: float) -> dict:
-    """Wait until the server reports the Add complete: every Episode holding it has finished.
-
-    Status alone reads completed while an Episode is still collecting Turns, so an open
-    Episode must also report no open messages of the Task.
-    """
+    """Wait for all Episodes of this Add to finish."""
     deadline = time.monotonic() + timeout
     while True:
         state = task_status(client, task_id)
         require(state["status"] != "failed", f"Project Add failed: {project_result(state)}")
-        result = project_result(state)
-        if state["status"] == "completed" and result["open_episode_messages"] == 0:
+        if state["status"] == "completed":
             return state
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -124,20 +117,7 @@ def add(client: httpx.Client, body: dict) -> dict:
 
 def assert_open(client: httpx.Client, task_id: str) -> None:
     state = task_status(client, task_id)
-    require(state["status"] == "completed", f"Open Episode should remain buffered: {state}")
-    count = project_result(state)["open_episode_messages"]
-    require(count == 2, f"One Turn in two Spaces should report two open messages, got {count}")
-
-
-def assert_source(
-    client: httpx.Client, conversation: str, spaces: list[str], turns: list[dict]
-) -> None:
-    original = [message for turn in turns for message in turn["messages"]]
-    expected = [(message["message_id"], message["content"]) for message in original]
-    for scope in [{}, *({"space_id": space} for space in spaces)]:
-        data = post(client, "/product/get_message", {"conversation_id": conversation, **scope})
-        replayed = [(item["message_id"], item["content"]) for item in data["message_detail_list"]]
-        require(replayed == expected, "Original messages were duplicated, omitted or changed")
+    require(state["status"] == "in_progress", f"Open Episode should remain buffered: {state}")
 
 
 def run_smoke(
@@ -187,19 +167,14 @@ def run_smoke(
         assert_open(peer, task)
         replay = {**first, "task_id": str(uuid4())}
         require(add(peer, replay)["task_id"] == task, "Exact replay returned a new Task ID")
-        assert_source(client, conversation, spaces, [first])
 
         conflicting = deepcopy(replay)
         conflicting["messages"][0]["content"] += " 同一个 ID 的正文发生变化。"
         rejected = peer.post("/product/add", json=conflicting)
         require(rejected.status_code == 409, f"Conflicting replay returned {rejected.status_code}")
-        foreign = status_response(peer, task, project_id=f"{PROJECT}-other")
-        require(
-            foreign.status_code == 404, f"Another project's Task returned {foreign.status_code}"
-        )
-        print(
-            "PASS shared open receipt, source deduplication, replay conflict and project isolation"
-        )
+        missing = status_response(peer, str(uuid4()))
+        require(missing.status_code == 404, f"Unknown Task returned {missing.status_code}")
+        print("PASS shared open receipt, replay deduplication, conflict and unknown task lookup")
 
         end = payload(
             run_id,
@@ -228,10 +203,9 @@ def run_smoke(
         require(new_task != task, "Continuing the conversation reused the closed Task")
         assert_open(peer, new_task)
         require(
-            project_result(task_status(peer, task))["open_episode_messages"] == 0,
+            task_status(peer, task)["status"] == "completed",
             "Closed Task reopened",
         )
-        assert_source(peer, conversation, spaces, [first, end, continued])
         print("PASS explicit Episode closure and same-conversation continuation")
 
         if require_topic:
@@ -246,13 +220,13 @@ def run_smoke(
                     {
                         "user_id": USER,
                         "space_ids": [space],
-                        "conversation_id": f"{run_id}:recall",
+                        "session_id": f"{run_id}:recall",
                         "include_memory_view": ["project"],
                         "query": expected["topic_name"],
                     },
                 )
                 require(
-                    any(t["id"] == expected["id"] for t in recalled["topic_detail_list"]),
+                    any(t["id"] == expected["id"] for t in recalled["project_mem"]["topics"]),
                     f"Search did not return the committed Topic in Space {space}",
                 )
             print("PASS committed Topics retrieved from another conversation in both Spaces")
