@@ -28,24 +28,10 @@ CREATE TABLE IF NOT EXISTS project_memory.spaces (
 -- 按项目列出空间
 CREATE INDEX IF NOT EXISTS idx_spaces_project ON project_memory.spaces (project_id);
 
--- 领域
-CREATE TABLE IF NOT EXISTS project_memory.domains (
-    id              TEXT PRIMARY KEY,                       -- 内部 domain_id
-    space_id        TEXT NOT NULL,
-    domain          TEXT NOT NULL,                          -- 对外领域名称
-    description     TEXT NOT NULL DEFAULT '',
-    create_time     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    update_time     TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,  -- 删除空间时级联删除领域
-    UNIQUE (space_id, domain),
-    UNIQUE (space_id, id)                                   -- 供主题表做同空间外键
-);
-
 -- 主题
 CREATE TABLE IF NOT EXISTS project_memory.topics (
     id                  TEXT PRIMARY KEY,                       -- 主题 ID，存储层生成，以 topic_ 开头
     space_id            TEXT NOT NULL,                          -- 所属空间
-    domain_id           TEXT NOT NULL,                          -- 所属领域，须属于同一空间
     topic_name          TEXT NOT NULL,                          -- 名称
     topic_summary       TEXT NOT NULL,                          -- 摘要
     topic_description   TEXT NOT NULL,                          -- 描述
@@ -69,13 +55,12 @@ CREATE TABLE IF NOT EXISTS project_memory.topics (
     anchor_keys         TEXT[] NOT NULL DEFAULT '{}',           -- 由 anchors 派生的检索键，与 anchors 同次写入
 
     UNIQUE (space_id, id),                                      -- 供条目表做同空间外键
-    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,  -- 删除空间时级联删除主题
-    FOREIGN KEY (space_id, domain_id) REFERENCES project_memory.domains (space_id, id)  -- 领域被引用时禁止删除
+    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE   -- 删除空间时级联删除主题
 );
+-- 空间内按更新时间分页
+CREATE INDEX IF NOT EXISTS idx_topics_space_updated ON project_memory.topics (space_id, update_time DESC, id);
 -- 空间内按会话时间（last_chat_time）分页
 CREATE INDEX IF NOT EXISTS idx_topics_space_last_chat   ON project_memory.topics (space_id, last_chat_time DESC, id);
--- 空间内按领域筛选、检查领域引用
-CREATE INDEX IF NOT EXISTS idx_topics_space_domain      ON project_memory.topics (space_id, domain_id);
 -- 同会话召回、search 的 conversation_id 优先（conversation_ids @> ARRAY[:conversation_id]）
 CREATE INDEX IF NOT EXISTS idx_topics_conversation_ids  ON project_memory.topics USING gin (conversation_ids);
 -- 主题向量召回
@@ -85,10 +70,11 @@ CREATE INDEX IF NOT EXISTS idx_topics_search_tsv        ON project_memory.topics
 -- 锚点召回（待算法确定）
 CREATE INDEX IF NOT EXISTS idx_topics_anchor_keys       ON project_memory.topics USING gin (anchor_keys);
 
--- 条目：决策、经验、演变轨迹各一行；决策的旧结论（status 1）与冲突项（status 2）为挂在所属决策下的子行
+-- 条目：决策、经验、演变轨迹各一行；决策的旧结论（status 1）与冲突项（status 2）为挂在所属决策下的子行。
+-- 一条条目可以挂多个主题（同一个结论被多段工作引用），因此主题是数组，不是外键。
 CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     id                  TEXT PRIMARY KEY,                       -- 条目 ID，可单独读取
-    topic_id            TEXT NOT NULL,                          -- 所属主题
+    topic_ids           TEXT[] NOT NULL,                        -- 所属主题，至少一个；一条条目可挂多个主题
     space_id            TEXT NOT NULL,                          -- 所属空间
     entry_type          TEXT NOT NULL CHECK (entry_type IN ('decision', 'experience', 'timeline')),
     status              SMALLINT NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2)),  -- 0 active / 1 archived / 2 conflict
@@ -105,63 +91,92 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
         to_tsvector('project_memory.zh', content)
     ) STORED,
 
-    FOREIGN KEY (space_id, topic_id)
-        REFERENCES project_memory.topics (space_id, id) ON DELETE CASCADE,          -- 删除主题时级联删除条目
-    UNIQUE (topic_id, id),
-    FOREIGN KEY (topic_id, parent_decision_id)
-        REFERENCES project_memory.project_entries (topic_id, id) ON DELETE CASCADE,  -- 子行与所属决策同主题；父行须为 status = 0 的决策，由存储层保证
+    FOREIGN KEY (space_id)
+        REFERENCES project_memory.spaces (id) ON DELETE CASCADE,                    -- 删除空间时级联删除条目
+    FOREIGN KEY (parent_decision_id)
+        REFERENCES project_memory.project_entries (id) ON DELETE CASCADE,            -- 子行随所属决策删除；父行须为 status = 0 的决策，由存储层保证
+    CHECK (cardinality(topic_ids) > 0),                                             -- 至少挂一个主题
     CHECK (status <> 2 OR entry_type = 'decision'),                                 -- 只有决策有冲突项
     CHECK ((entry_type = 'decision' AND status <> 0) = (parent_decision_id IS NOT NULL))  -- 决策的旧结论、冲突项必须挂到所属决策
 );
--- 按主题读取当前条目，并按 chat_time 排序
-CREATE INDEX IF NOT EXISTS idx_entries_topic_chat ON project_memory.project_entries (topic_id, entry_type, status, chat_time DESC, id);
+-- 按主题读取当前条目（`%s = ANY(topic_ids)`）与条目的主题归属
+CREATE INDEX IF NOT EXISTS idx_entries_topic ON project_memory.project_entries USING gin (topic_ids);
+-- 空间内按类型、状态、时间筛选（跨主题的条目召回与列表）
+CREATE INDEX IF NOT EXISTS idx_entries_space_type ON project_memory.project_entries (space_id, entry_type, status, chat_time);
 -- 读取一条决策的旧结论与冲突项
 CREATE INDEX IF NOT EXISTS idx_entries_parent     ON project_memory.project_entries (parent_decision_id, status, chat_time) WHERE parent_decision_id IS NOT NULL;
--- 空间内按类型、状态筛选
-CREATE INDEX IF NOT EXISTS idx_entries_space_type ON project_memory.project_entries (space_id, entry_type, status);
 -- 条目向量召回
 CREATE INDEX IF NOT EXISTS idx_entries_embedding  ON project_memory.project_entries USING hnsw (embedding vector_cosine_ops);
 -- 条目全文召回
 CREATE INDEX IF NOT EXISTS idx_entries_search_tsv ON project_memory.project_entries USING gin (search_tsv);
 
--- 原文：每条消息存一份，多个 Space 共用；由 Add 插件的存储读写
+-- 原文：一行保存一条消息某个字段的一个片段，多个 Space 共用一份；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.messages (
+    id                  TEXT PRIMARY KEY,                       -- 行 ID
     project_id          TEXT NOT NULL,                          -- 租户
     conversation_key    TEXT NOT NULL,                          -- 会话 ID；没传时为 task:{task_id}
     message_id          TEXT NOT NULL,                          -- 调用方消息 ID，缺省由受理生成
-    msg_seq             BIGINT NOT NULL,                        -- 会话内序号，从 1 开始，受理时分配
-    role                TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'system')),
-    role_id             TEXT,                                   -- 发言成员外部 ID；user 消息没传时填调用方 user_id
-    role_name           TEXT,                                   -- 发言成员显示名
-    agent_id            TEXT,                                   -- 调用方 agent_id；没传为空
-    content             TEXT NOT NULL,                          -- 清洗后的正文，完整保存，不截断
-    tool_calls          JSONB,                                  -- 工具调用原样
-    tool_call_id        TEXT,                                   -- tool 消息对应的调用 ID
-    chat_time           TIMESTAMPTZ NOT NULL,                   -- 消息发生时间
+    message_seq         BIGINT NOT NULL,                        -- 消息会话内序号，受理时分配
+    turn_seq            BIGINT NOT NULL,                        -- 会话内 turn 序号，受理时分配
+    chunk_seq           INT NOT NULL,                           -- 会话内行序号，按写入顺序分配
+    role                TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool')),
+    agent_id            TEXT,                                   -- 请求的 info.related_id；没传为空
+    tool_name           TEXT,                                   -- 工具名
+    tool_call_id        TEXT,                                   -- 工具调用 ID
+    chunk_kind          TEXT NOT NULL CHECK (chunk_kind IN ('dialog', 'tool', 'code', 'attachment')),
+    prefix              TEXT NOT NULL DEFAULT '',               -- 模板前缀：时间、role、工具名或路径
+    source_path         TEXT NOT NULL,                          -- /content、/tool_calls/<i>/function/arguments、/attachments/<i>/text
+    source_start        INT NOT NULL,                           -- 原字段码点区间起点（含）
+    source_end          INT NOT NULL,                           -- 原字段码点区间终点（不含）
+    content             TEXT NOT NULL,                          -- 片段正文：原字段切片；注入块已在受理时删除
+    token_count         INT NOT NULL,
+    attachment          JSONB,                                  -- 仅 attachment 行：附件元数据与解析状态
+    embedding           vector({embedding_dimension}),          -- 本行向量
+    embed_status        TEXT NOT NULL DEFAULT 'pending' CHECK (embed_status IN ('pending', 'done', 'failed', 'skipped')),
+    embed_attempt       INT NOT NULL DEFAULT 0,
+    turn_embedding      vector({embedding_dimension}),          -- 所属 turn 的向量，同 turn 各行相同
+    turn_embed_status   TEXT NOT NULL DEFAULT 'pending' CHECK (turn_embed_status IN ('pending', 'done', 'failed')),
+    turn_embed_attempt  INT NOT NULL DEFAULT 0,
+    chat_time           TIMESTAMPTZ NOT NULL,                   -- RFC 3339 日期时间，存为 UTC
     accept_time         TIMESTAMPTZ NOT NULL,                   -- 首次受理时间
     task_id             TEXT NOT NULL,                          -- 首次受理它的 Task
-    experience_notes    JSONB,                                  -- Agent 当场写的经验稿，原样保存
-    content_sha256      TEXT NOT NULL,                          -- 同 ID 不同内容判 MESSAGE_ID_CONFLICT
-    search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- content 的全文索引，数据库自动维护
-        to_tsvector('project_memory.zh', content)
+    search_tsv          TSVECTOR GENERATED ALWAYS AS (          -- 前缀加正文的全文索引，数据库自动维护
+        to_tsvector('project_memory.zh', prefix || ' ' || content)
     ) STORED,
+    create_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
-    PRIMARY KEY (project_id, conversation_key, message_id),
-    UNIQUE (project_id, conversation_key, msg_seq)              -- 也用于按会话顺序读回、按 Episode 区间取消息
+    UNIQUE (project_id, conversation_key, chunk_seq),
+    CHECK (source_start <= source_end),
+    CHECK ((chunk_kind = 'attachment') = (attachment IS NOT NULL))
 );
+-- 按会话和消息序号区间判断 space 是否可读、按 Episode 区间取行
+CREATE INDEX IF NOT EXISTS idx_messages_range          ON project_memory.messages (project_id, conversation_key, message_seq, chunk_seq);
+-- 按 message_id 和字段路径回读原字段
+CREATE INDEX IF NOT EXISTS idx_messages_message        ON project_memory.messages (project_id, conversation_key, message_id, source_path, source_start);
+-- 按 turn 取消息、数 Episode 内的 turn
+CREATE INDEX IF NOT EXISTS idx_messages_turn           ON project_memory.messages (project_id, conversation_key, turn_seq);
+-- 行向量召回
+CREATE INDEX IF NOT EXISTS idx_messages_embedding      ON project_memory.messages USING hnsw (embedding vector_cosine_ops);
+-- turn 向量召回（同一 turn 的各行向量相同，命中后按 turn_seq 去重）
+CREATE INDEX IF NOT EXISTS idx_messages_turn_embedding ON project_memory.messages USING hnsw (turn_embedding vector_cosine_ops);
 -- 原文全文检索
-CREATE INDEX IF NOT EXISTS idx_messages_search_tsv ON project_memory.messages USING gin (search_tsv);
+CREATE INDEX IF NOT EXISTS idx_messages_search_tsv     ON project_memory.messages USING gin (search_tsv);
+-- 后台补齐向量
+CREATE INDEX IF NOT EXISTS idx_messages_pending        ON project_memory.messages (update_time)
+    WHERE embed_status IN ('pending', 'failed') OR turn_embed_status IN ('pending', 'failed');
 
--- Episode：一个 Space 内同一会话一段连续消息，messages.msg_seq 的闭区间；由 Add 插件的存储读写
+-- Episode：一个 Space 内同一会话一段连续消息，messages.message_seq 的闭区间；由 Add 插件的存储读写
 CREATE TABLE IF NOT EXISTS project_memory.episodes (
     id                  TEXT PRIMARY KEY,                       -- Episode ID
     space_id            TEXT NOT NULL,                          -- 所属空间
     conversation_key    TEXT NOT NULL,                          -- 同 messages
-    message_seq_start   BIGINT NOT NULL,                        -- 第一条消息的 msg_seq
-    message_seq_end     BIGINT NOT NULL,                        -- 最后一条消息的 msg_seq
+    message_seq_start   BIGINT NOT NULL,                        -- 第一条消息的 message_seq
+    message_seq_end     BIGINT NOT NULL,                        -- 最后一条消息的 message_seq
     previous_episode_id TEXT,                                   -- reopen 方案 B：同 Space、同会话的前一个 Episode
-    topic_id            TEXT,                                   -- 归入的主题；为空表示未归入
+    topic_ids           TEXT[] NOT NULL DEFAULT '{}',            -- 归入的主题；空数组表示未归入（一段工作可以推进多个主题）
     episode_summary     TEXT,                                   -- M02 轨迹摘要
+    content             TEXT,                                   -- 各 turn 的骨架，S1 写入（每个 turn 前加 [turn N]）；为空表示尚未写出
     first_chat_time     TIMESTAMPTZ NOT NULL,                   -- 第一条消息的 chat_time
     last_chat_time      TIMESTAMPTZ NOT NULL,                   -- 最后一条消息的 chat_time
     embedding           vector({embedding_dimension}),          -- 轨迹摘要向量
@@ -172,7 +187,7 @@ CREATE TABLE IF NOT EXISTS project_memory.episodes (
 
     FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE,    -- 删除空间时级联删除 Episode
     FOREIGN KEY (previous_episode_id) REFERENCES project_memory.episodes (id) ON DELETE SET NULL,
-    FOREIGN KEY (topic_id) REFERENCES project_memory.topics (id) ON DELETE SET NULL,   -- 主题删除后 Episode 保留
+    -- 主题删除后 Episode 保留；归属写在 topic_ids 里，由存储层在删主题时移除
 
     CHECK (message_seq_start <= message_seq_end),
     EXCLUDE USING gist (                                        -- 同 Space、同会话区间不重叠
@@ -183,7 +198,7 @@ CREATE TABLE IF NOT EXISTS project_memory.episodes (
 -- reopen：取同 Space、同会话最近的前一个 Episode
 CREATE INDEX IF NOT EXISTS idx_episodes_conversation ON project_memory.episodes (space_id, conversation_key, create_time DESC);
 -- 按主题列出归入的 Episode
-CREATE INDEX IF NOT EXISTS idx_episodes_topic        ON project_memory.episodes (topic_id);
+CREATE INDEX IF NOT EXISTS idx_episodes_topic        ON project_memory.episodes USING gin (topic_ids);
 -- 删除 Episode 时外键 previous_episode_id（ON DELETE SET NULL）查找引用它的行；没有它清空、删除空间要逐行全表扫描
 CREATE INDEX IF NOT EXISTS idx_episodes_previous     ON project_memory.episodes (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
 -- 摘要全文检索
@@ -191,45 +206,30 @@ CREATE INDEX IF NOT EXISTS idx_episodes_search_tsv   ON project_memory.episodes 
 -- 摘要向量检索
 CREATE INDEX IF NOT EXISTS idx_episodes_embedding    ON project_memory.episodes USING hnsw (embedding vector_cosine_ops);
 
--- One semantic search document per Turn. Messages are shared between Spaces;
--- visibility is derived from the containing Episode at read time.
-CREATE TABLE IF NOT EXISTS project_memory.turns (
-    project_id        TEXT NOT NULL,
-    conversation_key  TEXT NOT NULL,
-    turn_id           TEXT NOT NULL,
-    msg_ids           TEXT[] NOT NULL CHECK (cardinality(msg_ids) > 0),
-    content           TEXT NOT NULL,
-    embedding         vector({embedding_dimension}),
-    PRIMARY KEY (project_id, conversation_key, turn_id)
-);
-CREATE INDEX IF NOT EXISTS idx_turns_embedding ON project_memory.turns USING hnsw (embedding vector_cosine_ops);
-
--- Add 任务：一个 Episode 一行，记录它在 Add 各阶段（0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束）的处理状态，与 Episode 同时建行
+-- Add 任务：一个 Episode 一行，记录它在 Add 各阶段（0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束、6 失败）的处理状态，与 Episode 同时建行
 CREATE TABLE IF NOT EXISTS project_memory.add_jobs (
     episode_id          TEXT PRIMARY KEY,                       -- 关联 episodes.id
-    project_id          TEXT NOT NULL,                          -- 租户；get/status 过滤
-    space_id            TEXT NOT NULL,                          -- 所属空间
+    space_id            TEXT NOT NULL,                          -- 所属空间；租户经它关联 spaces.project_id 取得
     conversation_key    TEXT NOT NULL,                          -- 同 messages
-    previous_episode_id TEXT,                                   -- 同 episodes.previous_episode_id 冗余一份，领取时过门不用 join episodes
     user_id             TEXT NOT NULL,                          -- 第一条消息的调用方
     task_ids            TEXT[] NOT NULL,                        -- 消息落在本 Episode 的全部 Task；get/status 按它查
-    domain_ids          TEXT[] NOT NULL,                        -- 受理时的候选领域 ID；改名不受影响
-    stage               SMALLINT NOT NULL DEFAULT 0,            -- 0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束；只增不减
-    outcome             TEXT NOT NULL DEFAULT 'pending',        -- pending / committed / staged / skipped / failed
-    attempt             INT NOT NULL DEFAULT 0,                 -- 本步失败次数，推进到下一步清零；满 3 次 outcome = failed
+    stage               SMALLINT NOT NULL DEFAULT 0,            -- 0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束、6 失败；0-5 只增不减
+    attempt             INT NOT NULL DEFAULT 0,                 -- 本步失败次数，推进到下一步清零；满 3 次 stage 记为 6
+    failed_stage        SMALLINT,                               -- 失败所在步骤；与 stage = 6 同时写入，后继按它在同一会话内等该步及以上
     lease_token         TEXT,                                   -- 当前处理者标识；推进、失败时核对
     lease_until         TIMESTAMPTZ,                            -- 租约到期时间，过期后可被重新领取
     accept_time         TIMESTAMPTZ NOT NULL,                   -- 第一条消息的受理时间；领取顺序，提交时作为 TopicChangeSet.accept_time
     close_due_time      TIMESTAMPTZ,                            -- 积累中的关闭截止；关闭后为空
-    next_retry_time     TIMESTAMPTZ,                            -- 可重试错误后的重投时间（保留，暂不使用）
+    next_retry_time     TIMESTAMPTZ,                            -- 可重试情况下的重投时间；为空表示随时可领
     drafts              JSONB NOT NULL DEFAULT '[]'::JSONB,     -- S2 的 Draft 数组，存储层不解析
     organize_result     JSONB,                                  -- 各阶段交接的处理数据，结构由算法维护，存储层不解析
     topic_ids           TEXT[] NOT NULL DEFAULT '{}',           -- 提交回执：写入或新建的主题；get/status 的 memory_ids
-    error               JSONB,                                  -- 最近一次错误（PipelineError）；outcome = failed 时为最终错误
+    stage_events        JSONB NOT NULL DEFAULT '[]'::JSONB CHECK (jsonb_typeof(stage_events) = 'array'),
+    error               JSONB,                                  -- 最近一次错误（PipelineError）；stage = 6 时为最终错误
     update_time         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- 最近一次更新时间
 
-    FOREIGN KEY (episode_id) REFERENCES project_memory.episodes (id) ON DELETE CASCADE,            -- Episode 删除时级联删除
-    FOREIGN KEY (previous_episode_id) REFERENCES project_memory.episodes (id) ON DELETE SET NULL
+    CONSTRAINT add_jobs_stage_check CHECK (stage BETWEEN 0 AND 6),
+    FOREIGN KEY (episode_id) REFERENCES project_memory.episodes (id) ON DELETE CASCADE            -- Episode 删除时级联删除
 );
 -- 同 Space、同会话同时只有一个积累中的 Episode
 CREATE UNIQUE INDEX IF NOT EXISTS uq_add_jobs_open        ON project_memory.add_jobs (space_id, conversation_key) WHERE stage = 0;
@@ -239,11 +239,10 @@ CREATE INDEX IF NOT EXISTS idx_add_jobs_tasks             ON project_memory.add_
 CREATE INDEX IF NOT EXISTS idx_add_jobs_close_due         ON project_memory.add_jobs (close_due_time) WHERE stage = 0;
 -- 到期重投
 CREATE INDEX IF NOT EXISTS idx_add_jobs_retry             ON project_memory.add_jobs (next_retry_time) WHERE next_retry_time IS NOT NULL;
--- 停滞在中间阶段的 Episode
-CREATE INDEX IF NOT EXISTS idx_add_jobs_stalled           ON project_memory.add_jobs (update_time) WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
--- 列出 Default Topic 中的 Episode
-CREATE INDEX IF NOT EXISTS idx_add_jobs_staged            ON project_memory.add_jobs (space_id, update_time) WHERE outcome = 'staged';
--- worker 领取：领取 SQL 里 stage 写成常量（每个线程池一份），用绑定参数时通用执行计划用不上这个部分索引；失败的任务不进索引
-CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4 AND outcome <> 'failed';
--- 删除 Episode 时外键 previous_episode_id（ON DELETE SET NULL）查找引用它的行
-CREATE INDEX IF NOT EXISTS idx_add_jobs_previous          ON project_memory.add_jobs (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
+-- 列出 Default Topic 中暂存的 Episode（已结束、没有归入主题、有 draft）
+CREATE INDEX IF NOT EXISTS idx_add_jobs_staged            ON project_memory.add_jobs (space_id, accept_time) WHERE stage = 5 AND topic_ids = '{}' AND drafts <> '[]'::JSONB;
+-- worker 领取：领取 SQL 里 stage 写成常量（每个线程池一份），用绑定参数时通用执行计划用不上这个部分索引。
+-- stage 1、3、4 的门经 episodes.previous_episode_id 找前一 Episode 的 job
+CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4;
+-- 每用户在途上限：领取时按 user_id 分组统计正在跑的段数；两列都在索引里，分组不必回表
+CREATE INDEX IF NOT EXISTS idx_add_jobs_inflight          ON project_memory.add_jobs (user_id, lease_until) WHERE lease_until IS NOT NULL;

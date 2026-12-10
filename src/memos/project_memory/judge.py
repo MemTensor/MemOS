@@ -4,12 +4,17 @@
 - `judge(scope, state, questions)`：答一批是非题（noul）或选择题（choice）；是非题统一换成三档「是 / 拿不准 / 否」；
 - `write(scope, prompt, inputs)`：按提示词生成一个 JSON。
 
-后端：
-- `llm`（默认）：MemOS 已配置的大模型（插件上下文里的 `llm`，即 `BaseLLM.generate(messages)`）。
-  判别题用 `pm-judge-llm-v0.1` 包装成一次调用，只答 yes / no / unsure，直接对应三档；
-- `jev_api`、`jev_self`：Jev 官方 API / 交付的 Jev，接口已定，还没接；
+一个部署只有两个模型，全程不变：
+- 大模型：`PROJECT_MEMORY_LLM_*`，负责全部生成，以及 Jev 做不好的判定；
+- Jev：`PROJECT_MEMORY_JEV_URL` 等，只答判定题。
 
-换后端只改环境变量 `MEMOS_PROJECT_MEMORY_JUDGE_BACKEND`，业务代码不动。
+每道判定题在注册时用 `route` 标明由谁答（见 `route_of`）：
+- `jev`：状态短、判据明确的是非题，Jev 能稳定答好；
+- `llm`（默认）：Jev 做不了，或勉强能做但效果没把握的题。读长消息、要综合多段证据的判定
+  一律用大模型，不为了省开销先试 Jev。
+
+降级链：`jev` 题先走 Jev；Jev 没配或调用失败，退到大模型按 `pm-judge-llm-v0.1` 协议答。
+`write()` 只做生成，固定走大模型。
 """
 
 from __future__ import annotations
@@ -22,15 +27,20 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+import requests
+
 from memos.llms.usage import CHAT, expect_usage
 
+from .config import jev_config
 from .prompts import JUDGE_LLM
 
 
 logger = logging.getLogger(__name__)
 
 YES, UNSURE, NO = "yes", "unsure", "no"
-BACKEND_ENV = "MEMOS_PROJECT_MEMORY_JUDGE_BACKEND"
+ROUTE_JEV, ROUTE_LLM = "jev", "llm"
+# Settings this module replaces; a deployment still carrying them is told once at startup.
+LEGACY_ENV = ("MEMOS_PROJECT_MEMORY_JUDGE_BACKEND",)
 
 
 @dataclass
@@ -165,19 +175,7 @@ class LLMBackend:
                 JUDGE_LLM, {"{state}": to_json_text(state), "{questions}": to_json_text(questions)}
             )
         )
-        out = self._call(scope, system, user)
-        answers = out.get("answers") or {}
-        result: dict[str, Answer] = {}
-        for q, spec in questions.items():
-            got = answers.get(q)
-            if spec.get("type") == "choice":
-                val = got.get("choice") if isinstance(got, dict) else got
-                if val not in (spec.get("criteria") or {}):
-                    val = ""
-                result[q] = Answer(q, str(val or ""))
-            else:
-                result[q] = Answer(q, normalize_noul(got))
-        return result
+        return to_answers(self._call(scope, system, user), questions)
 
     def generate(
         self, scope: str, prompt: str, inputs: Any, placeholders: dict[str, str] | None = None
@@ -189,37 +187,101 @@ class LLMBackend:
         return self._call(scope, system, user)
 
 
-class NotWiredBackend:
-    """Jev 官方 API / 交付的 Jev：接口已定，还没接。"""
+class JevBackend:
+    """Jev 判定服务：`judge(scope, state, questions)` 的一次 HTTP 往返。
 
-    def __init__(self, kind: str):
-        self.kind = kind
+    请求 `POST {url}`：`{"model", "scope", "state", "questions"}`，`questions` 与
+    `ModelHub.judge` 的入参一致。响应 `{"answers": {q: {"noul": 0..1} 或 {"choice": id}}}`，
+    也接受 `{q: 概率}` 的扁平写法。是非题的概率按 `normalize_noul` 换成三档。
 
-    def answer(self, scope, state, questions):
-        raise ModelError(f"判定后端 {self.kind} 还没接；把 {BACKEND_ENV} 设为 llm")
-
-    def generate(self, scope, prompt, inputs, placeholders=None):
-        raise ModelError(f"判定后端 {self.kind} 不做生成；生成固定走 llm")
-
-
-class ModelHub:
-    """按配置给每个调用点选后端。判别与生成可以分开配（Jev 只答判别题）。
-
-    - `llm`：生成（抽取、更新、合并、归主题）与默认判别；
-    - `judge_llm`：判别题专用，可换更便宜的模型；不传就用 `llm`。
+    Jev 只答判定题；生成固定走大模型，所以 `generate` 一律报错。
     """
 
     def __init__(
         self,
-        llm: Any | None = None,
-        judge_backend: str | None = None,
-        judge_llm: Any | None = None,
+        url: str,
+        api_key: str | None = None,
+        model: str | None = None,
+        timeout: float = 30.0,
     ):
+        self.url = url
+        self.api_key = api_key
+        self.model = model or ""
+        self.timeout = float(timeout)
+
+    def answer(
+        self, scope: str, state: dict[str, Any], questions: dict[str, Any]
+    ) -> dict[str, Answer]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        body: dict[str, Any] = {"scope": scope, "state": state, "questions": questions}
+        if self.model:
+            body["model"] = self.model
+        try:
+            response = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
+            response.raise_for_status()
+            payload = response.json()
+        except Exception as exc:  # network, status, non-JSON body
+            raise ModelError(f"Jev 判定失败（{scope}）：{exc}") from exc
+        if not isinstance(payload, dict):
+            raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
+        return to_answers(payload, questions)
+
+    def generate(self, scope, prompt, inputs, placeholders=None):
+        raise ModelError("Jev 不做生成；生成固定走大模型")
+
+
+def to_answers(payload: dict[str, Any], questions: dict[str, Any]) -> dict[str, Answer]:
+    """The backend's `{"answers": {...}}` (or a bare answer map) as `Answer`s."""
+    answers = payload.get("answers") if isinstance(payload.get("answers"), dict) else payload
+    result: dict[str, Answer] = {}
+    for q, spec in questions.items():
+        got = answers.get(q)
+        if spec.get("type") == "choice":
+            val = got.get("choice") if isinstance(got, dict) else got
+            if val not in (spec.get("criteria") or {}):
+                val = ""
+            result[q] = Answer(q, str(val or ""))
+        else:
+            reason = got.get("reason") if isinstance(got, dict) else ""
+            result[q] = Answer(q, normalize_noul(got), str(reason or ""))
+    return result
+
+
+def route_of(spec: dict[str, Any]) -> str:
+    """Who answers one question: `route` if given, the LLM otherwise.
+
+    The default stays the LLM on purpose: a new question never silently starts using Jev
+    before someone has checked that Jev answers it well.
+    """
+    return ROUTE_JEV if spec.get("route") == ROUTE_JEV else ROUTE_LLM
+
+
+def _warn_legacy(*prefixes: str) -> None:
+    for prefix in prefixes:
+        if any(key.startswith(prefix) for key in os.environ):
+            logger.warning(
+                "[ProjectMemory] %s 已不再使用：判定只走 PROJECT_MEMORY_JEV_*，"
+                "生成和 Jev 降级都用 PROJECT_MEMORY_LLM_*",
+                prefix,
+            )
+
+
+class ModelHub:
+    """模型的唯一入口：生成走大模型，判定按每道题的 `route` 分给 Jev 或大模型。
+
+    - `llm`：大模型（`BaseLLM.generate(messages)`）；
+    - `jev`：Jev 后端；不传时按 `PROJECT_MEMORY_JEV_URL` 构建，没配就只有大模型。
+    """
+
+    def __init__(self, llm: Any | None = None, jev: Any | None = None):
         self.llm_backend = LLMBackend(llm) if llm is not None else None
-        judge_source = judge_llm if judge_llm is not None else llm
-        judge_llm_backend = LLMBackend(judge_source) if judge_source is not None else None
-        kind = judge_backend or os.getenv(BACKEND_ENV, "llm")
-        self.judge_backend: Any = judge_llm_backend if kind == "llm" else NotWiredBackend(kind)
+        if jev is None:
+            config = jev_config()
+            jev = JevBackend(**config) if config else None
+        self.jev_backend = jev
+        _warn_legacy(*LEGACY_ENV, "PROJECT_MEMORY_JUDGE_LLM_")
 
     def _require(self, b: Any) -> Any:
         if b is None:
@@ -229,7 +291,27 @@ class ModelHub:
     def judge(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
     ) -> dict[str, Answer]:
-        return self._require(self.judge_backend).answer(scope, state, questions)
+        """Answer every question; a Jev failure falls back to the LLM's judge protocol."""
+        # The routing hint is ours, not the backend's.
+        asked = {
+            q: {key: value for key, value in spec.items() if key != "route"}
+            for q, spec in questions.items()
+        }
+        to_jev = {q: spec for q, spec in asked.items() if route_of(questions[q]) == ROUTE_JEV}
+        to_llm = {q: spec for q, spec in asked.items() if q not in to_jev}
+        answers: dict[str, Answer] = {}
+        if to_jev:
+            if self.jev_backend is None:
+                to_llm.update(to_jev)
+            else:
+                try:
+                    answers.update(self.jev_backend.answer(scope, state, to_jev))
+                except ModelError as exc:
+                    logger.warning("[ProjectMemory] %s 的 Jev 判定失败，改用大模型：%s", scope, exc)
+                    to_llm.update(to_jev)
+        if to_llm:
+            answers.update(self._require(self.llm_backend).answer(scope, state, to_llm))
+        return answers
 
     def write(
         self,

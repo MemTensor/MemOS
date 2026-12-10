@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from memos.llms.usage import COUNTERS, merge_usage
+from memos.project_dbs.item import AddStage, add_outcome
 
 
 if TYPE_CHECKING:
@@ -49,7 +50,7 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
     finished = None
     finished_estimated = False
     outcome = episode.get("outcome")
-    queue_ms = run_ms = retry_wait_ms = 0
+    queue_ms = run_ms = retry_wait_ms = metadata_run_ms = 0
     publishes = claims = retries = 0
     published_at = waiting_since = None
     stages: list[dict[str, Any]] = []
@@ -106,6 +107,10 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             if detail.get("next_stage") == "retry_wait" and detail.get("applied"):
                 retries += 1
                 waiting_since = at
+        elif kind == "metadata_done":
+            # Background work can finish on either side of the Entry commit.
+            usage.append(detail.get("usage") or [])
+            metadata_run_ms += int(detail.get("run_ms") or 0)
         elif kind == "finished":
             finished = at
             outcome = detail.get("outcome") or outcome
@@ -129,6 +134,7 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         "processing_ms": processing,
         "queue_ms": queue_ms,
         "run_ms": run_ms,
+        "metadata_run_ms": metadata_run_ms,
         "retry_wait_ms": retry_wait_ms,
         "other_ms": max(0, processing - queue_ms - run_ms - retry_wait_ms)
         if processing is not None
@@ -218,36 +224,60 @@ def _usage_summary(rows: list[dict[str, Any]], complete: bool, methods: set[str]
     }
 
 
-def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> dict[str, Any]:
+def task_metrics(
+    cursor: Any, project_id: str | None, task_id: str, user_id: str | None
+) -> dict[str, Any]:
     """Timing and attributed usage of one Add request, read in the caller's transaction.
 
     The Task's Episodes are the add_jobs rows listing it; each Turn's Task and size come from
-    its `turn` event. Episodes without Turn events split equally among their Tasks."""
+    its `turn` event. Episodes without Turn events split equally among their Tasks. A null
+    project_id or user_id skips that filter (the public status endpoint only knows the Task)."""
+    filters = ["j.task_ids @> ARRAY[%s]::text[]"]
+    params: list[Any] = [task_id]
+    if project_id is not None:
+        filters.append("s.project_id = %s")
+        params.append(project_id)
+    if user_id is not None:
+        filters.append("j.organize_result->'task_owners'->%s->>'user_id' = %s")
+        params.extend([task_id, user_id])
     cursor.execute(
-        """SELECT j.episode_id AS id, j.space_id, j.stage, j.outcome, j.task_ids,
+        f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
                   j.update_time AS updated_at, e.create_time AS opened_at,
                   j.organize_result->'close'->>'reason' AS close_reason,
                   (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
                   (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
                       AS accepted_at,
-                  j.organize_result ? 'extraction' AS extracted
+                  j.organize_result ? 'extract' AS extracted
            FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-           WHERE j.project_id = %s AND j.task_ids @> ARRAY[%s]::text[]
-             AND j.organize_result->'task_owners'->%s->>'user_id' = %s
+           JOIN spaces s ON s.id = j.space_id
+           WHERE {" AND ".join(filters)}
            ORDER BY e.create_time, j.episode_id""",
-        (task_id, project_id, task_id, task_id, user_id),
+        (task_id, *params),
     )
     episodes = cursor.fetchall()
     for episode in episodes:
         stage = episode["stage"]
+        # Not a column any more: derived from the stage, Topic ids and drafts.
+        episode["outcome"] = add_outcome(
+            stage, episode.pop("topic_ids"), episode.pop("drafts")
+        ).value
         episode["state"] = (
-            "open" if stage == "episode_open" else "extracted" if episode["extracted"] else "closed"
+            "open"
+            if stage == AddStage.EPISODE_OPEN
+            else "extracted"
+            if episode["extracted"]
+            else "closed"
         )
     episode_ids = [episode["id"] for episode in episodes]
     cursor.execute(
-        """SELECT episode_id, event, at, stage, attempt, detail FROM add_episode_events
-           WHERE project_id = %s AND episode_id = ANY(%s::text[]) ORDER BY episode_id, at, id""",
-        (project_id, episode_ids),
+        """SELECT j.episode_id, events.value->>'event' AS event,
+                  (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
+                  (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
+           FROM add_jobs j
+           CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
+           WHERE j.episode_id = ANY(%s::text[])
+           ORDER BY j.episode_id, at, events.ordinality""",
+        (episode_ids,),
     )
     events: dict[str, list[dict]] = defaultdict(list)
     sizes: dict[tuple[str, str], int] = {}
@@ -274,7 +304,12 @@ def task_metrics(cursor: Any, project_id: str, task_id: str, user_id: str) -> di
     weights, turns, methods = turn_weights(members, sizes)
     own = episodes
 
-    accepted = min((row["accepted_at"] for row in own), default=None)
+    # A job may have no task_owners entry (older rows, or a hand-off that lost it): its
+    # accepted_at is NULL and must not decide the Task's start time. When every owner row is
+    # missing, the start time is unknown and the timing fields stay null rather than guess.
+    accepted = min(
+        (row["accepted_at"] for row in own if row["accepted_at"] is not None), default=None
+    )
     timelines = []
     task_usage = []
     complete = True
