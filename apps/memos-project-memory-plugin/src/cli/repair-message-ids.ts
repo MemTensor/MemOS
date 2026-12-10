@@ -11,9 +11,9 @@ export function repairMessageIds(args: string[]) {
         if (key === '--apply' && !apply) apply = true;
         else if (key === '--db' && !path && args[index + 1] && !args[index + 1]!.startsWith('--')) path = args[++index];
         else if (key === '--batch-id' && !batchId && args[index + 1] && !args[index + 1]!.startsWith('--')) batchId = args[++index];
-        else throw new Error('用法: repair-message-ids --db <memory.sqlite> [--batch-id <id>] [--apply]；默认只预览');
+        else throw new Error('Usage: repair-message-ids --db <memory.sqlite> [--batch-id <id>] [--apply]; preview only by default');
     }
-    if (!path || !statSync(path).isFile()) throw new Error('必须指定已有的 SQLite 文件 --db <memory.sqlite>');
+    if (!path || !statSync(path).isFile()) throw new Error('Specify an existing SQLite file with --db <memory.sqlite>');
     const db = new DatabaseSync(resolve(path), { readOnly: !apply });
     try { return repairRejectedMessageIds(db, { apply, batchId }); }
     finally { db.close(); }

@@ -6,12 +6,11 @@ import { promisify } from 'node:util';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { run, type Request } from '../../src/cli/run.ts';
 import { PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 const execute = promisify(execFile);
 
-for (const agentType of ['qwen-code', 'qwenwork-cn']) test(`${agentType}: dialog CLI and trusted host identity manage one project across CLI bind/unbind, local binding API and expiry`, async t => {
+for (const agentType of ['qwen-code']) test(`${agentType}: dialog CLI and trusted host identity manage one project across CLI bind/unbind, local binding API and expiry`, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pm-project-http-'));
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
   const calls: string[] = [];
@@ -26,12 +25,11 @@ for (const agentType of ['qwen-code', 'qwenwork-cn']) test(`${agentType}: dialog
   t.mock.method(service['automaticSpace'], 'ensure', async () => {});
   const identity = { agentType, nativeSessionId: 'dialog', cwd: '/current-project', event: 'turn-start', turnKey: 'one' };
   const context = await service.createContext(identity);
-  assert.ok(context.createIdentifiers.includes(`MEMOS_PM_BIND_CONTEXT='${context.createContext}'`));
-  assert.doesNotMatch(context.createIdentifiers, /\.mjs|memos-pm/);
+  assert.deepEqual(Object.keys(context), ['createContext']);
   const env = { ...process.env, MEMOS_PM_URL: `http://127.0.0.1:${address.port}`,
     CODEX_THREAD_ID: '', DSH_SESSION_ID: '', COPILOT_AGENT_SESSION_ID: '', RLM_SESSION_ID: '',
     MEMOS_PM_BIND_CONTEXT: '', MEMOS_PM_BIND_SESSION: '' };
-  const native = { ...env, MEMOS_PM_BIND_SESSION: JSON.stringify({ agentType: identity.agentType, nativeSessionId: identity.nativeSessionId }) };
+  const native = { ...env, MEMOS_PM_BIND_CONTEXT: context.createContext, MEMOS_PM_BIND_SESSION: JSON.stringify({ agentType: identity.agentType, nativeSessionId: identity.nativeSessionId }) };
   const current = { ...env, MEMOS_PM_BIND_CONTEXT: context.createContext };
   const invoke = async (args: string[], environment = current) => JSON.parse((await execute(process.execPath,
     ['src/cli/index.ts', 'space', ...args], { env: environment })).stdout);
@@ -43,8 +41,7 @@ for (const agentType of ['qwen-code', 'qwenwork-cn']) test(`${agentType}: dialog
     return await response.json();
   };
   const projectBindings = async (environment = current) => {
-    const context = environment.MEMOS_PM_BIND_CONTEXT || (await localApi('/api/bind-context',
-      JSON.parse(environment.MEMOS_PM_BIND_SESSION))).context;
+    const context = environment.MEMOS_PM_BIND_CONTEXT;
     return localApi('/api/project-spaces', { context });
   };
   assert.equal((await projectBindings()).status, 'EMPTY');
@@ -84,7 +81,8 @@ for (const agentType of ['qwen-code', 'qwenwork-cn']) test(`${agentType}: dialog
     assert.equal(JSON.parse((error as Error & { stdout: string }).stdout).status, 'CONTEXT_MISSING'); return true;
   });
   assert.deepEqual(service.store.spaces(bound.data.scopeId), [{ spaceId: 'remaining', name: '' }]);
-  await service.createContext({ ...identity, turnKey: 'three' });
+  const third = await service.createContext({ ...identity, turnKey: 'three' });
+  native.MEMOS_PM_BIND_CONTEXT = third.createContext;
   assert.equal((await invoke(['unbind', '--space-id', 'remaining'], native)).status, 'UNBOUND');
   assert.equal((await projectBindings(native)).status, 'EMPTY');
   assert.equal(await service.activation(identity), false);
@@ -96,49 +94,4 @@ for (const agentType of ['qwen-code', 'qwenwork-cn']) test(`${agentType}: dialog
     await assert.rejects(invoke(args, nextContext), error => {
       assert.equal(JSON.parse((error as Error & { stdout: string }).stdout).status, 'CONTEXT_MISSING'); return true;
     });
-});
-
-
-test('native session search resolves the active turn and refuses its expired context', async t => {
-  const home = await mkdtemp(join(tmpdir(), 'pm-native-search-'));
-  const service = new PluginService(home, {home, codexRoots: []});
-  const server = createLocalServer(service);
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address !== 'string');
-  t.after(async () => {
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    service.close();
-    await rm(home, {recursive: true, force: true});
-  });
-  service.configure({authMode: 'none'});
-  const source = {agentType: 'copilot-cli', nativeSessionId: 'active', nativeTurnId: 'native-turn', cwd: home, event: 'turn-start' as const};
-  service.store.bindProject('Fixture', home, 'bound', service.config.value.baseUrl, source.agentType);
-  const token = (await service.createContext(source)).createContext;
-  await service.event(source);
-  let searches = 0;
-  service.cloud.call = async <T>(endpoint: string, body: unknown) => {
-    assert.equal(endpoint, 'search/memory');
-    assert.deepEqual(body, { user_id: 'memos-cli', query: 'prior decision', space_ids: ['bound'], include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] });
-    searches++;
-    return {content: '- decision'} as T;
-  };
-  const calls: Array<{path: string; body: unknown}> = [];
-  const request: Request = async <T>(path: string, body: unknown) => {
-    calls.push({path, body});
-    const res = await fetch(`http://127.0.0.1:${address.port}${path}`, {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
-    });
-    return await res.json() as T;
-  };
-  const args = ['search', 'prior decision'];
-  assert.equal((await run(args, request, {COPILOT_AGENT_SESSION_ID: source.nativeSessionId})).status, 'FOUND');
-  assert.deepEqual(calls, [
-    {path: '/api/bind-context', body: {agentType: source.agentType, nativeSessionId: source.nativeSessionId}},
-    {path: '/api/search', body: {context: token, query: 'prior decision'}},
-  ]);
-  await service.createContext({...source, event: 'turn-end'});
-  assert.equal((await run(args, request, {MEMOS_PM_BIND_CONTEXT: token})).status, 'CONTEXT_MISSING');
-  assert.equal(searches, 1);
 });

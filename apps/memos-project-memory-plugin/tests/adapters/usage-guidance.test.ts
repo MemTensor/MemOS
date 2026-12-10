@@ -1,0 +1,105 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { processHook } from '../../src/adapters/_shared/hooks.ts';
+import type { Send } from '../../src/adapters/opencode-v1/extension/bridge.ts';
+import { createPlugin } from '../../src/adapters/cline-cli/extension/index.ts';
+import piExtension from '../../src/adapters/pi/extension/index.ts';
+import { skillBundle } from '../../src/adapters/_shared/skill-bundle.ts';
+
+const recall = '个人记忆\n用户偏好：中文回答\n\n项目记忆\n保留中文与 source conversation_id="history"';
+const send: Send = Object.assign(async () => ({
+ sessionId:'hidden-session',conversationId:'hidden-turn',context:recall,overview:'',retrieval:{status:'FOUND' as const,content:recall},
+}), {activation:async()=>true});
+
+test('prompt carriers inject usage guidance without changing recalled text or publishing identities',async()=>{
+ for(const [agent,name] of [['claude-code','UserPromptSubmit'],['cursor-cli','beforeSubmitPrompt'],['copilot-cli','userPromptTransformed'],['kimi-code','UserPromptSubmit'],['antigravity-cli','PreInvocation']]) {
+  const output=await processHook(agent!,{hook_event_name:name,session_id:'native',sessionId:'native',cwd:'/tmp',prompt:'question',transformedPrompt:'question',turn_id:'turn',timestamp:1796875200000}, {request:send});
+  const result=typeof output==='string'?output:JSON.stringify(output);
+  assert.match(result,/MemOS usage guidance/,agent);
+  assert.equal(result.split('MemOS usage guidance').length-1,1,agent);
+  assert.match(result,/memos search/);
+  assert.match(result,/memos add/);
+  assert.doesNotMatch(result,/hidden-session|hidden-turn/);
+  assert.ok(result.includes(typeof output==='string'?recall:JSON.stringify(recall).slice(1,-1)),agent);
+ }
+});
+
+test('empty retrieval still supplies guidance; inactive integration supplies none',async()=>{
+ const request:Send=Object.assign(async()=>({sessionId:'s',conversationId:'t',context:'',overview:'',retrieval:{status:'EMPTY' as const,content:''}}),{activation:async()=>true});
+ const input={hook_event_name:'UserPromptSubmit',session_id:'native',cwd:'/tmp',prompt:'question',turn_id:'turn',timestamp:1796875200000};
+ assert.match(JSON.stringify(await processHook('claude-code',input,{request})),/MemOS usage guidance/);
+ request.activation=async()=>false;
+ assert.equal(await processHook('claude-code',input,{request}),'');
+});
+
+test('Cline guidance alone neither suppresses later recall nor enters its user query or capture',async()=>{
+ let content='',enabled=true;
+ const events:any[]=[];
+ const request:Send=Object.assign(async(event:any)=>{
+  events.push(event);
+  return {sessionId:'s',conversationId:event.turnKey??null,context:'',overview:'',retrieval:{status:content?'FOUND' as const:'EMPTY' as const,content}};
+ },{activation:async()=>enabled});
+ const plugin=createPlugin(request);
+ plugin.setup({}, {session:{sessionId:'native'},cwd:'/tmp'});
+ const user={id:'user',role:'user',content:'original query',timestamp:'2026-12-10T06:00:00.123Z'};
+ const snapshot={agentId:'agent',runId:'first',messages:[user]};
+ const first=await plugin.hooks.beforeRun({snapshot});
+ assert.match(first.appendContext!,/MemOS usage guidance/);
+ assert.doesNotMatch(first.appendContext!,/memos-project-memory-context/,'a guide-only message must not mark recall delivered');
+ const guide={id:'guide',role:'user',content:first.appendContext,metadata:{displayRole:'system',userRunSpan:0}};
+ content=recall;
+ const next=await plugin.hooks.beforeRun({snapshot:{...snapshot,runId:'continued',messages:[user,guide]}});
+ assert.ok(next.appendContext!.includes(recall));
+ assert.doesNotMatch(next.appendContext!,/MemOS usage guidance/);
+ assert.deepEqual(events.filter(event=>event.event==='turn-start').map(event=>event.userInput),['original query']);
+ assert.ok(events.flatMap(event=>event.records??[]).every(record=>!JSON.stringify(record).includes('MemOS usage guidance')));
+ const injected={...guide,id:'recall',content:next.appendContext};
+ const third=await plugin.hooks.beforeRun({snapshot:{...snapshot,runId:'again',messages:[user,guide,injected]}});
+ assert.deepEqual(third,{});
+ enabled=false;
+ assert.deepEqual(await plugin.hooks.beforeRun({snapshot:{...snapshot,runId:'inactive'}}),{});
+});
+
+test('Pi retains one guidance message in history while subsequent turns still receive verbatim recall',async()=>{
+ const callbacks=new Map<string,(event:any,ctx:any)=>Promise<any>>();
+ const entries:any[]=[];
+ let content='',enabled=true;
+ const events:any[]=[];
+ const request:Send=Object.assign(async(event:any)=>{
+  events.push(event);
+  return {sessionId:'s',conversationId:event.turnKey??null,context:'',overview:'',retrieval:{status:content?'FOUND' as const:'EMPTY' as const,content}};
+ },{activation:async()=>enabled});
+ piExtension({on(name,callback){callbacks.set(name,callback);}},request);
+ const ctx={cwd:'/tmp',sessionManager:{getSessionId:()=> 'native',getEntries:()=>entries}};
+ await callbacks.get('input')!({source:'user',text:'first'},ctx);
+ const first=await callbacks.get('before_agent_start')!({},ctx);
+ assert.match(first.message.content,/MemOS usage guidance/);
+ entries.push({id:'guide',type:'message',message:first.message});
+ content=recall;
+ await callbacks.get('input')!({source:'user',text:'second'},ctx);
+ const second=await callbacks.get('before_agent_start')!({},ctx);
+ assert.equal(second.message.content,recall);
+ assert.deepEqual(events.filter(event=>event.event==='turn-start').map(event=>event.userInput),['first','second']);
+ enabled=false;
+ await callbacks.get('input')!({source:'user',text:'third'},ctx);
+ assert.equal(await callbacks.get('before_agent_start')!({},ctx),undefined);
+});
+
+test('distributed Skills have English instructions and intact local reference links',async()=>{
+ const bundle=await skillBundle('/skills');
+ assert.equal(bundle.length,17);
+ const paths=new Set(bundle.map(file=>file.path));
+ for(const file of bundle){
+  assert.doesNotMatch(file.text,/\p{Script=Han}/u,file.path);
+  if(file.path.endsWith('/SKILL.md')){
+   const frontmatter=/^---\nname: ([a-z0-9-]+)\ndescription: ([^\n]+)\n---\n/.exec(file.text);
+   assert.ok(frontmatter,`${file.path}: valid flat Skill metadata`);
+   assert.ok(file.path.endsWith(`/${frontmatter[1]}/SKILL.md`),'stable Skill identifier');
+   assert.ok(frontmatter[2]!.length<=1024);
+  }
+  for(const link of file.text.matchAll(/\]\(([^)]+\.md)\)/g)){
+   const target=new URL(link[1]!,`file://${file.path}`).pathname;
+   assert.ok(paths.has(target),`${file.path}: broken reference ${link[1]}`);
+  }
+ }
+});

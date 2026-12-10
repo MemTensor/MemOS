@@ -1,4 +1,3 @@
-import { projectCommand } from './bind-records.ts';
 import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve, sep, basename } from 'node:path';
@@ -6,13 +5,16 @@ import { appendFile, readFile, readdir } from 'node:fs/promises';
 import { statSync, type Stats } from 'node:fs';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../types.ts';
 import { object, textField, readTranscript, captureEvent, isoTime } from './transcript.ts';
-import { normalizeTaskTrace } from './task-trace.ts';
+import { normalizeTaskTrace, isInjected } from './task-trace.ts';
+import { userInputText } from './user-input.ts';
+import { contextWorkMs, withDeadline, throwIfExpired } from './deadline.ts';
 import { claudeNotification } from '../claude-code/hooks.ts';
 import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
 import { compactUploadMessage } from './message-content.ts';
 import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
-import { createIdentity, requestCreateContext, type CreateContextRequest, type CreateCallContext } from './create-context.ts';
+import { withMemoryGuidance } from './memory-guidance.ts';
+import { createIdentity, requestCreateContext, type CreateContextRequest } from './create-context.ts';
 import { userIdentity, readUserIdentity } from './user-identity.ts';
 
 const standardEvents = ['SessionStart','UserPromptSubmit','PostToolUse','Stop','SessionEnd','PreCompact'];
@@ -173,17 +175,19 @@ function attributeTranscriptTurns(records:TraceInput[],event:AgentEvent,latestIs
  }
 }
 
-export function hookOutput(agentType:string,name:string,result:EventResult,input:unknown={},creation?:CreateCallContext):unknown {
+function cursorContext(context: string): string {
+ if (context.length <= 10000) return context;
+ const marker = '\n[Retrieved content truncated]';
+ return context.slice(0, 10000 - marker.length).replace(/[\uD800-\uDBFF]$/, '') + marker;
+}
+
+export function hookOutput(agentType:string,name:string,result:EventResult,input:unknown={}):unknown {
  if((agentType==='cursor-cli'||agentType==='grok-build')&&normalizedName(name)==='pretooluse'){
-  const raw=object(input);const tool=object(raw.tool_input ?? raw.toolInput);const command=textField(tool,'command');const toolName=textField(raw,'tool_name','toolName');
-  const operation=command ? projectCommand(command) : undefined;
-  if(operation&&['Shell','run_terminal_command'].includes(toolName??'')&&(operation==='search'?result.conversationId:creation?.createContext)){
-   const quote=(value:string)=>`'${value.replace(/'/g,"'\\''")}'`;
-   const variables=operation!=='search'?`MEMOS_PM_BIND_CONTEXT=${quote(creation!.createContext)}`:`MEMOS_PM_SESSION_ID=${quote(result.sessionId)} MEMOS_PM_CONVERSATION_ID=${quote(result.conversationId!)}`;
-   const updated={...tool,command:`export ${variables};\n${command}`};
-   return agentType==='cursor-cli'?{permission:'allow',updated_input:updated}:{hookSpecificOutput:{hookEventName:'PreToolUse',updatedInput:updated}};
-  }
   return agentType==='cursor-cli'?{permission:'allow'}:'';
+ }
+ if (agentType==='cursor-cli'&&name==='beforeSubmitPrompt') {
+  const context=cursorContext(result.context);
+  return context?{continue:true,additional_context:context}:{continue:true};
  }
  if (!result.context) return '';
  if (agentType==='cursor-cli') return name==='sessionStart'?{additional_context:result.context}:'';
@@ -203,7 +207,39 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
  return '';
 }
 
-export async function processHook(agentType:string,input:unknown,options:{event?:string;env?:NodeJS.ProcessEnv;request?:((event:AgentEvent)=>Promise<EventResult>) & {activation?:typeof import('./client.ts').isMemoryActive;createContext?:CreateContextRequest};emit?:(output:unknown)=>void;markDelivered?:(sessionId:string,identity?:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>Promise<void>}={}):Promise<unknown> {
+/** Retrieval input is independent of the observational transcript/capture path. */
+function hookUserInput(event: AgentEvent, name: string): string {
+ const raw = object(event.raw);
+ if ([raw, object(raw.message), object(raw.payload)].some(isInjected) || event.agentType === 'grok-build') return '';
+ if (event.agentType === 'qwenwork-cn' || event.agentType === 'antigravity-cli') {
+  if (event.event !== 'turn-start') return '';
+  const key = event.nativeTurnId ?? event.turnKey;
+  const user = event.records?.findLast(record => {
+   const message = normalizeTaskTrace(event.agentType, record)?.message;
+   return message?.role === 'user' && key !== undefined
+    && userIdentity(record.raw, event.agentType)?.nativeTurnId === key;
+  });
+  const message = user && normalizeTaskTrace(event.agentType, user)?.message;
+  return message ? userInputText(message.content) : '';
+ }
+ if (!isPrompt(name)) return '';
+ const value = ['copilot-cli','cursor-cli'].includes(event.agentType) ? raw.prompt
+  : typeof raw.submitted_prompt === 'string' ? raw.submitted_prompt : raw.prompt;
+ if (typeof value !== 'string') return '';
+ if (event.agentType === 'workbuddy') {
+  const message = normalizeWorkBuddyRecord({ sourceId: 'retrieval-input', raw: { type: 'message', role: 'user', content: value } }).message;
+  return message ? userInputText(message.content) : '';
+ }
+ return userInputText(value);
+}
+
+interface HookOptions {event?:string;env?:NodeJS.ProcessEnv;deadlineAt?:number;request?:((event:AgentEvent)=>Promise<EventResult>) & {activation?:typeof import('./client.ts').isMemoryActive;createContext?:CreateContextRequest;delivered?:(sessionId:string,identity:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>Promise<void>};emit?:(output:unknown)=>void}
+export async function processHook(agentType:string,input:unknown,options:HookOptions={}):Promise<unknown> {
+ const deadlineAt=options.deadlineAt??Date.now()+contextWorkMs;
+ return withDeadline(deadlineAt,()=>processHookWork(agentType,input,{...options,deadlineAt}));
+}
+
+async function processHookWork(agentType:string,input:unknown,options:HookOptions):Promise<unknown> {
  const name=eventName(object(input),options.event), env=options.env??process.env;
  const identity=hookIdentity(agentType,input,env);
  const createRequest=options.request?options.request.createContext:requestCreateContext;
@@ -219,19 +255,19 @@ export async function processHook(agentType:string,input:unknown,options:{event?
    input={...raw,turn_id:user.nativeTurnId};
  }
  const receipt=captureEvent(object(input));
+ const preparedCopilot=agentType==='copilot-cli'?await normalizeCapturedHook(agentType,receipt,options):undefined;
  // Claude owns this session-scoped file and sources it before later Bash calls.
  // Persist the stable host identity, not a token that becomes stale next turn.
  if(agentType==='claude-code'&&isStart(name)&&env.CLAUDE_ENV_FILE){
   const session=JSON.stringify({agentType,nativeSessionId:identity.nativeSessionId});
   try{await appendFile(env.CLAUDE_ENV_FILE,`\nexport MEMOS_PM_BIND_SESSION='${session.replace(/'/g,"'\\''")}'\n`);}
-  catch{/* A missing host environment bridge leaves the identity-only launcher available. */}
+  catch{/* A missing host environment bridge cannot authorize project operations. */}
  }
  const rawInput=object(input),nativeTurnId=textField(rawInput,'prompt_id','promptId','generation_id','turn_id','turnId');
  const submissionKey=isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(receipt.timestamp??receipt.createdAt)}`:undefined;
  let metadata=createIdentity({agentType,...identity,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',
-  nativeTurnId,turnKey:submissionKey,createdAt:isoTime(rawInput.chat_time ?? rawInput.timestamp ?? object(rawInput.message).chat_time) ?? receipt.createdAt});
+  nativeTurnId:preparedCopilot?.nativeTurnId??nativeTurnId,turnKey:preparedCopilot?.turnKey??submissionKey,createdAt:isoTime(rawInput.chat_time ?? rawInput.timestamp ?? object(rawInput.message).chat_time) ?? receipt.createdAt});
 
- let creation:CreateCallContext|undefined;
  if(createRequest) {
   try{
    if(agentType==='antigravity-cli'&&name==='PreInvocation') {
@@ -243,9 +279,10 @@ export async function processHook(agentType:string,input:unknown,options:{event?
      else metadata={...metadata,event:'turn-end'};
     }
    }
-   creation=await createRequest(metadata);
+   await createRequest(metadata);
   }catch{/* Optional creation identity failure never changes observational capture. */}
  }
+ throwIfExpired(options.deadlineAt);
  let sourceStat:Stats|undefined, sourceError:string|undefined;
  const nativePath=agentType==='cursor-cli'?textField(object(input),'transcript_path','transcriptPath')??env.CURSOR_TRANSCRIPT_PATH:undefined;
  let cursorPath=nativePath?.startsWith('~/')?join(env.HOME??homedir(),nativePath.slice(2)):nativePath;
@@ -260,14 +297,19 @@ export async function processHook(agentType:string,input:unknown,options:{event?
    try{sourceStat=statSync(boundaryPath);}catch(error){if(object(error).code!=='ENOENT')sourceError=error instanceof Error?error.message:String(error);}
  }
  const activation=options.request ? options.request.activation : (await import('./client.ts')).isMemoryActive;
+ throwIfExpired(options.deadlineAt);
  if(activation&&!await activation(agentType,identity.cwd,identity.nativeSessionId)) {
-  if(!creation?.createContext)return '';
-  const output=hookOutput(agentType,name,{sessionId:'',conversationId:null,context:creation.createIdentifiers,overview:'',identifiers:creation.createIdentifiers},input,creation);
+  throwIfExpired(options.deadlineAt);
+  const output=hookOutput(agentType,name,{sessionId:'',conversationId:null,context:'',overview:''},input);
   if(output!==''&&options.emit)options.emit(output);
   return output;
  }
- const event=await normalizeCapturedHook(agentType,receipt,options);
- if(submissionKey&&!event.nativeTurnId)event.turnKey=submissionKey;
+ const event=preparedCopilot??await normalizeCapturedHook(agentType,receipt,options);
+ throwIfExpired(options.deadlineAt);
+ event.deadlineAt=options.deadlineAt;
+ if(submissionKey&&!event.nativeTurnId&&!event.turnKey)event.turnKey=submissionKey;
+ const userInput=hookUserInput(event,name);
+ if(userInput)event.userInput=userInput;
  if(agentType==='cursor-cli') {
    event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath};
    if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
@@ -278,7 +320,7 @@ export async function processHook(agentType:string,input:unknown,options:{event?
    if(sourceError)object(event.raw).cursor_source_error=sourceError;
  }
  const request=options.request ?? (async(event:AgentEvent)=>{
-   const {ensureService,serviceRequest}=await import('./client.ts');await ensureService();
+   const {serviceRequest}=await import('./client.ts');
    return serviceRequest<EventResult>('/api/events',event);
  });
  const cursorChild=textField(object(input),'agent_id','agentId');
@@ -289,6 +331,7 @@ export async function processHook(agentType:string,input:unknown,options:{event?
        raw:{...object(event.raw),transcript_path:childFile,parent_generation_id:event.nativeTurnId}});
  }
  const result=await request(event);
+ throwIfExpired(options.deadlineAt);
  // Subagent transcripts belong to a different session even when the envelope carries the parent ID.
  const raw=object(input);const childPath=textField(raw,'agent_transcript_path');const childId=textField(raw,'agent_id','agentId');
  if(agentType!=='cursor-cli'&&agentType!=='codex-cli'&&agentType!=='claude-code'&&childPath&&childId&&(!activation||await activation(agentType,event.cwd,childId,event.nativeSessionId))){
@@ -296,14 +339,18 @@ export async function processHook(agentType:string,input:unknown,options:{event?
   attributeTranscriptTurns(child.records!,child);
   await request(child);
  }
- const requestView=agentType==='antigravity-cli'&&name==='PreInvocation';
- const display=result.overviewDelivered&&!requestView?{...result,context:result.identifiers}:result;
- const output=hookOutput(agentType,name,{...display,context:[display.context,creation?.createIdentifiers].filter(Boolean).join('\n\n')},input,creation);
+ throwIfExpired(options.deadlineAt);
+ const context=isStart(name)?[result.overview,result.retrieval?.content].filter(Boolean).join('\n\n'):result.context;
+ const enabled=!!(result.sessionId||result.conversationId||result.overview);
+ const output=hookOutput(agentType,name,{...result,context:enabled?withMemoryGuidance(context):context},input);
  if(output!==''&&options.emit){
   options.emit(output);
-  if(result.overview&&!result.overviewDelivered&&normalizedName(name)!=='pretooluse'){
-   const mark=options.markDelivered ?? (async(sessionId:string,host?:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>{const {serviceRequest}=await import('./client.ts');await serviceRequest('/api/context-delivery',sessionId?{sessionId}:host);});
-   await mark(result.sessionId,{agentType,nativeSessionId:identity.nativeSessionId});
+  if(isStart(name)&&result.overview&&!result.overviewDelivered) {
+   try {
+    const identity={agentType,nativeSessionId:event.nativeSessionId};
+    if(options.request)await options.request.delivered?.(result.sessionId,identity);
+    else {const {serviceRequest}=await import('./client.ts');await serviceRequest('/api/context-delivery',result.sessionId?{sessionId:result.sessionId}:identity);}
+   }catch{/* The host already received context; an acknowledgement failure must not discard it. */}
   }
  }
  return output;
@@ -317,6 +364,7 @@ export async function runHook(agentType:string):Promise<void> {
  } catch(error) {
    process.stderr.write(`[memos-project-memory] ${error instanceof Error?error.message:String(error)}\n`);
    if(agentType==='cursor-cli'&&normalizedName(process.argv[2]??'')==='pretooluse')process.exitCode=1;
+   if(agentType==='cursor-cli'&&normalizedName(process.argv[2]??'')==='beforesubmitprompt')process.stdout.write(JSON.stringify({continue:true}));
    // Observational integration must never veto a user prompt or tool operation.
  }
 }

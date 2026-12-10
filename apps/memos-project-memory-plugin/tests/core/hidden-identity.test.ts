@@ -1,0 +1,161 @@
+import { test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PluginService, configureAgent } from '../helpers/configured-service.ts';
+import { run, type Request } from '../../src/cli/run.ts';
+
+async function fixture(t: TestContext) {
+    const home = await mkdtemp(join(tmpdir(), 'pm-hidden-identity-'));
+    const roots = join(home, 'rollouts'), cwd = join(home, 'project');
+    await mkdir(roots); await mkdir(cwd);
+    const service = new PluginService(join(home, 'data'), { home, codexRoots: [roots] });
+    t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
+    service.configure({ apiKey: 'fixture-key' });
+    const calls: string[] = [];
+    service.cloud.call = async (endpoint, _input, _identity) => {
+        calls.push(endpoint);
+        if (endpoint === 'get/memory') return { topic_detail_list: [] } as any;
+        if (endpoint === 'search/memory') return { content: '个人记忆\nPERSONAL\n\n项目记忆\nPROJECT' } as any;
+        throw new Error('unexpected fixture cloud call: ' + endpoint);
+    };
+    const request: Request = async <T>(path: string, body: any): Promise<T> => {
+        if (path === '/api/bind-context') return await service.bindContext(body) as T;
+        if (path === '/api/search') return await service.search(body) as T;
+        throw new Error('unexpected fixture route: ' + path);
+    };
+    const open = async (nativeSessionId: string, nativeTurnId: string, agentType = 'qwen-code') => {
+        service.store.bindProject('Project', cwd, 'space', service.config.value.baseUrl, agentType);
+        const identity = { agentType, nativeSessionId, nativeTurnId, cwd, event: 'turn-start' as const };
+        const context = await service.createContext(identity);
+        const result = await service.event(identity);
+        return { identity, token: context.createContext, result };
+    };
+    return { service, home, roots, cwd, calls, request, open };
+}
+
+test('routing identities stay structured and are never rendered in model context', async t => {
+    const f = await fixture(t);
+    const { identity, token } = await f.open('same-session', 'turn-one');
+    const creation = await f.service.createContext(identity);
+    assert.deepEqual(Object.keys(creation), ['createContext']);
+    assert.equal(creation.createContext, token);
+    const result = await f.service.event({ ...identity, userInput: 'this turn input' });
+    assert.ok(result.sessionId && result.conversationId);
+    assert.equal(Object.hasOwn(result, 'identifiers'), false);
+    assert.equal(result.context, '个人记忆\nPERSONAL\n\n项目记忆\nPROJECT');
+    assert.doesNotMatch(result.context, /session-id:|conversation-id:|create-context:|MEMOS_PM_BIND_CONTEXT/);
+    for (const value of [token, result.sessionId, result.conversationId!]) assert.ok(!result.context.includes(value));
+});
+
+test('session-only Agent CLI calls cannot silently select the newest turn', async t => {
+    const f = await fixture(t);
+    await f.open('same-session', 'turn-one');
+    await f.open('same-session', 'turn-two');
+    const before = f.calls.length;
+    const result = await run(['search', 'same text'], f.request, {
+        MEMOS_PM_BIND_SESSION: JSON.stringify({ agentType: 'qwen-code', nativeSessionId: 'same-session' }),
+    });
+    assert.equal(result.status, 'CONTEXT_MISSING');
+    assert.equal(f.calls.length, before);
+    assert.deepEqual(await f.service.bindContext({ agentType: 'qwen-code', nativeSessionId: 'same-session' }), { context: '' });
+});
+
+test('empty or stale execution carriers reject every business entry without personal fallback', async t => {
+    const f = await fixture(t), turn = await f.open('session', 'one');
+    await f.service.event({ ...turn.identity, event: 'turn-end' });
+    const before = f.calls.length;
+    for (const context of ['', turn.token]) for (const args of [
+        ['search', 'question'], ['add', 'material'], ['space', 'list'],
+        ['config', 'get', 'platform.base_url'], ['kb', 'list-file', '--kb-id', 'kb'],
+    ]) {
+        const result = await run(args, f.request, { MEMOS_PM_BIND_CONTEXT: context });
+        assert.equal(result.status, 'CONTEXT_MISSING', args.join(' '));
+    }
+    assert.equal(f.calls.length, before);
+});
+
+test('exact tokens distinguish Agent and sessions sharing a directory and reject identity overrides', async t => {
+    const f = await fixture(t);
+    const a = await f.open('same-session', 'same-turn'), b = await f.open('other-session', 'same-turn');
+    const otherAgent = await f.open('same-session', 'same-turn', 'factory-droid');
+    assert.equal(new Set([a.token, b.token, otherAgent.token]).size, 3);
+    for (const turn of [a, b, otherAgent]) {
+        const env = { MEMOS_PM_BIND_CONTEXT: turn.token,
+            MEMOS_PM_BIND_SESSION: JSON.stringify({ agentType: turn.identity.agentType, nativeSessionId: turn.identity.nativeSessionId }) };
+        assert.equal((await run(['search', 'same text'], f.request, env)).status, 'FOUND');
+        const overrides = await run(['search', 'same text', '--session-id', b.result.sessionId,
+            '--conversation-id', b.result.conversationId!], f.request, env);
+        assert.equal(overrides.ok, false);
+    }
+    assert.equal((await run(['search', 'same text'], f.request, {
+        MEMOS_PM_BIND_CONTEXT: a.token,
+        MEMOS_PM_BIND_SESSION: JSON.stringify({ agentType: 'qwen-code', nativeSessionId: 'other-session' }),
+    })).status, 'CONTEXT_MISSING');
+    assert.equal((await run(['search', 'same text'], f.request, { CODEX_THREAD_ID: 'unknown-session' })).status, 'CONTEXT_MISSING');
+});
+
+test('all token consumers reject completed turns while unbound space creation remains possible', async t => {
+    const f = await fixture(t), old = await f.open('same-session', 'turn-one');
+    // Native completion can be observed by the collector before the creation hook.
+    await f.service.event({ ...old.identity, event: 'turn-end' });
+    assert.equal(await f.service.projectContext(old.token), undefined);
+    assert.equal((await f.service.search({ context: old.token, query: 'old' })).status, 'CONTEXT_MISSING');
+    assert.equal((await f.service.bindDialog({ context: old.token, spaceId: 'unexpected' })).status, 'CONTEXT_MISSING');
+    const next = await f.open('same-session', 'turn-two');
+    assert.deepEqual(await f.service.bindContext({ agentType: 'qwen-code', nativeSessionId: 'same-session', nativeTurnId: 'turn-one' }), { context: '' });
+    assert.deepEqual(await f.service.bindContext({ agentType: 'qwen-code', nativeSessionId: 'same-session', nativeTurnId: 'turn-two' }), { context: next.token });
+    configureAgent(f.home, 'kimi-code');
+    const unbound = await f.service.createContext({ agentType: 'kimi-code', nativeSessionId: 'unbound', cwd: f.cwd, event: 'turn-start', nativeTurnId: 'one' });
+    assert.ok(await f.service.projectContext(unbound.createContext), 'identity-only unbound hosts must still be able to create/bind a space');
+});
+
+test('Codex hidden resolver admits only an exact current unfinished rollout turn', async t => {
+    const f = await fixture(t);
+    f.service.store.bindProject('Project', f.cwd, 'space', f.service.config.value.baseUrl, 'codex-cli');
+    f.service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
+    const timestamp = new Date().toISOString();
+    const rows = (values: object[]) => values.map(payload => JSON.stringify({ ...payload, timestamp })).join('\n') + '\n';
+    const path = join(f.roots, 'rollout-native.jsonl');
+    await writeFile(path, rows([
+        { type: 'session_meta', payload: { id: 'codex-native', cwd: f.cwd, source: 'cli' } },
+        { type: 'event_msg', payload: { type: 'task_started', turn_id: 'one' } },
+        { type: 'response_item', payload: { type: 'message', id: 'user-one', role: 'user', content: 'same question' } },
+    ]));
+    const exact = { agentType: 'codex-cli', nativeSessionId: 'codex-native', nativeTurnId: 'one' };
+    const first = await f.service.bindContext(exact);
+    assert.ok(first.context);
+    assert.equal((await f.service.search({ context: first.context, query: 'same question' })).status, 'FOUND');
+    await appendFile(path, rows([
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'one' } },
+        { type: 'event_msg', payload: { type: 'task_started', turn_id: 'two' } },
+        { type: 'response_item', payload: { type: 'message', id: 'user-two', role: 'user', content: 'same question' } },
+    ]));
+    const second = await f.service.bindContext({ ...exact, nativeTurnId: 'two' });
+    assert.ok(second.context);
+    assert.notEqual(first.context, second.context);
+    assert.deepEqual(await f.service.bindContext(exact), { context: '' });
+    assert.equal((await f.service.search({ context: first.context, query: 'old' })).status, 'CONTEXT_MISSING');
+    assert.equal(f.service.store.rows('SELECT * FROM codex_context_reservations').length, 0,
+        'untrusted or unknown MCP metadata must not create lifecycle reservations');
+});
+
+test('unbound Codex tool identity comes from its live source without collecting transcript bodies', async t => {
+    const f = await fixture(t);
+    configureAgent(f.home, 'codex-cli');
+    t.mock.method(f.service['automaticSpace'], 'ensure', async () => {});
+    const timestamp = new Date().toISOString();
+    const path = join(f.roots, 'rollout-unbound.jsonl');
+    await writeFile(path, [
+        { type: 'session_meta', payload: { id: 'unbound', cwd: f.cwd, source: 'cli' } },
+        { type: 'event_msg', payload: { type: 'task_started', turn_id: 'one' } },
+        { type: 'response_item', payload: { type: 'message', id: 'user-one', role: 'user', content: 'private unbound body' } },
+    ].map(row => JSON.stringify({ ...row, timestamp })).join('\n') + '\n');
+    const result = await f.service.bindContext({ agentType: 'codex-cli', nativeSessionId: 'unbound', nativeTurnId: 'one' });
+    assert.ok(result.context);
+    assert.ok(await f.service.projectContext(result.context));
+    assert.equal(f.service.store.rows('SELECT * FROM traces').length, 0);
+    assert.equal(f.service.store.rows('SELECT * FROM sessions').length, 0);
+    assert.equal(f.calls.length, 0);
+});

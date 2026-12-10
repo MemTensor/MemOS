@@ -1,36 +1,34 @@
 ---
 name: memos-space
-description: 管理当前 Agent 与项目的 MemOS Space 关联，包括列出账户空间、按项目目录查询本地绑定、创建并绑定新空间、绑定已有空间和解除绑定。用于查看账户空间、询问项目记忆存放位置或明确要求调整空间关联时；不处理记忆内容检索、云端 Space 删除或组织成员管理。
+description: Manage MemOS Space associations for the current Agent and project. List account Spaces or local project bindings, create and bind a Space, bind an existing Space, or unbind it. Use for storage-location questions and explicit association changes; not memory retrieval, cloud Space deletion, or organization membership.
 ---
 
-# MemOS 项目空间
+# MemOS project Spaces
 
-## 当前插件的空间操作
+## Space operations in this plugin
 
-已配置接入的 Agent 启动新会话或继续旧会话时，插件会根据可信项目目录检查绑定；未绑定时自动创建并绑定 Space，使用项目文件夹名，已有绑定则保留。该流程由插件触发，不依赖 Agent 阅读 Skill 或执行命令。成功后复用现有历史补传规则，触发初始化的普通业务轮仍正常上传。创建中或结果未知时不重复创建；最后一个 Space 解绑后，后续对话会重新触发初始化。暂停上传期间不自动初始化。
+When an integrated Agent starts or resumes a session, the plugin checks bindings using the trusted project directory. If unbound, it automatically creates and binds a Space named after the project folder; existing bindings remain. This does not depend on reading a Skill or executing a command. Success uses existing history-backfill rules, and the ordinary business turn that triggered initialization still uploads normally. Do not repeat creation while pending or uncertain. After the last Space is unbound, later conversation triggers initialization again. Paused uploads do not automatically initialize.
 
-用户查看账户空间或明确要求查看、变更当前项目的 Space 关联时，使用 `memos space`。`scope=account` 查询当前 Key 的云端空间；`scope=project` 只查当前项目目录的本地绑定，跨 Agent 合并并按 Space ID 去重。项目目录由宿主自动关联，server 解析；Agent 不传路径、Agent ID 或 context。创建、绑定、解绑时，宿主提供本轮专属命令则优先使用，只替换业务参数；项目目录和 Agent 身份由宿主确定，每次使用本轮入口。
+Use `memos space` to inspect account Spaces or explicitly inspect/change project associations. `scope=account` queries cloud Spaces for the current key. `scope=project` reads local bindings for the current directory, combining Agents and deduplicating Space IDs. The host associates the project and the server resolves it; do not pass paths, Agent IDs, or context.
 
-| 用户意图 | 当前插件的操作 |
+Prefer the host's native `memos` tool, passing only business `args`, for example `{"args":["space","create"]}`. Command examples map to equivalent arrays. Use Shell CLI only with reliable hidden current-turn context automatically supplied by the host. Otherwise report the route unavailable without filling identities, adding environment prefixes, or guessing sessions from files.
+
+| Intent | Operation |
 |---|---|
-| 查看绑定或询问记忆存放位置 | 执行 `memos space list --scope project`，展示返回的项目目录、名称和完整 Space ID。 |
-| 绑定已有空间 | 用户提供完整 Space ID 后执行 `memos space bind --space-id '<Space ID>'`。缺 ID 时先用 `memos space list --scope account` 发现账户空间，再请用户选择。保留其他绑定。 |
-| 新建并绑定 | 名称和领域均为选填，缺少它们时直接执行 `memos space create`，不发起补参询问。用户已明确提供名称或领域时，仅补上对应选项。 |
-| 解绑 | 执行 `memos space unbind --space-id '<Space ID>'`。有完整 ID 时可离线解绑。未指定目标时先执行 `memos space list --scope project`，只从返回的绑定项中选择。指定名称时须精确、唯一匹配。 |
-| 列出账号空间 | 执行 `memos space list --scope account`。server 使用当前 Key 请求云端 `/list/space`；省略 `--scope` 也默认 account。 |
+| Inspect bindings or memory location | `memos space list --scope project`; show returned project root, names, and full Space IDs |
+| Bind an existing Space | `memos space bind --space-id '<Space ID>'`; if missing, discover with account scope and ask for selection; preserve other bindings |
+| Create and bind | Run `memos space create` directly; name and domain are optional, so do not ask for them when omitted |
+| Unbind | `memos space unbind --space-id '<Space ID>'`; a full ID allows offline removal; otherwise select only from project-scope bindings; names must match exactly and uniquely |
+| List account Spaces | `memos space list --scope account`; the server calls `/list/space` using the configured key; account is also the default |
 
 ```sh
 memos space create
 ```
 
-`--name` 和 `--domain` 各自选填。用户提供名称时使用该名称；省略名称时，由 server 根据可信宿主确定的项目根目录，以文件夹名作为 Space 名称，并保存项目路径供 Viewer 展示。领域不补默认值，显式传入时去掉首尾空白后须为 1–24 个 Unicode 码点；云端创建请求体仅传 `space_name`，不传领域或本地项目路径，也不将选填领域视为已在云端登记。
+`--name` and `--domain` are independently optional. Use a supplied name; otherwise the server uses the trusted project root's folder name and retains its path locally for the Viewer. Domain has no default; when explicit, its trimmed length must be 1–24 Unicode code points. The cloud creation body includes only `space_name`, not domain or local path. Do not claim optional domain was registered in the cloud.
 
-创建后可读取回执中的概览。绑定已有 Space 直接写入本地关联。等待同一次调用的最终回执，创建成功报告完整的 `data.spaceId`；绑定失败但返回 `error.spaceId` 时报告已创建的 ID。超时或结果未知时勿重复创建。
+Read the returned overview after creation where available. Binding an existing Space writes a local association. Wait for the same call's final receipt. Report full `data.spaceId` on creation; if binding fails with `error.spaceId`, retain that already-created ID. Do not create again after timeout or an unknown outcome.
 
-确定解绑目标时使用用户明确提供的完整 ID，或已核验的当前项目本地绑定信息；缺少目标时先执行 `memos space list --scope project`。无绑定时结束，一个绑定时直接使用，多个绑定时仅展示该列表让用户选择。多个解绑目标逐个执行。跨轮选择按原展示序号映射到 ID，用本轮入口重新查询并核对项目目录和目标。解绑按项目目录＋Space ID，移除该目录下各 Agent 对该 Space 的本地关联，其他目录及云端空间和记忆保留。查询身份失效或服务失败时报告实际错误。
+For unbinding, use explicit full IDs or verified local bindings. Without a target, query project scope: stop if empty, use a sole binding directly, or ask among multiple results. Execute multiple targets individually. Preserve original number-to-ID mappings across turns and recheck project root and targets with the current route. Unbinding removes that directory's association to the Space across Agents, preserving other directories, cloud Spaces, and memory. Report actual identity or service errors.
 
-## 操作细节
-
-查看账户空间或当前绑定时参照 [discovery.md](references/discovery.md)。创建、绑定和解绑的目标选择、跨轮核对与回执处理参照 [binding.md](references/binding.md)。
-
-用户询问记忆内容时使用 `memos-memory`。用户询问接入和配置时使用 `memos-admin`。
+See [discovery.md](references/discovery.md) for scope and [binding.md](references/binding.md) for selection, continuation, and receipts. Memory content belongs to `memos-memory`; installation and configuration belong to `memos-admin`.

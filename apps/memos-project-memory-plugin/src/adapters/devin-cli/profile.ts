@@ -10,6 +10,6 @@ export const profile: AdapterProfile = {
   ],
   "skillPath": ".config/devin/skills",
   "retention": "history",
-  "limitations": ["仅保存宿主提供的会话记录，可能无法获取完整的 Agent 回复。"],
+  "limitations": ["Only host-provided session records are captured; full Agent replies may be unavailable."],
   "configPath": ".config/devin/config.json"
 };

@@ -14,7 +14,7 @@ export async function preparePrime(options: { home?: string } = {}): Promise<Ins
   return { id: 'prime-agent', path: manifestPath, previous,
     manifest: { installed: true, files: writes.map(item => ({ path: item.path, hash: digest(item.text) })) },
     writes, configs: [], instructions: [
-    '请重新启动 Prime Agent 或执行 /reload 加载项目记忆 Skill，按原来的终端方式对话即可。',
-    '保持本地插件服务运行；当前项目未绑定时自动创建并绑定 Space，按设置补传历史，完整轮次结束后自动上传。',
+    'Restart Prime Agent or run /reload to load the project memory Skills, then continue using the terminal as usual.',
+    'Keep the local plugin service running. Unbound projects automatically create and bind a Space, backfill history according to settings, and upload complete turns after they finish.',
   ] };
 }

@@ -1,141 +1,115 @@
-# 创建、绑定与解绑：space create / bind / unbind
+# Creation, binding, and unbinding: space create / bind / unbind
 
-当前插件的可执行命令与参数见 [空间 Skill](../SKILL.md)。创建的名称和领域均为选填，无业务参数的创建命令可直接执行。
+See the [Space Skill](../SKILL.md) for current commands. Name and domain are optional; creation without business arguments is complete and can execute directly.
 
-## 通用交互协议
+## Interaction
 
-Agent 负责必要的问答，CLI 负责校验与执行。先检查意图、范围与参数；只有必选目标缺失或真实歧义时才询问并等待回答，否则直接调用并反馈结果。创建的 name/domain 均为选填，缺少它们不触发询问。
+The Agent handles necessary questions; the CLI validates and executes. Ask only for required targets or real ambiguity. Missing optional name/domain must not trigger a question.
 
-在当前对话中保留操作意图、原 Agent／项目范围、已确认业务参数，以及展示过的目标映射。不需要另建持久化文件或数据库记录问答状态。
+Retain intent, original Agent/project scope, confirmed business arguments, and displayed target mappings in the conversation. Do not create extra persistent files or databases to track the interaction.
 
-1. 先识别用户是要新建、接入已有空间还是解除关联；单纯询问功能不执行变更。
-2. 检查已提供信息，只问必选目标缺口或真实歧义。可以用宿主支持的输入表单或自然语言提问；不要求用户记住 CLI 参数名。
-3. 提问后等待回答，不调用缺少必选参数的命令，不把占位符提交到服务。无 name/domain 的 create 是完整命令。
-4. 用户只补字段、ID 或编号时继续原请求。不能因为回答没有重复操作动词而要求重新授权。
-5. 回答含糊时只澄清歧义，保留其他有效值。用户更正字段时使用最新明确值，不保留被撤回的旧值。
-6. 用户取消时结束；改为另一操作时停止原流程，只保留仍适用且明确的信息。
-7. 必选参数齐全、范围明确后直接执行，不再问“是否确认”。执行时使用当前轮可信身份；若原 Agent／项目已变化或无法确认仍一致，先明确请求要作用的项目，不把旧请求自动作用于新范围。
+1. Distinguish creation, binding, and unbinding. Explaining a feature does not mutate anything.
+2. Inspect supplied values and ask only for required gaps or ambiguity, through a supported form or normal language.
+3. Wait for required answers without submitting incomplete commands or placeholders. Create without name/domain is complete.
+4. Continue the original request when a reply supplies fields, IDs, or numbers; it need not repeat the operation verb.
+5. Clarify only ambiguity and preserve other valid values. Apply the latest explicit corrections.
+6. Stop on cancellation. For a changed operation, retain only applicable explicit information.
+7. Execute when required arguments and scope are clear, without another confirmation. If host/project changed or cannot be verified, clarify the intended project before applying an old request.
 
-业务参数跨轮保留，身份入口不跨轮复用。当前身份不可用时停止变更，不让用户填写内部 session/context 来绕过校验。
+Keep business arguments across turns; the plugin supplies fresh execution context on each invocation. If the route is unavailable, stop changes without asking users for internal identifiers.
 
-## 创建并绑定
+## Create and bind
 
-### 可选输入与直接执行
+For explicit creation in a valid scope, invoke through the supported host route directly. Omit absent optional arguments rather than supplying empty strings, placeholders, or guesses from directory/language/task content.
 
-用户明确要求新建空间且当前范围有效时，直接在终端执行创建，不为 name/domain 发起补参问答，也不增加确认轮次。`--name` 和 `--domain` 各自选填，不要求成对提供；未提供的参数省略，由 server 处理默认行为。Agent 不自行从目录名、代码语言或任务内容猜值，不传空字符串或占位符来代替省略参数。
-
-| 用户提供的信息 | Agent 调用示例 |
+| Supplied values | Command |
 |---|---|
-| 两项都未提供 | `memos space create` |
-| 仅名称“发布工具” | `memos space create --name '发布工具'` |
-| 仅领域“编程” | `memos space create --domain '编程'` |
-| 名称“发布工具”、领域“编程” | `memos space create --name '发布工具' --domain '编程'` |
+| Neither | `memos space create` |
+| Name only | `memos space create --name 'Release tools'` |
+| Domain only | `memos space create --domain 'Programming'` |
+| Both | `memos space create --name 'Release tools' --domain 'Programming'` |
 
-用户明确提供的值按原意传入，正确转义；不擅自截断或重命名。若提供的文本无法确定是名称还是领域，只澄清这处真实歧义，不顺带要求补齐另一项。CLI 明确拒绝用户提供的值时，只针对该无效值说明并引导更正；不把未提供的可选项改为必填。
+Pass explicit values faithfully and escape them. Clarify genuine name/domain ambiguity without demanding the other option. If the CLI rejects a value, address that value alone; omitted options remain optional.
 
-对话示例（仅说明行为，不代表已执行）：
+All four forms are complete commands, not CLI interview starters. The host supplies current-turn identity; the server resolves the root. A supplied name wins; otherwise the server uses the root's folder name. The path stays local for the Viewer. Temporary tool cwd changes do not retarget creation.
 
-```text
-用户：给这个项目建一个记忆空间。
-Agent 动作：memos space create
-Agent 答复：根据实际回执报告创建及绑定结果。
+Domain has no default and does not enter the cloud creation request. That body includes only `space_name`, excluding local path, domain, and project identity. Report the actual name, full ID, and binding result rather than claiming cloud domain registration.
 
-用户：新建一个空间，名称叫发布工具。
-Agent 动作：memos space create --name '发布工具'
-Agent 答复：根据实际回执报告创建及绑定结果，不追问领域。
-```
+Creation adds a binding for the current Agent and project while preserving existing bindings. Equal names do not prove equal Spaces or justify substituting bind for create. Let the program enforce binding limits without unbinding other targets.
 
-### 命令与默认值边界
+### Results
 
-以上四种形式均为完整命令；无业务参数的 create 用于直接执行，不用于启动 CLI 交互问答。宿主交付当前轮身份，server 据此确定项目根目录。用户提供名称时使用该名称；省略名称时，以项目根目录的文件夹名作为 Space 名称。项目路径保存在本地，供 Viewer 展示，工具临时切换工作目录不会改变目标。
-
-领域不补默认值，也不参与云端创建请求。云端创建请求体仅含 `space_name`；本地项目路径、领域和项目标识不作为创建请求参数发送。用户显式提供领域不代表该领域已在云端登记。最终名称、完整 Space ID 和绑定结果以实际回执为准。
-
-创建成功应追加当前 Agent＋项目的绑定，保留已有绑定；同名空间不自动视为同一个空间，也不因为名称相同擅自改为绑定操作。绑定数量上限等由程序校验，不为腾出名额自行解绑其他目标。
-
-### 结果处理
-
-以下状态沿用现有语义，融合发布时对齐实际返回结构：
-
-| 结果 | 应报告与后续边界 |
+| Result | Report and boundary |
 |---|---|
-| `ok:true`、`CREATED` 且返回非空 `data.spaceId` | 创建并绑定成功，展示实际名称、完整 Space ID 与项目 |
-| `BINDING_FAILED`，有有效 `error.spaceId` | 空间已创建但绑定失败；保留 ID，不重复创建 |
-| `BINDING_FAILED`，没有可靠 Space ID | 绑定失败，创建结果尚不能确认，不制造 ID |
-| `CREATE_UNCERTAIN`、超时或连接中断 | 创建结果不确定，不宣称失败后可安全重建 |
-| 明确的输入、上下文或服务前置失败 | 按返回结果说明未完成；只补正实际缺失信息 |
-| 输出不合法、成功但无 Space ID、字段相互矛盾 | 结果未确认，不报告成功 |
+| `ok:true`, `CREATED`, nonempty `data.spaceId` | Created and bound; show actual name, full ID, project |
+| `BINDING_FAILED`, valid `error.spaceId` | Created but not bound; retain ID, do not create again |
+| `BINDING_FAILED`, no reliable ID | Binding failed and creation is not confirmed; invent no ID |
+| `CREATE_UNCERTAIN`, timeout, disconnection | Unknown outcome; do not claim safe recreation |
+| Explicit input, context, or prerequisite failure | Report incomplete work; correct only actual missing values |
+| Invalid, contradictory output or success without ID | Outcome unconfirmed; do not report success |
 
-同一次执行尚在运行时继续等待，不另发 create。部分成功时本版先报告实际结果，不自动启动恢复绑定或重新创建。用户后续明确要求“继续绑定刚创建的空间”时，可以使用此前可信创建回执的 Space ID，在原项目范围核对无误后执行 bind，无需让用户重新抄写 ID。回执本身不构成自动恢复指令；结果未知时先核对，不自动重试。
+Wait for the same running call. After partial success, report without automatic recovery binding or recreation. If the user later asks to bind the newly created Space, reuse the trusted receipt ID after checking the original project; no retyping is needed. The receipt alone does not instruct automatic recovery.
 
-## 绑定已有空间
+## Bind existing Space
 
-### 确定绑定目标
-
-使用用户提供的完整 Space ID，或用户明确指代的可信创建回执。缺少目标 ID 时先执行 `memos space list --scope account` 列出账户空间，展示真实名称和完整 ID 请用户选择；账户列表不代表当前项目绑定。服务核实当前轮、Agent 和项目后将关联写入 SQLite。按 ID 绑定可以离线完成；云端访问权限在实际使用项目记忆时校验。
+Use the full user-provided ID or clearly referenced trusted creation receipt. Otherwise query `memos space list --scope account`, show names/full IDs, and ask. Account inventory is not project binding state. The server validates current turn, Agent, and project before writing SQLite. Binding by ID can work offline; cloud access is checked when project memory is used.
 
 ```sh
-memos space bind --space-id '<完整 Space ID>'
+memos space bind --space-id '<full Space ID>'
 ```
 
-### 结果处理
+- `BOUND`: show actual name, ID, Agent, project, and added association.
+- `ALREADY_BOUND`: no change needed; do not repeat or reset upload boundaries.
+- `INVALID_INPUT`: correct only the target parameter.
+- `CONTEXT_MISSING`: stop without restoring historical identity.
+- `UNAVAILABLE` or lost response: report uncertainty; query project bindings before deciding next steps. Do not automatically retry bind.
 
-- `BOUND`：展示实际名称、ID、Agent 和项目，说明新增关联。
-- `ALREADY_BOUND`：说明已关联，无需变更；不重复提交、不重置上传边界。
-- `INVALID_INPUT`：根据错误只修正目标参数。
-- `CONTEXT_MISSING`：停止，不恢复历史身份。
-- `UNAVAILABLE` 或丢失响应：说明实际错误及能否确认结果。执行 `memos space list --scope project` 核对当前目录绑定；查询失败时报告失败，不自动重试 bind。
+A later bound state proves current association, not that a particular lost-response call created it.
 
-核对后看见目标已绑定，只能确认当前状态；丢失回执时不能据此认定一定是刚才那次调用新增。
+## Unbind
 
-## 解除关联
+Explicit unbind intent is required. A full ID can be used directly for local removal. Otherwise query `memos space list --scope project` and choose only that directory's bindings, aggregated across Agents and deduplicated by ID. See [discovery.md](discovery.md).
 
-### 确定目标与提问
-
-用户必须明确要求解除关联。有完整 ID 时直接调用本地解绑；缺少目标时先执行 `memos space list --scope project`，仅展示当前目录返回的本地绑定。该列表跨 Agent 汇总并按 Space ID 去重。查询与展示方法见 [discovery.md](discovery.md)。
-
-| 用户请求与已核验的本地绑定信息 | Agent 动作 |
+| Request / verified state | Action |
 |---|---|
-| 明确提供一个或多个 Space ID | 使用指定目标，不追加选择轮次 |
-| 未指定目标，当前无绑定 | 说明无需解绑并结束 |
-| 未指定目标，当前仅一个绑定 | 直接选该 ID，不让用户复制或再次确认 |
-| 未指定目标，当前有多个绑定 | 展示编号、名称、完整 ID，请用户选择一个或多个 |
-| 明确要求解绑全部当前空间 | 取得已核验的当前项目目标集合后执行，不再要求确认“全部” |
-| 指定名称，精确且唯一匹配 | 使用对应 ID |
-| 指定名称重名、无匹配或指代含糊 | 展示必要候选并澄清，不用唯一的其他绑定替代 |
-| 查询失败或当前身份未知 | 停止，不能当作零个绑定或猜目标 |
+| Explicit full IDs | Use them without another selection round |
+| No target, no bindings | Report no change needed |
+| No target, one binding | Use its ID directly |
+| No target, several bindings | Show numbers, names, full IDs; ask for selections |
+| Explicitly unbind all current Spaces | Verify the target set and execute without reconfirming all |
+| Exact unique name match | Use its ID |
+| Duplicate, absent, or ambiguous name | Clarify; do not substitute another sole binding |
+| Query failure or unknown identity | Stop without assuming an empty set or guessing |
 
-多目标提问示例：“请选择要解除的关联，可回复编号（如 1、3）、名称、完整 ID 或‘全部’。”界面支持多选时可以使用多选控件，同时保留清晰的名称与 ID。
+A selection can accept numbers, names, full IDs, or all. Preserve clear names and IDs even with a multiselect UI.
 
-### 解析跨轮选择
+### Cross-turn selection
 
-1. 将编号映射到此前展示的 Space ID；名称须唯一匹配，ID 保留原值。无效编号或混合选择有歧义时先澄清，不能先执行有效子集。
-2. “全部”回复只选择此前展示的 ID，不能自动包括后来新增的绑定。
-3. 执行 `memos space list --scope project`，核对返回的项目目录与选定目标仍属原范围。范围变化或原编号映射已无法恢复时重新取得选择，不从账户列表推断。
-4. 列表顺序变化不改变原编号含义。选定 ID 已不在绑定集合时，报告已不存在并跳过，不能声称本次已解除。
-5. 去重选定 ID。用户显式提供展示列表外的新 ID 时，按新的明确目标处理；不能从错误编号或近似名称推断新目标。
+1. Map numbers to previously displayed IDs and require unique names. Clarify invalid or ambiguous mixed choices before executing any subset.
+2. A reply of all selects only those displayed IDs, excluding later additions.
+3. Requery project scope to verify the original root and selected targets. If scope or mapping changed, clarify rather than inferring from account results.
+4. Reordering does not change original numbering. Skip targets already absent, reporting their current state without claiming a new removal.
+5. Deduplicate IDs. A newly explicit full ID is a new target; invalid numbers or approximate names cannot imply one.
 
-示例：之前展示 `1 → ID-A`、`2 → ID-B`，用户下一轮回复“1”。即使当前列表变为 `ID-B、ID-A、ID-C`，仍只选择 `ID-A`，不选择 `ID-B` 或 `ID-C`。
-
-### 完整调用与批次结果
+Example: after `1 -> ID-A`, `2 -> ID-B`, a reply of 1 still selects ID-A if the new order is ID-B, ID-A, ID-C.
 
 ```sh
-memos space unbind --space-id '<明确选定的完整 Space ID>'
+memos space unbind --space-id '<explicit full Space ID>'
 ```
 
-每次调用只传一个 ID。多个目标逐项、顺序、独立调用，不用无参数调用或其他未定义参数表达批量解绑，也不把多项操作视为原子事务。
+Use one ID per call, sequentially for multiple targets. No-argument calls or invented batch flags are unsupported; the batch is not one atomic transaction.
 
-- `UNBOUND`：记录本次已解除，保留实际返回的剩余绑定。
-- `NOT_BOUND`：目标已不存在，无需变更；不计为本次新解除。
-- 上述两种结果后可继续下一个目标；输入、上下文或服务错误时停止剩余操作，保留已有结果。
-- 响应丢失时不自动重发；取得当前可信的本地绑定信息后再核对。后来查不到目标只证明当前已无关联，不证明未知调用成功。
+- `UNBOUND`: record the newly removed target and returned remaining bindings.
+- `NOT_BOUND`: already absent; do not count it as newly removed.
+- Continue after either result. Stop remaining operations on input, context, or service errors, retaining prior results.
+- Do not blindly resend a lost-response call. Check trusted current bindings; later absence alone does not prove that unknown call succeeded.
 
-最终分别列出已解除、原本已不存在、失败或结果未知、尚未执行的目标。剩余绑定使用最新成功回执或核对结果；出错后无法确认当前集合时，不能把之前的列表当作最新状态。
+Report removed, already absent, failed/unknown, and unattempted targets separately. Use latest confirmed remaining bindings, not stale pre-error state.
 
-## 副作用与生效边界
+## Side effects and activation
 
-解绑按当前项目目录＋Space ID，原子移除该目录下所有 Agent 对此 Space 的本地关联，保留其他项目目录的绑定、云端 Space、记忆、历史轨迹和回执。插件按契约处理该目标未完成的投递；已发出的网络请求无法撤回，不承诺解绑会取消所有在途上传。
+Unbinding atomically removes this directory's association to the Space across all Agents. It preserves other directories, cloud Space, memory, history, and receipts. The plugin handles pending deliveries according to its contract; already sent network requests cannot be recalled, so do not promise cancellation of every in-flight upload.
 
-重新绑定不自动等同恢复已取消的队列。绑定成功也不证明历史已全部回填；最后一个绑定移除后不宣称所有个人记忆能力停止。融合后的采集窗口、回填与非项目链路以最终实现和回执为准，Agent 不手动补传或清理队列。
+Rebinding does not automatically restore canceled queues. Successful binding does not prove all history was backfilled; removing the last binding does not establish that personal memory stopped. Capture windows, backfill, and nonproject behavior follow implementation and receipts. Do not manually backfill or clean queues.
 
-创建、绑定返回的概览可作为当前背景使用，概览为空不否定操作成功。只报告实际确认的名称、ID、项目、状态及必要限制，不输出密钥或把内部身份标识冒充 Space ID。
+Creation/binding overviews can provide background; an empty overview does not invalidate success. Report only confirmed names, IDs, projects, states, and limits without exposing keys or presenting internal identity as a Space ID.

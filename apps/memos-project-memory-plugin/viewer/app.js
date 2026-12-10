@@ -109,7 +109,7 @@ async function reload() {
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
-    if (health.apiVersion !== 12) {
+    if (health.apiVersion !== 15) {
       serviceError = '后台服务版本已过期，请重新打开 Viewer 更新服务。';
       throw new Error(serviceError);
     }

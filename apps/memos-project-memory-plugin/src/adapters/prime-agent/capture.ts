@@ -108,13 +108,13 @@ export class PrimeCapture {
             const session = this.store.registerSession({ agentType: 'prime-agent', ...source, title: snapshot.title });
             for (const turn of turns) {
               if (turn.key === snapshot.currentTurn) this.observeTurn(source, turn);
-              const known = this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=?', session.id, turn.key);
+              const known = this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, turn.key);
               if (known?.completedAt) continue;
               this.store.startTurn(session.id, turn.key, false);
               this.store.capture(session.id, turn.records);
               if (idle && !snapshot.partial && turn.completedAt) this.store.finalizeTurn(session.id, turn.key, turn.completedAt);
             }
-            const current = this.store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=?', session.id, snapshot.currentTurn ?? '');
+            const current = this.store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, snapshot.currentTurn ?? '');
             this.store.db.prepare('UPDATE sessions SET currentTurnId=? WHERE id=?').run(current && !current.completedAt ? String(current.id) : null, session.id);
             this.store.db.exec('COMMIT');
           } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
@@ -138,10 +138,10 @@ export class PrimeCapture {
   }
   /** Skill requests carry the runtime's ID; verify the current native user entry. */
   async context(event: AgentEvent) {
-    if (!/^[\w-]+$/.test(event.nativeSessionId)) throw new Error('Prime 当前会话 ID 无效');
+    if (!/^[\w-]+$/.test(event.nativeSessionId)) throw new Error('Invalid current Prime session ID');
     const source = await readPrimeSession(join(primePaths(this.home).sessions, event.nativeSessionId + '.jsonl'));
     if (source.cwd !== resolve(event.cwd) || source.nativeSessionId !== event.nativeSessionId || source.currentTurn !== event.nativeTurnId)
-      throw new Error('Prime 当前会话或用户轮上下文已失效');
+      throw new Error('The current Prime session or user-turn context has expired');
     const turn = source.turns.find(turn => turn.key === source.currentTurn);
     const scope = this.store.memory.resolve('prime-agent', source.cwd);
     if (!scope?.enabledAt || scope.root !== source.cwd || !turn || source.partial || turn.completedAt || !turn.records.every(record => this.store.memory.allows(scope.id, this.store.memory.recordTime(record.raw)))) return;

@@ -1,3 +1,4 @@
+import { InternalIds } from './internal-ids.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
@@ -21,6 +22,7 @@ const blocked = '重复消息 ID 已修复；原请求被 HTTP 409 拒绝，保�
 /** Offline maintenance only: never sends, resets attempts, or edits accepted/uncertain evidence. */
 export function repairRejectedMessageIds(db: DatabaseSync, options: { apply?: boolean; batchId?: string } = {}): MessageIdRepairReport {
     if (db.isTransaction) throw new Error('消息 ID 修复需要独立事务');
+    const identities = new InternalIds(db, false);
     const version = db.prepare('PRAGMA data_version').get()!.data_version;
     const report: MessageIdRepairReport = { applied: false, backup: null, repairs: [], skipped: [] };
     const plans: Plan[] = [];
@@ -42,7 +44,7 @@ WHERE t.sessionId=? AND (t.batchId=? OR t.conversationId=? OR EXISTS(SELECT 1 FR
             .all(batch.sessionId, batch.id, batch.conversationId, batch.id) as Row[];
         const updates = new Map<number, TraceUpdate>();
         const candidates = filterUploadTraces(rows.map(row => {
-            const source = { ...row, sourceId: row.canonicalSourceId ?? row.sourceId };
+            const source = { ...row, sourceId: identities.original('source', String(row.canonicalSourceId ?? row.sourceId)) };
             const message = { ...JSON.parse(String(row.message)), id: sourceMessageId(source) } as Message;
             updates.set(Number(row.id), { id: Number(row.id), before: String(row.message), after: JSON.stringify(message) });
             return { ...source, id: Number(row.id), message };

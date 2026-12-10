@@ -1,45 +1,41 @@
-# 辅助处理：rerank / chat
+# Assistance: rerank / chat
 
-## 选择能力
-
-| 目标 | 操作 |
+| Goal | Operation |
 |---|---|
-| 对已有候选文本按问题重新排序 | `rerank` |
-| 用户要求调用 MemOS 的记忆问答能力 | `chat` |
-| 找历史事实、读取条目或原话 | 使用 search/list/show/messages，不默认转交 chat |
+| Reorder existing candidate text for a question | `rerank` |
+| Explicitly request MemOS memory Q&A | `chat` |
+| Find historical facts, entries, or quotations | `search/list/show/messages`, without default delegation to chat |
 
-普通回答无需一律委托 `chat`。已有明确依据时直接回答；需要原始证据时读取来源，不用另一个模型生成的回答代替核验。
+Answer directly when evidence suffices. Another model's answer does not replace original-source verification.
 
 ## rerank
 
 ```sh
-memos rerank '生产发布需要哪些前置检查？' '候选 A：生产发布前核对迁移与回滚步骤。' '候选 B：本地编辑器配色约定。'
+memos rerank 'Which checks precede production releases?' 'Candidate A: verify migrations and rollback steps.' 'Candidate B: local editor colors.'
 ```
 
-必填问题及至少一篇候选文本。模型由插件固定为方案约定的 reranker，Agent 不需要指定或切换模型。
+A query and at least one candidate are required. The plugin fixes the agreed reranker model; do not select or switch it.
 
-1. 保留每个候选原来的 ID 与来源对应关系；传入的是文本，返回位置或分数不自动成为 Memory ID。
-2. 只对当前合法范围内、任务允许处理的候选操作。
-3. 根据实际响应还原排序，不猜返回索引字段；无法保持映射时说明限制。
-4. 排名只表示对当前问题的相关性，不验证真实性、时效性或适用范围。
+1. Preserve candidate-to-ID and provenance mappings. Returned positions and scores are not Memory IDs.
+2. Use only candidates within the valid task scope.
+3. Interpret actual response ordering without guessing index fields; disclose lost mappings.
+4. Ranking measures relevance to this query, not truth, freshness, or applicability.
 
-重排不新增检索范围、不产生保存或删除。服务失败时可以依据现有候选继续判断，但不能宣称已完成服务重排。
+Reranking expands no retrieval scope and does not save or delete records. If the service fails, reasoning from existing candidates may continue without claiming a completed service rerank.
 
 ## chat
 
 ```sh
-memos chat '根据可用记忆，总结项目发布流程中仍待确认的问题。'
-memos chat --query '项目此前采用这个方案的主要原因是什么？'
+memos chat 'Using available records, summarize unresolved questions in the release process.'
+memos chat --query 'Why was this approach previously chosen?'
 ```
 
-由插件补齐当前会话上下文。融合表的召回数量默认记忆与偏好各 9 条；该默认值不保证覆盖全部记录。
+The plugin supplies session context. The integration design defaults to 9 memory and 9 preference hits; this does not cover every record.
 
-调用前确认该版本 `chat` 支持当前所需范围。融合表尚未明确其项目 Space 过滤契约；不能只因当前项目已绑定，就宣称问答仅使用这些 Space。无法保证用户要求的范围时，不扩大到个人或其他空间，改用已支持范围校验的检索入口或说明限制。
+Check that the version supports the requested scope. Project Space filtering for chat is not settled; a bound project does not establish that chat uses only those Spaces. If the requested scope cannot be guaranteed, use supported scope-validated retrieval or report the limit without expanding to personal or other Spaces.
 
-返回内容是生成的回答，不是逐字原文或事实证明。保留实际返回的来源；关键结论需要依据时继续按 [provenance.md](provenance.md) 核对。没有来源时明确不能据此完成原文验证。
+The response is generated text, not a quotation or proof. Keep actual provenance and verify key claims through [provenance.md](provenance.md). Without sources, do not claim original-text verification.
 
-不默认把 chat 回答再次 `add` 为已确认事实。是否产生会话副作用及其他服务行为以接口契约为准，不承诺未说明的纯只读语义。
+Do not automatically add chat output as confirmed fact. Conversation side effects and other behavior follow the interface contract; do not promise unspecified read-only behavior.
 
-## 输出
-
-重排交付对应候选及相关性次序；记忆问答交付与问题相关的内容、实际来源和不确定部分。避免把综合回答包装成“服务已验证的当前事实”。
+Deliver candidate order for rerank, or relevant answers, actual sources, and uncertainties for chat. Do not present generated synthesis as service-verified current facts.

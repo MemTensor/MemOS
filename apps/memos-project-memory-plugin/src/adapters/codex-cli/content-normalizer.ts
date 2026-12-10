@@ -34,17 +34,17 @@ function sectionContent(kind: string, lines: string[]): string[] {
       for(let i=0;i<lines.length;i++) {
         if(!lines[i].startsWith('## ')) continue;
         let end=i+1;while(end<lines.length&&!lines[end].startsWith('## '))end++;
-        if(!lines.slice(i+1,end).includes('Image attachment: true')) result.push(quote('文件引用',lines[i].slice(3)));
+        if(!lines.slice(i+1,end).includes('Image attachment: true')) result.push(quote('File reference',lines[i].slice(3)));
       }
       return result;
     }
     case 'pasted': {
       const result:string[]=[];
       for(const line of lines) {
-        if(line.startsWith('## ')) result.push(quote('粘贴文件',line.slice(3)));
+        if(line.startsWith('## ')) result.push(quote('Pasted file',line.slice(3)));
         if(line.startsWith('Uploaded pasted text: ')) {
           const item=object(json(line.slice('Uploaded pasted text: '.length)));
-          if(typeof item.preview==='string')result.push(quote('粘贴文本',item.preview));
+          if(typeof item.preview==='string')result.push(quote('Pasted text',item.preview));
         }
       }
       if(!result.length)throw new Error('Missing pasted text reference');
@@ -57,7 +57,7 @@ function sectionContent(kind: string, lines: string[]): string[] {
       if(!Array.isArray(items))throw new Error('Invalid annotations');
       return items.flatMap(item=>{
         const value=object(item);
-        return [typeof value.text==='string'?quote('引用答复',value.text):'',typeof value.annotation==='string'?quote('用户批注',value.annotation):''];
+        return [typeof value.text==='string'?quote('Quoted response',value.text):'',typeof value.annotation==='string'?quote('User annotation',value.annotation):''];
       });
     }
     case 'selected': {
@@ -68,9 +68,9 @@ function sectionContent(kind: string, lines: string[]): string[] {
         const text=lines.slice(start+1,end).join('\n').trim();
         if(lines[start].endsWith(' (file)')){
           const value=object(json(text));
-          if(typeof value.text==='string')result.push(quote('选中文本',value.text));
-          if(typeof value.annotation==='string')result.push(quote('用户批注',value.annotation));
-        } else result.push(quote('选中文本',text));
+          if(typeof value.text==='string')result.push(quote('Selected text',value.text));
+          if(typeof value.annotation==='string')result.push(quote('User annotation',value.annotation));
+        } else result.push(quote('Selected text',text));
       };
       for(let i=0;i<lines.length;i++)if(lines[i].startsWith('## Selection ')){flush(i);start=i;}
       flush(lines.length);if(start<0)throw new Error('Missing selected text');return result;
@@ -81,18 +81,18 @@ function sectionContent(kind: string, lines: string[]): string[] {
       for(let i=0;i<=lines.length;i++) {
         const line=lines[i]??'';
         if(i===lines.length||line.startsWith('## User Comment ')||line.startsWith('## Comment ')||line.startsWith('## Requested annotation ')){
-          if(start>=0)result.push(quote('用户批注',lines.slice(start,i).join('\n')));
+          if(start>=0)result.push(quote('User annotation',lines.slice(start,i).join('\n')));
           start=-1;
         }
         if(line==='Comment:')start=i+1;
-        if(line==='Additional user guidance:'&&start>=0)lines[i]='补充说明：';
+        if(line==='Additional user guidance:'&&start>=0)lines[i]='Additional user guidance:';
       }
       // Design-control changes without a free-text comment are also user input.
-      for(const line of lines)if(line.startsWith('Site-declared control changes: '))result.push(quote('用户控件修改',JSON.stringify(json(line.slice('Site-declared control changes: '.length)))));
+      for(const line of lines)if(line.startsWith('Site-declared control changes: '))result.push(quote('User control changes',JSON.stringify(json(line.slice('Site-declared control changes: '.length)))));
       if(!result.length)throw new Error('Unsupported comment format');return result;
     }
-    case 'conversation': return [quote('引用会话',JSON.stringify(jsonContext(lines),null,2))];
-    case 'mcp': return [quote('应用引用上下文',body)];
+    case 'conversation': return [quote('Referenced conversation',JSON.stringify(jsonContext(lines),null,2))];
+    case 'mcp': return [quote('App reference context',body)];
     case 'artifact': jsonContext(lines);return [];
     case 'apps':
       if(!lines.some(line=>line.startsWith('<appshot ')||line.includes('app://')))throw new Error('Unrecognized application context');

@@ -1,10 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentEvent, Message, TraceInput } from '../types.ts';
 import { messageMetadata, sourceRow, messagePart, object, textField } from '../_shared/transcript.ts';
 import type { Store } from '../../storage/store.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
+import { currentBudget, throwIfExpired } from '../_shared/deadline.ts';
 
 function transcriptPath(event: AgentEvent, env: NodeJS.ProcessEnv): string {
   const path = textField(object(event.raw), 'transcriptPath');
@@ -13,11 +15,71 @@ function transcriptPath(event: AgentEvent, env: NodeJS.ProcessEnv): string {
   return join(env.COPILOT_HOME || join(home, '.copilot'), 'session-state', event.nativeSessionId, 'events.jsonl');
 }
 
-export function copilotNotification(event: AgentEvent, name: string, env: NodeJS.ProcessEnv): AgentEvent {
+const invocationPrefix = 'userPromptTransformed:invocation:';
+function submissionKey(input: Record<string, any>, invocation: string): string {
+  return textField(input, 'prompt_id', 'promptId', 'generation_id', 'turn_id', 'turnId') ?? invocationPrefix + invocation;
+}
+function nativeRows(transcript: string): NativeRow[] {
+  const rows = new Map<string, NativeRow>();
+  // A live JSONL append may leave a partial tail. Only committed lines can
+  // establish identity; unrelated future bytes must not invalidate an old receipt.
+  for (const line of transcript.slice(0, transcript.lastIndexOf('\n') + 1).split('\n')) {
+    if (!line.trim()) continue;
+    const row = sourceRow(object(JSON.parse(line)));
+    if (typeof row.id !== 'string' || !row.id) throw new Error('Copilot 原生事件缺少稳定 ID');
+    const prior = rows.get(row.id);
+    if (prior && JSON.stringify(prior) !== JSON.stringify(row)) throw new Error('Copilot 原生事件 ID 内容冲突');
+    rows.set(row.id, row);
+  }
+  return [...rows.values()];
+}
+/** The CLI emits hook.start before invoking the command, but its disk append
+ * can lag the callback. Wait for exact native evidence, never a newer turn. */
+async function hookInvocation(event: AgentEvent, name: string, env: NodeJS.ProcessEnv, pendingOnly: boolean): Promise<string> {
+  const input = object(event.raw), deadlineAt = currentBudget().deadlineAt;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    throwIfExpired(deadlineAt);
+    let rows: NativeRow[] = [];
+    try { rows = nativeRows(await readFile(transcriptPath(event, env), 'utf8')); }
+    catch (error) { if (object(error).code !== 'ENOENT') throw error; }
+    throwIfExpired(deadlineAt);
+    const closed = new Set(rows.filter(row => !row.agentId && row.type === 'hook.end' && object(row.data).hookType === name)
+      .map(row => object(row.data).hookInvocationId));
+    const candidates = rows.filter(row => {
+      const data = object(row.data), source = object(data.input);
+      return !row.agentId && row.type === 'hook.start' && data.hookType === name
+        && source.sessionId === event.nativeSessionId && source.timestamp === input.timestamp
+        && resolve(String(source.cwd ?? '')) === resolve(event.cwd)
+        && (!pendingOnly || !closed.has(data.hookInvocationId));
+    });
+    if (!candidates.length) { if (attempt < 29) await delay(60); continue; }
+    const invocation = object(candidates[0]?.data).hookInvocationId;
+    // Once ambiguity is visible, waiting for one candidate to finish would
+    // turn this into an unsafe latest/open-turn guess.
+    if (candidates.length !== 1 || typeof invocation !== 'string' || !invocation.trim())
+      throw new Error('Copilot Hook 无法对应唯一的原生调用');
+    const byId = new Map(rows.map(row => [String(row.id), row])), visited = new Set<string>();
+    let current: NativeRow | undefined = candidates[0];
+    while (current?.parentId !== null) {
+      const parent = current?.parentId;
+      if (typeof parent !== 'string' || visited.has(parent)) throw new Error('Copilot 原生事件链缺失或循环');
+      visited.add(parent); current = byId.get(parent);
+      if (!current) throw new Error('Copilot 原生事件链缺少对应父事件');
+    }
+    const header = object(current?.data);
+    if (current?.type !== 'session.start' || header.sessionId !== event.nativeSessionId
+      || resolve(String(object(header.context).cwd ?? '')) !== resolve(event.cwd)) throw new Error('Copilot 原生会话身份或项目目录不匹配');
+    return invocation;
+  }
+  throw new Error('Copilot 原生 Hook 来源尚未落盘，当前调用不可用');
+}
+
+export async function copilotNotification(event: AgentEvent, name: string, env: NodeJS.ProcessEnv): Promise<AgentEvent> {
   const input = object(event.raw);
   if (typeof input.timestamp !== 'number' || !Number.isFinite(input.timestamp)) throw new Error('Copilot 结束通知缺少可靠时间标识');
+  const hookInvocationId = await hookInvocation(event, name, env, false);
   return { ...event, event: 'trace-available', records: [], raw: { hook_event_name: name, timestamp: input.timestamp, createdAt: input.createdAt,
-    transcriptPath: transcriptPath(event, env) } };
+    hookInvocationId, transcriptPath: transcriptPath(event, env) } };
 }
 
 /** Persist only completion notifications; reuse the service's existing sync cycle. */
@@ -34,7 +96,7 @@ export class CopilotCapture {
     const session = this.store.row("SELECT * FROM sessions WHERE agentType='copilot-cli' AND nativeSessionId=?", event.nativeSessionId);
     const scope = session ? this.store.memory.forSession(this.store.session(String(session.id))!) : undefined;
     if (!scope?.enabledAt || !this.store.memory.allows(scope.id, this.store.memory.recordTime(event.raw))) return;
-    const raw = object(event.raw), id = JSON.stringify([event.nativeSessionId, raw.hook_event_name, raw.timestamp]);
+    const raw = object(event.raw), id = JSON.stringify([event.nativeSessionId, raw.hook_event_name, raw.hookInvocationId ?? raw.timestamp]);
     this.store.db.prepare('INSERT OR IGNORE INTO copilot_receipts(id,event,scopeId,enabledAt) VALUES(?,?,?,?)').run(id, JSON.stringify(event), scope.id, scope.enabledAt);
   }
   async flush(): Promise<void> {
@@ -51,11 +113,32 @@ export class CopilotCapture {
       }
       try {
         const notification = JSON.parse(String(receipt.event)) as AgentEvent;
-        const event = await copilotEvent(notification, String(object(notification.raw).hook_event_name), process.env);
+        let event = await copilotEvent(notification, String(object(notification.raw).hook_event_name), process.env);
         if (this.closed) return;
         if (this.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt) continue;
         const session = this.store.row("SELECT id FROM sessions WHERE agentType='copilot-cli' AND nativeSessionId=? AND objectId=?", event.nativeSessionId, scope.id);
-        const turn = session && event.turnKey && this.store.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=?', String(session.id), event.turnKey);
+        let turn = session && event.turnKey && this.store.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', String(session.id), event.turnKey);
+        if (session && !turn) {
+          // Old installations reserved timestamp keys before the native user ID
+          // was known. Reuse only an unambiguous native invocation, or a trace
+          // already carrying this exact native message ID; never merge collisions.
+          const source = nativeRows(await readFile(transcriptPath(notification, process.env), 'utf8'));
+          const submission = source.find(row => !row.agentId && row.type === 'hook.start' && object(row.data).hookType === 'userPromptTransformed'
+            && submissionKey(object(object(row.data).input), String(object(row.data).hookInvocationId)) === event.turnKey);
+          const timestamp = object(object(submission?.data).input).timestamp;
+          const legacyKey = `userPromptTransformed:${timestamp}`, legacySource = `hook:${event.nativeSessionId}:${legacyKey}`;
+          const legacy = typeof timestamp === 'number' && this.store.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', String(session.id), legacyKey);
+          const stored = legacy && this.store.row('SELECT message FROM traces WHERE sessionId=? AND conversationId=? AND sourceId=source_key(?)', String(session.id), String(legacy.id), legacySource);
+          const knownId = stored && object(JSON.parse(String(stored.message))).id;
+          const currentId = event.records?.find(record => record.message?.role === 'user')?.message?.id;
+          const sameClock = new Set(source.filter(row => !row.agentId && row.type === 'hook.start' && object(row.data).hookType === 'userPromptTransformed'
+            && object(object(row.data).input).timestamp === timestamp).map(row => object(row.data).hookInvocationId));
+          if (legacy && stored && (knownId ? knownId === currentId : sameClock.size === 1)) {
+            turn = legacy;
+            event = { ...event, turnKey: legacyKey, records: event.records?.map(record => ({ ...record, nativeTurnId: legacyKey,
+              ...(record.message?.role === 'user' ? { sourceId: legacySource } : {}) })) };
+          }
+        }
         if (!session || !turn) throw new Error('Copilot 完成记录缺少对应的已登记用户轮');
         if (event.records?.some(record => !this.store.memory.allows(scope.id, this.store.memory.recordTime(record.raw))))
           throw new Error('Copilot 任务记录缺少有效时间或不属于当前启用窗口');
@@ -66,11 +149,11 @@ export class CopilotCapture {
             // its verified, same-turn, never-sent record after native attribution.
             for (const record of event.records ?? []) {
               if (record.message?.role !== 'user' || !record.message.id) continue;
-              const stored = this.store.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=? AND conversationId=?', String(session.id), record.sourceId, String(turn.id));
+              const stored = this.store.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=source_key(?) AND conversationId=?', String(session.id), record.sourceId, String(turn.id));
               if (!stored || this.store.row(`SELECT 1 FROM batches b WHERE (b.id=? OR EXISTS(SELECT 1 FROM batch_traces bt WHERE bt.batchId=b.id AND bt.traceId=?)) AND (b.attempts>0 OR b.uploaded=1) LIMIT 1`, stored.batchId as string ?? null, Number(stored.id))) continue;
               const previous = JSON.parse(String(stored.message)) as Message;
               const message = normalizeTaskTrace('copilot-cli', record)?.message;
-              if (!message || previous.role !== message.role || JSON.stringify(previous.content) !== JSON.stringify(message.content)) continue;
+              if (!message || previous.role !== message.role) continue;
               if (previous.id && previous.id !== message.id) throw new Error('Copilot 原生用户消息 ID 与已保存来源冲突');
               this.store.db.prepare('UPDATE traces SET message=?,raw=? WHERE id=?')
                 .run(JSON.stringify(message), JSON.stringify({ ...object(JSON.parse(String(stored.raw))), message }), Number(stored.id));
@@ -108,26 +191,49 @@ interface CopilotTurn {
 }
 
 function submissionRows(event: AgentEvent, name: string, timestamp: number, transcript: string): NativeRow[] {
-  const rows: NativeRow[] = [];
-  let boundary = false, invocation: unknown, acknowledged = false;
+  const source: NativeRow[] = [];
+  let boundary = false, invocation: unknown, acknowledged = false, parent: unknown;
+  const all = nativeRows(transcript), expected = object(event.raw).hookInvocationId;
+  const matches = all.filter(row => !row.agentId && row.type === 'hook.start' && object(row.data).hookType === name
+    && object(object(row.data).input).timestamp === timestamp && object(object(row.data).input).sessionId === event.nativeSessionId
+    && (expected === undefined || object(row.data).hookInvocationId === expected));
+  if (matches.length !== 1) throw new Error('Copilot 结束通知无法对应唯一的原生调用');
+  const target = object(matches[0]!.data).hookInvocationId;
   // Stop at this exact callback: a delayed/repeated Hook must not consume a newer turn.
-  for (const line of transcript.split('\n')) {
-    if (!line.trim()) continue;
-    const row = sourceRow(object(JSON.parse(line))), data = object(row.data), hook = object(data.input);
-    if (row.type === 'hook.start' && data.hookType === name && hook.timestamp === timestamp && hook.sessionId === event.nativeSessionId) {
-      boundary = true; invocation = data.hookInvocationId; continue;
+  for (const row of all) {
+    const data = object(row.data);
+    if (!row.agentId && row.type === 'hook.start' && data.hookType === name && data.hookInvocationId === target) {
+      if (typeof data.hookInvocationId !== 'string' || !data.hookInvocationId) throw new Error('Copilot 结束 Hook 缺少调用标识');
+      boundary = true; invocation = data.hookInvocationId; parent = row.parentId; continue;
     }
     if (boundary) {
-      if (row.type === 'hook.end' && data.hookInvocationId === invocation) {
+      if (!row.agentId && row.type === 'hook.end' && data.hookType === name && data.hookInvocationId === invocation) {
         if (data.success !== true || object(data.output).decision === 'block') throw new Error('Copilot 结束 Hook 未确认完成');
         acknowledged = true; break;
       }
       continue;
     }
-    rows.push(row);
+    source.push(row);
   }
   if (!boundary) throw new Error('Copilot 原生记录尚未包含对应结束通知');
   if (!acknowledged) throw new Error('Copilot 等待结束 Hook 完成记录落盘');
+  // Copilot's native parentId chain establishes the notification's exact
+  // lineage. File order, prompt equality and the session's latest turn cannot.
+  const events = new Map<string, NativeRow>();
+  for (const row of source) {
+    if (typeof row.id !== 'string') throw new Error('Copilot 原生事件缺少稳定 ID');
+    const prior = events.get(row.id);
+    if (prior && JSON.stringify(prior) !== JSON.stringify(row)) throw new Error('Copilot 原生事件 ID 内容冲突');
+    events.set(row.id, row);
+  }
+  const rows: NativeRow[] = [], visited = new Set<string>();
+  while (parent !== null) {
+    if (typeof parent !== 'string' || visited.has(parent)) throw new Error('Copilot 原生事件链缺失或循环');
+    const row = events.get(parent);
+    if (!row) throw new Error('Copilot 原生事件链缺少对应父事件');
+    visited.add(parent); rows.push(row); parent = row.parentId;
+  }
+  rows.reverse();
   const start = rows.find(row => row.type === 'session.start');
   if (!start || object(start.data).sessionId !== event.nativeSessionId || resolve(String(object(object(start.data).context).cwd ?? '')) !== resolve(event.cwd))
     throw new Error('Copilot 原生会话身份或项目目录不匹配');
@@ -136,9 +242,9 @@ function submissionRows(event: AgentEvent, name: string, timestamp: number, tran
   // source interval can establish the current local round.
   const userIndex = rows.findLastIndex(row => !row.agentId && row.type === 'user.message' && !injectedUser(row));
   if (userIndex < 0) return [];
-  const endIndex = rows.findLastIndex((row, index) => index < userIndex && !row.agentId && row.type === 'hook.end' && object(row.data).hookType === 'userPromptTransformed');
-  const submission = object(rows[endIndex]?.data).hookInvocationId;
-  const beginIndex = rows.findLastIndex((row, index) => index < endIndex && !row.agentId && row.type === 'hook.start' && object(row.data).hookInvocationId === submission);
+  const priorUser = rows.findLastIndex((row, index) => index < userIndex && !row.agentId && row.type === 'user.message' && !injectedUser(row));
+  const beginIndex = rows.findIndex((row, index) => index > priorUser && index < userIndex && !row.agentId
+    && row.type === 'hook.start' && object(row.data).hookType === 'userPromptTransformed');
   if (beginIndex < 0) throw new Error('Copilot 用户消息缺少对应提交记录');
   return rows.slice(beginIndex);
 }
@@ -146,16 +252,15 @@ function submissionRows(event: AgentEvent, name: string, timestamp: number, tran
 function beginTurn(event: AgentEvent, row: NativeRow, submission?: Submission): CopilotTurn {
   const data = object(row.data);
   if (!submission?.output || submission.input.sessionId !== event.nativeSessionId || typeof submission.input.timestamp !== 'number'
-    || typeof data.messageId !== 'string' || data.content !== submission.input.prompt
-    || data.transformedContent !== (submission.output.modifiedTransformedPrompt ?? submission.input.transformedPrompt))
+    || !Number.isFinite(submission.input.timestamp) || resolve(String(submission.input.cwd ?? '')) !== resolve(event.cwd)
+    || typeof data.messageId !== 'string' || !data.messageId || typeof data.content !== 'string')
     throw new Error('Copilot 用户消息无法与提交 Hook 可靠对应');
-  const timestamp = submission.input.timestamp;
-  const key = `userPromptTransformed:${timestamp}`;
+  const key = submissionKey(submission.input, submission.id);
   return {
     key,
     messageId: data.messageId,
     records: [{
-      sourceId: `hook:${event.nativeSessionId}:userPromptTransformed:${timestamp}`, nativeTurnId: key,
+      sourceId: `hook:${event.nativeSessionId}:${key}`, nativeTurnId: key,
       raw: row, message: messageMetadata({ role: 'user', id: data.messageId, content: String(data.content) }, row),
     }],
     openSteps: new Set(), toolCalls: new Map(), hasAnswer: false,
@@ -217,10 +322,12 @@ function replaySubmission(event: AgentEvent, rows: NativeRow[]): AgentEvent {
       continue;
     }
     if (row.type === 'hook.start' && data.hookType === 'userPromptTransformed') {
-      pending = { id: String(data.hookInvocationId), input: object(data.input) }; continue;
+      if (pending || typeof data.hookInvocationId !== 'string' || !data.hookInvocationId) throw new Error('Copilot 提交调用记录重叠或缺少标识');
+      pending = { id: data.hookInvocationId, input: object(data.input) }; continue;
     }
     if (row.type === 'hook.end' && data.hookType === 'userPromptTransformed') {
-      if (!pending || data.hookInvocationId !== pending.id || data.success !== true) { pending = undefined; continue; }
+      if (!pending || data.hookInvocationId !== pending.id || data.success !== true || object(data.output).decision === 'block')
+        throw new Error('Copilot 提交 Hook 未确认完成');
       pending.output = object(data.output); continue;
     }
     if (row.type === 'user.message') {
@@ -245,9 +352,10 @@ export async function copilotEvent(event: AgentEvent, name: string, env: NodeJS.
   if (name === 'userPromptTransformed') {
     if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || typeof input.prompt !== 'string')
       throw new Error('Copilot 提交缺少可靠时间标识或原始输入');
-    const turnKey = `userPromptTransformed:${timestamp}`;
+    const invocation = event.nativeTurnId ? '' : await hookInvocation(event, name, env, true);
+    const turnKey = event.nativeTurnId ?? submissionKey(input, invocation);
     return { ...event, nativeTurnId: undefined, turnKey, records: [{
-      sourceId: `hook:${event.nativeSessionId}:userPromptTransformed:${timestamp}`,
+      sourceId: `hook:${event.nativeSessionId}:${turnKey}`,
       nativeTurnId: turnKey, raw: input, message: { role: 'user', content: input.prompt },
     }] };
   }

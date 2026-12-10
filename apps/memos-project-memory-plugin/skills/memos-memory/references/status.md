@@ -1,40 +1,38 @@
-# 异步任务状态：status
+# Asynchronous task status: status
 
-用于 add、correct、feedback 等操作实际返回的异步任务。不是服务健康检查，也不能以 Memory ID 或会话 ID 代替任务 ID。
+Use real asynchronous task IDs returned by add, correct, feedback, or similar operations. This is not a health check; Memory IDs and conversation IDs cannot replace task IDs.
 
 ```sh
-memos status '<提交响应中的 task_id>'
+memos status '<task_id from the submission response>'
 ```
 
-## 如何使用
+## Procedure
 
-1. 保留本次提交的真实回执及操作、目标范围。需要报告多个任务时逐一对应，不混用自动上传与主动操作的任务。
-2. 只有后续步骤依赖处理完成、用户要求等待，或需要确认结果时才继续查询；单纯提交后可以准确报告仍处理中。
-3. 遵循服务给出的重试间隔或插件调度；不要紧密循环查询。达到当前操作合理的等待窗口后，保留待处理状态与任务 ID，不为等待结束而重新添加。
-4. 终态失败时报告原因；结果未知时报告未知。未知状态值不按成功解释。
+1. Keep the actual receipt, operation, and destination scope. Match multiple tasks individually; do not mix automatic-upload tasks with proactive-write tasks.
+2. Poll only when later work depends on completion, the user requests waiting, or confirmation is needed. Otherwise accurately report that processing continues.
+3. Follow service retry intervals or plugin scheduling. Avoid tight loops. After a reasonable wait, retain the pending state and task ID rather than adding the material again.
+4. Report terminal failures and unknown outcomes honestly. An unknown status value is not success.
 
-## 解释回执
+## Receipt meaning
 
-以下是语义分类，不是已冻结的返回枚举或字段名：
+These are semantic categories, not frozen response enums or field names.
 
-| 证据 | 能够表述 | 不能直接推出 |
+| Evidence | Supported statement | Unsupported inference |
 |---|---|---|
-| 请求被接受，获得任务 ID | 已提交，等待处理 | 记忆已生效、已可检索 |
-| 任务仍在执行 | 正在处理 | 应重新提交相同材料 |
-| 服务明确报告处理成功 | 该任务处理完成 | 原记录已失效、所有派生主题已刷新 |
-| 目标范围的回读或查询取得新内容 | 在该查询或读取下可见 | 所有查询都会优先返回它 |
-| 服务明确报告失败 | 本次处理失败 | 其他任务也失败或全库不可用 |
-| 请求超时、回执丢失、状态未知 | 当前不能确认处理结果 | 写入一定失败、可以安全重发 |
+| Accepted request with task ID | Submitted, awaiting processing | Already effective or searchable |
+| Running task | Processing | Resubmit the same material |
+| Explicit processing success | This task completed | Old records invalidated or every derived topic refreshed |
+| New content visible in a scoped read or query | Visible under that read or query | Every query will prefer it |
+| Explicit failure | This processing failed | Other tasks or the whole store failed |
+| Timeout, missing receipt, unknown state | Outcome cannot be confirmed | Write definitely failed and is safe to resend |
 
-任务状态、处理完成与检索可见性若由未来接口明确合并，可按该接口保证报告；不要自行推断。
+If a future interface explicitly combines processing and visibility guarantees, follow that contract; do not infer them.
 
-## 常见问题
+## Problems and output
 
-- 任务不存在：检查是否传入真实任务 ID、当前合法范围是否匹配；不遍历其他用户或猜 ID。
-- 状态接口失败：保留原任务标识，说明查询失败，不能据此把原写入判成失败。
-- 超时后未取得任务 ID：使用插件已提供的回执核对能力；若没有，说明无法确认并停止自动重发，不假设尚未实现的幂等键或恢复命令。
-- 正常任务完成但尚未搜到：可能涉及检索条件或索引时序，不能据此再次写入。
+- Missing task: check the real ID and current valid scope without guessing IDs or probing other users.
+- Status endpoint failure: retain the task ID and report the query failure; do not classify the original write as failed.
+- Timeout without a task ID: use supported receipt-checking facilities. If none exist, state the uncertainty and stop automatic resubmission; do not invent idempotency keys or recovery commands.
+- Completed task not yet found: query conditions or indexing delay may explain it; do not write again on that basis.
 
-## 输出
-
-简洁说明原操作、实际状态、必要的任务 ID 和下一步。示例：“修订已受理，任务仍处理中；旧记录是否不再被采用尚未验证。”不展示原始凭据或把整个内部响应默认倾倒给用户。
+Briefly report operation, actual status, relevant task IDs, and next steps. For example: the correction was accepted and is still processing; whether the old record is no longer used remains unverified. Do not expose credentials or dump the whole internal response by default.

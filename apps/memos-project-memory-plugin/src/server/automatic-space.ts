@@ -6,6 +6,7 @@ import type { CloudClient } from '../cloud/client.ts';
 import { connectionError, connectionIdentity } from '../config/config.ts';
 import type { CreationIdentity } from '../storage/create-contexts.ts';
 import type { Store } from '../storage/store.ts';
+import { throwIfExpired, type RequestBudget } from '../adapters/_shared/deadline.ts';
 import type { AutomaticHistory } from './automatic-history.ts';
 
 type Pending = { start: string; work: Promise<void> };
@@ -25,7 +26,8 @@ export class AutomaticSpace {
 
     close() { this.closed = true; return [...this.running.values()].map(job => job.work); }
 
-    async ensure(identity: CreationIdentity): Promise<void> {
+    async ensure(identity: CreationIdentity, budget: RequestBudget = {}): Promise<void> {
+        throwIfExpired(budget.deadlineAt);
         const config = this.store.config!;
         if (this.closed || config.value.paused || connectionError(config.value)
             || !['session-start', 'turn-start'].includes(identity.event) || !isAbsolute(identity.cwd)) return;
@@ -41,14 +43,14 @@ export class AutomaticSpace {
         const pending = this.running.get(key);
         if (pending) { if (start < pending.start) pending.start = start; return pending.work; }
         const job: Pending = { start, work: Promise.resolve() };
-        job.work = this.initialize(identity.agentType, root, String(project?.name ?? (basename(root) || root)), connection, job)
+        job.work = this.initialize(identity.agentType, root, String(project?.name ?? (basename(root) || root)), connection, job, budget)
             .catch(error => { if (!this.closed) this.store.diagnostic(error instanceof Error ? error.message : String(error)); })
             .finally(() => { this.running.delete(key); });
         this.running.set(key, job);
         return job.work;
     }
 
-    private async initialize(agentType: string, root: string, name: string, connection: string, job: Pending) {
+    private async initialize(agentType: string, root: string, name: string, connection: string, job: Pending, budget: RequestBudget) {
         const store = this.store, config = store.config!;
         let scopeId: string, spaceId: string | undefined;
         store.db.exec('BEGIN IMMEDIATE');
@@ -71,7 +73,7 @@ export class AutomaticSpace {
         try {
             if (!spaceId) {
                 const receipt = await this.cloud.call<{ space_id: string; space_name?: string }>('create/space',
-                    { space_name: basename(root) || root }, { agentType, scopeId, projectName: name });
+                    { space_name: basename(root) || root }, { agentType, scopeId, projectName: name }, budget);
                 if (typeof receipt.space_id !== 'string' || !receipt.space_id.trim())
                     throw Object.assign(new Error('自动创建响应缺少 Space ID，请核对云端结果'), { uncertain: true });
                 spaceId = receipt.space_id.trim();

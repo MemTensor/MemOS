@@ -1,33 +1,31 @@
-# 删除：delete
+# Deletion: delete
 
-仅在用户明确要求删除，且目标与范围已明确时执行。检索结果过时、重复或不相关，不自动构成删除授权。
+Delete only when the user explicitly requests deletion and the target and scope are clear. Outdated, duplicate, or irrelevant search results do not themselves authorize deletion.
 
 ```sh
-memos delete '<用户明确指定或已核对的 Memory ID>'
+memos delete '<explicitly selected or verified Memory ID>'
 ```
 
-已支持 `memos delete --all`，删除固定 `memos-cli` 用户范围的记忆。仅在用户明确要求清空该个人记忆范围时执行；不要把“清理当前项目”解释为清空用户账户，也不再使用旧版 `--user-id` 切换用户。
+`memos delete --all` clears memory for the fixed `memos-cli` user. Use it only for an explicit request to clear that personal scope. Cleaning a project does not mean clearing the user account. Do not use legacy `--user-id` to switch users.
 
-## 定位与范围
+## Targets and scope
 
-| 用户请求 | 处理 |
+| Request | Handling |
 |---|---|
-| 明确删除某个 Memory ID，授权范围清楚 | 校验目标后执行，无需重复询问同一授权 |
-| “删除刚才那条”，当前只有一个明确指代 | 使用已读到的真实 ID |
-| “删掉过时的规则”，可能涉及多个版本或条目 | 先检索并列出必要的区分信息，澄清范围后执行 |
-| “清空记忆” | 先明确个人、当前项目或其他范围；确认 CLI 实际支持，不能猜全量语义 |
+| Delete a specific Memory ID with clear scope | Validate and execute without repeating the same confirmation |
+| Delete the preceding entry, with one clear referent | Use its real ID |
+| Delete obsolete rules that may have multiple entries or versions | Search, distinguish candidates, and clarify scope |
+| Clear memory | Establish personal, project, or other scope and actual CLI support |
 
-- Topic 与单条 Memory 的删除影响范围不一定相同。不能因为 `show` 接受 Topic ID，就假定 `delete` 具有相同语义；未明确支持时不传入 Topic ID。
-- 不从一次空搜索、过期时间或检索排名判断应该删除哪些记录。
-- 需要定位时使用 [retrieval.md](retrieval.md) 与 [provenance.md](provenance.md)，检索结果不扩展原有删除范围。
+Topic deletion and individual Memory deletion may differ. `show` accepting a Topic ID does not establish `delete` support for it. Do not pass unsupported Topic IDs. Do not select deletions based solely on an empty search, expiration, or ranking. Use [retrieval.md](retrieval.md) and [provenance.md](provenance.md) for identification without broadening scope.
 
-## 执行与结果
+## Execution and results
 
-1. 使用真实、完整 ID，由插件校验当前身份与范围。
-2. 按单次响应核对结果；多项操作逐项记录，部分失败不能报告全部成功。
-3. 返回异步任务时使用 [status.md](status.md)；直接返回确认删除的结果时按响应报告。
-4. 不将搜索不到当作唯一删除证据，也不承诺删除派生副本、原始消息或历史版本，除非接口明确保证。
+1. Use complete real IDs; the plugin validates current identity and scope.
+2. Track each operation's response. Partial failure is not complete success.
+3. Use [status.md](status.md) for returned asynchronous tasks; report direct deletion confirmation as actually returned.
+4. Absence from search is not sole proof of deletion. Do not promise deletion of derived copies, messages, or history without an explicit interface guarantee.
 
-请求超时且是否删除未知时，先核对可用结果，不扩大范围重试。对象已不存在时如实报告；鉴权或范围错误时停止，不切换身份绕过。
+After a timeout, check available results without expanding scope or blindly retrying. Report absent objects honestly. Stop on authentication or scope errors without switching identities.
 
-输出已确认删除的对象、未完成项和实际错误即可。不要在结果中重新复述用户要求忘记的敏感内容。
+Report confirmed deletions, incomplete items, and actual errors. Do not repeat sensitive content the user asked to forget.

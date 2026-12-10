@@ -63,7 +63,7 @@ export class CursorCapture {
           }
         }
       }
-      const turn = key ? this.store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=?', session.id, key) : undefined;
+      const turn = key ? this.store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, key) : undefined;
       // A delayed callback belongs to its native generation; never reopen an already frozen turn.
       if (turn && !turn.completedAt) {
         const pending = this.store.row('SELECT event FROM cursor_receipts WHERE id=?', String(turn.id));
@@ -105,7 +105,7 @@ export class CursorCapture {
   }
   flush(): Promise<void> { return this.serial(() => this.closed ? Promise.resolve() : this.collect()); }
   private claimed(sessionId: string, nativeTurnId: string, offset: number) {
-    return this.store.row("SELECT 1 FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey<>? AND json_extract(t.message,'$.role')='user' AND json_extract(t.raw,'$.sourceOrdinal')=? LIMIT 1", sessionId, nativeTurnId, offset);
+    return this.store.row("SELECT 1 FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey<>turn_key(?) AND json_extract(t.message,'$.role')='user' AND json_extract(t.raw,'$.sourceOrdinal')=? LIMIT 1", sessionId, nativeTurnId, offset);
   }
   private source(value: unknown): CursorSource | undefined {
     const row = object(value);
@@ -292,7 +292,7 @@ export class CursorCapture {
           .run(turn.user.chat_time, turn.user.chat_time, receipt.sessionId, receipt.conversationId);
       }
       this.store.capture(receipt.sessionId, records, replacements);
-      for (const record of records) this.store.db.prepare("UPDATE traces SET raw=json_set(raw,'$.sourceOrdinal',?,'$.sourcePart',?) WHERE sessionId=? AND conversationId=? AND sourceId=?")
+      for (const record of records) this.store.db.prepare("UPDATE traces SET raw=json_set(raw,'$.sourceOrdinal',?,'$.sourcePart',?) WHERE sessionId=? AND conversationId=? AND sourceId=source_key(?)")
         .run(Number(object(record.raw).sourceOrdinal), Number(object(record.raw).sourcePart), receipt.sessionId, receipt.conversationId, record.sourceId);
       this.store.db.prepare("UPDATE traces SET raw=json_set(raw,'$.sourceOrdinal',?,'$.sourcePart',-1) WHERE sessionId=? AND conversationId=? AND json_extract(message,'$.role')='user'").run(readOffset, receipt.sessionId, receipt.conversationId);
       const unresolved = records.flatMap(record => this.calls(record.message!).filter(call => !call.id)

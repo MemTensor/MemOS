@@ -1,3 +1,4 @@
+import { internalId } from '../storage/internal-ids.ts';
 import { createHmac, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -45,30 +46,30 @@ export const defaultDataDir = () => process.env.MEMOS_PM_DATA_DIR ?? join(homedi
 export function connectionIdentity(config: Pick<Config, 'baseUrl' | 'authMode' | 'apiKey' | 'userId' | 'installationId'>): string {
     const credentials = createHmac('sha256', config.installationId)
         .update(JSON.stringify([config.authMode, config.authMode === 'none' ? '' : config.apiKey, config.userId])).digest('hex');
-    // Keep the persisted connection namespace stable for existing engineering bindings.
-    return JSON.stringify(['engineering', config.baseUrl.replace(/\/+$/, ''), '', credentials]);
+    // Hash the full legacy namespace so migration retains credential ownership.
+    return internalId('connection', JSON.stringify(['engineering', config.baseUrl.replace(/\/+$/, ''), '', credentials]));
 }
 export function connectionError(config: Config): string | undefined {
-    if (!config.baseUrl) return '请配置 MemOS API 基址';
-    if (config.authMode !== 'none' && !config.apiKey.trim()) return '未配置 API Key，请先完成云连接配置';
+    if (!config.baseUrl) return 'Configure the MemOS API base URL';
+    if (config.authMode !== 'none' && !config.apiKey.trim()) return 'API key is not configured; configure the cloud connection first';
     return undefined;
 }
 type SavedConfig = Config & { cloudCliImported?: boolean; uploadPauses?: { start: number; end?: number }[]; identityMigration?: { previous: string; next: string } };
 function serviceUrl(input: string): string {
-    if (typeof input !== 'string') throw new Error('服务地址无效');
+    if (typeof input !== 'string') throw new Error('Invalid service URL');
     const url = new URL(input);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
-        throw new Error('服务地址必须为HTTP或HTTPS且不能内嵌凭据、查询或片段');
+        throw new Error('Service URL must use HTTP or HTTPS without embedded credentials, query, or fragment');
     return url.href.replace(/\/+$/, '');
 }
 function unifiedUrl(domain: string, prefix: string): string {
     const base = serviceUrl(domain);
     if (typeof prefix !== 'string' || prefix && (!prefix.startsWith('/') || prefix.startsWith('//') || /[?#\\]/.test(prefix)))
-        throw new Error('MEMOS_API_PREFIX 须为以 / 开头的路径前缀');
+        throw new Error('MEMOS_API_PREFIX must be a path prefix starting with /');
     let decoded: string;
-    try { decoded = decodeURIComponent(prefix); } catch { throw new Error('MEMOS_API_PREFIX 编码无效'); }
+    try { decoded = decodeURIComponent(prefix); } catch { throw new Error('Invalid MEMOS_API_PREFIX encoding'); }
     if (decoded.split('/').some(part => part === '.' || part === '..') || /[?#\\]/.test(decoded))
-        throw new Error('MEMOS_API_PREFIX 不能包含路径跳转、查询或片段');
+        throw new Error('MEMOS_API_PREFIX cannot contain path traversal, query, or fragment');
     const path = prefix.replace(/\/+$/, '');
     return path && !base.endsWith(path) ? base + path : base;
 }
@@ -127,7 +128,7 @@ export class Configuration {
             result.baseUrl = unifiedUrl(env.MEMOS_BASE_URL ?? defaultDomain, env.MEMOS_API_PREFIX ?? defaultPrefix);
         } else result.baseUrl = serviceUrl(result.baseUrl);
         if (env.MEMOS_API_KEY) {
-            if (/[\r\n]/.test(env.MEMOS_API_KEY)) throw new Error('API Key 无效');
+            if (/[\r\n]/.test(env.MEMOS_API_KEY)) throw new Error('Invalid API key');
             result.apiKey = env.MEMOS_API_KEY;
         }
         const defaults = { ...result.personalDefaults };
@@ -179,19 +180,19 @@ export class Configuration {
         historyLookback?: HistoryLookback;
         historyTurnLimit?: number;
     }) {
-        if (Object.hasOwn(input, 'uploadMaxBytes')) throw new Error('上传容量已改为 token 计数，请使用 uploadMaxTokens');
-        if (Object.hasOwn(input, 'apiMode') || Object.hasOwn(input, 'cloudProjectId')) throw new Error('不再支持算法协议或云项目 ID 配置；请使用工程 API 地址');
+        if (Object.hasOwn(input, 'uploadMaxBytes')) throw new Error('Upload capacity now uses token counts; use uploadMaxTokens');
+        if (Object.hasOwn(input, 'apiMode') || Object.hasOwn(input, 'cloudProjectId')) throw new Error('Algorithm protocol and cloud project ID settings are no longer supported; use the engineering API URL');
         if (input.historyUploadConfirmCount !== undefined && (!Number.isSafeInteger(input.historyUploadConfirmCount) || input.historyUploadConfirmCount <= 0))
-            throw new Error('历史上传确认条数须为正整数');
+            throw new Error('History upload confirmation count must be a positive integer');
         if (input.uploadMaxTokens !== undefined && (!Number.isSafeInteger(input.uploadMaxTokens) || input.uploadMaxTokens <= 0))
-            throw new Error('上传 token 上限须为正整数');
+            throw new Error('The upload token limit must be a positive integer');
         if (input.historyLookback !== undefined && !validLookback(input.historyLookback))
-            throw new Error('历史时间范围超出允许范围');
+            throw new Error('History time range exceeds the allowed range');
         if (input.historyTurnLimit !== undefined && !validTurnLimit(input.historyTurnLimit))
-            throw new Error('历史轮数超出允许范围');
+            throw new Error('History turn count exceeds the allowed range');
         const next = structuredClone(this.persisted);
         if (input.authMode !== undefined) {
-            if (!['none', 'token', 'bearer'].includes(input.authMode)) throw new Error('未知鉴权方式');
+            if (!['none', 'token', 'bearer'].includes(input.authMode)) throw new Error('Unknown authentication mode');
             next.authMode = input.authMode;
         }
         if (input.baseUrl !== undefined) {
@@ -199,7 +200,7 @@ export class Configuration {
         }
         if (input.personalDefaults !== undefined) next.personalDefaults = { ...next.personalDefaults, ...personalDefaults(input.personalDefaults) };
         if (input.apiKey !== undefined) {
-            if (typeof input.apiKey !== 'string' || /[\r\n]/.test(input.apiKey)) throw new Error('API Key 无效');
+            if (typeof input.apiKey !== 'string' || /[\r\n]/.test(input.apiKey)) throw new Error('Invalid API key');
             next.apiKey = input.apiKey;
         }
         if (input.paused !== undefined && !!input.paused !== next.paused) {

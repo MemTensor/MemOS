@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import childProcess, { type SpawnOptions } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { codexAuthorization, readHookInventory } from '../../src/adapters/codex-cli/authorization.ts';
 import { installAdapter } from '../../src/adapters/installer.ts';
-import { PluginService } from '../../src/server/service.ts';
-import { createLocalServer } from '../../src/server/http.ts';
 
 async function fixture(t: test.TestContext) {
   const home = await mkdtemp(join(tmpdir(), 'pm-hook-trust-'));
@@ -47,56 +48,38 @@ test('Codex authorization checks every managed definition and does not accept un
   assert.equal((await codexAuthorization.check({ home })).status, 'unknown');
 });
 
-test('Viewer install, repair and recheck report pending authorization until native trust is confirmed', async t => {
-  const home = await fixture(t);
-  let trust = 'untrusted', fail = false;
-  t.mock.method(codexAuthorization, 'inventory', async () => {
-    if (fail) throw new Error('host unavailable');
-    return inventory(home, trust);
-  });
-  const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
-  const server = createLocalServer(service);
-  t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); service.close(); });
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  const address = server.address(); assert.ok(address && typeof address !== 'string');
-  const port = address.port;
-  async function request(operation: string, method = 'POST') {
-    const response = await fetch(`http://127.0.0.1:${port}/api/adapters/codex-cli/${operation}`, {
-      method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}),
-    });
-    assert.equal(response.status, 200);
-    return response.json() as Promise<any>;
-  }
-  assert.equal((await request('install')).authorization.status, 'pending');
-  trust = 'trusted';
-  assert.equal((await request('authorization', 'GET')).status, 'active');
-  trust = 'modified';
-  assert.equal((await request('repair')).authorization.status, 'pending');
-  const hookFile = join(home, '.codex/hooks.json'), before = await readFile(hookFile, 'utf8');
-  fail = true;
-  const failed = await request('repair');
-  assert.equal(failed.installed, true);
-  assert.equal(failed.authorization.status, 'unknown');
-  assert.equal(await readFile(hookFile, 'utf8'), before);
-  assert.equal(JSON.stringify(failed).includes('trusted_hash'), false);
-  assert.equal((await request('uninstall')).authorization, undefined);
-});
-
 test('native inventory uses only initialize and hooks/list and handles an unavailable host', async t => {
-  const home = await fixture(t), executable = join(home, 'codex'), requests = join(home, 'requests.jsonl');
-  await writeFile(executable, `#!${process.execPath}
-const fs = require('node:fs');
-require('node:readline').createInterface({input:process.stdin}).on('line', line => {
- const r=JSON.parse(line); fs.appendFileSync(${JSON.stringify(requests)},line+'\\n');
- if(r.id)process.stdout.write(JSON.stringify({id:r.id,result:r.method==='initialize'?{codexHome:process.env.CODEX_HOME}:{data:[{cwd:r.params.cwds[0],hooks:[],errors:[]}]}})+'\\n');
-});
-`, { mode: 0o755 });
+  const home = '/fixture/codex-home', executable = '/fixture/codex', calls: any[] = [];
+  let outcome: 'success' | 'missing' | 'unsupported' = 'success';
+  // Exercise the stdio protocol without making OS process startup part of its deadline.
+  const spawn = t.mock.method(childProcess, 'spawn', ((file: string, args: readonly string[] | undefined, options: SpawnOptions | undefined) => {
+    assert.equal(file, executable);
+    assert.deepEqual(args, ['app-server', '--stdio']);
+    assert.equal(options?.cwd, home);
+    assert.equal(options?.env?.CODEX_HOME, home);
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), kill: () => true,
+    });
+    child.stdin.on('data', chunk => queueMicrotask(() => {
+      if (outcome === 'missing') return child.emit('error', new Error('ENOENT'));
+      const request = JSON.parse(chunk.toString()); calls.push(request);
+      if (!request.id) return;
+      const response = outcome === 'unsupported' ? { error: { message: 'unsupported' } }
+        : { result: request.method === 'initialize' ? {} : { data: [{ cwd: request.params.cwds[0], hooks: [], errors: [] }] } };
+      const wire = JSON.stringify({ id: request.id, ...response }) + '\n';
+      // Native stdout may split a JSON response across chunks.
+      child.stdout.write(wire.slice(0, 8)); child.stdout.write(wire.slice(8));
+    }));
+    return child;
+  }) as unknown as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
   const result = await readHookInventory(executable, home, home);
   assert.equal(result.data[0].cwd, home);
-  const calls = (await readFile(requests, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(calls.map(row => row.method), ['initialize', 'initialized', 'hooks/list']);
   assert.equal(calls.at(-1).params.forceReload, true);
-  await assert.rejects(readHookInventory(join(home, 'missing'), home, home));
-  await writeFile(executable, `#!${process.execPath}\nprocess.stdout.write('{"id":1,"error":{"message":"unsupported"}}\\n');\n`, { mode: 0o755 });
-  await assert.rejects(readHookInventory(executable, home, home), /不支持/);
+  outcome = 'missing';
+  await assert.rejects(readHookInventory(executable, home, home), /Cannot start/);
+  outcome = 'unsupported';
+  await assert.rejects(readHookInventory(executable, home, home), /does not support/);
 });

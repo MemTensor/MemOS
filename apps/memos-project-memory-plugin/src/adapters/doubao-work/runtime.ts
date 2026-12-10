@@ -118,7 +118,7 @@ export class DoubaoRuntime {
     if (turn?.root !== context.cwd || turn.questionId !== context.nativeTurnId || turn.startedAt !== Date.parse(context.startedAt)) return false;
     return !this.store.row(`SELECT 1 FROM sessions s JOIN tasks t ON s.taskId=t.id
       LEFT JOIN projects p ON p.id=t.projectId LEFT JOIN project_agents a ON a.id=s.objectId
-      LEFT JOIN turns u ON u.sessionId=s.id AND u.nativeKey=? WHERE s.agentType=? AND s.nativeSessionId=?
+      LEFT JOIN turns u ON u.sessionId=s.id AND u.nativeKey=turn_key(?) WHERE s.agentType=? AND s.nativeSessionId=?
       AND (s.cwd<>? OR p.root<>? OR (a.id IS NOT NULL AND (a.projectId IS NOT t.projectId OR a.agentType<>s.agentType))
         OR u.completedAt IS NOT NULL)`, turn.questionId, context.agentType, context.nativeSessionId, turn.root, turn.root);
   }

@@ -2,6 +2,11 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import type { Message, TraceInput } from '../types.ts';
 
+/** Preserve short native IDs and derive a stable bounded ID from the entire long value. */
+export function boundedMessageId(id: string): string {
+  return Buffer.byteLength(id, 'utf8') <= 42 ? id : 'memos:' + createHash('sha256').update(id).digest('hex').slice(0, 36);
+}
+
 export function object(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -52,13 +57,14 @@ export function messageMetadata(message: Message, raw: unknown): Message {
   const time = times.map(isoTime).find(value => value !== undefined);
   if (time) metadata.chat_time = time;
   else delete metadata.chat_time;
+  if (typeof metadata.id === 'string') metadata.id = boundedMessageId(metadata.id);
   const { timestamp, createdAt, time: nativeTime, chat_time, ...body } = message;
   return { ...body, ...metadata } as Message;
 }
 /** A native message may produce several task records; each keeps its own stable identity. */
 export function messagePart(message: Message, part: string | number, parent: Message = message): Message {
   return { ...message, ...(parent.chat_time ? {chat_time: parent.chat_time} : {}),
-    ...(typeof parent.id === 'string' ? {id: `${parent.id}:part:${part}`} : {}) };
+    ...(typeof parent.id === 'string' ? {id: boundedMessageId(`${parent.id}:part:${part}`)} : {}) };
 }
 export function isoTime(value: unknown): string | undefined {
   if (typeof value !== 'string' && typeof value !== 'number') return;

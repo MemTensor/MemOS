@@ -1,0 +1,433 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs, { mkdtemp, readFile, readdir, rm, lstat, stat, symlink, writeFile, mkdir } from 'node:fs/promises';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { installAdapter, uninstallAdapter, updateInstalledAdapters, adapterInstalled, listInstalledAgents } from '../../src/adapters/installer.ts';
+import { profiles, getProfile } from '../../src/adapters/registry.ts';
+import { hookEvents } from '../../src/adapters/_shared/hooks.ts';
+import { createHash } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
+import { commitInstallPlans, digest, type InstallPlan } from '../../src/adapters/_shared/install-files.ts';
+import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/native-install.ts';
+
+// skill-install
+{
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const skills = ['memos-admin', 'memos-kb', 'memos-memory', 'memos-space'];
+  async function fixture(t: test.TestContext) {
+    const home = await mkdtemp(join(tmpdir(), 'pm-skill-install-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    return { home, cwd: home };
+  }
+
+  test('all registered adapters have unique identities, entry points and their required submission callback', async () => {
+    assert.equal(profiles.length, 24);
+    assert.equal(new Set(profiles.map(profile => profile.id)).size, profiles.length);
+    assert.equal(new Set(profiles.map(profile => profile.agentId)).size, profiles.length);
+    for (const profile of profiles) {
+      assert.ok(profile.name && profile.skillPath, profile.id);
+      assert.ok(profile.versions.every(version => typeof version === 'string' && version.length > 0), profile.id);
+      if (profile.kind === 'hook') {
+        const submit = profile.id === 'cursor-cli' ? 'beforeSubmitPrompt'
+          : profile.id === 'copilot-cli' ? 'userPromptTransformed'
+          : profile.id === 'antigravity-cli' ? 'PreInvocation' : 'UserPromptSubmit';
+        assert.ok(hookEvents[profile.id]?.includes(submit), profile.id);
+        assert.ok(profile.configPath, profile.id);
+        await readFile(new URL(`../../src/adapters/${profile.id}/index.ts`, import.meta.url));
+      } else if (profile.kind === 'extension') {
+        await readFile(new URL(`../../src/adapters/${profile.id}/extension/index.ts`, import.meta.url));
+      }
+    }
+  });
+
+  test('Representative installer families install the four formal Skills, their references and unified commands', async t => {
+    for (const profile of profiles.filter(profile => ['qwen-code', 'kimi-code', 'opencode-v2', 'qwenwork-cn'].includes(profile.id))) {
+      const options = await fixture(t);
+      const installOptions = { ...options, ...(profile.id === 'qwenwork-cn' ? { skillDirectory: join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills') } : {}) };
+      const result = await installAdapter(profile.id, installOptions);
+      const entries = result.files.filter(path => path.endsWith('/SKILL.md'));
+      assert.deepEqual(entries.map(path => /\/(memos-[^/]+)\/SKILL.md$/.exec(path)![1]).sort(), skills, profile.id);
+      for (const skill of skills) {
+        const entry = entries.find(path => path.endsWith(`/${skill}/SKILL.md`))!;
+        const text = await readFile(entry, 'utf8');
+        assert.match(text, new RegExp(`^name: ${skill}$`, 'm'));
+        assert.doesNotMatch(text, /\{\{project_(?:search|create)\}\}/);
+        const bundled = join(root, 'skills', skill, 'references');
+        const installed = join(dirname(entry), 'references');
+        const names = (await readdir(bundled)).filter(name => name.endsWith('.md')).sort();
+        assert.ok(names.length, `${skill} has reference documents`);
+        assert.deepEqual((await readdir(installed)).sort(), names);
+        for (const name of names) {
+          assert.ok(result.files.includes(join(installed, name)));
+          assert.equal(await readFile(join(installed, name), 'utf8'), await readFile(join(bundled, name), 'utf8'));
+        }
+        assert.doesNotMatch(text, /memos-pm|skill-runner|(?:search|create)\.mjs/);
+        if (skill === 'memos-space') {
+          for (const command of ['list', 'create', 'bind', 'unbind']) assert.ok(text.includes(`memos space ${command}`));
+        }
+        if (skill === 'memos-memory') assert.match(text, /memos search/);
+      }
+      await uninstallAdapter(profile.id, installOptions);
+      for (const path of result.files.filter(path => path.endsWith('.md') || /\.(?:mjs|js|ts)$/.test(path))) await assert.rejects(readFile(path), { code: 'ENOENT' }, `${profile.id}: ${path}`);
+    }
+  });
+}
+
+// deploy
+{
+  interface InstalledFile { path: string; hash: string }
+  interface Manifest {
+    installed?: boolean;
+    skillFile?: string;
+    skillHash?: string;
+    skillFiles?: InstalledFile[];
+    files?: InstalledFile[];
+    configPath?: string;
+    entries?: Record<string, unknown>;
+  }
+
+  async function fixture(t: test.TestContext) {
+    const home = await mkdtemp(join(tmpdir(), 'pm-deploy-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    return { home, cwd: home };
+  }
+  const manifestPath = (home: string, id: string) => join(home, '.memos-project-memory/adapters', `${id}.json`);
+  const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+  async function readManifest(home: string, id: string): Promise<Manifest> {
+    return JSON.parse(await readFile(manifestPath(home, id), 'utf8'));
+  }
+  async function saveManifest(home: string, id: string, manifest: Manifest) {
+    await writeFile(manifestPath(home, id), JSON.stringify(manifest, null, 2) + '\n');
+  }
+  async function makeOld(home: string, id: string, suffix = '/memos-kb/SKILL.md') {
+    const manifest = await readManifest(home, id);
+    const file = [...(manifest.skillFiles ?? []), ...(manifest.files ?? [])].find(file => file.path.endsWith(suffix))!;
+    assert.ok(file, `${id} has ${suffix}`);
+    const expected = await readFile(file.path, 'utf8');
+    await writeFile(file.path, 'Previously installed MemOS skill.\n');
+    file.hash = hash('Previously installed MemOS skill.\n');
+    if (manifest.skillFile === file.path) manifest.skillHash = file.hash;
+    await saveManifest(home, id, manifest);
+    return { manifest, path: file.path, expected };
+  }
+
+  test('deployment updates only recorded active adapters and never installs detected or uninstalled profiles', async t => {
+    const options = await fixture(t);
+    await installAdapter('claude-code', options);
+    await saveManifest(options.home, 'codex-cli', { installed: false });
+    const result = await updateInstalledAdapters(options);
+    assert.deepEqual(result.map(item => ({ id: item.id, status: item.status })), [{ id: 'claude-code', status: 'unchanged' }]);
+    await assert.rejects(stat(join(options.home, '.codex')), { code: 'ENOENT' });
+    await assert.rejects(stat(join(options.home, '.cursor')), { code: 'ENOENT' });
+    assert.deepEqual(await readManifest(options.home, 'codex-cli'), { installed: false });
+  });
+
+  test('repeated deployment keeps files, install records and hook entries unchanged', async t => {
+    const options = await fixture(t);
+    await installAdapter('claude-code', options);
+    await makeOld(options.home, 'claude-code');
+    assert.equal((await updateInstalledAdapters(options))[0]?.status, 'updated');
+    const current = await readManifest(options.home, 'claude-code');
+    const paths = [manifestPath(options.home, 'claude-code'), current.configPath!, ...current.skillFiles!.map(file => file.path)];
+    const before = await Promise.all(paths.map(async path => ({ text: await readFile(path, 'utf8'), mtime: (await stat(path, { bigint: true })).mtimeNs })));
+    assert.equal((await updateInstalledAdapters(options))[0]?.status, 'unchanged');
+    const after = await Promise.all(paths.map(async path => ({ text: await readFile(path, 'utf8'), mtime: (await stat(path, { bigint: true })).mtimeNs })));
+    assert.deepEqual(after, before);
+  });
+
+  test('deployment removes retired owned hook events while preserving unrelated hooks and settings', async t => {
+    const options = await fixture(t);
+    await installAdapter('claude-code', options);
+    const manifest = await readManifest(options.home, 'claude-code');
+    const config = JSON.parse(await readFile(manifest.configPath!, 'utf8'));
+    const retired = { hooks: [{ type: 'command', command: 'old-memos-hook' }] };
+    const userHook = { hooks: [{ type: 'command', command: 'my-own-hook' }] };
+    manifest.entries!.RetiredMemOSEvent = retired;
+    config.hooks.RetiredMemOSEvent = [retired, userHook];
+    config.userSetting = 'keep';
+    await writeFile(manifest.configPath!, JSON.stringify(config));
+    await saveManifest(options.home, 'claude-code', manifest);
+
+    assert.equal((await updateInstalledAdapters(options))[0]?.status, 'updated');
+    const current = JSON.parse(await readFile(manifest.configPath!, 'utf8'));
+    assert.deepEqual(current.hooks.RetiredMemOSEvent, [userHook]);
+    assert.equal(current.userSetting, 'keep');
+    assert.ok(!Object.hasOwn((await readManifest(options.home, 'claude-code')).entries!, 'RetiredMemOSEvent'));
+  });
+
+  test('retired Skill symlinks are removed without touching their external targets', async t => {
+    const options = await fixture(t);
+    await installAdapter('claude-code', options);
+    await installAdapter('codex-cli', options);
+    const old = await makeOld(options.home, 'claude-code');
+    await makeOld(options.home, 'codex-cli');
+    const target = join(options.home, 'user-original.txt');
+    await writeFile(target, 'old-owned');
+    const links = [join(dirname(old.path), 'retired-link.md'), join(dirname(old.path), 'retired-broken-link.md')];
+    await symlink(target, links[0]!);
+    await symlink(join(options.home, 'absent-target.txt'), links[1]!);
+    old.manifest.skillFiles!.push(...links.map(path => ({ path, hash: hash('old-owned') })));
+    await saveManifest(options.home, 'claude-code', old.manifest);
+    const results = await updateInstalledAdapters(options);
+    assert.ok(results.every(result => result.status === 'updated'), JSON.stringify(results));
+    assert.equal(await readFile(target, 'utf8'), 'old-owned');
+    for (const link of links) {
+      await assert.rejects(lstat(link), { code: 'ENOENT' });
+    }
+    await assert.rejects(readFile(join(options.home, 'absent-target.txt')), { code: 'ENOENT' });
+  });
+}
+
+// install-transaction
+{
+  async function fixture(t: test.TestContext) {
+    const directory = await fs.mkdtemp(join(tmpdir(), 'pm-install-transaction-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    return directory;
+  }
+  async function plan(directory: string, id: string, shared: string, text = 'new shared skill'): Promise<InstallPlan> {
+    const path = join(directory, `${id}.json`), configPath = join(directory, `${id}.config.json`);
+    const previous = { installed: true, files: [{ path: shared, hash: digest('old shared skill') }] };
+    await fs.writeFile(path, JSON.stringify(previous));
+    await fs.writeFile(configPath, 'old configuration');
+    return {
+      id, path, previous,
+      manifest: { installed: true, files: [{ path: shared, hash: digest(text) }] },
+      writes: [{ path: shared, text }],
+      configs: [{ path: configPath, text: 'new configuration', before: 'old configuration' }],
+      instructions: [],
+    };
+  }
+
+  test('a failure publishing the second shared manifest restores skills, configs, manifests and obsolete files', async t => {
+    const directory = await fixture(t), shared = join(directory, 'shared.md');
+    await fs.writeFile(shared, 'old shared skill');
+    const first = await plan(directory, 'first', shared), second = await plan(directory, 'second', shared);
+    const retired = join(directory, 'retired.md'), added = join(directory, 'added.md');
+    await fs.writeFile(retired, 'retired skill helper');
+    (first.previous.files as Array<{ path: string; hash: string }>).push({ path: retired, hash: digest('retired skill helper') });
+    await fs.writeFile(first.path, JSON.stringify(first.previous));
+    first.writes.push({ path: added, text: 'new helper' });
+    (first.manifest!.files as Array<{ path: string; hash: string }>).push({ path: added, hash: digest('new helper') });
+    const paths = [shared, first.path, second.path, first.configs[0]!.path, second.configs[0]!.path, retired];
+    const before = await Promise.all(paths.map(path => fs.readFile(path, 'utf8')));
+    const rename = fs.rename, failingPath = await fs.realpath(second.path);
+    let injected = false;
+    const replacement = t.mock.method(fs, 'rename', async (from: Parameters<typeof fs.rename>[0], to: Parameters<typeof fs.rename>[1]) => {
+      if (String(to) === failingPath && !injected) {
+        injected = true;
+        assert.equal(await fs.readFile(shared, 'utf8'), 'new shared skill', 'skill was already replaced before the simulated failure');
+        assert.equal(await fs.readFile(first.configs[0]!.path, 'utf8'), 'new configuration');
+        assert.equal(await fs.readFile(first.path, 'utf8'), JSON.stringify(first.manifest, null, 2) + '\n', 'first manifest was published before the failure');
+        await assert.rejects(fs.readFile(retired), { code: 'ENOENT' });
+        throw Object.assign(new Error('simulated manifest rename failure'), { code: 'EIO' });
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(commitInstallPlans([first, second]), /simulated manifest rename failure/);
+      assert.ok(injected, 'the test reached the actual file commit phase');
+      assert.deepEqual(await Promise.all(paths.map(path => fs.readFile(path, 'utf8'))), before);
+      await assert.rejects(fs.readFile(added), { code: 'ENOENT' });
+      assert.ok(!(await fs.readdir(directory)).some(name => name.startsWith('.memos-install-')), 'staging files are cleaned up');
+    } finally {
+      replacement.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  test('different desired contents for the same shared path fail before any file is written', async t => {
+    const directory = await fixture(t), shared = join(directory, 'shared.md');
+    await fs.writeFile(shared, 'old shared skill');
+    const first = await plan(directory, 'first', shared, 'first adapter content');
+    const second = await plan(directory, 'second', shared, 'second adapter content');
+    const paths = [shared, first.path, second.path, first.configs[0]!.path, second.configs[0]!.path];
+    const before = await Promise.all(paths.map(path => fs.readFile(path, 'utf8')));
+    await assert.rejects(commitInstallPlans([first, second]), /Conflicting adapter contents/);
+    assert.deepEqual(await Promise.all(paths.map(path => fs.readFile(path, 'utf8'))), before);
+  });
+}
+
+// skill-replacement
+{
+  const names = ['memos-admin', 'memos-kb', 'memos-memory', 'memos-space'];
+  const bundled = fileURLToPath(new URL('../../skills/', import.meta.url));
+  async function fixture(t: test.TestContext) {
+    const home = await fs.mkdtemp(join(tmpdir(), 'pm-skill-replacement-'));
+    t.after(() => fs.rm(home, { recursive: true, force: true }));
+    await installAdapter('codex-cli', { home });
+    return { home, root: join(home, '.agents/skills') };
+  }
+  async function put(path: string, text: string | Buffer) { await fs.mkdir(dirname(path), { recursive: true }); await fs.writeFile(path, text); }
+  async function memosEntries(root: string) { return (await fs.readdir(root)).filter(name => name === 'memos' || name.startsWith('memos-')).sort(); }
+
+  test('repair fully replaces the four Skills and removes unrecorded legacy Skills and extra files', async t => {
+    const f = await fixture(t);
+    await put(join(f.root, 'memos-cloud-server/SKILL.md'), 'old standalone cloud Skill');
+    await put(join(f.root, 'memos-cloud-server/__pycache__/old.pyc'), Buffer.from([0xff, 0, 0x80]));
+    await put(join(f.root, 'memos-memory/SKILL.md'), 'edited old current Skill');
+    await put(join(f.root, 'memos-memory/references/stale.md'), 'unrecorded reference');
+    await put(join(f.root, 'memos-space/old-helper.py'), 'obsolete helper');
+    await put(join(f.root, 'other-skill/SKILL.md'), 'unrelated user Skill');
+    await installAdapter('codex-cli', { home: f.home });
+    assert.deepEqual(await memosEntries(f.root), names);
+    assert.equal(await fs.readFile(join(f.root, 'other-skill/SKILL.md'), 'utf8'), 'unrelated user Skill');
+    for (const name of names) {
+      assert.equal(await fs.readFile(join(f.root, name, 'SKILL.md'), 'utf8'), await fs.readFile(join(bundled, name, 'SKILL.md'), 'utf8'));
+      assert.deepEqual((await fs.readdir(join(f.root, name, 'references'))).sort(), (await fs.readdir(join(bundled, name, 'references'))).sort());
+    }
+    await assert.rejects(fs.stat(join(f.root, 'memos-space/old-helper.py')), { code: 'ENOENT' });
+    assert.equal((await updateInstalledAdapters({ home: f.home }))[0]?.status, 'unchanged');
+  });
+
+  test('a failed repair restores edited Skills, retired directories and binary files with the old manifest', async t => {
+    const f = await fixture(t), manifest = join(f.home, '.memos-project-memory/adapters/codex-cli.json');
+    const before = await fs.readFile(manifest, 'utf8');
+    const binary = Buffer.from([0xff, 0, 0x80]);
+    await put(join(f.root, 'memos-cloud-server/SKILL.md'), 'legacy');
+    await put(join(f.root, 'memos-cloud-server/cache.pyc'), binary);
+    await put(join(f.root, 'memos-memory/SKILL.md'), 'local old edits');
+    const rename = fs.rename;
+    const manifestTarget = await fs.realpath(manifest);
+    let injected = false;
+    const mock = t.mock.method(fs, 'rename', async (from: Parameters<typeof fs.rename>[0], to: Parameters<typeof fs.rename>[1]) => {
+      if (String(to) === manifestTarget && !injected) { injected = true; throw new Error('fixture manifest publication failed'); }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(installAdapter('codex-cli', { home: f.home }), /fixture manifest publication failed/);
+      assert.ok(injected);
+      assert.equal(await fs.readFile(manifest, 'utf8'), before);
+      assert.equal(await fs.readFile(join(f.root, 'memos-memory/SKILL.md'), 'utf8'), 'local old edits');
+      assert.equal(await fs.readFile(join(f.root, 'memos-cloud-server/SKILL.md'), 'utf8'), 'legacy');
+      assert.deepEqual(await fs.readFile(join(f.root, 'memos-cloud-server/cache.pyc')), binary);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}
+
+// uninstall-shared
+{
+  async function fixture(t: test.TestContext) {
+    const home = await mkdtemp(join(tmpdir(), 'pm-uninstall-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    return { home, cwd: home };
+  }
+  async function manifest(home: string, id: string, value: unknown) {
+    const path = join(home, '.memos-project-memory/adapters', `${id}.json`);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify(value));
+    return path;
+  }
+
+  for (const first of ['codex-cli']) {
+    for (const aliased of [true]) {
+      test(`${first} uninstall preserves shared Skills through ${aliased ? 'directory aliases' : 'the same directory'} until the final owner leaves`, async t => {
+        const options = await fixture(t);
+        const directory = join(options.home, 'shared'), alias = join(options.home, 'alias');
+        await mkdir(directory);
+        if (aliased) await symlink(directory, alias, 'dir');
+        const path = join(directory, 'SKILL.md'), otherPath = join(aliased ? alias : directory, 'SKILL.md');
+        const privatePath = join(options.home, 'private.md');
+        await writeFile(path, 'shared');
+        await writeFile(privatePath, 'private');
+        const record = { path, hash: digest('shared') };
+        const files = [record, { path: privatePath, hash: digest('private') }];
+        await manifest(options.home, first, first === 'codex-cli' ? { skillFiles: files } : { installed: true, files });
+        await manifest(options.home, 'prime-agent', { installed: true, files: [{ ...record, path: otherPath }] });
+        await uninstallAdapter(first, options);
+        assert.equal(await readFile(path, 'utf8'), 'shared');
+        await assert.rejects(readFile(privatePath), { code: 'ENOENT' });
+        assert.equal(await adapterInstalled(getProfile(first), options), false);
+        await uninstallAdapter('prime-agent', options);
+        await assert.rejects(readFile(path), { code: 'ENOENT' });
+      });
+    }
+
+    test(`${first} checks other manifests before changing any managed file`, async t => {
+      const options = await fixture(t);
+      const installed = await installAdapter(first, options);
+      const before = await Promise.all(installed.files.map(path => readFile(path, 'utf8')));
+      const peer = await manifest(options.home, 'retired-agent', {});
+      await writeFile(peer, '{invalid');
+      await assert.rejects(uninstallAdapter(first, options), SyntaxError);
+      assert.deepEqual(await Promise.all(installed.files.map(path => readFile(path, 'utf8'))), before);
+      assert.equal(await adapterInstalled(getProfile(first), options), true);
+    });
+  }
+
+  for (const id of ['deepseek-harness']) {
+    test(`${id} stays discoverable for repair and preserves subsequent user edits on uninstall`, async t => {
+      const options = await fixture(t), profile = getProfile(id);
+      const installed = await installAdapter(id, options);
+      const skill = installed.files.find(path => path.endsWith('/memos-memory/SKILL.md'))!;
+      await rm(skill);
+      assert.equal(await adapterInstalled(profile, options), true);
+      assert.equal(await isNativeInstalled(profile, options), false);
+      assert.ok((await listInstalledAgents(options)).some(agent => agent.id === id));
+      await installAdapter(id, options);
+      assert.equal(await isNativeInstalled(profile, options), true);
+      await writeFile(skill, 'user edit');
+      assert.equal(await adapterInstalled(profile, options), true);
+      assert.equal(await isNativeInstalled(profile, options), false);
+      await installAdapter(id, options);
+      assert.equal(await readFile(skill, 'utf8'), await readFile(new URL('../../skills/memos-memory/SKILL.md', import.meta.url), 'utf8'));
+      assert.equal(await isNativeInstalled(profile, options), true);
+      await writeFile(skill, 'new user edit after repair');
+      assert.equal(await isNativeInstalled(profile, options), false);
+      await uninstallAdapter(id, options);
+      assert.equal(await readFile(skill, 'utf8'), 'new user edit after repair');
+      assert.equal(await adapterInstalled(profile, options), false);
+    });
+  }
+}
+
+// native-upgrade
+{
+  async function fixture(t: test.TestContext) {
+    const home = await mkdtemp(join(tmpdir(), 'pm-native-upgrade-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    return { home, cwd: home };
+  }
+  async function manifest(home: string, id: string, value: unknown) {
+    const path = join(home, '.memos-project-memory/adapters', `${id}.json`);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify(value));
+  }
+  function file(path: string, text = 'old') {
+    return { path, hash: createHash('sha256').update(text).digest('hex') };
+  }
+
+  test('native upgrade preserves recorded skill and wrapper directories', async t => {
+    const options = await fixture(t);
+    const root = join(options.home, 'custom/skills'), wrapper = join(options.home, 'custom/extensions/memos-project-memory.js');
+    await manifest(options.home, 'cline-cli', { installed: true, files: [file(wrapper), file(join(root, 'memos-project-memory/SKILL.md'))] });
+    const plan = await prepareNative(getProfile('cline-cli'), options);
+    assert.equal(plan.writes[0]!.path, join(dirname(wrapper), 'memos-project-memory.ts'));
+    assert.ok(plan.writes.slice(1).every(item => item.path.startsWith(root + '/')));
+    assert.match(plan.writes[0]!.text, /cline-cli\/extension\/index\.ts/);
+  });
+
+  test('DSH rejects malformed or edited config before writing native files', async t => {
+    const options = await fixture(t), dshHome = join(options.home, '.dsh');
+    await mkdir(dshHome, { recursive: true });
+    const path = join(dshHome, 'cordis.patch.yml');
+    for (const text of ['mapping: value\n', '# memos-project-memory:start\nuser edit\n']) {
+      await writeFile(path, text);
+      await assert.rejects(prepareNative(getProfile('deepseek-harness'), options), /DSH|configuration/);
+      assert.equal(await readFile(path, 'utf8'), text);
+      await assert.rejects(readdir(join(options.home, '.memos-project-memory')), { code: 'ENOENT' });
+    }
+  });
+
+  test('OpenCode preparation ignores an explicitly uninstalled alternate version and rejects an active one', async t => {
+    const options = await fixture(t);
+    await manifest(options.home, 'opencode-v2', { installed: false, files: [] });
+    await prepareNative(getProfile('opencode-v1'), options);
+    await manifest(options.home, 'opencode-v2', { installed: true, files: [] });
+    await assert.rejects(prepareNative(getProfile('opencode-v1'), options), /other OpenCode/);
+  });
+}

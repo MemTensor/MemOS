@@ -12,5 +12,5 @@ export function captureCapacity(path: string | null) {
 }
 
 export class CaptureCapacityError extends Error {
-    constructor() { super('采集已暂停：数据库及 WAL 达到 5 GiB 或磁盘可用空间不足。请检查本地存储。'); }
+    constructor() { super('Capture is paused: the database and WAL reached 5 GiB or free disk space is insufficient. Check local storage.'); }
 }

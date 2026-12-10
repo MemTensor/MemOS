@@ -6,6 +6,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent } from '../adapters/types.ts';
 import { object, textField } from '../adapters/_shared/transcript.ts';
+import { currentBudget, throwIfExpired } from '../adapters/_shared/deadline.ts';
 import { parseCodexRollout, readCodexRollout } from '../adapters/codex-cli/rollout.ts';
 import { codexReaderVersion, type CodexReaderState, type CodexSnapshot } from '../adapters/codex-cli/types.ts';
 import type { Store } from '../storage/store.ts';
@@ -375,6 +376,8 @@ export class CodexCapture {
         for (const root of this.roots) for (const path of await sourceFiles(root)) {
             try { const header = await sourceHeader(path); if (header) { headers.push(header); this.headers.set(path, header); } } catch { /* An incomplete header grants no identity. */ }
         }
+        for (const [path, header] of this.headers)
+            if (header.id === nativeSessionId && !headers.some(current => current.path === path)) this.headers.delete(path);
         const seen = new Set<string>();
         let id: string | undefined = nativeSessionId;
         while (id && !seen.has(id)) {
@@ -387,6 +390,31 @@ export class CodexCapture {
             id = header.parent;
         }
         return undefined;
+    }
+    /** Exact live tool ownership, including before a project has a Space binding.
+     * Reuse the rollout reader without reserving turns or persisting unbound text. */
+    async toolTurn(nativeSessionId: string, nativeTurnId: string): Promise<{ cwd: string; startedAt?: string } | undefined> {
+        const cwd = await this.sessionDirectory(nativeSessionId);
+        if (!cwd || this.closed) return;
+        const sources = [...this.headers.values()].filter(header => header.id === nativeSessionId);
+        if (!sources.length || sources.some(header => header.sourceKind !== 'user' || header.cwd !== cwd)) return;
+        const snapshots: CodexSnapshot[] = [];
+        for (const header of sources) {
+            try {
+                const { snapshot } = await readCodexRollout(header.path);
+                if (snapshot.nativeSessionId !== nativeSessionId || snapshot.cwd !== cwd
+                    || snapshot.sourceKind !== 'user') return;
+                // Match the persistent reader representation used by coversSource.
+                snapshots.push(JSON.parse(JSON.stringify(snapshot)) as CodexSnapshot);
+            } catch { return; }
+        }
+        // A consistent historical prefix is not a competing current execution.
+        // Require one source to prove coverage of every copy; divergent evidence
+        // cannot authorize a tool merely because one file has the requested ID.
+        const snapshot = snapshots.find(candidate => snapshots.every(prior => candidate === prior || coversSource(candidate, prior)));
+        const turn = snapshot?.turns.filter(item => item.sourceKind !== 'background').at(-1);
+        if (turn?.nativeTurnId !== nativeTurnId || turn.status !== 'running' || turn.completedAt) return;
+        return { cwd, startedAt: turn.startedAt };
     }
     async initializationStart(nativeSessionId: string, nativeTurnId?: string): Promise<string | undefined> {
         for (const source of this.headers.values()) {
@@ -430,8 +458,8 @@ export class CodexCapture {
             records: [] as CodexSnapshot['turns'][number]['records'],
         }));
         const byTurn = new Map(turns.map(turn => [turn.nativeTurnId, turn]));
-        for (const record of this.store.rows(`SELECT m.*,t.raw,t.message FROM codex_event_sources s JOIN codex_event_meta m ON m.sourceId=s.sourceId JOIN traces t ON t.id=m.traceId WHERE s.sourcePath=? ORDER BY m.sourceOrdinal`, path)) {
-            const sourceId = JSON.parse(String(record.sourceId)) as [string, string];
+        for (const record of this.store.rows(`SELECT m.*,t.raw,t.message FROM codex_event_sources s JOIN codex_event_meta m ON m.sourceId=s.sourceId JOIN traces t ON t.id=m.traceId LEFT JOIN internal_id_values identity ON identity.kind='source' AND identity.key=m.sourceId WHERE s.sourcePath=? ORDER BY m.sourceOrdinal,coalesce(identity.originalValue,m.sourceId)`, path)) {
+            const sourceId = JSON.parse(this.store.nativeSourceId(String(record.sourceId))) as [string, string];
             byTurn.get(String(record.nativeTurnId))?.records.push({ sourceId: sourceId[1], raw: JSON.parse(String(record.raw)), message: JSON.parse(String(record.message)),
                 nativeTurnId: String(record.nativeTurnId), originSessionId: String(record.originSessionId), sourceOrdinal: Number(record.sourceOrdinal),
                 rootTurnId: String(record.rootTurnId), agentPath: record.agentPath == null ? undefined : String(record.agentPath) });
@@ -455,13 +483,21 @@ export class CodexCapture {
                 gaps: boundary ? [...new Set([...turn.gaps, 'binding_boundary'])] : turn.gaps }];
         });
     }
-    async context(event: AgentEvent) {
+    async context(event: AgentEvent, deadlineAt = event.deadlineAt ?? currentBudget().deadlineAt) {
+        const expired = () => { try { throwIfExpired(deadlineAt); return false; } catch { return true; } };
+        if (expired()) { this.enqueue(event); return undefined; }
         if (!await this.activation(event) || this.closed) return undefined;
         this.enqueue(event);
+        if (expired()) return undefined;
         await this.flush(true);
-        if (this.closed) return undefined;
+        if (this.closed || expired()) return undefined;
+        // A submission can precede its rollout record. Without the host's turn
+        // identity, the latest readable turn may still belong to the preceding
+        // input; capture the notification above, but never borrow that context.
+        if (event.event === 'turn-start' && !event.nativeTurnId?.trim()) return undefined;
         const known = this.store.contextForCodex(event.nativeSessionId, event.nativeTurnId);
-        if (known) return known;
+        if (known) return event.event !== 'turn-start'
+            || this.store.session(known.sessionId)?.currentTurnId === known.conversationId ? known : undefined;
         if (event.event === 'turn-start' && event.nativeTurnId) {
             const raw = object(event.raw), attribution = object(raw.turn_attribution);
             const source = [...this.pendingSources.values()].find(state => state.parser.snapshot.nativeSessionId === event.nativeSessionId)?.parser.snapshot;
