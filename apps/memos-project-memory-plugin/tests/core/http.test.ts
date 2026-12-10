@@ -40,6 +40,18 @@ import { memoryPage } from '../../src/server/memory-browser.ts';
    assert.equal((await fetch(base+'/unknown.js')).status,404);
   });
 
+  test('Viewer overview and session index never compute upload history or read global state', async t => {
+   const { service, base } = await fixture(t);
+   t.mock.method(service, 'bindingState', () => assert.fail('unexpected history statistics'));
+   t.mock.method(service.store, 'state', () => assert.fail('unexpected global state'));
+   const overview = await fetch(base+'/api/overview'), index = await fetch(base+'/api/session-index');
+   assert.equal(overview.status,200); assert.equal(index.status,200);
+   const summary = await overview.json() as any, catalog = await index.json() as any;
+   assert.equal(summary.counts.sessions,catalog.sessions.length);
+   assert.deepEqual(summary.recent,[]); assert.deepEqual(summary.attention,[]);
+   assert.deepEqual(Object.keys(catalog).sort(),['bindings','projects','sessions']);
+  });
+
   test('saved API Key is revealed only by the explicit local POST and never by public config', async t => {
    const { service, base } = await fixture(t);
    service.configure({ apiKey: 'fixture-visible-key' });

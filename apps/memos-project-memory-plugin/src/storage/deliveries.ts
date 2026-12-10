@@ -108,7 +108,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         const used = this.matchMessages(filtered, batch.messages, true);
         const indices = new Map<number, number[]>();
         filtered.forEach((row, index) => { const id = Number(row.id); indices.set(id, [...indices.get(id) ?? [], index]); });
-        // Index partial projections too; covered() combines receipts across batches.
+        // Index partial projections too; coverage combines receipts across batches.
         // Proven duplicate wrappers remain indexed without entering the body.
         return orderCursorTraces(rows.filter(row => !indices.has(Number(row.id)) || indices.get(Number(row.id))!.some(index => used.has(index))));
     }
@@ -155,25 +155,16 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         if (this.store.row('SELECT 1 FROM batch_traces WHERE batchId=? LIMIT 1', batch.id)) return;
         for (const row of rows ?? this.rowsForBatch(batch)) this.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batch.id, Number(row.id));
     }
-    private covered(traceId: number, baseUrl: string, spaceId: string, includeQueued: boolean, acceptedOnly = false, projection?: Row[]) {
-        const messages = this.receiptMessages(traceId, baseUrl, spaceId, includeQueued, acceptedOnly);
-        let projected = projection;
-        if (!projected) {
-            const trace = this.store.row('SELECT sessionId,conversationId FROM traces WHERE id=?', traceId);
-            if (!trace) return false;
-            const rows = this.store.rows(`SELECT t.*,s.nativeSessionId,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId FROM traces t JOIN sessions s ON s.id=t.sessionId
-    LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE t.sessionId=? AND t.conversationId IS ? ORDER BY t.id`, String(trace.sessionId), trace.conversationId ? String(trace.conversationId) : null);
-            projected = this.store.uploadTraces(String(trace.sessionId), rows.map((row): Row => ({ ...row, message: JSON.parse(String(row.message)), sourceId: row.canonicalSourceId ?? row.sourceId })))
-                .filter(row => Number(row.id) === traceId);
-        }
-        if (!projected.length) return true;
-        return this.matchMessages(projected, messages).size === projected.length;
-    }
     private projections(scopeId: string) {
-        const rows = this.store.rows(`SELECT t.*,s.nativeSessionId,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId FROM traces t JOIN sessions s ON s.id=t.sessionId
-LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE s.objectId=? ORDER BY t.id`, scopeId);
+        const rows = this.store.rows(`SELECT t.id,t.sessionId,t.conversationId,t.message,t.raw,s.nativeSessionId,
+            coalesce(alias.originalValue,m.sourceId,t.sourceId) AS uploadSource,m.originSessionId,m.nativeTurnId
+            FROM traces t JOIN sessions s ON s.id=t.sessionId LEFT JOIN codex_event_meta m ON m.traceId=t.id
+            LEFT JOIN internal_id_values alias ON alias.kind='source' AND alias.key=coalesce(m.sourceId,t.sourceId)
+            WHERE s.objectId=? ORDER BY t.id`, scopeId);
         const grouped = new Map<number, Row[]>();
-        for (const row of this.store.uploadTraces(String(rows[0]?.sessionId ?? ''), rows.map((row): Row => ({...row,message:JSON.parse(String(row.message)),sourceId:row.canonicalSourceId ?? row.sourceId})))) {
+        for (const row of this.store.uploadTraces(String(rows[0]?.sessionId ?? ''), rows.map((row): Row => ({
+            ...row, message: JSON.parse(String(row.message)), raw: JSON.parse(String(row.raw)), sourceId: row.uploadSource,
+        })))) {
             const id = Number(row.id), group = grouped.get(id) ?? []; group.push(row); grouped.set(id, group);
         }
         return grouped;
@@ -490,16 +481,56 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
     historyPending(scopeId: string, catalog: HistoryRecord[]) {
         const scope = this.store.memory.get(scopeId);
         if (!scope?.spaceIds.length) return 0;
-        let count = 0;
+        if (!catalog.length) return 0;
         const projections = this.projections(scopeId);
-        const unique = new Map(catalog.map(item => [item.sourceId.startsWith('codex:v2:') ? item.sourceId : JSON.stringify([item.nativeSessionId, item.sourceId]), item]));
-        for (const item of unique.values()) {
-            const trace = item.sourceId.startsWith('codex:v2:')
-                ? this.store.row('SELECT t.id,t.sessionId,t.conversationId FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=? AND t.sourceId=source_key(?)', scopeId, item.sourceId)
-                : this.store.row('SELECT t.id,t.sessionId,t.conversationId FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=? AND s.nativeSessionId=? AND t.sourceId=source_key(?)', scopeId, item.nativeSessionId, item.sourceId);
-            if (!trace && this.store.isExpiredSource(scope.agentType, item.nativeSessionId, item.sourceId)) continue;
-            if (trace?.conversationId && this.store.creation.turnExcluded(String(trace.sessionId), String(trace.conversationId))) continue;
-            if (scope.spaceIds.some(spaceId => !trace || !this.covered(Number(trace.id), scope.baseUrl, spaceId, false, false, projections.get(Number(trace.id)) ?? []))) count++;
+        // Keep one decoded body per batch, even when many traces share its receipt.
+        const receipts = new Map<string, Map<number, Message[][]>>();
+        const batches = this.store.rows(`SELECT d.spaceId,b.messages,json_group_array(bt.traceId) AS traceIds
+            FROM batch_deliveries d JOIN batches b ON b.id=d.batchId JOIN batch_traces bt ON bt.batchId=b.id
+            JOIN traces t ON t.id=bt.traceId JOIN sessions s ON s.id=t.sessionId
+            WHERE s.objectId=? AND d.baseUrl=? AND d.spaceId IN (SELECT value FROM json_each(?))
+            AND d.connectionId=(SELECT connectionId FROM bindings WHERE objectId=b.objectId LIMIT 1)
+            AND d.status IN ('accepted','completed','processing-failed') GROUP BY b.id,d.spaceId`,
+            scopeId, scope.baseUrl, JSON.stringify(scope.spaceIds));
+        for (const batch of batches) {
+            const space = String(batch.spaceId);
+            if (!receipts.has(space)) receipts.set(space, new Map());
+            const byTrace = receipts.get(space)!;
+            const messages = JSON.parse(String(batch.messages)) as Message[];
+            for (const id of JSON.parse(String(batch.traceIds)) as number[]) {
+                if (!byTrace.has(id)) byTrace.set(id, []);
+                byTrace.get(id)!.push(messages);
+            }
+        }
+        const traces = new Map<string, Row>();
+        for (const row of this.store.rows(`SELECT t.id,t.sourceId AS storedKey,t.sessionId,t.conversationId,s.nativeSessionId
+            FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=?`, scopeId)) {
+            const key = String(row.storedKey);
+            traces.set(key.startsWith('codex:v2:') ? key : JSON.stringify([row.nativeSessionId,key]), row);
+        }
+        const exclusions = new Map<string, boolean>();
+        const seen = new Set<string>();
+        let count = 0;
+        for (const item of catalog) {
+            const source = internalId('source', item.sourceId);
+            const key = item.sourceId.startsWith('codex:v2:') ? source : JSON.stringify([item.nativeSessionId,source]);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const trace = traces.get(key);
+            if (!trace) {
+                if (!this.store.isExpiredSource(scope.agentType,item.nativeSessionId,item.sourceId)) count++;
+                continue;
+            }
+            if (trace.conversationId) {
+                const turn = String(trace.conversationId);
+                if (!exclusions.has(turn)) exclusions.set(turn,this.store.creation.turnExcluded(String(trace.sessionId),turn));
+                if (exclusions.get(turn)) continue;
+            }
+            const id = Number(trace.id), projected = projections.get(id);
+            if (projected?.length && scope.spaceIds.some(space => {
+                const bodies = receipts.get(space)?.get(id);
+                return !bodies || this.matchMessages(projected,bodies.flat()).size !== projected.length;
+            })) count++;
         }
         return count;
     }
@@ -518,7 +549,10 @@ WHERE b.objectId=? AND d.kind='history' AND d.status IN ('failed','blocked','pro
         const projections = failed.length ? this.projections(scopeId) : new Map<number, Row[]>();
         for (const delivery of failed) {
             const rows = this.store.rows('SELECT traceId FROM batch_traces WHERE batchId=?', String(delivery.batchId));
-            if (rows.every(row => this.covered(Number(row.traceId), String(delivery.baseUrl), String(delivery.spaceId), true, true, projections.get(Number(row.traceId)) ?? []))) continue;
+            if (rows.every(row => {
+                const id = Number(row.traceId), projected = projections.get(id);
+                return !projected?.length || this.matchMessages(projected,this.receiptMessages(id,String(delivery.baseUrl),String(delivery.spaceId),true,true)).size === projected.length;
+            })) continue;
             return `${delivery.spaceId}：${delivery.error || (delivery.status === 'processing-failed' ? '云端处理失败' : '发送失败')}`;
         }
         return undefined;
