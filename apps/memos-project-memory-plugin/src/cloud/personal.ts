@@ -50,7 +50,7 @@ function record(value: unknown): value is Input {
 }
 function text(value: unknown): value is string { return typeof value === 'string' && !!value.trim(); }
 function required(input: Input, ...keys: string[]) {
-    for (const key of keys) if (!text(input[key])) throw new Error(`${key} 必须是非空字符串`);
+    for (const key of keys) if (!text(input[key])) throw new Error(`${key} must be a nonempty string`);
 }
 function encodedId(value: string): string {
     // Existing CLI examples pass an already URL-encoded full ID. Preserve both input forms.
@@ -59,50 +59,50 @@ function encodedId(value: string): string {
 }
 function operation(command: string, input: Input): Operation {
     const fields = Object.hasOwn(allowed, command) ? allowed[command] : undefined;
-    if (!fields || !record(input)) throw new Error('不支持的个人记忆命令或输入');
+    if (!fields || !record(input)) throw new Error('Unsupported personal-memory command or input');
     if (command === 'add' && Array.isArray(input.messages) && input.messages.every(record))
         input = { ...input, messages: cloudMessages(input.messages) };
     for (const [key, value] of Object.entries(input)) {
-        if (!fields.includes(key)) throw new Error(`不支持的参数：${key}`);
+        if (!fields.includes(key)) throw new Error(`Unsupported argument: ${key}`);
         if (booleanFields.has(key)) {
-            if (typeof value !== 'boolean') throw new Error(`${key} 必须为布尔值`);
+            if (typeof value !== 'boolean') throw new Error(`${key} must be a boolean`);
         } else if (numberFields.has(key)) {
-            if (!Number.isSafeInteger(value) || Number(value) < 1) throw new Error(`${key} 必须为正整数`);
+            if (!Number.isSafeInteger(value) || Number(value) < 1) throw new Error(`${key} must be a positive integer`);
         } else if (stringArrays.has(key)) {
-            if (!Array.isArray(value) || !value.length || !value.every(text)) throw new Error(`${key} 必须为非空字符串数组`);
+            if (!Array.isArray(value) || !value.length || !value.every(text)) throw new Error(`${key} must be a nonempty array of strings`);
         } else if (key === 'messages') {
             if (!Array.isArray(value) || !value.length || !value.every(message => record(message)
                 && ['user', 'assistant', 'tool', 'system'].includes(String(message.role))
                 && (text(message.content) || Array.isArray(message.content) && message.content.length > 0
                     || message.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0)))
-                throw new Error('messages 必须为非空有效消息数组');
+                throw new Error('messages must be a nonempty array of valid messages');
         } else if (key === 'file') {
             if (!Array.isArray(value) || !value.length || !value.every(file => record(file) && Object.keys(file).length === 1 && text(file.content)))
-                throw new Error('file 必须为包含 content 的非空对象数组');
+                throw new Error('file must be a nonempty array of objects containing content');
         } else if (key === 'filter' || key === 'info') {
-            if (!record(value)) throw new Error(`${key} 必须为对象`);
+            if (!record(value)) throw new Error(`${key} must be an object`);
         } else if (key === 'relativity') {
-            if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('relativity 必须为有限数值');
-        } else if (!text(value)) throw new Error(`${key} 必须为非空字符串`);
+            if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('relativity must be a finite number');
+        } else if (!text(value)) throw new Error(`${key} must be a nonempty string`);
     }
     const body: Input = { ...input };
     if (['extract', 'feedback', 'chat', 'messages'].includes(command)) required(body, 'conversation_id');
-    if (command === 'list' && Number(body.size ?? 10) > 50) throw new Error('size 不能超过 50');
+    if (command === 'list' && Number(body.size ?? 10) > 50) throw new Error('size must not exceed 50');
     if (['search', 'chat', 'rerank'].includes(command)) required(body, 'query');
-    if (['add', 'extract'].includes(command) && !body.messages) throw new Error('缺少 messages');
+    if (['add', 'extract'].includes(command) && !body.messages) throw new Error('messages is required');
     if (command === 'feedback') required(body, 'feedback_content');
     if (command === 'status') required(body, 'task_id');
     if (command.startsWith('kb ') && !['kb create', 'kb get-file'].includes(command)) required(body, 'knowledgebase_id');
     if (command === 'kb create') required(body, 'knowledgebase_name');
-    if (['kb get-file', 'kb delete-file'].includes(command) && !body.file_ids) throw new Error('缺少 file_ids');
-    if (command === 'kb add-file' && !body.file) throw new Error('缺少 file');
-    if (command === 'rerank' && !body.documents) throw new Error('缺少 documents');
+    if (['kb get-file', 'kb delete-file'].includes(command) && !body.file_ids) throw new Error('file_ids is required');
+    if (command === 'kb add-file' && !body.file) throw new Error('file is required');
+    if (command === 'rerank' && !body.documents) throw new Error('documents is required');
     if (command === 'show') {
         required(body, 'memory_id');
         return { path: '/v1/get/memory/' + encodedId(String(body.memory_id)), method: 'GET' };
     }
     if (command === 'delete') {
-        if (Object.hasOwn(body, 'memory_ids') === (body.all === true)) throw new Error('删除需选择 memory_ids 或 all=true');
+        if (Object.hasOwn(body, 'memory_ids') === (body.all === true)) throw new Error('Deletion requires either memory_ids or all=true');
         delete body.all;
         if (!body.memory_ids) body.user_id = userId;
     }
@@ -146,19 +146,19 @@ export class PersonalCloud {
     private async send(op: Operation, timeout = 15_000): Promise<unknown> {
         const { apiKey, baseUrl } = this.config.value;
         const secret = apiKey.trim();
-        if (!secret) throw new PersonalError('未配置 API Key，请先完成云连接配置');
+        if (!secret) throw new PersonalError('API key is not configured; configure the cloud connection first');
         let base: URL;
         try {
             base = new URL(baseUrl);
             if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) throw new Error();
-        } catch { throw new PersonalError('请通过 MEMOS_BASE_URL 和 MEMOS_API_PREFIX 配置有效的云服务地址'); }
+        } catch { throw new PersonalError('Configure a valid cloud URL through MEMOS_BASE_URL and MEMOS_API_PREFIX'); }
         let path = op.path;
         const prefix = base.pathname.replace(/\/+$/, '');
         if (prefix.endsWith('/v1') && path.startsWith('/v1/')) path = path.slice(3);
         const url = new URL(base.origin + prefix + path);
         const explicit = /^(Token|Bearer)\s/i.test(secret);
         const authValues = explicit ? [secret] : ['Token ' + secret, 'Bearer ' + secret];
-        if (this.active >= 4) throw new PersonalError('云服务请求繁忙，请稍后重试');
+        if (this.active >= 4) throw new PersonalError('Cloud service is busy; retry later');
         this.active++;
         try {
             const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeout)]);
@@ -168,66 +168,66 @@ export class PersonalCloud {
                     response = await fetch(url, {method: op.method ?? 'POST', headers: {'Content-Type':'application/json', Authorization: authorization},
                         ...(op.body ? {body:JSON.stringify(op.body)} : {}), redirect:'error', signal});
                 } catch (error) {
-                    throw new PersonalError(error instanceof Error ? error.message : '云请求失败', !!op.mutation);
+                    throw new PersonalError(error instanceof Error ? error.message : 'Cloud request failed', !!op.mutation);
                 }
                 let raw: string;
                 try { raw = await response.text(); }
-                catch { throw new PersonalError('云响应读取失败', !!op.mutation); }
+                catch { throw new PersonalError('Failed to read the cloud response', !!op.mutation); }
                 if ([401,403].includes(response.status)) {
                     if (!explicit && authorization === authValues[0]) continue;
-                    throw new PersonalError('API Key 无效或已过期', false, true);
+                    throw new PersonalError('API key is invalid or expired', false, true);
                 }
-                if (!response.ok) throw new PersonalError(`云服务 HTTP ${response.status}: ${redact(raw,secret).slice(0,2000)}`, !!op.mutation && response.status >= 500);
+                if (!response.ok) throw new PersonalError(`Cloud service HTTP ${response.status}: ${redact(raw,secret).slice(0,2000)}`, !!op.mutation && response.status >= 500);
                 let result: unknown;
                 try { result = JSON.parse(raw); }
-                catch { throw new PersonalError('云服务响应不是有效 JSON', !!op.mutation); }
-                if (!record(result)) throw new PersonalError('云服务响应格式无效', !!op.mutation);
-                if (typeof result.code !== 'number') throw new PersonalError('工程云服务响应缺少数值成功码', !!op.mutation);
-                if (result.code !== 0) throw new PersonalError('云服务业务错误: ' + String(result.message ?? result.msg ?? result.code));
+                catch { throw new PersonalError('Cloud response is not valid JSON', !!op.mutation); }
+                if (!record(result)) throw new PersonalError('Invalid cloud response format', !!op.mutation);
+                if (typeof result.code !== 'number') throw new PersonalError('Cloud response lacks a numeric success code', !!op.mutation);
+                if (result.code !== 0) throw new PersonalError('Cloud service error: ' + String(result.message ?? result.msg ?? result.code));
                 const statusQuery = op.path === '/get/status';
                 const payload = record(result.data) ? result.data : {};
                 const status = String(result.status ?? '').toLowerCase();
                 const payloadStatus = String(payload.status ?? '').toLowerCase();
                 if (statusQuery && payload.task_id !== undefined && payload.task_id !== op.body?.task_id)
-                    throw new PersonalError('云服务返回的 task_id 与查询不匹配');
+                    throw new PersonalError('Returned cloud task_id does not match the query');
                 const failedTask = statusQuery && payloadStatus === 'failed';
                 if (result.success === false && !failedTask || ['error','fail'].includes(status) || status === 'failed' && !failedTask
                     || !failedTask && (payload.success === false || ['error','failed','fail'].includes(payloadStatus)))
-                    throw new PersonalError('云服务业务错误: ' + String(result.message ?? result.msg ?? payload.message ?? payloadStatus ?? status));
+                    throw new PersonalError('Cloud service error: ' + String(result.message ?? result.msg ?? payload.message ?? payloadStatus ?? status));
                 return result;
             }
-            throw new PersonalError('API Key 无效或已过期', false, true);
+            throw new PersonalError('API key is invalid or expired', false, true);
         } finally { this.active--; }
     }
 
     async execute(command: string, input: Input): Promise<PersonalResult> {
         let op: Operation;
         try { op = operation(command,input); }
-        catch (error) { return failure(redact(error instanceof Error ? error.message : '无效输入',this.config.value.apiKey), 'INVALID_INPUT'); }
+        catch (error) { return failure(redact(error instanceof Error ? error.message : 'Invalid input',this.config.value.apiKey), 'INVALID_INPUT'); }
         const secret = this.config.value.apiKey;
         try {
             const data = await this.send(op);
             const envelope = record(data) ? data : {};
             const payload = record(envelope.data) ? envelope.data : {};
             if (command === 'add' || command === 'feedback') {
-                if (!text(payload.task_id)) return {ok:false,status:'UNCERTAIN',data,error:{message:'云端未返回有效 task_id，请核对处理结果，避免重复提交'}};
+                if (!text(payload.task_id)) return {ok:false,status:'UNCERTAIN',data,error:{message:'The cloud returned no valid task_id; check processing outcomes to avoid duplicate submissions'}};
                 return {ok:true,status:'ACCEPTED',data,error:null};
             }
             return {ok:true,status:command === 'status' && payload.status === 'failed' ? 'TASK_FAILED' : 'SUCCESS',data,error:null};
         } catch (error) {
-            return failure(redact(error instanceof Error ? error.message : '云服务暂不可用',secret), error instanceof PersonalError && error.uncertain ? 'UNCERTAIN' : 'UNAVAILABLE');
+            return failure(redact(error instanceof Error ? error.message : 'Cloud service is unavailable',secret), error instanceof PersonalError && error.uncertain ? 'UNCERTAIN' : 'UNAVAILABLE');
         }
     }
 
     async probe(): Promise<PersonalResult> {
-        let last = '云连接验证失败';
+        let last = 'Cloud connection verification failed';
         for (const op of [
             {path:'/v1/ping/',method:'GET'}, {path:'/ping',method:'GET'},
             {path:'/search/memory',body:{query:'ping',user_id:userId,memory_limit_number:1}},
         ] satisfies Operation[]) {
             try { return {ok:true,status:'CONNECTED',data:await this.send(op,5000),error:null}; }
             catch (error) {
-                last = redact(error instanceof Error ? error.message : '云连接验证失败',this.config.value.apiKey);
+                last = redact(error instanceof Error ? error.message : 'Cloud connection verification failed',this.config.value.apiKey);
                 if (error instanceof PersonalError && error.authentication) break;
             }
         }

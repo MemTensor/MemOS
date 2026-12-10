@@ -9,9 +9,9 @@ export function captureBridge(agent: string, cwd: string, send: Send = sendEvent
   const transport = Object.assign(async (event: Parameters<Send>[0]) => send({ ...event,
     ...(parents.has(event.nativeSessionId) ? { parentNativeSessionId: parents.get(event.nativeSessionId) } : {}) }), {
     activation: send.activation && ((agent: string, cwd: string, session?: string) => send.activation!(agent, cwd, session, session ? parents.get(session) : undefined)),
-    delivered: send.delivered,
     createContext: send.createContext && ((identity:CreateIdentity) => send.createContext!({ ...identity,
       ...(parents.has(identity.nativeSessionId) ? { parentNativeSessionId: parents.get(identity.nativeSessionId) } : {}) })),
+    delivered: send.delivered,
   });
   return { bridge: new Bridge(agent, cwd, transport), parents };
 }

@@ -1,2 +1,2 @@
 import type { AdapterProfile } from '../types.ts';
-export const profile: AdapterProfile = { id: 'cline-cli', agentId: 'cline-cli', name: 'Cline CLI', kind: 'extension', command: 'cline', versions: ['3.0.74'], skillPath: '.cline/skills', retention: 'history', limitations: ["当前接入用于单会话 CLI，不适用于多会话 Hub。"] };
+export const profile: AdapterProfile = { id: 'cline-cli', agentId: 'cline-cli', name: 'Cline CLI', kind: 'extension', command: 'cline', versions: ['3.0.76'], skillPath: '.cline/skills', retention: 'history', limitations: ["This integration supports single-session CLI use, not the multisession Hub.", "New input and no-input continuation were checked against CLI 3.0.76 / agents SDK 0.2.2 message construction."] };

@@ -62,7 +62,7 @@ SELECT ?,spaceId,baseUrl,name,status,CASE WHEN spaceId IS NULL THEN NULL ELSE ? 
     }
 
     ensure(projectId: string, agentType: string): string {
-        if (!agentType.trim()) throw new Error('请选择 Agent');
+        if (!agentType.trim()) throw new Error('Select an Agent');
         const known = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
         if (known?.id) return String(known.id);
         const id = randomUUID();

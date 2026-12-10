@@ -16,7 +16,7 @@ export function readHookInventory(executable: string, codexHome: string, cwd: st
   return new Promise((resolve, reject) => {
     const child = spawn(executable, ['app-server', '--stdio'], { cwd, env: { ...process.env, CODEX_HOME: codexHome }, stdio: ['pipe', 'pipe', 'ignore'] });
     let buffer = '', settled = false;
-    const timer = setTimeout(() => finish(new Error('Codex Hook 状态查询超时')), 2500);
+    const timer = setTimeout(() => finish(new Error('Codex Hook status query timed out')), 2500);
     function finish(error?: Error, result?: HookInventory) {
       if (settled) return;
       settled = true; clearTimeout(timer);
@@ -24,26 +24,26 @@ export function readHookInventory(executable: string, codexHome: string, cwd: st
       if (error) reject(error); else resolve(result!);
     }
     function send(value: unknown) { child.stdin.write(JSON.stringify(value) + '\n'); }
-    child.on('error', () => finish(new Error('无法启动 Codex Hook 状态查询')));
-    child.on('exit', () => finish(new Error('Codex Hook 状态查询提前结束')));
-    child.stdin.on('error', () => finish(new Error('Codex Hook 状态查询连接中断')));
+    child.on('error', () => finish(new Error('Cannot start the Codex Hook status query')));
+    child.on('exit', () => finish(new Error('Codex Hook status query ended prematurely')));
+    child.stdin.on('error', () => finish(new Error('Codex Hook status query connection was interrupted')));
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       if (settled) return;
       buffer += chunk;
-      if (buffer.length > 1024 * 1024) return finish(new Error('Codex Hook 状态响应过大'));
+      if (buffer.length > 1024 * 1024) return finish(new Error('Codex Hook status response is too large'));
       let end: number;
       while ((end = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
         let response: Record<string, unknown>;
-        try { response = object(JSON.parse(line)); } catch { return finish(new Error('Codex Hook 状态响应无效')); }
+        try { response = object(JSON.parse(line)); } catch { return finish(new Error('Invalid Codex Hook status response')); }
         if (response.id !== 1 && response.id !== 2) continue;
-        if (response.error) return finish(new Error('Codex 不支持或未能完成 Hook 状态查询'));
+        if (response.error) return finish(new Error('Codex does not support or failed to complete the Hook status query'));
         if (response.id === 1) {
           send({ method: 'initialized', params: {} });
           send({ id: 2, method: 'hooks/list', params: { cwds: [cwd], forceReload: true } });
         } else {
-          if (!Array.isArray(object(response.result).data)) return finish(new Error('Codex Hook 状态响应缺少清单'));
+          if (!Array.isArray(object(response.result).data)) return finish(new Error('Codex Hook status response lacks the list'));
           return finish(undefined, response.result as unknown as HookInventory);
         }
       }

@@ -1,10 +1,10 @@
-# 安装与卸载：init / uninstall
+# Installation and removal: init / uninstall
 
-## 安装对象：固定 22 项
+## Installation targets: fixed list of 22
 
-下表是产品允许安装的完整名单。适配器 ID 来自当前插件注册，不保证等于旧云 CLI 的 `--agent` 参数；执行时必须使用目标版本明确接受的映射，不凭显示名称生成命令值。
+These are the complete product-approved installation targets. Adapter IDs come from this plugin and may differ from an older CLI's `--agent` values. Use the mapping accepted by the actual target version, not a value guessed from its display name.
 
-| # | 支持名称 | 当前插件适配器 ID／状态 |
+| # | Supported name | Adapter ID / status |
 |---|---|---|
 | 1 | Claude Code | `claude-code` |
 | 2 | Codex CLI | `codex-cli` |
@@ -12,15 +12,15 @@
 | 4 | GitHub Copilot CLI | `copilot-cli` |
 | 5 | Grok Build | `grok-build` |
 | 6 | WorkBuddy | `workbuddy` |
-| 7 | opencode | `opencode-v1`，与第 20 项区分 |
+| 7 | opencode | `opencode-v1`, distinct from item 20 |
 | 8 | pi | `pi` |
 | 9 | Prime Agent | `prime-agent` |
 | 10 | DeepSeek Harness | `deepseek-harness` |
-| 11 | 豆包工作 | `doubao-work` |
-| 12 | 千问办公 | `qwenwork-cn` |
+| 11 | Doubao Work | `doubao-work` |
+| 12 | Qianwen Office | `qwenwork-cn` |
 | 13 | Kimi Code | `kimi-code` |
 | 14 | ZCode | `zcode` |
-| 15 | Qoder | 当前注册表未提供，适配与参数映射待补齐 |
+| 15 | Qoder | Not in the current registry; adaptation and parameter mapping pending |
 | 16 | Trae | `trae` |
 | 17 | Factory Droid | `factory-droid` |
 | 18 | Devin CLI | `devin-cli` |
@@ -29,108 +29,91 @@
 | 21 | Kilo CLI | `kilo-cli` |
 | 22 | Cline CLI | `cline-cli` |
 
-Qoder 在目标支持名单内，但缺少当前实现时只能说明尚不可安装，不能改装其他 Agent。OpenClaw、Hermes、Antigravity、CodeBuddy、Qwen Code 等不在本安装名单内，不因旧版本或现有其他适配器支持而放行。
+Qoder is an intended target but cannot be installed without implementation. Do not substitute another Agent. OpenClaw, Hermes, Antigravity, CodeBuddy, and Qwen Code are outside this installation list even if older versions or other adapters support them.
 
-WorkBuddy 不等于 CodeBuddy；千问办公不等于 Qwen Code；opencode 两个主版本分别处理。若用户只说 OpenCode 而不能确定主版本，依据可靠版本信息澄清，或让用户选择，不能默认为最新版。用户已从明确区分版本的菜单中选择时无需重问。
+WorkBuddy and CodeBuddy differ; Qianwen Office and Qwen Code differ. Handle OpenCode major versions separately. If unspecified, establish the version from reliable information or user selection rather than defaulting to latest. Do not ask again after a version-specific menu selection.
 
-旧云 CLI 使用过 `claude`、`codex`、`cursor`、`copilot`、`deepseek`、`cline` 等参数。名称识别可以参考已登记别名，但不可把这些旧值或上表 ID 无条件传给另一个版本。融合发布需冻结“展示名称—别名—CLI 参数—适配器”的映射。
+Older CLIs used values such as `claude`, `codex`, `cursor`, `copilot`, `deepseek`, and `cline`. Registered aliases may aid recognition but neither old values nor table IDs can be passed unconditionally to another version. Integration releases must define display-name, alias, CLI-value, and adapter mappings.
 
-## 名称识别与跨轮问答
+## Name recognition and continuation
 
-| 情况 | 行为 |
+| Input | Action |
 |---|---|
-| 标准名称、大小写或不影响含义的空格差异 | 规范化后匹配目标，无需再确认同一名称 |
-| 当前映射表登记的唯一别名 | 使用对应对象；含糊缩写不自动当作别名 |
-| 疑似拼写错误或不完整名称 | 提出合理候选并询问，等待确认后再执行 |
-| 多个相近候选或版本不明 | 展示对象／版本差异，请用户选择 |
-| 明确指定不支持安装的对象 | 告知不支持，不推荐相似对象作为自动替代 |
-| 明确指定没有接入的卸载对象 | 告知未接入、无需卸载，不替换成其他对象 |
-| 模糊输入没有合理候选 | 说明无法识别，展示相应候选范围，请用户给出目标 |
+| Standard name or harmless case/spacing difference | Normalize and match without reconfirming the same name |
+| Registered unique alias | Use its target; ambiguous abbreviations are not aliases |
+| Typo or incomplete name | Propose a reasonable candidate and wait for confirmation |
+| Similar candidates or unclear version | Show differences and ask for selection |
+| Explicit unsupported installation target | Explain lack of support without substituting |
+| Explicit removal target that is not integrated | Report no removal needed without substituting |
+| Unrecognized input with no reasonable candidate | Explain and show the relevant candidate set |
 
-近似匹配只用于提问，不授权执行。安装提问候选只能来自 22 项名单；卸载候选只能来自本次可靠查询得到的实际已接入集合。
+Approximate matching supports questions, not execution. Installation candidates come only from the 22 targets; removal candidates come only from reliable current installed-state results.
 
-```text
-用户：给 codx 安装 MemOS。
-Agent：你指的是 Codex CLI 吗？
-用户：是。
-Agent 动作：确认该版本适配及参数映射后，执行 init --agent 对应值。
-```
+Example: for “install MemOS for codx,” ask whether Codex CLI was intended, then check the version mapping and execute after confirmation. For removal, first query actual integrations and offer Codex only if present.
 
-```text
-用户：卸载 codx 的插件。
-Agent 动作：查询当前插件实际已接入对象。
-Agent（仅当列表包含 Codex CLI）：你指的是已接入的 Codex CLI 吗？
-用户：是。
-Agent 动作：复核目标仍已接入，执行对应 uninstall。
-```
+Retain original operation, candidate, and canonical ID while waiting. A yes confirms the preceding unique candidate; a number maps to the previously shown ID, not a reordered list. Clarify ambiguous answers and changed targets; stop on cancellation. Recheck current integration and version capabilities across turns or host/configuration changes without asking again about an already resolved name.
 
-等待用户回答时保留原操作、候选及其规范 ID。回复“是”只确认上一轮唯一候选；回复编号按此前展示的 ID 解析，不按新列表重排。回答含糊、用户否定候选或修改目标时先澄清；取消时结束。
+## Actual installed integrations
 
-跨轮执行前复核当前实际接入与版本能力；不要将本机／配置范围变化后的状态套用到此前选择。用户确认名称后无需再问是否安装或卸载。
+Prefer supported read-only plugin or host status queries. Internally, `listInstalledAgents()` and `GET /api/adapters/installed` return objects whose installation records and adapter checks yield `installed:true`. An internal function is not a shell command; an API path does not supply a discoverable port or authentication contract.
 
-## 如何取得实际已接入集合
+Use the endpoint only with known service location and access rules, or trusted supplied results. Without a reliable entry point, report the limit; do not invent `memos agents list` or scan home directories to infer state.
 
-优先使用插件或宿主提供的当前只读接入查询能力。现有插件内部为 `listInstalledAgents()`，本地服务有 `GET /api/adapters/installed`；它按安装记录和适配器检查返回 `installed:true` 的对象。内部函数不是 shell 命令，接口路径也不提供可猜测的端口或鉴权信息。
+- Host `--version`, a configuration directory, or an executable does not prove MemOS integration.
+- `memos space list` does not describe installation; an unbound Agent may still have removable integration.
+- Framework in config is not an installed list.
+- Only a successful empty query establishes no integrations. Timeout, parse errors, or unknown sources leave state unknown; stop dependent removal.
+- Older installed targets may remain removable even if outside the new installation allowlist. Use actual records and available removal support.
 
-融合版需要交付可调用的查询入口或可信查询结果。只有已知服务定位与访问契约时才使用该受支持入口；缺少入口时说明无法可靠核对，不自行编造 `memos agents list`，也不扫描主目录猜接入状态。
+## init
 
-- 不用宿主 `--version`、配置目录存在或可执行文件存在证明 MemOS 已接入。
-- 不用 `memos space list` 判断安装状态；没有 Space 绑定仍可卸载已安装适配。
-- 不用 `config show/get` 的 framework 代替查询，不给配置命令增加安装列表语义。
-- 查询成功且为空才是没有接入；超时、解析失败、来源不明或其他查询错误是状态未知，停止依赖该状态的卸载。
-- 历史版本接入但已不在新安装名单中的对象仍可在实际集合内；卸载以实际记录及可用卸载能力为准，不用安装白名单过滤掉这些记录。
-
-## init：交互、执行与验证
-
-1. 用户指定名称时使用该目标。只说“安装 MemOS”或“给当前 Agent 安装”时，从当前对话的可信宿主身份确定目标。Agent 对照上方 22 项名单，将目标映射为当前 CLI 版本接受的值，直接填写必选的 `--agent`。只有未指定名称且无法识别宿主时，才询问安装对象。
-2. 通过上述流程解决名称或版本歧义，确认白名单与当前版本实际能力。缺适配时告知，不凭名单宣称已支持。
-3. 可可靠查询接入状态时检查目标是否已接入。已正常接入则说明无需重复安装；用户明确要求更新或修复时，按版本支持的方式处理，不能借机重装其他对象。
-4. 收集安装真正缺少的配置，复用已有有效配置。不默认要求重新输入 API Key，不为安装自行生成用户或会话身份值。
-5. 参数和能力明确后执行完整命令，不用无参数 CLI 替代 Agent 问答。
+1. Use the specified target, or reliable current host for a request to install MemOS here. Check the list and map to the accepted `--agent` value. Ask only when the unnamed target cannot be established.
+2. Resolve name/version ambiguity and verify actual support; list membership alone is not implementation.
+3. Check installation where reliably possible. Healthy integration needs no reinstall. For an explicit update/repair request, use supported mechanisms without reinstalling unrelated targets.
+4. Collect only genuinely missing configuration and reuse valid settings. Do not demand another API key or invent user/session identities.
+5. Execute complete arguments; do not replace Agent questions with a no-argument CLI.
 
 ```sh
-memos init --agent '<当前版本接受的目标 Agent 标识>'
+memos init --agent '<target value accepted by this version>'
 ```
 
-`--agent` 必填。只有该版本明确支持且本次请求需要时才添加额外参数；不把旧 CLI 可选项全部拼进默认安装。
+`--agent` is required. Add other options only when supported and needed. Wait for the same execution, read results, and distinguish configuration writes, registration, and host loading. Report required restart, Hook enablement, or extension trust without claiming complete activation beforehand.
 
-等待同一次执行完成，读返回结果及后续指引。分别核对配置写入、接入登记和宿主加载；若仍需重启、启用 Hook 或信任扩展，按实际指引说明，不能报告已经完全生效。
+Preserve partial installation results without repeating uncertain writes. Ordinary config reads or failed memory calls do not automatically trigger init.
 
-部分安装失败时保留已完成信息，不进行未知结果的重复安装；普通查看配置或记忆调用失败也不自动触发 init。
+## uninstall
 
-## uninstall：先核对实际目标
+The target is an Agent's MemOS integration, not the Agent software. Clarify ambiguous pause/disable requests before permanent removal.
 
-用户要求移除的是目标 Agent 的 MemOS 接入，不是 Agent 软件本身。对“暂停一下”“关闭这次记忆”等含糊请求先区分暂停配置与卸载，不自行永久移除。
-
-| 情况 | 行为 |
+| Situation | Action |
 |---|---|
-| 指定标准对象，实际已接入 | 使用对应规范标识执行 |
-| 指定标准对象，实际未接入 | 告知“该 Agent 未接入当前插件，无需卸载”，结束，不调用 uninstall |
-| 指定名称不规范 | 只从实际已接入集合提候选，等待确认 |
-| 明确要求卸载当前 Agent | 可信宿主定位后核对集合；当前对象未接入则不替换成其他已接入者 |
-| 未指定目标，集合为空 | 告知没有已接入对象，无需卸载 |
-| 未指定目标，仅一个已接入对象 | 使用唯一目标，不要求再次复制名称 |
-| 未指定目标，有多个已接入对象 | 展示名称与规范标识，让用户选择一个或多个 |
-| 明确要求卸载全部已接入对象 | 查询后确定集合，逐项执行；跨轮“全部”只覆盖此前展示的对象 |
-| 查询失败或状态无法确认 | 说明无法确认接入，不执行卸载 |
+| Named, actually integrated target | Execute for its canonical identifier |
+| Named, absent target | Report not integrated and stop |
+| Nonstandard name | Offer candidates only from actual integrations and wait |
+| Explicit current-Agent removal | Resolve trusted host and verify its presence without substituting another |
+| No target and empty set | Report nothing to remove |
+| No target and one integration | Use that sole target without another name-copying step |
+| No target and multiple integrations | Show names and IDs for selection |
+| Explicit removal of all integrations | Query the set and execute individually; later “all” covers only the displayed set |
+| Query failure or unknown state | Report uncertainty and do not remove |
 
-选择跨轮完成时重新查询，保留原编号映射；后来新增的对象不自动纳入。选中的对象已不存在时报告已未接入，无需执行；混合选择存在无效或歧义项时先澄清，再开始卸载。
+Requery after cross-turn selection, retaining original numbering and excluding newly added objects. Skip targets already absent. Clarify invalid or ambiguous mixed selections before beginning.
 
 ```sh
-memos uninstall --agent '<当前版本接受且已接入的 Agent 标识>'
+memos uninstall --agent '<installed target accepted by this version>'
 ```
 
-旧云 CLI 支持 `--yes`／`-y`。融合版本明确保留该参数且用户卸载意图、对象都已明确时，可加 `--yes` 避免 CLI 二次交互；它不能代替名称澄清或接入校验。不要先启动会阻塞的确认提示再猜用户答案。
+Older CLIs support `--yes`/`-y`. Use it only if retained by the current version and intent and target are already clear; it does not replace target validation. Do not start a blocking prompt and guess its answer.
 
-多个对象分别执行，记录每项结果；遇到失败或未知结果时停止剩余项，先核对已有结果，不报告全部成功。卸载本身不要求进行记忆 search/add，不在卸载流程里顺带读写记忆。
+Execute multiple targets individually and retain each result. Stop remaining work on failure or uncertainty to check outcomes. Removal does not require incidental memory search/add.
 
-## 卸载范围与结果
+## Removal scope and reporting
 
-- 默认只清理目标 Agent 的 MemOS 管理 Hook、扩展、Skill 和规则片段；保留用户其他规则、其他 Agent 接入以及仍被其他适配使用的共享文件。
-- 不删除云端 Space、KB 或记忆，不把卸载解释为批量解绑。已有本地历史、绑定与回执的保留策略由插件契约执行，不能在 Skill 中额外清库。
-- 不默认删除公共配置、PATH 或全局 CLI，也不卸载宿主软件。
-- 旧 CLI 的 `--remove-config`、`--path` 只在用户明确要求相应清理、影响范围清楚且当前版本支持时添加；这些选项不属于普通卸载。移除全局程序是另一个明确请求，不附带执行。
-- 成功后使用受支持的状态查询核对目标接入已移除；失败与残留信息如实报告。已未接入与本次成功卸载分别表述。
-- 请求超时、回执丢失时不盲目重发。后来查询为未接入只证明当前状态，不证明一定由该次未知调用完成。
+- Remove only the target's MemOS-managed Hooks, extensions, Skills, and rule fragments. Preserve custom rules, other integrations, and files still shared by other adapters.
+- Do not delete cloud Spaces, KBs, memory, or bulk-unbind projects. Preserve local history, bindings, and receipts according to the plugin contract.
+- Ordinary uninstall does not remove public configuration, PATH, global CLI, or the host.
+- Legacy `--remove-config` and `--path` require an explicit matching cleanup request, clear scope, and current support. Global program removal is a separate request.
+- Verify absence through supported status queries; distinguish already absent from newly removed, and report failures or remnants.
+- Do not blindly retry a timeout or lost receipt. Later absence proves current state, not which uncertain call caused it.
 
-最终说明操作对象、实际完成阶段、必要的重载动作或未完成部分。名称不存在、没有接入时告知即可，不制造修复任务。
+Report targets, actual completed stages, required reloads, and incomplete work. An absent or unsupported name does not justify inventing a repair task.

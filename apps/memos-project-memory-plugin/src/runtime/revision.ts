@@ -1,6 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 
-export const LOCAL_API_VERSION = 12;
+export const LOCAL_API_VERSION = 15;
 
 /** Source hooks and built CLIs share one package revision to avoid restart loops. */
 export function currentRuntimeRevision(): string {
