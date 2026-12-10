@@ -8,7 +8,7 @@ import { PluginService, configureAgent } from '../helpers/configured-service.ts'
 import { createLocalServer } from '../../src/server/http.ts';
 import { request, createServer, type Server } from 'node:http';
 import { PluginService as ProductionPluginService } from '../../src/server/service.ts';
-import { memoryPage } from '../../src/server/memory-browser.ts';
+import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
 
 // http
 {
@@ -184,6 +184,7 @@ import { memoryPage } from '../../src/server/memory-browser.ts';
           rmSync(directory, { recursive: true, force: true });
       });
       const get = (path: string) => fetch(localUrl + '/api/memories/' + path);
+      assert.deepEqual(await (await get('filters')).json(), { agents: [], agent_names: {}, projects: [] });
       const spaces = [{ space_id: 'space', space_name: 'Cloud' }];
       data = { list: spaces };
       assert.deepEqual(await (await get('spaces')).json(), { list: spaces });
@@ -196,6 +197,11 @@ import { memoryPage } from '../../src/server/memory-browser.ts';
       data = { topic_detail_list: [], total: 0 };
       assert.deepEqual(await (await get('topics?space_id=space')).json(), { topic_detail_list: [], total: 0, current: 1, pages: 0, size: 10 });
 
+      const datePage = await get('topics?space_id=space&from=2024-02-29&to=2024-02-29');
+      assert.equal(datePage.status, 200);
+      assert.deepEqual(calls.at(-1)?.body, { space_id: 'space', page: 1, size: 10, filter: { and: [{
+          update_time: { gte: '2024-02-28 16:00:00', lt: '2024-02-29 16:00:00' },
+      }] } });
       for (const type of ['decision', 'experience', 'timeline']) {
           const entries = [{ id: type, content: 'Content' }];
           data = { entry_detail_list: entries, total: 7 };
@@ -207,7 +213,7 @@ import { memoryPage } from '../../src/server/memory-browser.ts';
 
       const count = calls.length;
       for (const path of ['topics?space_id=', 'entries?type=decision', 'entries?topic_id=topic&type=unknown',
-          'topics?space_id=s&page=-1', 'topics?space_id=s&size=1.5', 'topics?space_id=s&size=51'])
+          'topics?space_id=s&page=-1', 'topics?space_id=s&size=1.5', 'topics?space_id=s&size=51', 'topics?from=2023-02-29', 'topics?from=2026-01-01&to=2025-12-31'])
           assert.equal((await get(path)).status, 400);
       assert.equal(calls.length, count);
 
@@ -225,9 +231,14 @@ import { memoryPage } from '../../src/server/memory-browser.ts';
       service.configure({ baseUrl: base, apiKey: 'old' });
       service.store.bindProject('Previous', '/previous', 'b', base, 'codex-cli');
       service.configure({ apiKey: 'current' });
-      service.store.bindProject('Current', '/current', 'b', base, 'codex-cli');
+      const current = service.store.bindProject('Current', '/current', 'b', base, 'codex-cli');
       service.store.bindProject('Current', '/current', 'b', base, 'qwen-code');
-      service.store.bindProject('Second', '/second', 'b', base, 'codex-cli');
+      const secondProject = service.store.bindProject('Second', '/second', 'b', base, 'codex-cli');
+      assert.deepEqual(memoryFilters(service), {
+          agents: ['codex-cli', 'qwen-code'], agent_names: { 'codex-cli': 'Codex CLI', 'qwen-code': 'Qwen Code' },
+          projects: [{ id: current.id, name: 'Current', root: '/current', agent_types: ['codex-cli', 'qwen-code'] },
+              { id: secondProject.id, name: 'Second', root: '/second', agent_types: ['codex-cli'] }],
+      });
 
       const counts: Record<string, number> = { a: 4, b: 12, c: 1 };
       let reads: string[] = [];
@@ -256,6 +267,22 @@ import { memoryPage } from '../../src/server/memory-browser.ts';
       const fourth = await topics(4);
       assert.deepEqual((fourth.topic_detail_list as { id: string }[]).map(t => t.id), ['b5', 'b6', 'b7']);
       assert.deepEqual(reads, ['a:1', 'b:1', 'b:2', 'b:3', 'c:1']);
+      const selectors: Record<string, unknown>[] = [];
+      const underlying = service.cloud.call;
+      service.cloud.call = async <T>(endpoint: string, body: unknown) => {
+          selectors.push(body as Record<string, unknown>);
+          return underlying<T>(endpoint, body);
+      };
+      const filtered = (filter: Record<string, string>) => memoryPage(service, new URLSearchParams({ page: '2', size: '3', ...filter }), 'topics');
+      const matches = await filtered({ agent: 'qwen-code', project: current.id, to: '2026-12-10' });
+      assert.equal(matches.total, 12);
+      assert.deepEqual((matches.topic_detail_list as {id: string}[]).map(t => t.id), ['b3', 'b4', 'b5']);
+      assert.deepEqual(selectors, [1, 2].map(page => ({ page, size: 3, space_id: 'b',
+          filter: { and: [{ update_time: { lt: '2026-12-10 16:00:00' } }] } })));
+      selectors.length = 0;
+      assert.equal((await filtered({ agent: 'qwen-code', project: secondProject.id })).total, 0);
+      assert.equal((await filtered({ agent: 'unknown' })).total, 0);
+      assert.equal(selectors.length, 0);
       switchAccount = true;
       await assert.rejects(topics(1), /Cloud connection configuration changed/);
   });

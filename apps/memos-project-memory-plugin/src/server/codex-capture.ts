@@ -12,7 +12,8 @@ import { codexReaderVersion, type CodexReaderState, type CodexSnapshot } from '.
 import type { Store } from '../storage/store.ts';
 
 export interface CodexCaptureOptions { codexRoots?: string[] }
-type Header = { path: string; id: string; cwd: string; parent?: string; agentPath?: string; sourceKind: CodexSnapshot['sourceKind'] };
+type Page = { ordinal: number; owner: string; parentOffset?: number };
+type Header = { page?: Page; path: string; id: string; cwd: string; parent?: string; agentPath?: string; sourceKind: CodexSnapshot['sourceKind'] };
 type Source = { path: string; state: string | null; nativeSessionId: string | null; error: string | null; updatedAt: string };
 type Receipt = { id: string; event: string };
 type ReceiptEvent = { receipt: Receipt; event: AgentEvent };
@@ -78,6 +79,61 @@ function coversSource(replacement: CodexSnapshot, prior: CodexSnapshot): boolean
     });
 }
 
+/** Desktop writes a new page when resuming paginated history. Its metadata
+ * names the exact ordinal and byte offset where the preceding history ends. */
+function pageHeader(row: Record<string, unknown>, payload: Record<string, unknown>, id: string): Page | undefined {
+    if (payload.history_mode !== 'paginated' || payload.session_id !== id || !Number.isSafeInteger(row.ordinal)) return;
+    const window = textField(object(payload.context_window), 'window_id');
+    if (!window) return;
+    const owner = JSON.stringify([window, payload.creator_account_id, payload.creator_user_id, payload.account_scoped]);
+    const ordinal = Number(row.ordinal);
+    if (!('history_base' in payload)) return ordinal === 0 ? { ordinal, owner } : undefined;
+    const base = object(payload.history_base);
+    if (ordinal > 0 && base.thread_id === id && base.end_ordinal_exclusive === ordinal &&
+        Number.isSafeInteger(base.end_byte_offset) && Number(base.end_byte_offset) > 0)
+        return { ordinal, owner, parentOffset: Number(base.end_byte_offset) };
+}
+
+/** Verify both coordinates against the parent's JSONL, including the newline.
+ * Never allocate from a host-supplied offset or choose a parent by mtime. */
+async function hasPageBoundary(path: string, offset: number, start: number, end: number): Promise<boolean> {
+    const file = await open(path, 'r');
+    try {
+        if ((await file.stat()).size < offset) return false;
+        const newline = Buffer.alloc(1);
+        if ((await file.read(newline, 0, 1, offset - 1)).bytesRead !== 1 || newline[0] !== 10) return false;
+        let ordinal = start;
+        for await (const line of file.readLines({start: 0, end: offset - 1, autoClose: false})) {
+            if (ordinal >= end || object(JSON.parse(line)).ordinal !== ordinal++) return false;
+        }
+        return ordinal === end;
+    } finally { await file.close(); }
+}
+
+async function paginatedToolSnapshot(headers: Header[], snapshots: CodexSnapshot[]): Promise<CodexSnapshot | undefined> {
+    if (headers.length < 2 || headers.some(header => !header.page)) return;
+    const pages = headers.map((header, i) => ({ ...header.page!, path: header.path, snapshot: snapshots[i]! }))
+        .sort((a, b) => a.ordinal - b.ordinal);
+    if (pages[0]!.ordinal !== 0 || pages.some(page => page.owner !== pages[0]!.owner || page.snapshot.gaps.length)) return;
+    const turns = new Set<string>();
+    for (let i = 0; i < pages.length; i++) {
+        const page = pages[i]!;
+        for (const turn of page.snapshot.turns) {
+            if (turns.has(turn.nativeTurnId) || i < pages.length - 1 && (turn.status === 'running' || !turn.completedAt)) return;
+            turns.add(turn.nativeTurnId);
+        }
+        if (!i) continue;
+        const prev = pages[i - 1]!;
+        if (!page.parentOffset || page.ordinal <= prev.ordinal) return;
+        // A sibling may point into an earlier page even when its ordinal is
+        // larger. Every edge must name exactly one parent, the preceding page.
+        for (const candidate of pages.slice(0, i)) {
+            if (await hasPageBoundary(candidate.path, page.parentOffset, candidate.ordinal, page.ordinal) !== (candidate === prev)) return;
+        }
+    }
+    return pages.at(-1)!.snapshot;
+}
+
 function reconcileSources(results: SourceResult[], startup: boolean) {
     const readable = results.flatMap(result => result.kind === 'readable' ? [result.snapshot] : []);
     const retired = new Set<string>();
@@ -127,7 +183,7 @@ export async function sourceHeader(path: string): Promise<Header | undefined> {
             const payload = object(row.payload), spawn = object(object(object(payload.source).subagent).thread_spawn);
             const id = textField(payload, 'id', 'session_id'), cwd = textField(payload, 'cwd');
             if (!id || !cwd || !isAbsolute(cwd)) return undefined;
-            return { path, id, cwd, parent: textField(payload, 'parent_thread_id') ?? textField(spawn, 'parent_thread_id'), agentPath: textField(payload, 'agent_path') ?? textField(spawn, 'agent_path'), sourceKind: parseCodexRollout(line + '\n', path).sourceKind };
+            return { path, id, cwd, page: pageHeader(row, payload, id), parent: textField(payload, 'parent_thread_id') ?? textField(spawn, 'parent_thread_id'), agentPath: textField(payload, 'agent_path') ?? textField(spawn, 'agent_path'), sourceKind: parseCodexRollout(line + '\n', path).sourceKind };
         }
         return undefined;
     } finally { await file.close(); }
@@ -411,7 +467,10 @@ export class CodexCapture {
         // A consistent historical prefix is not a competing current execution.
         // Require one source to prove coverage of every copy; divergent evidence
         // cannot authorize a tool merely because one file has the requested ID.
-        const snapshot = snapshots.find(candidate => snapshots.every(prior => candidate === prior || coversSource(candidate, prior)));
+        let snapshot = snapshots.find(candidate => snapshots.every(prior => candidate === prior || coversSource(candidate, prior)));
+        if (!snapshot) {
+            try { snapshot = await paginatedToolSnapshot(sources, snapshots); } catch { return; }
+        }
         const turn = snapshot?.turns.filter(item => item.sourceKind !== 'background').at(-1);
         if (turn?.nativeTurnId !== nativeTurnId || turn.status !== 'running' || turn.completedAt) return;
         return { cwd, startedAt: turn.startedAt };

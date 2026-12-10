@@ -159,3 +159,71 @@ test('unbound Codex tool identity comes from its live source without collecting 
     assert.equal(f.service.store.rows('SELECT * FROM sessions').length, 0);
     assert.equal(f.calls.length, 0);
 });
+
+test('Codex shell searches redeem one exact call in its originating live rollout turn', async t => {
+    const f = await fixture(t);
+    configureAgent(f.home, 'codex-cli');
+    t.mock.method(f.service['automaticSpace'], 'ensure', async () => {});
+    const { createLocalServer } = await import('../../src/server/http.ts');
+    const { once } = await import('node:events');
+    const server = createLocalServer(f.service);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const post = async (path: string, body: unknown) => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/codex-shell-${path}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        });
+        assert.equal(response.status, 200);
+        return response.json() as Promise<{ context?: string; registered?: boolean }>;
+    };
+    const rows = (events: object[]) => events.map(event => JSON.stringify({timestamp: new Date().toISOString(), ...event})).join('\n') + '\n';
+    const track = (session: string) => join(f.roots, 'rollout-' + session + '.jsonl');
+    f.service.store.bindProject('Project', f.cwd, 'space', f.service.config.value.baseUrl, 'codex-cli');
+    for (const session of ['a', 'b']) {
+        await writeFile(track(session), rows([
+            {type: 'session_meta', payload: {id: session, cwd: f.cwd, source: 'cli'}},
+            {type: 'event_msg', payload: {type: 'task_started', turn_id: 'first'}},
+            {type: 'response_item', payload: {type: 'message', role: 'user', content: 'query', id: 'first-user'}},
+        ]));
+    }
+    assert.equal(f.service.store.rows('SELECT token FROM create_contexts').length, 0);
+    const args = ['search', 'same query', '--limit', '2', '--format', 'json'];
+    const call = {sessionId: 'a', callId: 'same-call', args};
+    const register = (id = call.callId, turnId = 'first') => post('call', {...call, callId: id, turnId});
+    assert.deepEqual(await register(), {registered: true});
+    assert.deepEqual(await post('call', {...call, args: ['unknown','query'], callId: 'unsupported', turnId:'first'}), {registered: false});
+    assert.deepEqual(await post('context', {...call, sessionId: 'b'}), {context: ''});
+    assert.deepEqual(await post('context', {...call, args: args.slice(0,2)}), {context: ''});
+    assert.deepEqual(await post('call', {...call, sessionId:'b', turnId:'first'}), {registered: true});
+    const replies = await Promise.all([post('context', call), post('context', call)]);
+    const tokens = replies.map(reply => reply.context).filter(Boolean);
+    assert.equal(tokens.length, 1);
+    const flush = t.mock.method(f.service.codex, 'flush');
+    assert.deepEqual(await register('next-step'), {registered:true});
+    assert.deepEqual(await post('context', {...call,callId:'next-step'}), {context: tokens[0]});
+    assert.equal(flush.mock.callCount(), 0, 'same-turn command reuses verified token without rediscovering all rollouts');
+    flush.mock.restore();
+    const other = await post('context', {...call, sessionId:'b'});
+    assert.ok(other.context);
+    assert.notEqual(other.context, tokens[0]);
+    assert.deepEqual(await post('context', call), {context: ''});
+    assert.deepEqual(await register(), {registered: false}, 'duplicate registration must not rearm a spent call');
+    assert.deepEqual(await register('delayed'), {registered: true});
+    assert.deepEqual(await register('ended'), {registered: true});
+    assert.deepEqual(await post('call/end', {...call, callId:'ended'}), {});
+    assert.deepEqual(await post('context', {...call, callId:'ended'}), {context: ''});
+    await appendFile(track('a'), rows([
+        {type: 'event_msg', payload: {type: 'task_complete', turn_id:'first'}},
+        {type: 'event_msg', payload: {type: 'task_started', turn_id:'next'}},
+        {type: 'response_item', payload: {type: 'message', role:'user', content:'same query', id:'second-user'}},
+    ]));
+    assert.deepEqual(await register('delayed','next'), {registered: false});
+    assert.deepEqual(await post('context', {...call, callId:'delayed'}), {context:''});
+    assert.deepEqual(await register('new-call','next'), {registered:true});
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now + 60 * 60_000);
+    assert.deepEqual(await post('context', {...call, callId:'new-call'}), {context:''});
+});

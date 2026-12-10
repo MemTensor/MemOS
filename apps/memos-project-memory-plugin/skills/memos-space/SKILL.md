@@ -11,7 +11,9 @@ When an integrated Agent starts or resumes a session, the plugin checks bindings
 
 Use `memos space` to inspect account Spaces or explicitly inspect/change project associations. `scope=account` queries cloud Spaces for the current key. `scope=project` reads local bindings for the current directory, combining Agents and deduplicating Space IDs. The host associates the project and the server resolves it; do not pass paths, Agent IDs, or context.
 
-Prefer the host's native `memos` tool, passing only business `args`, for example `{"args":["space","create"]}`. Command examples map to equivalent arrays. Use Shell CLI only with reliable hidden current-turn context automatically supplied by the host. Otherwise report the route unavailable without filling identities, adding environment prefixes, or guessing sessions from files.
+In Codex, run each operation as a standalone Shell command with literal arguments, for example `memos space list --scope project`. The Bash hook binds it to the originating user turn. Avoid pipes, substitutions and compound commands.
+
+On other hosts, prefer the host's native `memos` tool, passing only business `args`, for example `{"args":["space","create"]}`. Command examples map to equivalent arrays. Use Shell CLI only with reliable hidden current-turn context automatically supplied by the host. Otherwise report the route unavailable without filling identities, adding environment prefixes, or guessing sessions from files.
 
 | Intent | Operation |
 |---|---|
