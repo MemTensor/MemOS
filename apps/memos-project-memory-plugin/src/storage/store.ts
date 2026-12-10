@@ -823,6 +823,9 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     batches(status?: string): Batch[] {
         return this.rows('SELECT * FROM batches' + (status ? ' WHERE status=?' : '') + ` ORDER BY ${this.batchOrder}`, ...(status ? [status] : [])).map(row => this.decodeBatch(row));
     }
+    sessionBatches(sessionId: string): Batch[] {
+        return this.rows(`SELECT * FROM batches WHERE sessionId=? ORDER BY ${this.batchOrder}`, sessionId).map(row => this.decodeBatch(row));
+    }
     updateBatch(id: string, values: Partial<Pick<Batch, 'status' | 'uploaded' | 'attempts' | 'error' | 'taskId' | 'processingStatus' | 'spaceIds'>>) {
         const entries = Object.entries(values);
         if (!entries.length)
@@ -878,6 +881,6 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             grouped.get(key)!.traces.push(trace);
         }
         const total = Number(this.row(`SELECT count(${byTurn ? `DISTINCT ${groupKey}` : '*'}) AS total FROM traces WHERE sessionId=? AND ${task}`, id)?.total ?? 0);
-        return { session: this.session(id), turns: this.rows(`SELECT * FROM turns WHERE sessionId=? AND EXISTS(SELECT 1 FROM traces WHERE conversationId=turns.id AND sessionId=turns.sessionId AND ${task}) ORDER BY createdAt`, id), traces, groups: byTurn ? [...grouped.values()] : undefined, recalls: this.state().recalls.filter(r => r.sessionId === id), batches: this.batches().filter(r => r.sessionId === id), total, page, size };
+        return { session: this.session(id), turns: this.rows(`SELECT * FROM turns WHERE sessionId=? AND EXISTS(SELECT 1 FROM traces WHERE conversationId=turns.id AND sessionId=turns.sessionId AND ${task}) ORDER BY createdAt`, id), traces, groups: byTurn ? [...grouped.values()] : undefined, recalls: this.rows('SELECT * FROM recalls WHERE sessionId=? ORDER BY createdAt DESC',id).map(row => ({ ...row, data: JSON.parse(String(row.data)) })), batches: this.sessionBatches(id), total, page, size };
     }
 }

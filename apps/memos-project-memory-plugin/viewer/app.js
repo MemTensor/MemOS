@@ -115,12 +115,15 @@ async function reload() {
     }
     if (name === 'memories') return loadMemoryTopics();
     const [nextState, nextConfig, nextAdapters] = await Promise.all([
-      name === 'projects' ? api('/api/bind').then(bindings => ({ ...state, bindings })) : api('/api/state'),
-      api('/api/config'), api('/api/adapters/installed'),
+      name === 'projects' ? api('/api/bind').then(bindings => ({ bindings }))
+        : name === 'agents' ? null : api(name === 'sessions' ? '/api/session-index' : '/api/overview'),
+      api('/api/config'), name === 'agents' ? null : api('/api/adapters/installed'),
     ]);
     if (request !== reloadRequest || name !== pageName()) return;
     serviceError = '';
-    state = nextState; config = nextConfig; adapters = Array.isArray(nextAdapters) ? nextAdapters : nextAdapters.agents ?? nextAdapters.adapters ?? [];
+    if (nextState) state = nextState;
+    config = nextConfig;
+    if (nextAdapters) adapters = nextAdapters;
     setText($('#connection'), config.connectionConfigured ? t("连接已配置") : t("待配置云连接")); $('#connection').className = config.connectionConfigured ? 'badge' : 'badge warning';
     await renderPage();
     if (request === reloadRequest && window.location.hash === '#settings') openSettings();
@@ -313,15 +316,12 @@ function renderMemoryEntries(placeholder = t("该分类暂无记录")) {
 function renderOverview() {
   const metrics = clear('#metrics');
   const sessions = projectSessionGroups(state).flatMap(group => group.sessions);
-  const pending = state.batches.filter(batch => !batch.uploaded && batch.status === 'pending');
-  const retrying = pending.filter(batch => batch.attempts > 0);
-  const expired = state.batches.filter(batch => batch.status === 'expired');
-  const failed = state.batches.filter(batch => ['failed', 'blocked', 'processing-failed', 'expired'].includes(batch.status) || batch.processingStatus === 'failed');
+  const { active, pending, retrying, expired, failed, deferred } = state.counts;
   for (const [title, value, helpId, helpText] of [
-    [t("已启用绑定"), (state.bindings ?? []).filter(scope => scope.active === true).length],
-    [t("采集会话"), sessions.length],
-    [t("待上传批次"), pending.length, 'pending-batches-help', t("会话消息按批上传。这里是正在排队的批次数，通常无需操作。")],
-    [t("需关注批次"), failed.length, 'attention-batches-help', t("上传受阻、上传失败、云端处理失败或已过期的批次数。可在「需处理事项」或「诊断记录」查看详情。")],
+    [t("已启用绑定"), active],
+    [t("采集会话"), state.counts.sessions],
+    [t("待上传批次"), pending, 'pending-batches-help', t("会话消息按批上传。这里是正在排队的批次数，通常无需操作。")],
+    [t("需关注批次"), failed, 'attention-batches-help', t("上传受阻、上传失败、云端处理失败或已过期的批次数。可在「需处理事项」或「诊断记录」查看详情。")],
   ]) {
     const card = el('section', '', 'metric'), label = el('p', '', 'metric-label');
     label.append(el('span', title));
@@ -349,15 +349,14 @@ function renderOverview() {
   if (storage?.status === 'stopped') localStatus = t("存储容量不足，已暂停新增采集");
   setText($('#local-status'), localStatus);
   const processingLabels = [];
-  const deferred = state.batches.filter(batch => batch.status === 'deferred').length;
   if (deferred) processingLabels.push(t("等待入队：{0} 批次", deferred));
-  if (retrying.length) processingLabels.push(t("等待重试：{0} 批次", retrying.length));
-  if (expired.length) processingLabels.push(t("已过期：{0} 批次", expired.length));
+  if (retrying) processingLabels.push(t("等待重试：{0} 批次", retrying));
+  if (expired) processingLabels.push(t("已过期：{0} 批次", expired));
   setText($('#upload-status'), config.paused ? t("已暂停") : joinText([t("自动上传中"), ...processingLabels]));
   setText($('#pause-overview'), config.paused ? t("恢复上传") : t("暂停上传"));
   setText($('#diagnostic-count'), String(state.cloudDiagnosticCount ?? 0));
   const attention = clear('#attention-list');
-  for (const batch of failed.slice().reverse().slice(0, 4)) {
+  for (const batch of state.attention) {
     const session = sessions.find(item => item.id === batch.sessionId), row = el('div', '', 'attention-row'), content = el('div', '', 'row-main');
     content.append(badge(batch.status), el('strong', session ? sessionTitle(session) : t("上传批次")));
     if (batch.status === 'expired') content.append(el('small', t("入队已满 7 天，已停止上传；本地轨迹仍保留。")));
@@ -366,9 +365,10 @@ function renderOverview() {
     if (session) row.append(button(t("查看会话 →"), () => openSession(session.id), 'text-button'));
     attention.append(row);
   }
-  if (!failed.length) empty(attention, t("暂无需要处理的上传批次。"));
+  if (!failed) empty(attention, t("暂无需要处理的上传批次。"));
   const recent = clear('#recent-sessions');
-  for (const session of sessions.slice().sort((a, b) => String(sessionStartedAt(b) ?? b.createdAt).localeCompare(String(sessionStartedAt(a) ?? a.createdAt))).slice(0, 5)) {
+  for (const id of state.recent) {
+    const session = sessions.find(item => item.id === id);
     const row = el('div', '', 'row'), label = el('div', '', 'row-main');
     label.append(el('strong', sessionTitle(session)), el('small', agentName(session.agentType) + ' · ' + session.cwd));
     row.append(label, button(t("查看 →"), () => openSession(session.id), 'text-button')); recent.append(row);

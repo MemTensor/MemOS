@@ -478,6 +478,6 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         const completeTraces = groups.flatMap(group => group.traces);
         const traces = unit === 'turn' ? completeTraces : completeTraces.slice((page - 1) * size, page * size);
         const session = this.decorateSessions([this.store.session(id)! as unknown as Row])[0] ?? this.store.session(id);
-        return { session, turns: all, traces, groups: unit === 'turn' ? groups : undefined, recalls: this.store.rows('SELECT * FROM recalls WHERE sessionId=? ORDER BY createdAt', id).map(row => ({ ...row, data: JSON.parse(String(row.data)) })), batches: this.store.batches().filter(batch => batch.sessionId === id), total: unit === 'turn' ? all.length : completeTraces.length, page, size };
+        return { session, turns: all, traces, groups: unit === 'turn' ? groups : undefined, recalls: this.store.rows('SELECT * FROM recalls WHERE sessionId=? ORDER BY createdAt', id).map(row => ({ ...row, data: JSON.parse(String(row.data)) })), batches: this.store.sessionBatches(id), total: unit === 'turn' ? all.length : completeTraces.length, page, size };
     }
 }
