@@ -1,3 +1,5 @@
+import { adapterConfigured } from '../adapters/installer.ts';
+import { isoTime } from '../adapters/_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, realpathSync } from 'node:fs';
 import { sep } from 'node:path';
@@ -18,8 +20,9 @@ export interface MemoryScope {
 /** A project is discoverable independently; only its Agent binding admits memory work. */
 export class MemoryScopes {
     private store: Store;
-    constructor(store: Store, path: string) {
+    constructor(store: Store, path?: string) {
         this.store = store;
+        if (path === undefined) return;
         const columns = store.rows('PRAGMA table_info(project_agents)');
         const migrated = columns.some(column => column.name === 'id');
         if (!migrated && path !== ':memory:' && (store.row('SELECT id FROM sessions LIMIT 1') || store.row('SELECT objectId FROM bindings LIMIT 1'))) {
@@ -32,6 +35,9 @@ export class MemoryScopes {
             if (!columns.some(column => column.name === 'localName')) store.db.exec('ALTER TABLE project_agents ADD COLUMN localName TEXT');
             if (!store.rows('PRAGMA table_info(bindings)').some(column => column.name === 'boundAt'))
                 store.db.exec('ALTER TABLE bindings ADD COLUMN boundAt TEXT');
+            for (const column of ['pendingSpaceId', 'captureStartsAt'])
+                if (!store.rows('PRAGMA table_info(bindings)').some(item => item.name === column))
+                    store.db.exec(`ALTER TABLE bindings ADD COLUMN ${column} TEXT`);
             store.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS project_agent_scope ON project_agents(id);
 CREATE TABLE IF NOT EXISTS capture_windows(id INTEGER PRIMARY KEY AUTOINCREMENT,scopeId TEXT NOT NULL,startedAt TEXT NOT NULL,endedAt TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS capture_window_open ON capture_windows(scopeId) WHERE endedAt IS NULL;`);
@@ -56,7 +62,7 @@ SELECT ?,spaceId,baseUrl,name,status,CASE WHEN spaceId IS NULL THEN NULL ELSE ? 
     }
 
     ensure(projectId: string, agentType: string): string {
-        if (!agentType.trim()) throw new Error('请选择 Agent');
+        if (!agentType.trim()) throw new Error('Select an Agent');
         const known = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
         if (known?.id) return String(known.id);
         const id = randomUUID();
@@ -76,12 +82,14 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         WHERE a.id=known.id AND a.localName IS NOT (s.value->>'$.name')`).run(JSON.stringify(projects));
     }
 
+    configured(agentType: string): boolean { return adapterConfigured(agentType, this.store.home); }
+
     get(id: string): MemoryScope | undefined {
         const scope = this.store.row('SELECT a.id,a.projectId,a.agentType,COALESCE(a.localName,p.name) AS name,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=?', id);
         if (!scope) return undefined;
         const binding = this.store.binding(id);
         const open = this.store.row('SELECT startedAt FROM capture_windows WHERE scopeId=? AND endedAt IS NULL', id);
-        return { ...scope, baseUrl: binding?.baseUrl ?? '', connectionId: binding?.connectionId ?? '', spaceIds: binding?.spaceIds ?? [], enabledAt: open ? String(open.startedAt) : null } as MemoryScope;
+        return { ...scope, baseUrl: binding?.baseUrl ?? '', connectionId: binding?.connectionId ?? '', spaceIds: binding?.spaceIds ?? [], enabledAt: open && this.configured(String(scope.agentType)) ? String(open.startedAt) : null } as MemoryScope;
     }
 
     all(): MemoryScope[] {
@@ -90,7 +98,7 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     }
 
     resolve(agentType: string, cwd: string, requireCurrentConnection = true): MemoryScope | undefined {
-        let projectId = this.store.projectForDirectory(cwd)?.id;
+        let projectId = this.store.projectForDirectory(cwd, agentType)?.id;
         if (agentType === 'workbuddy') {
             try {
                 const directory = realpathSync.native(cwd);
@@ -109,18 +117,18 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         if (!projectId) return undefined;
         const row = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
         const scope = row?.id ? this.get(String(row.id)) : undefined;
-        return scope?.spaceIds.length && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
+        return scope?.spaceIds.length && this.configured(agentType) && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
     }
 
     forSession(session: Pick<Session, 'objectId' | 'agentType'>): MemoryScope | undefined {
         const scope = this.get(session.objectId);
-        return scope?.agentType === session.agentType && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
+        return scope?.agentType === session.agentType && this.configured(session.agentType) && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
     }
 
-    allows(scopeId: string, occurredAt: string | undefined): boolean {
+    allows(scopeId: string, sourceTime: string | undefined): boolean {
         const scope = this.get(scopeId);
-        if (!occurredAt || !scope?.spaceIds.length || !this.store.matchesConnection(scope.connectionId)) return false;
-        const milliseconds = Date.parse(occurredAt);
+        if (!sourceTime || !scope?.spaceIds.length || !this.configured(scope.agentType) || !this.store.matchesConnection(scope.connectionId)) return false;
+        const milliseconds = Date.parse(sourceTime);
         if (!Number.isFinite(milliseconds)) return false;
         const time = new Date(milliseconds).toISOString();
         return !!this.store.row('SELECT id FROM capture_windows WHERE scopeId=? AND startedAt<=? AND endedAt IS NULL LIMIT 1', scopeId, time);
@@ -139,11 +147,8 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     recordTime(raw: unknown): string | undefined {
         if (!raw || typeof raw !== 'object') return undefined;
         const value = raw as Record<string, any>;
-        for (const candidate of [value.occurredAt, value.timestamp, value.createdAt, value.time, value.payload?.timestamp, value.message?.timestamp, value.message?.createdAt, value.data?.timestamp, value.info?.time?.created]) {
-            if (typeof candidate !== 'string' && typeof candidate !== 'number') continue;
-            const date = new Date(typeof candidate === 'number' && candidate < 1e12 ? candidate * 1000 : candidate);
-            if (Number.isFinite(date.getTime())) return date.toISOString();
-        }
-        return undefined;
+        return [value.createdAt, value.message?.chat_time, value.chat_time, value.timestamp, value.time?.created, value.time,
+            value.payload?.timestamp, value.message?.timestamp, value.message?.createdAt, value.data?.timestamp,
+            value.data?.message?.timestamp, value.info?.time?.created].map(isoTime).find(Boolean);
     }
 }

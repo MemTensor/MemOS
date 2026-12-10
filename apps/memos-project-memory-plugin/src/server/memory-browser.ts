@@ -1,0 +1,140 @@
+import { profiles } from '../adapters/registry.ts';
+import { object } from '../adapters/_shared/transcript.ts';
+import type { PluginService } from './service.ts';
+
+export async function memorySpaces(service: PluginService) {
+    const result = await service.personal.execute('space list', {});
+    if (!result.ok) throw new Error(result.error?.message ?? 'Failed to read cloud Spaces');
+    const payload = object(result.data).data;
+    const list = Array.isArray(payload) ? payload : object(payload).list;
+    if (!Array.isArray(list)) throw new Error('MemOS list/space response lacks the Space list');
+    return { list };
+}
+
+function currentBindings(service: PluginService) {
+    return service.store.rows(`SELECT DISTINCT b.spaceId, a.agentType, p.id AS projectId, p.name, p.root
+        FROM bindings b JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
+        WHERE b.connectionId=? AND b.spaceId IS NOT NULL ORDER BY p.root, p.id, a.agentType`, service.store.connectionId());
+}
+
+export function memoryFilters(service: PluginService) {
+    const agents = new Set<string>();
+    const projects = new Map<string, { id: string; name: string; root: string; agent_types: string[] }>();
+    for (const row of currentBindings(service)) {
+        const id = String(row.projectId), agent = String(row.agentType);
+        agents.add(agent);
+        const project = projects.get(id) ?? { id, name: String(row.name), root: String(row.root), agent_types: [] };
+        if (!project.agent_types.includes(agent)) project.agent_types.push(agent);
+        projects.set(id, project);
+    }
+    const agentNames = Object.fromEntries(profiles.filter(profile => agents.has(profile.id)).map(profile => [profile.id, profile.name]));
+    return { agents: [...agents].sort(), agent_names: agentNames, projects: [...projects.values()] };
+}
+
+function dateSelector(params: URLSearchParams) {
+    const from = params.get('from'), to = params.get('to');
+    if (from === null && to === null) return {};
+    const boundary = (day: string, nextDay: boolean) => {
+        const midnight = Date.parse(day + 'T00:00:00Z');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== day)
+            throw new Error('Choose a valid calendar date (YYYY-MM-DD)');
+        // Shanghai midnight is the previous UTC day at 16:00. The cloud accepts a UTC timestamp without an offset.
+        const utc = midnight - 8 * 3_600_000 + (nextDay ? 86_400_000 : 0);
+        return new Date(utc).toISOString().slice(0, 19).replace('T', ' ');
+    };
+    const range = { ...(from === null ? {} : { gte: boundary(from, false) }), ...(to === null ? {} : { lt: boundary(to, true) }) };
+    if (from !== null && to !== null && from > to) throw new Error('Start date must be on or before the end date');
+    return { filter: { and: [{ update_time: range }] } };
+}
+
+export async function readPage(service: PluginService, selector: Record<string, unknown>, page: number, size: number): Promise<Record<string, unknown> & { total: number }> {
+    const data = await service.cloud.call('get/memory', { ...selector, page, size });
+    const total = data.total;
+    if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) throw new Error('MemOS get/memory returned an invalid total');
+    // Some project responses include only total and the list.
+    return { ...data, total, current: data.current ?? page, size: data.size ?? size, pages: data.pages ?? Math.ceil(total / size) };
+}
+
+async function accountTopics(service: PluginService, page: number, size: number, params: URLSearchParams) {
+    const dates = dateSelector(params);
+    const agent = params.get('agent'), project = params.get('project');
+    const spaceId = params.get('space_id')?.trim();
+    if (spaceId === '') throw new Error('Select a Space');
+    const matches = (binding: { agentType?: unknown; projectId?: unknown }) =>
+        (!agent || binding.agentType === agent) && (!project || binding.projectId === project);
+    if (spaceId) {
+        if ((agent || project) && !currentBindings(service).some(row => row.spaceId === spaceId && matches(row)))
+            return { topic_detail_list: [], total: 0, current: page, size, pages: 0 };
+        return readPage(service, { space_id: spaceId, ...dates }, page, size);
+    }
+    const revision = service.config.revision;
+    const checkConnection = () => {
+        if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
+    };
+    const { list } = await memorySpaces(service);
+    checkConnection();
+    const spaces = new Map<string, string>();
+    for (const item of list) {
+        const { space_id, space_name } = object(item);
+        if (typeof space_id !== 'string' || !space_id.trim()) throw new Error('Cloud Space list lacks a Space ID');
+        spaces.set(space_id, typeof space_name === 'string' ? space_name : '');
+    }
+
+    const roots = new Map<string, Set<string>>();
+    const matchingSpaces = new Set<string>();
+    for (const binding of currentBindings(service)) {
+        const id = String(binding.spaceId);
+        if (!roots.has(id)) roots.set(id, new Set());
+        roots.get(id)!.add(String(binding.root));
+        if (matches(binding)) matchingSpaces.add(id);
+    }
+    if (agent || project) {
+        for (const id of spaces.keys()) if (!matchingSpaces.has(id)) spaces.delete(id);
+    }
+
+    const data = await topicPage(service, [...spaces.keys()], page, size, dates);
+    return { ...data, topic_detail_list: data.topic_detail_list.map(topic => ({
+        ...topic, space_name: spaces.get(topic.space_id), project_roots: [...(roots.get(topic.space_id) ?? [])],
+    })) };
+}
+
+export async function topicPage(service: PluginService, spaceIds: string[], page: number, size: number, selector: Record<string, unknown> = {}) {
+    const revision = service.config.revision;
+    const rows = [];
+    const offset = (page - 1) * size;
+    let total = 0;
+    // Stable space order lets us skip non-overlapping pages. Sequential reads occupy at most one cloud slot.
+    for (const spaceId of [...new Set(spaceIds)].sort()) {
+        const fetchPage = async (number: number) => {
+            const data = await readPage(service, { space_id: spaceId, ...selector }, number, size);
+            if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
+            return { total: data.total, topics: data.topic_detail_list as Record<string, unknown>[] };
+        };
+        const first = await fetchPage(1);
+        const from = Math.max(0, offset - total), to = Math.min(first.total, offset + size - total);
+        total += first.total;
+        if (from >= to) continue;
+        for (let number = Math.floor(from / size) + 1; number <= Math.ceil(to / size); number++) {
+            const data = number === 1 ? first : await fetchPage(number);
+            const base = (number - 1) * size;
+            if (data.total !== first.total || data.topics.length !== Math.min(size, first.total - base))
+                throw new Error('The cloud Topic list changed; refresh before retrying');
+            for (const topic of data.topics.slice(Math.max(0, from - base), to - base)) {
+                rows.push({ ...topic, space_id: spaceId });
+            }
+        }
+    }
+    return { topic_detail_list: rows, total, current: page, size, pages: Math.ceil(total / size) };
+}
+
+export async function memoryPage(service: PluginService, params: URLSearchParams, view: 'topics' | 'entries') {
+    const page = Number(params.get('page') ?? '1'), size = Number(params.get('size') ?? '10');
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(size) || size < 1 || size > 50)
+        throw new Error('Page must be a positive integer and page size must be an integer from 1 to 50');
+
+    if (view === 'topics') return accountTopics(service, page, size, params);
+    const topicId = params.get('topic_id')?.trim(), type = params.get('type');
+    if (!topicId) throw new Error('Select a Topic');
+    if (type !== 'decision' && type !== 'experience' && type !== 'timeline') throw new Error('Select a valid record category');
+    return readPage(service, { topic_id: topicId, type }, page, size);
+}

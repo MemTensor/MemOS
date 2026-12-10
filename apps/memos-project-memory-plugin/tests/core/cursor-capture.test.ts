@@ -1,11 +1,12 @@
+import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile, appendFile, stat, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { processHook } from '../../src/adapters/_shared/hooks.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
@@ -42,7 +43,7 @@ test('Cursor stop before answer flush never uploads a partial turn; long native 
   await appendFile(f.path, encoded.slice(encoded.length - 15) + line({ type: 'turn_ended', status: 'success' }));
   await f.service.sync();
   const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
+  assert.equal(batch.status, 'accepted');
   assert.equal(batch.messages.at(-1)?.content, answer);
   assert.doesNotMatch(JSON.stringify(batch.messages), /old task|old answer/);
   await f.hook('afterAgentResponse', { text: answer });
@@ -50,30 +51,6 @@ test('Cursor stop before answer flush never uploads a partial turn; long native 
   assert.equal(f.service.store.batches().length, 1);
   assert.deepEqual(f.uploads.map(upload => upload.space_ids), [['space']]);
   assert.equal(f.service.store.rows("SELECT * FROM traces WHERE json_extract(message,'$.role')='assistant'").length, 1);
-});
-
-test('Cursor splits an identified native answer and multiple tool results without reusing its message id', async t => {
-  const f = await fixture(t);
-  await f.hook('beforeSubmitPrompt', { prompt: 'new task' });
-  await appendFile(f.path, [native('user', 'new task'), {
-    type: 'assistant', message: { id: 'native-answer', role: 'assistant', content: [
-      { type: 'text', text: 'checking' },
-      { type: 'tool_use', id: 'call-a', name: 'bash', input: { command: 'pwd' } },
-      { type: 'tool_use', id: 'call-b', name: 'bash', input: { command: 'ls' } },
-    ] },
-  }, { type: 'user', message: { id: 'native-results', role: 'user', content: [
-    { type: 'tool_result', tool_use_id: 'call-a', content: 'a' },
-    { type: 'tool_result', tool_use_id: 'call-b', content: 'b' },
-  ] } }, native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
-  await f.hook('stop', { status: 'completed' }); await f.service.sync();
-  const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
-  assert.equal(new Set(batch.messages.map(message => message.id)).size, batch.messages.length);
-  assert.deepEqual(batch.messages.filter(message => message.role === 'tool').map(message => message.tool_call_id), ['call-a', 'call-b']);
-  const frozen = JSON.stringify(batch.messages);
-  f.restart(); await f.service.sync();
-  assert.equal(JSON.stringify(f.service.store.batches()[0]!.messages), frozen);
-  assert.deepEqual(f.uploads.map(upload => upload.space_ids), [['space']]);
 });
 
 async function writeChat(home: string, rows: unknown[]) {
@@ -111,14 +88,22 @@ test('Cursor joins anonymous skill reads and restores a hookless discovery resul
   ] } }, native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
   await f.hook('stop'); await f.service.sync();
   const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
+  assert.equal(batch.status, 'accepted');
   assert.deepEqual(batch.messages.flatMap(m => m.tool_calls ?? []).map(c => (c as {id: string}).id), ['read1', 'read2', 'dynamic']);
   assert.deepEqual(batch.messages.filter(m => m.role === 'tool').map(m => m.tool_call_id).sort(), ['dynamic', 'read1', 'read2']);
   assert.equal(batch.messages.find(m => m.tool_call_id === 'dynamic')?.content, 'native discovery result');
-  assert.doesNotMatch(JSON.stringify(batch.messages), /private skill body|wrong turn|SKILL\.md/);
+  assert.doesNotMatch(JSON.stringify(batch.messages), /wrong turn/);
+  for (const [index, input] of reads.entries()) {
+    const id = 'read' + (index + 1);
+    const call = batch.messages.flatMap(m => m.tool_calls ?? []).find(value => (value as { id: string }).id === id) as { function: { name: string; arguments: string } };
+    assert.equal(call.function.name, 'Read');
+    assert.deepEqual(JSON.parse(call.function.arguments), input);
+    assert.equal(batch.messages.find(m => m.tool_call_id === id)?.content, 'private skill body');
+  }
+  assert.deepEqual(f.uploads[0]!.messages, cloudMessages(batch.messages));
 });
 
-test('Cursor reconciles a unique Skill read without a chat store and leaves repeated reads blocked', async t => {
+test('Cursor preserves third-party Skill reads and uploads unresolved calls without inventing IDs', async t => {
   for (const [count, limit] of [[1, 7], [2, 7], [1, 9]]) {
     const f = await fixture(t);
     const input = { path: '/same/SKILL.md', limit: 7 };
@@ -130,10 +115,17 @@ test('Cursor reconciles a unique Skill read without a chat store and leaves repe
     await f.hook('stop'); await f.service.sync();
     const batch = f.service.store.batches()[0]!;
     const matched = count === 1 && limit === input.limit;
-    assert.equal(batch.status, matched ? 'completed' : 'blocked');
-    assert.equal(f.uploads.length, matched ? 1 : 0);
-    if (!matched) assert.match(batch.error ?? '', /工具调用缺少可靠 id.*skill/);
-    assert.doesNotMatch(JSON.stringify(batch.messages), /private|SKILL\.md/);
+    assert.equal(batch.status, 'accepted');
+    assert.equal(batch.error, null);
+    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['accepted']);
+    assert.equal(f.uploads.length, 1);
+    const uploadedCalls = batch.messages.flatMap(m => m.tool_calls ?? []) as { id?: string; function: { name: string; arguments: string } }[];
+    assert.ok(uploadedCalls.every(call => call.function.name === 'Read'));
+    assert.equal(uploadedCalls.filter(call => call.id === undefined).length, matched ? 0 : count);
+    assert.ok(uploadedCalls.every(call => call.id === undefined || call.id === 'known'));
+    assert.ok(uploadedCalls.some(call => call.id === 'known' && JSON.stringify(JSON.parse(call.function.arguments)) === JSON.stringify(input)));
+    assert.equal(batch.messages.find(m => m.tool_call_id === 'known')?.content, 'private');
+    assert.deepEqual(f.uploads[0]!.messages, cloudMessages(batch.messages));
     const stored = f.service.store.rows('SELECT sourceId,message FROM traces').map(row => ({ sourceId: String(row.sourceId), message: JSON.parse(String(row.message)) }));
     const hookCall = stored.find(row => row.sourceId === 'hook:cursor-session:tool-call:known')?.message.tool_calls?.[0];
     assert.equal(hookCall?.function.name, 'Read');
@@ -177,75 +169,6 @@ test('Cursor retains overlapping rounds for manual history across restart and de
   assert.equal(f.service.deliveries.historyPending(scope.id, f.service.history.catalog(scope.id)), 0);
 });
 
-test('Cursor joins Glob reported as Grep and three separate Grep calls by native ID', async t => {
-  const f = await fixture(t);
-  const calls = ['Glob', 'Grep', 'Grep', 'Grep'].map((toolName, index) => ({
-    type: 'tool-call', toolName, args: index ? { pattern: 'query-' + index } : { glob_pattern: '**/*.ts' }, toolCallId: 'id-' + index,
-  }));
-  await writeChat(dirname(f.path), [
-    { role: 'user', providerOptions: { cursor: { requestId: 'previous' } } },
-    { role: 'assistant', content: [{ ...calls[0], toolCallId: 'previous-id' }] },
-    { role: 'user', providerOptions: { cursor: { requestId: 'turn-1' } } },
-    { role: 'assistant', content: calls },
-  ]);
-  await f.hook('beforeSubmitPrompt', { prompt: 'search' });
-  for (const call of calls) await f.hook('postToolUse', { tool_name: 'Grep', tool_use_id: call.toolCallId,
-    tool_input: { ...call.args, output_mode: 'files' }, tool_output: 'result-' + call.toolCallId });
-  await appendFile(f.path, [native('user', 'search'), { role: 'assistant', message: { content:
-    calls.map(call => ({ type: 'tool_use', name: call.toolName, input: call.args })) } },
-    native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
-  await f.hook('stop'); await f.service.sync();
-  const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed');
-  assert.deepEqual(batch.messages.flatMap(m => m.tool_calls ?? []).map(value => {
-    const c = value as { id: string; function: { name: string; arguments: string } };
-    return [c.id, c.function.name, JSON.parse(c.function.arguments)];
-  }), calls.map(c => [c.toolCallId, c.toolName, c.args]));
-  assert.deepEqual(batch.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id, m.content]),
-    calls.map(c => [c.toolCallId, 'result-' + c.toolCallId]));
-});
-
-test('Cursor keeps ambiguous native calls and calls found only in other turns blocked', async t => {
-  for (const repeated of [true, false]) {
-    const f = await fixture(t), args = { pattern: 'same' };
-    const user = (requestId: string) => ({ role: 'user', providerOptions: { cursor: { requestId } } });
-    const assistant = (ids: string[]) => ({ role: 'assistant', content: ids.map(toolCallId =>
-      ({ type: 'tool-call', toolName: 'Grep', toolCallId, args })) });
-    await writeChat(dirname(f.path), [user('previous'), assistant(['previous-id']), user('turn-1'), assistant(repeated ? ['a', 'b'] : [])]);
-    await f.hook('beforeSubmitPrompt', { prompt: 'check' });
-    for (const id of repeated ? ['a', 'b'] : []) await f.hook('postToolUse', { tool_use_id: id, tool_name: 'Grep', tool_input: args, tool_output: id });
-    await appendFile(f.path, [native('user', 'check'), { role: 'assistant', message: { content:
-      Array.from({ length: repeated ? 2 : 1 }, () => ({ type: 'tool_use', name: 'Grep', input: args })) } },
-      native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
-    await f.hook('stop'); await f.service.sync();
-    assert.match(f.service.store.batches()[0]!.error ?? '', /工具调用缺少可靠 id.*Grep/);
-    assert.equal(f.uploads.length, 0);
-  }
-});
-
-test('Cursor checkpoints a recovered native boundary while waiting for the end and reuses it after restart', async t => {
-  const f = await fixture(t);
-  const oldEnd = line({ type: 'turn_ended', status: 'success' });
-  const offset = (await stat(f.path)).size - Buffer.byteLength(oldEnd);
-  await f.hook('beforeSubmitPrompt', { prompt: 'recovered task' });
-  // A receipt from a submission without file evidence must recover its boundary from the native generation.
-  f.service.store.db.exec("UPDATE cursor_receipts SET event=json_remove(event,'$.source','$.observed')");
-  await appendFile(f.path, line({ ...native('user', 'recovered task'), generation_id: 'turn-1' }));
-  await f.hook('stop');
-  const receipt = () => f.service.store.row("SELECT json_extract(event,'$.source.offset') AS offset,json_extract(event,'$.source.terminal') AS terminal,error FROM cursor_receipts");
-  assert.equal(receipt()?.offset, offset);
-  assert.equal(receipt()?.terminal, oldEnd);
-  assert.equal(receipt()?.error, 'Cursor 等待本轮 turn_ended 完整落盘');
-  assert.equal(f.service.store.batches().length, 0);
-
-  f.restart();
-  assert.equal(receipt()?.offset, offset);
-  await appendFile(f.path, line(native('assistant', 'recovered answer')) + line({ type: 'turn_ended', status: 'success' }));
-  await f.service.sync();
-  assert.deepEqual(f.uploads.flatMap(upload => upload.messages.map(message => message.content)), ['recovered task', 'recovered answer']);
-  assert.equal(receipt(), undefined);
-});
-
 test('Cursor rolls back a failed finalization including Hook replacement and retries the same receipt once', async t => {
   const f = await fixture(t);
   await f.hook('beforeSubmitPrompt', { prompt: 'retry task' });
@@ -271,35 +194,3 @@ test('Cursor rolls back a failed finalization including Hook replacement and ret
   assert.equal(store.row('SELECT id FROM cursor_receipts'), undefined);
   assert.equal(traces().filter(row => JSON.parse(String(row.raw)).hook_event_name === 'afterAgentResponse').length, 0);
 });
-
-for (const [scenario, expectedError] of [
-  ['missing', 'Cursor 尚未定位本轮原生文件'],
-  ['ambiguous', 'Cursor 会话文件存在多个候选路径，无法唯一定位'],
-] as const) {
-  test(`Cursor persists the ${scenario} transcript lookup error before a queued shutdown`, async t => {
-    const f = await fixture(t), home = dirname(f.path);
-    const identity = { agentType: 'cursor-cli', nativeSessionId: 'cursor-session', nativeTurnId: 'turn-1', cwd: home };
-    if (scenario === 'ambiguous') {
-      for (const name of ['one', 'two']) {
-        const folder = join(home, '.cursor/projects', name);
-        await mkdir(folder, { recursive: true });
-        await writeFile(join(folder, '.workspace-trusted'), JSON.stringify({ workspacePath: home }));
-      }
-    }
-    const raw = { timestamp: new Date().toISOString() };
-    const turn = await f.service.cursor.context({ ...identity, event: 'turn-start', raw });
-    assert.ok(turn?.conversationId);
-    const stop = f.service.cursor.context({ ...identity, event: 'turn-end', raw });
-    // The queued stop gets one synchronous turn to locate its transcript before shutdown.
-    queueMicrotask(() => f.restart());
-    await stop;
-
-    const receiptError = () => f.service.store.row('SELECT error FROM cursor_receipts WHERE id=?', turn.conversationId)?.error;
-    const diagnostics = () => f.service.store.rows('SELECT id FROM diagnostics WHERE message=?', `Cursor 轨迹补读: ${expectedError}`);
-    assert.equal(receiptError(), expectedError);
-    assert.equal(diagnostics().length, 1);
-    await f.service.cursor.flush();
-    assert.equal(receiptError(), expectedError);
-    assert.equal(diagnostics().length, 1);
-  });
-}

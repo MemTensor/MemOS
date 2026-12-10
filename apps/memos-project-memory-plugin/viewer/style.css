@@ -200,6 +200,35 @@ main {
   font-size:12px;
   color:#6f7e93;
   margin:0}
+.metric-label {
+  display:flex;
+  align-items:center;
+  gap:4px}
+.metric-help-toggle {
+  position:relative;
+  display:inline-grid;
+  place-items:center;
+  flex:none;
+  width:24px;
+  height:24px;
+  margin-block:-3px;
+  padding:0;
+  border:0;
+  background:transparent;
+  color:inherit;
+  font-size:11px;
+  line-height:1}
+.metric-help-toggle::before {
+  content:'';
+  position:absolute;
+  width:15px;
+  height:15px;
+  border:1px solid currentColor;
+  border-radius:50%}
+.metric-help-toggle:hover,.metric-help-toggle[aria-expanded="true"] {
+  color:var(--accent)}
+.metric .metric-help-text {
+  margin-top:6px}
 .card {
   background:white;
   border:1px solid var(--line);
@@ -891,11 +920,11 @@ body:has(.trace-drawer[open]) {
     padding-left:18px}
 }
 
-/* Session content only: workspace sidebar and all other pages retain their layout. */
-#sessions { --trace-muted:#92909f; }
-#sessions .trace-scopebar { display:flex; align-items:center; gap:28px; flex-wrap:wrap; padding:14px 0 20px; border-bottom:1px solid var(--line); margin-bottom:0; position:relative; z-index:2; }
-#sessions .trace-scope-field { display:flex; flex-direction:row; align-items:center; gap:12px; color:var(--trace-muted); font-size:12px; font-weight:400; }
-#sessions .trace-scope-field select { width:auto; max-width:250px; border:0; background:transparent; padding:7px 22px 7px 0; color:#4d485c; font-size:13px; font-weight:550; }
+/* Session tracing and the shared memory filter bar. */
+:is(#sessions,#memories) { --trace-muted:#92909f; }
+:is(#sessions,#memories) .trace-scopebar { display:flex; align-items:center; gap:28px; flex-wrap:wrap; padding:14px 0 20px; border-bottom:1px solid var(--line); margin-bottom:0; position:relative; z-index:2; }
+:is(#sessions,#memories) .trace-scope-field { display:flex; flex-direction:row; align-items:center; gap:12px; color:var(--trace-muted); font-size:12px; font-weight:400; }
+:is(#sessions,#memories) .trace-scope-field select { width:auto; max-width:250px; border:0; background:transparent; padding:7px 22px 7px 0; color:#4d485c; font-size:13px; font-weight:550; }
 #sessions #trace-project-picker { position:relative; }
 #sessions #trace-project-label { min-width:130px; max-width:260px; overflow-wrap:anywhere; cursor:pointer; color:#4d485c; list-style:none; font-size:13px; font-weight:550; padding:7px 16px 7px 0; }
 #sessions #trace-project-label::-webkit-details-marker { display:none; }
@@ -908,9 +937,9 @@ body:has(.trace-drawer[open]) {
 #sessions .trace-project-option-title { display:flex; justify-content:space-between; gap:14px; align-items:baseline; }
 #sessions .trace-project-option-title strong { font-size:13px; font-weight:550; }
 #sessions .trace-project-option small { display:block; font-size:11px; color:#918a9f; overflow-wrap:anywhere; }
-#sessions .trace-date-range { display:flex; align-items:end; flex-wrap:wrap; gap:10px; width:100%; padding-top:6px; }
-#sessions .trace-date-range label { font-weight:400; }
-#sessions #trace-date-error { color:#ad5d64; font-size:12px; }
+:is(#sessions,#memories) .trace-date-range { display:flex; align-items:end; flex-wrap:wrap; gap:10px; width:100%; padding-top:6px; }
+:is(#sessions,#memories) .trace-date-range label { font-weight:400; }
+#trace-date-error,#memory-date-error { color:#ad5d64; font-size:12px; }
 #sessions .session-layout { display:grid; grid-template-columns:260px minmax(0,1fr); gap:0; background:white; min-height:65vh; }
 #sessions .session-index { background:#fafafd; border-right:1px solid var(--line); padding:26px 14px; max-height:none; }
 #sessions .trace-list-heading { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:0 10px; }
@@ -966,14 +995,14 @@ body:has(.trace-drawer[open]) {
 @media(max-width:1100px) {
   #sessions .session-layout { grid-template-columns:220px minmax(0,1fr); }
   #sessions .session-content { padding:25px 24px; }
-  #sessions .trace-scopebar { gap:12px 20px; }
+  :is(#sessions,#memories) .trace-scopebar { gap:12px 20px; }
   #sessions .trace-reading-heading h2 { font-size:20px; }
 }
 @media(max-width:760px) {
   #sessions .session-layout { grid-template-columns:1fr; }
   #sessions .session-index { border-right:0; border-bottom:1px solid var(--line); max-height:310px; overflow:auto; padding:18px 12px; }
   #sessions .session-content { padding:24px 14px; }
-  #sessions .trace-scope-field select { max-width:180px; }
+  :is(#sessions,#memories) .trace-scope-field select { max-width:180px; }
   #sessions .trace-popover { position:fixed; top:25vh; left:5vw; width:90vw; max-width:90vw; }
   #sessions .trace-reading-heading { gap:12px; flex-wrap:wrap; }
   #sessions .trace-session-info .metadata { grid-template-columns:1fr; }
@@ -1099,4 +1128,51 @@ html[lang="en"] .binding-table th { white-space:normal; }
   .top-actions { margin-left:auto; }
   html[lang="en"] .nav { font-size:11px; }
   html[lang="en"] .trace-reading-toolbar { flex-wrap:wrap; gap:8px; }
+}
+
+/* Cloud topics share one table. Category records open in the topic drawer. */
+#memories { scroll-margin-top:100vh; }
+#memories .trace-scopebar { margin-bottom:16px; }
+.memory-table-scroll { overflow-x:auto; background:#fff; border:1px solid var(--line); border-radius:12px; }
+.memory-table { width:100%; min-width:530px; table-layout:fixed; border-collapse:collapse; }
+.memory-table th,.memory-table td { text-align:left; padding:16px 20px; vertical-align:top; overflow-wrap:anywhere; }
+.memory-table th { background:#f8f9fc; color:#58657b; font-size:12px; font-weight:600; border-bottom:1px solid var(--line); }
+.memory-table th:first-child { width:28%; }
+.memory-table th:nth-child(2) { width:30%; }
+.memory-table tbody tr+tr td { border-top:1px solid var(--line); }
+.memory-table tbody tr:hover { background:#fafbfe; }
+.memory-table td { font-size:13px; line-height:1.7; color:#455269; }
+.memory-table td strong { font-weight:600; }
+.memory-table td:last-child { white-space:pre-wrap; }
+.memory-table td.empty { text-align:center; padding:36px 16px; }
+.memory-project-root { display:block; color:#6e798b; font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; margin-top:4px; }
+.memory-topic-link { padding:0; color:var(--accent); white-space:normal; overflow-wrap:anywhere; text-align:left; line-height:inherit; }
+.memory-topic-link:hover { text-decoration:underline; }
+.memory-table-footer,.memory-detail-controls { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.memory-table-footer { margin-top:12px; }
+.memory-table-footer .pagination { margin:0; }
+.memory-drawer { width:min(680px,100vw); }
+.memory-drawer .viewer-drawer-header h2 { overflow-wrap:anywhere; }
+.memory-topic-times { margin:7px 0 0; display:grid; gap:3px; font-size:12px; color:#657186; }
+.memory-topic-times div { display:flex; flex-wrap:wrap; gap:6px; }
+.memory-topic-times dd { margin:0; overflow-wrap:anywhere; }
+#memory-context { margin:0 0 4px; }
+#memory-summary { margin:0 0 20px; color:#58657b; white-space:pre-wrap; overflow-wrap:anywhere; }
+#memory-summary:empty,#memory-context:empty { display:none; }
+.memory-detail-controls { border-bottom:1px solid var(--line); }
+#memory-types { display:flex; gap:4px; flex-wrap:wrap; }
+.memory-type { border:0; border-bottom:2px solid transparent; border-radius:4px 4px 0 0; background:transparent; color:#5d6981; padding:8px 10px; }
+.memory-type:hover { background:#f4f5fb; }
+.memory-type[aria-pressed=true] { border-bottom-color:var(--accent); color:var(--accent); }
+.memory-entry { padding:15px 2px; border-bottom:1px solid var(--line); }
+.memory-entry p { margin:3px 0; white-space:pre-wrap; overflow-wrap:anywhere; color:#35435a; }
+.memory-entry .metadata { grid-template-columns:minmax(80px,auto) minmax(0,1fr); margin:8px 0; gap:4px 14px; font-size:12px; }
+.memory-entry .metadata dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+.memory-entry .memory-entry-content { font-size:14px; margin-bottom:8px; }
+.memory-section { margin-top:8px; }
+.memory-section > summary { color:#495670; cursor:pointer; font-weight:550; font-size:13px; }
+.memory-section-item { margin:8px 0 4px 3px; border-left:2px solid var(--line); padding:2px 0 4px 12px; }
+@media(max-width:640px) {
+  .memory-table th,.memory-table td { padding:12px; }
+  .memory-detail-controls { gap:4px; }
 }

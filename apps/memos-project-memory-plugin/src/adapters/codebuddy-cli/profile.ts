@@ -10,6 +10,6 @@ export const profile: AdapterProfile = {
   ],
   "skillPath": ".codebuddy/skills",
   "retention": "history",
-  "limitations": ["Windows 用户需要先安装 Git Bash，才能运行接入命令。"],
+  "limitations": ["Windows users must install Git Bash before running integration commands."],
   "configPath": ".codebuddy/settings.json"
 };
