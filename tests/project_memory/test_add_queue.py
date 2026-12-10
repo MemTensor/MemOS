@@ -14,7 +14,6 @@ import pytest
 
 from memos.project_dbs.item import AddStage, JsonPart
 from memos.project_memory.add_queue import AddQueue, BaseStep, QueueSettings, StepResult, Worker
-from memos.project_memory.add_queue import worker as worker_module
 from memos.project_memory.add_queue.steps import (
     EntryStep,
     ExtractStep,
@@ -104,7 +103,7 @@ def test_a_failed_save_rolls_the_stage_back_and_counts(pg_db, space):  # noqa: F
 
     stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
     assert (stage, outcome, attempt, token, leased) == (2, "pending", 1, None, False)
-    assert error == {"type": "RuntimeError", "message": "save broke", "stage": 2}
+    assert error == {"type": "RuntimeError", "message": "save broke"}
     assert drafts == []
     assert summary_of(pg_db, episode) is None  # the save before the error rolled back
 
@@ -152,7 +151,7 @@ def test_a_retry_later_waits_without_counting_an_attempt(pg_db, space):  # noqa:
 
     stage, attempt, token, error, delayed = retry_row(pg_db, episode)
     assert (stage, attempt, token, delayed) == (2, 0, None, True)
-    assert error is None
+    assert error is None  # a deferral that counts no attempt is not a failure
     assert claim(pg_db) is None  # not claimable before next_retry_time
 
 
@@ -313,7 +312,7 @@ class FlakyDB:
         self.claims = 0
         self.failed = []
 
-    def claim_job(self, stage, lease):
+    def claim_job(self, stage, lease, *, user_inflight_limit=None):
         self.claims += 1
         if self.claims == 1:
             raise RuntimeError("database down")
@@ -330,10 +329,10 @@ class FlakyDB:
         raise RuntimeError("database down")
 
 
-def test_the_loop_survives_claim_and_failure_errors(monkeypatch):
-    monkeypatch.setattr(worker_module, "IDLE_SECONDS", 0.01)
+def test_the_loop_survives_claim_and_failure_errors():
     db = FlakyDB()
-    worker = Worker(db, FakeExtract(db, fail_run=True), 1, LEASE)
+    settings = QueueSettings(idle_seconds=1, idle_max_seconds=1)
+    worker = Worker(db, FakeExtract(db, fail_run=True), 1, LEASE, settings)
     worker.start()
     try:
         deadline = time.monotonic() + 5
