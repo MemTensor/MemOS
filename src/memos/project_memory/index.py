@@ -27,8 +27,8 @@ class Statement(BaseModel):
     time: str
     user_ids: list[str]
     reason: str | None = None
-    source: dict | None = None
-    change_source: dict | None = None
+    sources: list[dict] = Field(default_factory=list)
+    change_sources: list[dict] | None = None
 
 
 class Entry(Statement):
@@ -42,10 +42,10 @@ class Experience(Entry):
     lifecycle: str | None = None
     card: dict | None = None
     version: int | None = None
-    sources: list[dict] = Field(default_factory=list)
 
 
 class Decision(Entry):
+    update_time: str | None = None
     user_labels: dict[str, str] = Field(default_factory=dict)
     history: list[Statement] = Field(default_factory=list)
     conflicts: list[Statement] = Field(default_factory=list)
@@ -53,7 +53,6 @@ class Decision(Entry):
 
 class Topic(BaseModel):
     id: str = Field(min_length=1)
-    domain: str
     topic_name: str
     topic_summary: str
     topic_description: str

@@ -1,0 +1,187 @@
+"""S2 (ExtractStep) on PostgreSQL: Drafts, the summary and its vector of an Episode."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from memos.project_memory.add_acceptance import AddAcceptance
+from memos.project_memory.add_queue.steps import ExtractStep, SegmentStep, StepContext
+from tests.project_memory import test_add_store
+from tests.project_memory.helpers import drain, extract_reply, model_hub
+
+
+add_store = test_add_store.add_store
+
+
+@pytest.fixture
+def space(add_store):
+    with add_store.transaction() as cursor:
+        cursor.execute("INSERT INTO spaces (id, project_id, space_name) VALUES ('s', 'p', 'S')")
+    return "s"
+
+
+def _steps(project_db, store, hub, embedder=None):
+    ctx = StepContext(store, hub, embedder=embedder)
+    return [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx)]
+
+
+def _draft_writer(summary, message_id, quote):
+    """An extraction that keeps one decision, so the Episode keeps its summary."""
+    hub = model_hub()
+    reply = {
+        "episode_summary": summary,
+        "drafts": [
+            {"kind": "decision", "message_id": message_id, "quote": quote, "content": quote}
+        ],
+    }
+    hub.write.side_effect = lambda scope, _prompt, _inputs: extract_reply(scope, reply)
+    return hub
+
+
+def _accept(store, project_db, *messages, task="task"):
+    # Without a conversation id the Episode closes with the request (no_conversation).
+    (episode_id,) = (
+        AddAcceptance(store, db=project_db)
+        .accept(SimpleNamespace(task_id=task, user_id="member", space_ids=["s"],
+                                messages=list(messages)))
+        .closed_episode_ids
+    )  # fmt: skip
+    return episode_id
+
+
+def test_extraction_writes_drafts_and_the_summary_vector(add_store, project_db, space):
+    hub = _draft_writer("run checks, all green", "q", "run checks")
+    embed = Mock(side_effect=lambda texts: [[1, 0, 0] for _ in texts])
+    episode_id = _accept(
+        add_store,
+        project_db,
+        {"role": "user", "message_id": "q", "content": "run checks"},
+        {
+            "role": "assistant",
+            "message_id": "c",
+            "content": "checking",
+            "tool_calls": [
+                {"type": "function", "id": "call", "function": {"name": "check", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "message_id": "t", "tool_call_id": "call", "content": "verbose"},
+        {"role": "assistant", "message_id": "a", "content": "all green"},
+    )
+    assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 2
+    with add_store.transaction(readonly=True) as cur:
+        # One turn: every row of the request carries turn_seq 1 (S1 writes no turn rows; the
+        # turn vector comes from the acceptance fast path, not run here).
+        cur.execute("SELECT DISTINCT message_id, turn_seq FROM messages ORDER BY message_id")
+        assert [(r["message_id"], r["turn_seq"]) for r in cur.fetchall()] == [
+            ("a", 1), ("c", 1), ("q", 1), ("t", 1)]  # fmt: skip
+        cur.execute("SELECT episode_summary, embedding::text FROM episodes")
+        assert cur.fetchall() == [
+            {"episode_summary": "run checks, all green", "embedding": "[1,0,0]"}
+        ]
+    episode = add_store.load_episode(episode_id)
+    assert (episode["stage"], episode["outcome"]) == (3, "pending")
+    assert [draft["quote"] for draft in episode["drafts"]] == ["run checks"]
+    assert episode["extract_status"] == "drafted" and episode["extracted_at"] is not None
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT organize_result FROM add_jobs WHERE episode_id = %s", (episode_id,))
+        organize = cur.fetchone()["organize_result"]
+    assert "extraction" not in organize
+    assert organize["anchors"] == []
+    assert organize["extract"]["status"] == "drafted"
+    assert organize["extract"]["windows_done"] == 1
+
+
+def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, space):
+    from memos.llms.usage import CHAT, record_usage
+
+    hub = model_hub()
+
+    def write(scope, _prompt, _inputs):
+        record_usage(CHAT, "chat-m", {"prompt_tokens": 40, "completion_tokens": 2})
+        return {"episode_summary": "", "drafts": []}
+
+    hub.write.side_effect = write
+    episode_id = _accept(
+        add_store, project_db, {"role": "user", "content": "We decided to keep weekly reviews."}
+    )
+    drain(project_db, _steps(project_db, add_store, hub))
+    episode = add_store.load_episode(episode_id)
+    assert (episode["stage"], episode["outcome"]) == (5, "skipped")
+    status = AddAcceptance(add_store, db=project_db).status("task", "member")
+    assert status["status"] == "completed"
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT stage_events FROM add_jobs WHERE episode_id = %s", (episode_id,))
+        events = cur.fetchone()["stage_events"]
+    assert [(row["event"], row["stage"]) for row in events] == [
+        ("opened", "episode_open"),
+        ("turn", "episode_open"),
+        ("closed", "segment"),
+        ("claimed", "segment"),
+        ("stage_done", "segment"),
+        ("claimed", "extract"),
+        ("stage_done", "extract"),
+        ("finished", "done"),
+    ]
+    assert events[1]["detail"]["chars"] == len("We decided to keep weekly reviews.")
+    assert events[2]["detail"] == {"reason": "no_conversation"}
+    done = events[-2]["detail"]
+    assert done["next_stage"] == "done" and done["outcome"] == "skipped"
+    assert done["usage"][0]["total_tokens"] == 168 and done["run_ms"] >= 0
+    assert events[-2]["detail"]["outcome"] == "skipped"
+    metrics = status["memory_views"]["project"]["metrics"]
+    assert metrics["completed_at"] is not None and metrics["usage"]["total_tokens"] == 168
+
+
+def test_dropped_drafts_are_kept_with_the_episode(add_store, project_db, space):
+    hub = model_hub()
+    # The quote is not in the message, so this draft cannot be kept.
+    hub.write.return_value = {
+        "episode_summary": "导出",
+        "drafts": [{"kind": "decision", "content": "导出 csv", "message_id": "x", "quote": "?"}],
+    }
+    episode_id = _accept(add_store, project_db, {"role": "user", "content": "Export prices."})
+    drain(project_db, _steps(project_db, add_store, hub))
+    episode = add_store.load_episode(episode_id)
+    assert episode["outcome"] == "skipped"
+    assert "DRAFT_MESSAGE_NOT_IN_EPISODE" in episode["warnings"]
+    assert episode["draft_notes"][0]["reason"] == "message_not_in_episode"
+
+
+def test_a_summary_vector_failure_is_retried(add_store, project_db, space):
+    """The summary vector fails the stage, whose retry extracts again and writes the summary
+    once with its vector."""
+    hub = _draft_writer("verify release", "v", "verify release")
+    down = ConnectionError("provider unavailable")
+    embed = Mock(side_effect=[down, [[0, 1, 0]]])
+    episode_id = _accept(
+        add_store,
+        project_db,
+        {"role": "user", "message_id": "v", "content": "verify release"},
+        {"role": "assistant", "message_id": "r", "content": "release verified"},
+    )
+    assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 3
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT DISTINCT turn_embed_status FROM messages")
+        assert cur.fetchall() == [{"turn_embed_status": "pending"}]  # S1 embeds nothing
+        cur.execute("SELECT episode_summary, embedding::text FROM episodes")
+        assert cur.fetchone() == {"episode_summary": "verify release", "embedding": "[0,1,0]"}
+    # One summary plus one call per kind, in each of the two extraction runs.
+    assert hub.write.call_count == 8
+    episode = add_store.load_episode(episode_id)
+    assert (episode["stage"], episode["attempt"], episode["warnings"]) == (3, 0, [])
+
+
+def test_the_last_try_keeps_the_summary_without_a_vector(add_store, project_db, space):
+    hub = _draft_writer("verify release", "v", "verify release")
+    embed = Mock(side_effect=ConnectionError("provider unavailable"))
+    episode_id = _accept(
+        add_store, project_db, {"role": "user", "message_id": "v", "content": "verify release"}
+    )
+    assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 4
+    episode = add_store.load_episode(episode_id)
+    assert (episode["stage"], episode["outcome"]) == (3, "pending")
+    assert episode["warnings"] == ["EVIDENCE_EMBEDDING_UNAVAILABLE"]
+    assert episode["episode_summary"] == "verify release"

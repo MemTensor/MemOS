@@ -1,6 +1,7 @@
 """Project read adapter for the existing product endpoints."""
 
 import asyncio
+import json
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
@@ -15,22 +16,18 @@ from memos.api.product_models import (
     APISearchRequest,
     ProjectEntryListRequest,
     ProjectListRequest,
-    ProjectMessagesRequest,
 )
 from memos.exceptions import ConfigurationError
 from memos.log import get_logger
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval
 from memos.project_memory.store import (
-    AmbiguousMemoryError,
-    EvidenceUnavailableError,
     Hit,
     MissingSpaceError,
     RetrievalStore,
     Scope,
-    UnknownDomainError,
 )
-from memos.project_memory.views import budget
+from memos.project_memory.views import budget, parse_time_filter
 
 
 logger = get_logger(__name__)
@@ -184,6 +181,13 @@ async def search_project(
     scope = Scope(None, tuple(spaces))
     service = _service(request)
     personal_views = [v for v in views if v in PERSONAL_GROUPS]
+    condition = req.filter or {}
+    if "project" in condition:
+        condition = condition["project"]
+    try:
+        filters = [parse_time_filter(condition)] if condition != {} else None
+    except ValueError as exc:
+        raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     try:
         data = await service.search(
             scope,
@@ -193,46 +197,59 @@ async def search_project(
             limit,
             partial(_personal_search, personal_handler, req, personal_views, limit),
             threshold=req.relativity,
+            filters=filters,
         )
     except MissingSpaceError as exc:
         raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
-    except UnknownDomainError as exc:
-        raise ProjectReadError(400, "DOMAIN_NOT_REGISTERED", "Unregistered domain") from exc
     except Exception as exc:
         logger.warning("Project retrieval failed (%s)", type(exc).__name__)
         raise HTTPException(500, "Project retrieval unavailable") from exc
     return {"code": 200, "message": "ok", "data": data}
 
 
-async def get_project(request: Request, memory_id: str) -> dict | None:
+async def get_project(
+    request: Request, memory_id: str, raw_filter: str | None = None
+) -> dict | None:
+    time_filter = None
+    if raw_filter is not None:
+        try:
+            condition = json.loads(raw_filter)
+            if condition != {}:
+                time_filter = parse_time_filter(condition)
+        except ValueError as exc:
+            raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     service = _service(request)
     try:
         data = await asyncio.wait_for(
-            asyncio.to_thread(service.store.get, Scope(None, None), memory_id),
+            asyncio.to_thread(service.store.get, Scope(None, None), memory_id, time_filter),
             budget(0.45),
         )
     except Exception as exc:
         logger.warning("Project lookup failed (%s)", type(exc).__name__)
         raise HTTPException(500, "Project retrieval unavailable") from exc
     if data is None:
+        if raw_filter is not None:
+            raise ProjectReadError(404, "MEMORY_NOT_FOUND", "Memory not found")
         return None
-    group = "topic_detail_list" if data.pop("kind") == "topic" else "entry_detail_list"
-    data = {group: [data]}
+    data = {key: value for key, value in data.items() if key != "kind"}
     return {"code": 200, "message": "Memory retrieved successfully", "data": data}
 
 
 async def list_project_entries(request: Request, req: ProjectEntryListRequest) -> dict:
-    # Project entry filters share the pending project-search filter semantics.
     if any(value is not None for value in (req.mem_cube_id, req.user_id, req.agent_id)):
         raise ProjectReadError(400, "INVALID_PARAM", "Conflicting query parameters")
-    data = await asyncio.to_thread(
-        _service(request).store.list_entries,
-        Scope(None, None),
-        req.topic_id,
-        req.type,
-        req.page,
-        req.size,
-    )
+    try:
+        data = await asyncio.to_thread(
+            _service(request).store.list_entries,
+            Scope(None, None),
+            req.topic_id,
+            req.type,
+            req.page,
+            req.page_size,
+            req.filter,
+        )
+    except ValueError as exc:
+        raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     if data is None:
         raise ProjectReadError(404, "MEMORY_NOT_FOUND", "Topic not found")
     return {"code": 200, "message": "ok", "data": data}
@@ -247,7 +264,7 @@ async def list_project(request: Request, req: ProjectListRequest) -> dict:
             _service(request).store.list_topics,
             scope,
             req.page,
-            req.size,
+            req.page_size,
             req.filter or {},
         )
     except MissingSpaceError as exc:
@@ -255,26 +272,3 @@ async def list_project(request: Request, req: ProjectListRequest) -> dict:
     except ValueError as exc:
         raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     return {"code": 200, "message": "Memories retrieved successfully", "data": data}
-
-
-async def project_messages(request: Request, req: ProjectMessagesRequest) -> dict:
-    spaces = tuple(_names(req.space_id, "space_ids")) if req.space_id is not None else None
-    scope = Scope(None, spaces)
-    service = _service(request)
-    try:
-        msgs = await asyncio.to_thread(
-            service.store.messages,
-            scope,
-            req.conversation_id,
-            req.message_limit_number,
-            req.space_id is None,
-        )
-    except MissingSpaceError as exc:
-        raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
-    except EvidenceUnavailableError as exc:
-        raise HTTPException(500, "Project source data is unavailable") from exc
-    except AmbiguousMemoryError as exc:
-        raise HTTPException(
-            409, "Conversation ID exists in multiple tenants; supply space_id"
-        ) from exc
-    return {"code": 200, "message": "ok", "data": {"message_detail_list": msgs}}

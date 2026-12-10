@@ -8,7 +8,6 @@ from memos.project_dbs.item import (
     ConflictCard,
     Decision,
     DecisionCard,
-    Domain,
     EntryStatus,
     Experience,
     Timeline,
@@ -34,11 +33,10 @@ Q = vec(1.0)  # the query vector
 @pytest.fixture
 def world(pg_db):
     """Three topics in one space plus a foreign space with a perfect match."""
-    domains = [Domain(domain="dev"), Domain(domain="ops")]
-    space, _ = pg_db.create_space("search-entries", "s", domains=domains)
-    other, _ = pg_db.create_space("search-entries", "o", domains=domains)
+    space = pg_db.create_space("search-entries", "s")
+    other = pg_db.create_space("search-entries", "o")
 
-    def create(space_id, name, entries, domain="dev", updated=NOW):
+    def create(space_id, name, entries, updated=NOW):
         (result,) = pg_db.apply_changes(
             None,
             TopicChangeSet(
@@ -46,7 +44,6 @@ def world(pg_db):
                 accept_time=NOW,
                 creates=[
                     TopicCreate(
-                        domain=domain,
                         topic_name=name,
                         topic_summary="s",
                         topic_description="d",
@@ -57,10 +54,10 @@ def world(pg_db):
                 ],
             ),
         )
-        if updated != NOW:  # filters compare the topic conversation time
+        if updated != NOW:
             with pg_db._tx() as cur:
                 cur.execute(
-                    "UPDATE project_memory.topics SET last_chat_time = %s WHERE id = %s",
+                    "UPDATE project_memory.topics SET update_time = %s WHERE id = %s",
                     (updated, result.topic_id),
                 )
         return result.topic_id
@@ -114,7 +111,7 @@ def world(pg_db):
         "retired",
         [Experience(content="", chat_time=NOW, user_ids=[], extra={"card": CARD}, embedding=Q)],
     )
-    ops = create(space.id, "ops", [decision("rollback ops", Q)], domain="ops")
+    ops = create(space.id, "ops", [decision("rollback ops", Q)])
     old = create(space.id, "old", [decision("rollback old", Q)], updated=NOW - timedelta(days=30))
     create(other.id, "foreign", [decision("rollback foreign", Q)])
     with pg_db._tx() as cur:
@@ -135,22 +132,24 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
         None,
         [world["space"].id],
         Q,
-        topic_ids=world["topics"],
-        domains=["dev"],
+        topic_ids=[world["a"], world["b"], world["retired"], world["old"]],
         filters=RECENT,
         per_topic=2,
     )
     got = [(h.entry.topic_id, h.entry.content, round(h.score, 3)) for h in hits]
-    assert got == [
+    assert set(got[:2]) == {
         (world["a"], "use plan B", 1.0),  # its history row matched exactly
+        (world["old"], "rollback old", 1.0),  # the entry is recent even though its topic is old
+    }
+    assert got[2:] == [
         (world["b"], "keep the cache", 0.994),  # its conflict row matched
         (world["a"], "ship weekly", 0.8),
         (world["b"], "rollback drill done", 0.707),
     ]
-    first = hits[0].entry
-    assert first.status == EntryStatus.ACTIVE and first.space_id == world["space"].id
-    assert [h.content for h in first.history] == ["use rollback plan A"]
-    assert [c.content for c in hits[1].entry.conflicts] == ["drop the cache before rollback"]
+    plan = next(hit.entry for hit in hits if hit.entry.content == "use plan B")
+    assert plan.status == EntryStatus.ACTIVE and plan.space_id == world["space"].id
+    assert [h.content for h in plan.history] == ["use rollback plan A"]
+    assert [c.content for c in hits[2].entry.conflicts] == ["drop the cache before rollback"]
 
 
 def test_embedding_scope_filters(pg_db, world):
@@ -160,7 +159,7 @@ def test_embedding_scope_filters(pg_db, world):
         for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics)
     }
     assert found == {world["a"], world["b"], world["ops"], world["old"]}  # retired skipped
-    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics, domains=["ops"])
+    ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[world["ops"]])
     assert [h.entry.content for h in ops] == ["rollback ops"]
     assert pg_db.search_entries_by_embedding(None, [], Q, topic_ids=topics) == []
     assert pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[]) == []
@@ -175,7 +174,7 @@ def tied(pg_db):
     source conversation each."""
     from memos.project_dbs.item import Source
 
-    space, _ = pg_db.create_space("search-tied", "s", domains=[Domain(domain="dev")])
+    space = pg_db.create_space("search-tied", "s")
 
     def decision(content, embedding, **kw):
         return Decision(content=content, chat_time=NOW, user_ids=[], embedding=embedding, **kw)
@@ -211,7 +210,7 @@ def tied(pg_db):
                 space_id=space.id,
                 accept_time=NOW,
                 creates=[
-                    TopicCreate(domain="dev", topic_name=f"t{i}", topic_summary="s",
+                    TopicCreate(topic_name=f"t{i}", topic_summary="s",
                                 topic_description="d", first_chat_time=NOW, last_chat_time=NOW,
                                 sources=[Source(conversation_id=f"c{i}")] if i < 2 else [],
                                 entries=entries)

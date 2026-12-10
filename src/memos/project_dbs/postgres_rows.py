@@ -22,14 +22,13 @@ SCHEMA = "project_memory"  # the default schema; queries take the configured one
 
 
 _TOPIC_COLS = (
-    "t.id, t.space_id, d.domain, t.topic_name, t.topic_summary, t.topic_description, "
+    "t.id, t.space_id, t.topic_name, t.topic_summary, t.topic_description, "
     "t.sources, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time, t.version, "
     "t.anchors"
 )
 _TOPIC_NAMES = (
     "id",
     "space_id",
-    "domain",
     "topic_name",
     "topic_summary",
     "topic_description",
@@ -42,12 +41,12 @@ _TOPIC_NAMES = (
     "anchors",
 )
 _ENTRY_COLS = (
-    "e.id, e.topic_id, e.space_id, e.entry_type, e.status, e.parent_decision_id, e.content, "
+    "e.id, e.topic_ids, e.space_id, e.entry_type, e.status, e.parent_decision_id, e.content, "
     "e.chat_time, e.user_ids, e.extra, e.version, e.create_time, e.update_time"
 )
 _ENTRY_NAMES = (
     "id",
-    "topic_id",
+    "topic_ids",
     "space_id",
     "entry_type",
     "status",
@@ -76,25 +75,28 @@ def filters_sql(
 ) -> str:
     """' AND (OR of AND groups)' over the mapped columns; '' when unfiltered.
     columns maps the filter fields create_time / update_time to SQL expressions."""
-    groups = []
-    for group in filters or []:
+
+    def predicate(group: TopicFilter) -> str:
         conditions = []
-        for field in ("create_time", "update_time"):
+        for field, column in columns.items():
             time_range = getattr(group, field)
-            if time_range is None:
-                continue
-            for op, sql_op in _RANGE_OPS:
-                value = getattr(time_range, op)
-                if value is not None:
-                    conditions.append(f"{columns[field]} {sql_op} %s")
-                    params.append(value)
-        groups.append("(" + " AND ".join(conditions) + ")" if conditions else "TRUE")
-    return " AND (" + " OR ".join(groups) + ")" if groups else ""
+            if time_range is not None:
+                for op, sql_op in _RANGE_OPS:
+                    value = getattr(time_range, op)
+                    if value is not None:
+                        conditions.append(f"{column} {sql_op} %s")
+                        params.append(value)
+        conditions.extend(predicate(child) for child in group.all_of or [])
+        if group.any_of is not None:
+            alternatives = " OR ".join(predicate(child) for child in group.any_of)
+            conditions.append(f"({alternatives or 'FALSE'})")
+        return "(" + " AND ".join(conditions) + ")" if conditions else "TRUE"
+
+    return " AND (" + " OR ".join(map(predicate, filters)) + ")" if filters else ""
 
 
-# Topic filters compare the conversation times: create_time is the first and update_time
-# the last chat time of the topic (the modification columns are not exposed).
-TOPIC_TIME_COLUMNS = {"create_time": "t.first_chat_time", "update_time": "t.last_chat_time"}
+TOPIC_TIME_COLUMNS = {"create_time": "t.create_time", "update_time": "t.update_time"}
+MESSAGE_TIME_COLUMNS = {"create_time": "m.create_time", "update_time": "m.update_time"}
 ENTRY_TIME_COLUMNS = {"create_time": "e.create_time", "update_time": "e.update_time"}
 
 
@@ -164,8 +166,21 @@ def entries_from_rows(
 
 
 def attach_entries(topics: dict[str, Topic], entries: list[AnyEntry]) -> None:
+    """Append each entry to every Topic of it that is in `topics`.
+
+    An entry may belong to several Topics and a preview query fans it out once per Topic,
+    so a (topic, entry) pair is appended at most once.
+    """
+    seen: set[tuple[str, str]] = set()
     for entry in entries:
-        getattr(topics[entry.topic_id], TOPIC_FIELDS[entry.entry_type]).append(entry)
+        for topic_id in entry.topic_ids:
+            topic = topics.get(topic_id)
+            if topic is None:
+                continue
+            if (topic_id, entry.id) in seen:
+                continue
+            seen.add((topic_id, entry.id))
+            getattr(topic, TOPIC_FIELDS[entry.entry_type]).append(entry)
 
 
 def load_entries_by_id(cur: Any, entry_ids: list[str], schema: str = SCHEMA) -> dict[str, AnyEntry]:
