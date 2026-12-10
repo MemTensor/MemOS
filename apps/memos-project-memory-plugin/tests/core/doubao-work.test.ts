@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer, type Server } from 'node:http';
@@ -10,15 +11,22 @@ import { createLocalServer } from '../../src/server/http.ts';
 import { doubaoSessionsPath } from '../../src/adapters/doubao-work/capture.ts';
 import { DoubaoHost } from '../../src/adapters/doubao-work/host.ts';
 import { ack, metadata, lifecycle, logName, line } from '../helpers/doubao-log.ts';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 
-test('uninstalled Doubao helper cannot start a cloud search', async t => {
-  const home = await mkdtemp(join(tmpdir(), 'memos-doubao-'));
-  const service = new PluginService(join(home, 'memos'), { home, codexRoots: [] });
-  t.after(async () => { service.close(); await rm(home, { recursive:true, force:true }); });
-  service.cloud.call = () => { throw new Error('unexpected cloud request'); };
-  assert.equal((await service.searchDoubao({nativeSessionId:'11',answerId:'22',query:'find'})).status, 'CONTEXT_MISSING');
-});
+const cliEntry = fileURLToPath(new URL('../../src/cli/index.ts', import.meta.url));
+async function invoke(url: string, dataDir: string, sid: string, aid: string, args: string[], extra: NodeJS.ProcessEnv = {}) {
+  try {
+    const result = await promisify(execFile)(process.execPath, [cliEntry, ...args], {cwd:'/', env:{
+      PATH:process.env.PATH, MEMOS_PM_URL:url, MEMOS_PM_DATA_DIR:dataDir,
+      MCP_VM_CONVERSATION_ID:sid, DOUBAO_OFFICE_ANSWER_MESSAGE_ID:aid, ...extra,
+    }});
+    return JSON.parse(result.stdout);
+  } catch (error) {
+    const failure = error as {code?:number;stdout?:string};
+    if (failure.code !== 1 || !failure.stdout) throw error;
+    return JSON.parse(failure.stdout);
+  }
+}
 
 async function listen(server: Server) {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -26,7 +34,22 @@ async function listen(server: Server) {
   assert.ok(address && typeof address === 'object');
   return 'http://127.0.0.1:' + address.port;
 }
+async function post(url: string, path: string, body: unknown) {
+  const response = await fetch(url + path, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  assert.equal(response.status,200);
+  return response.json();
+}
 const closeServer = (server: Server) => new Promise<void>(resolve => server.close(() => resolve()));
+
+async function writeTranscript(home:string,sid:string, requests:[number,string][], rows:object[]) {
+  const path = join(doubaoSessionsPath(home),sid,'agents','m_test','system');
+  await mkdir(path,{recursive:true});
+  await writeFile(join(path,'assignment.md'),'# Assignment\n- Role: main\n- Assigned by: user\n\n'+requests.map(
+    ([at,prompt])=>'## ['+new Date(at).toISOString()+'] 需求\n'+prompt+'\n').join('\n'));
+  const journal = join(path,'trajectory.jsonl');
+  await writeFile(journal,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+  return journal;
+}
 
 test('explicit projects, concurrent sessions and late turns through local HTTP and Mock delivery', async t => {
   const home = await mkdtemp(join(tmpdir(), 'memos-doubao-flow-'));
@@ -36,20 +59,19 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   let resume!: () => void, arrived!: () => void;
   const delayed = new Promise<void>(done => { resume = done; });
   const received = new Promise<void>(done => { arrived = done; });
-  const searches: {query:string; space_ids:string[]; conversation_id:string}[] = [];
-  const uploads: {space_ids:string[]; messages:{role:string; content:string}[]}[] = [];
+  const searches: {query:string; space_ids:string[]}[] = [];
+  const uploads: {space_ids:string[]; messages:{role:string; content:string | unknown[]}[]}[] = [];
   const mock = createServer(async (req,res) => {
     let text = ''; for await (const chunk of req) text += chunk;
     const input = JSON.parse(text);
     let data:unknown;
     switch(req.url) {
       case '/get/space': data = {space_id:input.space_id,space_name:input.space_id}; break;
-      case '/list/domains': data = {domains:[{domain:'engineering'}]}; break;
       case '/get/memory': data = {topic_detail_list:[]}; break;
       case '/search/memory':
         searches.push(input);
         if (input.query === 'delayed') { arrived(); await delayed; }
-        data = {topic_detail_list:[{topic_summary:input.space_ids.join(',')}]}; break;
+        data = {project_detail_list:{topics:[{content:input.space_ids.join(',')}],decisions:[],experiences:[],timelines:[],episodes:[],messages:[]}}; break;
       case '/add/message': uploads.push(input); data = {success:true,task_id:'task-' + uploads.length}; break;
       case '/get/status': data = {status:'completed',task_id:input.task_id}; break;
       default: res.writeHead(404); res.end(); return;
@@ -57,7 +79,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
     res.end(JSON.stringify({code:0,data}));
   });
   const mockUrl = await listen(mock);
-  const local = createLocalServer(service), url = await listen(local);
+  let local = createLocalServer(service), url = await listen(local);
   t.after(async () => {
     resume();
     if (local.listening) await closeServer(local);
@@ -67,8 +89,9 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   service.configure({baseUrl:mockUrl,authMode:'none'});
   const installed = await fetch(url + '/api/adapters/doubao-work/install', {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(installed.status,200);
-  const skill = await readFile((await installed.json()).files[0],'utf8');
-  const command = /```sh\n([^\n]+)\n```/.exec(skill)![1]!.replace("'<question>'", '"$1"');
+  const {files} = await installed.json() as {files:string[]};
+  const skill = await readFile(files.find(path => path.endsWith('/memos-memory/SKILL.md'))!,'utf8');
+  assert.match(skill, /^`{3}sh\nmemos search '[^'\n]+'\n`{3}$/m);
   for (const [root,spaceId] of [[a,'alpha'],[a,'alpha-copy'],[b,'beta']]) {
     await service.bindProject({agentType:'doubao-work',root,spaceId});
   }
@@ -79,23 +102,21 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
     ack(sid,q,index) + metadata(sid,root,aid,at) + lifecycle(sid,q,aid);
   await writeFile(log, open('100','201','301',a,time,1) + open('101','202','302',b,time,1)
     + open('102','203','303',a,time,1) + open('103','204','304',join(a,'unbound child'),time,1));
-  const query = async (nativeSessionId:string,answerId:string,query:string) => {
-    const response = await fetch(url + '/api/doubao/search',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({nativeSessionId,answerId,query})});
-    assert.equal(response.status,200); return response.json();
-  };
-  const cli = promisify(execFile)('/bin/sh',['-c',command,'skill','A'], {cwd:'/',env:{...process.env,
-    MEMOS_PM_URL:url,MEMOS_PM_DATA_DIR:dataDir,MCP_VM_CONVERSATION_ID:'100',DOUBAO_OFFICE_ANSWER_MESSAGE_ID:'301'}})
-    .then(({stdout})=>JSON.parse(stdout));
-  const hits = await Promise.all([cli,query('101','302','B'),query('102','303','also A')]);
+  const query = (sid:string,aid:string,text:string) => invoke(url,dataDir,sid,aid,['search',text]);
+  const hits = await Promise.all([query('100','301','A'),query('101','302','B'),query('102','303','also A')]);
   assert.deepEqual(hits.map(hit=>hit.status),['FOUND','FOUND','FOUND']);
+  assert.deepEqual(hits.map(hit=>hit.data.content),['项目记忆\n- [topics] alpha,alpha-copy','项目记忆\n- [topics] beta','项目记忆\n- [topics] alpha,alpha-copy']);
   const byQuery = new Map(searches.map(hit=>[hit.query,hit]));
   assert.deepEqual(byQuery.get('A')!.space_ids,['alpha','alpha-copy']);
   assert.deepEqual(byQuery.get('B')!.space_ids,['beta']);
   assert.deepEqual(byQuery.get('also A')!.space_ids,['alpha','alpha-copy']);
-  assert.notEqual(byQuery.get('also A')!.conversation_id,byQuery.get('A')!.conversation_id);
+  for (const hit of searches) assert.equal(Object.hasOwn(hit,'conversation_id'),false);
+  const stored = service.store.row("SELECT id,currentTurnId FROM sessions WHERE agentType='doubao-work' AND nativeSessionId='100'")!;
+  const concurrent = service.store.row("SELECT id FROM sessions WHERE agentType='doubao-work' AND nativeSessionId='102'")!;
+  assert.notEqual(concurrent.id,stored.id,'concurrent sessions keep distinct local identities despite sharing the cloud Space');
+  assert.equal((await post(url,'/api/search',{sessionId:stored.id,conversationId:stored.currentTurnId,query:'raw session IDs'})).status,'CONTEXT_MISSING');
   assert.equal((await query('100','302','wrong session')).status,'CONTEXT_MISSING');
-  assert.equal((await query('103','304','unbound')).status,'CONTEXT_MISSING');
+  assert.equal((await query('103','304','unbound')).ok,false);
   assert.equal(searches.length,3);
 
   // Titles may arrive after registration, and retained logs can replay older updates.
@@ -119,22 +140,13 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   assert.equal((await query('100','305','new command')).status,'FOUND');
   assert.equal(searches.length,5);
 
-  const system = async (sid:string, requests:[number,string][], rows:object[]) => {
-    const path = join(doubaoSessionsPath(home),sid,'agents','m_test','system');
-    await mkdir(path,{recursive:true});
-    await writeFile(join(path,'assignment.md'),'# Assignment\n- Role: main\n- Assigned by: user\n\n'+requests.map(
-      ([at,prompt])=>'## ['+new Date(at).toISOString()+'] 需求\n'+prompt+'\n').join('\n'));
-    const journal = join(path,'trajectory.jsonl');
-    await writeFile(journal,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
-    return journal;
-  };
   const assistant = (content:string) => ({role:'assistant',content});
-  await system('100',[[time,'A first'],[next,'A second']],[
+  await writeTranscript(home,'100',[[time,'A first'],[next,'A second']],[
     {role:'assistant',tool_calls:[{id:'tool-a',type:'function',function:{name:'Bash',arguments:{command:'pwd'}}}]},
     {role:'tool',tool_call_id:'tool-a',content:'selected A'},assistant('A first done'),
     {role:'user',content:'A second'},assistant('A second done'),
   ]);
-  const journal = await system('101',[[time,'B first']],[{role:'assistant',tool_calls:[
+  const journal = await writeTranscript(home,'101',[[time,'B first']],[{role:'assistant',tool_calls:[
     {id:'tool-b',type:'function',function:{name:'Bash',arguments:{command:'pwd'}}}]}]);
   await appendFile(log,lifecycle('100','205','305',true)+lifecycle('100','201','301',true)+lifecycle('101','202','302',true));
   await t.waitFor(()=>assert.equal(service.store.batches().length,2));
@@ -142,16 +154,16 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   await t.waitFor(()=>assert.equal(service.store.batches().length,3));
   await service.sync();
   const deliveries = () => uploads.map(({space_ids,messages})=>[space_ids.join(','),messages.map(m=>m.content)]).sort();
-  const first = ['A first','','selected A','A first done'], second = ['A second','A second done'];
+  const first = ['A first',[],'selected A','A first done'], second = ['A second','A second done'];
   assert.deepEqual(deliveries(),[['alpha',first],['alpha',second],['alpha-copy',first],['alpha-copy',second],
-    ['beta',['B first','','selected B','B done']]].sort());
+    ['beta',['B first',[],'selected B','B done']]].sort());
   const old = service.store.row("SELECT t.nativeKey FROM sessions s JOIN turns t ON t.id=s.currentTurnId WHERE s.nativeSessionId='100'");
   assert.equal(old?.nativeKey,'205');
   // The service misses the end event while down. Startup replays it from the log.
   service.configure({paused:true});
   await closeServer(local);
   service.close();
-  await system('102',[[time,'while paused']],[assistant('finished offline')]);
+  await writeTranscript(home,'102',[[time,'while paused']],[assistant('finished offline')]);
   await appendFile(log,lifecycle('100','201','301',true)+lifecycle('102','203','303',true));
   await appendFile(log,rename('离线时改名', 13));
   service = new PluginService(dataDir,options);
@@ -166,9 +178,9 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   await service.sync();
   assert.equal(service.store.batches().filter(batch=>batch.status==='manual').length,1);
   await appendFile(log,open('104','208','308',a,Date.now(),1));
-  const queryAfterRestart = {nativeSessionId:'104',answerId:'308',query:'after restart'};
-  assert.equal((await service.searchDoubao(queryAfterRestart)).status,'FOUND');
+  local = createLocalServer(service); url = await listen(local);
+  assert.equal((await query('104','308','after restart')).status,'FOUND');
   await service.changeAdapter('doubao-work',true);
-  assert.equal((await service.searchDoubao(queryAfterRestart)).status,'CONTEXT_MISSING');
+  assert.equal((await query('104','308','after uninstall')).status,'CONTEXT_MISSING');
   assert.equal(uploads.length,5);
 });

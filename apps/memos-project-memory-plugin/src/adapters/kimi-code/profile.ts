@@ -10,6 +10,6 @@ export const profile: AdapterProfile = {
   ],
   "skillPath": ".kimi-code/skills",
   "retention": "history",
-  "limitations": ["当前接入适用于新版 Kimi Code。本地服务需要与 Agent 在同一台机器运行，暂不支持直接接入远程运行的 Agent。"],
+  "limitations": ["Supports newer Kimi Code versions. The local service and Agent must run on the same machine; direct remote-Agent integration is unavailable."],
   "configPath": ".kimi-code/config.toml"
 };

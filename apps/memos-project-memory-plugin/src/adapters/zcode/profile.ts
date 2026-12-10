@@ -10,6 +10,6 @@ export const profile: AdapterProfile = {
   ],
   "skillPath": ".zcode/skills",
   "retention": "history",
-  "limitations": ["请使用 ZCode 桌面版接入。"],
+  "limitations": ["Use the ZCode desktop integration."],
   "configPath": ".zcode/cli/config.json"
 };

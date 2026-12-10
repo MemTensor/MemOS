@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../../src/server/service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import { processHook } from '../../src/adapters/_shared/hooks.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
@@ -27,7 +27,7 @@ async function setup(t: import('node:test').TestContext) {
   return { path, uploads, hook, get service() { return service; }, restart() { service.close(); service = new PluginService(dir, { home: dir, codexRoots: [] }); service.cloud.call = call; } };
 }
 
-test('Claude captures each native message once, waits for Stop flush and retains task Skill and search operations in the upload', async t => {
+test('Claude captures each native message once, waits for Stop flush and uploads MemOS Skill pairs together with reasoning and search', async t => {
   const s = await setup(t);
   await s.hook('UserPromptSubmit', { prompt: 'same question' });
   await writeFile(s.path, line(user('u1', 'p1')));
@@ -35,7 +35,7 @@ test('Claude captures each native message once, waits for Stop flush and retains
   const records = [
     assistant('a1', [{ type: 'thinking', thinking: 'visible task reasoning' }, { type: 'tool_use', id: 'skill', name: 'Skill', input: { skill: 'memos-project-memory' } }]),
     { uuid: 'r1', type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'skill', content: 'SKILL_BODY' }] } },
-    assistant('a2', [{ type: 'tool_use', id: 'memory', name: 'Bash', input: { command: 'memos-pm search --query question' } }]),
+    assistant('a2', [{ type: 'tool_use', id: 'memory', name: 'Bash', input: { command: 'memos search --query question' } }]),
     { uuid: 'r2', type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'memory', content: 'MEMORY_RESULT' }] } },
     assistant('a3', [{ type: 'tool_use', id: 'business', name: 'Bash', input: { command: 'npm test' } }]),
     { uuid: 'r3', type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'business', content: 'BUSINESS_RESULT' }] } },
@@ -49,16 +49,18 @@ test('Claude captures each native message once, waits for Stop flush and retains
   await appendFile(s.path, line(assistant('final', [{ type: 'text', text: 'finished' }])) + line(end()));
   await s.service.sync();
   const batch = s.service.store.batches()[0]!;
-  assert.equal(batch.status, 'completed'); assert.equal(batch.attempts, 1);
+  assert.equal(batch.status, 'accepted'); assert.equal(batch.attempts, 1);
   assert.deepEqual(s.uploads[0]?.space_ids, ['space']);
-  assert.deepEqual(s.uploads[0]?.messages, batch.messages);
+  assert.deepEqual(s.uploads[0]?.messages, batch.messages.map(message =>
+    message.role === 'assistant' && message.tool_calls?.length ? { ...message, content: [] } : message));
   const raw = s.service.store.rows('SELECT id,sourceId,raw,message FROM traces ORDER BY id');
   assert.equal(raw.length, 8); assert.equal(new Set(raw.map(r => r.sourceId)).size, 8);
   assert.equal(batch.messages.filter(m => m.role === 'user').length, 1);
   assert.deepEqual(batch.messages.map(m => m.role), ['user','assistant','assistant','tool','assistant','tool','assistant','tool','assistant']);
-  for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','memos-project-memory','MEMORY_RESULT','memos-pm search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
+  for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','MEMORY_RESULT','memos search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
   assert.match(JSON.stringify(raw), /SKILL_BODY/);
-  assert.doesNotMatch(JSON.stringify(batch.messages), /SKILL_BODY/);
+  assert.equal(batch.messages.find(m => m.tool_call_id === 'skill')!.content, 'SKILL_BODY');
+  assert.ok(batch.messages.some(m => m.tool_calls?.some(c => (c as { id?: string }).id === 'skill')));
   await s.hook('Stop', { last_assistant_message: 'finished' }); await s.service.sync();
   assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 0);
   assert.equal(s.service.store.batches().length, 1); assert.equal(s.uploads.length, 1);
