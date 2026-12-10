@@ -182,6 +182,10 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(service.bindingState());
     if (path === '/api/bind' && method === 'DELETE')
         return json(service.unbind(String(body.objectId ?? ''), String(body.spaceId ?? '')));
+    if ((path === '/api/session-index' || path === '/api/overview') && method === 'GET') {
+        await service.refreshSessionTitles();
+        return json(path === '/api/overview' ? service.viewerOverview() : service.sessionIndex());
+    }
     if (path === '/api/state' && method === 'GET') {
         await service.refreshSessionTitles();
         return json(service.state());
