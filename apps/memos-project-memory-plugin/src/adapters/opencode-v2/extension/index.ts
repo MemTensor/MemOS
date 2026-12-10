@@ -1,6 +1,8 @@
+import { withMemoryGuidance } from '../../_shared/memory-guidance.ts';
 import { captureEvent } from '../../_shared/transcript.ts';
 import type { Data, Send } from '../../opencode-v1/extension/bridge.ts';
 import { captureBridge, captureRecords } from '../../opencode-v1/extension/capture.ts';
+import { userInputText } from '../../_shared/user-input.ts';
 interface Registration {dispose():Promise<void>}
 interface Context {
  location:{directory:string};
@@ -12,20 +14,28 @@ export function createPlugin(send?:Send){return {id:'memos-project-memory',async
  const {bridge,parents}=captureBridge('opencode-v2',ctx.location.directory,send);const controller=new AbortController();
  const messages=new Map<string,Map<string,{info:Data;parts:string|Data[];key:string}>>();
  const prompt=await ctx.session.hook('prompt',async input=>{
-  await bridge.turn(input.sessionID,input.messageID,captureRecords(captureEvent({...input,id:input.messageID,role:'user'}),input.prompt,input.messageID));
+  const records=captureRecords(captureEvent({...input,id:input.messageID,role:'user'}),input.prompt,input.messageID);
+  await bridge.turn(input.sessionID,input.messageID,records,userInputText(records[0]?.message?.content??''));
  });
  const context=await ctx.session.hook('context',async input=>{
   const active=await bridge.active(input.sessionID);
-  const text=active?bridge.context(input.sessionID):bridge.creationContext(input.sessionID);if(text){if(!input.system.some((part:Data)=>part.type==='text'&&part.text===text))input.system.push({type:'text',text});if(active)await bridge.delivered(input.sessionID);}
+  if(active)await bridge.dispatch(input.sessionID,'trace-available');
+  // No verified per-tool environment API exists at this pinned v2 surface.
+  // Never publish a routing token as model text or fall back to session latest.
+  const text=active?withMemoryGuidance(bridge.overview(input.sessionID),bridge.context(input.sessionID)):'';if(text){if(!input.system.some((part:Data)=>part.type==='text'&&part.text===text))input.system.push({type:'text',text});if(active)await bridge.delivered(input.sessionID);}
  });
  const stream=(async()=>{for await(const event of ctx.event.subscribe({signal:controller.signal})){
   const data=event.data??{};const sid=data.sessionID??data.session?.id??(event.durable?.aggregateID?.startsWith('ses_')?event.durable.aggregateID:undefined);
   if(!sid)continue;
   if(typeof data.session?.parentID==='string')parents.set(sid,data.session.parentID);
+  if(event.type==='session.created') {
+   if(typeof data.parentID==='string')parents.set(sid,data.parentID);
+   await bridge.start(sid);
+  }
   const key=bridge.turns.get(sid);
   if(key&&data.message){
    const info=data.message;const id=info.id??event.id;
-   if(id&&(info.role==='user'?id===key:!info.parentID||info.parentID===key)){
+   if(id&&(info.role==='user'?id===key:info.parentID===key)){
     const pending=messages.get(sid)??new Map();
     pending.set(id,{info:captureEvent({...info,id,timestamp:info.timestamp??info.createdAt??event.timestamp}),parts:info.content??info.parts??'',key});messages.set(sid,pending);
    }

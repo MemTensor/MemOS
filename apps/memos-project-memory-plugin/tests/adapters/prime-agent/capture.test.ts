@@ -28,7 +28,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
       timestamp: new Date(++time).toISOString(), message }; rows.push(row); return row;
   };
   const save = () => writeFile(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
-  return { rows, status, add, save, get service() { return service; },
+  return { rows, status, root, add, save, get service() { return service; },
     restart() { service.close(); service = new PluginService(join(home, 'data'), { home, codexRoots: [] }); service.cloud.call = call; connect(); },
     uploads };
 }
@@ -59,7 +59,6 @@ test('Prime native terminal conversation uploads full tool trace once after idle
   await f.service.sync(); f.restart(); await f.service.sync(); assert.equal(f.uploads.length, 1);
 });
 
-
 test('the unified CLI derives Prime search and space creation identity from its native session', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'pm-prime-cli-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
@@ -73,6 +72,7 @@ test('the unified CLI derives Prime search and space creation identity from its 
       case '/api/events': return {sessionId: 's', conversationId: 't', overview: ''} as T;
       case '/api/search': return {ok: true, status: 'FOUND', data: {content: 'fact'}} as T;
       case '/api/create-context': return {createContext: 'c'} as T;
+      case '/api/bind-context': return {context: 'c'} as T;
       case '/api/create': return {ok: true, status: 'CREATED'} as T;
       default: throw new Error('Unexpected request ' + path);
     }
@@ -80,7 +80,60 @@ test('the unified CLI derives Prime search and space creation identity from its 
   const env = {RLM_SESSION_ID: native, PRIME_AGENT_SESSION_DIR: dir};
   assert.equal((await run(['search', 'question'], request, env)).status, 'FOUND');
   assert.equal((await run(['space', 'create', '--name', 'name', '--domain', 'domain'], request, env)).status, 'CREATED');
-  assert.deepEqual(requests.map(row => row.path), ['/api/events', '/api/search', '/api/create-context', '/api/create']);
-  assert.deepEqual(requests[1]!.body, {sessionId: 's', conversationId: 't', query: 'question'});
-  assert.deepEqual(requests[3]!.body, {context: 'c', name: 'name', domain: 'domain'});
+  assert.deepEqual(requests.map(row => row.path), ['/api/events', '/api/bind-context', '/api/search', '/api/create-context', '/api/create']);
+  assert.deepEqual(requests[1]!.body, {agentType: 'prime-agent', nativeSessionId: native, nativeTurnId: user.id});
+  assert.deepEqual(requests[2]!.body, {context: 'c', query: 'question'});
+  assert.deepEqual(requests[4]!.body, {context: 'c', name: 'name', domain: 'domain'});
+});
+
+test('Prime search uses the exact token already established by native capture', async t => {
+  const f = await fixture(t);
+  const user = f.add({role: 'user', content: 'original question'}); await f.save();
+  f.service.cloud.call = async endpoint => {
+    assert.equal(endpoint, 'search/memory');
+    return {content: 'PERSONAL\nPROJECT'} as any;
+  };
+  const requests: Array<{path: string; body: any}> = [];
+  const request: Request = async <T>(path: string, body: any) => {
+    requests.push({path, body});
+    if(path === '/api/events')return await f.service.event(body) as T;
+    if(path === '/api/bind-context')return await f.service.bindContext(body) as T;
+    if(path === '/api/search')return await f.service.search(body) as T;
+    throw new Error('Unexpected route: ' + path);
+  };
+  const result = await run(['search', 'original question'], request, {RLM_SESSION_ID: 'native', PRIME_AGENT_SESSION_DIR: f.root});
+  assert.equal(result.status, 'FOUND');
+  assert.deepEqual(requests.map(call => call.path), ['/api/events', '/api/bind-context', '/api/search']);
+  assert.equal(requests[1]!.body.nativeTurnId, user.id);
+  const stored = f.service.store.row('SELECT token FROM create_contexts WHERE nativeTurnId=?', String(user.id));
+  assert.equal(requests[2]!.body.context, stored?.token);
+  assert.equal(f.service.store.rows('SELECT token FROM create_contexts').length, 1);
+});
+
+test('Prime search never rereads a newer native user to replace its originating turn', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pm-prime-turn-switch-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const native = 'prime-cli', path = join(dir, native + '.jsonl');
+  const user = {type: 'message', id: 'old-user', parentId: null, timestamp: new Date().toISOString(), message: {role: 'user', content: 'old question'}};
+  const rows = [{type: 'session', id: native, cwd: dir, rlmDepth: 0}, user];
+  await writeFile(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const requests: Array<{path: string; body: any}> = [];
+  const request: Request = async <T>(route: string, body: any) => {
+    requests.push({path: route, body});
+    if(route === '/api/events') {
+      await writeFile(path, [...rows, {...user, id: 'new-user', parentId: user.id, message: {role: 'user', content: 'new question'}}]
+        .map(row => JSON.stringify(row)).join('\n') + '\n');
+      return {sessionId: 'session', conversationId: 'old-turn', overview: ''} as T;
+    }
+    if(route === '/api/bind-context') {
+      assert.deepEqual(body, {agentType: 'prime-agent', nativeSessionId: native, nativeTurnId: user.id});
+      return {context: ''} as T;
+    }
+    if(route === '/api/create-context')return {createContext: 'unwanted-new-user-token'} as T;
+    if(route === '/api/search')return {ok: true, status: 'FOUND', data: {content: 'wrong turn'}} as T;
+    throw new Error(route);
+  };
+  const result = await run(['search', 'old question'], request, {RLM_SESSION_ID: native, PRIME_AGENT_SESSION_DIR: dir});
+  assert.equal(result.status, 'CONTEXT_MISSING');
+  assert.deepEqual(requests.map(call => call.path), ['/api/events', '/api/bind-context']);
 });

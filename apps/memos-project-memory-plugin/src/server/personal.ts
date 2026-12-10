@@ -18,14 +18,14 @@ export function contextScope(service: PluginService, identity: CreationContext) 
 export async function personalMemory(service: PluginService, body: Record<string, unknown>): Promise<PersonalResult> {
     if (typeof body.command !== 'string' || !body.input || typeof body.input !== 'object' || Array.isArray(body.input)
         || Object.keys(body).some(key => !['command', 'input', 'context'].includes(key)))
-        return personalFailure('INVALID_INPUT', '请提供有效的命令和参数');
+        return personalFailure('INVALID_INPUT', 'Provide a valid command and arguments');
     const input = { ...object(body.input) };
     let identity: CreationContext | undefined;
     if ('context' in body) {
         identity = await service.projectContext(body.context);
-        if (!identity) return personalFailure('CONTEXT_MISSING', '当前宿主身份已失效');
+        if (!identity) return personalFailure('CONTEXT_MISSING', 'The current host identity has expired');
         if (['search', 'add', 'list'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
-            return personalFailure('PROJECT_PENDING', '当前会话已绑定项目，请使用项目入口；项目浏览扩展稍后接入');
+            return personalFailure('PROJECT_PENDING', 'This session is project-bound; use the project route. Extended project browsing is not yet available');
     }
     if (['add', 'extract', 'feedback', 'chat'].includes(body.command)) {
         const defaults = service.config.value.personalDefaults ?? {};
@@ -41,7 +41,7 @@ export async function personalMemory(service: PluginService, body: Record<string
     }
     const result = await service.personal.execute(body.command, input);
     if (identity && !await service.projectContext(body.context)) {
-        const failure = personalFailure(['add', 'feedback'].includes(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', '请求期间用户轮已变更，请核对已有回执');
+        const failure = personalFailure(['add', 'feedback'].includes(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
         if (['add', 'feedback'].includes(body.command)) failure.data = result.data;
         return failure;
     }
@@ -57,49 +57,53 @@ function publicCloudConfig(service: PluginService) {
         defaults: { ...value.personalDefaults, user_id: 'memos-cli' } };
 }
 
-export async function adminCommand(service: PluginService, body: Record<string, unknown>): Promise<PersonalResult> {
+export async function adminCommand(service: PluginService, body: Record<string, unknown>, hostContext?: unknown): Promise<PersonalResult> {
     const success = (data: unknown): PersonalResult => ({ ok: true, status: 'OK', data, error: null });
     if (typeof body.command !== 'string' || !body.input || typeof body.input !== 'object' || Array.isArray(body.input)
         || Object.keys(body).some(key => !['command', 'input'].includes(key)))
-        return personalFailure('INVALID_INPUT', '管理命令参数无效');
+        return personalFailure('INVALID_INPUT', 'Invalid administration arguments');
     const input = object(body.input);
     try {
+        if (hostContext !== undefined && !await service.projectContext(hostContext))
+            return personalFailure('CONTEXT_MISSING', 'This tool execution context has expired');
         if (body.command === 'init' || body.command === 'uninstall') {
             if (typeof input.agent !== 'string' || Object.keys(input).some(key => key !== 'agent'))
-                return personalFailure('INVALID_INPUT', '请用 --agent 指定宿主');
+                return personalFailure('INVALID_INPUT', 'Specify the host with --agent');
             const profile = profiles.find(item => item.id === input.agent || item.command === input.agent);
-            if (!profile) return personalFailure('INVALID_INPUT', '不支持的宿主');
+            if (!profile) return personalFailure('INVALID_INPUT', 'Unsupported host');
             const connection = body.command === 'init' ? await service.personal.probe() : null;
+            if (hostContext !== undefined && !await service.projectContext(hostContext))
+                return personalFailure('CONTEXT_MISSING', 'This tool execution context has expired');
             if (connection && !connection.ok) return connection;
             return success({ installation: await service.changeAdapter(profile.id, body.command === 'uninstall'), ...(connection ? { connection } : {}) });
         }
         const configuration = publicCloudConfig(service);
         if (body.command === 'config show') {
-            if (Object.keys(input).length) return personalFailure('INVALID_INPUT', 'config show 不接受参数');
+            if (Object.keys(input).length) return personalFailure('INVALID_INPUT', 'config show does not accept arguments');
             return success(configuration);
         }
         if (typeof input.key !== 'string' || Object.keys(input).some(key => !['key', 'value'].includes(key)))
-            return personalFailure('INVALID_INPUT', '请提供配置项名');
+            return personalFailure('INVALID_INPUT', 'Provide a configuration key');
         const [section, key, extra] = input.key.split('.');
         const defaults = ['user_id', 'conversation_id', 'framework', 'agent_id', 'app_id', 'run_id', 'multi_view_enabled'];
         const supported = !extra && (section === 'platform' && ['api_key', 'base_url'].includes(key!)
             || section === 'defaults' && defaults.includes(key!));
-        if (!supported) return personalFailure('INVALID_INPUT', '未知配置项：' + input.key);
+        if (!supported) return personalFailure('INVALID_INPUT', 'Unknown configuration key: ' + input.key);
         if (body.command === 'config get') return success({ key: input.key, value: object(object(configuration)[section!])[key!] ?? null });
-        if (body.command !== 'config set' || !Object.hasOwn(input, 'value')) return personalFailure('INVALID_INPUT', '请提供配置值');
+        if (body.command !== 'config set' || !Object.hasOwn(input, 'value')) return personalFailure('INVALID_INPUT', 'Provide a configuration value');
         if (section === 'defaults') {
             if (key === 'user_id') {
-                if (input.value !== 'memos-cli') return personalFailure('INVALID_INPUT', 'user_id 固定为 memos-cli');
+                if (input.value !== 'memos-cli') return personalFailure('INVALID_INPUT', 'user_id is fixed to memos-cli');
             } else {
                 let value: unknown = input.value;
                 if (key === 'multi_view_enabled') {
                     if (typeof value === 'string' && ['true', 'false'].includes(value)) value = value === 'true';
-                    if (typeof value !== 'boolean') return personalFailure('INVALID_INPUT', '配置值须为 true 或 false');
-                } else if (typeof value !== 'string') return personalFailure('INVALID_INPUT', '配置值须为字符串');
+                    if (typeof value !== 'boolean') return personalFailure('INVALID_INPUT', 'The configuration value must be true or false');
+                } else if (typeof value !== 'string') return personalFailure('INVALID_INPUT', 'The configuration value must be a string');
                 service.configure({ personalDefaults: { ...service.config.value.personalDefaults, [key!]: value } });
             }
         } else {
-            if (typeof input.value !== 'string') return personalFailure('INVALID_INPUT', '配置值须为字符串');
+            if (typeof input.value !== 'string') return personalFailure('INVALID_INPUT', 'The configuration value must be a string');
             service.configure(key === 'api_key' ? { apiKey: input.value } : { baseUrl: input.value });
         }
         return success({ key: input.key, value: object(object(publicCloudConfig(service))[section!])[key!] ?? null });

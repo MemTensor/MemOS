@@ -1,32 +1,32 @@
-# 知识库生命周期：创建与删除
+# Knowledge-base lifecycle: creation and removal
 
-## 创建知识库
-
-```sh
-memos kb create --name '接口资料库' --description '已发布的接口文档' --format json
-```
-
-`--name` 必选，`--description` 选填。名称由用户提供；未提供时问“新知识库叫什么名称？”，不要求同时提供描述，不用项目目录名猜名称。只有描述缺失时直接执行。用户只回复名称时继续原创建请求，不重复确认。
-
-读取实际回执中的知识库 ID，保留供后续文件操作引用；旧云 Skill 使用 `knowledgebase_id`，最终嵌套位置以真实输出为准。若成功响应缺少可用 ID，说明标识未确认，不猜 ID 或再次创建。同名不证明是同一个知识库。
-
-例：用户要求“建一个知识库，叫接口资料库” → 直接 create；用户随后说“把这份文档加进去” → 明确指向该库时复用创建回执 ID，不让用户重抄。
-
-## 删除整个知识库
+## Create
 
 ```sh
-memos kb remove '<真实 KB ID>' --format json
+memos kb create --name 'API documentation' --description 'Published API documents' --format json
 ```
 
-KB ID 是位置参数，不是 `--kb-id`。此操作目标为整个知识库及库内文件；用户只要求删某份文件时使用 delete-file，不能升级为整库删除。
+`--name` is required; `--description` is optional. Ask for a missing name without also requiring a description or guessing from the project directory. A missing description alone must not delay execution. A reply supplying only the name continues the original request without another confirmation.
 
-- 用户明确要求删除确定 ID 的知识库：按授权执行，无需重复确认。
-- “清理资料库”“删旧的”等对象或范围不明：先说明整库删除范围并确定具体 KB；不能根据同名或当前项目绑定猜目标。
-- 只有名称，没有可信 ID 映射：请用户提供 KB ID。list-file 自身就需要 KB ID，不能用它发现未知知识库。
-- 不宣称删除 KB 会解绑 Space、卸载 Agent 或删除全部项目记忆；这些不是该命令的已确认语义。
+Keep the actual returned KB ID for later file operations. Older cloud Skills use `knowledgebase_id`; follow the real response nesting. If success lacks a usable ID, report that it is unconfirmed without guessing or creating again. Matching names do not prove the same KB.
 
-## 结果与异常
+If the user creates a named KB and then asks to add a document to it, reuse its trusted receipt ID when the reference is clear rather than asking them to retype it.
 
-成功时报告实际操作及目标 KB ID；不把 HTTP 请求已发出当作删除完成。具体返回字段、整库删除的服务端完成时点和级联行为需融合联调确认，不补造状态枚举。
+## Remove an entire KB
 
-认证、权限或输入失败时说明具体原因；不要更换账户、默认库或创建替代库。超时或断连造成创建／删除结果不明时保留已有回执并说明未知，不自动重发。当前六命令没有 KB 创建／删除任务恢复查询命令，不虚构轮询入口。
+```sh
+memos kb remove '<real KB ID>' --format json
+```
+
+KB ID is positional, not `--kb-id`. This targets the entire KB and its files. Use delete-file for a request to remove only a file; do not broaden it to whole-KB removal.
+
+- Execute an explicit request to delete a known KB without repeating confirmation.
+- Clarify vague cleanup requests and establish the specific KB and whole-KB scope; do not guess from names or project bindings.
+- Without a trusted name-to-ID mapping, request the KB ID. list-file itself requires one and cannot discover unknown KBs.
+- Do not claim KB removal unbinds Spaces, uninstalls Agents, or clears project memory.
+
+## Results and errors
+
+Report actual operations and IDs. Sending an HTTP request does not prove deletion. Exact response fields, completion timing, and cascading behavior need integration confirmation; do not invent status enums.
+
+Explain authentication, permission, or input failures without switching accounts/default KBs or creating substitutes. Preserve receipts and unknown outcomes after timeouts or lost connections; do not resend automatically. These six commands provide no KB creation/removal recovery-query command, so do not invent polling routes.

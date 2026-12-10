@@ -455,7 +455,7 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                 return false;
             });
             if (!records.some(record => !isTraceControl(record) && allowed.has(JSON.stringify({nativeSessionId:source.nativeSessionId,sourceId:record.sourceId})))) continue;
-            const existing = records.map(record => this.store.row('SELECT id,conversationId,raw,message FROM traces WHERE sessionId=? AND sourceId=?', session.id, record.sourceId));
+            const existing = records.map(record => this.store.row('SELECT id,conversationId,raw,message FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, record.sourceId));
             if (source.doubao) this.checkStoredDoubao(session.id, item);
             const conversations = new Set(existing.flatMap(record => record?.conversationId ? [String(record.conversationId)] : []));
             const knownTurn = conversations.size === 1 ? this.store.row('SELECT id FROM turns WHERE id=?', [...conversations][0]!) : undefined;
@@ -467,13 +467,13 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                 if (Array.isArray(object(input.raw).bindCallIds)) record.raw = { ...object(record.raw), bindCallIds: object(input.raw).bindCallIds };
                 if (existing[index] && this.store.restoreTrace(Number(existing[index]!.id), record)) continue;
                 if (scope.agentType === 'workbuddy' && this.store.mergeWorkBuddyTrace(session, record)) {
-                    const merged = this.store.row("SELECT json_extract(message,'$.chat_time') AS time FROM traces WHERE sessionId=? AND sourceId=?", session.id, input.sourceId);
+                    const merged = this.store.row("SELECT json_extract(message,'$.chat_time') AS time FROM traces WHERE sessionId=? AND sourceId=source_key(?)", session.id, input.sourceId);
                     if (record.message.chat_time && merged?.time !== record.message.chat_time) consistent = false;
                     continue;
                 }
                 if (existing[index] && record.message.chat_time !== JSON.parse(String(existing[index]!.message)).chat_time) consistent = false;
                 this.store.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
-                    .run(session.id, String(turn.id), record.sourceId, JSON.stringify(record.raw), JSON.stringify(record.message), new Date().toISOString());
+                    .run(session.id, String(turn.id), this.store.sourceKey(record.sourceId), JSON.stringify(record.raw), JSON.stringify(record.message), new Date().toISOString());
             }
             this.store.db.prepare('UPDATE turns SET completedAt=COALESCE(completedAt,?) WHERE id=?').run(item.completedAt, String(turn.id));
         }
@@ -484,13 +484,13 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
         return createHash('sha256').update(JSON.stringify(turn)).digest('hex');
     }
     private checkStoredDoubao(sessionId: string, turn: HistoricalTurn) {
-        const stored = this.store.rows('SELECT t.sourceId,t.message FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey=?', sessionId, turn.key);
+        const stored = this.store.rows('SELECT t.sourceId,t.message FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey=turn_key(?)', sessionId, turn.key);
         const rows = new Map(turn.records.map(input => {
             const record = isTraceControl(input) ? input : stripImages(normalizeTaskTrace('doubao-work', input));
             return [input.sourceId, JSON.stringify(record?.message)];
         }));
         if (stored.some(row => rows.get(String(row.sourceId)) !== row.message)
-            || turn.records.some(record => this.store.row('SELECT 1 FROM traces t LEFT JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND t.sourceId=? AND u.nativeKey IS NOT ?', sessionId, record.sourceId, turn.key)))
+            || turn.records.some(record => this.store.row('SELECT 1 FROM traces t LEFT JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND t.sourceId=source_key(?) AND u.nativeKey IS NOT turn_key(?)', sessionId, record.sourceId, turn.key)))
             throw new Error('豆包工作历史轨迹与已有本地记录冲突，请重新扫描');
     }
     async *materializeSessions(scopeId: string) {

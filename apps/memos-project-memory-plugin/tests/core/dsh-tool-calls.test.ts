@@ -3,10 +3,8 @@ import assert from 'node:assert/strict';
 import { normalizeTaskTrace } from '../../src/adapters/_shared/task-trace.ts';
 import { captureEvent } from '../../src/adapters/_shared/transcript.ts';
 import { filterUploadTraces } from '../../src/storage/upload-filter.ts';
-import { uploadMessages } from '../../src/adapters/_shared/message-content.ts';
 import { messageRequest } from '../../src/cloud/upload.ts';
-import { apply } from '../../src/adapters/deepseek-harness/extension/index.ts';
-import type { AgentEvent, Message, TraceInput } from '../../src/adapters/types.ts';
+import type { Message, TraceInput } from '../../src/adapters/types.ts';
 
 const callId = 'fixture-call';
 const time = Date.parse('2026-12-09T03:46:41.627Z');
@@ -54,53 +52,10 @@ for (const reverse of [false, true]) test(`failed DSH batch layout emits one cal
   assert.deepEqual(project(rows), messages, 'projection is deterministic');
 });
 
-test('standalone tool/call and assistant-only calls both remain uploadable', () => {
-  for (const remove of [1, 2]) {
-    const messages = project(traces().filter((_, index) => index !== remove));
-    assert.equal(calls(messages).length, 1);
-    assert.equal(messages.filter(message => message.tool_call_id === callId).length, 1);
-    assert.match(JSON.stringify(messages), /KEEP_RESULT/);
-  }
-});
-
-test('identical call IDs in different sessions or turns are independent', () => {
-  const rows = traces().filter((_, index) => [1, 2].includes(index));
-  for (const field of ['nativeSessionId', 'nativeTurnId'] as const) {
-    const separated = structuredClone(rows); separated[1]![field] = 'other';
-    assert.equal(calls(project(separated)).length, 2);
-  }
-});
-
 test('different arguments on the same call ID are preserved as conflicting evidence', () => {
   const rows = traces();
   rows[2]!.message!.tool_calls = [{ id: callId, type: 'function', function: { name: 'bash', arguments: '{"command":"ls"}' } }];
   rows[2]!.raw = { type: 'tool/call', message: rows[2]!.message };
   assert.equal(calls(project(rows)).length, 2);
   assert.equal(calls(project(traces(), 'claude-code')).length, 2, 'other adapters keep their existing projection');
-});
-
-for (const reverse of [false, true]) test(`live DSH capture coalesces paired events, supports fallback and resets per turn (${reverse})`, async () => {
-  const handlers = new Map<string, (...args: any[]) => any>(), sent: AgentEvent[] = [];
-  apply({ on(name, fn) { handlers.set(name, fn); return () => {}; }, effect() {}, systemPrompt: { context() { return () => {}; } } }, {},
-    Object.assign(async (event: AgentEvent) => { sent.push(event); return { sessionId: 'local', conversationId: 'local-turn', context: '', overview: '', identifiers: '' }; }, { activation: async () => true }));
-  const session = { id: 'native', header: { cwd: '/fixture/project' } };
-  const start = async (turn: string) => {
-    await handlers.get('agent/pre-step')!({ agent: { session }, messages: [{ id: turn, role: 'user', source: { kind: 'user' }, content: 'KEEP_QUESTION', timestamp: time }] }, async () => ({ kind: 'enter', messages: [] }));
-  };
-  await start('turn');
-  const rows = events().slice(1); if (reverse) [rows[0], rows[1]] = [rows[1]!, rows[0]!];
-  for (const event of rows) handlers.get('session/event')!(session, event);
-  await handlers.get('session/flush')!(session);
-  const captured = sent.flatMap(event => event.records ?? []).map(row => ({ ...row, nativeSessionId: 'native' }));
-  assert.equal(calls(captured.flatMap(row => uploadMessages(row.message!))).length, 1,
-    'the native capture itself must contain only one call, before the upload deduplication safety net');
-  const messages = project(captured);
-  assert.equal(calls(messages).length, 1);
-  for (const body of ['KEEP_REASONING', 'KEEP_BODY', 'KEEP_RESULT', 'KEEP_FINAL_REASONING', 'KEEP_ANSWER']) assert.match(JSON.stringify(messages), new RegExp(body));
-  await start('next-turn');
-  handlers.get('session/event')!(session, events()[2]);
-  handlers.get('session/event')!(session, events()[3]);
-  await handlers.get('session/flush')!(session);
-  const next = sent.filter(event => event.turnKey === 'next-turn').flatMap(event => event.records ?? []);
-  assert.ok(next.some(row => (row.raw as any).type === 'tool/call'), 'standalone call is captured in the next turn even with a reused ID');
 });

@@ -8,6 +8,7 @@ import { LOCAL_API_VERSION, currentRuntimeRevision } from '../runtime/revision.t
 import { maxBodyBytes } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
 import { memorySpaces, memoryPage } from './memory-browser.ts';
+import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
 
 const maxBusinessRequests = 16;
 const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
@@ -30,7 +31,7 @@ export function createLocalServer(service: PluginService) {
         if (business && (active >= maxBusinessRequests || (!hook && ordinary >= maxBusinessRequests - 1))) {
             req.resume();
             res.setHeader('Retry-After', '1');
-            return json({ error: '本地服务繁忙，请稍后重试' }, 503);
+            return json({ error: 'The local service is busy; retry later' }, 503);
         }
         if (business) {
             active++;
@@ -46,7 +47,7 @@ export function createLocalServer(service: PluginService) {
                 const tooLarge = () => {
                     // Discard the remaining stream so the sender can read the early response.
                     req.resume();
-                    json({ error: '本地请求体超过 2 MiB' }, 413);
+                    json({ error: 'Local request body exceeds 2 MiB' }, 413);
                 };
                 if (Number(req.headers['content-length']) > maxBodyBytes) return tooLarge();
                 const chunks: Buffer[] = [];
@@ -57,6 +58,13 @@ export function createLocalServer(service: PluginService) {
                     chunks.push(chunk);
                 }
                 body = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8') || '{}');
+            }
+            const rawDeadline = req.headers['x-memos-deadline-at'];
+            if (hookPosts.has(path) && typeof rawDeadline === 'string') {
+                const deadlineAt = Number(rawDeadline);
+                if (!Number.isFinite(deadlineAt)) return json({ error: 'Invalid context preparation deadline' }, 400);
+                body.deadlineAt = Math.min(deadlineAt, Date.now() + contextWorkMs);
+                throwIfExpired(body.deadlineAt);
             }
             await dispatchApi(service, req.method, url, body, json, runtimeRevision, req.headers['x-memos-context']);
         } catch (error) {
@@ -111,7 +119,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     const diagnostic = path.match(/^\/api\/diagnostics\/([^/]+)$/);
     if (diagnostic && method === 'GET') {
         const record = service.store.cloudDiagnostics.detail(decodeURIComponent(diagnostic[1]!));
-        return record ? json(record) : json({ error: '诊断记录不存在' }, 404);
+        return record ? json(record) : json({ error: 'Diagnostic record not found' }, 404);
     }
     if (path === '/api/create-context' && method === 'POST')
         return json(await service.createContext(body as import('../storage/create-contexts.ts').CreationIdentity));
@@ -131,13 +139,13 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(service.config.public());
     if (path === '/api/config/reveal-key' && method === 'POST') {
         if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length)
-            return json({ error: '此操作不接受参数' }, 400);
+            return json({ error: 'This operation does not accept arguments' }, 400);
         return json({ apiKey: service.config.value.apiKey });
     }
     if (path === '/api/personal-memory' && method === 'POST')
         return json(await personalMemory(service, body));
     if (path === '/api/admin' && method === 'POST')
-        return json(await adminCommand(service, body));
+        return json(await adminCommand(service, body, hostContext));
     if (path === '/api/activation' && method === 'GET')
         return json({ active: await service.activation({ agentType: url.searchParams.get('agentType') ?? '', cwd: url.searchParams.get('cwd') ?? '',
             nativeSessionId: url.searchParams.get('nativeSessionId') ?? undefined, parentNativeSessionId: url.searchParams.get('parentNativeSessionId') ?? undefined }) });
@@ -145,7 +153,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(service.configure(body));
     if (path === '/api/connection-test' && method === 'POST') {
         if (body.spaceId !== undefined && typeof body.spaceId !== 'string')
-            return json({ error: 'Space ID 须为字符串' }, 400);
+            return json({ error: 'Space ID must be a string' }, 400);
         return json(await service.cloud.probe(body.spaceId));
     }
     if (path === '/api/projects' && method === 'GET')
@@ -182,15 +190,15 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         await service.refreshSessionTitles();
         const projectId = url.searchParams.get('projectId');
         if (Boolean(projectId) === (url.searchParams.get('scope') === 'unassigned'))
-            return json({ error: '请选择项目或未归属范围' }, 400);
+            return json({ error: 'Select a project or the unassigned scope' }, 400);
         const { page, size } = pagination(url.searchParams);
         const result = service.sessionPage(projectId, page, size);
-        return result ? json(result) : json({ error: '项目不存在' }, 404);
+        return result ? json(result) : json({ error: 'Project not found' }, 404);
     }
     if (path.startsWith('/api/sessions/') && method === 'GET') {
         await service.refreshSessionTitles();
         const id = decodeURIComponent(path.slice('/api/sessions/'.length));
-        if (!service.visibleSession(id)) return json({ error: '会话不存在' }, 404);
+        if (!service.visibleSession(id)) return json({ error: 'Session not found' }, 404);
         const { page, size } = pagination(url.searchParams);
         return json(service.store.sessionDetail(id, page, size, url.searchParams.get('unit') === 'turn' ? 'turn' : 'trace'));
     }
@@ -202,8 +210,11 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     }
     if (path === '/api/add' && method === 'POST')
         return json(await service.add(body));
-    if (path === '/api/search' && method === 'POST')
+    if (path === '/api/search' && method === 'POST') {
+        if (typeof body.context !== 'string' || !body.context.trim() || 'sessionId' in body || 'conversationId' in body)
+            return json({ ok: false, status: 'CONTEXT_MISSING', data: null, error: { message: 'Retrieval requires valid context supplied by the current tool execution' } });
         return json(await service.search(body));
+    }
     if (path === '/api/sync' && method === 'POST') {
         await service.sync();
         return json({ ok: true });

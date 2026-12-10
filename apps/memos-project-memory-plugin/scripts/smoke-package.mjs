@@ -43,7 +43,7 @@ try {
   MCP_VM_CONVERSATION_ID:'',DOUBAO_OFFICE_ANSWER_MESSAGE_ID:''};
  for (const [args,status] of [
   [['search','package check'],'CONTEXT_MISSING'],[['search','--query','package check'],'CONTEXT_MISSING'],
-  [['add','package check'],'CONTEXT_MISSING'],[['space','list'],'UNAVAILABLE'],
+  [['add','package check'],'CONTEXT_MISSING'],[['space','list'],'CONTEXT_MISSING'],
   [['space','list','--bound'],'INVALID_INPUT'],
  ]) {
   await assert.rejects(exec(cli,args,{env:cliEnv}), error => {
@@ -57,6 +57,15 @@ try {
  const settings=JSON.parse(await readFile(join(home,'.claude/settings.json'),'utf8'));
  assert.ok(JSON.stringify(settings).includes('dist/adapters/claude-code/index.js'));assert.ok(!JSON.stringify(settings).includes('/src/'));
  await uninstallAdapter('claude-code',{home,cwd:root});
+ await installAdapter('codex-cli',{home,cwd:root});
+ const codexConfig=await readFile(join(home,'.codex/config.toml'),'utf8');
+ assert.match(codexConfig,/\[mcp_servers\.memos\]/);
+ assert.match(codexConfig,/dist\/adapters\/codex-cli\/mcp\.js/);
+ const {handleCodexMcp}=await import(pathToFileURL(join(pkg,'dist/adapters/codex-cli/mcp.js')));
+ const tools=await handleCodexMcp({jsonrpc:'2.0',id:1,method:'tools/list'});
+ assert.deepEqual(Object.keys(tools.result.tools[0].inputSchema.properties),['args']);
+ await uninstallAdapter('codex-cli',{home,cwd:root});
+ assert.doesNotMatch(await readFile(join(home,'.codex/config.toml'),'utf8'),/\[mcp_servers\.memos\]/);
  const qwenwork=await installAdapter('qwenwork-cn',{home,cwd:root,skillDirectory:join(home,'.qwenworkcn/identities','a'.repeat(64),'skills')});
  assert.equal(qwenwork.files.filter(path=>path.endsWith('/SKILL.md')).length,4);
  const qwenSettings=JSON.parse(await readFile(join(home,'.qwenworkcn/settings.json'),'utf8'));

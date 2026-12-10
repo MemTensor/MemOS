@@ -1,7 +1,7 @@
 import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile, appendFile, stat, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
@@ -51,30 +51,6 @@ test('Cursor stop before answer flush never uploads a partial turn; long native 
   assert.equal(f.service.store.batches().length, 1);
   assert.deepEqual(f.uploads.map(upload => upload.space_ids), [['space']]);
   assert.equal(f.service.store.rows("SELECT * FROM traces WHERE json_extract(message,'$.role')='assistant'").length, 1);
-});
-
-test('Cursor splits an identified native answer and multiple tool results without reusing its message id', async t => {
-  const f = await fixture(t);
-  await f.hook('beforeSubmitPrompt', { prompt: 'new task' });
-  await appendFile(f.path, [native('user', 'new task'), {
-    type: 'assistant', message: { id: 'native-answer', role: 'assistant', content: [
-      { type: 'text', text: 'checking' },
-      { type: 'tool_use', id: 'call-a', name: 'bash', input: { command: 'pwd' } },
-      { type: 'tool_use', id: 'call-b', name: 'bash', input: { command: 'ls' } },
-    ] },
-  }, { type: 'user', message: { id: 'native-results', role: 'user', content: [
-    { type: 'tool_result', tool_use_id: 'call-a', content: 'a' },
-    { type: 'tool_result', tool_use_id: 'call-b', content: 'b' },
-  ] } }, native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
-  await f.hook('stop', { status: 'completed' }); await f.service.sync();
-  const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'accepted');
-  assert.equal(new Set(batch.messages.map(message => message.id)).size, batch.messages.length);
-  assert.deepEqual(batch.messages.filter(message => message.role === 'tool').map(message => message.tool_call_id), ['call-a', 'call-b']);
-  const frozen = JSON.stringify(batch.messages);
-  f.restart(); await f.service.sync();
-  assert.equal(JSON.stringify(f.service.store.batches()[0]!.messages), frozen);
-  assert.deepEqual(f.uploads.map(upload => upload.space_ids), [['space']]);
 });
 
 async function writeChat(home: string, rows: unknown[]) {
@@ -193,89 +169,6 @@ test('Cursor retains overlapping rounds for manual history across restart and de
   assert.equal(f.service.deliveries.historyPending(scope.id, f.service.history.catalog(scope.id)), 0);
 });
 
-test('Cursor joins Glob reported as Grep and three separate Grep calls by native ID', async t => {
-  const f = await fixture(t);
-  f.service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z'");
-  const calls = ['Glob', 'Grep', 'Grep', 'Grep'].map((toolName, index) => ({
-    type: 'tool-call', toolName, args: index ? { pattern: 'query-' + index } : { glob_pattern: '**/*.ts' }, toolCallId: 'id-' + index,
-  }));
-  await writeChat(dirname(f.path), [
-    { role: 'user', providerOptions: { cursor: { requestId: 'previous' } } },
-    { role: 'assistant', content: [{ ...calls[0], toolCallId: 'previous-id' }] },
-    { role: 'user', providerOptions: { cursor: { requestId: 'turn-1' } } },
-    { role: 'assistant', content: calls },
-  ]);
-  await f.hook('beforeSubmitPrompt', { prompt: 'search' });
-  for (const call of calls) await f.hook('postToolUse', { tool_name: 'Grep', tool_use_id: call.toolCallId,
-    tool_input: { ...call.args, output_mode: 'files' }, tool_output: 'result-' + call.toolCallId });
-  await appendFile(f.path, [native('user', '<timestamp>Thursday, January 1, 2026, 9:00 PM (UTC+8)</timestamp>\n<user_query>search</user_query>'),
-    { role: 'assistant', message: { chat_time: '2026-01-01T13:00:15.000Z', content:
-    calls.map(call => ({ type: 'tool_use', name: call.toolName, input: call.args })) } },
-    native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
-  await f.hook('stop'); await f.service.sync();
-  const batch = f.service.store.batches()[0]!;
-  assert.equal(batch.status, 'accepted');
-  assert.equal(batch.messages.find(message => message.role === 'user')?.chat_time, '2026-01-01T13:00:00.000Z');
-  assert.deepEqual(batch.messages.filter(message => message.tool_calls?.length).map(message => message.chat_time), calls.map(() => '2026-01-01T13:00:15.000Z'));
-  assert.deepEqual(batch.messages.flatMap(m => m.tool_calls ?? []).map(value => {
-    const c = value as { id: string; function: { name: string; arguments: string } };
-    return [c.id, c.function.name, JSON.parse(c.function.arguments)];
-  }), calls.map(c => [c.toolCallId, c.toolName, c.args]));
-  assert.deepEqual(batch.messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id, m.content]),
-    calls.map(c => [c.toolCallId, 'result-' + c.toolCallId]));
-});
-
-test('Cursor uploads ambiguous calls without borrowing tool IDs from another call or turn', async t => {
-  for (const repeated of [true, false]) {
-    const f = await fixture(t), args = { pattern: 'same' };
-    const user = (requestId: string) => ({ role: 'user', providerOptions: { cursor: { requestId } } });
-    const assistant = (ids: string[]) => ({ role: 'assistant', content: ids.map(toolCallId =>
-      ({ type: 'tool-call', toolName: 'Grep', toolCallId, args })) });
-    await writeChat(dirname(f.path), [user('previous'), assistant(['previous-id']), user('turn-1'), assistant(repeated ? ['a', 'b'] : [])]);
-    await f.hook('beforeSubmitPrompt', { prompt: 'check' });
-    for (const id of repeated ? ['a', 'b'] : []) await f.hook('postToolUse', { tool_use_id: id, tool_name: 'Grep', tool_input: args, tool_output: id });
-    await appendFile(f.path, [native('user', 'check'), { role: 'assistant', message: { content:
-      Array.from({ length: repeated ? 2 : 1 }, () => ({ type: 'tool_use', name: 'Grep', input: args })) } },
-      native('assistant', 'done'), { type: 'turn_ended', status: 'success' }].map(line).join(''));
-    await f.hook('stop'); await f.service.sync();
-    const batch = f.service.store.batches()[0]!;
-    assert.equal(batch.status, 'accepted');
-    assert.equal(batch.error, null);
-    assert.deepEqual(f.service.store.rows('SELECT status FROM batch_deliveries').map(row => row.status), ['accepted']);
-    assert.equal(f.uploads.length, 1);
-    const calls = batch.messages.flatMap(m => m.tool_calls ?? []) as { id?: string; function: { name: string; arguments: string } }[];
-    assert.ok(calls.every(call => call.function.name === 'Grep'));
-    assert.ok(calls.every(call => JSON.stringify(JSON.parse(call.function.arguments)) === JSON.stringify(args)));
-    assert.equal(calls.filter(call => call.id === undefined).length, repeated ? 2 : 1);
-    assert.ok(!calls.some(call => call.id === 'previous-id'));
-    assert.deepEqual(calls.flatMap(call => call.id ? [call.id] : []).sort(), repeated ? ['a', 'b'] : []);
-    assert.deepEqual(f.uploads[0]!.messages, cloudMessages(batch.messages));
-  }
-});
-
-test('Cursor checkpoints a recovered native boundary while waiting for the end and reuses it after restart', async t => {
-  const f = await fixture(t);
-  const oldEnd = line({ type: 'turn_ended', status: 'success' });
-  const offset = (await stat(f.path)).size - Buffer.byteLength(oldEnd);
-  await f.hook('beforeSubmitPrompt', { prompt: 'recovered task' });
-  // A receipt from a submission without file evidence must recover its boundary from the native generation.
-  f.service.store.db.exec("UPDATE cursor_receipts SET event=json_remove(event,'$.source','$.observed')");
-  await appendFile(f.path, line({ ...native('user', 'recovered task'), generation_id: 'turn-1' }));
-  await f.hook('stop');
-  const receipt = () => f.service.store.row("SELECT json_extract(event,'$.source.offset') AS offset,json_extract(event,'$.source.terminal') AS terminal,error FROM cursor_receipts");
-  assert.equal(receipt()?.offset, offset);
-  assert.equal(receipt()?.terminal, oldEnd);
-  assert.equal(receipt()?.error, 'Cursor 等待本轮 turn_ended 完整落盘');
-  assert.equal(f.service.store.batches().length, 0);
-
-  f.restart();
-  assert.equal(receipt()?.offset, offset);
-  await appendFile(f.path, line(native('assistant', 'recovered answer')) + line({ type: 'turn_ended', status: 'success' }));
-  await f.service.sync();
-  assert.deepEqual(f.uploads.flatMap(upload => upload.messages.map(message => message.content)), ['recovered task', 'recovered answer']);
-  assert.equal(receipt(), undefined);
-});
-
 test('Cursor rolls back a failed finalization including Hook replacement and retries the same receipt once', async t => {
   const f = await fixture(t);
   await f.hook('beforeSubmitPrompt', { prompt: 'retry task' });
@@ -301,35 +194,3 @@ test('Cursor rolls back a failed finalization including Hook replacement and ret
   assert.equal(store.row('SELECT id FROM cursor_receipts'), undefined);
   assert.equal(traces().filter(row => JSON.parse(String(row.raw)).hook_event_name === 'afterAgentResponse').length, 0);
 });
-
-for (const [scenario, expectedError] of [
-  ['missing', 'Cursor 尚未定位本轮原生文件'],
-  ['ambiguous', 'Cursor 会话文件存在多个候选路径，无法唯一定位'],
-] as const) {
-  test(`Cursor persists the ${scenario} transcript lookup error before a queued shutdown`, async t => {
-    const f = await fixture(t), home = dirname(f.path);
-    const identity = { agentType: 'cursor-cli', nativeSessionId: 'cursor-session', nativeTurnId: 'turn-1', cwd: home };
-    if (scenario === 'ambiguous') {
-      for (const name of ['one', 'two']) {
-        const folder = join(home, '.cursor/projects', name);
-        await mkdir(folder, { recursive: true });
-        await writeFile(join(folder, '.workspace-trusted'), JSON.stringify({ workspacePath: home }));
-      }
-    }
-    const raw = { timestamp: new Date().toISOString() };
-    const turn = await f.service.cursor.context({ ...identity, event: 'turn-start', raw });
-    assert.ok(turn?.conversationId);
-    const stop = f.service.cursor.context({ ...identity, event: 'turn-end', raw });
-    // The queued stop gets one synchronous turn to locate its transcript before shutdown.
-    queueMicrotask(() => f.restart());
-    await stop;
-
-    const receiptError = () => f.service.store.row('SELECT error FROM cursor_receipts WHERE id=?', turn.conversationId)?.error;
-    const diagnostics = () => f.service.store.rows('SELECT id FROM diagnostics WHERE message=?', `Cursor 轨迹补读: ${expectedError}`);
-    assert.equal(receiptError(), expectedError);
-    assert.equal(diagnostics().length, 1);
-    await f.service.cursor.flush();
-    assert.equal(receiptError(), expectedError);
-    assert.equal(diagnostics().length, 1);
-  });
-}

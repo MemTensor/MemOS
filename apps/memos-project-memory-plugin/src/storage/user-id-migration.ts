@@ -1,10 +1,11 @@
+import { internalId } from './internal-ids.ts';
 import { chmodSync, existsSync } from 'node:fs';
 import type { Configuration } from '../config/config.ts';
 import type { Store } from './store.ts';
 
 /** Change only the proven same-account connection; URL or Key overrides never acquire legacy bindings. */
 export function migrateUserId(store: Store, config: Configuration) {
-    const previous = config.previousConnectionIdentity, next = config.migratedConnectionIdentity;
+    const previous = config.previousConnectionIdentity && internalId('connection', config.previousConnectionIdentity), next = config.migratedConnectionIdentity && internalId('connection', config.migratedConnectionIdentity);
     if (!previous || !next) return;
     const tables = ['bindings', 'batches', 'space_domains', 'create_space_boundaries', 'project_overviews', 'batch_deliveries'];
     const existing = tables.filter(table => store.rows(`PRAGMA table_info(${table})`).some(column => column.name === 'connectionId'));

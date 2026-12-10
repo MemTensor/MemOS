@@ -85,7 +85,7 @@ export class ClaudeCapture {
         const terminal = event.event === 'turn-end' || event.event === 'session-end';
         if (terminal) {
           const key = event.nativeTurnId ?? event.turnKey ?? records.at(-1)!.nativeTurnId;
-          if (event.event === 'turn-end' && this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=?', session.id, key!)?.completedAt) {
+          if (event.event === 'turn-end' && this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, key!)?.completedAt) {
             this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id));
             continue;
           }

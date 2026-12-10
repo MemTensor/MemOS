@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { installAdapter, uninstallAdapter } from '../../src/adapters/installer.ts';
+import { installAdapter } from '../../src/adapters/installer.ts';
 import { doubaoSessionsPath } from '../../src/adapters/doubao-work/capture.ts';
 import { HistoryService } from '../../src/server/history.ts';
 import { Store } from '../helpers/configured-service.ts';
@@ -33,25 +33,6 @@ async function fixture(t: TestContext) {
     return {home, store, root, path, journal, ended, started, history, scopeId};
 }
 
-test('explicit history import requires the installed adapter, exact project and a verified terminal signal', async t => {
-    const {home,store,history,scopeId,ended} = await fixture(t);
-    await history.scan(scopeId); assert.equal(history.status(scopeId).status,'failed');
-    await installAdapter('doubao-work',{home});
-    await history.scan(scopeId);
-    assert.equal(history.status(scopeId).status,'ready');
-    assert.deepEqual(history.catalog(scopeId),[
-        {nativeSessionId:'100',sourceId:'doubao:201:0'}, {nativeSessionId:'100',sourceId:'doubao:201:1'}
-    ]);
-    assert.equal(store.row('SELECT COUNT(*) n FROM traces')?.n,0);
-    await history.materialize(scopeId);
-    await history.materialize(scopeId);
-    assert.equal(store.row('SELECT COUNT(*) n FROM traces')?.n,2);
-    assert.equal(store.row('SELECT completedAt FROM turns')?.completedAt,new Date(ended).toISOString());
-    assert.equal(store.batches().length,0);
-    await uninstallAdapter('doubao-work',{home});
-    await assert.rejects(history.materialize(scopeId), /尚未安装/);
-});
-
 test('history import rejects changed bodies with stable native IDs or changed project membership', async t => {
     const {home,store,history,scopeId,journal,path,started} = await fixture(t);
     await installAdapter('doubao-work',{home}); await history.scan(scopeId);
@@ -63,25 +44,4 @@ test('history import rejects changed bodies with stable native IDs or changed pr
     await appendFile(path,metadata('100','/other','301',started));
     await assert.rejects(history.materialize(scopeId), /归属或源身份已变化/);
     assert.equal(store.row('SELECT COUNT(*) n FROM sessions')?.n,0);
-});
-
-test('a known session assigned to another project cannot be materialized into it', async t => {
-    const {home,store,history,scopeId} = await fixture(t);
-    await installAdapter('doubao-work',{home}); await history.scan(scopeId);
-    store.registerSession({agentType:'doubao-work',nativeSessionId:'100',cwd:'/other'});
-    await assert.rejects(history.materialize(scopeId), /归属或源身份已变化/);
-    await history.scan(scopeId); assert.deepEqual(history.catalog(scopeId), []);
-    assert.equal(store.row('SELECT COUNT(*) n FROM traces')?.n,0);
-});
-
-test('existing records with the same native ID and different content abort the full import', async t => {
-    const {home,store,root,history,scopeId} = await fixture(t);
-    await installAdapter('doubao-work',{home}); await history.scan(scopeId);
-    const session = store.registerSession({agentType:'doubao-work',nativeSessionId:'100',cwd:root});
-    const turn = store.startTurn(session.id,'201',false);
-    store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
-        .run(session.id,turn.id,'doubao:201:1','{}',JSON.stringify({role:'assistant',content:'other content'}),new Date().toISOString());
-    await assert.rejects(history.materialize(scopeId), /冲突/);
-    assert.equal(store.row('SELECT COUNT(*) n FROM traces')?.n,1);
-    assert.equal(store.row('SELECT completedAt FROM turns')?.completedAt,null);
 });

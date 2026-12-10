@@ -204,7 +204,7 @@ function parseItem(state: CodexParserState, raw: Record<string, any>, payload: R
         }
         if (kind !== 'completed' && turn.records.some(record => record.sourceId === `codex:${state.snapshot.nativeSessionId}:${turn.nativeTurnId}:tool-call:${callId}`)) return;
         if (!/spawn|follow|send|resume/.test(kind)) {
-            appendRecord(state, turn, raw, payload, { role: 'assistant', channel: 'agent_event', content: [{ type: 'text', text: `子 agent ${payload.agent_path ?? payload.agent_thread_id ?? ''}：${payload.kind ?? 'activity'}` }], agent_author: payload.agent_path, agent_event: payload.kind }, ordinal, timestamp, 'agent-activity', callId);
+            appendRecord(state, turn, raw, payload, { role: 'assistant', channel: 'agent_event', content: [{ type: 'text', text: `Subagent ${payload.agent_path ?? payload.agent_thread_id ?? ''}: ${payload.kind ?? 'activity'}` }], agent_author: payload.agent_path, agent_event: payload.kind }, ordinal, timestamp, 'agent-activity', callId);
             return;
         }
         // A call already recorded in response_item remains a single invocation.

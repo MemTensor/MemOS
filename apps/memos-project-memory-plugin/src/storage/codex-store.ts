@@ -170,17 +170,17 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                         const normalized = isTraceControl(record) ? record : normalizeTaskTrace('codex-cli', record);
                         if (!normalized?.message || !isTraceControl(normalized) && !hasTaskContent(normalized.message)) continue;
                         if (Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) normalized.raw = { ...(normalized.raw as Record<string, unknown>), bindCallIds: (record.raw as Record<string, unknown>).bindCallIds };
-                        let meta = this.store.row('SELECT traceId FROM codex_event_meta WHERE sourceId=?', sourceId);
+                        let meta = this.store.row('SELECT traceId FROM codex_event_meta WHERE sourceId=source_key(?)', sourceId);
                         if (!meta) {
                             const isLive = scopeId && this.store.memory.allows(scopeId, record.message.chat_time);
-                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(`codex:v2:${sourceId}`, JSON.stringify(normalized.raw), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
+                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), JSON.stringify(normalized.raw), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
                             meta = { traceId: Number(inserted.lastInsertRowid) };
                         } else if ((isTraceControl(record) || hasTaskContent(record.message))
                             && (!(isTraceControl(record) || Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) || !this.bindingAuditFrozen(Number(meta.traceId)))) {
                             this.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(JSON.stringify(normalized.raw), JSON.stringify(normalized.message), Number(meta.traceId));
                         }
-                        this.store.db.prepare(`INSERT INTO codex_event_meta(sourceId,traceId,originSessionId,nativeTurnId,rootTurnId,sourceOrdinal,agentPath) VALUES(?,?,?,?,?,?,?) ON CONFLICT(sourceId) DO UPDATE SET originSessionId=excluded.originSessionId,nativeTurnId=excluded.nativeTurnId,rootTurnId=excluded.rootTurnId,sourceOrdinal=excluded.sourceOrdinal,agentPath=excluded.agentPath`).run(sourceId, Number(meta.traceId), record.originSessionId || snapshot.nativeSessionId, record.nativeTurnId ?? turn.nativeTurnId, turn.rootTurnId, record.sourceOrdinal, record.agentPath ?? snapshot.agentPath ?? null);
-                        this.store.db.prepare('INSERT OR REPLACE INTO codex_event_sources(sourcePath,sourceId,messageHash) VALUES(?,?,?)').run(snapshot.sourcePath, sourceId, hash(record.message));
+                        this.store.db.prepare(`INSERT INTO codex_event_meta(sourceId,traceId,originSessionId,nativeTurnId,rootTurnId,sourceOrdinal,agentPath) VALUES(?,?,?,?,?,?,?) ON CONFLICT(sourceId) DO UPDATE SET originSessionId=excluded.originSessionId,nativeTurnId=excluded.nativeTurnId,rootTurnId=excluded.rootTurnId,sourceOrdinal=excluded.sourceOrdinal,agentPath=excluded.agentPath`).run(this.store.sourceKey(sourceId), Number(meta.traceId), record.originSessionId || snapshot.nativeSessionId, record.nativeTurnId ?? turn.nativeTurnId, turn.rootTurnId, record.sourceOrdinal, record.agentPath ?? snapshot.agentPath ?? null);
+                        this.store.db.prepare('INSERT OR REPLACE INTO codex_event_sources(sourcePath,sourceId,messageHash) VALUES(?,?,?)').run(snapshot.sourcePath, this.store.sourceKey(sourceId), hash(record.message));
                     }
                 }
             }
@@ -342,7 +342,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                 for (const gap of metadata.get(execution.nativeSessionId)?.gaps ?? []) gaps.add(gap);
             }
             if (!root || (!hasUser && !root.gaps.includes('binding_boundary') && !root.gaps.includes('expired_user'))) gaps.add('root_user_input_missing');
-            for (const row of records) if (Number(this.store.row('SELECT count(DISTINCT messageHash) AS n FROM codex_event_sources WHERE sourceId=?', String(row.sourceId))?.n ?? 0) > 1) gaps.add('source_content_conflict');
+            for (const row of records) if (Number(this.store.row('SELECT count(DISTINCT messageHash) AS n FROM codex_event_sources WHERE sourceId=source_key(?)', String(row.sourceId))?.n ?? 0) > 1) gaps.add('source_content_conflict');
             const missing: string[] = [];
             for (const execution of group) for (const expected of execution.expectedChildren) {
                 if (expected.status === 'failed') continue;
@@ -380,7 +380,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         return records.find(row => row.originSessionId === execution.nativeSessionId && row.nativeTurnId === execution.nativeTurnId && ((row.message as { tool_calls?: { id?: string }[] }).tool_calls ?? []).some(call => call.id === callId));
     }
     roundRecords(conversationId: string): TraceRow[] {
-        return this.store.rows(`SELECT t.*,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.rootTurnId,m.sourceOrdinal,m.agentPath FROM traces t JOIN codex_event_meta m ON m.traceId=t.id WHERE t.conversationId=? AND EXISTS(SELECT 1 FROM codex_event_sources s WHERE s.sourceId=m.sourceId) ORDER BY json_extract(t.message,'$.chat_time') ASC NULLS LAST,m.originSessionId,m.sourceOrdinal,m.sourceId`, conversationId).map(row => ({ ...row, sourceId: row.canonicalSourceId, raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) }));
+        return this.store.rows(`SELECT t.*,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.rootTurnId,m.sourceOrdinal,m.agentPath FROM traces t JOIN codex_event_meta m ON m.traceId=t.id LEFT JOIN internal_id_values identity ON identity.kind='source' AND identity.key=m.sourceId WHERE t.conversationId=? AND EXISTS(SELECT 1 FROM codex_event_sources s WHERE s.sourceId=m.sourceId) ORDER BY json_extract(t.message,'$.chat_time') ASC NULLS LAST,m.originSessionId,m.sourceOrdinal,coalesce(identity.originalValue,m.sourceId)`, conversationId).map(row => ({ ...row, sourceId: row.canonicalSourceId, raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) }));
     }
     private dependencyEdges(records: TraceRow[], executions: Execution[]): [string, string][] {
         const edges: [string, string][] = [];
@@ -457,11 +457,6 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         const mapped = nativeTurnId ? this.store.row('SELECT conversationId FROM codex_execution_map WHERE nativeSessionId=? AND nativeTurnId=? UNION ALL SELECT conversationId FROM codex_context_reservations WHERE nativeSessionId=? AND nativeTurnId=? LIMIT 1', nativeSessionId, nativeTurnId, nativeSessionId, nativeTurnId) : undefined;
         const conversationId = mapped?.conversationId ?? (!nativeTurnId ? session.currentTurnId : undefined);
         return conversationId ? { sessionId: String(session.id), conversationId: String(conversationId) } : undefined;
-    }
-    validContext(session: Session, conversationId: string): boolean {
-        if (session.currentTurnId === conversationId) return true;
-        if (this.store.row('SELECT conversationId FROM codex_context_reservations WHERE nativeSessionId=? AND conversationId=?', session.nativeSessionId, conversationId)) return true;
-        return !!this.store.row("SELECT conversationId FROM codex_execution_map WHERE nativeSessionId=? AND conversationId=? AND status='running'", session.nativeSessionId, conversationId);
     }
     hasSession(id: string) { return !!this.store.row("SELECT m.nativeSessionId FROM codex_source_meta m JOIN sessions s ON s.nativeSessionId=m.nativeSessionId AND s.agentType='codex-cli' WHERE s.id=? LIMIT 1", id); }
     decorateSessions(sessions: Row[]): Row[] {

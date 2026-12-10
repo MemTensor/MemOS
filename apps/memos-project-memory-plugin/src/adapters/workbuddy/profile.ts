@@ -9,5 +9,5 @@ export const profile: AdapterProfile = {
   "configPath": ".workbuddy/settings.json",
   "skillPath": ".workbuddy/skills",
   "retention": "history",
-  "limitations": ["当前接入适用于 WorkBuddy macOS 桌面版。"]
+  "limitations": ["Supports the WorkBuddy macOS desktop app."]
 };

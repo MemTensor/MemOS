@@ -26,7 +26,7 @@ export function requestBodyBytes(body: unknown): number {
 }
 
 export function prepareRequest(config: CloudConnection, endpoint: string, body: unknown): PreparedRequest {
-    if (!endpoints.has(endpoint)) throw new Error('未知云服务操作：' + endpoint);
+    if (!endpoints.has(endpoint)) throw new Error('Unknown cloud operation: ' + endpoint);
     const url = new URL(config.baseUrl.replace(/\/+$/, '') + '/' + endpoint);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     const authMode = config.authMode ?? 'token';
@@ -36,7 +36,7 @@ export function prepareRequest(config: CloudConnection, endpoint: string, body: 
 
 /** The engineering API wraps all operation data in an object. */
 export function responseData(endpoint: string, data: unknown): Record<string, any> {
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('MemOS ' + endpoint + ' data 格式无效');
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('MemOS ' + endpoint + ' data format is invalid');
     const result = { ...object(data) };
     if (endpoint === 'search/memory') {
         const project = projectSearchContent(result.project_detail_list), personal = personalSearchContent(result);
@@ -48,16 +48,16 @@ export function responseData(endpoint: string, data: unknown): Record<string, an
 export function validateResponse(endpoint: string, body: unknown, data: Record<string, any>): void {
     if (endpoint === 'get/memory') {
         if (Object.hasOwn(object(body), 'topic_id')) {
-            if (!Array.isArray(data.entry_detail_list)) throw new Error('MemOS get/memory 响应缺少分类条目列表');
-        } else if (!Array.isArray(data.topic_detail_list)) throw new Error('MemOS get/memory 响应缺少主题列表');
+            if (!Array.isArray(data.entry_detail_list)) throw new Error('MemOS get/memory response lacks the category entry list');
+        } else if (!Array.isArray(data.topic_detail_list)) throw new Error('MemOS get/memory response lacks the topic list');
     }
     if (endpoint === 'get/status') {
-        if (data.task_id !== undefined && data.task_id !== object(body).task_id) throw new Error('MemOS get/status 返回的任务 ID 不匹配');
-        if (!['running', 'completed', 'failed'].includes(data.status)) throw new Error('MemOS get/status 响应处理状态无效');
+        if (data.task_id !== undefined && data.task_id !== object(body).task_id) throw new Error('MemOS get/status returned a mismatched task ID');
+        if (!['running', 'completed', 'failed'].includes(data.status)) throw new Error('MemOS get/status response has an invalid processing status');
         const project = object(object(data.memory_views).project);
-        if (project.memory_ids !== undefined && (!Array.isArray(project.memory_ids) || project.memory_ids.some((value: unknown) => typeof value !== 'string' || !value.trim()))) throw new Error('MemOS get/status 主题 ID 无效');
+        if (project.memory_ids !== undefined && (!Array.isArray(project.memory_ids) || project.memory_ids.some((value: unknown) => typeof value !== 'string' || !value.trim()))) throw new Error('MemOS get/status has invalid topic IDs');
     }
-    if (endpoint === 'add/message' && (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim())) throw new Error('上传缺少接收确认或task_id');
-    if (endpoint === 'create/space' && (typeof data.space_id !== 'string' || !data.space_id.trim())) throw new Error('创建响应缺少有效的 Space ID，请核对云端结果后再创建');
-    if (endpoint === 'get/space' && (typeof data.space_id !== 'string' || !data.space_id.trim() || data.space_id !== object(body).space_id)) throw new Error('空间响应缺少匹配的 Space ID');
+    if (endpoint === 'add/message' && (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim())) throw new Error('Upload lacks acceptance confirmation or task_id');
+    if (endpoint === 'create/space' && (typeof data.space_id !== 'string' || !data.space_id.trim())) throw new Error('Creation response lacks a valid Space ID; check the cloud outcome before creating again');
+    if (endpoint === 'get/space' && (typeof data.space_id !== 'string' || !data.space_id.trim() || data.space_id !== object(body).space_id)) throw new Error('Space response lacks a matching Space ID');
 }

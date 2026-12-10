@@ -33,13 +33,13 @@ export async function prepareNative(profile:AdapterProfile,options:Options):Prom
  const writes=profile.kind==='native-skill'
   ? await skillBundle(skillRoot(previous,join(options.home,profile.skillPath)))
   : await extensionFiles(profile,options,suffix,dshHome,previous);
- const instructions=[...(profile.limitations??[]),'请重新启动 Agent，使 MemOS 接入和项目记忆 Skill 生效。'];
+ const instructions=[...(profile.limitations??[]),'Restart the Agent to load the MemOS integration and project memory Skills.'];
  const manifest:Manifest={installed:true,files:writes.map(item=>({path:item.path,hash:hash(item.text)}))};
  const configs:InstallPlan['configs']=[];
  if(profile.id==='deepseek-harness'){
   const prepared=await prepareDshConfig(dshHome,writes[0]!.path,previous.dshConfig);
   manifest.dshConfig=prepared.config;configs.push(prepared.write);
-  instructions.push('接入配置已保存，按原来的方式重新启动 DSH 即可生效。');
+  instructions.push('Integration settings are saved; restart DSH as usual to load them.');
  }
  return {id:profile.id,path,previous,manifest,writes,configs,instructions};
 }

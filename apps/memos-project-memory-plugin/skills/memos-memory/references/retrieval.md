@@ -1,65 +1,65 @@
-# 检索与浏览：search / list
+# Retrieval and browsing: search / list
 
-## 选择入口
+## Choose the entry point
 
-| 已知信息或目标 | 操作 |
+| Known information or goal | Operation |
 |---|---|
-| 一个问题，需要相关历史 | `search` |
-| 需要浏览当前范围或主题下的记录 | `list` |
-| 已有 Topic 或 Memory ID，想读详情 | `show`，见 [provenance.md](provenance.md) |
-| 已有来源会话 ID，需要核对原话 | `messages`，见 [provenance.md](provenance.md) |
+| A question needing relevant history | `search` |
+| Browse records in a scope or topic | `list` |
+| A Topic or Memory ID needing details | `show`; see [provenance.md](provenance.md) |
+| A source conversation ID needing original wording | `messages`; see [provenance.md](provenance.md) |
 
-先指出当前缺少的信息。已注入内容足够时直接使用；只有项目概览时，不能假定具体接口约定或决定已被覆盖。
+Identify the information gap. Use injected records if sufficient. An overview alone does not establish specific API agreements or decisions. Similar projects' experience, explicit preferences, and progress records can also help; check their applicability.
 
-## 命令与输入
+## Commands and input
 
-以下为融合方案约定的基本调用；不包含宿主自动补齐的身份字段。
+These business arguments exclude identities automatically supplied by the host.
 
 ```sh
-memos search '发布重试：哪些错误允许重试，当前约定依据是什么？'
-memos search --query '项目中的 API 超时处理约定及适用版本'
+memos search 'Release retries: which errors are allowed, and what supports that decision?'
+memos search --query 'API timeout conventions and applicable versions in this project'
 memos list
-memos list --topic-id '<从结果取得的 Topic ID>' --type decision
+memos list --topic-id '<Topic ID from results>' --type decision
 ```
 
-- `search` 的问题必填。已绑定项目时，一次云端请求同时检索个人记忆和当前项目全部已绑定 Space 的项目记忆；无绑定或独立终端只检索个人记忆。项目检索扩展参数仍未接入，不自行添加筛选参数或 Space 参数。
-- `list` 的主题条目查询需要 `--topic-id` 与 `--type`。类型为 `decision`、`experience`、`timeline`，分别表示决策、经验、时间线／进展。
-- 无主题参数时，按当前合法范围浏览个人记忆或 Space 主题。多 Space 的单空间选择方式尚需融合 CLI 明确；不能认为省略参数就已遍历所有 Space。
-- 项目分页设计默认 `page=1`、`size=10`，最大 `size=50`。这不自动意味着个人记忆分页使用相同默认值；翻页参数按该版本帮助或返回的续页信息执行。
-- 如需后续传递 ID，使用已支持的结构化输出。旧云 CLI 有 `--format json`，融合版应核对后使用；本草案不假定统一返回字段已实现。
+- `search` requires a query. Bound projects search personal memory and project memory from all bound Spaces in one cloud request. Unbound projects and independent terminals search personal memory only. Extended project search filters are not implemented; do not invent filter or Space arguments.
+- The proposed topic-entry `list` interface uses `--topic-id` and `--type` (`decision`, `experience`, `timeline`). This plugin does not yet implement project-topic pagination; do not treat design examples as working commands.
+- Without topic arguments, browse only the scope actually supported. Single-Space selection in a multi-Space project still needs a defined CLI contract; omission does not prove all Spaces were traversed.
+- The project pagination design uses `page=1`, `size=10`, maximum `size=50`. Do not infer identical personal defaults. Follow version help or returned continuation information.
+- Use supported structured output when passing IDs onward. The older cloud CLI supports `--format json`; verify the integrated version rather than assuming every response field is implemented.
 
-## 构造查询
+## Construct queries
 
-保留能区分任务的对象、条件、版本、时间和否定关系。可以改写问题、拆分独立缺口，但不能加入没有依据的推断。
+Retain distinguishing objects, conditions, versions, times, and negation. Rewrite queries or separate independent gaps when useful without adding unsupported assumptions.
 
-| 情境 | 合适的查询 | 应避免 |
+| Situation | Useful query | Avoid |
 |---|---|---|
-| 想知道为何只重试部分错误 | “发布接口重试策略：允许重试的错误、排除条件及决定依据” | “最佳重试方案”，范围过泛 |
-| 需要某个版本的约定 | 保留版本与环境，再问具体规则 | 去掉版本，把旧经验直接套用 |
-| 当前只缺少兼容性原因 | 针对该原因查询 | 重复提交整段已回答的问题 |
+| Why only some errors are retried | Release retry policy: eligible errors, exclusions, decision evidence | An overly broad request for the best retry solution |
+| A convention for a specific version | Keep version and environment, then ask the rule | Removing the version and applying old experience directly |
+| Only the compatibility rationale is missing | Ask specifically for that rationale | Repeating an entire answered question |
 
-不要强制原样复制用户问题，也不要无条件禁止原样查询；以能表达信息缺口为准。
+Do not require or prohibit copying user wording verbatim. Express the actual gap. Automatic per-turn retrieval uses the current user input; proactive follow-up queries can target new gaps.
 
-## 读取结果与补查
+## Read and follow up
 
-1. 区分请求成功、空结果和失败；失败不能证明没有记忆。已绑定项目时，`data.content` 按“个人记忆”“项目记忆”合并非空组；个人条目仅保留正文与 `memory_id`，项目条目保留已有 ID 和来源会话。不要把个人命中当作当前项目的已确认决定。
-2. 检查命中是否属于同一对象、适用环境和时间范围。历史提议、实现记录和最终决定可能同时出现。
-3. 对相关内容保留原始 ID、来源和时间信息。结果缺少 ID 时，不从标题或摘要生成 ID；只在可用证据范围内回答。
-4. 如果片段已足够，直接使用。若需要精确值、完整条件、原话或冲突解释，再读 `show`／`messages`。
-5. 如仍有明确缺口，调整查询补查；补查围绕新的缺口，不反复重放等价问题。
+1. Distinguish success, empty results, and failure. Failure is not evidence of absent records. Bound-project `data.content` combines nonempty personal and project groups under their original labels. Personal entries retain content and `memory_id`; project entries retain available IDs and source conversations. A personal hit is not automatically a confirmed current-project decision.
+2. Check object, environment, and time. Proposals, implementation records, and final decisions may coexist.
+3. Preserve original IDs, provenance, and times. Do not generate missing IDs from titles or summaries.
+4. Use sufficient snippets directly. Read `show` or `messages` for exact values, complete conditions, quotations, or conflicts.
+5. Adjust the query only for a remaining explicit gap; avoid equivalent repeat searches.
 
-## 覆盖范围与停止条件
+## Coverage and stopping
 
-- 搜索 Top-K 是相关候选，不是全库清单；不能用它证明“只有这些记录”。
-- 用户只需要概览时，首页可能足够。用户需要“全部”时，依据 total、分页或游标覆盖指定范围；无法读完则明确已覆盖范围。
-- 不同 Space 的结果保持各自来源，不把跨项目同名 Topic 合并成同一对象。
-- 已有足够且适用的依据即可停止；若结果持续不足且没有新的查询方向，说明未找到足够依据，不编造结论或无限重试。
+- Top-K search returns relevant candidates, not a complete inventory.
+- A first page may suffice for an overview. For all records, follow totals, pages, or cursors through the requested scope; disclose incomplete coverage.
+- Preserve each Space's provenance; matching topic names across projects do not identify the same object.
+- Stop with sufficient applicable evidence. If results remain insufficient and no useful new query exists, explain the gap instead of inventing conclusions or retrying indefinitely.
 
-## 输出与异常
+## Output and errors
 
-回答历史结论时说明必要的适用条件和来源。用户要列表时保留标题、类型及可追查 ID，不默认输出全部元数据。
+State necessary conditions and provenance for historical conclusions. Lists should retain titles, types, and traceable IDs without dumping all metadata.
 
-- “本次查询未返回相关结果”不同于“历史上从未讨论过”。
-- “本页包含以下内容”不同于“整个空间只有以下内容”。
-- 上下文失效：只接受当前宿主提供的新上下文，不恢复历史标识。
-- 服务或权限失败：说明未完成查询；需要排障时交由配置领域处理，不自行修改绑定。
+- No matching result is different from no historical discussion.
+- A page's contents are different from the entire Space's contents.
+- Expired context requires fresh host-provided execution context, not restored historical identifiers.
+- Report service or permission failure. Configuration troubleshooting belongs to its own domain; do not change bindings yourself.
