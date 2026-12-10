@@ -7,7 +7,7 @@ import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, currentRuntimeRevision } from '../runtime/revision.ts';
 import { maxBodyBytes } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
-import { memorySpaces, memoryPage } from './memory-browser.ts';
+import { memoryFilters, memorySpaces, memoryPage } from './memory-browser.ts';
 import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
 
 const maxBusinessRequests = 16;
@@ -108,6 +108,8 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     const path = url.pathname;
     if (path === '/api/health')
         return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION, runtimeRevision, pid: process.pid });
+    if (method === 'GET' && path === '/api/memories/filters')
+        return json(memoryFilters(service));
     if (method === 'GET' && path === '/api/memories/spaces')
         return json(await memorySpaces(service));
     if (method === 'GET' && (path === '/api/memories/topics' || path === '/api/memories/entries'))
@@ -133,6 +135,12 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.listSpaces(body, hostContext));
     if (path === '/api/project-spaces' && method === 'POST')
         return json(await service.projectSpacesDialog(body));
+    if (path === '/api/codex-shell-call' && method === 'POST')
+        return json(await service.codexShell.register(body));
+    if (path === '/api/codex-shell-context' && method === 'POST')
+        return json(await service.codexShell.redeem(body));
+    if (path === '/api/codex-shell-call/end' && method === 'POST')
+        return json(service.codexShell.end(body));
     if (path === '/api/bind-context' && method === 'POST')
         return json(await service.bindContext(body));
     if (path === '/api/config' && method === 'GET')

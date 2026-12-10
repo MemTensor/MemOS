@@ -23,10 +23,11 @@ memos list --topic-id '<Topic ID from results>' --type decision
 ```
 
 - `search` requires a query. Bound projects search personal memory and project memory from all bound Spaces in one cloud request. Unbound projects and independent terminals search personal memory only. Extended project search filters are not implemented; do not invent filter or Space arguments.
-- The proposed topic-entry `list` interface uses `--topic-id` and `--type` (`decision`, `experience`, `timeline`). This plugin does not yet implement project-topic pagination; do not treat design examples as working commands.
-- Without topic arguments, browse only the scope actually supported. Single-Space selection in a multi-Space project still needs a defined CLI contract; omission does not prove all Spaces were traversed.
-- The project pagination design uses `page=1`, `size=10`, maximum `size=50`. Do not infer identical personal defaults. Follow version help or returned continuation information.
-- Use supported structured output when passing IDs onward. The older cloud CLI supports `--format json`; verify the integrated version rather than assuming every response field is implemented.
+- Topic-entry `list` requires both `--topic-id` and `--type` (`decision`, `experience`, `timeline`). The server verifies the Topic belongs to the bindings captured when the request was accepted; missing or unrelated Topics fail without changing scope.
+- Without topic arguments, bound projects list topics across all currently bound Spaces, ordered by Space ID and paginated as one list. Each topic retains its `space_id`. The CLI does not scan other account Spaces or accept a Space selector. Unbound projects and independent terminals retain personal-memory lists.
+- An accepted project list finishes against its initial binding snapshot even if the host identity expires or bindings change during the read. Each new request validates the current identity and bindings.
+- Project pagination defaults to `page=1`, `size=10`, maximum `size=50`. Use `--page` and `--size` for both topics and entries. Personal-only preference/tool-memory flags are rejected for project lists; personal pagination retains its existing cloud defaults.
+- Use `--format json` when passing returned IDs onward. A page is not a full inventory; follow `total`, `current`, `size`, and `pages`. Project errors and expired contexts do not fall back to personal memory.
 
 ## Construct queries
 

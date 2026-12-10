@@ -41,6 +41,7 @@ const paths: Record<string, string> = {
     'kb get-file': '/get/knowledgebase-file', 'kb list-file': '/get/knowledgebase-file', 'kb delete-file': '/delete/knowledgebase-file',
 };
 const mutations = new Set(['add', 'feedback', 'delete', 'kb create', 'kb remove', 'kb add-file', 'kb delete-file']);
+export const isPersonalMutation = (command: string) => mutations.has(command);
 const booleanFields = new Set(['include_preference', 'include_tool_memory', 'include_skill', 'allow_public', 'async_mode', 'all']);
 const numberFields = new Set(['page', 'size', 'page_size', 'memory_limit_number', 'preference_limit_number', 'tool_memory_limit_number', 'skill_limit_number', 'message_limit_number', 'top_n']);
 const stringArrays = new Set(['memory_ids', 'file_ids', 'knowledgebase_ids', 'allow_knowledgebase_ids', 'tags', 'documents']);
@@ -118,7 +119,7 @@ function operation(command: string, input: Input): Operation {
     if (command === 'extract') body.extraction_types = ['memory', 'preference'];
     if (command === 'rerank') body.model = 'memos-reranker-0.6b';
     if (command === 'kb list-file') { body.page ??= 1; body.page_size ??= 20; }
-    return { path: paths[command]!, body, mutation: mutations.has(command) };
+    return { path: paths[command]!, body, mutation: isPersonalMutation(command) };
 }
 
 class PersonalError extends Error {

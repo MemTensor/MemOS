@@ -17,8 +17,8 @@ import { prepareCodexMcp, removeCodexMcp, type CodexMcpConfig } from './codex-cl
 import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, unsharedFiles, type InstallPlan } from './_shared/install-files.ts';
 const run=promisify(execFile);
 const marker='memos-project-memory';
-interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string }
-interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string; codexConfig?:CodexMcpConfig }
+interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string; codexShellOnly?:boolean }
+interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string; codexShellOnly?:boolean; codexConfig?:CodexMcpConfig }
 export interface InstallResult { installed:boolean; files:string[]; instructions:string[] }
 const quote=(value:string):string=>`'${value.replace(/'/g,"'\\''")}'`;
 async function exists(path:string):Promise<boolean>{try{await access(path);return true;}catch{return false;}}
@@ -59,6 +59,7 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
   const command=`${quote(executable)} ${quote(entry)} ${quote(event)}`;
   // All callbacks share the same work deadline and reserve time for stdout delivery.
   const handler={type:'command',command,timeout:submitHookTimeoutSeconds};
+  if(profile.id==='codex-cli'&&event==='PreToolUse')return [event,{matcher:'Bash',hooks:[handler]}];
   if(profile.id==='cursor-cli')return [event,{command}];
   if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
   if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:handler.timeout*1000}]}];
@@ -125,7 +126,11 @@ async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
   }
   manifest.entries=entries;configs.push({path,text,before});
  }
- if(id==='codex-cli'){
+ if(id==='codex-cli' && (options.codexShellOnly ?? previous.codexShellOnly) === true){
+  manifest.codexShellOnly=true;
+  // Preserve ownership of an earlier combined installation without editing its configuration.
+  if(previous.codexConfig)manifest.codexConfig=previous.codexConfig as CodexMcpConfig;
+ }else if(id==='codex-cli'){
   const executable=await hookNodeExecutable(),suffix=import.meta.url.endsWith('.ts')?'ts':'js';
   const entry=fileURLToPath(new URL(`./codex-cli/mcp.${suffix}`,import.meta.url));
   const prior=previous.codexConfig as CodexMcpConfig|undefined;

@@ -920,11 +920,11 @@ body:has(.trace-drawer[open]) {
     padding-left:18px}
 }
 
-/* Session content only: workspace sidebar and all other pages retain their layout. */
-#sessions { --trace-muted:#92909f; }
-#sessions .trace-scopebar { display:flex; align-items:center; gap:28px; flex-wrap:wrap; padding:14px 0 20px; border-bottom:1px solid var(--line); margin-bottom:0; position:relative; z-index:2; }
-#sessions .trace-scope-field { display:flex; flex-direction:row; align-items:center; gap:12px; color:var(--trace-muted); font-size:12px; font-weight:400; }
-#sessions .trace-scope-field select { width:auto; max-width:250px; border:0; background:transparent; padding:7px 22px 7px 0; color:#4d485c; font-size:13px; font-weight:550; }
+/* Session tracing and the shared memory filter bar. */
+:is(#sessions,#memories) { --trace-muted:#92909f; }
+:is(#sessions,#memories) .trace-scopebar { display:flex; align-items:center; gap:28px; flex-wrap:wrap; padding:14px 0 20px; border-bottom:1px solid var(--line); margin-bottom:0; position:relative; z-index:2; }
+:is(#sessions,#memories) .trace-scope-field { display:flex; flex-direction:row; align-items:center; gap:12px; color:var(--trace-muted); font-size:12px; font-weight:400; }
+:is(#sessions,#memories) .trace-scope-field select { width:auto; max-width:250px; border:0; background:transparent; padding:7px 22px 7px 0; color:#4d485c; font-size:13px; font-weight:550; }
 #sessions #trace-project-picker { position:relative; }
 #sessions #trace-project-label { min-width:130px; max-width:260px; overflow-wrap:anywhere; cursor:pointer; color:#4d485c; list-style:none; font-size:13px; font-weight:550; padding:7px 16px 7px 0; }
 #sessions #trace-project-label::-webkit-details-marker { display:none; }
@@ -937,9 +937,9 @@ body:has(.trace-drawer[open]) {
 #sessions .trace-project-option-title { display:flex; justify-content:space-between; gap:14px; align-items:baseline; }
 #sessions .trace-project-option-title strong { font-size:13px; font-weight:550; }
 #sessions .trace-project-option small { display:block; font-size:11px; color:#918a9f; overflow-wrap:anywhere; }
-#sessions .trace-date-range { display:flex; align-items:end; flex-wrap:wrap; gap:10px; width:100%; padding-top:6px; }
-#sessions .trace-date-range label { font-weight:400; }
-#sessions #trace-date-error { color:#ad5d64; font-size:12px; }
+:is(#sessions,#memories) .trace-date-range { display:flex; align-items:end; flex-wrap:wrap; gap:10px; width:100%; padding-top:6px; }
+:is(#sessions,#memories) .trace-date-range label { font-weight:400; }
+#trace-date-error,#memory-date-error { color:#ad5d64; font-size:12px; }
 #sessions .session-layout { display:grid; grid-template-columns:260px minmax(0,1fr); gap:0; background:white; min-height:65vh; }
 #sessions .session-index { background:#fafafd; border-right:1px solid var(--line); padding:26px 14px; max-height:none; }
 #sessions .trace-list-heading { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:0 10px; }
@@ -995,14 +995,14 @@ body:has(.trace-drawer[open]) {
 @media(max-width:1100px) {
   #sessions .session-layout { grid-template-columns:220px minmax(0,1fr); }
   #sessions .session-content { padding:25px 24px; }
-  #sessions .trace-scopebar { gap:12px 20px; }
+  :is(#sessions,#memories) .trace-scopebar { gap:12px 20px; }
   #sessions .trace-reading-heading h2 { font-size:20px; }
 }
 @media(max-width:760px) {
   #sessions .session-layout { grid-template-columns:1fr; }
   #sessions .session-index { border-right:0; border-bottom:1px solid var(--line); max-height:310px; overflow:auto; padding:18px 12px; }
   #sessions .session-content { padding:24px 14px; }
-  #sessions .trace-scope-field select { max-width:180px; }
+  :is(#sessions,#memories) .trace-scope-field select { max-width:180px; }
   #sessions .trace-popover { position:fixed; top:25vh; left:5vw; width:90vw; max-width:90vw; }
   #sessions .trace-reading-heading { gap:12px; flex-wrap:wrap; }
   #sessions .trace-session-info .metadata { grid-template-columns:1fr; }
@@ -1132,6 +1132,7 @@ html[lang="en"] .binding-table th { white-space:normal; }
 
 /* Cloud topics share one table. Category records open in the topic drawer. */
 #memories { scroll-margin-top:100vh; }
+#memories .trace-scopebar { margin-bottom:16px; }
 .memory-table-scroll { overflow-x:auto; background:#fff; border:1px solid var(--line); border-radius:12px; }
 .memory-table { width:100%; min-width:530px; table-layout:fixed; border-collapse:collapse; }
 .memory-table th,.memory-table td { text-align:left; padding:16px 20px; vertical-align:top; overflow-wrap:anywhere; }
@@ -1152,6 +1153,9 @@ html[lang="en"] .binding-table th { white-space:normal; }
 .memory-table-footer .pagination { margin:0; }
 .memory-drawer { width:min(680px,100vw); }
 .memory-drawer .viewer-drawer-header h2 { overflow-wrap:anywhere; }
+.memory-topic-times { margin:7px 0 0; display:grid; gap:3px; font-size:12px; color:#657186; }
+.memory-topic-times div { display:flex; flex-wrap:wrap; gap:6px; }
+.memory-topic-times dd { margin:0; overflow-wrap:anywhere; }
 #memory-context { margin:0 0 4px; }
 #memory-summary { margin:0 0 20px; color:#58657b; white-space:pre-wrap; overflow-wrap:anywhere; }
 #memory-summary:empty,#memory-context:empty { display:none; }

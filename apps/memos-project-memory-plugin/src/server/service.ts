@@ -20,6 +20,7 @@ import { contextScope, personalMemory } from './personal.ts';
 import { topicContent, overviewText } from '../recall/format.ts';
 import type { AgentEvent, EventResult, RetrievalStatus } from '../adapters/types.ts';
 import { CodexCapture, type CodexCaptureOptions } from './codex-capture.ts';
+import { CodexShellCalls } from './codex-shell-calls.ts';
 import { AutomaticHistory } from './automatic-history.ts';
 import { AutomaticSpace } from './automatic-space.ts';
 import { addMemory } from './add.ts';
@@ -97,6 +98,7 @@ export class PluginService {
     private retrievalConnectionRevision = 0;
     private closed = false;
     readonly codex: CodexCapture;
+    readonly codexShell = new CodexShellCalls(input => this.bindContext(input));
     readonly claude: ClaudeCapture;
     readonly cursor: CursorCapture;
     readonly copilot: CopilotCapture;
@@ -145,6 +147,7 @@ export class PluginService {
     stop(drained?: Promise<unknown>): Promise<void> {
         if (this.stopping) return this.stopping;
         this.closed = true;
+        this.codexShell.clear();
         this.turnRetrievals.clear();
         clearTimeout(this.timer); clearInterval(this.captureTimer); clearInterval(this.fallbackTimer);
         this.cloud.close();
@@ -613,6 +616,15 @@ export class PluginService {
         for (let attempt = 0; attempt < 30 && !this.closed; attempt++) {
             const source = await this.codex.toolTurn(nativeSessionId, nativeTurnId);
             if (source) {
+                // The rollout just proved this exact turn is live. A mapped, still-current
+                // token needs no new capture pass or project initialization for every command.
+                const mapped = this.store.contextForCodex(nativeSessionId, nativeTurnId);
+                if (mapped && this.store.session(mapped.sessionId)?.currentTurnId === mapped.conversationId) {
+                    const row = this.store.row('SELECT token FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND nativeTurnId=? AND current=1 AND endedAt IS NULL',
+                        'codex-cli', nativeSessionId, nativeTurnId);
+                    const current = row && this.store.creation.get(String(row.token));
+                    if (current && this.store.memory.configured('codex-cli')) return { context: current.token };
+                }
                 await this.codex.flush(true);
                 const known = this.store.contextForCodex(nativeSessionId, nativeTurnId);
                 if (known && (this.store.session(known.sessionId)?.currentTurnId !== known.conversationId

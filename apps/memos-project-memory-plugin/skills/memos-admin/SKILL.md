@@ -7,7 +7,9 @@ description: Install or remove MemOS integration for an Agent, and inspect or ch
 
 This project-memory plugin manages installation, updates, and removal through the Viewer's Agent integrations page, and cloud connections through its settings drawer. Commands below target a separately available MemOS CLI with those capabilities. With only this plugin installed, use the Viewer routes.
 
-Prefer the native `memos` tool if it explicitly supports the operation, passing only business `args`; otherwise use the supported CLI or Viewer. Report missing capabilities without supplying session identities or environment prefixes. Installation `--agent` remains a business target parameter.
+In Codex, run each operation as a standalone Shell command with literal arguments, for example `memos config show`. The Bash hook binds it to the originating user turn. Avoid pipes, substitutions and compound commands.
+
+On other hosts, prefer the native `memos` tool if it explicitly supports the operation, passing only business `args`; otherwise use the supported CLI or Viewer. Report missing capabilities without supplying session identities or environment prefixes. Installation `--agent` remains a business target parameter.
 
 ## Routing
 

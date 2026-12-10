@@ -1,5 +1,6 @@
 import type { PluginService } from './service.ts';
-import type { PersonalResult } from '../cloud/personal.ts';
+import { listMemory } from './list.ts';
+import { isPersonalMutation, type PersonalResult } from '../cloud/personal.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { profiles } from '../adapters/registry.ts';
 import type { CreationContext } from '../storage/create-contexts.ts';
@@ -24,8 +25,13 @@ export async function personalMemory(service: PluginService, body: Record<string
     if ('context' in body) {
         identity = await service.projectContext(body.context);
         if (!identity) return personalFailure('CONTEXT_MISSING', 'The current host identity has expired');
-        if (['search', 'add', 'list'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
-            return personalFailure('PROJECT_PENDING', 'This session is project-bound; use the project route. Extended project browsing is not yet available');
+        if (['search', 'add'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
+            return personalFailure('INVALID_INPUT', 'Use the project search or add route for a bound session');
+    }
+    if (body.command === 'list') {
+        // An accepted read finishes against its initial bindings, even if the host advances meanwhile.
+        const spaceIds = [...(identity ? contextScope(service, identity)?.spaceIds ?? [] : [])];
+        return listMemory(service, input, spaceIds);
     }
     if (['add', 'extract', 'feedback', 'chat'].includes(body.command)) {
         const defaults = service.config.value.personalDefaults ?? {};
@@ -41,7 +47,7 @@ export async function personalMemory(service: PluginService, body: Record<string
     }
     const result = await service.personal.execute(body.command, input);
     if (identity && !await service.projectContext(body.context)) {
-        const failure = personalFailure(['add', 'feedback'].includes(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
+        const failure = personalFailure(isPersonalMutation(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
         if (['add', 'feedback'].includes(body.command)) failure.data = result.data;
         return failure;
     }
