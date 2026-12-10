@@ -89,9 +89,19 @@
       </form>
     </dialog>
     <section id="memories" class="page" hidden>
+      <form id="memory-filters" class="trace-scopebar" aria-label="Topic 筛选">
+        <label class="trace-scope-field">Agent<select id="memory-agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select></label>
+        <label class="trace-scope-field">项目<select id="memory-project" aria-label="选择项目"><option value="">全部项目</option></select></label>
+        <label class="trace-scope-field" title="按 Topic 更新时间筛选（上海时间）">时间<select id="memory-time" aria-label="Topic 更新时间"><option value="all">全部时间</option><option value="today">今天</option><option value="week">最近 7 天</option><option value="custom">自定义</option></select></label>
+        <div id="memory-date-range" class="trace-date-range" hidden>
+          <label>开始日期<input id="memory-from" type="date"></label><label>结束日期<input id="memory-to" type="date"></label>
+          <button id="memory-date-apply" type="button">应用</button><button id="memory-date-cancel" type="button" class="text-button">取消</button>
+          <span id="memory-date-error" role="alert"></span>
+        </div>
+      </form>
       <div class="memory-table-scroll">
         <table class="memory-table" aria-label="记忆列表">
-          <thead><tr><th scope="col">Space 名称</th><th scope="col">Topic</th><th scope="col">Topic 描述</th></tr></thead>
+          <thead><tr><th scope="col">Space 名称</th><th scope="col">Topic</th><th scope="col">Topic 摘要</th></tr></thead>
           <tbody id="memory-topics"></tbody>
         </table>
       </div>
@@ -113,7 +123,8 @@
     <footer><span id="updated-at"></span></footer>
   </main>
   <dialog id="memory-dialog" class="viewer-drawer memory-drawer" aria-labelledby="memory-entry-title">
-    <div class="viewer-drawer-header"><div><p id="memory-context" class="hint"></p><h2 id="memory-entry-title">Topic 详情</h2></div><button id="close-memory" type="button" class="text-button">关闭 ×</button></div>
+    <div class="viewer-drawer-header"><div><p id="memory-context" class="hint"></p><h2 id="memory-entry-title">Topic 详情</h2>
+      <dl class="memory-topic-times"><div><dt>Topic ID</dt><dd id="memory-topic-id"></dd></div><div><dt>创建时间</dt><dd id="memory-created"></dd></div><div><dt>更新时间</dt><dd id="memory-updated"></dd></div></dl></div><button id="close-memory" type="button" class="text-button">关闭 ×</button></div>
     <div class="viewer-drawer-body">
       <p id="memory-summary"></p>
       <div class="memory-detail-controls"><div id="memory-types" role="group" aria-label="记录分类"></div><button id="refresh-memory-entries" type="button" class="text-button">刷新</button></div>

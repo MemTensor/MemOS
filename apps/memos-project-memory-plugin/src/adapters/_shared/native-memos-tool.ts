@@ -22,7 +22,7 @@ export function nativeContextEnvironment(env:NodeJS.ProcessEnv,context:string):N
 }
 
 /** A host-owned token is private execution metadata; it never becomes an argv option. */
-export async function nativeMemos(args:unknown,context:string,request?:Request):Promise<CliResult> {
+export async function nativeMemos(args:unknown,context:string,request?:Request,io:'embedded'|'shell'='embedded'):Promise<CliResult> {
  const fail=(status:'INVALID_INPUT'|'CONTEXT_MISSING',message:string):CliResult=>({ok:false,status,data:null,error:{message}});
  if(!Array.isArray(args)||args.some(arg=>typeof arg!=='string'))return fail('INVALID_INPUT','args must be an array of strings');
  let normalized:string[];
@@ -34,7 +34,7 @@ export async function nativeMemos(args:unknown,context:string,request?:Request):
    ||option==='--conversation-id'&&['search','add','correct'].includes(command))
    return fail('INVALID_INPUT','The host supplies the current session and turn; pass only business arguments');
  }
- if(!normalized.includes('--help')&&!normalized.includes('-h')) {
+ if(io==='embedded'&&!normalized.includes('--help')&&!normalized.includes('-h')) {
   // stdin belongs to the host (MCP framing or its interactive terminal), not
   // this in-process CLI invocation. Relative files likewise have no tool cwd.
   if(command==='add'||command==='correct') {

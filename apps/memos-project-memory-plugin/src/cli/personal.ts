@@ -10,7 +10,7 @@ const aliases: Record<string, string> = { get: 'list', origin: 'show', message: 
 const usages: Record<string, string> = {
     search: 'memos search <query> [--conversation-id <ID>] [--limit <count>]',
     add: 'memos add <content> | memos add --input <JSON file or -> [--conversation-id <ID>]',
-    list: 'memos list [--page <page>] [--size <page size>]',
+    list: 'memos list [--topic-id <Topic ID> --type decision|experience|timeline] [--page <page>] [--size <page size>]',
     show: 'memos show <Memory ID> [--detail brief|detail]',
     messages: 'memos messages --conversation-id <ID> [--limit <count>]',
     status: 'memos status <Task ID>',
@@ -39,6 +39,12 @@ const usages: Record<string, string> = {
 
 export function commandName(args: string[]): string {
     return ['kb', 'config', 'space'].includes(args[0] ?? '') ? args.slice(0, 2).join(' ') : aliases[args[0] ?? ''] ?? args[0] ?? '';
+}
+
+// Keep Shell admission in sync with the public command catalog, including aliases.
+export function isCliCommand(args: string[]): boolean {
+    try { return Object.hasOwn(usages, commandName(outputOptions(args).args)); }
+    catch { return false; }
 }
 
 export function help(args: string[] = []): string {
@@ -168,10 +174,11 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
                 if (!(input.messages as unknown[]).length) throw new Error('Write content must not be empty');
             }
         } else if (command === 'list') {
-            if (rest.includes('--topic-id') || rest.includes('--type')) throw new Error('Project-topic entry browsing is unavailable; only personal-memory pagination is supported');
-            const parsed = parse(rest, { '--page': option('page', 'number'), '--size': option('size', 'number'), '--include-preference': option('include_preference', 'boolean'), '--include-tool-memory': option('include_tool_memory', 'boolean') });
+            const parsed = parse(rest, { '--topic-id': option('topic_id'), '--type': option('type'), '--page': option('page', 'number'), '--size': option('size', 'number'), '--include-preference': option('include_preference', 'boolean'), '--include-tool-memory': option('include_tool_memory', 'boolean') });
             exact(parsed.positionals, 0); input = parsed.input;
             if (typeof input.size === 'number' && input.size > 50) throw new Error('--size must not exceed 50');
+            if ((input.topic_id === undefined) !== (input.type === undefined)) throw new Error('--topic-id and --type must be supplied together');
+            if (input.type !== undefined && !['decision', 'experience', 'timeline'].includes(String(input.type))) throw new Error('--type requires decision, experience or timeline');
         } else if (command === 'show') {
             const parsed = parse(rest, { '--detail': option('detail') }); exact(parsed.positionals, 1);
             input = { memory_id: parsed.positionals[0], ...parsed.input };
