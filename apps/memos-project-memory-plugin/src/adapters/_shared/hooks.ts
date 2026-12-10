@@ -19,7 +19,7 @@ import { userIdentity, readUserIdentity } from './user-identity.ts';
 
 const standardEvents = ['SessionStart','UserPromptSubmit','PostToolUse','Stop','SessionEnd','PreCompact'];
 export const hookEvents: Record<string,string[]> = {
- 'claude-code':[...standardEvents,'SubagentStop'], 'codex-cli':[...standardEvents,'PostCompact','Interrupt','SubagentStop'],
+ 'claude-code':[...standardEvents,'SubagentStop'], 'codex-cli':[...standardEvents,'PreToolUse','PostCompact','Interrupt','SubagentStop'],
  'cursor-cli':['sessionStart','sessionEnd','beforeSubmitPrompt','preToolUse','postToolUse','postToolUseFailure','afterAgentResponse','stop','preCompact','subagentStart','subagentStop'],
  'copilot-cli':['sessionStart','userPromptTransformed','postToolUse','postToolUseFailure','agentStop','sessionEnd'],
  'grok-build':[...standardEvents,'PreToolUse','PostToolUseFailure','SubagentStop'], 'qwen-code':[...standardEvents,'PostToolUseFailure','MessageDisplay'],
@@ -356,10 +356,18 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  return output;
 }
 
-export async function runHook(agentType:string):Promise<void> {
+export async function runHook(agentType:string, toolHook?: (name: string, input: unknown) => Promise<unknown>):Promise<void> {
  try {
    const chunks:Buffer[]=[];for await(const chunk of process.stdin)chunks.push(Buffer.from(chunk));
    const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   const name=eventName(object(input),process.argv[2]);
+   if(toolHook && (name==='PreToolUse'||name==='PostToolUse')){
+     const decision=await toolHook(name,input);
+     if(name==='PreToolUse') {
+       if(decision) process.stdout.write(JSON.stringify(decision));
+       return;
+     }
+   }
    await processHook(agentType,input,{event:process.argv[2],emit:(output)=>{process.stdout.write(typeof output==='string'?output:JSON.stringify(output));}});
  } catch(error) {
    process.stderr.write(`[memos-project-memory] ${error instanceof Error?error.message:String(error)}\n`);

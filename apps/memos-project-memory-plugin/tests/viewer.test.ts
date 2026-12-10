@@ -92,6 +92,9 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     {id:'topic_2', space_id:'b', space_name:'运营', project_roots:[], topic_name:'上线通知', topic_summary:'上线摘要'},
   ]);
   const entry = (label: string) => page('entry_detail_list', [{id:'entry',content:label,time:'2026-01-01T00:00:00Z'}]);
+  const filterOptions = {agents:['codex','claude'],agent_names:{codex:'Codex CLI'},projects:[
+    {id:'p1',name:'工程',root:'/dev/one',agent_types:['codex']}, {id:'p2',name:'工程',root:'/dev/two',agent_types:['claude']},
+  ]};
   async function harness(handler: (path: string) => unknown) {
     const nodes = new Map<string, Element>(), requests: string[] = [];
     const node = (selector: string) => {
@@ -108,20 +111,74 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const context: any = {...view, document, Date, URLSearchParams, window:{location:{hash:'#memories'}, addEventListener(){}},
       fetch: async (path: string) => {
         requests.push(path);
-        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? {apiVersion:LOCAL_API_VERSION} : await handler(path);
+        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? {apiVersion:LOCAL_API_VERSION} : path === '/api/memories/filters' ? filterOptions : await handler(path);
         return {ok: true, json: async () => data};
       }};
-    runInNewContext(source + '\nglobalThis.start = reload;', context);
+    runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery;', context);
     const click = (selector: string, label: string) => {
       const target = node(selector).querySelectorAll('button').find(item => item.textContent.includes(label));
       assert.ok(target, label); return target.click();
     };
-    return {start: context.start, node, requests, click, window: context.window};
+    return {start: context.start, queryAt: context.queryAt, node, requests, click, window: context.window};
   }
   test('Viewer accepts the current backend API version and loads page data', async () => {
     const h = await harness(() => topics);
     await h.start();
     assert.ok(h.requests.some(path => path.startsWith('/api/memories/topics?')));
+  });
+  test('space cells span all rows in their page group, list uses only topic_summary, and the drawer shows topic dates and ID', async () => {
+    const records = [{id:'a1',space_id:'a',space_name:'共享名称',project_roots:['/p'],topic_name:'第一项',topic_summary:'真正摘要',topic_description:'详细描述',create_time:'2026-12-09T12:00:00Z'},
+      {id:'b1',space_id:'b',space_name:'共享名称',topic_name:'第二个空间',topic_summary:'其他摘要'},
+      {id:'a2',space_id:'a',space_name:'共享名称',topic_name:'第二项',topic_description:'不得用作摘要'}];
+    const h = await harness(path => path.includes('/topics?') ? page('topic_detail_list',records) : entry('e'));
+    await h.start();
+    const rows = h.node('#memory-topics').children;
+    assert.deepEqual(rows.map(row => row.children.length), [3,2,3]);
+    assert.equal(rows[0]!.children[0]!.getAttribute('rowspan'), '2');
+    assert.equal(rows[0]!.children[2]!.textContent,'真正摘要');
+    assert.equal(rows[1]!.children[1]!.textContent,'—');
+    await h.click('#memory-topics','第一项');
+    assert.equal(h.node('#memory-topic-id').textContent,'a1');
+    assert.match(h.node('#memory-created').textContent,/2026/);
+    assert.equal(h.node('#memory-updated').textContent,'—');
+  });
+
+  test('agent narrows projects and resets the list, Shanghai date filters reach cloud pagination and survive refresh', async () => {
+    const h = await harness(path => page('topic_detail_list',[{space_id:'s',id:'a',topic_name:path}],1,25));
+    const change = (id: string, value: string) => { const field=h.node(id); field.value=value; return field.listeners.change!({target:field}); };
+    const params = () => new URL(h.requests.filter(path=>path.includes('topics?')).at(-1)!, 'http://viewer').searchParams;
+    await h.start(); await h.click('#memory-topic-pages','下一页');
+    assert.match(h.node('#memory-agent').textContent,/Codex CLI/);
+    await change('#memory-agent','codex');
+    assert.equal(params().get('page'),'1'); assert.equal(params().get('agent'),'codex');
+    assert.deepEqual(h.node('#memory-project').children.map(node=>node.value),['','p1']);
+    await change('#memory-project','p1'); assert.equal(params().get('project'),'p1');
+    await change('#memory-time','week');
+    const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+    assert.equal(params().get('to'), today);
+    assert.equal(Date.parse(today)-Date.parse(params().get('from')!), 6*86400000);
+    assert.equal(h.queryAt(Date.parse('2026-12-09T16:01:00Z')).to, '2026-12-10');
+    assert.equal(h.queryAt(Date.parse('2026-12-09T15:59:00Z')).from, '2026-12-03');
+    await change('#memory-time','custom');
+    h.node('#memory-from').value='2026-01-02'; h.node('#memory-to').value='2026-01-01';
+    const before=h.requests.length; await h.node('#memory-date-apply').click();
+    assert.equal(before,h.requests.length);
+    h.node('#memory-to').value='2026-01-11'; await h.node('#memory-date-apply').click();
+    await h.node('#refresh').click(); assert.equal(params().get('from'),'2026-01-02'); assert.equal(params().get('to'),'2026-01-11');
+    assert.equal(params().get('agent'),'codex'); assert.equal(params().get('project'),'p1');
+    await change('#memory-agent','claude'); assert.equal(params().has('project'),false);
+  });
+  test('a slow page for the previous agent cannot replace the current filter results', async () => {
+    let finish!: (body: unknown) => void;
+    const h = await harness(path => path.includes('agent=codex') ? new Promise(resolve => {finish = resolve;}) :
+      page('topic_detail_list',[{id:'current',space_id:'s',topic_name:path}]));
+    await h.start();
+    const agent=h.node('#memory-agent');
+    agent.value='codex'; const slow=agent.listeners.change!({target:agent});
+    agent.value='claude'; await agent.listeners.change!({target:agent});
+    finish(page('topic_detail_list',[{id:'stale',space_id:'s',topic_name:'旧筛选已过期'}])); await slow;
+    assert.match(h.node('#memory-topics').textContent,/agent=claude/);
+    assert.doesNotMatch(h.node('#memory-topics').textContent,/旧筛选已过期/);
   });
   test('tabs retain independent pages, late responses cannot overwrite the active tab, and a failed refresh preserves records', async () => {
     let fail = false, slow = false, finish: (body: unknown) => void = () => {};

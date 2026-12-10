@@ -8,8 +8,7 @@ import type { Message, TraceInput } from '../../src/adapters/types.ts';
 
 const callId = 'fixture-call';
 const time = Date.parse('2026-12-09T03:46:41.627Z');
-// Same five-source layout as failed batch a00013a9-044f-45e1-9b86-791f3ccdb396;
-// all message bodies, identities and command arguments are synthetic.
+// Five-source regression layout with synthetic message bodies, identities and command arguments.
 function events() {
   return [
     { type: 'user/message', seq: 338, time: time - 1000, data: { id: 'user', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'KEEP_QUESTION' }] } },

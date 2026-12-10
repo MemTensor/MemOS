@@ -7,7 +7,9 @@ description: Manage MemOS cloud knowledge bases and files, including creation, r
 
 The plugin distributes knowledge-base instructions. Operations require a separately available authenticated MemOS cloud CLI. Execute only when the environment explicitly provides the documented capabilities; with only this plugin installed, report unavailable operations.
 
-Prefer the native `memos` tool if it explicitly supports the operation, passing business `args` only; otherwise use the available supported CLI. Tool presence does not prove every KB command works. Report missing capabilities without hand-filled identities or environment prefixes.
+In Codex, run each operation as a standalone Shell command with literal arguments, for example `memos kb list-file --kb-id K`. The Bash hook binds it to the originating user turn. Avoid pipes, substitutions and compound commands.
+
+On other hosts, prefer the native `memos` tool if it explicitly supports the operation, passing business `args` only; otherwise use the available supported CLI. Tool presence does not prove every KB command works. Report missing capabilities without hand-filled identities or environment prefixes.
 
 | Intent | Command | Reference |
 |---|---|---|

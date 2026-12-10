@@ -125,3 +125,16 @@ test('Codex transactional uninstall preserves Skill files referenced by another 
   assert.equal(await readFile(otherPath, 'utf8'), other);
   await assert.rejects(readFile(manifestPath), { code: 'ENOENT' });
 });
+
+test('Codex CLI-only installation and repair preserve the existing MCP configuration', async t => {
+  const options = await fixture(t);
+  const config = join(options.home, '.codex/config.toml');
+  const original = '[mcp_servers.memos]\ncommand = "existing-user-server"\n';
+  await writeFile(config, original);
+  await installAdapter('codex-cli', {...options, codexShellOnly:true});
+  const hooks = JSON.parse(await readFile(join(options.home, '.codex/hooks.json'), 'utf8'));
+  assert.ok(hooks.hooks.PreToolUse.some((entry: {matcher: string}) => entry.matcher === 'Bash'));
+  assert.equal((await updateInstalledAdapters(options))[0]?.status, 'unchanged');
+  await uninstallAdapter('codex-cli', options);
+  assert.equal(await readFile(config, 'utf8'), original);
+});

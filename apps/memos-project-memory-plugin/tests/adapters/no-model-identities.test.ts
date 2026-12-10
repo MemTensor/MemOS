@@ -125,7 +125,7 @@ test('DSH system provider emits retrieval or a generic unavailable message witho
     let unavailable = false;
     send.activation = async () => { if (unavailable) throw new Error('unavailable'); return true; };
     let provider: any;
-    apply({ on(name, handler) { handlers.set(name, handler); return () => {}; }, effect() {},
+    apply({ tools: { register() { return () => {}; } }, on(name, handler) { handlers.set(name, handler); return () => {}; }, effect() {},
         systemPrompt: { context(value) { provider = value; return () => {}; } } }, {}, send);
     const agent = { session: { id: 'native', header: { cwd: '/fixture' } } };
     const payload = { agent, messages: [{ id: 'user', role: 'user', source: { kind: 'user' }, content: 'business question' }] };

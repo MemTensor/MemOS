@@ -7,9 +7,12 @@ import { DshToolCalls } from '../tool-calls.ts';
 import { Bridge, message, sendEvent, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
 
 import { withMemoryGuidance } from '../../_shared/memory-guidance.ts';
+import { nativeMemos, memosToolDescription, memosToolSchema } from '../../_shared/native-memos-tool.ts';
+import { serviceRequest } from '../../_shared/client.ts';
+import type { CliResult, Request } from '../../../cli/run.ts';
 
 export const name = 'memos-project-memory';
-export const inject = ['sessions', 'systemPrompt'];
+export const inject = ['sessions', 'systemPrompt', 'tools'];
 
 interface Context {
   on(name: string, handler: (...args: any[]) => unknown): () => void;
@@ -17,7 +20,14 @@ interface Context {
   systemPrompt: {
     context(provider: {
       name: string; order: number; required: boolean; interpolate: boolean;
-      text(context: { agent?: Data }): string;
+      text(context: { agent?: Data; toolSet?: object }): string;
+    }): () => void;
+  };
+  tools: {
+    register(tool: {
+      name: string; description: string; parameters: typeof memosToolSchema;
+      output: { schema: { type: string }; render(args: unknown, value: CliResult): {type: 'text'; text: string}[] };
+      execute(args: {args?: unknown} | null, execution: Data): Promise<CliResult>;
     }): () => void;
   };
   logger?: { warn(message: string): void };
@@ -31,14 +41,16 @@ interface SessionState {
   prepared: boolean;
   overview?: {message:Data;committed:boolean};
   toolCalls: DshToolCalls;
+  toolStep?: { agent: Data; toolSet: object; turn: number; context: string };
 }
 
 const unavailable = 'Memory retrieval is unavailable for this turn.';
 
 /** Async identity preparation is refreshed by DSH before admitting its runtime snapshot. */
-export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEvent) {
+export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEvent, request?: Request) {
   const sessions = new Map<string, SessionState>();
   const agents = new WeakMap<object, SessionState>();
+  const proposedTools = new WeakMap<object, object>();
   let active = true;
   const warn = () => ctx.logger?.warn('MemOS local project memory operation failed; retry later.');
   const get = (session: Data): SessionState => {
@@ -83,14 +95,35 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
   };
   const removeContext = ctx.systemPrompt.context({
     name: 'memos-project-memory:retrieval', order: 220, required: true, interpolate: false,
-    text({ agent }) {
+    text({ agent, toolSet }) {
       if (!active || !agent) return '';
+      // The host passes this same step-owned object to native and nested calls.
+      if (toolSet) proposedTools.set(agent, toolSet);
       const state = agents.get(agent);
       return state && sessions.get(agent.session?.id) === state && (state.prepared || state.text) ? withMemoryGuidance(state.text) : '';
     },
   });
+  const removeTool = ctx.tools.register({
+    name: 'memos', description: memosToolDescription, parameters: memosToolSchema,
+    output: {
+      schema: { type: 'object' },
+      render: (_args, value) => [{type: 'text', text: JSON.stringify(value)}],
+    },
+    async execute(input, exec) {
+      exec.signal?.throwIfAborted();
+      if (!input || Object.keys(input).some(key => key !== 'args')) {
+        return {ok: false, status: 'INVALID_INPUT', data: null, error: {message: 'Only business args are supported'}};
+      }
+      const state = sessions.get(exec.agent?.session?.id);
+      const step = state?.toolStep;
+      const context = active && step && step.agent === exec.agent && step.toolSet === exec.toolSet ? step.context : '';
+      return nativeMemos(input.args, context, request ?? ((path, body, headers) =>
+        serviceRequest(path, body, undefined, headers, {signal: exec.signal})));
+    },
+  });
   ctx.effect(() => async () => {
     active = false;
+    removeTool();
     removeContext();
     await Promise.all([...sessions.values()].map(state => state.pending));
     sessions.clear();
@@ -113,6 +146,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
   ctx.on('session/event', (session: Data, event: Data) => {
     if (!active) return;
     const known = sessions.get(session.id);
+    if (known && event.type === 'turn/end' && known.toolStep?.turn === event.data?.turn) known.toolStep = undefined;
     if(event.type==='user/message'&&known?.overview&&known.overview.message.id===event.data?.id&&event.data?.source?.kind===name){
       known.overview.committed=true;
       queue(known,()=>acknowledge(known));
@@ -139,18 +173,35 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
   ctx.on('agent/pre-step', async (payload: Data, next: () => Promise<Data>) => {
     if (!active) return next();
     const session = payload.agent.session, state = get(session);
-    const isCurrent = () => active && payload.agent.session?.id === session.id && sessions.get(session.id) === state;
+    const previous = state.toolStep;
+    const toolSet = proposedTools.get(payload.agent);
+    proposedTools.delete(payload.agent);
+    const step = toolSet && Number.isSafeInteger(payload.turn)
+      ? { agent: payload.agent, toolSet, turn: payload.turn, context: '' } : undefined;
+    state.toolStep = step;
+    const isCurrent = () => active && payload.agent.session?.id === session.id && sessions.get(session.id) === state && state.toolStep === step;
     agents.set(payload.agent, state);
     await state.pending;
     if (!isCurrent()) return next();
     const input = payload.messages.findLast((item: Data) => item.source?.kind === 'user');
+    // A continuation inherits the preceding admission, never a later bridge entry.
+    let token = !input && previous && previous.agent === payload.agent && previous.turn === payload.turn ? previous.context : '';
+    const admitTools = () => {
+      if (step && isCurrent()) step.context = token;
+      return next();
+    };
     if (input?.id && state.turnKey !== input.id) state.toolCalls.clear();
     try {
-      if (input?.id) await bridgeFor(state).prepareCreation(session.id, 'turn-start', input.id, messageMetadata(message(input) ?? {role:'user',content:''},input).chat_time);
+      if (input?.id) {
+        const bridge = bridgeFor(state);
+        await bridge.prepareCreation(session.id, 'turn-start', input.id, messageMetadata(message(input) ?? {role:'user',content:''},input).chat_time);
+        if (!isCurrent()) return next();
+        token = bridge.creationContexts.get(session.id)?.createContext ?? '';
+      }
       if (!await bridgeFor(state).active(session.id)) {
         clear(state);
         if (input?.id) state.turnKey = input.id;
-        return next();
+        return admitTools();
       }
     }
     catch { failed(state); return next(); }
@@ -171,6 +222,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
         state.prepared = true;
       } catch {
         failed(state);
+        return next();
       }
     } else if (state.prepared) {
       // Revalidate a reused result after configuration or Space binding changes;
@@ -178,9 +230,9 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       try {
         await bridgeFor(state).dispatch(session.id,'trace-available');
         if (isCurrent()) state.text = bridgeFor(state).context(session.id);
-      } catch { failed(state); }
+      } catch { failed(state); return next(); }
     }
-    return next();
+    return admitTools();
   });
   ctx.on('session/flush', async (session: Data) => {
     const state = sessions.get(session.id);
@@ -189,6 +241,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
   ctx.on('session/disposed', (session: Data) => {
     const state = sessions.get(session.id);
     if (!state) return;
+    state.toolStep = undefined;
     state.text = '';
     queue(state, async () => {
       try { await bridgeFor(state).dispatch(session.id, 'session-end'); }

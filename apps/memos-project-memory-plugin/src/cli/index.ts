@@ -2,9 +2,11 @@
 import { run } from './run.ts';
 import { outputOptions } from './personal.ts';
 import { cliEnvironment } from './context.ts';
+import { codexShellCommand } from '../adapters/codex-cli/shell.ts';
 export { run } from './run.ts';
 const args = process.argv.slice(2);
-const result = await run(args, undefined, await cliEnvironment());
+const env = await cliEnvironment();
+const result = await codexShellCommand(args, env) ?? await run(args, undefined, env);
 let format: 'json' | 'text' = 'json';
 try { format = outputOptions(args).format; } catch { /* run reports invalid output options. */ }
 if (result.status === 'HELP') {

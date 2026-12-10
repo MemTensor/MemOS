@@ -192,7 +192,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
 {
   const call = { id: 'fixture-call', type: 'function', function: { name: 'bash', arguments: '{"command":"pwd"}' } };
   const time = '2026-12-09T03:46:41.627Z';
-  // Sanitized shape of the deduplicated a00013a9 failed batch, without user data.
+  // Synthetic deduplicated batch shape for upload regression coverage.
   function failedBatch(): Message[] {
       return [
           { id: 'question', role: 'user', content: 'KEEP_QUESTION', chat_time: time },

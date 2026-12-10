@@ -32,7 +32,7 @@ test('Bridge retains startup overview through the first real turn and acknowledg
 
 test('DSH awaits agent creation and acknowledges overview only after matching history commit',async()=>{
  const t=transport(),handlers=new Map<string,(...args:any[])=>any>();let provider:any;
- apply({on(name,fn){handlers.set(name,fn);return()=>{};},effect(){},systemPrompt:{context(value){provider=value;return()=>{};}}},{},t.send);
+ apply({tools:{register(){return()=>{};}},on(name,fn){handlers.set(name,fn);return()=>{};},effect(){},systemPrompt:{context(value){provider=value;return()=>{};}}},{},t.send);
  assert.ok(handlers.has('agent/created'));
  const injected:any[]=[],session={id:'native',header:{cwd:'/fixture'}},agent={session,inject(value:any){injected.push(value);}};
  await handlers.get('agent/created')!({agent,source:'startup'});
@@ -52,7 +52,7 @@ test('DSH awaits agent creation and acknowledges overview only after matching hi
 test('DSH retries a failed overview acknowledgement without reinjecting',async()=>{
  const t=transport(),handlers=new Map<string,(...args:any[])=>any>();let attempts=0;
  t.send.delivered=async()=>{if(++attempts===1)throw new Error('temporary acknowledgement failure');};
- apply({on(name,fn){handlers.set(name,fn);return()=>{};},effect(){},systemPrompt:{context(){return()=>{};}}},{},t.send);
+ apply({tools:{register(){return()=>{};}},on(name,fn){handlers.set(name,fn);return()=>{};},effect(){},systemPrompt:{context(){return()=>{};}}},{},t.send);
  const injected:any[]=[],session={id:'native',header:{cwd:'/fixture'}},agent={session,inject(value:any){injected.push(value);}};
  await handlers.get('agent/created')!({agent,source:'resume'});
  handlers.get('session/event')!(session,{type:'user/message',seq:1,data:injected[0]});
@@ -64,7 +64,7 @@ test('DSH keeps an already queued startup overview when the user later unbinds',
  const t=transport(),handlers=new Map<string,(...args:any[])=>any>(),injected:any[]=[];
  let active=true;
  t.send.activation=async()=>active;
- apply({on(event,handler){handlers.set(event,handler);return()=>{};},effect(){},systemPrompt:{context(){return()=>{};}}},{},t.send);
+ apply({tools:{register(){return()=>{};}},on(event,handler){handlers.set(event,handler);return()=>{};},effect(){},systemPrompt:{context(){return()=>{};}}},{},t.send);
  const session={id:'native',header:{cwd:'/fixture'}},agent={session,inject(message:any){injected.push(message);}};
  await handlers.get('agent/created')!({agent,source:'startup'});
  active=false;

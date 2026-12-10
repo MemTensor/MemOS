@@ -86,11 +86,26 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       assert.equal(f.calls.length, count);
   });
 
-  test('a bound project cannot silently use personal list and a connection failure does not become personal search', async t => {
+  test('a bound project lists project topics without personal-memory requests', async t => {
       const f = await fixture(t);
       f.service.store.bindProject('Project', f.directory, 'space', f.service.config.value.baseUrl, 'qwen-code');
       const { createContext: context } = await f.service.createContext({ agentType: 'qwen-code', nativeSessionId: 'bound', cwd: f.directory, event: 'turn-start', turnKey: 'one' });
-      assert.equal((await f.post('/api/personal-memory', { command: 'list', input: {}, context })).status, 'PROJECT_PENDING');
+      const reads: unknown[] = [];
+      t.mock.method(f.service.cloud, 'call', async (endpoint: string, body: unknown) => {
+          reads.push({ endpoint, body });
+          return { topic_detail_list: [{ id: 'topic' }], total: 1 };
+      });
+      const result = await f.post('/api/personal-memory', { command: 'list', input: {}, context });
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.data, { topic_detail_list: [{ id: 'topic', space_id: 'space' }], total: 1, current: 1, size: 10, pages: 1 });
+      assert.deepEqual(reads, [{ endpoint: 'get/memory', body: { space_id: 'space', page: 1, size: 10 } }]);
+      assert.deepEqual(f.calls, []);
+  });
+
+  test('a project connection failure does not become personal search', async t => {
+      const f = await fixture(t);
+      f.service.store.bindProject('Project', f.directory, 'space', f.service.config.value.baseUrl, 'qwen-code');
+      const { createContext: context } = await f.service.createContext({ agentType: 'qwen-code', nativeSessionId: 'bound', cwd: f.directory, event: 'turn-start', turnKey: 'one' });
       await f.post('/api/search', { context, query: 'project' });
       assert.deepEqual(f.calls, []);
   });
@@ -122,6 +137,33 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       await reloaded.stop();
   });
 
+  test('personal deletion and KB mutations distinguish expiry before dispatch from an in-flight write', async t => {
+      const f = await fixture(t);
+      const commands = [
+          ['delete', { memory_ids: ['test-memory'] }],
+          ['kb create', { knowledgebase_name: 'test' }],
+          ['kb remove', { knowledgebase_id: 'test' }],
+          ['kb add-file', { knowledgebase_id: 'test', file: [{ content: 'test' }] }],
+          ['kb delete-file', { knowledgebase_id: 'test', file_ids: ['f'] }],
+      ] as const;
+      for (const [command, input] of commands) {
+          const identity = { agentType: 'qwen-code', nativeSessionId: command, cwd: f.directory, event: 'turn-start', turnKey: 'one' };
+          const { createContext: context } = await f.service.createContext(identity);
+          let sent = 0;
+          f.service.personal.execute = async () => {
+              sent++;
+              await f.service.createContext({ ...identity, turnKey: 'two' });
+              return { ok: true, status: 'SUCCESS', data: { result: 'source-turn response' }, error: null };
+          };
+          const body = { command, input, context };
+          const inFlight = await f.post('/api/personal-memory', body);
+          assert.equal(inFlight.status, 'UNCERTAIN', command);
+          assert.equal(inFlight.data, null, 'do not return the old turn’s response');
+          assert.equal((await f.post('/api/personal-memory', body)).status, 'CONTEXT_MISSING', command);
+          assert.equal(sent, 1, command);
+      }
+  });
+
   test('a turn change after a personal write preserves the known receipt without retrying', async t => {
       const f = await fixture(t);
       const identity = { agentType: 'qwen-code', nativeSessionId: 'changing', cwd: f.directory, event: 'turn-start', turnKey: 'one' };
@@ -148,14 +190,14 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       return { calls, request };
   }
 
-  test('invalid CLI fields and deferred project semantics never contact the local service', async () => {
+  test('invalid CLI fields never contact the local service', async () => {
       const { calls, request } = recorder();
       for (const args of [
           ['list', '--page', '0'], ['list', '--size', 'NaN'], ['chat', 'a', '--query', 'b'],
           ['kb', 'get-file', '--file-ids', '[1]'], ['kb', 'add-file', '--kb-id', 'kb', '--files', '{}'],
           ['search', 'q', '--user-id', 'other'], ['add', 'x', '--space-id', 'unbound'],
           ['config', 'get'], ['config', 'show', 'extra'], ['init'], ['status', 'a', 'b'],
-          ['list', '--topic-id', 'topic', '--type', 'decision'], ['correct', '--memory-id', 'm'],
+          ['list', '--topic-id', 'topic'], ['list', '--type', 'decision'], ['correct', '--memory-id', 'm'],
           ['status', 'task', '--format', 'xml'],
       ]) assert.equal((await run(args, request, {})).ok, false, args.join(' '));
       assert.deepEqual(calls, []);

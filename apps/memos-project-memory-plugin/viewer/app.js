@@ -7,6 +7,8 @@ let config = {}, adapters = [], selectedSession = null, tracePage = 1;
 let reloadRequest = 0;
 const memory = { topics: null, topic: null, type: 'decision', entries: null, pages: {} };
 const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: t("时间线") };
+const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', time: 'all', from: '', to: '' };
+const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
 let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
 let projectOptions = [], projectLoad = 0, projectPoll;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
@@ -113,7 +115,7 @@ async function reload() {
       serviceError = '后台服务版本已过期，请重新打开 Viewer 更新服务。';
       throw new Error(serviceError);
     }
-    if (name === 'memories') return loadMemoryTopics();
+    if (name === 'memories') return loadMemoryTopics(memory.topics?.current ?? 1, true);
     const [nextState, nextConfig, nextAdapters] = await Promise.all([
       name === 'projects' ? api('/api/bind').then(bindings => ({ bindings }))
         : name === 'agents' ? null : api(name === 'sessions' ? '/api/session-index' : '/api/overview'),
@@ -139,14 +141,52 @@ async function memoryPage(kind, params, page) {
   // A refresh can remove the last records from a page.
   return page > 1 && page > result.pages ? read(Math.max(1, result.pages)) : result;
 }
-async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
+function setFilterOptions(select, allLabel, choices, selected) {
+  // Keep an active filter visible until the user clears it, even if its binding was removed.
+  if (selected && !choices.some(([id]) => id === selected)) choices.push([selected, select.selectedOptions?.[0]?.textContent || selected]);
+  select.replaceChildren();
+  for (const [id, label] of [['', allLabel], ...choices]) {
+    const option = el('option', label);
+    option.value = id; select.append(option);
+  }
+  select.value = selected;
+}
+function renderMemoryFilters() {
+  const {agents, projects} = memoryFilters.options;
+  setFilterOptions($('#memory-agent'), t("全部 Agent"), agents.map(id => [id, memoryFilters.options.agent_names?.[id] ?? agentName(id)]), memoryFilters.agent);
+  const available = projects.filter(project => !memoryFilters.agent || project.agent_types.includes(memoryFilters.agent));
+  setFilterOptions($('#memory-project'), t("全部项目"), available.map(project =>
+    [project.id, project.root ? project.name + ' · ' + project.root : project.name]), memoryFilters.project);
+}
+function memoryQuery(now = Date.now()) {
+  const { agent, project, time } = memoryFilters, params = {};
+  if (agent) params.agent = agent;
+  if (project) params.project = project;
+  if (time === 'custom') return {...params, from: memoryFilters.from, to: memoryFilters.to};
+  if (time !== 'all') {
+    params.to = shanghaiDay.format(now);
+    params.from = time === 'week' ? shanghaiDay.format(now - 6 * 86400000) : params.to;
+  }
+  return params;
+}
+function applyMemoryFilters() {
+  memory.topics = null;
+  return loadMemoryTopics(1);
+}
+async function loadMemoryTopics(page = memory.topics?.current ?? 1, refreshOptions = false) {
   const request = ++memoryListRequest;
   const current = () => request === memoryListRequest && pageName() === 'memories';
   clearNotices();
   if (!memory.topics) renderMemoryTable(t("正在读取…"));
   attr($('#memory-topics'), 'aria-busy', 'true');
   try {
-    const result = await memoryPage('topics', {}, page);
+    if (refreshOptions) {
+      const options = await api('/api/memories/filters');
+      if (!current()) return;
+      memoryFilters.options = options;
+      renderMemoryFilters();
+    }
+    const result = await memoryPage('topics', memoryQuery(), page);
     if (!current()) return;
     memory.topics = result; renderMemoryTable();
     setText($('#updated-at'), t("更新于 {0}", dateText(new Date(), true)));
@@ -164,6 +204,10 @@ function openMemoryTopic(topic, trigger) {
   memory.topic = topic; memory.type = 'decision'; memory.entries = null; memory.pages = {};
   setText($('#memory-context'), topic.space_name || topic.space_id || '');
   setText($('#memory-entry-title'), topic.topic_name || topicId(topic));
+  setText($('#memory-topic-id'), topicId(topic) || '—');
+  for (const [selector, value] of [['#memory-created',topic.create_time], ['#memory-updated',topic.update_time]]) {
+    setText($(selector), value && Number.isFinite(Date.parse(value)) ? formatDate(value) : '—');
+  }
   setText($('#memory-summary'), topic.topic_description || topic.topic_summary || '');
   $('#memory-dialog').showModal(); $('#close-memory').focus();
   return loadMemoryEntries();
@@ -197,16 +241,27 @@ function memoryPagination(selector, data, callback) {
 function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
   const focusKey = document.activeElement?.dataset?.memoryKey;
   const list = clear('#memory-topics');
+  const groups = new Map();
   for (const item of memory.topics?.topic_detail_list ?? []) {
-    const row = el('tr'), space = el('td'), title = el('td');
-    space.append(el('strong', item.space_name || item.space_id || '—'));
-    for (const root of item.project_roots ?? []) space.append(el('small', root, 'memory-project-root'));
-    if (!item.project_roots?.length) space.append(el('small', t("未绑定项目"), 'memory-project-root'));
-    const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
-    opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
-    attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
-    opener.addEventListener('click', () => openMemoryTopic(item, opener));
-    title.append(opener); row.append(space, title, el('td', item.topic_description || item.topic_summary || '—')); list.append(row);
+    const spaceId = item.space_id || item;
+    if (!groups.has(spaceId)) groups.set(spaceId, []);
+    groups.get(spaceId).push(item);
+  }
+  for (const group of groups.values()) {
+    const first = group[0], space = el('td');
+    attr(space, 'rowspan', String(group.length));
+    space.append(el('strong', first.space_name || first.space_id || '—'));
+    for (const root of first.project_roots ?? []) space.append(el('small', root, 'memory-project-root'));
+    if (!first.project_roots?.length) space.append(el('small', t("未绑定项目"), 'memory-project-root'));
+    for (const item of group) {
+      const row = el('tr'), title = el('td');
+      if (item === first) row.append(space);
+      const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
+      opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
+      attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
+      opener.addEventListener('click', () => openMemoryTopic(item, opener));
+      title.append(opener); row.append(title, el('td', typeof item.topic_summary === 'string' && item.topic_summary.trim() ? item.topic_summary : '—')); list.append(row);
+    }
   }
   if (!list.children.length) {
     const row = el('tr'), cell = el('td', placeholder, 'empty');
@@ -991,6 +1046,46 @@ window.addEventListener('hashchange', () => {
   window.scrollTo({ top: 0 }); return reload().catch(error => report(errorText(error.message), true));
 });
 document.querySelectorAll('[data-page]').forEach((node) => node.addEventListener('click', () => showPage(node.dataset.page)));
+$('#memory-agent').addEventListener('change', () => {
+  memoryFilters.agent = $('#memory-agent').value;
+  if (memoryFilters.agent && !memoryFilters.options.projects.some(project =>
+      project.id === memoryFilters.project && project.agent_types.includes(memoryFilters.agent))) memoryFilters.project = '';
+  renderMemoryFilters();
+  return applyMemoryFilters();
+});
+$('#memory-project').addEventListener('change', () => { memoryFilters.project = $('#memory-project').value; return applyMemoryFilters(); });
+$('#memory-time').addEventListener('change', () => {
+  const value = $('#memory-time').value;
+  $('#memory-date-range').hidden = value !== 'custom';
+  setText($('#memory-date-error'), '');
+  if (value === 'custom') {
+    const dates = memoryQuery(), today = shanghaiDay.format(Date.now());
+    $('#memory-from').max = today; $('#memory-to').max = today;
+    $('#memory-from').value = dates.from ?? ''; $('#memory-to').value = dates.to ?? '';
+    return;
+  }
+  memoryFilters.time = value;
+  return applyMemoryFilters();
+});
+function applyMemoryDates() {
+  const from = $('#memory-from').value, to = $('#memory-to').value;
+  if (!from || !to || from > to || to > shanghaiDay.format(Date.now())) {
+    setText($('#memory-date-error'), t("请选择有效的起止日期")); return;
+  }
+  setText($('#memory-date-error'), '');
+  Object.assign(memoryFilters, {time: 'custom', from, to});
+  return applyMemoryFilters();
+}
+$('#memory-date-apply').addEventListener('click', applyMemoryDates);
+$('#memory-filters').addEventListener('submit', event => {
+  event.preventDefault(); if ($('#memory-time').value === 'custom') return applyMemoryDates();
+});
+$('#memory-date-cancel').addEventListener('click', () => {
+  $('#memory-time').value = memoryFilters.time;
+  $('#memory-date-range').hidden = memoryFilters.time !== 'custom';
+  $('#memory-from').value = memoryFilters.from; $('#memory-to').value = memoryFilters.to;
+  setText($('#memory-date-error'), '');
+});
 $('#close-memory').addEventListener('click', () => $('#memory-dialog').close());
 $('#memory-dialog').addEventListener('close', () => {
   if ($('#memory-dialog').open) return;
@@ -1006,7 +1101,7 @@ $('#refresh').addEventListener('click', (event) => {
   return action(event.currentTarget, async () => {
     if (pageName() === 'memories') {
       setText($('#refresh-label'), t("刷新中…"));
-      try { await loadMemoryTopics(); }
+      try { await loadMemoryTopics(memory.topics?.current ?? 1, true); }
       finally { setText($('#refresh-label'), t("刷新")); }
       return;
     }
@@ -1122,7 +1217,8 @@ $('#config-form').addEventListener('submit', (event) => {
       if (Object.hasOwn(body, 'apiKey')) {
         memoryListRequest++; memoryDetailRequest++;
         if ($('#memory-dialog').open) $('#memory-dialog').close();
-        memory.topics = null;
+        memory.topics = null; memoryFilters.agent = ''; memoryFilters.project = '';
+        memoryFilters.options = { agents: [], projects: [] }; renderMemoryFilters();
         if (pageName() === 'memories') renderMemoryTable(t("正在读取…"));
       }
       renderSettings(); await reload(); setText($('#config-notice'), t("设置已保存。"));

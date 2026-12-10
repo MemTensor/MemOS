@@ -86,7 +86,7 @@ import { createPlugin } from '../../src/adapters/cline-cli/extension/index.ts';
   test('DSH: prepares retrieval before next(), reuses it for tool steps and never inserts an overview message', async () => {
     const t = transport(), handlers = new Map<string, (...args: any[]) => any>();
     let provider: any;
-    apply({ on(name, fn) { handlers.set(name, fn); return () => {}; }, effect() {},
+    apply({ tools: { register() { return () => {}; } }, on(name, fn) { handlers.set(name, fn); return () => {}; }, effect() {},
       systemPrompt: { context(value) { provider = value; return () => {}; } } }, {}, t.send);
     const session = { id: 's', header: { cwd: '/fixture' } }, agent = { session };
     const next = async () => { checkContext(provider.text({ agent })); return { kind: 'enter', messages: [] }; };
