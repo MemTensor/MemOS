@@ -252,6 +252,72 @@ def _topic_ref(episode: dict, topic: dict) -> bool:
     return any(isinstance(tid, str) and len(tid) > 4 and tid in summary for tid in ids)
 
 
+# Rollback switches. Both changes are behaviour, not weights: set either to its old value and
+# the previous ranking returns without touching the six channels.
+_GATE_PREDECESSOR = True
+_STAGE_NO_EVIDENCE = "single"  # "off" | "single" | "all"
+
+# Deliverable-level evidence: an operated resource (a strong anchor key), a symbol or api, an
+# explicit reference, or a deliverable the Topic already declares. Conversation order and word
+# overlap are not evidence; the assignment prompt already says so, these constants enforce it.
+_DELIVERABLE_ANCHORS = ("symbol:", "api:")
+
+
+def predecessor_continues(
+    *,
+    shared_keys: Iterable[str] = (),
+    shared_strong: Iterable[str] = (),
+    explicit_reference: bool = False,
+) -> bool:
+    """Whether the previous Episode's Topic may take the inheritance slot.
+
+    A Topic inherits rank 1 in the conversation channel only when the two Episodes share
+    something a deliverable can be identified by. A pure conversation order says what happened
+    next, not what work the Episode advances, so it stays a normal candidate instead.
+    """
+    if explicit_reference:
+        return True
+    if shared_strong:
+        return True
+    return any(str(key).startswith(_DELIVERABLE_ANCHORS) for key in shared_keys)
+
+
+def _candidate_evidence(candidate: dict) -> bool:
+    """Whether a recalled candidate carries deliverable-level evidence for the assignment."""
+    recall = candidate.get("recall") or {}
+    if recall.get("shared_strong_anchors"):
+        return True
+    if any(str(key).startswith(_DELIVERABLE_ANCHORS) for key in recall.get("shared_anchors") or []):
+        return True
+    if "explicit_reference" in (recall.get("channels") or []):
+        return True
+    return bool(candidate.get("deliverable"))
+
+
+def _stages_without_evidence(
+    candidates: list[dict], items: Iterable[dict] = (), episode: dict | None = None
+) -> bool:
+    """Whether this candidate set must stay staged instead of forcing an attachment.
+
+    ``all`` is the literal rule: no candidate carries deliverable-level evidence, so nothing
+    can be matched. ``single`` limits it to the forced-merge defect - one candidate recalled by
+    word overlap alone - and leaves multi-candidate sets to the model's ``same_deliverable``
+    judgment. The experiment measures both; the default is the narrower one.
+    """
+    if _STAGE_NO_EVIDENCE == "off" or not candidates:
+        return False
+    if any(_candidate_evidence(candidate) for candidate in candidates):
+        return False
+    # A quote the model returns is checked against the Episode text, so a verified explicit
+    # reference counts even when the program could not see it in the summary.
+    if episode is not None and any(
+        isinstance(item, dict) and _quoted_reference(item.get("reference_quote"), episode)
+        for item in items
+    ):
+        return False
+    return _STAGE_NO_EVIDENCE == "all" or len(candidates) == 1
+
+
 def recall_candidates(
     episode: dict,
     topics: list[dict],
@@ -292,6 +358,25 @@ def recall_candidates(
         )
         for tid, t in by_id.items()
     }
+    shared_strong = {
+        tid: sorted(
+            set(keys) & (ep_strong_keys | strong_anchor_keys(by_id[tid].get("anchors") or []))
+        )
+        for tid, keys in shared.items()
+    }
+    inherited = (
+        {
+            tid
+            for tid in previous
+            if predecessor_continues(
+                shared_keys=shared.get(tid, ()),
+                shared_strong=shared_strong.get(tid, ()),
+                explicit_reference=tid in explicit_references,
+            )
+        }
+        if _GATE_PREDECESSOR
+        else previous
+    )
     certain = (
         previous
         | explicit_references
@@ -318,7 +403,7 @@ def recall_candidates(
         ),
         "conversation": (
             1.5,
-            sorted(previous) + sorted(same_conversation - previous),
+            sorted(inherited) + sorted(same_conversation - inherited),
         ),
         "explicit_reference": (2.0, sorted(explicit_references)),
     }
@@ -329,18 +414,19 @@ def recall_candidates(
             scores[tid] += weight / (60 + index)
             matches.setdefault(tid, []).append(channel)
     order = sorted(scores, key=lambda tid: (-scores[tid], tid))
+    # A gated predecessor may have no channel score left, but ``certain`` still keeps it as a
+    # candidate. Emit those after the scored ones instead of dropping them from the list.
+    order.extend(sorted(tid for tid in certain if tid not in scores))
     included = set([tid for tid in order if tid not in certain][:limit]) | certain
     return [
         {
             **by_id[tid],
             "recall": {
-                "channels": matches[tid],
+                "channels": matches.get(tid, []),
                 "shared_anchors": shared[tid],
-                "shared_strong_anchors": sorted(
-                    set(shared[tid])
-                    & (ep_strong_keys | strong_anchor_keys(by_id[tid].get("anchors") or []))
-                ),
+                "shared_strong_anchors": shared_strong[tid],
                 "previous": tid in previous,
+                "inherited": tid in inherited,
                 "must_consider": tid in certain,
                 "degraded": ranked is None if degraded is None else degraded,
             },
@@ -490,6 +576,10 @@ def _assignment_choices(
     items = output.get("attachments")
     if not isinstance(items, list):
         raise ModelError("Topic assignment requires an attachments list")
+    if _stages_without_evidence(candidates, items, episode):
+        # No candidate can be matched by a deliverable, so an attachment would rest on word
+        # overlap and conversation order alone. Leave the Episode staged for Formation.
+        return []
     chosen: list[dict] = []
     seen: set[str] = set()
     for item in items:
