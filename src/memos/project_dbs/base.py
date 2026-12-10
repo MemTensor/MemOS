@@ -551,14 +551,23 @@ class BaseProjectDB(ABC):
         """
 
     @abstractmethod
-    def claim_job(self, stage: AddStage, lease: timedelta) -> AddJob | None:
+    def claim_job(
+        self,
+        stage: AddStage,
+        lease: timedelta,
+        *,
+        user_inflight_limit: int | None = None,
+    ) -> AddJob | None:
         """Claim the oldest claimable job of a stage and lease it.
 
-        Stages 1, 3 and 4 wait until the previous Episode has passed the same stage.
+        Stages 1, 3 and 4 wait until the previous Episode has passed the same stage. A previous
+        Episode that failed blocks later Episodes at its failed stage and above.
 
         Args:
             stage: Stage 1-4.
             lease: Lease duration; an expired lease can be claimed again.
+            user_inflight_limit: With a limit, a user holding that many leased jobs is skipped,
+                so one user's bulk import cannot occupy every thread; None claims without it.
 
         Returns:
             The job with its new lease_token and lease_until, or None if there is none.

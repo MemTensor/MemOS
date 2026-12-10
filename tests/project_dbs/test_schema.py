@@ -253,12 +253,14 @@ def test_add_jobs_layout(cur):
     cur.execute(
         """SELECT column_name, data_type, column_default FROM information_schema.columns
            WHERE table_schema = %s AND table_name = 'add_jobs'
-             AND column_name IN ('stage', 'attempt', 'domain_ids', 'lease_token', 'stage_events')
+             AND column_name IN ('stage', 'attempt', 'failed_stage', 'domain_ids', 'lease_token',
+                                 'stage_events')
            ORDER BY column_name""",
         (S,),
     )
     assert [(r[0], r[1]) for r in cur.fetchall()] == [
         ("attempt", "integer"),
+        ("failed_stage", "smallint"),
         ("lease_token", "text"),
         ("stage", "smallint"),
         ("stage_events", "jsonb"),
@@ -282,6 +284,7 @@ def test_add_jobs_layout(cur):
     assert {r[0] for r in cur.fetchall()} == {
         "add_jobs_pkey", "uq_add_jobs_open", "idx_add_jobs_tasks", "idx_add_jobs_close_due",
         "idx_add_jobs_retry", "idx_add_jobs_staged", "idx_add_jobs_ready",
+        "idx_add_jobs_inflight",
     }  # fmt: skip
     # Deleting an Episode removes its job and unlinks the Episodes that followed it.
     cur.execute(

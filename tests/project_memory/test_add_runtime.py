@@ -13,7 +13,6 @@ from uuid import uuid4
 import pytest
 
 from memos.project_memory.add_queue import QueueSettings
-from memos.project_memory.add_queue import worker as worker_module
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import ModelError
 from memos.project_memory.store import RetrievalStore, Scope
@@ -57,8 +56,9 @@ def _runtime(store, project_db, hub, *, worker=False, **settings):
         hub,
         project_db,
         RuntimeSettings(**settings),
+        # idle_max_seconds = idle_seconds: no backoff, so the background test stays quick.
         queue_settings=QueueSettings(worker=worker, s1_threads=1, s2_threads=1, s3_threads=1,
-                                     s4_threads=1),
+                                     s4_threads=1, idle_seconds=1, idle_max_seconds=1),
     )  # fmt: skip
 
 
@@ -160,9 +160,8 @@ def test_accepted_messages_wait_in_add_jobs_for_a_worker(store, project_db):
     assert store.load_episode(job.episode_id)["messages"][0]["content"] == "We use the new API."
 
 
-def test_workers_and_timer_run_the_pipeline_in_the_background(store, monkeypatch):
+def test_workers_and_timer_run_the_pipeline_in_the_background(store):
     """A sync Add waits for the Workers; the timer closes due Episodes; stop leaves no thread."""
-    monkeypatch.setattr(worker_module, "IDLE_SECONDS", 0.05)
     hub = model_hub()
     hub.write.return_value = {"episode_summary": "", "drafts": []}
     # One connection per Worker thread in a stage transaction, plus the timer and requests.

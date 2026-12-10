@@ -48,10 +48,11 @@ class RelationalProjectView:
                     WHERE space_id = %s AND stage BETWEEN {OPEN} AND {ORGANIZE_ENTRIES}
                     FOR UPDATE
                 )
-                UPDATE add_jobs j SET stage = {FAILED}, close_due_time = NULL,
+                UPDATE add_jobs j SET stage = {FAILED}, failed_stage = pending.stage,
+                       close_due_time = NULL,
                        next_retry_time = NULL, lease_token = NULL, lease_until = NULL,
                        update_time = %s,
-                       error = %s::jsonb || jsonb_build_object('stage', pending.stage),
+                       error = %s::jsonb,
                        organize_result = CASE WHEN pending.stage = {OPEN}
                            THEN COALESCE(j.organize_result, '{{}}'::jsonb) || jsonb_build_object(
                                'close', jsonb_build_object('reason', 'space_cleared',

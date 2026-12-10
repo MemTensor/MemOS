@@ -270,7 +270,9 @@ def test_a_deleted_topic_ends_the_job_failed_at_once(add_store, project_db, spac
     episode = add_store.load_episode(episode_id)
     assert (episode["stage"], episode["outcome"]) == (6, "failed")
     assert episode["error"]["reason"] == "SPACE_CLEARED"
-    assert episode["error"]["stage"] == 4  # the stage it failed at, kept for the gates
+    with add_store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT failed_stage FROM add_jobs WHERE episode_id = %s", (episode_id,))
+        assert cursor.fetchone()["failed_stage"] == 4  # the stage it failed at, for the gates
     status = acceptance.status("t1", "member")
     assert status["status"] == "failed"
     assert status["memory_views"]["project"]["error"]["reason"] == "SPACE_CLEARED"
