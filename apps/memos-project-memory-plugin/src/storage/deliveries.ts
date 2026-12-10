@@ -1,3 +1,4 @@
+import { internalId } from './internal-ids.ts';
 import { connectionError } from '../config/config.ts';
 import { messageRequest } from '../cloud/upload.ts';
 import { uploadTokens, splitUploadRows, splitRejectedUpload, pendingUploadRows, restoreUploadFragments, uploadFragment } from '../cloud/upload-capacity.ts';
@@ -59,7 +60,7 @@ CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
         try {
             this.store.db.exec("CREATE TABLE batch_deliveries_connection(batchId TEXT NOT NULL REFERENCES batches(id),baseUrl TEXT NOT NULL,connectionId TEXT NOT NULL,spaceId TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,taskId TEXT,processingStatus TEXT,error TEXT,userId TEXT,memoryIds TEXT,PRIMARY KEY(batchId,connectionId,spaceId))");
             for (const row of this.store.rows('SELECT * FROM batch_deliveries')) {
-                const connectionId = JSON.stringify(['engineering', String(row.baseUrl).replace(/\/+$/, ''), '']);
+                const connectionId = internalId('connection', JSON.stringify(['engineering', String(row.baseUrl).replace(/\/+$/, ''), '']));
                 this.store.db.prepare('INSERT INTO batch_deliveries_connection(batchId,baseUrl,connectionId,spaceId,kind,status,attempts,taskId,processingStatus,error,userId) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
                     .run(String(row.batchId), String(row.baseUrl), connectionId, String(row.spaceId), String(row.kind), String(row.status), Number(row.attempts), row.taskId === null ? null : String(row.taskId), row.processingStatus === null ? null : String(row.processingStatus), row.error === null ? null : String(row.error), this.store.config?.value.userId ?? null);
             }
@@ -397,7 +398,7 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
     }
     private *selectedTurnMessages(sessionId: string, nativeSessionId: string, catalog: Iterable<HistoryRecord>, cutoff: string) {
         const trace = this.store.db.prepare(`SELECT t.*,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId
-            FROM traces t LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE t.sessionId=? AND t.sourceId=?`);
+            FROM traces t LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE t.sessionId=? AND t.sourceId=source_key(?)`);
         const agentType = this.store.session(sessionId)!.agentType;
         let turn: Row[] = [];
         const project = () => {
@@ -416,7 +417,7 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
                 yield project();
                 turn = [];
             }
-            turn.push({ ...row, nativeSessionId, sourceId: row.canonicalSourceId ?? row.sourceId, message: JSON.parse(row.message) });
+            turn.push({ ...row, nativeSessionId, sourceId: this.store.nativeSourceId(String(row.canonicalSourceId ?? row.sourceId)), message: JSON.parse(row.message) });
         }
         if (turn.length) yield project();
     }
@@ -494,8 +495,8 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
         const unique = new Map(catalog.map(item => [item.sourceId.startsWith('codex:v2:') ? item.sourceId : JSON.stringify([item.nativeSessionId, item.sourceId]), item]));
         for (const item of unique.values()) {
             const trace = item.sourceId.startsWith('codex:v2:')
-                ? this.store.row('SELECT t.id,t.sessionId,t.conversationId FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=? AND t.sourceId=?', scopeId, item.sourceId)
-                : this.store.row('SELECT t.id,t.sessionId,t.conversationId FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=? AND s.nativeSessionId=? AND t.sourceId=?', scopeId, item.nativeSessionId, item.sourceId);
+                ? this.store.row('SELECT t.id,t.sessionId,t.conversationId FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=? AND t.sourceId=source_key(?)', scopeId, item.sourceId)
+                : this.store.row('SELECT t.id,t.sessionId,t.conversationId FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=? AND s.nativeSessionId=? AND t.sourceId=source_key(?)', scopeId, item.nativeSessionId, item.sourceId);
             if (!trace && this.store.isExpiredSource(scope.agentType, item.nativeSessionId, item.sourceId)) continue;
             if (trace?.conversationId && this.store.creation.turnExcluded(String(trace.sessionId), String(trace.conversationId))) continue;
             if (scope.spaceIds.some(spaceId => !trace || !this.covered(Number(trace.id), scope.baseUrl, spaceId, false, false, projections.get(Number(trace.id)) ?? []))) count++;

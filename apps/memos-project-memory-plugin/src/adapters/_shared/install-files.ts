@@ -7,7 +7,7 @@ export interface InstallPlan {
   id: string;
   path: string;
   previous: Record<string, unknown>;
-  manifest: Record<string, unknown>;
+  manifest: Record<string, unknown> | null;
   writes: Array<{ path: string; text: string }>;
   configs: Array<{ path: string; text: string; before: string | null }>;
   instructions: string[];
@@ -51,7 +51,7 @@ export async function installPath(path: string): Promise<string> {
   }
 }
 export function recordedPaths(manifest: Record<string, unknown>): string[] {
-  return [...ownedFiles(manifest).map(file => file.path), ...[manifest.configPath, object(manifest.dshConfig).path].filter((path): path is string => typeof path === 'string')];
+  return [...ownedFiles(manifest).map(file => file.path), ...[manifest.configPath, object(manifest.dshConfig).path, object(manifest.codexConfig).path].filter((path): path is string => typeof path === 'string')];
 }
 
 /** Resolve every owner before uninstall changes configuration or removes files. */
@@ -108,18 +108,24 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
     const path = await installPath(file.path);
     if (desired.has(path) || external.has(path)) continue;
     const link = await lstat(file.path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
-    if (link?.isSymbolicLink()) { plan.instructions.push(`保留旧文件链接及其目标：${file.path}`); continue; }
+    if (link?.isSymbolicLink()) { plan.instructions.push(`Preserved the legacy file link and its target: ${file.path}`); continue; }
     const current = await snapshot(path);
     if (current !== null && digest(current) === file.hash) {
       desired.set(path, null);
       affected.set(path, new Set(plans.filter(item => ownedFiles(item.previous).some(old => old.path === file.path)).map(item => item.id)));
-    } else if (current !== null) plan.instructions.push(`保留已修改的旧文件：${file.path}`);
+    } else if (current !== null) plan.instructions.push(`Preserved the modified legacy file: ${file.path}`);
   }
   const changed = new Set<string>(skills.changed);
   for (const [path, text] of desired) if (text !== originals.get(path)) for (const id of affected.get(path) ?? []) changed.add(id);
   for (const plan of plans) {
     const path = await installPath(plan.path), current = await snapshot(path);
     if (current !== null && JSON.stringify(JSON.parse(current)) !== JSON.stringify(plan.previous)) throw new Error(`Installation record changed during update: ${plan.path}`);
+    // Uninstallation uses the same ownership, staging and rollback path; remove
+    // its manifest last, after configuration and owned files are committed.
+    if (plan.manifest === null) {
+      if (current !== null) { changed.add(plan.id); desired.set(path, null); }
+      continue;
+    }
     // Ignore formatting and preserve timestamps on a genuinely unchanged installation.
     const same = current !== null && JSON.stringify(JSON.parse(current)) === JSON.stringify(plan.manifest);
     if (!same) changed.add(plan.id);
@@ -274,7 +280,7 @@ async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, un
     },
     async finish() {
       for (const tree of replacements) if (tree.backup) try { await rm(tree.backup,{recursive:true,force:true}); }
-      catch { for (const plan of plans) if (tree.owners.has(plan.id)) plan.instructions.push(`接入已更新，旧 Skill 备份清理未完成：${tree.backup}`); }
+      catch { for (const plan of plans) if (tree.owners.has(plan.id)) plan.instructions.push(`Integration updated; old Skill backup cleanup is incomplete: ${tree.backup}`); }
     },
   };
 }

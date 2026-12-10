@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { defaultDataDir } from '../../config/config.ts';
 import { LOCAL_API_VERSION, currentRuntimeRevision } from '../../runtime/revision.ts';
+import { currentBudget, budgetSignal, throwIfExpired, withDeadline, type RequestBudget } from './deadline.ts';
 export const maxBodyBytes = 2 * 1024 * 1024;
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 interface Endpoint { url: string; pid: number }
@@ -13,7 +14,7 @@ interface Running { url: string; health: Health; managedPid?: number }
 function localUrl(value: string) {
     const url = new URL(value);
     if (!['127.0.0.1', 'localhost'].includes(url.hostname) || url.protocol !== 'http:')
-        throw new Error('本地服务必须使用回环HTTP地址');
+        throw new Error('The local service must use a loopback HTTP URL');
     return url.origin;
 }
 function endpoint(): Endpoint | null {
@@ -43,9 +44,9 @@ async function stopManaged(value: Running): Promise<void> {
     if (!saved || saved.pid !== value.managedPid) return;
     let lock: number;
     try { lock = Number(readFileSync(join(defaultDataDir(), 'service.lock'), 'utf8')); }
-    catch { throw new Error('无法核对旧服务归属，请手动重启项目记忆服务'); }
+    catch { throw new Error('Cannot verify ownership of the old service; restart the project memory service manually'); }
     if (!saved || localUrl(saved.url) !== value.url || !Number.isInteger(saved.pid) || saved.pid <= 1 || saved.pid === process.pid || lock !== saved.pid || value.health.pid !== undefined && value.health.pid !== saved.pid)
-        throw new Error('旧服务归属记录不一致，请手动重启项目记忆服务');
+        throw new Error('Old service ownership records disagree; restart the project memory service manually');
     if (alive(saved.pid)) {
         try { process.kill(saved.pid, 'SIGTERM'); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
@@ -54,7 +55,7 @@ async function stopManaged(value: Running): Promise<void> {
         if (!alive(saved.pid)) return;
         await pause(100);
     }
-    throw new Error('旧服务尚未退出，请稍后重试；未强制终止或删除服务锁');
+    throw new Error('The old service has not exited; retry later. It was not forcibly terminated and its lock was not deleted');
 }
 interface StartupOwner { pid: number; token: string; url?: string }
 /** Publish a complete owner record atomically, including the endpoint needed after a crashed restart. */
@@ -82,7 +83,7 @@ async function withStartupLock(work: (previousUrl?: string) => Promise<string>):
             try {
                 const observed = readFileSync(lock, 'utf8'), holder = JSON.parse(observed) as StartupOwner;
                 if (!Number.isSafeInteger(holder.pid) || holder.pid <= 1 || typeof holder.token !== 'string')
-                    throw new Error('项目记忆启动锁身份无效，无法安全接管');
+                    throw new Error('The project memory startup lock has invalid identity and cannot be safely taken over');
                 if (!alive(holder.pid) && readFileSync(lock, 'utf8') === observed) {
                     previousUrl = holder.url ?? previousUrl;
                     unlinkSync(lock);
@@ -91,7 +92,7 @@ async function withStartupLock(work: (previousUrl?: string) => Promise<string>):
             } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
             await pause(100);
         }
-        if (!acquired) throw new Error('另一进程正在启动项目记忆服务，请稍后重试');
+        if (!acquired) throw new Error('Another process is starting the project memory service; retry later');
         process.once('exit', release);
         return await work(previousUrl);
     } finally {
@@ -104,7 +105,7 @@ async function startService(): Promise<string> {
     const existing = await running();
     if (process.env.MEMOS_PM_URL) {
         if (existing) return existing.url;
-        throw new Error('指定本地服务不可用');
+        throw new Error('The specified local service is unavailable');
     }
     if (existing && compatible(existing)) return existing.url;
     return withStartupLock(startManagedService);
@@ -132,21 +133,24 @@ async function startManagedService(previousUrl?: string): Promise<string> {
         const value = await running();
         if (value && compatible(value)) return value.url;
     }
-    throw new Error('项目记忆本地服务启动失败或版本未更新');
+    throw new Error('The project memory service failed to start or its version was not updated');
 }
 export async function ensureService(): Promise<string> {
     if (!starting) starting = startService().finally(() => { starting = null; });
     return starting;
 }
-export async function serviceRequest<T = any>(path: string, body?: unknown, method?: string, headers: Record<string, string> = {}): Promise<T> {
-    const url = await ensureService();
+export async function serviceRequest<T = any>(path: string, body?: unknown, method?: string, headers: Record<string, string> = {}, budget: RequestBudget = currentBudget()): Promise<T> {
+    const url = await withDeadline(budget.deadlineAt, () => ensureService());
+    throwIfExpired(budget.deadlineAt);
     // An explicit add waits for a separately time-limited cloud receipt from each bound Space.
-    const response = await fetch(url + path, { method: method ?? (body === undefined ? 'GET' : 'POST'), headers: { ...headers, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: path === '/api/add' ? undefined : AbortSignal.timeout(path === '/api/admin' ? 60000 : 20000) });
+    const response = await fetch(url + path, { method: method ?? (body === undefined ? 'GET' : 'POST'), headers: { ...headers, 'Content-Type': 'application/json',
+        ...(budget.deadlineAt !== undefined ? { 'x-memos-deadline-at': String(budget.deadlineAt) } : {}) }, body: body === undefined ? undefined : JSON.stringify(body),
+        signal: path === '/api/add' && budget.deadlineAt === undefined ? undefined : budgetSignal(path === '/api/admin' ? 60000 : 20000, budget) });
     const result = await response.json() as T & {
         error?: unknown;
     };
     if (!response.ok)
-        throw new Error(typeof result.error === 'string' ? result.error : '本地服务请求失败');
+        throw new Error(typeof result.error === 'string' ? result.error : 'Local service request failed');
     return result;
 }
 

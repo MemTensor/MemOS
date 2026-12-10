@@ -1,35 +1,33 @@
-# 空间查询范围：space list
-
-## 选择范围
+# Space query scope: space list
 
 ```sh
 memos space list --scope account
 memos space list --scope project
 ```
 
-`--scope` 是唯一业务选项，值为 `account` 或 `project`。省略时默认 `account`。
+`--scope` is the only business option, accepting `account` or `project`; default is `account`.
 
-- `account`：查看当前 API Key 下的云端空间，或为新增绑定寻找目标。server 使用配置中的 Key 调用 `/list/space`，返回账户列表；不要求项目身份。
-- `project`：查看当前项目的绑定、询问记忆存放位置或选择解绑目标。server 从宿主自动提供的身份关联解析项目路径，只查询本地 SQLite。按项目目录汇总各 Agent 的绑定，相同 Space ID 去重，优先显示已有的非空缓存名称。
+- `account`: discover cloud Spaces for the configured key, including candidates for new bindings. The server calls `/list/space`; project identity is not required.
+- `project`: inspect this directory's bindings, memory location, or unbind candidates. The server resolves the project from host-provided identity and reads local SQLite only. Results combine Agents for the directory, deduplicate Space IDs, and prefer existing nonempty cached names.
 
-Agent 不传项目路径、Agent ID 或 context，不读取数据库或 Key。工具临时切换 cwd 不改变宿主项目。身份失效或无法定位项目时返回 `CONTEXT_MISSING`，不使用最近会话猜测目录，也不切换查询范围。
+Do not supply project paths, Agent IDs, or context, or read the database/key. A tool's temporary cwd change does not change the host project. Invalid identity or unresolved project returns `CONTEXT_MISSING`; do not guess from the latest session or switch query scope.
 
-## 结果解释
+## Results
 
-顶层 `scope` 标明实际查询范围。
+Top-level `scope` identifies the actual source.
 
-账户查询保留原始云响应在 `data` 中。按实际字段展示名称、完整 ID、分页和覆盖范围。账户列表不标注本地绑定关系；云端空列表不能证明当前项目无绑定。
+Account queries preserve raw cloud responses in `data`. Show real names, full IDs, pagination, and coverage. Account results do not annotate local bindings; an empty cloud list does not prove no local project bindings.
 
-项目查询的 `data` 包含 `root`、`spaces`，每项包含 `spaceId` 和缓存 `name`。`FOUND` 表示有绑定，`EMPTY` 表示当前目录无绑定。名称为空时显示“名称未缓存”及完整 ID，不按账户同名项猜名称。项目查询不访问云端。
+Project `data` has `root` and `spaces`, each with `spaceId` and cached `name`. `FOUND` means bindings exist; `EMPTY` means none for this directory. For an empty name, show that it is not cached alongside the full ID rather than guessing from an account name. Project queries do not contact the cloud.
 
-无效 scope 返回 `INVALID_INPUT`；服务、网络或鉴权失败按实际错误处理，不回退另一数据源，不把失败解释为空绑定。
+Invalid scope returns `INVALID_INPUT`. Treat service, network, and authentication failures as errors without switching sources or reporting empty bindings.
 
-## 绑定与解绑的目标
+## Selection
 
-新增绑定缺少目标时，查询 `--scope account`，展示账户空间供用户选择。用户已提供完整 ID 时直接使用该 ID。
+For a missing bind target, query account scope and let the user select. Use an already supplied full ID directly.
 
-解绑缺少目标时，先查询 `--scope project`。无绑定则结束，仅一个绑定可直接解绑，多个绑定仅展示当前目录返回的候选。账户列表不能作为解绑候选。
+For a missing unbind target, query project scope. Stop for no bindings, use a sole binding directly, or show multiple candidates for selection. Account results are not unbind candidates.
 
-用户回复编号时按此前展示的编号映射到原 ID。新一轮用 `--scope project` 重新核对项目目录和目标，列表排序变化不改变原编号，“全部”仅指此前已核验并展示的绑定。目录变化或原映射丢失时重新明确目标。
+Map replies to the previously displayed IDs. On a new turn, recheck root and targets with project scope. Reordering does not change old numbering; “all” covers only verified, displayed bindings. Clarify again if the directory changed or the mapping was lost.
 
-查询、展示和用户选择本身不执行绑定、解绑或上传。
+Queries, display, and selection alone do not bind, unbind, or upload anything.

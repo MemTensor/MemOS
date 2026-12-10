@@ -1,3 +1,4 @@
+import { InternalIds, internalId } from './internal-ids.ts';
 import type { Deliveries } from './deliveries.ts';
 import { shiftCalendarMonths, connectionIdentity, defaultUploadMaxTokens, type Configuration } from '../config/config.ts';
 import { hasTaskContent, compactUploadMessage } from '../adapters/_shared/message-content.ts';
@@ -72,6 +73,7 @@ function workBuddyFinalIdentity(turn: string | undefined, raw: Row, message: Mes
 }
 export class Store {
     db: DatabaseSync;
+    private ids: InternalIds;
     onUploadQueued?: () => void;
     admitsSnapshot?: (targets: number, bytes: number, replacing?: string) => boolean;
     codex: CodexStorage;
@@ -92,6 +94,7 @@ export class Store {
         // A history reader attaches to the already-migrated database with a read-only SQLite handle.
         if (typeof path !== 'string') {
             this.db = path;
+            this.ids = new InternalIds(this.db, false);
             this.memory = new MemoryScopes(this);
             this.codex = new CodexStorage(this);
             this.creation = new CreateContexts(this);
@@ -99,6 +102,7 @@ export class Store {
             return;
         }
         this.db = new DatabaseSync(path);
+        this.ids = new InternalIds(this.db, true);
         this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,root TEXT NOT NULL,createdAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,name TEXT NOT NULL,projectId TEXT REFERENCES projects(id),objectId TEXT NOT NULL,createdAt TEXT NOT NULL);
@@ -141,6 +145,7 @@ CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,mess
         } else if (this.rows('PRAGMA table_info(project_overviews)').some(column => column.name === 'data')) {
             this.migrateOverviewContent(path);
         }
+        this.ids.migrate(path);
         this.lastBoundAt = Date.parse(String(this.row('SELECT max(boundAt) AS boundAt FROM bindings')?.boundAt)) || 0;
     }
     private migrateOverviewContent(path: string) {
@@ -170,10 +175,10 @@ CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,mess
     }
     connectionId(baseUrl = this.config?.value.baseUrl ?? ''): string {
         if (this.config && this.config.value.baseUrl === baseUrl) return connectionIdentity(this.config.value);
-        return JSON.stringify(['engineering', baseUrl.replace(/\/+$/, ''), '']);
+        return internalId('connection', JSON.stringify(['engineering', baseUrl.replace(/\/+$/, ''), '']));
     }
     matchesConnection(connectionId: string): boolean {
-        return !this.config || connectionId === this.connectionId();
+        return !this.config || internalId('connection', connectionId) === this.connectionId();
     }
     private migrateConnections(path: string) {
         if (this.rows('PRAGMA table_info(bindings)').some(column => column.name === 'connectionId')) {
@@ -298,11 +303,19 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     }
     close() { this.db.close(); }
-    rows(sql: string, ...args: (string | number | null)[]): Row[] { return this.db.prepare(sql).all(...args) as Row[]; }
-    row(sql: string, ...args: (string | number | null)[]): Row | undefined { return this.db.prepare(sql).get(...args) as Row | undefined; }
+    sourceKey(value: string) { return this.ids.remember('source', value); }
+    nativeSourceId(value: string) { return this.ids.original('source', value); }
+    /** Adapters reconcile native values; SQLite stores their bounded lookup keys. */
+    rows(sql: string, ...args: (string | number | null)[]): Row[] {
+        return (this.db.prepare(sql).all(...args) as Row[]).map(row => this.ids.nativeRow(row));
+    }
+    row(sql: string, ...args: (string | number | null)[]): Row | undefined {
+        const row = this.db.prepare(sql).get(...args) as Row | undefined;
+        return row && this.ids.nativeRow(row);
+    }
     createProject(name: string, root: string) {
         if (!name.trim() || !root.trim())
-            throw new Error('项目名称与目录不能为空');
+            throw new Error('Project name and directory must not be empty');
         const project = { id: randomUUID(), name: name.trim(), root: resolve(root), createdAt: now() };
         this.db.prepare('INSERT INTO projects VALUES(?,?,?,?)').run(project.id, project.name, project.root, project.createdAt);
         return project;
@@ -314,7 +327,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
     }
     bindProject(name: string, root: string, spaceId: string, baseUrl: string, agentType?: string, spaceName = '', nextTurnOnly = false): Project & { scopeId: string } {
         if (!name.trim() || !isAbsolute(root) || !spaceId.trim() || !agentType?.trim())
-            throw new Error('请选择 Agent，并提供项目名称、绝对目录与 Space ID');
+            throw new Error('Select an Agent and provide a project name, absolute directory, and Space ID');
         root = resolve(root);
         spaceId = spaceId.trim();
         this.db.exec('SAVEPOINT bind_project');
@@ -342,7 +355,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
     }
     registerSession(event: Pick<AgentEvent, 'agentType' | 'nativeSessionId' | 'cwd' | 'parentNativeSessionId' | 'title' | 'titleRevision'>): Session {
         if (!event.agentType || !event.nativeSessionId || !event.cwd)
-            throw new Error('缺少可靠会话身份或工作目录');
+            throw new Error('Reliable session identity or working directory is missing');
         const known = this.row('SELECT * FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
         if (known) {
             const task = this.row('SELECT projectId FROM tasks WHERE id=?', String(known.taskId));
@@ -381,8 +394,8 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
     session(id: string) { return this.row('SELECT * FROM sessions WHERE id=?', id) as unknown as Session | undefined; }
     startTurn(sessionId: string, key: string, activate = true) {
         if (!key || !this.session(sessionId))
-            throw new Error('需要可靠的用户轮边界');
-        const existing = this.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=?', sessionId, key);
+            throw new Error('A reliable user-turn boundary is required');
+        const existing = this.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', sessionId, key);
         if (existing)
             return existing as {
                 id: string;
@@ -391,14 +404,16 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
                 createdAt: string;
             };
         const turn = { id: randomUUID(), sessionId, nativeKey: key, createdAt: now() };
-        this.db.prepare('INSERT INTO turns(id,sessionId,nativeKey,createdAt) VALUES(?,?,?,?)').run(turn.id, sessionId, key, turn.createdAt);
+        const storedKey = this.ids.remember('turn', key);
+        this.db.prepare('INSERT INTO turns(id,sessionId,nativeKey,createdAt) VALUES(?,?,?,?)').run(turn.id, sessionId, storedKey, turn.createdAt);
         if (activate)
             this.db.prepare('UPDATE sessions SET currentTurnId=? WHERE id=?').run(turn.id, sessionId);
         return turn;
     }
     validContext(sessionId: string, conversationId: string) {
         const session = this.session(sessionId);
-        return !!conversationId && !!session && (session.agentType === 'codex-cli' ? this.codex.validContext(session, conversationId) : session.currentTurnId === conversationId);
+        return !!conversationId && session?.currentTurnId === conversationId
+            && !!this.row('SELECT id FROM turns WHERE id=? AND sessionId=? AND completedAt IS NULL', conversationId, sessionId);
     }
     applyCodexSnapshots(snapshots: CodexSnapshot[], options: { prepareUploads?: boolean; requireBinding?: boolean } = {}) { return this.codex.apply(snapshots, options); }
     prepareCodexUploads(requireBinding = false) { this.codex.prepareUploads(requireBinding); this.onUploadQueued?.(); }
@@ -454,14 +469,14 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     objectName(objectId: string) { return this.memory.get(objectId)?.name ?? String(this.row('SELECT name FROM projects WHERE id=? UNION ALL SELECT name FROM tasks WHERE id=?', objectId, objectId)?.name ?? '项目记忆'); }
     bind(objectId: string, spaceId: string, baseUrl: string, name = '', nextTurnOnly = false) {
         if (!spaceId.trim())
-            throw new Error('Space ID不能为空');
+            throw new Error('Space ID must not be empty');
         if (!this.memory.get(objectId) && !this.row('SELECT id FROM projects WHERE id=? UNION ALL SELECT id FROM tasks WHERE id=?', objectId, objectId))
-            throw new Error('绑定对象不存在');
+            throw new Error('Binding target not found');
         spaceId = spaceId.trim();
         const old = this.binding(objectId);
         if (old && (old.spaceIds.length || old.status !== 'unbound') && old.connectionId !== this.connectionId(baseUrl))
-            throw new Error('绑定所属云连接不可更改');
-        if (old?.status === 'uncertain' || old?.status === 'creating') throw new Error('空间创建结果尚待确认');
+            throw new Error('A binding cannot switch cloud connections');
+        if (old?.status === 'uncertain' || old?.status === 'creating') throw new Error('Space creation is awaiting confirmation');
         if (old?.spaceIds.includes(spaceId)) {
             if (name) this.setSpaceName(objectId, spaceId, name);
             this.ensureProjectOverview(objectId, spaceId);
@@ -471,7 +486,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         if (own) this.db.exec('BEGIN');
         try {
             if ((this.binding(objectId)?.spaceIds.length ?? 0) >= 20)
-                throw new Error('单个项目绑定空间不能超过20个');
+                throw new Error('A project cannot bind more than 20 Spaces');
             // A same-millisecond rebind must invalidate responses for the old binding.
             this.lastBoundAt = Math.max(Date.now(), this.lastBoundAt + 1);
             const boundAt = new Date(this.lastBoundAt).toISOString();
@@ -487,8 +502,8 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     }
     unbind(objectId: string, spaceId: string): Binding {
         const binding = this.binding(objectId);
-        if (!binding) throw new Error('空间关联不存在');
-        if (binding.status === 'creating' || binding.status === 'uncertain') throw new Error('空间创建结果尚待确认');
+        if (!binding) throw new Error('Space binding not found');
+        if (binding.status === 'creating' || binding.status === 'uncertain') throw new Error('Space creation is awaiting confirmation');
         this.db.exec('SAVEPOINT unbind_space');
         try {
             const removed = this.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId=?').run(objectId, spaceId.trim());
@@ -509,8 +524,8 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     }
     setCreating(objectId: string, baseUrl: string, status = 'creating') {
         const binding = this.binding(objectId);
-        if (binding?.spaceIds.length) throw new Error('已有空间关联');
-        if (binding && binding.status !== 'unbound' && binding.connectionId !== this.connectionId(baseUrl)) throw new Error('绑定所属云连接不可更改');
+        if (binding?.spaceIds.length) throw new Error('A Space binding already exists');
+        if (binding && binding.status !== 'unbound' && binding.connectionId !== this.connectionId(baseUrl)) throw new Error('A binding cannot switch cloud connections');
         if (binding) this.db.prepare('UPDATE bindings SET status=?,baseUrl=?,connectionId=? WHERE objectId=? AND spaceId IS NULL').run(status, baseUrl, this.connectionId(baseUrl), objectId);
         else this.db.prepare('INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,connectionId) VALUES(?,NULL,?,?,?,?)').run(objectId, baseUrl, '', status, this.connectionId(baseUrl));
     }
@@ -526,7 +541,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     markContextDelivered(sessionId: string) {
         const session = this.session(sessionId);
         if (!session)
-            throw new Error('会话不存在');
+            throw new Error('Session not found');
         this.db.prepare('UPDATE sessions SET overviewDelivered=1 WHERE id=?').run(sessionId);
         this.db.prepare('UPDATE create_hosts SET overviewDelivered=1 WHERE agentType=? AND nativeSessionId=?').run(session.agentType, session.nativeSessionId);
         this.db.prepare("UPDATE recalls SET status='delivered-to-host' WHERE sessionId=? AND kind='initial' AND status='prepared'").run(sessionId);
@@ -542,7 +557,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     capture(sessionId: string, records: TraceInput[], replaceCursorHooks?: ReadonlySet<string>) {
         const session = this.session(sessionId);
         if (!session)
-            throw new Error('会话不存在');
+            throw new Error('Session not found');
         const scope = this.memory.get(session.objectId);
         if (scope && !scope.spaceIds.length) return 0;
         if (records.length) this.requireCaptureSpace();
@@ -556,7 +571,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                 const record = isTraceControl(input) ? input : stripImages(input);
                 if (!record?.message || !isTraceControl(record) && !hasTaskContent(record.message)) continue;
                 if (!record.sourceId)
-                    throw new Error('原始记录缺少稳定来源标识');
+                    throw new Error('Raw record lacks a stable source identifier');
                 // Callback receipts authorize capture. The trace's own clock starts at its first insert.
                 if (Object.hasOwn(object(record.raw), 'createdAt')) {
                     const { createdAt: _receipt, ...raw } = object(record.raw);
@@ -566,20 +581,20 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                 if (session.agentType === 'workbuddy' && this.mergeWorkBuddyTrace(session, record)) continue;
                 if (Array.isArray(object(input.raw).bindCallIds)) record.raw = { ...object(record.raw), bindCallIds: object(input.raw).bindCallIds };
                 const message = record.message;
-                const existing = this.row('SELECT id FROM traces WHERE sessionId=? AND sourceId=?', sessionId, record.sourceId);
+                const existing = this.row('SELECT id FROM traces WHERE sessionId=? AND sourceId=source_key(?)', sessionId, record.sourceId);
                 if (existing) {
                     if (this.restoreTrace(Number(existing.id), record)) { restored = true; continue; }
                     if (session.agentType === 'cursor-cli' && replaceCursorHooks?.has(record.sourceId)) {
-                        const changed = this.db.prepare(`UPDATE traces SET message=?,raw=? WHERE sessionId=? AND sourceId=? AND batchId IS NULL
-                            AND conversationId=(SELECT id FROM turns WHERE sessionId=? AND nativeKey=? AND completedAt IS NULL)
+                        const changed = this.db.prepare(`UPDATE traces SET message=?,raw=? WHERE sessionId=? AND sourceId=source_key(?) AND batchId IS NULL
+                            AND conversationId=(SELECT id FROM turns WHERE sessionId=? AND nativeKey=turn_key(?) AND completedAt IS NULL)
                             AND NOT EXISTS(SELECT 1 FROM batch_traces WHERE traceId=traces.id)`)
                             .run(JSON.stringify(message), JSON.stringify(record.raw), sessionId, record.sourceId, sessionId, record.nativeTurnId!);
-                        if (!changed.changes) throw new Error('Cursor 工具调用已关联投递，无法修改冻结记录');
+                        if (!changed.changes) throw new Error('The Cursor tool call already has a delivery; its frozen record cannot be modified');
                     }
                     continue;
                 }
                 const turn = record.nativeTurnId ? this.startTurn(sessionId, record.nativeTurnId, false).id : session.currentTurnId;
-                const result = this.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,?)').run(sessionId, turn ? String(turn) : null, record.sourceId, JSON.stringify(record.raw), JSON.stringify(message), now(), scope?.agentType === session.agentType && scope.spaceIds.length ? 1 : 0);
+                const result = this.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,?)').run(sessionId, turn ? String(turn) : null, this.sourceKey(record.sourceId), JSON.stringify(record.raw), JSON.stringify(message), now(), scope?.agentType === session.agentType && scope.spaceIds.length ? 1 : 0);
                 added += Number(result.changes);
             }
             if (added || restored || records.some(record => isTraceControl(record) || Array.isArray(object(record.raw).bindCallIds))) this.refreshUnsentBatches(session.id);
@@ -602,7 +617,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         const stored: Row[] = [];
         for (const key of new Set(incoming.map(record => record.nativeTurnId))) {
             if (!key) continue;
-            for (const row of this.rows('SELECT t.id,t.sourceId,t.raw,t.message,COALESCE(b.attempts,0) AS attempts,COALESCE(b.uploaded,0) AS uploaded FROM traces t JOIN turns u ON u.id=t.conversationId LEFT JOIN batches b ON b.id=t.batchId WHERE t.sessionId=? AND u.nativeKey=? ORDER BY t.id', sessionId, key)) {
+            for (const row of this.rows('SELECT t.id,t.sourceId,t.raw,t.message,COALESCE(b.attempts,0) AS attempts,COALESCE(b.uploaded,0) AS uploaded FROM traces t JOIN turns u ON u.id=t.conversationId LEFT JOIN batches b ON b.id=t.batchId WHERE t.sessionId=? AND u.nativeKey=turn_key(?) ORDER BY t.id', sessionId, key)) {
                 prior.push({ sourceId: String(row.sourceId), nativeTurnId: key, raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) });
                 stored.push(row);
             }
@@ -668,12 +683,12 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     mergeWorkBuddyTrace(session: Session, record: TraceInput): boolean {
         const raw = object(record.raw), message = record.message!;
         const projected = JSON.stringify(compactUploadMessage(message));
-        let existing = this.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=?', session.id, record.sourceId);
+        let existing = this.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, record.sourceId);
         if (!existing && record.nativeTurnId && message.role === 'assistant') {
             if (raw.type === 'message' && raw.status === 'completed' && typeof raw.id === 'string') {
-                existing = this.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=?', session.id, `workbuddy:${session.nativeSessionId}:${record.nativeTurnId}:answer`);
+                existing = this.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, `workbuddy:${session.nativeSessionId}:${record.nativeTurnId}:answer`);
             } else if (['stop', 'sessionend'].includes(String(raw.hook_event_name).toLowerCase())) {
-                const native = this.rows(`SELECT t.message FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey=?
+                const native = this.rows(`SELECT t.message FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey=turn_key(?)
 AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.role')='assistant'`, session.id, record.nativeTurnId);
                 if (native.some(row => JSON.stringify(compactUploadMessage(JSON.parse(String(row.message)))) === projected)) return true;
             }
@@ -701,11 +716,11 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             if (same) return true;
             record.sourceId += ':revision:' + createHash('sha256').update(projected).digest('hex');
             if (this.isExpiredSource(session.agentType, session.nativeSessionId, record.sourceId)) return true;
-            if (!this.row('SELECT id FROM traces WHERE sessionId=? AND sourceId=?', session.id, record.sourceId))
+            if (!this.row('SELECT id FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, record.sourceId))
                 this.diagnostic(`WorkBuddy 同一来源出现不同正文，保留新增轨迹且不改写已有快照：${session.id} / ${record.sourceId}`);
             return false;
         }
-        this.db.prepare('UPDATE traces SET sourceId=?,raw=?,message=? WHERE id=?').run(record.sourceId, JSON.stringify(record.raw), JSON.stringify(message), Number(existing.id));
+        this.db.prepare('UPDATE traces SET sourceId=source_key(?),raw=?,message=? WHERE id=?').run(this.sourceKey(record.sourceId), JSON.stringify(record.raw), JSON.stringify(message), Number(existing.id));
         for (const batch of batches) if (['pending', 'blocked'].includes(String(batch.status))) this.refreshWorkBuddyBatch(batch);
         return true;
     }
@@ -757,9 +772,9 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     }
     finalizeTurn(sessionId: string, nativeKey?: string, completedAt?: string) {
         const session = this.session(sessionId);
-        if (!session) throw new Error('会话不存在');
+        if (!session) throw new Error('Session not found');
         let turn = nativeKey
-            ? this.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=?', sessionId, nativeKey)
+            ? this.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', sessionId, nativeKey)
             : session.currentTurnId ? this.row('SELECT * FROM turns WHERE id=?', session.currentTurnId) : undefined;
         // Completed child transcripts can arrive without a prompt hook or native turn ID.
         if (!turn) {
@@ -814,7 +829,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             return;
         const allowed = ['status', 'uploaded', 'attempts', 'error', 'taskId', 'processingStatus', 'spaceIds'];
         if (entries.some(([key]) => !allowed.includes(key)))
-            throw new Error('非法批次字段');
+            throw new Error('Invalid batch fields');
         this.db.prepare(`UPDATE batches SET ${entries.map(([key]) => `${key}=?`).join(',')} WHERE id=?`).run(...entries.map(([, value]) => Array.isArray(value) ? JSON.stringify(value) : typeof value === 'boolean' ? Number(value) : value ?? null), id);
     }
     recall(sessionId: string, conversationId: string | null, kind: string, query: string | null, content: string, status: string) {

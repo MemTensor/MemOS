@@ -1,97 +1,98 @@
-# 保存、修订与反馈：add / correct / feedback
+# Saving, corrections, and feedback: add / correct / feedback
 
-## 选择操作
+## Choose the operation
 
-| 需求 | 操作与边界 |
+| Need | Operation and boundary |
 |---|---|
-| 保存新材料、明确结论、偏好或可复用经验 | `add` |
-| 指定旧记忆的事实错误或过时，已有修订依据 | `correct`：本期追加修订，不覆盖旧条目 |
-| 对记忆内容或检索体验提交反馈 | `feedback`：提交反馈文本，不等同指定记录已改写 |
-| 想先看看能够提取什么 | `extract`，见 [extraction.md](extraction.md) |
+| Retain new material, conclusions, explicit preferences, confirmed progress, or reusable experience | `add` |
+| An identified record is incorrect or outdated, with evidence for a correction | `correct`: append a correction; do not claim to overwrite the entry |
+| Give feedback about content or retrieval | `feedback`: submit feedback text; this does not establish that a specific record changed |
+| Preview extraction candidates | `extract`; see [extraction.md](extraction.md) |
 
-不要仅因用户说“更新一下”就假定旧条目已定位；“结果不相关”也不一定是事实错误。
+A request to update something does not establish that the old record is identified. Irrelevance is not necessarily a factual error.
 
-## 写入资格与目标
+## Recording judgment and destinations
 
-- 用户明确要求，或已有授权覆盖该类成果沉淀时执行。没有这类授权时，不把任务中发现的全部信息自动上传。
-- 主动保存有价值的任务材料、已确认决定、有效约束、已验证结果及可复用失败经验。自动会话归档由插件负责，不另传整轮副本。
-- 只保存请求涉及的内容，不夹带凭据、用户明确要求不记忆的内容或无关资料。
-- `memos add` 的 Space ID 为可选参数。省略时写入当前 Agent 与项目绑定的全部 Space 对应的项目记忆库；显式指定时只写入该绑定 Space。
-- `correct` 复用 `add` 的目标选择：省略 `--space-id` 时写入当前 Agent 与项目绑定的全部 Space；显式指定时只写入该绑定 Space。无绑定时走个人记忆。原记忆 ID 仅作为修订消息中的引用，不用于自动推断所属 Space；提交前核对目标范围。
+- Proactively retain useful experience, explicit user preferences, confirmed project progress, important decisions, effective constraints, verified results, and reusable lessons from failures discovered during task work. Use your judgment without waiting for another question or a separate request to remember.
+- Save concise records with applicable conditions and necessary evidence. Avoid unverified claims, duplicate material, unrelated uploads, sensitive credentials, and information the user explicitly excludes from retention.
+- The plugin handles automatic conversation archiving; do not upload another copy of an entire turn.
+- `memos add` optionally accepts `--space-id`. Without it, write to all Spaces bound to the current Agent and project, or personal memory if unbound. With it, write only to that bound Space.
+- `correct` uses the same destination selection. Its original memory ID is a reference inside a correction message and does not determine the destination Space automatically; check the intended scope.
 
-## 原始材料与确认结论
+## Material and confirmed conclusions
 
-原始材料允许包含讨论、失败尝试、假设和争议，保留其性质、顺序及真实角色，不改写成确认事实。有原始记录时保留消息 ID、时间及工具调用关联；没有时不制造。
+Raw material may contain discussions, failed attempts, hypotheses, and disputes. Preserve their nature, order, and actual roles rather than presenting them as confirmed facts. Retain real message IDs, times, and tool-call associations where available; never manufacture them.
 
-确认结论应在没有本轮对话的情况下仍可理解。按需要写清：对象、结论、适用范围、前提与例外、原因、验证依据、时间或版本。一次测试只证明其运行条件；用户偏好保留归属，不提升为团队统一规范。
+A retained conclusion should make sense without this conversation. Include what matters: object, conclusion, scope, preconditions, exceptions, rationale, validation, time, or version. A test establishes only its actual conditions. Attribute a user's preference to that user rather than treating it as a team rule.
 
-若存在相关旧内容，判断是等价重复、补充，还是修订。无新增信息时无需再写；有重复风险时按需查询相关内容，不要求每次全库搜索。
+If related records exist, distinguish duplicates, additions, and corrections. Skip writes with no new information. Search when useful to assess duplication; a full-store search is not required before every write.
 
-以下为内容组织示例，不是新增 API 字段：
+This is a content example, not new API fields:
 
 ```text
-结论：发布客户端仅对连接超时和 HTTP 503 重试，不对 HTTP 400 重试。
-适用：当前发布接口；不推广到其他业务接口。
-依据：用户已确认该规则；测试结果及对应版本按实际记录填写。
-未验证：其他环境是否适用仍需核实。
+Conclusion: The release client retries connection timeouts and HTTP 503, but not HTTP 400.
+Applies to: The current release API, without generalizing to other APIs.
+Evidence: Insert actual code versions, test results, or user confirmation where available.
+Unverified: Applicability in other environments remains unknown.
 ```
 
-## add：文本、文件与标准输入
+## add: text, files, and standard input
 
 ```sh
-memos add '用户已确认：项目发布说明需要包含回滚步骤。'
-memos add '仅供该项目空间使用的发布约定。' --space-id '<已绑定的 Space ID>'
-memos add --input './memory-materials.json'
+memos add 'Project release notes must include rollback steps.'
+memos add 'Release conventions for this project Space.' --space-id '<bound Space ID>'
 memos add --input - <<'JSON'
 {
-  "conclusions": ["项目发布说明需要包含回滚步骤。"],
+  "conclusions": ["Project release notes must include rollback steps."],
   "messages": [
-    {"role": "user", "content": "确认，以后这个项目的发布说明都要包含回滚步骤。"}
+    {"role": "user", "content": "Confirmed: include rollback steps in this project's release notes."}
   ]
 }
 JSON
 ```
 
-正文、JSON 文件、JSON 标准输入三种方式选一种；任一种均可搭配 `--space-id`。文件和标准输入均由 CLI 在本地读取。`messages` 用于材料，`conclusions` 用于已确认结论，也可附真实原话作为依据。示例原话仅用于展示结构，实际执行必须换成真实材料，不能伪造用户确认。
+Choose text, a JSON file, or JSON standard input; each supports optional `--space-id`. The CLI reads files and stdin locally. `messages` holds material; `conclusions` holds confirmed conclusions. Actual original wording may support them. Replace example quotations with real evidence; never fabricate user confirmation.
 
-在依赖 Hook 为命令补充身份的 Cursor 或 Grok 中，结构化材料请保存为 JSON 文件，再单独运行 `memos add --input <文件>`。
+With the native tool, pass business arguments such as `{"args":["add","--input","/absolute/path/materials.json"]}`. Complex material can first be saved to a file. Report the route unavailable if reliable hidden execution context is missing.
 
-程序负责把内容组装进云端 `messages[]`，补充身份与会话范围。`infer=false` 及原文依据的最终契约尚未确定，不自行加该字段或声称上传后会跳过提炼，也不由 Agent 提供事实置信度。
+The program builds cloud `messages[]` and supplies identity and conversation scope. The final `infer=false` and original-evidence contracts are not settled. Do not add that field or claim uploads bypass extraction. The Agent does not supply factual confidence scores.
 
-## correct：追加有依据的修订
+Native `memos` tools do not have a business stdin stream: never pass `--input -`. Use explicit text or an absolute JSON file path. Relative `--input` paths are rejected to avoid reading the host process directory. The stdin and relative-path Shell examples apply only to the standalone CLI or a host-provided Shell execution with reliable context.
 
-1. 先明确旧记录及其所属范围；若当前未读到足够内容，用 `show` 核对，必要时读取原始消息。
-2. 组织“旧说法—当前确认事实—验证依据”。说明何时、在哪些条件下变化，保留未验证部分。
-3. 提交修订。JSON 仅接受非空字符串 `content`、`reason`；依据写入这两个字段。
+## correct: append an evidenced correction
+
+1. Identify the old record and intended scope. Use `show`, and source messages if needed, when existing evidence is insufficient.
+2. Describe the old claim, currently confirmed facts, and verification. State when and under what conditions things changed, preserving unverified aspects.
+3. Submit the correction. JSON accepts nonempty `content` and `reason` strings; put supporting evidence in those fields.
 
 ```sh
-memos correct --memory-id '<已定位的 Memory ID>' --input - <<'JSON'
+memos correct --memory-id '<identified Memory ID>' --input - <<'JSON'
 {
-  "content": "当前规则：发布客户端仅对连接超时和 HTTP 503 重试，不重试 HTTP 400。",
-  "reason": "旧记录包含 HTTP 400。此处替换为实际核对的用户确认、代码版本或测试结果；仅在取得真实依据后提交。"
+  "content": "Current rule: the release client retries connection timeouts and HTTP 503, but not HTTP 400.",
+  "reason": "The old record included HTTP 400. Replace this example with actual checked code, tests, or user confirmation before submitting."
 }
 JSON
 ```
 
-支持 JSON 文件或标准输入，可选 `--space-id '<已绑定的 Space ID>'` 指定单个目标。程序将原记忆 ID、修订内容和原因合并为一条 `role: user` 消息，经现有 server 的 Add 链路调用云端 `POST /add/message`，返回与 `add` 相同的任务回执。即使任务成功，也不能宣称旧条目已失效、删除、覆盖或一定不再被检索到。需要验证后续采用新事实时，等待处理结果后进行有针对性的回读。
+Use a JSON file or stdin, optionally `--space-id '<bound Space ID>'`. The program combines memory ID, correction, and reason into one `role: user` message, uses the existing server Add path and cloud `POST /add/message`, and returns Add receipts. Even success does not establish that the old entry was invalidated, deleted, overwritten, or excluded from future searches. If adoption of new facts needs validation, wait for processing and perform a targeted read.
 
-如果只是请求旧记录失效而没有可确认的新事实，不把它伪装成已完成失效；说明当前追加式纠错的能力边界。删除是独立操作，不附带执行。
+A request to invalidate an entry without confirmed replacement facts is not a completed correction. Explain the append-only limit. Deletion is a separate operation and is not automatic.
 
-## feedback：提交可理解的反馈
+## feedback
 
 ```sh
-memos feedback '本次查询需要生产环境的发布重试约定，返回内容主要是本地开发环境；请据此反馈检索相关性。'
+memos feedback 'This query needed production release retry conventions, but results mainly concerned local development; please use this as relevance feedback.'
 ```
 
-反馈文本说明对象、问题及期望；有真实记忆 ID 时可在文本中保留。当前融合表只明确反馈文本，不假设存在 `--memory-id`、评分参数或项目 Space 选择参数。项目范围的反馈语义未被 CLI 确认时，不能将其作为跨范围修改旧事实的替代入口。
+Describe the object, problem, and expected behavior. Keep real memory IDs in text when useful. The current contract defines feedback text, not `--memory-id`, scores, or project Space selection. Do not use feedback as a substitute for cross-scope factual changes whose project semantics are undefined.
 
-## 验证与报告
+## Receipts and reporting
 
-对宿主中的 `add/correct` 查看 `data.deliveries` 中每个 Space 的结果；无绑定时查看个人记忆的任务回执，独立 CLI 使用个人响应中的 `data.data.task_id`。已受理项有真实的任务 ID；出现部分成功时保留这些回执，逐项说明失败、未发送或结果未知。命令返回非零时也要读取已有回执。主动写入的目标选择只作用于这次提交，对话轨迹仍按项目已有的自动归档设置处理。
+For host `add/correct`, read each Space's result in `data.deliveries`; without bindings, read the personal receipt. Independent CLI personal responses use `data.data.task_id`. Keep real task IDs for accepted destinations. Report failures, unsent targets, and unknown results separately after partial success. Read existing receipts even on nonzero exit. Destination selection applies to this submission; existing automatic-archive settings still govern conversation traces.
 
-环境另行提供任务查询入口时，可按 [status.md](status.md) 核对处理进度。
+Use [status.md](status.md) when the environment supplies the corresponding task-query route.
 
-- 已受理：报告已提交及真实任务标识，不说已生效。
-- 处理完成：只报告服务证明完成的工作；可检索、旧记录失效、主题刷新需各自证据。
-- 网络中断或结果不确定：先查已有回执或受支持的状态，不盲目重发相同内容。
-- 参数错误：按明确 schema 修正。鉴权、范围或上下文错误：停止该写入，不换身份或目标重试。
+- Accepted: report submission and real task IDs, not that memory is already effective.
+- Completed: report only service-confirmed work. Searchability, old-record invalidation, and topic refresh need their own evidence.
+- Network loss or uncertainty: check available receipts or status before retrying, rather than blindly resending.
+- Invalid arguments: correct them according to the schema. Stop on identity, scope, or context errors without switching identities or destinations.

@@ -2,7 +2,7 @@ import type { AgentEvent } from '../types.ts';
 import { serviceRequest } from './client.ts';
 
 export type CreateIdentity = Pick<AgentEvent, 'agentType' | 'nativeSessionId' | 'cwd' | 'event' | 'nativeTurnId' | 'turnKey' | 'parentNativeSessionId'> & { createdAt?: string };
-export interface CreateCallContext { createContext: string; createIdentifiers: string }
+export interface CreateCallContext { createContext: string }
 export type CreateContextRequest = (identity: CreateIdentity) => Promise<CreateCallContext>;
 
 /** Unbound hosts may disclose identity metadata, never transcript or prompt bodies. */

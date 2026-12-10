@@ -1,5 +1,6 @@
 import { connectionError, type Configuration } from '../config/config.ts';
 import { prepareRequest, responseData, validateResponse } from './protocol.ts';
+import { budgetSignal, type RequestBudget } from '../adapters/_shared/deadline.ts';
 
 export interface CloudContext {
     sessionId?: string | null;
@@ -56,7 +57,7 @@ export class CloudClient {
 
     private acquire() {
         this.lifetime.signal.throwIfAborted();
-        if (!this.freeRequests) throw new Error('云服务请求繁忙，请稍后再试');
+        if (!this.freeRequests) throw new Error('Cloud service is busy; retry later');
         this.activeRequests++;
     }
 
@@ -71,9 +72,9 @@ export class CloudClient {
     }
     constructor(config: Configuration, report?: (failure: CloudFailure) => void) { this.config = config; this.report = report; }
     close() { this.lifetime.abort(); this.notifyReleased(); }
-    async call<T = Record<string, unknown>>(endpoint: string, body: unknown, context: CloudContext = {}): Promise<T> {
+    async call<T = Record<string, unknown>>(endpoint: string, body: unknown, context: CloudContext = {}, budget: RequestBudget = {}): Promise<T> {
         const config = { ...this.config.value }, configurationError = connectionError(config);
-        if (configurationError) throw new Error(configurationError);
+        if (configurationError) throw Object.assign(new Error(configurationError), { uncertain: false });
         const { apiKey } = config, request = prepareRequest(config, endpoint, body), identity = { ...context };
         let responseBody: string | null = null, httpStatus: number | null = null, businessCode: string | number | null = null, reason: string | undefined;
         let retryAfterMs: number | undefined;
@@ -82,9 +83,14 @@ export class CloudClient {
             ...(reason ? { reason } : {}), kind, message: redactCloudText(message, apiKey), httpStatus, businessCode,
             responseBody: responseBody === null ? null : redactCloudText(responseBody, apiKey), context: identity,
         });
-        this.acquire();
+        try { this.acquire(); }
+        catch (error) { throw Object.assign(error as Error, { uncertain: false }); }
+        let dispatched = false;
         try {
-            const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'error', signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15000)]) });
+            const signal = budgetSignal(15000, budget, this.lifetime.signal);
+            signal.throwIfAborted();
+            dispatched = true;
+            const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'error', signal });
             httpStatus = response.status;
             if (httpStatus === 429) {
                 const value = response.headers.get('Retry-After')?.trim() ?? '';
@@ -98,20 +104,20 @@ export class CloudClient {
             if (typeof result?.reason === 'string') reason = redactCloudText(result.reason, apiKey);
             const detail = typeof result?.message === 'string' ? ': ' + result.message : '';
             if (!response.ok) throw new CloudRequestError('MemOS ' + endpoint + ' HTTP ' + response.status + detail, 'http');
-            if (!result || typeof result.code !== 'number') throw new CloudRequestError('MemOS ' + endpoint + ' 响应格式无效', 'response');
-            if (result.code !== 0) throw new CloudRequestError('MemOS ' + endpoint + ' 业务错误 ' + result.code + detail, 'business');
-            if (!Object.hasOwn(result, 'data')) throw new CloudRequestError('MemOS ' + endpoint + ' 响应缺少 data', 'response');
+            if (!result || typeof result.code !== 'number') throw new CloudRequestError('MemOS ' + endpoint + ' response format is invalid', 'response');
+            if (result.code !== 0) throw new CloudRequestError('MemOS ' + endpoint + ' business error ' + result.code + detail, 'business');
+            if (!Object.hasOwn(result, 'data')) throw new CloudRequestError('MemOS ' + endpoint + ' response lacks data', 'response');
             let data: Record<string, any>;
             try { data = responseData(endpoint, result.data); validateResponse(endpoint, body, data); }
             catch (error) { throw new CloudRequestError(error instanceof Error ? error.message : String(error), 'response'); }
-            if (endpoint === 'get/status' && data.status === 'failed') report('processing', 'MemOS 云端任务处理失败');
+            if (endpoint === 'get/status' && data.status === 'failed') report('processing', 'MemOS cloud task processing failed');
             return data as T;
         } catch (error) {
             const name = error instanceof Error ? error.name : '';
             const kind = error instanceof CloudRequestError ? error.kind : ['AbortError', 'TimeoutError'].includes(name) ? 'timeout' : 'network';
             const message = error instanceof Error ? error.message : String(error);
             report(kind, message);
-            const uncertain = ['add/message', 'create/space'].includes(endpoint) && (['network', 'timeout', 'response'].includes(kind) || httpStatus !== null && httpStatus >= 500);
+            const uncertain = dispatched && ['add/message', 'create/space'].includes(endpoint) && (['network', 'timeout', 'response'].includes(kind) || httpStatus !== null && httpStatus >= 500);
             throw Object.assign(new Error(redactCloudText(message, apiKey), { cause: error }), { kind, httpStatus, businessCode, reason, uncertain, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
         } finally { this.release(); }
     }
@@ -122,7 +128,7 @@ export class CloudClient {
         try {
             if (spaceId?.trim()) {
                 await this.call('get/space', { space_id: spaceId.trim() });
-                return { ...common, ok: true, reachable: true, verified: true, message: '连接、鉴权及空间读取验证成功' };
+                return { ...common, ok: true, reachable: true, verified: true, message: 'Connection, authentication, and Space read verification succeeded' };
             }
             const headers: Record<string, string> = {};
             if (config.authMode !== 'none') headers.Authorization = (config.authMode === 'bearer' ? 'Bearer ' : 'Token ') + config.apiKey;
@@ -130,7 +136,7 @@ export class CloudClient {
             try {
                 const response = await fetch(config.baseUrl, { method: 'GET', headers, redirect: 'error', signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15000)]) });
                 await response.body?.cancel();
-                return { ...common, ok: false, reachable: true, verified: false, message: '已收到 HTTP ' + response.status + ' 响应；尚未验证接口协议及鉴权，可填写已有 Space ID 进行只读验证' };
+                return { ...common, ok: false, reachable: true, verified: false, message: 'Received HTTP ' + response.status + ' response; API protocol and authentication are unverified. Supply an existing Space ID for read-only verification' };
             } finally { this.release(); }
         } catch (error) {
             const status = typeof error === 'object' && error !== null && 'httpStatus' in error ? error.httpStatus : null;

@@ -27,14 +27,14 @@ export function cloudCliConfiguration(home: string): { apiKey?: string; defaults
 }
 
 function scalar(raw: string): string | boolean | number | null {
-    if (/^[!&*[{>|]/.test(raw)) throw new Error('旧云 CLI 配置包含不支持的 YAML 结构；请使用 platform/defaults 的标量配置');
+    if (/^[!&*[{>|]/.test(raw)) throw new Error('Legacy cloud CLI configuration contains unsupported YAML; use scalar platform/defaults settings');
     if (raw.startsWith('"')) {
         try { return JSON.parse(raw.replace(/\s+#.*$/, '')) as string; }
-        catch { throw new Error('旧云 CLI 配置的字符串格式无效'); }
+        catch { throw new Error('Invalid string format in the legacy cloud CLI configuration'); }
     }
     if (raw.startsWith("'")) {
         const quoted = /^'((?:[^']|'')*)'\s*(?:#.*)?$/.exec(raw);
-        if (!quoted) throw new Error('旧云 CLI 配置的字符串格式无效');
+        if (!quoted) throw new Error('Invalid string format in the legacy cloud CLI configuration');
         return quoted[1]!.replaceAll("''", "'");
     }
     const value = raw.replace(/\s+#.*$/, '').trim();
@@ -52,14 +52,14 @@ export function booleanValue(value: unknown): boolean {
 }
 
 export function personalDefaults(input: unknown): Record<string, unknown> {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('个人记忆默认配置须为对象');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Personal memory defaults must be an object');
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(input)) {
         if (key === 'user_id' && value === 'memos-cli') continue;
-        if (!defaultKeys.has(key)) throw new Error('不支持的个人记忆默认配置项');
+        if (!defaultKeys.has(key)) throw new Error('Unsupported personal memory default setting');
         if (key === 'multi_view_enabled') result[key] = booleanValue(value);
         else {
-            if (value !== null && typeof value !== 'string') throw new Error('个人记忆身份配置须为字符串或 null');
+            if (value !== null && typeof value !== 'string') throw new Error('Personal memory identity settings must be strings or null');
             result[key] = value;
         }
     }

@@ -1,3 +1,5 @@
+import { get_encoding, type Tiktoken } from 'tiktoken';
+import { boundedMessageId } from '../adapters/_shared/transcript.ts';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cloudMessages } from './message-ids.ts';
@@ -6,14 +8,15 @@ import type { Message } from '../adapters/types.ts';
 export const uploadFragmentKey = '_memosUploadFragment';
 type Fragment = { source: Omit<Message, 'content'>; key: string; start: number; end: number; total: number };
 type UploadRow = { message: Message; conversationId?: unknown };
-const tokens = () => /\p{Script=Han}|[^\p{Script=Han}\s]+/gu;
+let tokenizer: Tiktoken | undefined;
+let maximumTokenBytes: number | undefined;
 
-/** Agreed upload budget: one Han character or one whitespace-delimited non-Han word. */
+/** Use ordinary cl100k_base text tokens, including literal special-marker strings. */
 export function countUploadText(text: string): number {
-    let count = 0;
-    for (const _ of text.matchAll(tokens())) count++;
-    return count;
+    tokenizer ??= get_encoding('cl100k_base');
+    return tokenizer.encode_ordinary(text).length;
 }
+
 function textTokens(value: unknown): number {
     if (typeof value === 'string') return countUploadText(value);
     if (Array.isArray(value)) return value.reduce((sum, part) => sum + textTokens(part), 0);
@@ -49,7 +52,7 @@ function part(message: Message, text: string, start: number, end: number): Messa
     // A function call occurs once; subsequent fragments carry only its prose continuation.
     if (start > 0) delete metadata.tool_calls;
     const id = root.source.id ?? root.key;
-    return { ...metadata, role: String(metadata.role), content: text, id: `${id}:upload:${start}-${end}`,
+    return { ...metadata, role: String(metadata.role), content: text, id: boundedMessageId(`${id}:upload:${start}-${end}`),
         [uploadFragmentKey]: { ...root, start, end } };
 }
 
@@ -107,25 +110,50 @@ export function pendingUploadRows<T extends UploadRow>(rows: T[], receipts: Mess
 function splitRow<T extends UploadRow>(row: T, limit: number): T[] {
     const message = row.message;
     if (uploadTokens([message]) <= limit) return [row];
-    if (typeof message.content !== 'string') throw new Error('超限消息须先完成文本投影；完整轨迹已保留');
-    const text = message.content, matches = [...text.matchAll(tokens())], root = source(message), rows: T[] = [];
-    let cursor = 0, index = 0;
-    while (index < matches.length) {
-        const overhead = uploadTokens([part(message, '', root.start + cursor, root.start + cursor)]);
+    if (typeof message.content !== 'string') throw new Error('Oversized messages require text projection first; the complete trace has been retained');
+    const text = message.content, root = source(message), rows: T[] = [];
+    const boundaries = [0];
+    for (const character of text) boundaries.push(boundaries[boundaries.length - 1]! + character.length);
+    let cursor = 0;
+    while (cursor < boundaries.length - 1) {
+        const start = boundaries[cursor]!;
+        const frame = cloudMessages([part(message, '', root.start + start, root.start + start)])[0]!;
+        const overhead = uploadTokens([frame]) - textTokens(frame.content);
         const budget = limit - overhead;
-        if (budget <= 0) throw new Error('单条工具调用参数超过 token 上限，无法无损拆成独立调用；完整轨迹已保留');
-        const next = Math.min(matches.length, index + budget);
-        const end = next < matches.length ? matches[next]!.index! : text.length;
-        rows.push({ ...row, message: part(message, text.slice(cursor, end), root.start + cursor, root.start + end) });
-        cursor = end; index = next;
+        if (budget <= 0) throw new Error('A tool call exceeds the token limit and cannot be losslessly split into independent calls; the complete trace has been retained');
+        let low = cursor + 1, high = boundaries.length - 1, end = cursor;
+        while (low <= high) {
+            const middle = Math.floor((low + high) / 2);
+            const candidate = part(message, text.slice(start, boundaries[middle]), root.start + start, root.start + boundaries[middle]!);
+            if (uploadTokens([candidate]) <= limit) {
+                end = middle;
+                low = middle + 1;
+            } else high = middle - 1;
+        }
+        if (end === cursor) {
+            // BPE prefix counts are not monotonic: 删 is two tokens, 删除 is one.
+            // Any fitting prefix is bounded by the vocabulary's maximum token byte length.
+            maximumTokenBytes ??= tokenizer!.token_byte_values().reduce((maximum, token) => Math.max(maximum, token.length), 0);
+            let bytes = 0;
+            for (let next = cursor + 1; next < boundaries.length; next++) {
+                bytes += Buffer.byteLength(text.slice(boundaries[next - 1], boundaries[next]), 'utf8');
+                if (bytes > budget * maximumTokenBytes) break;
+                const candidate = part(message, text.slice(start, boundaries[next]), root.start + start, root.start + boundaries[next]!);
+                if (uploadTokens([candidate]) <= limit) { end = next; break; }
+            }
+        }
+        if (end === cursor) throw new Error('Content cannot be losslessly split within the available token limit; the complete trace has been retained');
+        const offset = boundaries[end]!;
+        rows.push({ ...row, message: part(message, text.slice(start, offset), root.start + start, root.start + offset) });
+        cursor = end;
     }
-    if (!rows.length) throw new Error('单条工具调用参数超过 token 上限；完整轨迹已保留');
+    if (!rows.length) throw new Error('A tool call exceeds the token limit; the complete trace has been retained');
     return rows;
 }
 
 /** Shared lossless packing for live and historical uploads. Keep a call/result group together when it fits. */
 export function splitUploadRows<T extends UploadRow>(rows: T[], limit: number): T[][] {
-    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('上传 token 上限须为正整数');
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('The upload token limit must be a positive integer');
     const groups: T[][] = [], pending = new Set<string>(); let group: T[] = [];
     for (const row of rows) {
         group.push(row);
@@ -148,7 +176,7 @@ export function splitUploadRows<T extends UploadRow>(rows: T[], limit: number): 
     return batches;
 }
 
-/** A confirmed server rejection can reveal a stricter tokenizer than the agreed local estimate. */
+/** A confirmed server rejection can reveal a stricter effective input budget. */
 export function splitRejectedUpload<T extends UploadRow>(rows: T[], limit: number): T[][] {
     try {
         const smaller = splitUploadRows(rows, Math.max(1, Math.min(limit, Math.floor(uploadTokens(rows.map(row => row.message)) / 2))));
@@ -170,5 +198,5 @@ export function splitRejectedUpload<T extends UploadRow>(rows: T[], limit: numbe
                 [{ ...row, message: part(row.message, text.slice(middle), root.start + middle, root.end) }]];
         }
     }
-    throw new Error('云端仍拒绝最小独立消息或结构化工具调用，完整轨迹及拒绝回执已保留');
+    throw new Error('The cloud still rejects the smallest independent message or structured tool call; the complete trace and rejection receipt have been retained');
 }

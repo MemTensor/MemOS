@@ -1,9 +1,12 @@
 import { captureEvent, messageMetadata } from '../../_shared/transcript.ts';
-import type { AgentEvent } from '../../types.ts';
 import { randomUUID } from 'node:crypto';
+import type { AgentEvent } from '../../types.ts';
+import { userInputText } from '../../_shared/user-input.ts';
 import { normalizeTaskTrace } from '../../_shared/task-trace.ts';
 import { DshToolCalls } from '../tool-calls.ts';
 import { Bridge, message, sendEvent, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
+
+import { withMemoryGuidance } from '../../_shared/memory-guidance.ts';
 
 export const name = 'memos-project-memory';
 export const inject = ['sessions', 'systemPrompt'];
@@ -19,35 +22,30 @@ interface Context {
   };
   logger?: { warn(message: string): void };
 }
-interface Overview {
-  message: Data;
-  localSessionId: string;
-  committed: boolean;
-  acknowledged: boolean;
-}
 interface SessionState {
   session: Data;
   bridge?: Bridge;
   turnKey?: string;
   pending: Promise<void>;
   text: string;
-  overview?: Overview;
+  prepared: boolean;
+  overview?: {message:Data;committed:boolean};
   toolCalls: DshToolCalls;
 }
 
-const unavailable = '项目记忆检索调用上下文（memos-memory）\n本轮项目记忆暂不可用，请勿复用历史调用标识。';
+const unavailable = 'Memory retrieval is unavailable for this turn.';
 
 /** Async identity preparation is refreshed by DSH before admitting its runtime snapshot. */
 export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEvent) {
   const sessions = new Map<string, SessionState>();
   const agents = new WeakMap<object, SessionState>();
   let active = true;
-  const warn = () => ctx.logger?.warn('MemOS 项目记忆本地服务操作失败；稍后可重试。');
+  const warn = () => ctx.logger?.warn('MemOS local project memory operation failed; retry later.');
   const get = (session: Data): SessionState => {
     let state = sessions.get(session.id);
     if (!state) {
       if (!session.id || !session.header?.cwd) throw new Error('DeepSeek session identity or cwd missing');
-      state = { session, pending: Promise.resolve(), text: '', toolCalls: new DshToolCalls() };
+      state = { session, pending: Promise.resolve(), text: '', prepared: false, toolCalls: new DshToolCalls() };
       sessions.set(session.id, state);
     }
     return state;
@@ -62,7 +60,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
         const title = latest?.data?.title;
         if (typeof title !== 'string' || !title.trim()) return send(event);
         return send({ ...event, title, ...(Number.isSafeInteger(latest.seq) && latest.seq >= 0 ? { titleRevision: latest.seq } : {}) });
-      }, {activation:send.activation,delivered:send.delivered,createContext:send.createContext}));
+      }, {activation:send.activation,createContext:send.createContext,delivered:send.delivered}));
       if (state.turnKey) state.bridge.turns.set(state.session.id, state.turnKey);
     }
     return state.bridge;
@@ -72,31 +70,23 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     state.bridge = undefined;
     state.toolCalls.clear();
     state.text = unavailable;
+    state.prepared = false;
     warn();
   };
-  const clear = (state: SessionState) => { state.text = ''; state.overview = undefined; state.turnKey = undefined; state.toolCalls.clear(); };
+  const clear = (state: SessionState) => { state.text = ''; state.prepared = false; state.overview = undefined; state.turnKey = undefined; state.toolCalls.clear(); };
   const queue = (state: SessionState, operation: () => Promise<unknown>) => {
     state.pending = state.pending.then(operation).then(result => { if (result && typeof result === 'object' && 'sessionId' in result && !result.sessionId) clear(state); }, () => { failed(state); });
   };
-  const acknowledge = async (state: SessionState) => {
-    const overview = state.overview;
-    if (!overview?.committed || overview.acknowledged) return;
-    try {
-      if (!await bridgeFor(state).active(state.session.id)) { clear(state); return; }
-      await send.delivered?.(overview.localSessionId);
-      overview.acknowledged = true;
-    } catch {
-      // Keep the committed candidate: retry its acknowledgement without reinjecting it.
-      warn();
-    }
+  const acknowledge = async (state:SessionState) => {
+    if(!state.overview?.committed)return;
+    try{await bridgeFor(state).delivered(state.session.id);}catch{warn();}
   };
-
   const removeContext = ctx.systemPrompt.context({
-    name: 'memos-project-memory:call-context', order: 220, required: true, interpolate: false,
+    name: 'memos-project-memory:retrieval', order: 220, required: true, interpolate: false,
     text({ agent }) {
       if (!active || !agent) return '';
       const state = agents.get(agent);
-      return state && sessions.get(agent.session?.id) === state ? state.text : '';
+      return state && sessions.get(agent.session?.id) === state && (state.prepared || state.text) ? withMemoryGuidance(state.text) : '';
     },
   });
   ctx.effect(() => async () => {
@@ -106,13 +96,26 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     sessions.clear();
   });
 
+  ctx.on('agent/created', async ({agent}:Data) => {
+    if(!active)return;
+    const state=get(agent.session);
+    agents.set(agent,state);
+    queue(state,async()=>{
+      const result=await bridgeFor(state).start(agent.session.id);
+      if(!active||sessions.get(agent.session.id)!==state)return;
+      if(!result.overview||result.overviewDelivered)return;
+      const message={id:randomUUID(),role:'user',source:{kind:name,form:'instructions'},content:[{type:'text',text:result.overview}]};
+      state.overview={message,committed:false};
+      agent.inject(message);
+    });
+    await state.pending;
+  });
   ctx.on('session/event', (session: Data, event: Data) => {
     if (!active) return;
-    const known = sessions.get(session.id), candidate = known?.overview;
-    if (event.type === 'user/message' && event.data?.source?.kind === name
-      && candidate && candidate.message.id === event.data.id) {
-      candidate.committed = true;
-      queue(known!, () => acknowledge(known!));
+    const known = sessions.get(session.id);
+    if(event.type==='user/message'&&known?.overview&&known.overview.message.id===event.data?.id&&event.data?.source?.kind===name){
+      known.overview.committed=true;
+      queue(known,()=>acknowledge(known));
     }
     if (event.type === 'session/title') {
       if (typeof event.data?.title !== 'string' || !event.data.title.trim()) return;
@@ -125,7 +128,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     const state = known ?? get(session);
     queue(state, async () => {
       if (!await bridgeFor(state).active(session.id)) {
-        if (!record) { await bridgeFor(state).dispatch(session.id, 'turn-end'); state.text = bridgeFor(state).creationContext(session.id); }
+        if (!record) { await bridgeFor(state).dispatch(session.id, 'turn-end'); state.text = ''; }
         return;
       }
       if (!record) { await bridgeFor(state).dispatch(session.id, 'turn-end'); return; }
@@ -140,51 +143,48 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     agents.set(payload.agent, state);
     await state.pending;
     if (!isCurrent()) return next();
-    const input = payload.messages.find((item: Data) => item.source?.kind === 'user');
+    const input = payload.messages.findLast((item: Data) => item.source?.kind === 'user');
     if (input?.id && state.turnKey !== input.id) state.toolCalls.clear();
     try {
       if (input?.id) await bridgeFor(state).prepareCreation(session.id, 'turn-start', input.id, messageMetadata(message(input) ?? {role:'user',content:''},input).chat_time);
       if (!await bridgeFor(state).active(session.id)) {
-        clear(state); state.text = bridgeFor(state).creationContext(session.id);
+        clear(state);
         if (input?.id) state.turnKey = input.id;
         return next();
       }
     }
     catch { failed(state); return next(); }
-    await acknowledge(state);
     if (!isCurrent()) return next();
-    let overviewText = '', localSessionId = '';
-    if (input) {
+    if (input && (state.turnKey !== input.id || !state.prepared)) {
       state.text = unavailable;
       try {
         if (!input.id) throw new Error('DeepSeek user message identity missing');
         state.turnKey = input.id;
-        const result = await bridgeFor(state).turn(session.id, input.id, [{ sourceId: `message:${input.id}`, raw: captureEvent(input), message: message(input) }]);
+        const result = await bridgeFor(state).turn(session.id, input.id, [{ sourceId: `message:${input.id}`, raw: captureEvent(input), message: message(input) }],userInputText(input.content??''));
         if (!isCurrent()) return next();
-        if (!result.sessionId && !result.conversationId && !result.context && !result.identifiers) { clear(state); return next(); }
+        if (!result.sessionId && !result.conversationId && !result.context) { clear(state); return next(); }
         if (typeof result.sessionId !== 'string' || !result.sessionId.trim()
           || typeof result.conversationId !== 'string' || !result.conversationId.trim()) {
           throw new Error('MemOS local session or user turn identity missing');
         }
-        state.text = [`项目记忆检索调用上下文（memos-memory）\n以下是本轮 search 的调用参数；使用本次运行上下文中的当前值。\nsession-id: ${result.sessionId}\nconversation-id: ${result.conversationId}\n检索时按 memos-memory Skill 的说明调用 memos search。`, bridgeFor(state).creationContext(session.id)].filter(Boolean).join('\n\n');
-        if (!result.overviewDelivered) { overviewText = result.overview; localSessionId = result.sessionId; }
+        state.text = bridgeFor(state).context(session.id);
+        state.prepared = true;
       } catch {
         failed(state);
       }
+    } else if (state.prepared) {
+      // Revalidate a reused result after configuration or Space binding changes;
+      // observational refresh never initiates another cloud search.
+      try {
+        await bridgeFor(state).dispatch(session.id,'trace-available');
+        if (isCurrent()) state.text = bridgeFor(state).context(session.id);
+      } catch { failed(state); }
     }
-    const decision = await next();
-    if (isCurrent() && decision.kind === 'enter' && overviewText && !state.overview?.committed) {
-      state.overview ??= {
-        message: { id: randomUUID(), role: 'user', source: { kind: name, form: 'instructions' }, content: [{ type: 'text', text: overviewText }] },
-        localSessionId, committed: false, acknowledged: false,
-      };
-      if (!decision.messages.some((item: Data) => item.id === state.overview!.message.id)) decision.messages.push(state.overview.message);
-    }
-    return decision;
+    return next();
   });
   ctx.on('session/flush', async (session: Data) => {
     const state = sessions.get(session.id);
-    if (state) { await state.pending; await acknowledge(state); }
+    if (state) {await state.pending;await acknowledge(state);}
   });
   ctx.on('session/disposed', (session: Data) => {
     const state = sessions.get(session.id);

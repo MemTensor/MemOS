@@ -123,7 +123,7 @@ export async function captureDoubaoTurn(store: Store, turn: DoubaoTurn & { ended
   const scope = store.memory.resolve('doubao-work', turn.root);
   if (!scope || scope.root !== turn.root || !store.memory.allows(scope.id, time)) return 'inactive';
   const completed = () => store.row(`SELECT t.completedAt FROM sessions s JOIN turns t ON t.sessionId=s.id
-    WHERE s.agentType='doubao-work' AND s.nativeSessionId=? AND s.cwd=? AND s.objectId=? AND t.nativeKey=?`, turn.sessionId, turn.root, scope.id, turn.questionId)?.completedAt;
+    WHERE s.agentType='doubao-work' AND s.nativeSessionId=? AND s.cwd=? AND s.objectId=? AND t.nativeKey=turn_key(?)`, turn.sessionId, turn.root, scope.id, turn.questionId)?.completedAt;
   if (completed()) return 'complete';
   const records = await readDoubaoTurn(turn, home);
   if (!await stillEnabled()) return 'inactive';

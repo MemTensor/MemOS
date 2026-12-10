@@ -15,7 +15,7 @@ const key = (row: Trace, id: string) => scope(row) + '\0' + id;
 /** Stable across retries and independent of upload destinations and batch boundaries. */
 export function sourceMessageId(row: Trace): string | undefined {
     if (typeof row.sourceId !== 'string' || !row.sourceId) return undefined;
-    return 'memos:' + createHash('sha256').update(JSON.stringify([row.originSessionId ?? row.sessionId ?? row.nativeSessionId ?? '', row.sourceId])).digest('hex');
+    return 'memos:' + createHash('sha256').update(JSON.stringify([row.originSessionId ?? row.sessionId ?? row.nativeSessionId ?? '', row.sourceId])).digest('hex').slice(0, 36);
 }
 
 function calls(message: Message): Call[] {

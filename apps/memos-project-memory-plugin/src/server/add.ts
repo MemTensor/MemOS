@@ -50,14 +50,14 @@ function addMessages(body: Record<string, unknown>): Message[] | undefined {
 export async function addMemory(service: PluginService, body: Record<string, unknown>): Promise<AddResult> {
     if (!body || typeof body !== 'object' || Array.isArray(body)
         || Object.keys(body).some(key => !['text', 'input', 'spaceId', 'context'].includes(key)))
-        return fail('INVALID_INPUT', '写入请求包含不支持的字段');
+        return fail('INVALID_INPUT', 'Write request contains unsupported fields');
     const messages = addMessages(body);
-    if (!messages) return fail('INVALID_INPUT', '请提供非空文本或有效的 messages、conclusions 材料');
+    if (!messages) return fail('INVALID_INPUT', 'Provide nonempty text or valid messages/conclusions material');
     if ('spaceId' in body && (typeof body.spaceId !== 'string' || !body.spaceId.trim()))
-        return fail('INVALID_INPUT', '指定的 Space ID 不能为空');
+        return fail('INVALID_INPUT', 'The selected Space ID must not be empty');
     const spaceId = typeof body.spaceId === 'string' ? body.spaceId.trim() : undefined;
     const identity = await service.projectContext(body.context);
-    if (!identity) return fail('CONTEXT_MISSING', '缺少有效的当前宿主身份');
+    if (!identity) return fail('CONTEXT_MISSING', 'Valid current host identity is missing');
     const { store, cloud, config } = service;
     const { agentType, nativeSessionId, nativeTurnId, cwd } = identity;
     const known = store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', agentType, nativeSessionId);
@@ -70,8 +70,8 @@ export async function addMemory(service: PluginService, body: Record<string, unk
             ...(typeof receipt.task_id === 'string' ? { taskId: receipt.task_id } : {}), response: result.data }, error: result.error };
     }
     if (!scope || scope.agentType !== agentType || !scope.spaceIds.length || spaceId && !scope.spaceIds.includes(spaceId))
-        return fail('NOT_BOUND', '当前 Agent 与项目未绑定目标 Space');
-    if (scope.connectionId !== connectionIdentity(config.value)) return fail('UNAVAILABLE', '当前绑定所属的云连接已变更');
+        return fail('NOT_BOUND', 'The current Agent and project are not bound to the selected Space');
+    if (scope.connectionId !== connectionIdentity(config.value)) return fail('UNAVAILABLE', 'The binding cloud connection has changed');
     const configurationError = connectionError(config.value);
     if (configurationError) return fail('UNAVAILABLE', configurationError);
 
@@ -81,18 +81,18 @@ export async function addMemory(service: PluginService, body: Record<string, unk
         scope.id, scope.connectionId, id)?.boundAt;
     const targets = (spaceId ? [spaceId] : scope.spaceIds).map(id => ({ id, boundAt: bindingTime(id) }));
     const session = store.registerSession({ agentType, nativeSessionId, cwd });
-    if (session.objectId !== scope.id) return fail('CONTEXT_MISSING', '当前会话项目与已核验的绑定不一致');
+    if (session.objectId !== scope.id) return fail('CONTEXT_MISSING', 'The current session project does not match the verified binding');
     const deliveries: Delivery[] = [];
     for (const { id, boundAt } of targets) {
         const currentHost = await service.projectContext(body.context);
-        const turn = store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=?', session.id, nativeTurnId);
+        const turn = store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, nativeTurnId);
         if (!currentHost || turn?.completedAt) {
-            if (!deliveries.length) return fail('CONTEXT_MISSING', '用户轮已结束或已更换');
-            deliveries.push({ spaceId: id, status: 'skipped', error: '当前宿主身份已失效' });
+            if (!deliveries.length) return fail('CONTEXT_MISSING', 'The user turn has ended or changed');
+            deliveries.push({ spaceId: id, status: 'skipped', error: 'The current host identity has expired' });
             continue;
         }
         if (revision !== config.revision || store.session(session.id)?.objectId !== scope.id || typeof boundAt !== 'string' || bindingTime(id) !== boundAt) {
-            deliveries.push({ spaceId: id, status: 'skipped', error: '绑定或配置已变更' });
+            deliveries.push({ spaceId: id, status: 'skipped', error: 'Bindings or configuration have changed' });
             continue;
         }
         try {
@@ -100,12 +100,12 @@ export async function addMemory(service: PluginService, body: Record<string, unk
                 { scopeId: scope.id, projectId: scope.projectId, agentType, sessionId: session.id, conversationId: turn ? String(turn.id) : null, spaceId: id });
             deliveries.push({ spaceId: id, status: 'accepted', taskId: receipt.task_id });
         } catch (error) {
-            deliveries.push({ spaceId: id, status: object(error).uncertain ? 'uncertain' : 'failed', error: error instanceof Error ? error.message : '写入失败' });
+            deliveries.push({ spaceId: id, status: object(error).uncertain ? 'uncertain' : 'failed', error: error instanceof Error ? error.message : 'Write failed' });
         }
     }
     const accepted = deliveries.filter(item => item.status === 'accepted').length;
     const status = accepted === deliveries.length ? 'ACCEPTED' : accepted ? 'PARTIAL'
         : deliveries.some(item => item.status === 'uncertain') ? 'UNCERTAIN' : 'UNAVAILABLE';
     return { ok: status === 'ACCEPTED', status, data: { deliveries },
-        error: status === 'ACCEPTED' ? null : { message: '部分或全部目标未确认受理，请核对逐空间回执' } };
+        error: status === 'ACCEPTED' ? null : { message: 'Acceptance is unconfirmed for some or all targets; check per-Space receipts' } };
 }

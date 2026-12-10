@@ -8,20 +8,21 @@ import { promisify } from 'node:util';
 import { profiles, getProfile } from './registry.ts';
 import { skillBundle } from './_shared/skill-bundle.ts';
 import { hookEvents } from './_shared/hooks.ts';
+import { submitHookTimeoutSeconds } from './_shared/deadline.ts';
 import { object } from './_shared/transcript.ts';
 import { qwenworkSkills } from './qwenwork-cn/paths.ts';
 import type { AdapterProfile } from './types.ts';
 import { removeDshConfig, type DshConfig } from './deepseek-harness/config.ts';
+import { prepareCodexMcp, removeCodexMcp, type CodexMcpConfig } from './codex-cli/config.ts';
 import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, unsharedFiles, type InstallPlan } from './_shared/install-files.ts';
 const run=promisify(execFile);
 const marker='memos-project-memory';
 interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string }
-interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string }
+interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string; codexConfig?:CodexMcpConfig }
 export interface InstallResult { installed:boolean; files:string[]; instructions:string[] }
 const quote=(value:string):string=>`'${value.replace(/'/g,"'\\''")}'`;
 async function exists(path:string):Promise<boolean>{try{await access(path);return true;}catch{return false;}}
 async function json(path:string):Promise<Record<string,unknown>>{try{return object(JSON.parse(await readFile(path,'utf8')));}catch(error){if(object(error).code==='ENOENT')return {};throw error;}}
-async function save(path:string,value:unknown):Promise<void>{await mkdir(dirname(path),{recursive:true});await writeFile(path,JSON.stringify(value,null,2)+'\n');}
 function targetPath(profile:AdapterProfile,relative:string,options:Options):string{
  const home=options.home ?? homedir();
  if(!options.home){
@@ -56,8 +57,8 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
  const entry=fileURLToPath(new URL(`./${profile.id}/index.${suffix}`,import.meta.url));
  return Object.fromEntries((hookEvents[profile.id] ?? []).map(event=>{
   const command=`${quote(executable)} ${quote(entry)} ${quote(event)}`;
-  // Opening callbacks can initialize a Space using the existing 15-second cloud deadline.
-  const handler={type:'command',command,timeout:/^(sessionstart|userpromptsubmit|userprompttransformed|beforesubmitprompt|preinvocation)$/i.test(event)?20:10};
+  // All callbacks share the same work deadline and reserve time for stdout delivery.
+  const handler={type:'command',command,timeout:submitHookTimeoutSeconds};
   if(profile.id==='cursor-cli')return [event,{command}];
   if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
   if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:handler.timeout*1000}]}];
@@ -67,8 +68,9 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
 }
 function kimiBlock(entries:Record<string,unknown>):string{
  return `# ${marker}:start\n`+Object.entries(entries).map(([event,value])=>{
-  const command=String(object((object(value).hooks as unknown[])[0]).command);
-  return `[[hooks]]\nevent = ${JSON.stringify(event)}\ncommand = ${JSON.stringify(command)}\ntimeout = 10\n`;
+  const handler=object((object(value).hooks as unknown[])[0]);
+  const command=String(handler.command);
+  return `[[hooks]]\nevent = ${JSON.stringify(event)}\ncommand = ${JSON.stringify(command)}\ntimeout = ${Number(handler.timeout)}\n`;
  }).join('\n')+`# ${marker}:end\n`;
 }
 function stripKimi(text:string):string{return text.replace(new RegExp(`(?:\\n)?# ${marker}:start\\n[\\s\\S]*?# ${marker}:end\\n?`,'g'),'');}
@@ -78,13 +80,13 @@ async function prepareSkills(profile:AdapterProfile,options:Options,previous:Rec
   : skillRoot(previous,targetPath(profile,profile.skillPath,options));
  if(profile.id==='qwenwork-cn'&&options.skillDirectory!==undefined
   &&await installPath(root)!==await installPath(await qwenworkSkills(options.home??homedir(),options.skillDirectory)))
-  throw new Error('更新接入必须沿用原 Skill 目录；切换账号目录请先卸载原接入，再重新安装。');
+  throw new Error('Updates must retain the original Skill directory; uninstall the old integration before installing for another account directory.');
  return skillBundle(root);
 }
 
 async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
  const profile=getProfile(id);const home=options.home??homedir();const cwd=options.cwd??process.cwd();
- if(options.skillDirectory!==undefined&&id!=='qwenwork-cn')throw new Error('仅千问办公接入支持指定个人 Skill 目录');
+ if(options.skillDirectory!==undefined&&id!=='qwenwork-cn')throw new Error('Only the Qianwen Office integration supports a custom personal Skill directory');
  if(id==='prime-agent')return (await import('./prime-agent/install.ts')).preparePrime(options);
  if(profile.kind!=='hook'){
   const {prepareNative}=await import('./_shared/native-install.ts');return prepareNative(profile,{home,cwd,dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});
@@ -123,9 +125,16 @@ async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
   }
   manifest.entries=entries;configs.push({path,text,before});
  }
+ if(id==='codex-cli'){
+  const executable=await hookNodeExecutable(),suffix=import.meta.url.endsWith('.ts')?'ts':'js';
+  const entry=fileURLToPath(new URL(`./codex-cli/mcp.${suffix}`,import.meta.url));
+  const prior=previous.codexConfig as CodexMcpConfig|undefined;
+  const prepared=await prepareCodexMcp(prior?.path??targetPath(profile,'.codex/config.toml',options),executable,entry,prior);
+  manifest.codexConfig=prepared.config;configs.push(prepared.write);
+ }
  return {id,path,previous,manifest:{...manifest},writes,configs,
   ...(id==='codex-cli'?{skillRoots:[targetPath(profile,profile.skillPath,options),targetPath(profile,'.codex/skills',options)]}:{}),
-  instructions:[...(profile.limitations??[]),'请新建 Agent 会话或重新加载接入配置。如果宿主提示权限确认，请核对 MemOS 接入项并按提示授权。']};
+  instructions:[...(profile.limitations??[]),'Start a new Agent session or reload integration settings. If the host requests approval, review the MemOS integration and follow its authorization prompts.']};
 }
 
 /** Serialize deployment and Viewer installation, including their read/prepare phase. */
@@ -198,30 +207,46 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
  const names=await readdir(dirname(path));
  const others=await Promise.all(names.filter(name=>name.endsWith('.json')&&name!==`${id}.json`).map(name=>json(join(dirname(path),name))));
  const removable=await unsharedFiles(manifest,others);
- if(manifest.dshConfig){
-  const config=manifest.dshConfig as DshConfig;
-  await removeDshConfig(config);files.push(config.path);
+ const configs:InstallPlan['configs']=[];
+ const codex=manifest.codexConfig as CodexMcpConfig|undefined;
+ const codexBefore=codex?await readText(codex.path):null;
+ const codexAfter=codex?removeCodexMcp(codexBefore??'',codex):null;
+ if(codex&&codexBefore!==null&&codexAfter!==codexBefore){
+  configs.push({path:codex.path,text:codexAfter!,before:codexBefore});
  }
  if(typeof manifest.configPath==='string'&&await exists(manifest.configPath)){
   const configPath=manifest.configPath;
-  if(id==='kimi-code')await writeFile(configPath,stripKimi(await readFile(configPath,'utf8')));
+  const before=await readFile(configPath,'utf8');
+  if(id==='kimi-code')configs.push({path:configPath,text:stripKimi(before),before});
   else{
-   const config=await json(configPath);const map=eventMap(config,id,false);
+   const config=JSON.parse(before);
+   if(!config||typeof config!=='object'||Array.isArray(config))throw new Error(`Invalid configuration object in ${configPath}`);
+   const map=eventMap(config,id,false);
    for(const[event,entry]of Object.entries(object(manifest.entries))){
     if(Array.isArray(map[event])){map[event]=(map[event] as unknown[]).filter(value=>JSON.stringify(value)!==JSON.stringify(entry));if(!(map[event] as unknown[]).length)delete map[event];}
    }
    if(id==='antigravity-cli'&&!Object.keys(map).length)delete config[marker];
    if(id==='zcode'&&object(config.hooks).enabled===true){if(Object.hasOwn(manifest,'previousEnabled'))object(config.hooks).enabled=manifest.previousEnabled;else delete object(config.hooks).enabled;}
-   await save(configPath,config);
+   configs.push({path:configPath,text:JSON.stringify(config,null,2)+'\n',before});
   }
-  files.push(configPath);
  }
+ if(id==='codex-cli'){
+  const owned=[];
+  for(const file of removable){const current=await readText(file.path);if(current!==null&&digest(current)===file.hash)owned.push(file.path);}
+  await commitInstallPlans([{id,path,previous:manifest,manifest:null,writes:[],configs,instructions:[]}],others);
+  return {installed:false,files:[...configs.map(file=>file.path),...owned],instructions:[]};
+ }
+ if(manifest.dshConfig){
+  const config=manifest.dshConfig as DshConfig;
+  await removeDshConfig(config);files.push(config.path);
+ }
+ for(const config of configs){await writeFile(config.path,config.text);files.push(config.path);}
  for(const file of removable){
   const current=await readText(file.path);
   if(current!==null&&digest(current)===file.hash){await rm(file.path);files.push(file.path);}
  }
  await rm(path,{force:true});
- return {installed:false,files,instructions:id==='deepseek-harness'?['请重新启动 DSH，使卸载生效。']:[]};
+ return {installed:false,files,instructions:id==='deepseek-harness'?['Restart DSH to complete removal.']:[]};
 }
 
 export function adapterConfigured(agentType: string, home = homedir()): boolean {

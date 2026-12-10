@@ -6,10 +6,10 @@ export const profile: AdapterProfile = {
   "kind": "hook",
   "command": "agent",
   "versions": [
-    "2026.10.22"
+    "2026.12.04-3564be9"
   ],
   "skillPath": ".cursor/skills",
   "retention": "history",
-  "limitations": ["请在 Cursor 中开启会话记录（transcripts），否则无法读取完整对话。", "项目记忆在会话启动时加载，首条请求可能无法及时获得项目概览。"],
+  "limitations": ["Enable transcripts in Cursor to allow complete conversation capture.", "beforeSubmitPrompt.additional_context injection was verified in 2026.12.04-3564be9; earlier versions are unverified.", "Pre-submit context must not exceed 10000 characters; the host discards the entire payload if exceeded."],
   "configPath": ".cursor/hooks.json"
 };
