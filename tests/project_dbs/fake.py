@@ -521,7 +521,7 @@ class FakeProjectDB(BaseProjectDB):
     def get_task_jobs(self, task_id):
         raise NotImplementedError
 
-    def claim_job(self, stage, lease):
+    def claim_job(self, stage, lease, *, user_inflight_limit=None):
         raise NotImplementedError
 
     def advance_job(self, cur, job, target_stage):
