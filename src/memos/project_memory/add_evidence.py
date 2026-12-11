@@ -29,6 +29,46 @@ _TOOL_PATH = re.compile(
     r'"(?:path|file|file_path|filepath|target_file|notebook_path)"\s*:\s*"([^"\\]+)"'
 )
 _QUALIFIED_SYMBOL = re.compile(r"`([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)+)\(\)`")
+
+# A path is only an anchor when it names a file the repository can resolve: a known code
+# extension, or a directory prefix. URLs, version numbers and a bare word are prose.
+_CODE_EXT = frozenset(
+    [
+        "py",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "mjs",
+        "cjs",
+        "go",
+        "rs",
+        "java",
+        "kt",
+        "sh",
+        "sql",
+        "md",
+        "yaml",
+        "yml",
+        "json",
+        "toml",
+        "ini",
+        "txt",
+        "csv",
+        "pdf",
+        "docx",
+        "xlsx",
+        "html",
+        "css",
+        "cpp",
+        "c",
+        "h",
+    ]
+)
+_URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)[^\s'\"<>()\[\]{}]*")
+_DIFF_MARKS = ("diff --git ", "--- ", "+++ ")
+_VERSIONISH = re.compile(r"^v?\d+(?:\.\d+)+(?:[-+][\w.]+)?$")
+
 # Tool argument names that carry a line number, and the snippet an edit or write leaves behind
 # (the new text first: it is what a later reader finds in the repository).
 _LINE_ARGS = ("line", "start_line", "line_number", "lineno", "offset")
@@ -379,6 +419,45 @@ def _observed_refs(messages: list[dict]) -> list[str | None]:
     return [ref or first for ref in seen]
 
 
+def _spans(pattern: re.Pattern, text: str) -> list[tuple[int, int]]:
+    return [match.span() for match in pattern.finditer(text)]
+
+
+def _inside(position: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= position < end for start, end in spans)
+
+
+def _on_diff_header(text: str, start: int) -> bool:
+    """The match sits inside a diff header (``diff --git a/x b/x``, ``--- a/x``, ``+++ b/x``),
+    possibly behind a line number from ``grep -n`` / ``nl`` output."""
+    lead = text[text.rfind("\n", 0, start) + 1 : start]
+    return any(mark in lead for mark in _DIFF_MARKS)
+
+
+def anchor_path(text: str, start: int, value: str, *, urls: list[tuple[int, int]]) -> str | None:
+    """The path worth an anchor, or None when the match is a URL, a version, diff noise.
+
+    A body of prose contains shapes that look like paths but are not: a documentation URL,
+    a version number, and the ``a/`` / ``b/`` sides of a ``diff --git`` header. None of them
+    names a file the repository can resolve, so none of them may become an anchor.
+    """
+    if _inside(start, urls):
+        return None
+    path = value.strip().strip("`'\" ,;:()[]<>")
+    if not path or _VERSIONISH.match(path):
+        return None
+    if path[:2] in ("a/", "b/") and _on_diff_header(text, start):
+        path = path[2:]
+    path = path.removeprefix("./")
+    if not path or _VERSIONISH.match(path):
+        return None
+    name = path.rsplit("/", 1)[-1]
+    extension = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if extension not in _CODE_EXT and "/" not in path:
+        return None
+    return path
+
+
 def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) -> list[dict]:
     """Record observations with exact source pointers and trusted explicit bindings."""
     observations: list[dict] = []
@@ -386,8 +465,14 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
     for position, row in enumerate(messages):
         found = len(observations)
         body = row.get("content") or ""
+        urls = _spans(_URL, body)
         for match in _FILE.finditer(body):
-            observations.append(_observation(row, "/content", match, 0, "file", "mention"))
+            path = anchor_path(body, match.start(), match[0], urls=urls)
+            if path is None:
+                continue
+            observation = _observation(row, "/content", match, 0, "file", "mention")
+            observation["path"] = path
+            observations.append(observation)
         for match in _API.finditer(body):
             observations.append(_observation(row, "/content", match, 2, "api", "mention"))
         for match in _QUALIFIED_SYMBOL.finditer(body):
@@ -401,10 +486,14 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
             pointer = f"/tool_calls/{index}/function/arguments"
             parsed = _arguments(arguments)
             hints = {"line_hint": _line_hint(parsed), "snippet_sha256": _snippet_sha256(parsed)}
+            arg_urls = _spans(_URL, arguments)
             for match in _TOOL_PATH.finditer(arguments):
-                path = match[1]
+                path = anchor_path(arguments, match.start(1), match[1], urls=arg_urls)
+                if path is None:
+                    continue
                 kind = "test" if path.startswith(("test/", "tests/")) else "file"
                 observation = _observation(row, pointer, match, 1, kind, _tool_action(name))
+                observation["path"] = path
                 observations.append({**observation, **hints})
             # A path a shell command names is observed evidence too (git diff -- src/cache.py).
             commands = [
@@ -418,9 +507,12 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
                 if text in seen or not any(text in command for command in commands):
                     continue
                 seen.add(text)
-                path = text.removeprefix("./")
+                path = anchor_path(arguments, match.start(), text, urls=arg_urls)
+                if path is None:
+                    continue
                 kind = "test" if path.startswith(("test/", "tests/")) else "file"
                 observation = _observation(row, pointer, match, 0, kind, _tool_action(name))
+                observation["path"] = path
                 observations.append({**observation, **hints})
         for observation in observations[found:]:
             observation["observed_ref"] = refs[position]
