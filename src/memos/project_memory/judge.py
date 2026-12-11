@@ -46,9 +46,16 @@ LEGACY_ENV = ("MEMOS_PROJECT_MEMORY_JUDGE_BACKEND",)
 SCOPE_GROUP: dict[str, str] = {
     "episode.switch": "segment",
     "episode.boundary": "segment",
+    "episode.quote.semantic.timeline": "segment",
+    "episode.content.witnessed.timeline": "segment",
     "episode.chatter": "chatter",
     "episode.gate.decision": "gate.decision",
+    "episode.quote.semantic.decision": "gate.decision",
+    "episode.content.witnessed.decision": "gate.decision",
     "episode.gate.experience": "gate.experience",
+    "episode.quote.semantic.experience": "gate.experience",
+    "episode.content.witnessed.experience": "gate.experience",
+    "episode.experience.validation": "gate.experience",
     "dec.explicit_change": "merge.decision",
     "dec.same_object": "merge.decision",
 }
