@@ -24,7 +24,6 @@ experience: 400             # experience content (task_intent｜problem｜princi
 # Model inputs and intermediate text
 episode_summary: 400        # the extraction's Episode summary
 quote: 400                  # each source quote shown to assignment, Formation and decision merge
-instructions: 600           # a Space's own organizing rules shown to assignment and Formation
 metadata_input: 8000        # current facts given to the summary/description writer
 
 # Source chunks (message_chunks), in tokens counted by count_tokens_text unless noted.
