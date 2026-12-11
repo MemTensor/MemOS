@@ -101,7 +101,13 @@ def test_existing_decision_rewrite_retains_history_and_does_not_mutate_snapshot(
     assert proposed["decisions"][0]["sources"][0]["message_id"] == "message"
     assert change["kind"] == "modify"
     assert data == frozen
-    assert writer.calls == ["dec.update", "dec.explicit_change", "dec.same_object"]
+    assert writer.calls == [
+        "dec.relevant",
+        "dec.update",
+        "dec.explicit_change",
+        "dec.same_object",
+        "dec.gate",
+    ]
     # The change is also kept as progress on the Topic.
     (record,) = [row for row in proposed["timeline"] if "池大小设为 16" in row["content"]]
     assert "池大小设为 8" in record["content"]
@@ -719,7 +725,7 @@ def _shift_conflict(same):
 
 def test_a_rule_on_another_object_is_a_new_decision_not_a_revision():
     writer, decisions = _shift_conflict("no")
-    assert writer.calls == ["dec.update", "dec.explicit_change", "dec.same_object"]
+    assert writer.calls == ["dec.relevant", "dec.update", "dec.explicit_change", "dec.same_object"]
     assert [d["content"] for d in decisions] == [
         "早班 6 点发车，晚到 10 分钟这班就取消。",
         "夜班 22 点发车。",
@@ -754,7 +760,7 @@ def test_a_later_statement_without_an_explicit_change_is_recorded_as_a_conflict(
     (conflict,) = decision["conflicts"]
     assert (conflict["content"], conflict["user_ids"]) == ("夜班 22 点发车。", ["sun"])
     assert decision["user_ids"] == ["zhao"] and decision["history"] == []
-    assert writer.calls == ["dec.update", "dec.explicit_change"]
+    assert writer.calls == ["dec.relevant", "dec.update", "dec.explicit_change"]
 
 
 def test_decision_update_says_different_objects_are_different_matters():
@@ -917,3 +923,166 @@ def test_a_committed_draft_is_not_merged_again():
 
     assert change["topics"][0]["topic"]["decisions"] == []
     assert change["draft_entries"] == {}
+
+
+class InputWriter(Writer):
+    """A Writer that also keeps what each write call was given."""
+
+    def __init__(self, output=None):
+        super().__init__(output)
+        self.inputs = []
+
+    def write(self, scope, *args):
+        self.inputs.append((scope, args[-1] if args else None))
+        return super().write(scope, *args)
+
+
+def test_an_irrelevant_decision_is_not_compared_or_updated():
+    related = {
+        "id": "related",
+        "content": "池大小设为 8",
+        "time": "2026-11-19T01:00:00Z",
+        "user_ids": ["user"],
+        "sources": [],
+        "history": [],
+        "conflicts": [],
+    }
+    other = {
+        "id": "other",
+        "content": "缓存过期时间设为 5 分钟",
+        "time": "2026-11-19T01:00:00Z",
+        "user_ids": ["user"],
+        "sources": [],
+        "history": [],
+        "conflicts": [],
+    }
+    data = plan_for({"kind": "decision", "content": "池大小设为 16"})
+    data["assignments"][0]["topic"]["decisions"] = [related, other]
+    writer = InputWriter({"dec.update": {"results": [{"n": 1, "decision_id": None}]}})
+    writer.judge = lambda scope, state, questions: {
+        key: SimpleNamespace(value="no" if key == "rel:other" else "yes") for key in questions
+    }
+
+    prepare_merge(writer, data)
+
+    update = next(inputs for scope, inputs in writer.inputs if scope == "dec.update")
+    assert [row["id"] for row in update["decisions"]] == ["related"]
+
+
+def test_a_merge_gate_no_adds_the_statement_instead():
+    initial = {
+        "id": "same-decision",
+        "content": "池大小设为 8",
+        "time": "2026-11-19T01:00:00Z",
+        "user_ids": ["user"],
+        "sources": [],
+        "history": [],
+        "conflicts": [],
+    }
+    data = plan_for({"kind": "decision", "content": "池大小设为 16"})
+    data["assignments"][0]["topic"]["decisions"] = [initial]
+    writer = JudgingWriter(
+        {"dec.update": {"results": [{"n": 1, "decision_id": "same-decision", "same_as": None}]}}
+    )
+    writer.judge = lambda scope, state, questions: {
+        key: SimpleNamespace(value="no" if scope == "dec.gate" else "yes") for key in questions
+    }
+
+    change = prepare_merge(writer, data)
+
+    decisions = change["topics"][0]["topic"]["decisions"]
+    assert [row["content"] for row in decisions] == ["池大小设为 8", "池大小设为 16"]
+    assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
+
+
+def _card_row(cid, intent, principle):
+    return {
+        "id": cid,
+        "card": {"task_intent": intent, "principle": principle},
+        "exp_status": "candidate",
+        "signal": "none",
+        "confidence": 0.5,
+        "version": 1,
+        "time": "2026-11-19T01:00:00Z",
+        "user_ids": ["user"],
+        "sources": [],
+        "history": [],
+    }
+
+
+def _experience_plan(principle="先查连接池上限"):
+    draft = {
+        "kind": "experience",
+        "content": principle,
+        "quote": principle,
+        "card": {"task_intent": "导出超时", "principle": principle},
+    }
+    data = plan_for(draft)
+    data["assignments"][0]["topic"]["experiences"] = [_card_row("card", "缓存预热", "预热后再发布")]
+    return data
+
+
+def test_experience_relevance_and_gate_helpers():
+    from types import SimpleNamespace
+
+    from memos.project_memory.merge_experience import _merge_gate, _relevant_cards
+    from memos.project_memory.types import ExperienceCard
+
+    new = ExperienceCard(id="new", task_intent="导出超时", principle="先查连接池上限")
+    related = ExperienceCard(id="related", task_intent="导出超时", principle="先查连接池上限")
+    other = ExperienceCard(id="other", task_intent="缓存预热", principle="预热后再发布")
+    hub = SimpleNamespace(
+        judge=lambda scope, state, questions: {
+            key: SimpleNamespace(value="no" if key == "same:other" else "yes") for key in questions
+        }
+    )
+
+    assert _relevant_cards(hub, new, [related, other]) == [related]
+
+    hub = SimpleNamespace(
+        judge=lambda scope, state, questions: {
+            key: SimpleNamespace(value="no" if scope == "exp.gate" else "yes") for key in questions
+        }
+    )
+    proposal = {"principle": "先预热再发布，预热失败改查连接池"}
+    assert _merge_gate(hub, new, related, proposal) is False
+
+
+def test_without_a_relevant_card_the_merge_call_is_skipped():
+    data = _experience_plan()
+    writer = JudgingWriter()
+    writer.judge = lambda scope, state, questions: {
+        key: SimpleNamespace(value="no") for key in questions
+    }
+
+    change = prepare_merge(writer, data)
+
+    assert "exp.merge" not in writer.calls
+    assert len(change["topics"][0]["topic"]["experiences"]) == 2
+
+
+def test_an_experience_gate_no_adds_the_card_instead():
+    data = _experience_plan()
+    writer = JudgingWriter(
+        {
+            "exp.merge": {
+                "action": "update",
+                "target_id": "card",
+                "card": {"principle": "先预热再发布，预热失败改查连接池"},
+                "reason": "补充证据",
+            }
+        }
+    )
+    writer.judge = lambda scope, state, questions: {
+        key: SimpleNamespace(value="no" if scope == "exp.gate" else "yes") for key in questions
+    }
+
+    change = prepare_merge(writer, data)
+
+    assert "exp.merge" in writer.calls
+    experiences = change["topics"][0]["topic"]["experiences"]
+    assert [row["card"]["principle"] for row in experiences] == [
+        "预热后再发布",
+        "先查连接池上限",
+    ]
+    assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])

@@ -77,6 +77,7 @@ def _apply_drafts(
     episodes: list[dict],
     enabled: frozenset[str],
     recall: dict[str, list[tuple[str, dict, dict]]] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict], dict[str, dict]]:
     """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts and,
     for each, the entries it wrote (`{draft_id: {kind, entries}}`), so an entry that fails to
@@ -108,6 +109,7 @@ def _apply_drafts(
                 timeline="timeline" in enabled,
                 recalled=(recall or {}).get(draft["draft_id"]) or [],
                 touched=touched,
+                warnings=warnings,
             )
         elif draft["kind"] == "experience":
             _prepare_experience(
@@ -117,6 +119,7 @@ def _apply_drafts(
                 draft,
                 recalled=(recall or {}).get(draft["draft_id"]) or [],
                 touched=touched,
+                warnings=warnings,
             )
         elif draft["kind"] == "timeline":
             prepare_timeline(topic, episode, draft, touched)
@@ -206,7 +209,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
             for draft_id, ids in (assignment.get("recall") or {}).items()
         }
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
-        drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall)
+        drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall, out["warnings"])
         out["draft_entries"].update(written)
         for tid, snap in recalled_topics.items():
             if snap != snapshot_before[tid]:
