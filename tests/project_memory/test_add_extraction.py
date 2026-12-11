@@ -244,7 +244,7 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
     judge = SoftJudge(
         output,
         {
-            "episode.quote.semantic": {
+            "episode.quote.semantic.decision": {
                 "same": Answer("same", "yes"),
                 "field": Answer("field", "/content"),
             }
@@ -254,7 +254,7 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
     (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
 
     assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
-        "episode.quote.semantic"
+        "episode.quote.semantic.decision"
     ]
     assert draft["source_refs"][0]["message_id"] == "ask"
     assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
@@ -270,7 +270,7 @@ def test_a_missing_value_the_model_confirms_is_not_replaced():
         }],
     }  # fmt: skip
     judge = SoftJudge(
-        output, {"episode.content.witnessed": {"faithful": Answer("faithful", "yes")}}
+        output, {"episode.content.witnessed.decision": {"faithful": Answer("faithful", "yes")}}
     )
 
     result = extract_episode(judge, {"id": "e"}, [message])

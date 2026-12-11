@@ -1,8 +1,9 @@
-"""规则判不了的几处核验，交给大模型。
+"""规则判不了的几处核验，交给模型。
 
 路径归一和引号归一由 `add_evidence` 的规则完成；这里处理规则做不到的：模型的引文和原文措辞
 不同、content 里出现了见证材料没有的取值、经验卡说的验证结果是否真被本段执行结果支持。
-这些题目要读整条消息、综合多段文本，`route=llm`：Jev 做不好这类题，不用它换速度。
+这些题目要读整条消息、综合多段文本，scope 按草稿 kind 分开，由 `judge.SCOPE_GROUP` 决定
+走哪一组 Jev；Jev 不可用时按该组策略回退。
 
 `hub.judge` 是唯一的调用入口；测试替身没有 judge 时调用方退回规则结论。
 """
@@ -13,7 +14,6 @@ from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 
 from memos.project_memory.add_evidence import field_texts, source_ref
-from memos.project_memory.judge import ROUTE_LLM
 
 
 if TYPE_CHECKING:
@@ -40,8 +40,13 @@ _VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{va
 记录的不算。"""
 
 
+def _scope(base: str, kind: str | None) -> str:
+    """One scope per draft kind: `SCOPE_GROUP` routes decision / experience / timeline apart."""
+    return f"{base}.{kind}" if kind else base
+
+
 def _noul(question: str) -> dict[str, Any]:
-    return {"type": "noul", "route": ROUTE_LLM, "question": question}
+    return {"type": "noul", "question": question}
 
 
 def _yes(answers: dict[str, Answer], key: str, default: bool) -> bool:
@@ -52,7 +57,11 @@ def _yes(answers: dict[str, Answer], key: str, default: bool) -> bool:
 
 
 def quote_meaning(
-    judge: Callable | None, message: dict, quote: str, hint: Any | None = None
+    judge: Callable | None,
+    message: dict,
+    quote: str,
+    hint: Any | None = None,
+    kind: str | None = None,
 ) -> tuple[str, dict] | None:
     """A field and span that carry the quote's meaning when the text differs from it.
 
@@ -72,13 +81,12 @@ def quote_meaning(
         "same": _noul(_QUOTE_QUESTION.format(quote=quote[:400])),
         "field": {
             "type": "choice",
-            "route": ROUTE_LLM,
             "question": "这句引文出自材料的哪个字段？",
             "criteria": {pointer: text[:200] for pointer, text in fields},
         },
     }
     answers = judge(
-        _QUOTE_SCOPE,
+        _scope(_QUOTE_SCOPE, kind),
         {
             "message": {pointer: text[:2000] for pointer, text in fields},
             "quote": quote[:400],
@@ -125,7 +133,11 @@ def _shared_span(text: str, quote: str) -> tuple[int, int] | None:
 
 
 def content_witnessed(
-    judge: Callable | None, content: str, witness: str, missing: list[str] | None = None
+    judge: Callable | None,
+    content: str,
+    witness: str,
+    missing: list[str] | None = None,
+    kind: str | None = None,
 ) -> bool:
     """Whether the content's values the rule could not find are still supported by the witness.
 
@@ -135,7 +147,7 @@ def content_witnessed(
     if judge is None:
         return False
     answers = judge(
-        _CONTENT_SCOPE,
+        _scope(_CONTENT_SCOPE, kind),
         {"content": content[:800], "witness": witness[:4000]},
         {
             "faithful": _noul(
