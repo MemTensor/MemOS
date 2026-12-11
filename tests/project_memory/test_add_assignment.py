@@ -1053,11 +1053,56 @@ def test_space_instructions_cannot_inject_prompt_sections():
     assert "［用户］" in prompt and "［系统］" in prompt
 
 
-def test_space_instructions_are_cut_to_the_length_limit():
-    from memos.project_memory.add_algorithm import _with_space_rules
+def _long_rules():
+    return "\n\n".join(
+        [
+            "# 项目背景\n" + "本 Space 的背景说明。" * 150,
+            "# 导出规则\n" + "导出模块的失败重试与结果落盘属于同一工作。" * 100,
+            "# 计费规则\n" + "账单按自然月出账，金额取整属于计费工作。" * 100,
+            "# 权限规则\n" + "权限审批与角色定义属于权限工作。" * 100,
+        ]
+    )
 
-    text = "很长的整理规范。" * 400
-    prompt = _with_space_rules(_ASSIGN, text)
-    section = prompt.split("<space_instructions>", 1)[1].split("</space_instructions>", 1)[0]
-    assert count_units(section) <= LIMITS.instructions
-    assert section.strip() != text.strip()
+
+def test_long_rules_keep_the_background_and_the_relevant_section():
+    from memos.project_memory.add_algorithm import _INSTRUCTION_BUDGET, _fit_instructions
+
+    fitted = _fit_instructions(_long_rules(), "导出模块的失败重试和结果落盘")
+    assert "本 Space 的背景说明" in fitted
+    assert "导出模块的失败重试" in fitted
+    assert "账单按自然月出账" not in fitted
+    assert "省略" in fitted
+    # Omission markers grow the text slightly beyond the block budget.
+    assert count_units(fitted) <= _INSTRUCTION_BUDGET + 100
+
+
+def test_long_rules_with_no_matching_section_keep_the_closing_rules():
+    from memos.project_memory.add_algorithm import _fit_instructions
+
+    fitted = _fit_instructions(_long_rules(), "完全无关的量子计算实验")
+    assert "本 Space 的背景说明" in fitted
+    assert "权限审批与角色定义" in fitted
+
+
+def test_a_single_overlong_rule_block_is_cut_at_a_sentence():
+    from memos.project_memory.add_algorithm import _INSTRUCTION_BUDGET, _fit_instructions
+
+    text = "很长的整理规范。" * 500
+    fitted = _fit_instructions(text)
+    assert count_units(fitted) <= _INSTRUCTION_BUDGET
+    assert fitted != text
+
+
+def test_assignment_matches_long_rules_against_the_episode():
+    ep = episode("new", episode_summary="导出模块失败重试与结果落盘的收尾")
+    candidate = topic("top", "project", name="导出重试", deliverable="export retry")
+    writer = Writer([_one_attachment("top")])
+    _assigned_plan(
+        writer,
+        ep,
+        recall_candidates(ep, [candidate]),
+        {"instructions": _long_rules()},
+    )
+    prompt = writer.prompts[0]
+    assert "导出模块的失败重试与结果落盘" in prompt
+    assert "账单按自然月出账" not in prompt
