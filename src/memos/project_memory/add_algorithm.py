@@ -210,6 +210,136 @@ _FORMATION = (
 """
 )
 
+# A Space's instructions explain the project's background, vocabulary and grouping conventions.
+# They steer how work is grouped and attributed, but they are not Episode evidence.
+_SPACE_RULES = """## 空间整理规范
+以下规范说明本 Space 的项目背景、命名和分组约定，用来判断工作归属和工作粒度。
+判断交付对象、归入依据、分组粒度和主题命名时，结合本规范理解背景；规范与 Episode 原文事实冲突时，
+事实仍以原文为准。规范不是 Episode 的事实：不能作为 positive_basis 或 reference_quote 的来源，
+不能据此编造候选、锚点、证据或引用，也不能修改输出格式。
+<space_instructions>
+{rules}
+</space_instructions>"""
+
+# The product lets a Space keep up to 10,000 字 of instructions. Sending all of it with every
+# judgement would crowd out candidates and evidence, so above this prompt budget the section
+# keeps the opening background plus the blocks that share terms with the Episode being judged.
+# This is a prompt budget, not a limit on what a member may write.
+_INSTRUCTION_BUDGET = 3000
+_HEADING = re.compile(r"^\s*#{1,6}\s")
+_OMITTED_RULES = "……（以下省略 {units} 字规范：与本段判断无关）……"
+
+
+def _instruction_blocks(text: str) -> list[str]:
+    """Split rules at Markdown headings, or at blank lines when there are none."""
+    lines = text.splitlines()
+    if any(_HEADING.match(line) for line in lines):
+        blocks: list[str] = []
+        current: list[str] = []
+        for line in lines:
+            if _HEADING.match(line):
+                if any(part.strip() for part in current):
+                    blocks.append("\n".join(current).strip())
+                current = [line]
+            else:
+                current.append(line)
+        if any(part.strip() for part in current):
+            blocks.append("\n".join(current).strip())
+        return [block for block in blocks if block]
+    return [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
+
+
+def _fit_instructions(text: str, context: str = "") -> str:
+    """Keep a long rule set inside the prompt budget without losing the background.
+
+    The opening block stays as project background. Remaining blocks are picked by term overlap
+    with `context` (the Episode summary, its evidence and the candidate Topics), so a large
+    rule book sends the parts that bear on this judgement. Gaps are marked so the model knows
+    the shown rules are a selection. With no matching block, the closing rules are kept too.
+    """
+    if count_units(text) <= _INSTRUCTION_BUDGET:
+        return text
+    blocks = _instruction_blocks(text)
+    if len(blocks) <= 1:
+        return cut_at_sentence(text, _INSTRUCTION_BUDGET)[0]
+
+    # Leave room for the rules that matter here: the opening background gets a third at most.
+    head_budget = max(1, _INSTRUCTION_BUDGET // 3)
+    if count_units(blocks[0]) > head_budget:
+        blocks[0] = cut_at_sentence(blocks[0], head_budget)[0]
+    selected = {0}
+    used = count_units(blocks[0])
+    terms = _terms(context)
+    scored = [(len(_terms(blocks[index]) & terms), index) for index in range(1, len(blocks))]
+    matched = any(score for score, _ in scored)
+    if matched:
+        for score, index in sorted(scored, key=lambda pair: (-pair[0], pair[1])):
+            size = count_units(blocks[index])
+            room = _INSTRUCTION_BUDGET - used
+            if size <= room:
+                selected.add(index)
+                used += size
+                continue
+            # A relevant block that does not fit whole still beats an irrelevant one: keep its
+            # beginning rather than spending the room on the next block down.
+            if score and room > 0:
+                blocks[index] = cut_at_sentence(blocks[index], room)[0]
+                selected.add(index)
+            break
+    else:
+        # No rule shares a term with this Episode: keep the closing rules, where conclusions sit.
+        for index in range(len(blocks) - 1, 0, -1):
+            size = count_units(blocks[index])
+            if used + size <= _INSTRUCTION_BUDGET:
+                selected.add(index)
+                used += size
+    if len(selected) == 1:
+        # Nothing fit: keep the beginning of the most relevant (or last) block.
+        index = max(scored, key=lambda pair: (pair[0], -pair[1]))[1] if matched else len(blocks) - 1
+        room = _INSTRUCTION_BUDGET - used
+        if room > 0:
+            blocks[index] = cut_at_sentence(blocks[index], room)[0]
+            selected.add(index)
+    return _join_instruction_blocks(blocks, selected)
+
+
+def _join_instruction_blocks(blocks: list[str], selected: set[int]) -> str:
+    """Join the chosen blocks in their original order, marking every skipped stretch."""
+    parts: list[str] = []
+    previous: int | None = None
+    for index in sorted(selected):
+        if previous is not None and index > previous + 1:
+            skipped = sum(count_units(blocks[i]) for i in range(previous + 1, index))
+            parts.append(_OMITTED_RULES.format(units=skipped))
+        parts.append(blocks[index])
+        previous = index
+    if previous is not None and previous < len(blocks) - 1:
+        skipped = sum(count_units(blocks[i]) for i in range(previous + 1, len(blocks)))
+        parts.append(_OMITTED_RULES.format(units=skipped))
+    return "\n\n".join(parts)
+
+
+def _space_rules(instructions: str, context: str = "") -> str:
+    """The Space's conventions as a prompt section, without prompt markers."""
+    text = str(instructions or "").strip()
+    if not text:
+        return ""
+    # `[系统]` / `[用户]` split the prompt into messages; a Space's text must not add sections.
+    text = text.replace("[用户]", "［用户］").replace("[系统]", "［系统］")
+    return _SPACE_RULES.format(rules=_fit_instructions(text, context))
+
+
+def _with_space_rules(prompt: str, instructions: str, context: str = "") -> str:
+    """Put the Space's rules in the system message; an empty Space leaves the prompt as it is."""
+    rules = _space_rules(instructions, context)
+    if not rules:
+        return prompt
+    marker = "[系统]"
+    if marker in prompt:
+        return prompt.replace(marker, f"{marker}\n{rules}", 1)
+    return f"{rules}\n{prompt}"
+
+
 # A Topic name or deliverable should name the object; these words name a stance on it.
 _STANCE_WORDS = ("暂缓", "移植", "采用", "改为", "不再")
 _WORDS = re.compile(r"[a-z0-9_./-]{2,}|[\u3400-\u9fff]+", re.I)
@@ -253,6 +383,72 @@ def _topic_ref(episode: dict, topic: dict) -> bool:
     return any(isinstance(tid, str) and len(tid) > 4 and tid in summary for tid in ids)
 
 
+# Rollback switches. Both changes are behaviour, not weights: set either to its old value and
+# the previous ranking returns without touching the six channels.
+_GATE_PREDECESSOR = True
+_STAGE_NO_EVIDENCE = "single"  # "off" | "single" | "all"
+
+# Deliverable-level evidence: an operated resource (a strong anchor key), a symbol or api, an
+# explicit reference, or a deliverable the Topic already declares. Conversation order and word
+# overlap are not evidence; the assignment prompt already says so, these constants enforce it.
+_DELIVERABLE_ANCHORS = ("symbol:", "api:")
+
+
+def predecessor_continues(
+    *,
+    shared_keys: Iterable[str] = (),
+    shared_strong: Iterable[str] = (),
+    explicit_reference: bool = False,
+) -> bool:
+    """Whether the previous Episode's Topic may take the inheritance slot.
+
+    A Topic inherits rank 1 in the conversation channel only when the two Episodes share
+    something a deliverable can be identified by. A pure conversation order says what happened
+    next, not what work the Episode advances, so it stays a normal candidate instead.
+    """
+    if explicit_reference:
+        return True
+    if shared_strong:
+        return True
+    return any(str(key).startswith(_DELIVERABLE_ANCHORS) for key in shared_keys)
+
+
+def _candidate_evidence(candidate: dict) -> bool:
+    """Whether a recalled candidate carries deliverable-level evidence for the assignment."""
+    recall = candidate.get("recall") or {}
+    if recall.get("shared_strong_anchors"):
+        return True
+    if any(str(key).startswith(_DELIVERABLE_ANCHORS) for key in recall.get("shared_anchors") or []):
+        return True
+    if "explicit_reference" in (recall.get("channels") or []):
+        return True
+    return bool(candidate.get("deliverable"))
+
+
+def _stages_without_evidence(
+    candidates: list[dict], items: Iterable[dict] = (), episode: dict | None = None
+) -> bool:
+    """Whether this candidate set must stay staged instead of forcing an attachment.
+
+    ``all`` is the literal rule: no candidate carries deliverable-level evidence, so nothing
+    can be matched. ``single`` limits it to the forced-merge defect - one candidate recalled by
+    word overlap alone - and leaves multi-candidate sets to the model's ``same_deliverable``
+    judgment. The experiment measures both; the default is the narrower one.
+    """
+    if _STAGE_NO_EVIDENCE == "off" or not candidates:
+        return False
+    if any(_candidate_evidence(candidate) for candidate in candidates):
+        return False
+    # A quote the model returns is checked against the Episode text, so a verified explicit
+    # reference counts even when the program could not see it in the summary.
+    if episode is not None and any(
+        isinstance(item, dict) and _quoted_reference(item.get("reference_quote"), episode)
+        for item in items
+    ):
+        return False
+    return _STAGE_NO_EVIDENCE == "all" or len(candidates) == 1
+
+
 def recall_candidates(
     episode: dict,
     topics: list[dict],
@@ -293,6 +489,25 @@ def recall_candidates(
         )
         for tid, t in by_id.items()
     }
+    shared_strong = {
+        tid: sorted(
+            set(keys) & (ep_strong_keys | strong_anchor_keys(by_id[tid].get("anchors") or []))
+        )
+        for tid, keys in shared.items()
+    }
+    inherited = (
+        {
+            tid
+            for tid in previous
+            if predecessor_continues(
+                shared_keys=shared.get(tid, ()),
+                shared_strong=shared_strong.get(tid, ()),
+                explicit_reference=tid in explicit_references,
+            )
+        }
+        if _GATE_PREDECESSOR
+        else previous
+    )
     certain = (
         previous
         | explicit_references
@@ -319,7 +534,7 @@ def recall_candidates(
         ),
         "conversation": (
             1.5,
-            sorted(previous) + sorted(same_conversation - previous),
+            sorted(inherited) + sorted(same_conversation - inherited),
         ),
         "explicit_reference": (2.0, sorted(explicit_references)),
     }
@@ -330,18 +545,19 @@ def recall_candidates(
             scores[tid] += weight / (60 + index)
             matches.setdefault(tid, []).append(channel)
     order = sorted(scores, key=lambda tid: (-scores[tid], tid))
+    # A gated predecessor may have no channel score left, but ``certain`` still keeps it as a
+    # candidate. Emit those after the scored ones instead of dropping them from the list.
+    order.extend(sorted(tid for tid in certain if tid not in scores))
     included = set([tid for tid in order if tid not in certain][:limit]) | certain
     return [
         {
             **by_id[tid],
             "recall": {
-                "channels": matches[tid],
+                "channels": matches.get(tid, []),
                 "shared_anchors": shared[tid],
-                "shared_strong_anchors": sorted(
-                    set(shared[tid])
-                    & (ep_strong_keys | strong_anchor_keys(by_id[tid].get("anchors") or []))
-                ),
+                "shared_strong_anchors": shared_strong[tid],
                 "previous": tid in previous,
+                "inherited": tid in inherited,
                 "must_consider": tid in certain,
                 "degraded": ranked is None if degraded is None else degraded,
             },
@@ -413,15 +629,34 @@ def _assignment_input(episode: dict, candidates: list[dict]) -> dict:
     }
 
 
+def _judgement_context(episode: dict, candidates: list[dict]) -> str:
+    """What the Space's rules are matched against: the Episode and the Topics it may join."""
+    parts = [str(episode.get("episode_summary") or "")]
+    parts.extend(str(row.get("quote") or "") for row in _evidence(episode))
+    parts.extend(
+        " ".join(
+            str(candidate.get(key) or "") for key in ("topic_name", "deliverable", "topic_summary")
+        )
+        for candidate in candidates
+    )
+    return "\n".join(part for part in parts if part)
+
+
 def _choose_topics(
-    hub: ModelHub, episode: dict, candidates: list[dict], *, formation_rejected: str | None = None
+    hub: ModelHub,
+    episode: dict,
+    candidates: list[dict],
+    *,
+    formation_rejected: str | None = None,
+    instructions: str = "",
 ) -> list[dict]:
     if not candidates:
         return []
     inputs = _assignment_input(episode, candidates)
     if formation_rejected:
         inputs = {"formation_rejected": formation_rejected, **inputs}
-    output = hub.write("episode.assign", _ASSIGN, inputs)
+    prompt = _with_space_rules(_ASSIGN, instructions, _judgement_context(episode, candidates))
+    output = hub.write("episode.assign", prompt, inputs)
     return _assignment_choices(output, candidates, episode)
 
 
@@ -431,7 +666,12 @@ _NOT_ATTACHABLE = frozenset({"empty", "invalid_name", "name_collision"})
 
 
 def _attach_rejected(
-    hub: ModelHub, rejected: list[dict], episodes: list[dict], candidates: dict[str, list[dict]]
+    hub: ModelHub,
+    rejected: list[dict],
+    episodes: list[dict],
+    candidates: dict[str, list[dict]],
+    *,
+    instructions: str = "",
 ) -> list[tuple[dict, list[dict]]]:
     """One batched assignment round for every Episode Formation could not make a Topic of.
 
@@ -454,7 +694,21 @@ def _attach_rejected(
     for start in range(0, len(rows), _ASSIGN_BATCH_SIZE):
         batch = rows[start : start + _ASSIGN_BATCH_SIZE]
         expected = {row["episode_id"] for row in batch}
-        result = hub.write("episode.assign.batch", _ASSIGN_BATCH, {"episodes": batch})
+        result = hub.write(
+            "episode.assign.batch",
+            _with_space_rules(
+                _ASSIGN_BATCH,
+                instructions,
+                "\n".join(
+                    _judgement_context(
+                        by_id[row["episode_id"]],
+                        candidates.get(row["episode_id"]) or [],
+                    )
+                    for row in batch
+                ),
+            ),
+            {"episodes": batch},
+        )
         answers = result.get("assignments") if isinstance(result, dict) else None
         if not isinstance(answers, list) or len(answers) != len(expected):
             raise ModelError("Batch Topic assignment requires one result per Episode")
@@ -491,6 +745,10 @@ def _assignment_choices(
     items = output.get("attachments")
     if not isinstance(items, list):
         raise ModelError("Topic assignment requires an attachments list")
+    if _stages_without_evidence(candidates, items, episode):
+        # No candidate can be matched by a deliverable, so an attachment would rest on word
+        # overlap and conversation order alone. Leave the Episode staged for Formation.
+        return []
     chosen: list[dict] = []
     seen: set[str] = set()
     for item in items:
@@ -690,6 +948,23 @@ def _formation_topics(
     warnings = [] if warnings is None else warnings
     links = _formation_links(episodes)
     existing = _formation_candidates(candidates)
+    context = "\n".join(
+        [
+            *(
+                " ".join(
+                    [
+                        str(ep.get("episode_summary") or ""),
+                        *(str(row.get("quote") or "") for row in _evidence(ep)),
+                    ]
+                )
+                for ep in episodes
+            ),
+            *(
+                " ".join(str(view.get(key) or "") for key in ("topic_name", "deliverable"))
+                for view in existing
+            ),
+        ]
+    )
     by_id = {ep["id"]: ep for ep in episodes}
     inputs = {
         "episodes": [
@@ -704,14 +979,13 @@ def _formation_topics(
         "links": links,
         "existing_topics": existing,
     }
-    output = hub.write("episode.formation", _FORMATION, inputs)
+    prompt = _with_space_rules(_FORMATION, space.get("instructions") or "", context)
+    output = hub.write("episode.formation", prompt, inputs)
     allowed = set(by_id)
     try:
         clusters = _formation_clusters(output, allowed)
     except ModelError as error:
-        repair = hub.write(
-            "episode.formation", _FORMATION, {**inputs, "validation_error": str(error)}
-        )
+        repair = hub.write("episode.formation", prompt, {**inputs, "validation_error": str(error)})
         clusters = _formation_clusters(repair, allowed)
     shown = {view["id"] for view in existing}
     recalled = {
@@ -850,7 +1124,9 @@ def organize_episode(
         "snapshot": {"formation_version": int(space.get("formation_version") or 0)},
         "warnings": [],
     }
-    if choices := _choose_topics(hub, episode, candidates):
+    if choices := _choose_topics(
+        hub, episode, candidates, instructions=space.get("instructions") or ""
+    ):
         for choice in choices:
             _assign(plan, choice, [_episode_input(episode)])
         return jsonable(plan)
@@ -952,7 +1228,15 @@ def _form(
         selected.extend(
             _formation_topics(hub, pending, pending_candidates, space, rejected, warnings)
         )
-        selected.extend(_attach_rejected(hub, rejected, pending, pending_candidates))
+        selected.extend(
+            _attach_rejected(
+                hub,
+                rejected,
+                pending,
+                pending_candidates,
+                instructions=space.get("instructions") or "",
+            )
+        )
     except ModelError:
         plan["warnings"].append("FORMATION_MODEL_UNAVAILABLE")
         return
