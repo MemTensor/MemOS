@@ -418,8 +418,6 @@ def _draft(
     content = relative_paths(content)
     # A reference may match normalized whitespace, but commit checks the original slice.
     source_quote = text[ref["start"] : ref["end"]]
-    if kind == "decision" and not soft.decision_statement(judge, source_quote):
-        return drop("not_a_decision_statement")
     evidence = [{"ref": ref, "quote": source_quote}]
     if origin == "adopted":
         evidence.extend(proposals)
