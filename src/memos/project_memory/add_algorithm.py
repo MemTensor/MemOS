@@ -220,21 +220,117 @@ _SPACE_RULES = """## 空间整理规范
 {rules}
 </space_instructions>"""
 
+# The product lets a Space keep up to 10,000 字 of instructions. Sending all of it with every
+# judgement would crowd out candidates and evidence, so above this prompt budget the section
+# keeps the opening background plus the blocks that share terms with the Episode being judged.
+# This is a prompt budget, not a limit on what a member may write.
+_INSTRUCTION_BUDGET = 3000
+_HEADING = re.compile(r"^\s*#{1,6}\s")
+_OMITTED_RULES = "……（以下省略 {units} 字规范：与本段判断无关）……"
 
-def _space_rules(instructions: str) -> str:
-    """The Space's conventions as a prompt section, cut to length and without prompt markers."""
+
+def _instruction_blocks(text: str) -> list[str]:
+    """Split rules at Markdown headings, or at blank lines when there are none."""
+    lines = text.splitlines()
+    if any(_HEADING.match(line) for line in lines):
+        blocks: list[str] = []
+        current: list[str] = []
+        for line in lines:
+            if _HEADING.match(line):
+                if any(part.strip() for part in current):
+                    blocks.append("\n".join(current).strip())
+                current = [line]
+            else:
+                current.append(line)
+        if any(part.strip() for part in current):
+            blocks.append("\n".join(current).strip())
+        return [block for block in blocks if block]
+    return [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
+
+
+def _fit_instructions(text: str, context: str = "") -> str:
+    """Keep a long rule set inside the prompt budget without losing the background.
+
+    The opening block stays as project background. Remaining blocks are picked by term overlap
+    with `context` (the Episode summary, its evidence and the candidate Topics), so a large
+    rule book sends the parts that bear on this judgement. Gaps are marked so the model knows
+    the shown rules are a selection. With no matching block, the closing rules are kept too.
+    """
+    if count_units(text) <= _INSTRUCTION_BUDGET:
+        return text
+    blocks = _instruction_blocks(text)
+    if len(blocks) <= 1:
+        return cut_at_sentence(text, _INSTRUCTION_BUDGET)[0]
+
+    # Leave room for the rules that matter here: the opening background gets a third at most.
+    head_budget = max(1, _INSTRUCTION_BUDGET // 3)
+    if count_units(blocks[0]) > head_budget:
+        blocks[0] = cut_at_sentence(blocks[0], head_budget)[0]
+    selected = {0}
+    used = count_units(blocks[0])
+    terms = _terms(context)
+    scored = [(len(_terms(blocks[index]) & terms), index) for index in range(1, len(blocks))]
+    matched = any(score for score, _ in scored)
+    if matched:
+        for score, index in sorted(scored, key=lambda pair: (-pair[0], pair[1])):
+            size = count_units(blocks[index])
+            room = _INSTRUCTION_BUDGET - used
+            if size <= room:
+                selected.add(index)
+                used += size
+                continue
+            # A relevant block that does not fit whole still beats an irrelevant one: keep its
+            # beginning rather than spending the room on the next block down.
+            if score and room > 0:
+                blocks[index] = cut_at_sentence(blocks[index], room)[0]
+                selected.add(index)
+            break
+    else:
+        # No rule shares a term with this Episode: keep the closing rules, where conclusions sit.
+        for index in range(len(blocks) - 1, 0, -1):
+            size = count_units(blocks[index])
+            if used + size <= _INSTRUCTION_BUDGET:
+                selected.add(index)
+                used += size
+    if len(selected) == 1:
+        # Nothing fit: keep the beginning of the most relevant (or last) block.
+        index = max(scored, key=lambda pair: (pair[0], -pair[1]))[1] if matched else len(blocks) - 1
+        room = _INSTRUCTION_BUDGET - used
+        if room > 0:
+            blocks[index] = cut_at_sentence(blocks[index], room)[0]
+            selected.add(index)
+    return _join_instruction_blocks(blocks, selected)
+
+
+def _join_instruction_blocks(blocks: list[str], selected: set[int]) -> str:
+    """Join the chosen blocks in their original order, marking every skipped stretch."""
+    parts: list[str] = []
+    previous: int | None = None
+    for index in sorted(selected):
+        if previous is not None and index > previous + 1:
+            skipped = sum(count_units(blocks[i]) for i in range(previous + 1, index))
+            parts.append(_OMITTED_RULES.format(units=skipped))
+        parts.append(blocks[index])
+        previous = index
+    if previous is not None and previous < len(blocks) - 1:
+        skipped = sum(count_units(blocks[i]) for i in range(previous + 1, len(blocks)))
+        parts.append(_OMITTED_RULES.format(units=skipped))
+    return "\n\n".join(parts)
+
+
+def _space_rules(instructions: str, context: str = "") -> str:
+    """The Space's conventions as a prompt section, without prompt markers."""
     text = str(instructions or "").strip()
     if not text:
         return ""
     # `[系统]` / `[用户]` split the prompt into messages; a Space's text must not add sections.
     text = text.replace("[用户]", "［用户］").replace("[系统]", "［系统］")
-    text, _ = cut_at_sentence(text, LIMITS.instructions)
-    return _SPACE_RULES.format(rules=text)
+    return _SPACE_RULES.format(rules=_fit_instructions(text, context))
 
 
-def _with_space_rules(prompt: str, instructions: str) -> str:
+def _with_space_rules(prompt: str, instructions: str, context: str = "") -> str:
     """Put the Space's rules in the system message; an empty Space leaves the prompt as it is."""
-    rules = _space_rules(instructions)
+    rules = _space_rules(instructions, context)
     if not rules:
         return prompt
     marker = "[系统]"
@@ -532,6 +628,19 @@ def _assignment_input(episode: dict, candidates: list[dict]) -> dict:
     }
 
 
+def _judgement_context(episode: dict, candidates: list[dict]) -> str:
+    """What the Space's rules are matched against: the Episode and the Topics it may join."""
+    parts = [str(episode.get("episode_summary") or "")]
+    parts.extend(str(row.get("quote") or "") for row in _evidence(episode))
+    parts.extend(
+        " ".join(
+            str(candidate.get(key) or "") for key in ("topic_name", "deliverable", "topic_summary")
+        )
+        for candidate in candidates
+    )
+    return "\n".join(part for part in parts if part)
+
+
 def _choose_topics(
     hub: ModelHub,
     episode: dict,
@@ -545,7 +654,8 @@ def _choose_topics(
     inputs = _assignment_input(episode, candidates)
     if formation_rejected:
         inputs = {"formation_rejected": formation_rejected, **inputs}
-    output = hub.write("episode.assign", _with_space_rules(_ASSIGN, instructions), inputs)
+    prompt = _with_space_rules(_ASSIGN, instructions, _judgement_context(episode, candidates))
+    output = hub.write("episode.assign", prompt, inputs)
     return _assignment_choices(output, candidates, episode)
 
 
@@ -585,7 +695,17 @@ def _attach_rejected(
         expected = {row["episode_id"] for row in batch}
         result = hub.write(
             "episode.assign.batch",
-            _with_space_rules(_ASSIGN_BATCH, instructions),
+            _with_space_rules(
+                _ASSIGN_BATCH,
+                instructions,
+                "\n".join(
+                    _judgement_context(
+                        by_id[row["episode_id"]],
+                        candidates.get(row["episode_id"]) or [],
+                    )
+                    for row in batch
+                ),
+            ),
             {"episodes": batch},
         )
         answers = result.get("assignments") if isinstance(result, dict) else None
@@ -810,9 +930,26 @@ def _formation_topics(
     warnings = [] if warnings is None else warnings
     links = _formation_links(episodes)
     existing = _formation_candidates(candidates)
+    context = "\n".join(
+        [
+            *(
+                " ".join(
+                    [
+                        str(ep.get("episode_summary") or ""),
+                        *(str(row.get("quote") or "") for row in _evidence(ep)),
+                    ]
+                )
+                for ep in episodes
+            ),
+            *(
+                " ".join(str(view.get(key) or "") for key in ("topic_name", "deliverable"))
+                for view in existing
+            ),
+        ]
+    )
     output = hub.write(
         "episode.formation",
-        _with_space_rules(_FORMATION, space.get("instructions") or ""),
+        _with_space_rules(_FORMATION, space.get("instructions") or "", context),
         {
             "episodes": [
                 {

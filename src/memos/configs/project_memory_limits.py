@@ -84,7 +84,6 @@ class LengthSettings:
     experience: int = 400
     episode_summary: int = 400
     quote: int = 400
-    instructions: int = 600
     metadata_input: int = 8000
     # Source chunks (message_chunks), in tokens (count_tokens_text) unless named otherwise.
     chunk_dialog_tokens: int = 1024
