@@ -9,7 +9,7 @@ from memos.project_memory.add_algorithm import (
     recall_candidates,
 )
 from memos.project_memory.add_limits import LIMITS, count_units
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 
 
 NOW = datetime(2026, 11, 19, tzinfo=timezone.utc)
@@ -1107,3 +1107,109 @@ def test_assignment_matches_long_rules_against_the_episode():
     prompt = writer.prompts[0]
     assert "导出模块的失败重试与结果落盘" in prompt
     assert "账单按自然月出账" not in prompt
+
+
+def _jev(writer, decide):
+    writer.judge = decide
+    return writer
+
+
+def test_a_confident_jev_pick_attaches_without_the_llm():
+    target = topic("topic-export", "project", name="导出接口")
+    current = episode("new", episode_summary="继续 topic-export 的导出重试")
+    writer = Writer([])
+    asked = []
+
+    def decide(scope, state, questions):
+        asked.append((scope, state, questions))
+        return {"topic": Answer("topic", "topic-export", confidence=0.9)}
+
+    plan = _assigned_plan(_jev(writer, decide), current, recall_candidates(current, [target]), {})
+
+    assert writer.calls == []
+    assert [scope for scope, *_ in asked] == ["episode.assign"]
+    (assignment,) = plan["assignments"]
+    assert assignment["topic"]["id"] == "topic-export"
+
+
+def test_a_low_confidence_jev_pick_falls_back_to_the_llm():
+    target = topic("topic-export", "project", name="导出接口")
+    current = episode("new", episode_summary="继续 topic-export 的导出重试")
+    writer = _jev(
+        Writer([_one_attachment("topic-export")]),
+        lambda scope, state, questions: {"topic": Answer("topic", "topic-export", confidence=0.2)},
+    )
+
+    plan = _assigned_plan(writer, current, recall_candidates(current, [target]), {})
+
+    assert [scope for scope, _ in writer.calls] == ["episode.assign"]
+    (assignment,) = plan["assignments"]
+    assert assignment["topic"]["id"] == "topic-export"
+
+
+def test_a_jev_pick_without_a_derivable_basis_falls_back_to_the_llm():
+    target = topic("top", "project", name="Cache rollout")
+    current = episode("new")
+    writer = _jev(
+        Writer([_one_attachment("top")]),
+        lambda scope, state, questions: {"topic": Answer("topic", "top", confidence=0.9)},
+    )
+
+    plan = _assigned_plan(writer, current, recall_candidates(current, [target]), {})
+
+    # The Jev pick cannot prove a basis, so the LLM assigns; its answer still passes the same
+    # guardrails, and a lone candidate with no deliverable evidence stays staged.
+    assert [scope for scope, _ in writer.calls] == ["episode.assign"]
+    assert plan["assignments"] == []
+    assert plan["staging"]["reason"] == "NO_CONFIRMED_TOPIC"
+
+
+def test_jev_candidates_keep_every_certain_candidate_and_fill_to_eight():
+    from memos.project_memory.add_algorithm import _jev_candidates
+
+    candidates = [{"id": f"c{i}", "recall": {"must_consider": i < 3}} for i in range(12)]
+
+    assert [c["id"] for c in _jev_candidates(candidates)] == [f"c{i}" for i in range(8)]
+    certain = [{"id": f"k{i}", "recall": {"must_consider": True}} for i in range(9)]
+    assert _jev_candidates(certain) == certain
+
+
+def test_a_formation_gate_no_skips_the_clustering_round():
+    new = episode("new")
+    old = episode("old", staged_at=NOW - timedelta(hours=3))
+    asked = []
+
+    def decide(scope, state, questions):
+        asked.append(scope)
+        return {"new_work": Answer("new_work", "no")} if scope == "episode.formation.gate" else {}
+
+    writer = _jev(Writer([]), decide)
+    plan = organize_episode(
+        writer, new, [], [old], {"staged_since_last_formation": 9}, now=NOW, all_topics=[]
+    )
+
+    assert "episode.formation" not in asked
+    assert writer.calls == []
+    assert plan["formation"]["rejected"] == [
+        {"episode_ids": ["new", "old"], "reason": "not_new_work"}
+    ]
+    assert plan["formation"]["consumed"] == 9
+    assert plan["staging"]["reason"] == "FORMATION_NOT_NEW_WORK"
+
+
+def test_an_unsure_formation_gate_still_forms():
+    new = episode("new")
+    old = episode("old", staged_at=NOW - timedelta(hours=3))
+    writer = _jev(
+        Writer([formation_reply(["new", "old"])]),
+        lambda scope, state, questions: {"new_work": Answer("new_work", "unsure")}
+        if scope == "episode.formation.gate"
+        else {},
+    )
+
+    plan = organize_episode(
+        writer, new, [], [old], {"staged_since_last_formation": 9}, now=NOW, all_topics=[]
+    )
+
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
+    assert plan["assignments"]

@@ -4,17 +4,13 @@
 - `judge(scope, state, questions)`：答一批是非题（noul）或选择题（choice）；是非题统一换成三档「是 / 拿不准 / 否」；
 - `write(scope, prompt, inputs)`：按提示词生成一个 JSON。
 
-一个部署只有两个模型，全程不变：
-- 大模型：`PROJECT_MEMORY_LLM_*`，负责全部生成，以及 Jev 做不好的判定；
-- Jev：`PROJECT_MEMORY_JEV_URL` 等，只答判定题。
+一个部署有一个大模型与一到多个 Jev：
+- 大模型：`PROJECT_MEMORY_LLM_*`，负责全部生成，以及没有 Jev 分组或 Jev 故障时的判定回退；
+- Jev：按用途分组（`PROJECT_MEMORY_JEV_<GROUP>_*`，缺项逐项回退 `PROJECT_MEMORY_JEV_*`），只答判定题。
 
-每道判定题在注册时用 `route` 标明由谁答（见 `route_of`）：
-- `jev`：状态短、判据明确的是非题，Jev 能稳定答好；
-- `llm`（默认）：Jev 做不了，或勉强能做但效果没把握的题。读长消息、要综合多段证据的判定
-  一律用大模型，不为了省开销先试 Jev。
-
-降级链：`jev` 题先走 Jev；Jev 没配或调用失败，退到大模型按 `pm-judge-llm-v0.1` 协议答。
-`write()` 只做生成，固定走大模型。
+判定归属由 `SCOPE_GROUP` 决定：scope 在表里就用对应的 Jev 分组，不在表里就走大模型并告警一次，
+所以新判定题不会悄悄开始用 Jev。分组可以声明 `unsure` 回退（`GROUP_FALLBACK`）：这类题只为省
+调用，Jev 不可用时不再花一次大模型。`write()` 只做生成，固定走大模型。
 """
 
 from __future__ import annotations
@@ -23,15 +19,18 @@ import json
 import logging
 import os
 import re
+import time
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Protocol
 
 import requests
 
 from memos.llms.usage import CHAT, expect_usage
 
-from .config import jev_config
+from .config import jev_configs
 from .prompts import JUDGE_LLM
 
 
@@ -42,12 +41,48 @@ ROUTE_JEV, ROUTE_LLM = "jev", "llm"
 # Settings this module replaces; a deployment still carrying them is told once at startup.
 LEGACY_ENV = ("MEMOS_PROJECT_MEMORY_JUDGE_BACKEND",)
 
+# Which Jev group answers a scope. A scope absent here is answered by the LLM on purpose: a new
+# question starts using Jev only when it is added to this table.
+SCOPE_GROUP: dict[str, str] = {
+    "episode.switch": "segment",
+    "episode.boundary": "segment",
+    "episode.quote.semantic.timeline": "segment",
+    "episode.content.witnessed.timeline": "segment",
+    "episode.chatter": "chatter",
+    "episode.gate.decision": "gate.decision",
+    "episode.quote.semantic.decision": "gate.decision",
+    "episode.content.witnessed.decision": "gate.decision",
+    "episode.gate.experience": "gate.experience",
+    "episode.quote.semantic.experience": "gate.experience",
+    "episode.content.witnessed.experience": "gate.experience",
+    "episode.experience.validation": "gate.experience",
+    "episode.assign": "topic",
+    "episode.assign.batch": "topic",
+    "episode.formation.gate": "topic",
+    "dec.explicit_change": "merge.decision",
+    "dec.same_object": "merge.decision",
+    "dec.relevant": "merge.decision",
+    "dec.gate": "merge.decision",
+    "exp.relevant": "merge.experience",
+    "exp.gate": "merge.experience",
+}
+# A group whose only purpose is saving calls must not spend one when Jev cannot answer.
+GROUP_FALLBACK = {"chatter": "unsure"}
+# Consecutive Jev failures that open a group, and how long it stays open.
+JEV_FAILURES_BEFORE_OPEN = 3
+JEV_COOLDOWN_SECONDS = 60.0
+
+_UNMAPPED_WARNED: set[str] = set()
+_UNMAPPED_WARNED_LOCK = Lock()
+
 
 @dataclass
 class Answer:
     question: str
     value: str  # noul: yes|no|unsure；choice: 选项 id
     reason: str = ""
+    # A choice backend may report how sure it is; absent means "confident enough to use".
+    confidence: float | None = None
 
     @property
     def is_yes(self) -> bool:
@@ -232,6 +267,13 @@ class JevBackend:
         raise ModelError("Jev 不做生成；生成固定走大模型")
 
 
+def _confidence(value: Any) -> float | None:
+    """A backend's optional choice confidence, when it is a number in 0..1."""
+    if isinstance(value, int | float) and not isinstance(value, bool) and 0.0 <= value <= 1.0:
+        return float(value)
+    return None
+
+
 def to_answers(payload: dict[str, Any], questions: dict[str, Any]) -> dict[str, Answer]:
     """The backend's `{"answers": {...}}` (or a bare answer map) as `Answer`s."""
     answers = payload.get("answers") if isinstance(payload.get("answers"), dict) else payload
@@ -242,20 +284,74 @@ def to_answers(payload: dict[str, Any], questions: dict[str, Any]) -> dict[str, 
             val = got.get("choice") if isinstance(got, dict) else got
             if val not in (spec.get("criteria") or {}):
                 val = ""
-            result[q] = Answer(q, str(val or ""))
+            confidence = _confidence(got.get("confidence")) if isinstance(got, dict) else None
+            result[q] = Answer(q, str(val or ""), "", confidence)
         else:
             reason = got.get("reason") if isinstance(got, dict) else ""
             result[q] = Answer(q, normalize_noul(got), str(reason or ""))
     return result
 
 
-def route_of(spec: dict[str, Any]) -> str:
-    """Who answers one question: `route` if given, the LLM otherwise.
+class _Breakers:
+    """Per-group consecutive-failure gate for Jev.
 
-    The default stays the LLM on purpose: a new question never silently starts using Jev
-    before someone has checked that Jev answers it well.
-    """
-    return ROUTE_JEV if spec.get("route") == ROUTE_JEV else ROUTE_LLM
+    A failed Jev call costs the request timeout before the fallback runs; three failures in a
+    row open the group for a minute so the rest of an Add does not pay that timeout again."""
+
+    def __init__(
+        self,
+        failures: int = JEV_FAILURES_BEFORE_OPEN,
+        cooldown: float = JEV_COOLDOWN_SECONDS,
+    ):
+        self.failures = failures
+        self.cooldown = cooldown
+        # group -> [consecutive failures, monotonic time the group opens until]
+        self._state: dict[str, list[float]] = {}
+        self._lock = Lock()
+
+    def open(self, group: str | None) -> bool:
+        if group is None:
+            return False
+        with self._lock:
+            _failures, until = self._state.get(group, [0.0, 0.0])
+            if not until:
+                return False
+            if time.monotonic() < until:
+                return True
+            self._state.pop(group, None)
+            return False
+
+    def record(self, group: str | None, ok: bool) -> None:
+        if group is None:
+            return
+        until = 0.0
+        failures = 0
+        with self._lock:
+            if ok:
+                self._state.pop(group, None)
+                return
+            failures = int(self._state.get(group, [0, 0.0])[0]) + 1
+            until = time.monotonic() + self.cooldown if failures >= self.failures else 0.0
+            self._state[group] = [failures, until]
+        if until:
+            logger.warning(
+                "[ProjectMemory] Jev 分组 %s 连续失败 %d 次，%d 秒内改走降级",
+                group,
+                failures,
+                int(self.cooldown),
+            )
+
+
+def _warn_unmapped(scope: str) -> None:
+    with _UNMAPPED_WARNED_LOCK:
+        if scope in _UNMAPPED_WARNED:
+            return
+        _UNMAPPED_WARNED.add(scope)
+    logger.warning("[ProjectMemory] %s 没有 Jev 分组，判定走大模型", scope)
+
+
+def _fallback_name(group: str | None) -> str:
+    return GROUP_FALLBACK.get(group or "", "llm")
 
 
 def _warn_legacy(*prefixes: str) -> None:
@@ -269,18 +365,45 @@ def _warn_legacy(*prefixes: str) -> None:
 
 
 class ModelHub:
-    """模型的唯一入口：生成走大模型，判定按每道题的 `route` 分给 Jev 或大模型。
+    """模型的唯一入口：生成走大模型，判定按 scope 的 Jev 分组分给 Jev 或大模型。
 
     - `llm`：大模型（`BaseLLM.generate(messages)`）；
-    - `jev`：Jev 后端；不传时按 `PROJECT_MEMORY_JEV_URL` 构建，没配就只有大模型。
+    - `jev`：一个后端（所有分组共用），或 `{group: backend}`；不传时按 `jev_configs()` 构建，
+      一个分组都没有就只有大模型。
     """
 
     def __init__(self, llm: Any | None = None, jev: Any | None = None):
         self.llm_backend = LLMBackend(llm) if llm is not None else None
-        if jev is None:
-            config = jev_config()
-            jev = JevBackend(**config) if config else None
-        self.jev_backend = jev
+        self._single_jev: Any | None = None
+        self.jev_backends: dict[str, Any] = {}
+        if isinstance(jev, Mapping):
+            self.jev_backends = dict(jev)
+        elif jev is not None:
+            self._single_jev = jev
+        else:
+            # One service and model can answer several groups: build it once and share it.
+            built: dict[tuple, JevBackend] = {}
+            for group, config in jev_configs().items():
+                key = (
+                    config["url"],
+                    config.get("api_key"),
+                    config.get("model"),
+                    config.get("timeout"),
+                )
+                if key not in built:
+                    built[key] = JevBackend(**config)
+                self.jev_backends[group] = built[key]
+        # Whether Jev exists at all, for callers and logs that only need that.
+        self.jev_backend = self._single_jev or next(iter(self.jev_backends.values()), None)
+        self._breakers = _Breakers()
+        if self.jev_backends:
+            logger.info(
+                "[ProjectMemory] PROJECT_MEMORY_JEV 分组 = %s",
+                ", ".join(
+                    f"{group}:{getattr(backend, 'model', '') or 'default'}"
+                    for group, backend in sorted(self.jev_backends.items())
+                ),
+            )
         _warn_legacy(*LEGACY_ENV, "PROJECT_MEMORY_JUDGE_LLM_")
 
     def _require(self, b: Any) -> Any:
@@ -288,29 +411,65 @@ class ModelHub:
             raise ModelError("项目记忆没有可用的大模型：插件上下文里没有 llm")
         return b
 
+    def _backend_for(self, group: str | None) -> Any:
+        if self._single_jev is not None:
+            return self._single_jev
+        return self.jev_backends.get(group) if group else None
+
+    def _fallback(
+        self, group: str | None, scope: str, state: dict[str, Any], asked: dict[str, Any]
+    ) -> dict[str, Answer]:
+        """What answers a Jev question Jev cannot: the LLM, or a fixed conservative answer."""
+        if _fallback_name(group) == "unsure":
+            return {
+                q: Answer(q, "") if spec.get("type") == "choice" else Answer(q, UNSURE)
+                for q, spec in asked.items()
+            }
+        return self._require(self.llm_backend).answer(scope, state, asked)
+
     def judge(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
     ) -> dict[str, Answer]:
-        """Answer every question; a Jev failure falls back to the LLM's judge protocol."""
-        # The routing hint is ours, not the backend's.
+        """Answer every question through the scope's Jev group, falling back when it cannot."""
+        # The routing hint is ours, not the backend's; scopes predating SCOPE_GROUP still carry it.
         asked = {
             q: {key: value for key, value in spec.items() if key != "route"}
             for q, spec in questions.items()
         }
-        to_jev = {q: spec for q, spec in asked.items() if route_of(questions[q]) == ROUTE_JEV}
-        to_llm = {q: spec for q, spec in asked.items() if q not in to_jev}
-        answers: dict[str, Answer] = {}
-        if to_jev:
-            if self.jev_backend is None:
-                to_llm.update(to_jev)
-            else:
-                try:
-                    answers.update(self.jev_backend.answer(scope, state, to_jev))
-                except ModelError as exc:
-                    logger.warning("[ProjectMemory] %s 的 Jev 判定失败，改用大模型：%s", scope, exc)
-                    to_llm.update(to_jev)
-        if to_llm:
-            answers.update(self._require(self.llm_backend).answer(scope, state, to_llm))
+        group = SCOPE_GROUP.get(scope)
+        if group is None:
+            _warn_unmapped(scope)
+            return self._require(self.llm_backend).answer(scope, state, asked)
+        backend = self._backend_for(group)
+        if backend is None or self._breakers.open(group):
+            return self._fallback(group, scope, state, asked)
+        started = time.monotonic()
+        try:
+            answers = backend.answer(scope, state, asked)
+        except ModelError as exc:
+            self._breakers.record(group, False)
+            logger.info(
+                "[ProjectMemory] jev group=%s scope=%s model=%s ok=false ms=%d",
+                group,
+                scope,
+                getattr(backend, "model", "") or "",
+                int((time.monotonic() - started) * 1000),
+            )
+            logger.warning(
+                "[ProjectMemory] %s 的 Jev 判定失败，按 %s 回退：%s",
+                scope,
+                _fallback_name(group),
+                exc,
+            )
+            return self._fallback(group, scope, state, asked)
+        self._breakers.record(group, True)
+        logger.info(
+            "[ProjectMemory] jev group=%s scope=%s model=%s ok=true ms=%d",
+            group,
+            scope,
+            getattr(backend, "model", "") or "",
+            int((time.monotonic() - started) * 1000),
+        )
         return answers
 
     def write(
