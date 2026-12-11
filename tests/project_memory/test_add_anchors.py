@@ -101,6 +101,55 @@ def test_unparsable_arguments_leave_the_hints_unset():
     )  # fmt: skip
 
 
+# ---------- Only a resolvable repository path is an anchor ----------
+def _paths(anchors):
+    return [anchor["path"] for anchor in anchors]
+
+
+def test_a_documentation_url_is_not_a_path():
+    row = _row("u", "assistant", "See https://docs.pytest.org/en/stable/deprecations.html#x")
+    assert collect_anchors([row]) == []
+    # A URL that carries a query string is rejected whole, not just up to the '?'.
+    query = _row("q", "assistant", "open https://example.com/a/b.py?ref=main")
+    assert collect_anchors([query]) == []
+
+
+def test_a_diff_header_drops_the_a_and_b_prefix():
+    row = _row("d", "tool", "diff --git a/src/click/exceptions.py b/src/click/exceptions.py")
+    assert set(_paths(collect_anchors([row]))) == {"src/click/exceptions.py"}
+    unified = _row("u", "tool", "--- a/src/click/core.py\n+++ b/src/click/core.py\n@@ -1,2 +1,2 @@")
+    assert set(_paths(collect_anchors([unified]))) == {"src/click/core.py"}
+
+
+def test_a_diff_header_behind_a_line_number_still_drops_the_prefix():
+    """回归：`grep -n` 给行号后，`3:--- a/x` 不再位于行首，前缀仍要剥掉。"""
+    row = _row("g", "tool", "[输出]\n3:--- a/src/jinja2/env.py\n4:+++ b/src/jinja2/env.py")
+    assert set(_paths(collect_anchors([row]))) == {"src/jinja2/env.py"}
+
+
+def test_a_relative_path_outside_a_diff_header_keeps_its_first_segment():
+    row = _row("p", "user", "the fixture under a/fixtures.py is stale")
+    assert _paths(collect_anchors([row])) == ["a/fixtures.py"]
+
+
+def test_a_version_number_is_not_a_path():
+    assert collect_anchors([_row("v", "assistant", "Version 8.1.8 fixes the alignment.")]) == []
+    (anchor,) = collect_anchors(
+        [_row("s", "assistant", calls=[_call("Read", file_path="src/cache.py", line=42)])]
+    )
+    assert anchor["path"] == "src/cache.py"
+    assert collect_anchors([_row("n", "assistant", calls=[_call("Read", file_path="8.1.8")])]) == []
+
+
+def test_a_bare_file_name_needs_a_directory_prefix_or_a_code_extension():
+    only_bare = [_row("t", "assistant", calls=[_call("Read", file_path="Makefile")])]
+    assert collect_anchors(only_bare) == []
+    in_dir = [_row("t", "assistant", calls=[_call("Read", file_path="src/Makefile")])]
+    assert _paths(collect_anchors(in_dir)) == ["src/Makefile"]
+    with_ext = [_row("t", "assistant", calls=[_call("Read", file_path="setup.py")])]
+    assert _paths(collect_anchors(with_ext)) == ["setup.py"]
+
+
 # ---------- Topic anchors merge by key ----------
 def _anchor(observation, key, **extra):
     return {"observation_id": observation, "key": key, "kind": "file", "strength": "weak",
