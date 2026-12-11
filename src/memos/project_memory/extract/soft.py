@@ -27,7 +27,6 @@ Judge = "Callable[[str, dict, dict], dict[str, Answer]] | None"
 _QUOTE_SCOPE = "episode.quote.semantic"
 _CONTENT_SCOPE = "episode.content.witnessed"
 _VALIDATION_SCOPE = "episode.experience.validation"
-_JUDGMENT_SCOPE = "episode.decision.judgment"
 
 _QUOTE_QUESTION = """材料里给出的消息是否在表达下面这句引文的意思？措辞、标点、语序可以不同，
 说的是同一件事就算。引文：{quote}"""
@@ -35,9 +34,6 @@ _QUOTE_QUESTION = """材料里给出的消息是否在表达下面这句引文�
 _CONTENT_QUESTION = """结论里出现了见证材料没有直接写出的取值：{missing}。
 见证材料是否支持这些取值？同一取值的不同写法算支持，例如 500ms 与 500 ms、1.0 与 1、全角与半角标点。
 结论：{content}"""
-
-_JUDGMENT_QUESTION = """成员这句话是在给出确定的结论、规则或取值（判断、采纳、确认、规定），
-还是在提问、征询做法、描述目标或提出希望？前者答 yes，后者答 no。"""
 
 _VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{validation}
 本段 Episode 的 Agent 回复或工具输出里是否有这个验证结果？只在经验笔记里提到、没有实际执行结果
@@ -148,22 +144,6 @@ def content_witnessed(
         },
     )
     return _yes(answers, "faithful", False)
-
-
-def decision_statement(judge: Callable | None, quote: str) -> bool:
-    """Whether the member's citation is a judgment (a rule, value, adoption or confirmation).
-
-    A question, a request for advice, a goal or a wish is not a decision; without a judge the
-    draft is kept and the prompt still asks the model not to write one.
-    """
-    if judge is None:
-        return True
-    answers = judge(
-        _JUDGMENT_SCOPE,
-        {"quote": quote[:800]},
-        {"judgment": _noul(_JUDGMENT_QUESTION)},
-    )
-    return _yes(answers, "judgment", True)
 
 
 def validation_witnessed(judge: Callable | None, validation: str, episode_text: str) -> bool:

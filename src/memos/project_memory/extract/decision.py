@@ -1,14 +1,10 @@
-"""decision 抽取：提示词、输出字段与偏好过滤。
+"""decision 抽取：提示词与输出字段。
 
-只改这一类时只动这个文件：`RULE` 是判定什么算 decision 的规则，`FIELDS` 是它独有的字段，
-`filter_preferences` 是抽好后对个人偏好的二次过滤。
+只改这一类时只动这个文件：`RULE` 是判定什么算 decision 的规则，`FIELDS` 是它独有的字段。
+抽好后的准入（个人偏好、提问/征询）在 `extract/gates.py`，由 Jev 统一判断。
 """
 
 from __future__ import annotations
-
-from typing import Any
-
-from memos.project_memory.judge import ROUTE_JEV, Answer
 
 from .common import CITATION_RULE, frame
 
@@ -74,29 +70,6 @@ SCHEMA = """## 输出
 
 _PROMPT = frame(KIND, LABEL, [PREFERENCE_RULE, RULE, FIELDS, SCHEMA, CITATION_RULE])
 
-# The preference check: one yes/no question per draft, answered by Jev.
-PREFERENCE_QUESTION = (
-    "这句话是说话者个人的偏好、喜好或一次性的主观选择（如“我想…”“我喜欢…”“希望…”“这次先用…”），"
-    "而不是团队要长期遵守的做法、规则或取值吗？"
-)
-
 
 def prompt(limits: dict[str, str]) -> str:
     return _PROMPT.replace("{decision_limit}", limits.get(f"{LIMIT}_limit", ""))
-
-
-def preference_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """One `is_preference` question per decision draft, keyed by the draft's id."""
-    return {
-        f"preference:{draft['draft_id']}": {
-            "type": "noul",
-            "route": ROUTE_JEV,
-            "question": PREFERENCE_QUESTION,
-        }
-        for draft in drafts
-    }
-
-
-def is_preference(answers: dict[str, Answer], draft: dict) -> bool:
-    return bool(answers.get(f"preference:{draft['draft_id']}") and
-                answers[f"preference:{draft['draft_id']}"].is_yes)  # fmt: skip
