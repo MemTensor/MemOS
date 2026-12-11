@@ -27,6 +27,8 @@ from .types import (
     EXP_ADD,
     EXP_CANDIDATE,
     EXP_FAILED,
+    EXP_REFUTE,
+    EXP_UPDATE,
     EXP_VERIFIED,
     ROLE_MEMBER,
     Episode,
@@ -108,6 +110,77 @@ class _ExperienceSnapshot:
         }
 
 
+_SAME_PRACTICE = (
+    "`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是不是在讲同一项可复用的做法？"
+    "任务相同、做法不同（例如两种排查手段）答 no；做法相同，或只是补充证据、结果不同，答 yes。"
+)
+
+_MERGE_KEEP = (
+    "`proposal` 是把这张新经验卡并入 `existing` 后的结果。它是否保留了新旧两边的全部证据，"
+    "并且没有加入原文没有支持的内容？是就答 yes，否则答 no。"
+)
+
+
+def _card_view(card: ExperienceCard) -> dict:
+    """A card as the judge reads it: the stored fields, long text shortened."""
+    return {
+        key: value[:400] if isinstance(value, str) else value
+        for key, value in card.card().items()
+        if value not in (None, "")
+    }
+
+
+def _relevant_cards(
+    hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
+) -> list[ExperienceCard]:
+    """The cards about the same practice. Only an explicit no excludes one."""
+    judge = getattr(hub, "judge", None)
+    if judge is None or not candidates:
+        return candidates
+    state = {
+        "new": _card_view(card),
+        "candidates": [{"id": other.id, **_card_view(other)} for other in candidates],
+    }
+    try:
+        answers = judge(
+            "exp.relevant",
+            state,
+            {
+                f"same:{other.id}": {
+                    "type": "noul",
+                    "question": _SAME_PRACTICE.format(cid=other.id),
+                }
+                for other in candidates
+            },
+        )
+    except ModelError:
+        return candidates
+    return [
+        other
+        for other in candidates
+        if getattr((answers or {}).get(f"same:{other.id}"), "value", None) != "no"
+    ]
+
+
+def _merge_gate(
+    hub: ModelHub, card: ExperienceCard, target: ExperienceCard | None, merged: dict | None
+) -> bool:
+    """Whether the merged card may replace the existing one. Only an explicit no blocks it."""
+    judge = getattr(hub, "judge", None)
+    if judge is None or target is None:
+        return True
+    state = {
+        "new": _card_view(card),
+        "existing": _card_view(target),
+        "proposal": merged if merged is not None else _card_view(target),
+    }
+    try:
+        answers = judge("exp.gate", state, {"keep": {"type": "noul", "question": _MERGE_KEEP}})
+    except ModelError:
+        return True
+    return getattr((answers or {}).get("keep"), "value", None) != "no"
+
+
 def _prepare_experience(
     hub: ModelHub,
     snapshot: dict,
@@ -116,6 +189,7 @@ def _prepare_experience(
     *,
     recalled: list[tuple[str, dict, dict]] | None = None,
     touched: set[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> None:
     """Merge one experience draft into its Topic; `touched` receives the ids of the cards
     this draft added or revised, for the entry-level retry."""
@@ -159,6 +233,8 @@ def _prepare_experience(
             homes[row["id"]] = home
             cards.append(_card_from(row, episode, home_id))
     candidates = [item for item in cards if item.node_status == "activated"]
+    # Only cards about the same practice are worth merging; an explicit no drops one.
+    candidates = _relevant_cards(hub, card, candidates)
     reply = experience.merge(hub, card, candidates) if candidates else {"action": EXP_ADD}
     action = reply.get("action")
     if action not in EXP_ACTIONS:
@@ -172,6 +248,11 @@ def _prepare_experience(
             if key in CARD_FIELDS and key != "anchors" and isinstance(val, str)
         }
     action, guard_reason = experience.guard(action, card, target, merged)
+    if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
+        # The merge would drop or invent evidence: keep the existing card and add this one.
+        if warnings is not None:
+            warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
+        action, merged, target = EXP_ADD, None, None
     reference = draft["source_refs"][0]
     author = draft["authors"][0]
     evidence = {
