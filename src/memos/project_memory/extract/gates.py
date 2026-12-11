@@ -1,0 +1,145 @@
+"""S2 的三道准入：窗口是否闲聊、decision 可否入库、experience 卡是否可用。
+
+全部走 Jev（`SCOPE_GROUP` 的 chatter / gate.* 分组）。没有 Jev 或 Jev 故障时按各组的回退策略
+继续：chatter 视为非闲聊（继续抽取），decision / experience 保留草稿，宁可多花一次大模型，
+也不在模型不可用时丢掉结论。
+
+题目按草稿 id 编号，材料统一放在 `state` 里（一次请求判完这一批），所以每道题都能看到自己
+那条草稿；只给题号不给材料，Jev 无从判断。
+
+`hub.judge` 是唯一调用入口；测试替身没有 judge 时调用方按「保留」处理。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from memos.project_memory.judge import Answer
+
+
+CHATTER_SCOPE = "episode.chatter"
+DECISION_SCOPE = "episode.gate.decision"
+EXPERIENCE_SCOPE = "episode.gate.experience"
+
+# Only chatter, thanks, acknowledgement and sign-off: nothing worth recording.
+CHATTER_QUESTION = (
+    "这段对话是否只有寒暄、致谢、确认收到或结束语，没有成员确定的结论、做法、"
+    "可复用的经验或可核对的进展？"
+)
+# A personal taste or a one-off pick is not something the team follows.
+PREFERENCE_QUESTION = (
+    "`drafts` 里 id 为 `{draft_id}` 的草稿，是说话者个人的偏好、喜好或一次性的主观选择"
+    "（如“我想…”“我喜欢…”“希望…”“这次先用…”），而不是团队要长期遵守的做法、规则或取值吗？"
+)
+# A question, a request for advice, a goal or a wish is not a decision.
+STATEMENT_QUESTION = (
+    "`drafts` 里 id 为 `{draft_id}` 的草稿，是成员给出的确定结论、规则或取值"
+    "（判断、采纳、确认、规定），而不是提问、征询做法、描述目标或提出希望吗？"
+)
+# A reusable practice backed by this Episode's own execution results.
+USABLE_QUESTION = (
+    "`drafts` 里 id 为 `{draft_id}` 的经验卡，是否有可复用的做法，且做法有本段证据支持"
+    "（测试、构建、评审结果或成员确认，而不只是经验笔记里的声称）？"
+)
+
+_QUESTION_CHARS = 800
+_CARD_FIELDS = ("task_intent", "problem", "principle", "validation", "status", "signal")
+
+
+def _noul(question: str) -> dict[str, Any]:
+    return {"type": "noul", "question": question}
+
+
+def _yes(answers: dict[str, Answer], key: str, default: bool) -> bool:
+    answer = answers.get(key)
+    if answer is None or answer.value == "unsure":
+        return default
+    return answer.is_yes
+
+
+def chatter_state(rows: list[dict]) -> dict[str, Any]:
+    return {
+        "messages": [
+            {"role": row.get("role") or "", "content": (row.get("content") or "")[:_QUESTION_CHARS]}
+            for row in rows
+            if row.get("role") != "system"
+        ]
+    }
+
+
+def chatter(judge: Callable | None, rows: list[dict]) -> bool:
+    """Whether one window holds nothing worth extracting. Only an explicit yes counts."""
+    state = chatter_state(rows)
+    if judge is None or not state["messages"]:
+        return False
+    answers = judge(CHATTER_SCOPE, state, {"chatter": _noul(CHATTER_QUESTION)})
+    answer = answers.get("chatter")
+    return answer is not None and answer.is_yes
+
+
+def decision_state(drafts: list[dict]) -> dict[str, Any]:
+    return {
+        "drafts": [
+            {
+                "id": draft["draft_id"],
+                "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
+                "content": (draft.get("content") or "")[:400],
+            }
+            for draft in drafts
+        ]
+    }
+
+
+def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
+    """Two questions per decision draft: a personal pick, and a settled statement."""
+    questions: dict[str, dict[str, Any]] = {}
+    for draft in drafts:
+        draft_id = draft["draft_id"]
+        questions[f"preference:{draft_id}"] = _noul(PREFERENCE_QUESTION.format(draft_id=draft_id))
+        questions[f"statement:{draft_id}"] = _noul(STATEMENT_QUESTION.format(draft_id=draft_id))
+    return questions
+
+
+def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
+    """The reason a decision draft does not enter memory, or None to keep it."""
+    draft_id = draft["draft_id"]
+    if _yes(answers, f"preference:{draft_id}", False):
+        return "preference"
+    if not _yes(answers, f"statement:{draft_id}", True):
+        return "not_a_decision_statement"
+    return None
+
+
+def experience_state(drafts: list[dict]) -> dict[str, Any]:
+    return {
+        "drafts": [
+            {
+                "id": draft["draft_id"],
+                "content": (draft.get("content") or "")[:400],
+                "card": {
+                    key: draft["card"][key]
+                    for key in _CARD_FIELDS
+                    if isinstance(draft.get("card"), dict)
+                    and draft["card"].get(key) not in (None, "")
+                },
+            }
+            for draft in drafts
+        ]
+    }
+
+
+def experience_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
+    """One question per experience draft: reusable, and backed by this Episode."""
+    return {
+        f"usable:{draft['draft_id']}": _noul(USABLE_QUESTION.format(draft_id=draft["draft_id"]))
+        for draft in drafts
+    }
+
+
+def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
+    """An explicit no drops the card; unsure keeps it as a candidate."""
+    return _yes(answers, f"usable:{draft['draft_id']}", True)
