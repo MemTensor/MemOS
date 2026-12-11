@@ -56,6 +56,9 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.quote.semantic.experience": "gate.experience",
     "episode.content.witnessed.experience": "gate.experience",
     "episode.experience.validation": "gate.experience",
+    "episode.assign": "topic",
+    "episode.assign.batch": "topic",
+    "episode.formation.gate": "topic",
     "dec.explicit_change": "merge.decision",
     "dec.same_object": "merge.decision",
 }
