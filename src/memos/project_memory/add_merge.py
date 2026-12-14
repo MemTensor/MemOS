@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
 from memos.project_dbs.evidence import source_records
+from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys
@@ -37,6 +38,35 @@ class VersionConflictError(MemOSError):
 
 
 _TOPIC_LISTS = ("decisions", "experiences", "timeline", "sources", "anchors")
+
+# The Topic a staged Episode's entries are written to before Formation finds them a home.
+# One stable id per Space: the row is created once and every staged Episode merges into it.
+DEFAULT_TOPIC_NAME = "未归入主题"
+
+
+def default_topic_id(space_id: str) -> str:
+    return stable_entry_id("topic", f"{space_id}:default")
+
+
+def default_topic_snapshot(space_id: str) -> dict:
+    """An empty Default Topic for `space_id`; `version: None` makes the commit create it."""
+    return {
+        "id": default_topic_id(space_id),
+        "space_id": space_id,
+        "version": None,
+        "topic_name": DEFAULT_TOPIC_NAME,
+        "topic_summary": "",
+        "topic_description": "",
+        "decisions": [],
+        "experiences": [],
+        "timeline": [],
+        "sources": [],
+        "anchors": [],
+        "anchor_keys": [],
+        "default_topic": True,
+    }
+
+
 _METADATA = """[系统]
 一个或多个 Episode 刚归入这个主题，输出更新后的 JSON {"summary": ..., "description": ...}。
 summary 不超过 {summary_limit} 字，说明这项工作的目标；description 不超过 {description_limit} 字，
@@ -205,6 +235,20 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
+    # A staged Episode has no Topic assignment yet. Its Drafts still go to the Space's Default
+    # Topic, so the conclusions and lessons are written to project_entries and can be recalled
+    # before Formation finds them a home. The Episode itself stays staged: the Default Topic is
+    # not part of its receipt and is not bound as one of its Topics.
+    assignments = list(plan["assignments"])
+    default_episode = plan.get("staging_episode")
+    default_topic = plan.get("default_topic")
+    if default_episode is not None and default_topic is not None:
+        assignments.append(
+            {"topic": default_topic, "episodes": [default_episode], "default_topic": True}
+        )
+        out["lanes"] = {
+            kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
+        }
     # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their
     # snapshots are complete, so the lane diff sees exactly the entries this change set edits.
     recalled_topics = {
@@ -213,8 +257,9 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     recalled_basis = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
     homes, entries = _recall_index(recalled_topics)
     revised: dict[str, set[str]] = {}
-    for assignment in plan["assignments"]:
+    for assignment in assignments:
         basis = assignment["topic"]
+        is_default = bool(assignment.get("default_topic"))
         proposed = deepcopy(basis)
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
@@ -223,10 +268,14 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
         kinds = {draft["draft_id"]: draft["kind"] for ep in episodes for draft in ep["drafts"]}
-        recall = {
-            draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
-            for draft_id, ids in (assignment.get("recall") or {}).items()
-        }
+        recall = (
+            {}
+            if is_default
+            else {
+                draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
+                for draft_id, ids in (assignment.get("recall") or {}).items()
+            }
+        )
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
         drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall, out["warnings"])
         out["draft_entries"].update(written)
@@ -282,9 +331,11 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
                 continue
             modifies_entries |= any(after.get(key) != row for key, row in before.items())
             append[field] = [row for key, row in after.items() if key not in before]
-        if basis.get("version") is None:
+        if is_default:
+            out["default_topic_id"] = basis["id"]
+        elif basis.get("version") is None:
             out["created_topic_ids"].append(basis["id"])
-        if plan["episode_id"] in episode_ids:
+        if not is_default and plan["episode_id"] in episode_ids:
             out["linked_topic_ids"].append(basis["id"])
         out["topics"].append(
             {
