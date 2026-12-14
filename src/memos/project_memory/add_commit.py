@@ -31,7 +31,11 @@ from memos.project_dbs.exceptions import (
 )
 from memos.project_dbs.exceptions import VersionConflictError as StorageVersionConflict
 from memos.project_dbs.item import AddOutcome, AddStage, TopicChangeSet, TopicUpdate
-from memos.project_dbs.postgres_writer import experience_content, write_change_set
+from memos.project_dbs.postgres_writer import (
+    experience_content,
+    write_change_set,
+    write_unfiled_entries,
+)
 
 from .add_evidence import message_witnesses, text_at
 from .add_layout import aware_time, current_schema, load_topics, mark_topics, vector_values
@@ -189,6 +193,10 @@ def _write_topics(
     edits = sorted(changeset["topics"], key=lambda value: value["topic"]["id"])
     for edit in edits:
         _check_scope(edit, space)
+    # Entries whose Episode has no Topic yet: they are written with an empty topic_ids and the
+    # change set creates no Topic row for them. Their container snapshot is merge-only.
+    unfiled = [edit for edit in edits if edit.get("topicless")]
+    edits = [edit for edit in edits if not edit.get("topicless")]
     updates = [edit for edit in edits if edit["expected_version"] is not None]
     committed = {}
     if updates:
@@ -234,6 +242,12 @@ def _write_topics(
         edit["topic"]["id"]: result.topic_id for edit, result in zip(creates, results, strict=False)
     }
     ids.update({edit["topic"]["id"]: edit["topic"]["id"] for edit in updates})
+    for edit in unfiled:
+        # A staged Episode's entries: first-class rows with an empty topic_ids. Their ids stay
+        # stable across retries like a Topic create's, and `_mark_drafts_committed` stops the
+        # same Drafts from being merged again when Formation files the Episode.
+        create = build_create(edit["topic"], vectors=edit.get("item_embeddings"))
+        write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
     for edit in edits:
         vector = edit.get("embedding")
         model = edit.get("embedding_model_id") if vector is not None else None
@@ -241,9 +255,6 @@ def _write_topics(
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
             marks["deliverable"] = edit["topic"].get("deliverable")
-            if edit.get("default_topic"):
-                # The Topic a staged Episode's entries wait in until Formation files it.
-                marks["default_topic"] = True
         if lanes and edit["expected_version"] is not None:
             marks["embedding_model_id"] = _entry_vector_model(
                 cursor, edit, committed[edit["topic"]["id"]]
@@ -255,9 +266,7 @@ def _write_topics(
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
-        created
-        if created is not None
-        else [ids[edit["topic"]["id"]] for edit in creates if not edit.get("default_topic")],
+        created if created is not None else [ids[edit["topic"]["id"]] for edit in creates],
         failures,
     )
 
@@ -422,21 +431,17 @@ def _bind_episode_topics(cursor: Any, episode_ids: list[str], topic_id: str) -> 
 
 
 def _retag_default_entries(cursor: Any, episode_ids: list[str], topic_id: str) -> None:
-    """Move a moved Episode's entries out of the Default Topic to the Topic it now belongs to.
+    """File a moved Episode's unfiled entries under the Topic it now belongs to.
 
-    Staged Episodes write their conclusions and lessons to the Space's Default Topic so they
-    stay searchable; once Formation files the Episode, those rows follow it instead of
-    remaining under the holding Topic.
+    A staged Episode writes its conclusions and lessons with an empty `topic_ids` so they stay
+    searchable; once Formation files the Episode, those rows follow it. Entries that already
+    belong to a Topic are untouched (they were merged there directly).
     """
     cursor.execute(
         """UPDATE project_entries e
-           SET topic_ids = ARRAY(
-               SELECT DISTINCT x
-               FROM unnest(array_remove(e.topic_ids, d.id) || ARRAY[%s]::text[]) AS x)
-           FROM topics d
-           WHERE d.space_id = e.space_id
-             AND COALESCE(d.extra->>'default_topic', 'false') = 'true'
-             AND d.id = ANY(e.topic_ids)
+           SET topic_ids = ARRAY[%s]::text[]
+           WHERE e.space_id IN (SELECT space_id FROM episodes WHERE id = ANY(%s::text[]))
+             AND cardinality(e.topic_ids) = 0
              AND (
                EXISTS (
                  SELECT 1 FROM jsonb_array_elements(
@@ -444,7 +449,7 @@ def _retag_default_entries(cursor: Any, episode_ids: list[str], topic_id: str) -
                  WHERE source->>'episode_id' = ANY(%s::text[]))
                OR e.extra->>'episode_id' = ANY(%s::text[])
              )""",
-        (topic_id, list(episode_ids), list(episode_ids)),
+        (topic_id, list(episode_ids), list(episode_ids), list(episode_ids)),
     )
 
 
@@ -535,8 +540,8 @@ def _finalize_episode(
         "warnings": list(dict.fromkeys([*episode.get("warnings", []), *changes["warnings"]])),
     }
     persist: dict[str, Any] = {"receipt": receipt}
-    if changes.get("default_topic_id") and changes.get("draft_entries"):
-        # The staged Episode's entries now live in the Default Topic; their Drafts are not
+    if changes.get("draft_entries"):
+        # The staged Episode's entries are already written with no topic; their Drafts are not
         # merged again when Formation later files the Episode somewhere.
         _mark_drafts_committed(cursor, episode["id"], sorted(changes["draft_entries"]))
     if changes.get("lanes") and linked:
