@@ -181,6 +181,30 @@ def _merge_gate(
     return getattr((answers or {}).get("keep"), "value", None) != "no"
 
 
+def _merge_replies(
+    hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
+) -> list[dict]:
+    """The model's merge answer, one per card this lesson touches.
+
+    The first call sees every relevant card. When it names one, each other card is asked
+    about on its own, so a lesson that confirms one practice and updates another is not
+    reduced to the first. A card the second call does not name is left alone.
+    """
+    if not candidates:
+        return [{"action": EXP_ADD}]
+    replies = [experience.merge(hub, card, candidates)]
+    named = replies[0].get("target_id")
+    if not any(candidate.id == named for candidate in candidates):
+        return replies
+    for candidate in candidates:
+        if candidate.id == named:
+            continue
+        reply = experience.merge(hub, card, [candidate])
+        if reply.get("target_id") == candidate.id:
+            replies.append(reply)
+    return replies
+
+
 def _prepare_experience(
     hub: ModelHub,
     snapshot: dict,
@@ -242,24 +266,42 @@ def _prepare_experience(
     candidates = [item for item in cards if item.node_status == "activated"]
     # Only cards about the same practice are worth merging; an explicit no drops one.
     candidates = _relevant_cards(hub, card, candidates)
-    reply = experience.merge(hub, card, candidates) if candidates else {"action": EXP_ADD}
-    action = reply.get("action")
-    if action not in EXP_ACTIONS:
-        raise ModelError("M05 returned an invalid Experience action")
-    target = next((item for item in candidates if item.id == reply.get("target_id")), None)
-    merged = reply.get("card") if isinstance(reply.get("card"), dict) else None
-    if merged:
-        merged = {
-            key: experience.redact(val)
-            for key, val in merged.items()
-            if key in CARD_FIELDS and key != "anchors" and isinstance(val, str)
-        }
-    action, guard_reason = experience.guard(action, card, target, merged)
-    if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
-        # The merge would drop or invent evidence: keep the existing card and add this one.
-        if warnings is not None:
-            warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
-        action, merged, target = EXP_ADD, None, None
+    replies = _merge_replies(hub, card, candidates)
+    operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
+    applied: set[str] = set()
+    added = False
+    for reply in replies:
+        action = reply.get("action")
+        if action not in EXP_ACTIONS:
+            raise ModelError("M05 returned an invalid Experience action")
+        target = next((item for item in candidates if item.id == reply.get("target_id")), None)
+        merged = reply.get("card") if isinstance(reply.get("card"), dict) else None
+        if merged:
+            merged = {
+                key: experience.redact(val)
+                for key, val in merged.items()
+                if key in CARD_FIELDS and key != "anchors" and isinstance(val, str)
+            }
+        action, guard_reason = experience.guard(action, card, target, merged)
+        if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
+            # The merge would drop or invent evidence: keep the existing card and add this one.
+            if warnings is not None:
+                warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
+            if added:
+                continue
+            action, merged, target = EXP_ADD, None, None
+        if action in (EXP_ADD, "add_opposed"):
+            # One new card at most: it is this lesson itself, not a per-target copy.
+            if added:
+                continue
+            added = True
+        elif target is not None:
+            if target.id in applied:
+                continue
+            applied.add(target.id)
+        operations.append((action, target, merged, reply.get("reason") or guard_reason))
+    if not operations:
+        operations = [(EXP_ADD, None, None, "")]
     reference = draft["source_refs"][0]
     author = draft["authors"][0]
     evidence = {
@@ -289,11 +331,14 @@ def _prepare_experience(
             ),
         ],
     )
-    experience.apply(
-        scratch, legacy, card, action, target, merged, reply.get("reason") or guard_reason
-    )
-    # The new card, or the card this draft confirmed, updated or refuted, gains its citations.
-    cited_ids = {card.id} if action in (EXP_ADD, "add_opposed") else {getattr(target, "id", "")}
+    for action, target, merged, reason in operations:
+        experience.apply(scratch, legacy, card, action, target, merged, reason)
+    # The new card, or every card this draft confirmed, updated or refuted, gains its citations.
+    cited_ids = {
+        card.id if action in (EXP_ADD, "add_opposed") else target.id
+        for action, target, _merged, _reason in operations
+        if action in (EXP_ADD, "add_opposed") or target is not None
+    }
     for key, updated in scratch.cards.items():
         if key not in scratch.modified:
             continue
