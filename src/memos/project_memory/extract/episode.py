@@ -186,7 +186,9 @@ def _kind(
         if drafts or (not failed and not raw):
             break
         failed = True
-    return drafts, notes, dropped
+    # A draft of another kind was never this lane's candidate, so it is not a dropped draft
+    # of this lane either: keep the reason out of the Episode's notes.
+    return drafts, [note for note in notes if note["reason"] != "kind_mismatch"], dropped
 
 
 def _kind_task(
