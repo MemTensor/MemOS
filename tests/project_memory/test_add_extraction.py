@@ -1331,6 +1331,39 @@ def test_a_question_is_not_kept_as_a_settled_statement():
     assert [note["reason"] for note in result["draft_notes"]] == ["not_a_decision_statement"]
 
 
+def test_a_conclusion_the_member_did_not_authorize_is_dropped():
+    # The member asks for an unrelated cleanup; the conclusion only appears in the Agent reply.
+    member = row(
+        "ask", "user", "探针相关的删除吧，然后原来的两个目录移动到对的地方。", role_id="alice"
+    )
+    output = {
+        "episode_summary": "清理探针和目录",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "QUANT-6 汇总父 issue 保持在 backlog 状态，不自动唤醒",
+                "message_id": "ask",
+                "quote": "探针相关的删除吧，然后原来的两个目录移动到对的地方。",
+            }
+        ],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.decision":
+            return {}
+        answers = {key: Answer(key, "yes") for key in questions if key.startswith("statement:")}
+        answers.update(
+            {key: Answer(key, "no") for key in questions if key.startswith("authorize:")}
+        )
+        return answers
+
+    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
+
+    assert result["drafts"] == []
+    reasons = [note["reason"] for note in result["draft_notes"]]
+    assert "member_did_not_authorize" in reasons
+
+
 def _experience_output():
     return {
         "episode_summary": "导出超时排查",
