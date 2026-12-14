@@ -315,28 +315,51 @@ def _prepare_decision(
     kept = {candidate.id for candidate in prior}
     candidates = {key: value for key, value in candidates.items() if key in kept}
     homes = {key: value for key, value in homes.items() if key in kept}
-    model = (
-        decision.update(hub, [draft], prior, snapshot["topic_name"], require_complete=True)[0]
-        if prior
-        else {}
-    )
-    plan = decision.decide(draft, model, candidates, judge=getattr(hub, "judge", None))
-    chosen = candidates.get(plan.decision_id or "")
-    if (
-        chosen is not None
-        and plan.action == decision.OP_REWRITE
-        and not _same_object(hub, draft, chosen)
-    ):
-        plan = decision.Plan(
-            action=decision.OP_ADD,
-            reason=plan.reason,
-            guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
-        )
-    conversation = episode.get("conversation_id") or ""
-    target = candidates.get(plan.decision_id or "")
-    if target is None:
+    rows = _decision_rows(hub, draft, prior, snapshot["topic_name"])
+    judge = getattr(hub, "judge", None)
+    plans = []
+    add_plan = None
+    seen: set[str] = set()
+    for row in rows:
+        plan = decision.decide(draft, row, candidates, judge=judge)
+        chosen = candidates.get(plan.decision_id or "")
+        if (
+            chosen is not None
+            and plan.action == decision.OP_REWRITE
+            and not _same_object(hub, draft, chosen)
+        ):
+            plan = decision.Plan(
+                action=decision.OP_ADD,
+                reason=plan.reason,
+                guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
+            )
+        if plan.action == decision.OP_ADD or not plan.decision_id:
+            add_plan = add_plan or plan
+            continue
+        if plan.decision_id in seen:
+            continue
+        seen.add(plan.decision_id)
+        plans.append(plan)
+    if not plans:
         _add_decision(
             snapshot,
+            episode,
+            item,
+            topic_id,
+            draft,
+            add_plan or decision.Plan(action=decision.OP_ADD),
+            timeline=timeline,
+            touched=touched,
+        )
+        return
+    # Every conclusion this statement rules on is written: one add at most, and one plan per
+    # target, so a correction is never applied twice.
+    for plan in plans:
+        _apply_plan(
+            hub,
+            snapshot,
+            homes,
+            candidates,
             episode,
             item,
             topic_id,
@@ -344,7 +367,54 @@ def _prepare_decision(
             plan,
             timeline=timeline,
             touched=touched,
+            warnings=warnings,
         )
+
+
+def _decision_rows(hub: ModelHub, draft: Any, prior: list[Any], topic_name: str) -> list[dict]:
+    """The model's comparison, one row per relevant conclusion.
+
+    The first call sees the whole shortlist and names the conclusion the statement belongs to.
+    Every other relevant conclusion is then asked about on its own: a statement that corrects
+    two rules must not leave the second one silently untouched. The target named by the first
+    call is not asked again.
+    """
+    if not prior:
+        return [{}]
+    rows = [decision.update(hub, [draft], prior, topic_name, require_complete=True)[0]]
+    named = rows[0].get("decision_id")
+    if named is None:
+        # The shortlist saw every candidate and named none: asking each one again would only
+        # spend calls on conclusions the statement does not rule on.
+        return rows
+    for candidate in prior:
+        if candidate.id == named:
+            continue
+        rows.append(
+            decision.update(hub, [draft], [candidate], topic_name, require_complete=True)[0]
+        )
+    return rows
+
+
+def _apply_plan(
+    hub: ModelHub,
+    snapshot: dict,
+    homes: dict,
+    candidates: dict,
+    episode: dict,
+    item: dict,
+    topic_id: str,
+    draft: Any,
+    plan: Any,
+    *,
+    timeline: bool,
+    touched: set[str] | None,
+    warnings: list[str] | None,
+) -> None:
+    """Apply one decision plan to the conclusion it names."""
+    conversation = episode.get("conversation_id") or ""
+    target = candidates.get(plan.decision_id or "")
+    if target is None:
         return
     home = homes.get(target.id, snapshot)
     index = next(i for i, row in enumerate(home["decisions"]) if row["id"] == target.id)
@@ -425,7 +495,5 @@ def _prepare_decision(
     if home is not snapshot:
         # A revised entry of another Topic now belongs to this Episode's Topic too, so both
         # Topics read the conclusion this Episode settled.
-        revised["topic_ids"] = list(
-            dict.fromkeys([*(revised.get("topic_ids") or [topic_id]), topic_id])
-        )
+        revised["topic_ids"] = list(dict.fromkeys([*(revised.get("topic_ids") or []), topic_id]))
     home["decisions"][index] = revised

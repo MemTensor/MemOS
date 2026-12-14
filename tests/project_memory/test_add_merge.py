@@ -1153,3 +1153,52 @@ def test_an_experience_gate_no_adds_the_card_instead():
         "先查连接池上限",
     ]
     assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
+
+
+def _two_rules():
+    base = {
+        "time": "2026-11-19T01:00:00Z",
+        "user_ids": ["user"],
+        "sources": [],
+        "history": [],
+        "conflicts": [],
+        "topic_ids": ["topic"],
+    }
+    return [
+        {**base, "id": "pool-rule", "content": "池大小设为 8"},
+        {**base, "id": "timeout-rule", "content": "超时设为 30 秒"},
+    ]
+
+
+class TwoTargetWriter(Writer):
+    """Names one rule on the whole shortlist, then the other when asked about it alone."""
+
+    def judge(self, scope, state, questions):
+        return {key: SimpleNamespace(value="yes") for key in questions}
+
+    def write(self, scope, prompt, inputs):
+        self.calls.append(scope)
+        if scope != "dec.update":
+            return {}
+        ids = [decision["id"] for decision in inputs["decisions"]]
+        if ids == ["pool-rule", "timeout-rule"]:
+            return {"results": [{"n": 1, "decision_id": "pool-rule", "same_as": None}]}
+        if ids == ["timeout-rule"]:
+            return {"results": [{"n": 1, "decision_id": "timeout-rule", "same_as": None}]}
+        return {"results": [{"n": 1, "decision_id": None, "same_as": None}]}
+
+
+def test_one_draft_updates_every_rule_it_corrects():
+    plan = plan_for({"kind": "decision", "content": "池大小设为 16，超时设为 60 秒"})
+    plan["assignments"][0]["topic"]["decisions"] = _two_rules()
+    writer = TwoTargetWriter()
+
+    change = prepare_merge(writer, plan)
+
+    updated = {row["id"]: row["content"] for row in change["topics"][0]["topic"]["decisions"]}
+    assert updated == {
+        "pool-rule": "池大小设为 16，超时设为 60 秒",
+        "timeout-rule": "池大小设为 16，超时设为 60 秒",
+    }
+    # One call for the shortlist, one more for the rule the first call did not name.
+    assert writer.calls.count("dec.update") == 2
