@@ -241,6 +241,9 @@ def _write_topics(
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
             marks["deliverable"] = edit["topic"].get("deliverable")
+            if edit.get("default_topic"):
+                # The Topic a staged Episode's entries wait in until Formation files it.
+                marks["default_topic"] = True
         if lanes and edit["expected_version"] is not None:
             marks["embedding_model_id"] = _entry_vector_model(
                 cursor, edit, committed[edit["topic"]["id"]]
@@ -252,7 +255,9 @@ def _write_topics(
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
-        created if created is not None else [ids[edit["topic"]["id"]] for edit in creates],
+        created
+        if created is not None
+        else [ids[edit["topic"]["id"]] for edit in creates if not edit.get("default_topic")],
         failures,
     )
 
@@ -413,6 +418,50 @@ def _bind_episode_topics(cursor: Any, episode_ids: list[str], topic_id: str) -> 
            WHERE id = ANY(%s::text[])""",
         ([topic_id], list(episode_ids)),
     )
+    _retag_default_entries(cursor, list(episode_ids), topic_id)
+
+
+def _retag_default_entries(cursor: Any, episode_ids: list[str], topic_id: str) -> None:
+    """Move a moved Episode's entries out of the Default Topic to the Topic it now belongs to.
+
+    Staged Episodes write their conclusions and lessons to the Space's Default Topic so they
+    stay searchable; once Formation files the Episode, those rows follow it instead of
+    remaining under the holding Topic.
+    """
+    cursor.execute(
+        """UPDATE project_entries e
+           SET topic_ids = ARRAY(
+               SELECT DISTINCT x
+               FROM unnest(array_remove(e.topic_ids, d.id) || ARRAY[%s]::text[]) AS x)
+           FROM topics d
+           WHERE d.space_id = e.space_id
+             AND COALESCE(d.extra->>'default_topic', 'false') = 'true'
+             AND d.id = ANY(e.topic_ids)
+             AND (
+               EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(
+                     COALESCE(e.extra->'sources', '[]'::jsonb)) AS source
+                 WHERE source->>'episode_id' = ANY(%s::text[]))
+               OR e.extra->>'episode_id' = ANY(%s::text[])
+             )""",
+        (topic_id, list(episode_ids), list(episode_ids)),
+    )
+
+
+def _mark_drafts_committed(cursor: Any, episode_id: str, draft_ids: list[str]) -> None:
+    """Drafts already merged into the Default Topic are not merged again into the Topic the
+    Episode joins later: its entries are retagged with the Episode, not duplicated."""
+    cursor.execute(
+        """UPDATE add_jobs AS j
+           SET drafts = COALESCE((
+               SELECT jsonb_agg(
+                   CASE WHEN draft->>'draft_id' = ANY(%s::text[])
+                        THEN draft || '{"committed": true}'::jsonb
+                        ELSE draft END)
+               FROM jsonb_array_elements(j.drafts) AS draft), '[]'::jsonb)
+           WHERE j.episode_id = %s""",
+        (draft_ids, episode_id),
+    )
 
 
 def _set_staged(
@@ -486,6 +535,10 @@ def _finalize_episode(
         "warnings": list(dict.fromkeys([*episode.get("warnings", []), *changes["warnings"]])),
     }
     persist: dict[str, Any] = {"receipt": receipt}
+    if changes.get("default_topic_id") and changes.get("draft_entries"):
+        # The staged Episode's entries now live in the Default Topic; their Drafts are not
+        # merged again when Formation later files the Episode somewhere.
+        _mark_drafts_committed(cursor, episode["id"], sorted(changes["draft_entries"]))
     if changes.get("lanes") and linked:
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
         persist["lanes"] = changes["lanes"]
