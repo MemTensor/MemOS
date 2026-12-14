@@ -31,7 +31,11 @@ from memos.project_dbs.exceptions import (
 )
 from memos.project_dbs.exceptions import VersionConflictError as StorageVersionConflict
 from memos.project_dbs.item import AddOutcome, AddStage, TopicChangeSet, TopicUpdate
-from memos.project_dbs.postgres_writer import experience_content, write_change_set
+from memos.project_dbs.postgres_writer import (
+    experience_content,
+    write_change_set,
+    write_unfiled_entries,
+)
 
 from .add_evidence import message_witnesses, text_at
 from .add_layout import aware_time, current_schema, load_topics, mark_topics, vector_values
@@ -189,6 +193,10 @@ def _write_topics(
     edits = sorted(changeset["topics"], key=lambda value: value["topic"]["id"])
     for edit in edits:
         _check_scope(edit, space)
+    # Entries whose Episode has no Topic yet: they are written with an empty topic_ids and the
+    # change set creates no Topic row for them. Their container snapshot is merge-only.
+    unfiled = [edit for edit in edits if edit.get("topicless")]
+    edits = [edit for edit in edits if not edit.get("topicless")]
     updates = [edit for edit in edits if edit["expected_version"] is not None]
     committed = {}
     if updates:
@@ -234,6 +242,12 @@ def _write_topics(
         edit["topic"]["id"]: result.topic_id for edit, result in zip(creates, results, strict=False)
     }
     ids.update({edit["topic"]["id"]: edit["topic"]["id"] for edit in updates})
+    for edit in unfiled:
+        # A staged Episode's entries: first-class rows with an empty topic_ids, written now so
+        # the conclusions and lessons are readable and recallable. When Formation files the
+        # Episode, these stand-ins are dropped and its Drafts merge into the real Topic.
+        create = build_create(edit["topic"], vectors=edit.get("item_embeddings"))
+        write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
     for edit in edits:
         vector = edit.get("embedding")
         model = edit.get("embedding_model_id") if vector is not None else None
@@ -413,6 +427,52 @@ def _bind_episode_topics(cursor: Any, episode_ids: list[str], topic_id: str) -> 
            WHERE id = ANY(%s::text[])""",
         ([topic_id], list(episode_ids)),
     )
+    _retag_default_entries(cursor, list(episode_ids), topic_id)
+
+
+def _retag_default_entries(cursor: Any, episode_ids: list[str], topic_id: str) -> None:
+    """File a moved Episode's unfiled entries under the Topic it now belongs to.
+
+    A staged Episode writes its conclusions and lessons with an empty `topic_ids` so they stay
+    searchable; once Formation files the Episode, those rows follow it. Entries that already
+    belong to a Topic are untouched (they were merged there directly).
+    """
+    cursor.execute(
+        """UPDATE project_entries e
+           SET topic_ids = ARRAY[%s]::text[]
+           WHERE e.space_id IN (SELECT space_id FROM episodes WHERE id = ANY(%s::text[]))
+             AND cardinality(e.topic_ids) = 0
+             AND (
+               EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(
+                     COALESCE(e.extra->'sources', '[]'::jsonb)) AS source
+                 WHERE source->>'episode_id' = ANY(%s::text[]))
+               OR e.extra->>'episode_id' = ANY(%s::text[])
+             )""",
+        (topic_id, list(episode_ids), list(episode_ids), list(episode_ids)),
+    )
+
+
+def _drop_unfiled_entries(cursor: Any, episode_ids: list[str]) -> None:
+    """Remove the searchable stand-ins a staged Episode wrote before it had a Topic.
+
+    Formation merges the Episode's Drafts into its Topic (so a restated rule becomes a
+    conflict or an adoption, not a second active entry); the stand-ins must not survive as
+    duplicates of that merge.
+    """
+    cursor.execute(
+        """DELETE FROM project_entries e
+           WHERE e.space_id IN (SELECT space_id FROM episodes WHERE id = ANY(%s::text[]))
+             AND cardinality(e.topic_ids) = 0
+             AND (
+               EXISTS (
+                 SELECT 1 FROM jsonb_array_elements(
+                     COALESCE(e.extra->'sources', '[]'::jsonb)) AS source
+                 WHERE source->>'episode_id' = ANY(%s::text[]))
+               OR e.extra->>'episode_id' = ANY(%s::text[])
+             )""",
+        (list(episode_ids), list(episode_ids), list(episode_ids)),
+    )
 
 
 def _set_staged(
@@ -535,12 +595,11 @@ def _receipt_moved(cursor: Any, changes: dict, ids: dict[str, str], now: Any, sk
                       AND stage = {int(AddStage.DONE)}""",
                 ([ids[edit["topic"]["id"]]], now, moved),
             )
-            cursor.execute(
-                """UPDATE episodes
-                   SET topic_ids = ARRAY(SELECT DISTINCT unnest(topic_ids || %s::text[]))
-                   WHERE id = ANY(%s::text[]) AND cardinality(topic_ids) = 0""",
-                ([ids[edit["topic"]["id"]]], moved),
-            )
+            # A staged Episode's unfiled entries were only searchable stand-ins: Formation
+            # merges its Drafts into the Topic now (conflicts, adoptions and dedup included),
+            # so the stand-ins are removed rather than retagged or duplicated.
+            _drop_unfiled_entries(cursor, moved)
+            _bind_episode_topics(cursor, moved, ids[edit["topic"]["id"]])
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
