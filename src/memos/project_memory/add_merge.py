@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
 from memos.project_dbs.evidence import source_records
+from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys
@@ -37,6 +38,35 @@ class VersionConflictError(MemOSError):
 
 
 _TOPIC_LISTS = ("decisions", "experiences", "timeline", "sources", "anchors")
+
+# A staged Episode's entries are written before Formation files the Episode into a Topic.
+# Their snapshot is only a container for the merge (ids, lists and times); the commit writes
+# the entries with an empty `topic_ids` and does not create a Topic row.
+UNFILED_TOPIC_NAME = "未归入主题"
+
+
+def unfiled_topic_id(space_id: str) -> str:
+    return stable_entry_id("topic", f"{space_id}:unfiled")
+
+
+def unfiled_topic_snapshot(space_id: str) -> dict:
+    """A change-set container for entries that belong to no Topic yet."""
+    return {
+        "id": unfiled_topic_id(space_id),
+        "space_id": space_id,
+        "version": None,
+        "topic_name": UNFILED_TOPIC_NAME,
+        "topic_summary": "",
+        "topic_description": "",
+        "decisions": [],
+        "experiences": [],
+        "timeline": [],
+        "sources": [],
+        "anchors": [],
+        "anchor_keys": [],
+    }
+
+
 _METADATA = """[系统]
 一个或多个 Episode 刚归入这个主题，输出更新后的 JSON {"summary": ..., "description": ...}。
 summary 不超过 {summary_limit} 字，说明这项工作的目标；description 不超过 {description_limit} 字，
@@ -77,6 +107,7 @@ def _apply_drafts(
     episodes: list[dict],
     enabled: frozenset[str],
     recall: dict[str, list[tuple[str, dict, dict]]] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict], dict[str, dict]]:
     """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts and,
     for each, the entries it wrote (`{draft_id: {kind, entries}}`), so an entry that fails to
@@ -108,6 +139,7 @@ def _apply_drafts(
                 timeline="timeline" in enabled,
                 recalled=(recall or {}).get(draft["draft_id"]) or [],
                 touched=touched,
+                warnings=warnings,
             )
         elif draft["kind"] == "experience":
             _prepare_experience(
@@ -117,6 +149,7 @@ def _apply_drafts(
                 draft,
                 recalled=(recall or {}).get(draft["draft_id"]) or [],
                 touched=touched,
+                warnings=warnings,
             )
         elif draft["kind"] == "timeline":
             prepare_timeline(topic, episode, draft, touched)
@@ -124,19 +157,37 @@ def _apply_drafts(
     return [draft for _, draft in ordered], written
 
 
-_RECALL_FIELDS = ("decisions", "experiences")
+_RECALL_FIELDS = {"decisions": "decision", "experiences": "experience"}
 
 
-def _recall_index(snapshots: dict[str, dict]) -> tuple[dict, dict]:
-    """Entry id -> its Topic snapshot, and the entry row, over the recalled Topics."""
+def _recall_index(snapshots: dict[str, dict]) -> tuple[dict, dict[str, dict[str, dict]]]:
+    """Entry id -> its Topic snapshot, and kind -> entry id -> row, over the recalled Topics.
+
+    Recalled rows are bucketed by what they are: a decision draft only ever compares against
+    conclusions, an experience draft against cards. Mixing the two made a decision merge read
+    an experience row as a conclusion (it has no `content`) and fail the whole Episode.
+    """
     homes: dict[str, tuple[str, dict]] = {}
-    entries: dict[str, dict] = {}
+    entries: dict[str, dict[str, dict]] = {kind: {} for kind in _RECALL_FIELDS.values()}
     for topic_id, snapshot in snapshots.items():
-        for field in _RECALL_FIELDS:
+        for field, kind in _RECALL_FIELDS.items():
             for row in snapshot.get(field) or []:
                 homes[row["id"]] = (topic_id, snapshot)
-                entries[row["id"]] = row
+                entries[kind][row["id"]] = row
     return homes, entries
+
+
+def _recall_rows(
+    ids: list[str],
+    kind: str,
+    homes: dict[str, tuple[str, dict]],
+    entries: dict[str, dict[str, dict]],
+) -> list[tuple[str, dict, dict]]:
+    """The recalled rows of one draft's kind, as (Topic id, snapshot, row)."""
+    rows = entries.get(kind) or {}
+    return [
+        (homes[eid][0], homes[eid][1], rows[eid]) for eid in ids if eid in rows and eid in homes
+    ]
 
 
 def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple[dict, bool]:
@@ -184,6 +235,23 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
+    # A staged Episode has no Topic assignment yet. Its Drafts are still merged and written to
+    # project_entries, with an empty topic_ids: the conclusions and lessons are readable and
+    # recallable before Formation finds them a home. The Episode itself stays staged, and no
+    # Topic row is created for these entries.
+    assignments = list(plan["assignments"])
+    staging_episode = plan.get("staging_episode")
+    if staging_episode is not None:
+        assignments.append(
+            {
+                "topic": unfiled_topic_snapshot(staging_episode["space_id"]),
+                "episodes": [staging_episode],
+                "topicless": True,
+            }
+        )
+        out["lanes"] = {
+            kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
+        }
     # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their
     # snapshots are complete, so the lane diff sees exactly the entries this change set edits.
     recalled_topics = {
@@ -192,8 +260,9 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     recalled_basis = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
     homes, entries = _recall_index(recalled_topics)
     revised: dict[str, set[str]] = {}
-    for assignment in plan["assignments"]:
+    for assignment in assignments:
         basis = assignment["topic"]
+        is_unfiled = bool(assignment.get("topicless"))
         proposed = deepcopy(basis)
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
@@ -201,12 +270,17 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         proposed.update(assignment.get("metadata") or {})
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
-        recall = {
-            draft_id: [(homes[eid][0], homes[eid][1], entries[eid]) for eid in ids if eid in homes]
-            for draft_id, ids in (assignment.get("recall") or {}).items()
-        }
+        kinds = {draft["draft_id"]: draft["kind"] for ep in episodes for draft in ep["drafts"]}
+        recall = (
+            {}
+            if is_unfiled
+            else {
+                draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
+                for draft_id, ids in (assignment.get("recall") or {}).items()
+            }
+        )
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
-        drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall)
+        drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall, out["warnings"])
         out["draft_entries"].update(written)
         for tid, snap in recalled_topics.items():
             if snap != snapshot_before[tid]:
@@ -260,9 +334,9 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
                 continue
             modifies_entries |= any(after.get(key) != row for key, row in before.items())
             append[field] = [row for key, row in after.items() if key not in before]
-        if basis.get("version") is None:
+        if not is_unfiled and basis.get("version") is None:
             out["created_topic_ids"].append(basis["id"])
-        if plan["episode_id"] in episode_ids:
+        if not is_unfiled and plan["episode_id"] in episode_ids:
             out["linked_topic_ids"].append(basis["id"])
         out["topics"].append(
             {
@@ -271,6 +345,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
                 "expected_version": basis.get("version"),
                 "episode_ids": episode_ids,
                 "append": append,
+                **({"topicless": True} if is_unfiled else {}),
             }
         )
         if modifies_entries or basis.get("version") is None or out["formation"]:

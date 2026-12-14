@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
@@ -86,6 +87,9 @@ def _entry_row(hit, semantic):
         "id": entry.id,
         "space_id": entry.space_id,
         "topic_ids": list(entry.topic_ids),
+        # The Topic (or per-Space unfiled bucket) this hit was ranked under; None when the
+        # entry is not filed into any Topic yet.
+        "group_id": hit.topic_id,
         "kind": entry.entry_type,
         "current": False,  # the current-conversation boost is for topics only
         "measure": 1 - hit.score if semantic else hit.score,
@@ -570,7 +574,12 @@ class RetrievalStore:
             self.db, cur, "entry", {**params, "entry_types": sorted(ENTRY_FIELDS)}
         )
         partial |= missing
-        for score, rank, row in _rank_topics(text, vec, session):
+        ranked = _rank_topics(text, vec, session)
+        unfiled = []
+        for score, rank, row in ranked:
+            if not row["topic_ids"] and row.get("group_id") is None:
+                unfiled.append((score, rank, row))
+                continue
             for topic_id in row["topic_ids"]:
                 entries[topic_id].append((score, rank, row))
 
@@ -632,6 +641,26 @@ class RetrievalStore:
             }
             current = tid in roots and roots[tid][2]["current"]
             hits.append(Hit("topics", data, -rank, current, entries=related))
+        # Entries not filed into any Topic yet are returned as themselves, not under a Topic:
+        # they have no topic name or summary to stand for, and hiding them would make a staged
+        # Episode's conclusions unreachable until Formation runs.
+        for strength, entry_rank, row in unfiled[: params["k"]]:
+            if strength < threshold:
+                continue
+            if params["filters"] and not any(
+                condition.matches(row["entry"].create_time, row["entry"].update_time)
+                for condition in params["filters"]
+            ):
+                continue
+            hits.append(
+                Hit(
+                    row["kind"] + "s",
+                    _search_entry(
+                        row["entry"], SimpleNamespace(space_id=row["space_id"]), strength
+                    ),
+                    entry_rank,
+                )
+            )
         return hits, partial
 
     def search_episodes(

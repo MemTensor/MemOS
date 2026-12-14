@@ -187,7 +187,7 @@ def test_a_sole_supporter_changing_the_value_rewrites_instead_of_conflicting():
     assert decision["conflicts"] == []
     assert any("QuantMe-work" in item["content"] for item in decision["history"])
     # The explicit-change question read the whole message, not only the quote.
-    state = writer.questions[0][0]
+    state = next(state for state, _ in writer.questions if "message" in state.get("new", {}))
     assert "调整现在的配置" in state["new"]["message"]
 
 
