@@ -39,22 +39,23 @@ class VersionConflictError(MemOSError):
 
 _TOPIC_LISTS = ("decisions", "experiences", "timeline", "sources", "anchors")
 
-# The Topic a staged Episode's entries are written to before Formation finds them a home.
-# One stable id per Space: the row is created once and every staged Episode merges into it.
-DEFAULT_TOPIC_NAME = "未归入主题"
+# A staged Episode's entries are written before Formation files the Episode into a Topic.
+# Their snapshot is only a container for the merge (ids, lists and times); the commit writes
+# the entries with an empty `topic_ids` and does not create a Topic row.
+UNFILED_TOPIC_NAME = "未归入主题"
 
 
-def default_topic_id(space_id: str) -> str:
-    return stable_entry_id("topic", f"{space_id}:default")
+def unfiled_topic_id(space_id: str) -> str:
+    return stable_entry_id("topic", f"{space_id}:unfiled")
 
 
-def default_topic_snapshot(space_id: str) -> dict:
-    """An empty Default Topic for `space_id`; `version: None` makes the commit create it."""
+def unfiled_topic_snapshot(space_id: str) -> dict:
+    """A change-set container for entries that belong to no Topic yet."""
     return {
-        "id": default_topic_id(space_id),
+        "id": unfiled_topic_id(space_id),
         "space_id": space_id,
         "version": None,
-        "topic_name": DEFAULT_TOPIC_NAME,
+        "topic_name": UNFILED_TOPIC_NAME,
         "topic_summary": "",
         "topic_description": "",
         "decisions": [],
@@ -63,7 +64,6 @@ def default_topic_snapshot(space_id: str) -> dict:
         "sources": [],
         "anchors": [],
         "anchor_keys": [],
-        "default_topic": True,
     }
 
 
@@ -235,16 +235,19 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
-    # A staged Episode has no Topic assignment yet. Its Drafts still go to the Space's Default
-    # Topic, so the conclusions and lessons are written to project_entries and can be recalled
-    # before Formation finds them a home. The Episode itself stays staged: the Default Topic is
-    # not part of its receipt and is not bound as one of its Topics.
+    # A staged Episode has no Topic assignment yet. Its Drafts are still merged and written to
+    # project_entries, with an empty topic_ids: the conclusions and lessons are readable and
+    # recallable before Formation finds them a home. The Episode itself stays staged, and no
+    # Topic row is created for these entries.
     assignments = list(plan["assignments"])
-    default_episode = plan.get("staging_episode")
-    default_topic = plan.get("default_topic")
-    if default_episode is not None and default_topic is not None:
+    staging_episode = plan.get("staging_episode")
+    if staging_episode is not None:
         assignments.append(
-            {"topic": default_topic, "episodes": [default_episode], "default_topic": True}
+            {
+                "topic": unfiled_topic_snapshot(staging_episode["space_id"]),
+                "episodes": [staging_episode],
+                "topicless": True,
+            }
         )
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
@@ -259,7 +262,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     revised: dict[str, set[str]] = {}
     for assignment in assignments:
         basis = assignment["topic"]
-        is_default = bool(assignment.get("default_topic"))
+        is_unfiled = bool(assignment.get("topicless"))
         proposed = deepcopy(basis)
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
@@ -270,7 +273,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         kinds = {draft["draft_id"]: draft["kind"] for ep in episodes for draft in ep["drafts"]}
         recall = (
             {}
-            if is_default
+            if is_unfiled
             else {
                 draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
                 for draft_id, ids in (assignment.get("recall") or {}).items()
@@ -331,11 +334,9 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
                 continue
             modifies_entries |= any(after.get(key) != row for key, row in before.items())
             append[field] = [row for key, row in after.items() if key not in before]
-        if is_default:
-            out["default_topic_id"] = basis["id"]
-        elif basis.get("version") is None:
+        if not is_unfiled and basis.get("version") is None:
             out["created_topic_ids"].append(basis["id"])
-        if not is_default and plan["episode_id"] in episode_ids:
+        if not is_unfiled and plan["episode_id"] in episode_ids:
             out["linked_topic_ids"].append(basis["id"])
         out["topics"].append(
             {
@@ -344,6 +345,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
                 "expected_version": basis.get("version"),
                 "episode_ids": episode_ids,
                 "append": append,
+                **({"topicless": True} if is_unfiled else {}),
             }
         )
         if modifies_entries or basis.get("version") is None or out["formation"]:
