@@ -118,9 +118,13 @@ class MergeWriter:
             return {"results": [{"n": 1, "decision_id": row["id"]}]}
         return self.experience
 
-    def judge(self, _scope, _state, questions):
+    def judge(self, scope, _state, questions):
         # The code decides the action: "revise" means the speaker asked for a change.
-        value = "yes" if self.decision_action == "revise" else "no"
+        # Relevance and the merge gate always pass; only the action questions vote.
+        if scope in ("dec.relevant", "dec.gate", "exp.relevant", "exp.gate"):
+            value = "yes"
+        else:
+            value = "yes" if self.decision_action == "revise" else "no"
         return {key: SimpleNamespace(value=value) for key in questions}
 
 

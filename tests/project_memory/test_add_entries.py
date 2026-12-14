@@ -15,15 +15,12 @@ from memos.project_memory.add_queue.steps import (
 from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
-from tests.project_memory.helpers import drain, extract_reply, model_hub
+from tests.project_memory.helpers import decision_gate, drain, extract_reply, model_hub
 from tests.project_memory.test_add_topics import _add, hub_for
 
 
 add_store = test_add_store.add_store
 space = test_add_topics.space
-# The judge double answers "yes" here: the statements these tests extract are decisions, and
-# an Episode continues the one before it.
-_KEEP_SCOPES = frozenset({"episode.boundary", "episode.decision.judgment"})
 
 
 def _all_steps(project_db, store, hub, **settings):
@@ -145,12 +142,27 @@ def _lane_hub():
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
-    # Continuation and judgment questions are answered "yes": the statements these tests
-    # extract are decisions, and every other question stays "no" (a "yes" on is_preference
-    # would drop the Decision draft as a preference).
-    hub.judge.side_effect = lambda scope, state, questions: {
-        q: Answer(q, "yes" if scope in _KEEP_SCOPES else "no") for q in questions
+    # Continuation is answered "yes": every Episode here follows the one before it. The
+    # decision gate keeps these statements (none is a personal preference), the staged seed is
+    # new work Formation forms, the timeline/experience the lanes record are real changes
+    # backed by this Episode, and a recalled entry is about the same matter; every other
+    # question stays "no".
+    keep = {
+        "episode.boundary",
+        "episode.formation.gate",
+        "episode.gate.timeline",
+        "episode.gate.experience",
+        "dec.relevant",
+        "dec.gate",
+        "dec.same_object",
+        "exp.relevant",
+        "exp.gate",
     }
+    hub.judge.side_effect = lambda scope, state, questions: (
+        decision_gate(questions)
+        if scope == "episode.gate.decision"
+        else {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
+    )
     return hub
 
 
@@ -206,7 +218,11 @@ def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space
             ("decision", "experience", "timeline"), "committed"
         )
     (topic,) = add_store.read_topics("s")
-    assert sorted(t["content"] for t in topic["timeline"]) == sorted([first, second])
+    # Both Episodes' timelines landed, and the seed's new conclusion carries its own record
+    # (a decision write appends one timeline row, so the Topic shows where the rule came from).
+    assert sorted(t["content"] for t in topic["timeline"]) == sorted(
+        [first, second, "member 新增结论「Pool size is 8 connections.」"]
+    )
     assert sorted(e["card"]["principle"] for e in topic["experiences"]) == sorted([first, second])
     assert topic["version"] == before["version"]  # entries never move the Topic version
     assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged

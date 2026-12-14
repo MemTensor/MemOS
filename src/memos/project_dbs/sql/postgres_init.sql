@@ -74,7 +74,7 @@ CREATE INDEX IF NOT EXISTS idx_topics_anchor_keys       ON project_memory.topics
 -- 一条条目可以挂多个主题（同一个结论被多段工作引用），因此主题是数组，不是外键。
 CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     id                  TEXT PRIMARY KEY,                       -- 条目 ID，可单独读取
-    topic_ids           TEXT[] NOT NULL,                        -- 所属主题，至少一个；一条条目可挂多个主题
+    topic_ids           TEXT[] NOT NULL DEFAULT '{}',           -- 所属主题；空表示还没有归入任何主题
     space_id            TEXT NOT NULL,                          -- 所属空间
     entry_type          TEXT NOT NULL CHECK (entry_type IN ('decision', 'experience', 'timeline')),
     status              SMALLINT NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2)),  -- 0 active / 1 archived / 2 conflict
@@ -95,7 +95,6 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
         REFERENCES project_memory.spaces (id) ON DELETE CASCADE,                    -- 删除空间时级联删除条目
     FOREIGN KEY (parent_decision_id)
         REFERENCES project_memory.project_entries (id) ON DELETE CASCADE,            -- 子行随所属决策删除；父行须为 status = 0 的决策，由存储层保证
-    CHECK (cardinality(topic_ids) > 0),                                             -- 至少挂一个主题
     CHECK (status <> 2 OR entry_type = 'decision'),                                 -- 只有决策有冲突项
     CHECK ((entry_type = 'decision' AND status <> 0) = (parent_decision_id IS NOT NULL))  -- 决策的旧结论、冲突项必须挂到所属决策
 );

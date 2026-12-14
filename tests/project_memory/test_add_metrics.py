@@ -161,9 +161,10 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
     assert open_metrics["episodes"][0]["state"] == "open"
 
     add("task-b", "b" * 100)  # The second Turn closes the Episode.
-    # S1, then S2 fails once and its retry ends the Episode skipped.
+    # S1, then S2 fails once and its retry ends the Episode skipped. Extraction asks one call
+    # per entry type plus the summary, and the retry runs that whole round again.
     assert drain(project_db, runtime.steps) == 3
-    assert len(calls) == 5
+    assert len(calls) == 8
 
     first, second = metrics("task-a"), metrics("task-b")
     (episode,) = first["episodes"]
@@ -182,15 +183,15 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
     ]
     assert episode["stages"][1]["error"] == "ModelError"
     assert episode["unfinished_stages"] == 0
-    assert episode["usage"][0]["prompt_tokens"] == 4500
+    assert episode["usage"][0]["prompt_tokens"] == 7500
     assert episode["processing_ms"] is not None and episode["buffer_ms"] is not None
 
     assert first["latency_ms"] >= second["latency_ms"] >= 0
     assert first["completed_at"] == second["completed_at"]
     a, b = first["usage"]["models"][0], second["usage"]["models"][0]
-    assert (a["prompt_tokens"], b["prompt_tokens"]) == (3375, 1125)
-    assert (a["completion_tokens"], b["completion_tokens"]) == (303, 101)
-    assert a["total_tokens"] + b["total_tokens"] == 4904
+    assert (a["prompt_tokens"], b["prompt_tokens"]) == (5625, 1875)
+    assert (a["completion_tokens"], b["completion_tokens"]) == (530, 177)
+    assert a["total_tokens"] + b["total_tokens"] == 8207
     assert first["usage"]["complete"] and second["usage"]["complete"]
     assert first["usage"]["attribution"] == "turn_characters"
     json.dumps(metrics("task-a"))  # metrics stay JSON-serializable
