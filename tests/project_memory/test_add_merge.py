@@ -6,10 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from memos.project_memory.add_merge import (
-    default_topic_id,
-    default_topic_snapshot,
     prepare_merge,
     rebase_append_only,
+    unfiled_topic_id,
 )
 from memos.project_memory.judge import ModelError
 from tests.project_memory import test_add_store
@@ -948,23 +947,22 @@ def test_an_experience_draft_does_not_read_a_recalled_decision():
     assert experience["card"]["principle"] == "先查连接池上限"
 
 
-def test_a_staged_episode_writes_its_drafts_to_the_default_topic():
+def test_a_staged_episode_writes_its_drafts_without_a_topic():
     plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
     episode = plan["assignments"][0]["episodes"][0]
     plan["assignments"] = []
     plan["staging"] = {"episode_id": "episode", "reason": "NO_CONFIRMED_TOPIC"}
     plan["staging_episode"] = episode
-    plan["default_topic"] = default_topic_snapshot("space")
 
     change = prepare_merge(Writer(), plan)
 
-    assert change["default_topic_id"] == default_topic_id("space")
-    # The Episode is not filed under the holding Topic: it stays staged.
+    # The Episode is not filed under a Topic and no Topic is created for its entries.
+    assert "default_topic_id" not in change
     assert change["linked_topic_ids"] == []
     assert change["created_topic_ids"] == []
     (edit,) = change["topics"]
-    assert edit["topic"]["id"] == default_topic_id("space")
-    assert edit["topic"]["default_topic"] is True
+    assert edit["topic"]["id"] == unfiled_topic_id("space")
+    assert edit["topicless"] is True
     (decision,) = edit["topic"]["decisions"]
     assert decision["content"] == "池大小设为 16"
     assert "draft" in change["draft_entries"]
