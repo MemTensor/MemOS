@@ -257,20 +257,22 @@ def stable_entry_id(entry_type: str, seed: str) -> str:
 
 def _new_rows(
     space_id: str,
-    topic_id: str,
+    topic_id: str | None,
     entries: list[AnyEntry],
     stamp: datetime,
     *,
     keep_ids: bool = False,
 ) -> list[tuple]:
     """Rows for new ACTIVE entries plus their decision child rows. `keep_ids` inserts an entry
-    under the id it carries (entry lanes)."""
+    under the id it carries (entry lanes). `topic_id=None` writes an entry that is not filed
+    into any Topic yet (a staged Episode's commit): its topic_ids is the empty array."""
+    topic_ids = [topic_id] if topic_id else []
     rows, children = [], []
     for entry in entries:
         entry_id = (entry.id if keep_ids else None) or new_entry_id(entry.entry_type)
         entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
         rows.append(
-            (entry_id, [topic_id], space_id, entry_type, entry_status(entry), None, content,
+            (entry_id, topic_ids, space_id, entry_type, entry_status(entry), None, content,
              chat_time, user_ids, extra, embedding, stamp, stamp)
         )  # fmt: skip
         if entry.entry_type == "decision":
@@ -285,7 +287,7 @@ def _new_rows(
 
 def _child_row(
     space_id: str,
-    topic_id: str,
+    topic_id: str | None,
     decision_id: str,
     status: EntryStatus,
     card: DecisionCard | ConflictCard,
@@ -293,10 +295,35 @@ def _child_row(
 ) -> tuple:
     content, chat_time, user_ids, extra, embedding = _card_values(card)
     return (
-        new_entry_id("decision"), [topic_id], space_id, "decision", int(status), decision_id,
-        content,
-        chat_time, user_ids, extra, embedding, stamp, stamp,
+        new_entry_id("decision"), [topic_id] if topic_id else [], space_id, "decision",
+        int(status), decision_id, content, chat_time, user_ids, extra, embedding, stamp,
+        stamp,
     )  # fmt: skip
+
+
+def write_unfiled_entries(
+    cursor: Any,
+    space_id: str,
+    entries: list[AnyEntry],
+    now: datetime | None = None,
+    schema: str = SCHEMA,
+) -> list[str]:
+    """Write new entries that belong to no Topic (a staged Episode's commit).
+
+    They are first-class rows: readable by id, recallable across the Space, and attached to a
+    Topic later by `_attach_unfiled_entries` when Formation files their Episode. Returns the
+    ids written.
+    """
+    if not entries:
+        return []
+    with tuple_cursor(cursor) as cur:
+        stamp = now
+        if stamp is None:
+            cur.execute("SELECT clock_timestamp()")
+            stamp = cur.fetchone()[0]
+        rows = _new_rows(space_id, None, entries, stamp)
+        _insert_rows(cur, rows, schema)
+    return [row[0] for row in rows if row[6] is None]
 
 
 def _replace_children(
@@ -681,9 +708,14 @@ def forget_topics(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> No
             WHERE c.parent_decision_id = p.id AND c.topic_ids && %s::text[]""",
         (gone,),
     )
-    # Entries whose every Topic goes away are removed here, not trimmed to an empty array
-    # (the table requires at least one Topic); the archived/conflict children cascade.
-    cursor.execute(f"DELETE FROM {schema}.project_entries WHERE topic_ids <@ %s::text[]", (gone,))
+    # Entries whose every Topic goes away are removed here. An entry that is not filed into
+    # any Topic (`topic_ids = '{}'`, a staged Episode's commit) is not a "leftover" of this
+    # delete: the empty array is contained in every array, so it is excluded explicitly.
+    cursor.execute(
+        f"""DELETE FROM {schema}.project_entries
+            WHERE cardinality(topic_ids) > 0 AND topic_ids <@ %s::text[]""",
+        (gone,),
+    )
     for table in ("project_entries", "episodes"):
         cursor.execute(
             f"""UPDATE {schema}.{table}

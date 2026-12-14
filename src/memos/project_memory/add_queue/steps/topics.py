@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import random
 
-from copy import deepcopy
 from datetime import timedelta
 from typing import Any
 
@@ -30,8 +29,6 @@ from memos.project_memory.add_index import index_changeset, ranked_topics
 from memos.project_memory.add_merge import (
     VersionConflictError,
     attach_metadata,
-    default_topic_id,
-    default_topic_snapshot,
     prepare_merge,
 )
 
@@ -91,17 +88,10 @@ class TopicStep(AddStep):
                 return AddResult(target=AddStage.DONE)
             plan = attach_metadata(self.ctx.hub, plan)
             return AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
-        # A staged Episode has no Topic yet. Its Drafts are merged into the Space's Default
-        # Topic so they are written to project_entries and can be recalled before Formation.
-        existing = next(
-            (topic for topic in topics if topic["id"] == default_topic_id(job.space_id)), None
-        )
+        # A staged Episode has no Topic yet. Its Drafts are still merged and written to
+        # project_entries with no topic, so they can be recalled before Formation files the
+        # Episode; no holding Topic is created.
         plan["staging_episode"] = episode
-        plan["default_topic"] = (
-            {**deepcopy(existing), "default_topic": True}
-            if existing is not None
-            else default_topic_snapshot(job.space_id)
-        )
         changeset = index_changeset(
             prepare_merge(self.ctx.hub, plan),
             self.ctx.embedder,
