@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 CHATTER_SCOPE = "episode.chatter"
 DECISION_SCOPE = "episode.gate.decision"
 EXPERIENCE_SCOPE = "episode.gate.experience"
+TIMELINE_SCOPE = "episode.gate.timeline"
 
 # Only chatter, thanks, acknowledgement and sign-off: nothing worth recording.
 CHATTER_QUESTION = (
@@ -165,3 +166,39 @@ def experience_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
 def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
     """An explicit no drops the card; unsure keeps it as a candidate."""
     return _yes(answers, f"usable:{draft['draft_id']}", True)
+
+
+# A progress entry is a change someone made, not a fact the Agent read.
+TIMELINE_QUESTION = (
+    "`drafts` 里 id 为 `{draft_id}` 的 timeline，是否是成员发言或本段 Agent 的实际修改造成的"
+    "可核对状态变化（文件、代码、配置或任务状态确实变了），而不是 Agent 阅读已有代码后说出的"
+    "行为描述、例行中间状态（跑一条命令、看一个文件、列目录）或工具输出本身的复述？"
+)
+
+
+def timeline_state(drafts: list[dict]) -> dict[str, Any]:
+    return {
+        "drafts": [
+            {
+                "id": draft["draft_id"],
+                "content": (draft.get("content") or "")[:400],
+                "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
+            }
+            for draft in drafts
+        ]
+    }
+
+
+def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
+    return {
+        f"state_change:{draft['draft_id']}": _noul(
+            TIMELINE_QUESTION.format(draft_id=draft["draft_id"])
+        )
+        for draft in drafts
+    }
+
+
+def drop_timeline(answers: dict[str, Answer], draft: dict) -> bool:
+    """An explicit no drops the entry; unsure or no answer keeps it."""
+    answer = answers.get(f"state_change:{draft['draft_id']}")
+    return answer is not None and answer.value != "unsure" and not answer.is_yes

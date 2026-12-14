@@ -46,7 +46,7 @@ def test_entry_types_are_read_once_and_overridable(monkeypatch):
 
 # ---------- extraction ----------
 _DECISION_RULE = "decision 只记范围内的规则"
-_TIMELINE_RULE = "timeline 记 Agent 在这一段里明确报告的可验证结果"
+_TIMELINE_RULE = "timeline 只记这一段里重要的状态变化"
 _EXPERIENCE_RULE = "experience 记排查或试错后得到的、可复用的做法"
 _RULES = {"decision": _DECISION_RULE, "timeline": _TIMELINE_RULE, "experience": _EXPERIENCE_RULE}
 
