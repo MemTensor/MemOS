@@ -50,6 +50,7 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.content.witnessed.timeline": "segment",
     "episode.chatter": "chatter",
     "episode.gate.decision": "gate.decision",
+    "episode.gate.timeline": "gate.decision",
     "episode.quote.semantic.decision": "gate.decision",
     "episode.content.witnessed.decision": "gate.decision",
     "episode.gate.experience": "gate.experience",
