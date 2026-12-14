@@ -10,7 +10,7 @@ const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: 
 const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', time: 'all', from: '', to: '' };
 const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
 let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
-let projectOptions = [], projectLoad = 0, projectPoll;
+let projectOptions = [], projectLoad = 0;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
 let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
@@ -19,6 +19,30 @@ let selectedProject, sessionRequest = 0;
 const traceProjectMemory = new Map();
 let traceTime = 'all', traceDates = { from: '', to: '' };
 let serviceError = '';
+let reconnectTimer, reconnectAttempt = 0, disconnected = false;
+function queueReconnect() {
+  disconnected = true;
+  if (reconnectTimer || !globalThis.setTimeout) return;
+  const delay = Math.min(1000 * 2 ** Math.min(reconnectAttempt++, 5), 30000);
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = undefined;
+    try { await reload(); disconnected = false; reconnectAttempt = 0; }
+    catch (error) { connectionError(error); }
+  }, delay);
+}
+function connectionError(error) {
+  setText($('#connection'), serviceError ? t("后台服务需更新") : t("本地服务连接失败"));
+  $('#connection').className = 'badge error'; notify(errorText(error.message), true);
+  if (!serviceError) queueReconnect();
+}
+async function monitorConnection() {
+  try {
+    const health = await api('/api/health');
+    if (health.state && health.state !== 'ready') throw new Error('Local service is upgrading');
+    if (disconnected) { await reload(); disconnected = false; reconnectAttempt = 0; }
+  } catch (error) { connectionError(error); }
+  setTimeout(monitorConnection, 10000);
+}
 let overviewTab = 'summary', diagnosticPage = 1, diagnosticListRequest = 0, diagnosticRequest = 0;
 let selectedDiagnostic, diagnosticTrigger, settingsTrigger;
 const pageInfo = {
@@ -49,7 +73,11 @@ function pageNotifier() {
   };
 }
 async function api(path, body, method = 'POST') {
-  const response = await fetch(path, body === undefined ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let response;
+  try {
+    response = await fetch(path, { ...(body === undefined ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), signal: globalThis.AbortSignal?.timeout(10000) });
+  } catch (error) { queueReconnect(); throw error; }
+  if (response.status === 503) queueReconnect();
   const result = await response.json();
   if (!response.ok) {
     const error = new Error(result.error?.message ?? result.error ?? result.message ?? `请求失败：${response.status}`);
@@ -103,7 +131,6 @@ async function reload() {
   if (name !== 'sessions') sessionRequest++;
   memoryListRequest++; memoryDetailRequest++;
   if (name !== 'memories' && $('#memory-dialog').open) $('#memory-dialog').close();
-  if (projectPoll) { clearTimeout(projectPoll); projectPoll = undefined; }
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
   setText($('#page-title'), pageInfo[name]);
@@ -111,10 +138,11 @@ async function reload() {
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
-    if (health.apiVersion !== 15) {
+    if (health.apiVersion !== 17 && !health.supportedApiVersions?.includes(17)) {
       serviceError = '后台服务版本已过期，请重新打开 Viewer 更新服务。';
       throw new Error(serviceError);
     }
+    if (health.state && health.state !== 'ready') throw new Error('Local service is upgrading');
     if (name === 'memories') return loadMemoryTopics(memory.topics?.current ?? 1, true);
     const [nextState, nextConfig, nextAdapters] = await Promise.all([
       name === 'projects' ? api('/api/bind').then(bindings => ({ bindings }))
@@ -442,72 +470,13 @@ function renderProjects() {
   const report = pageNotifier();
   const loading = loadProjectOptions().catch(error => report(errorText(error.message), true));
   renderBindings();
-  pollProjects();
   return loading;
 }
 function renderBindings() {
   const list = clear('#project-list'), bindings = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
   setText($('#binding-count'), bindings.length);
-  if (bindings.length) list.append(projectBindingTable(bindings, adapters, openProjectSpaces,
-    (scope, trigger) => changeHistory(scope, trigger, false), (scope, trigger) => changeHistory(scope, trigger, true)));
+  if (bindings.length) list.append(projectBindingTable(bindings, adapters, openProjectSpaces));
   else empty(list, t("暂无绑定关系"));
-}
-function pollProjects() {
-  if (projectPoll) clearTimeout(projectPoll);
-  projectPoll = undefined;
-  if (pageName() !== 'projects' || !(state.bindings ?? []).some(({history}) => history?.uploading
-    || ['pending', 'scanning'].includes(history?.status)
-    || history?.automatic?.some(job => job.phase === 'scan' || job.phase === 'upload'))) return;
-  projectPoll = setTimeout(async () => {
-    projectPoll = undefined;
-    const request = reloadRequest;
-    try {
-      const bindings = await api('/api/bind');
-      if (pageName() !== 'projects' || request !== reloadRequest) return;
-      state = { ...state, bindings }; renderBindings();
-    } catch (error) { if (pageName() === 'projects' && request === reloadRequest) notify(errorText(error.message), true); }
-    pollProjects();
-  }, 2000);
-}
-function confirmHistoryUpload(scope) {
-  const dialog = $('#history-upload-dialog');
-  setText($('#history-upload-project'), scope.name);
-  setText($('#history-upload-count'), t("{0} 条独立轨迹记录", scope.history.pending));
-  dialog.returnValue = '';
-  return new Promise(resolve => {
-    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'upload'), { once: true });
-    dialog.showModal(); $('#history-upload-cancel').focus();
-  });
-}
-async function changeHistory(scope, trigger, scan) {
-  const report = pageNotifier();
-  await action(trigger, async () => {
-    if (!scan) {
-      const bindings = await api('/api/bind');
-      const current = bindings.find(item => item.id === scope.id);
-      if (!current?.spaceIds?.length) throw new Error('当前绑定已变化，请刷新后重试');
-      state = { ...state, bindings }; scope = current;
-      if (!scope.history?.canUpload || scope.history.uploading) { renderBindings(); return; }
-      const confirmCount = scope.history.historyUploadConfirmCount;
-      if (!Number.isSafeInteger(confirmCount) || confirmCount <= 0) throw new Error('请重新打开 Viewer 更新后台后再上传');
-      if (scope.history.pending > confirmCount && !await confirmHistoryUpload(scope)) { renderBindings(); return; }
-    }
-    setText(trigger, scan ? t("扫描中…") : t("上传中…"));
-    scope.history = { ...scope.history, ...(scan ? { status: 'scanning' } : { uploading: true, canUpload: false, uploadError: undefined }) };
-    pollProjects();
-    let failure;
-    try { await api(`/api/projects/${encodeURIComponent(scope.id)}/history${scan ? '/scan' : ''}`, {}); }
-    catch (error) { failure = error.message; }
-    try { state = { ...state, bindings: await api('/api/bind') }; }
-    catch (error) { failure ??= error.message; }
-    const current = state.bindings?.find(item => item.id === scope.id) ?? scope;
-    if (failure) current.history = { ...current.history, uploading: false,
-      ...(scan ? { status: 'failed', error: failure } : { uploadError: failure }) };
-    failure ??= scan ? current.history?.error : current.history?.uploadError;
-    report(failure ?? (scan ? t("历史会话扫描已执行。") : current.history?.uploading ? t("历史正在分批上传。") : t("历史上传已完成。")), !!failure);
-    if (pageName() === 'projects') renderBindings();
-    pollProjects();
-  });
 }
 function openProjectSpaces(project, trigger) {
   const dialog = el('dialog', '', 'trace-drawer space-drawer'), header = el('header', '', 'drawer-header');
@@ -953,16 +922,19 @@ function updateApiKeyVisibility(visible = false) {
   attr(toggle, 'aria-pressed', String(visible));
   toggle.disabled = !key.value && (!config.keyConfigured || clearSavedKey);
 }
+function configuredBaseUrl() {
+  return (config.baseUrl ?? '').replace(/\/api\/openmem\/v1\/?$/, '');
+}
 function renderSettings() {
   const form = $('#config-form');
+  form.elements.baseUrl.value = configuredBaseUrl();
   form.elements.userId.value = config.userId ?? '';
-  form.elements.historyUploadConfirmCount.value = config.historyUploadConfirmCount ?? '';
   form.elements.historyLookbackUnit.value = config.historyLookback.unit;
   form.elements.historyLookbackCount.value = config.historyLookback.count;
   form.elements.historyLookbackCount.max = config.historyLimits[config.historyLookback.unit];
   form.elements.historyTurnLimit.value = config.historyTurnLimit;
   form.elements.historyTurnLimit.max = config.historyLimits.turns;
-  setText($('#history-upload-settings-hint'), t("新绑定的 Space 会自动上传所选范围内最近完成的对话，最多回溯 {0} 个月。", config.historyLimits.months));
+  setText($('#automatic-history-settings-hint'), t("新绑定的 Space 会自动上传所选范围内最近完成的对话，最多回溯 {0} 个月。", config.historyLimits.months));
   clearSavedKey = false;
   keyVisibilityRequest++; revealedSavedKey = null;
   form.elements.apiKey.value = '';
@@ -1038,7 +1010,7 @@ async function openDiagnostic(id) {
 async function toggleUpload() {
   const report = pageNotifier();
   await api('/api/config', { paused: !config.paused }, 'PUT'); await reload();
-  report(config.paused ? t("上传已暂停。采集继续保留在本地。") : t("已恢复自动上传。暂停期间的轮次可在项目页手动上传。"));
+  report(config.paused ? t("上传已暂停。采集继续保留在本地。") : t("已恢复自动上传。暂停期间的轮次继续保留在本地。"));
 }
 
 window.addEventListener('hashchange', () => {
@@ -1205,16 +1177,17 @@ $('#config-form').addEventListener('submit', (event) => {
   return action(form.querySelector('button[type="submit"]'), async () => {
     try {
       const body = {
-        historyUploadConfirmCount: Number(form.elements.historyUploadConfirmCount.value),
         historyLookback: { count: Number(form.elements.historyLookbackCount.value), unit: form.elements.historyLookbackUnit.value },
         historyTurnLimit: Number(form.elements.historyTurnLimit.value),
       };
+      const baseUrl = form.elements.baseUrl.value.trim();
+      if (baseUrl !== configuredBaseUrl()) body.baseUrl = baseUrl;
       if (form.elements.apiKey.value && form.elements.apiKey.value !== revealedSavedKey || clearSavedKey) {
         body.apiKey = form.elements.apiKey.value;
         body.authMode = 'token';
       }
       config = await api('/api/config', body, 'PUT');
-      if (Object.hasOwn(body, 'apiKey')) {
+      if (Object.hasOwn(body, 'apiKey') || Object.hasOwn(body, 'baseUrl')) {
         memoryListRequest++; memoryDetailRequest++;
         if ($('#memory-dialog').open) $('#memory-dialog').close();
         memory.topics = null; memoryFilters.agent = ''; memoryFilters.project = '';
@@ -1297,4 +1270,5 @@ $('#export-diagnostics').addEventListener('click', event => action(event.current
   link.href = url; link.download = 'memos-project-memory-diagnostics.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }));
 
-reload().catch((error) => { setText($('#connection'), serviceError ? t("后台服务需更新") : t("本地服务连接失败")); $('#connection').className = 'badge error'; notify(errorText(error.message), true); });
+reload().catch(connectionError);
+setTimeout(monitorConnection, 10000);

@@ -134,14 +134,19 @@ test('Cursor preserves third-party Skill reads and uploads unresolved calls with
   }
 });
 
-test('Cursor retains overlapping rounds for manual history across restart and delayed transcript completion', async t => {
+test('Cursor keeps pause-overlapping rounds local across restart and exposes them only to a later automatic history selection', async t => {
   const f = await fixture(t);
+  const nativeTimes = new Map<string, string>();
+  const timed = (role: string, text: string) => {
+    const timestamp = new Date().toISOString(); nativeTimes.set(text, timestamp);
+    return { ...native(role, text), timestamp };
+  };
   const submit = async (key: string) => {
     await f.hook('beforeSubmitPrompt', { prompt: key }, key);
-    await appendFile(f.path, line(native('user', key)));
+    await appendFile(f.path, line(timed('user', key)));
   };
   const finish = async (key: string) => {
-    await appendFile(f.path, line(native('assistant', key + ' answer')) + line({ type: 'turn_ended', status: 'success' }));
+    await appendFile(f.path, line(timed('assistant', key + ' answer')) + line({ type: 'turn_ended', status: 'success' }));
     await f.hook('stop', { status: 'completed' }, key);
   };
   await submit('crossing');
@@ -152,7 +157,7 @@ test('Cursor retains overlapping rounds for manual history across restart and de
   await f.service.sync();
   f.restart();
   f.service.configure({ paused: false });
-  await appendFile(f.path, line(native('assistant', 'paused answer')) + line({ type: 'turn_ended', status: 'success' }));
+  await appendFile(f.path, line(timed('assistant', 'paused answer')) + line({ type: 'turn_ended', status: 'success' }));
   await f.service.sync();
   assert.equal(f.uploads.length, 0);
   await submit('resumed');
@@ -160,13 +165,13 @@ test('Cursor retains overlapping rounds for manual history across restart and de
   await f.service.sync();
   assert.deepEqual(f.uploads.flatMap(body => body.messages.map(m => m.content)), ['resumed', 'resumed answer']);
   const scope = f.service.store.memory.all()[0]!;
-  await f.service.history.scan(scope.id);
-  assert.equal(f.service.deliveries.historyPending(scope.id, f.service.history.catalog(scope.id)), 4);
-  await f.service.uploadHistory(scope.id);
-  await f.service.uploadHistory(scope.id);
-  const history = f.uploads.slice(1).flatMap(body => body.messages.map(m => m.content));
-  assert.deepEqual(history, ['crossing', 'crossing answer', 'paused', 'paused answer']);
-  assert.equal(f.service.deliveries.historyPending(scope.id, f.service.history.catalog(scope.id)), 0);
+  const selection = await f.service.history.selectTurns(scope.id, '2000-01-01T00:00:00.000Z', new Date(Date.now() + 1000).toISOString(), 10);
+  const records = (await f.service.history.materializeSelected(scope.id, selection.turns, new Date(Date.now() + 1000).toISOString())).records;
+  const materialized = records.map(record => JSON.parse(String(f.service.store.row('SELECT message FROM traces WHERE sourceId=source_key(?)', record.sourceId)!.message)));
+  const text = (message: { content: string | { text?: string }[] }) => typeof message.content === 'string' ? message.content : message.content.map(part => part.text ?? '').join('');
+  assert.deepEqual(materialized.map(text), ['crossing', 'crossing answer', 'paused', 'paused answer', 'resumed', 'resumed answer']);
+  assert.ok(materialized.every(message => message.chat_time === nativeTimes.get(text(message))));
+  assert.deepEqual(f.uploads.flatMap(body => body.messages.map(m => m.content)), ['resumed', 'resumed answer']);
 });
 
 test('Cursor rolls back a failed finalization including Hook replacement and retries the same receipt once', async t => {

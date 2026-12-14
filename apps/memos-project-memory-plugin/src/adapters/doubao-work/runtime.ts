@@ -76,7 +76,7 @@ export class DoubaoRuntime {
     for (const session of this.store.rows("SELECT id,nativeSessionId,cwd,objectId,titleRevision FROM sessions WHERE agentType='doubao-work'")) {
       const title = this.host.sessionTitle(String(session.nativeSessionId), String(session.cwd));
       if (!title || title.version <= Number(session.titleRevision ?? -1)) continue;
-      const scope = this.store.memory.forSession({agentType:'doubao-work', objectId:String(session.objectId)});
+      const scope = this.store.memory.forSession({agentType:'doubao-work', objectId:String(session.objectId), cwd:String(session.cwd)});
       if (scope?.root === session.cwd) this.store.setSessionTitle(String(session.id), title.name, title.version);
     }
   }

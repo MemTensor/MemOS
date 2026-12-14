@@ -74,3 +74,54 @@ test('Shell accepts quoted multi-line writes and never rewrites permission reque
   assert.equal(await codexShellHook('PreToolUse',{...hook,tool_input:{command:direct,sandbox_permissions:'require_escalated'}},register),undefined);
   assert.equal(seen.length,0);
 });
+
+test('missing Codex shell receipts report confirmed PreToolUse hook problems with actionable codes', async () => {
+  for (const [reason, code, message] of [
+    ['untrusted', 'CODEX_HOOK_APPROVAL_REQUIRED', /Review hooks/],
+    ['disabled', 'CODEX_HOOK_DISABLED', /enable/i],
+    ['missing', 'CODEX_HOOK_MISSING', /update.*integration/i],
+  ] as const) {
+    const paths: string[] = [];
+    const route: Request = async <T>(path: string, body: unknown) => {
+      paths.push(path);
+      if (path === '/api/codex-shell-context') return {context: ''} as T;
+      assert.equal(path, '/api/adapters/codex-cli/authorization');
+      assert.equal(body, undefined, 'reuse the read-only GET endpoint');
+      return {status: 'pending', issues: [{eventName: 'PreToolUse', reason}]} as T;
+    };
+    const result = await codexShellCommand(args, host, route);
+    assert.equal(result?.status, 'CONTEXT_MISSING');
+    assert.deepEqual(result?.error, {code, message: result?.error?.message});
+    assert.match(result?.error?.message ?? '', message);
+    assert.deepEqual(paths, ['/api/codex-shell-context', '/api/adapters/codex-cli/authorization']);
+    paths.length = 0;
+    const withoutCallId = await codexShellCommand(args, {CODEX_THREAD_ID: 'thread-a'}, route);
+    assert.equal(withoutCallId?.error?.code, code);
+    assert.deepEqual(paths, ['/api/adapters/codex-cli/authorization']);
+  }
+});
+
+test('missing receipts do not blame Hook authorization without a confirmed PreToolUse issue', async () => {
+  for (const authorization of [
+    {status: 'active'}, {status: 'unknown'}, {status: 'pending'},
+    {status: 'pending', issues: [{eventName: 'Stop', reason: 'untrusted'}]},
+    new Error('inventory unavailable'),
+  ]) {
+    const route: Request = async <T>(path: string) => {
+      if (path === '/api/codex-shell-context') return {context: ''} as T;
+      assert.equal(path, '/api/adapters/codex-cli/authorization');
+      if (authorization instanceof Error) throw authorization;
+      return authorization as T;
+    };
+    const result = await codexShellCommand(args, host, route);
+    assert.equal(result?.status, 'CONTEXT_MISSING');
+    assert.equal(result?.error?.code, 'CODEX_SHELL_CONTEXT_MISSING');
+    assert.doesNotMatch(result?.error?.message ?? '', /must.*trust|approval.*required/i);
+  }
+});
+
+test('conflicting Codex identities are distinguished before any ticket or authorization request', async () => {
+  const route: Request = async () => { throw new Error('must not request'); };
+  const result = await codexShellCommand(args, {...host, CODEX_SESSION_ID: 'other'}, route);
+  assert.equal(result?.error?.code, 'CODEX_IDENTITY_MISMATCH');
+});

@@ -47,18 +47,16 @@ import { Configuration } from '../../src/config/config.ts';
           if (path === 'add/message' && input.space_ids[0] === 'B') { failed++; throw new Error('offline'); }
           return call(path, input);
       };
-      service.deliveries.queueHistory(project.scopeId, ['A', 'B'], [item]);
+      for (const space of ['A', 'B']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
       await service.sync(); assert.equal(failed, 1);
-      assert.equal(service.deliveries.historyPending(project.scopeId, [item]), 1);
-      assert.equal(service.deliveries.historyRunning(project.scopeId), true);
-      assert.equal(service.deliveries.historyError(project.scopeId), undefined);
+      assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='A' AND status='accepted'")?.n, 1);
       const queued = service.store.row("SELECT * FROM batch_deliveries WHERE spaceId='B'")!;
       assert.equal(queued.status, 'pending');
       assert.match(String(queued.error), /offline/);
       assert.ok(Number(queued.nextRunAt) > Date.now());
       await service.sync(); assert.equal(failed, 1);
       // A duplicate enqueue preserves the existing attempt and its retry deadline.
-      service.deliveries.queueHistory(project.scopeId, ['A', 'B'], [item]);
+      for (const space of ['A', 'B']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
       assert.deepEqual(service.store.rows("SELECT * FROM batch_deliveries WHERE spaceId='B'"), [queued]);
       service.cloud.call = call;
       service.store.bind(project.scopeId, 'C', service.config.value.baseUrl);
@@ -67,8 +65,8 @@ import { Configuration } from '../../src/config/config.ts';
       t.mock.timers.tick(1);
       await service.sync();
       assert.deepEqual(uploads.map(upload => upload.space_ids), [['A'], ['B']]);
-      assert.equal(service.deliveries.historyPending(project.scopeId, [item]), 1);
-      assert.equal(service.deliveries.historyError(project.scopeId), undefined);
+      assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='B' AND status='accepted'")?.n, 1);
+      assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='C'")?.n, 0);
   });
 
   test('live claims recheck the whole turn when late evidence overlaps a pause, even across multiple pauses', async t => {
@@ -92,7 +90,8 @@ import { Configuration } from '../../src/config/config.ts';
       assert.equal(service.deliveries.ready(queued), undefined);
       await service.sync();
       assert.equal(uploads.length, 0);
-      assert.equal(service.deliveries.historyPending(project.scopeId, [item, { ...item, sourceId: 'late' }]), 2);
+      assert.equal(service.store.row('SELECT COUNT(*) n FROM traces')?.n, 2);
+      assert.equal(service.store.row("SELECT status FROM batch_deliveries WHERE batchId=?", queued.batchId)?.status, 'cancelled');
   });
 }
 
@@ -133,7 +132,7 @@ import { Configuration } from '../../src/config/config.ts';
       assert.deepEqual(f.calls, ['add/message']);
       assert.deepEqual(f.service.deliveries.queueUsage(), { targets: 0, bytes: 0 });
       assert.equal(f.service.deliveries.nextRun(), undefined);
-      assert.equal(f.service.deliveries.historyRunning(f.project.scopeId), false);
+      assert.equal(f.service.deliveries.nextPending(), undefined);
       await f.service.sync();
       f.reopen(); await f.service.sync();
       assert.deepEqual(f.calls, ['add/message']);
@@ -269,7 +268,7 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       t.mock.timers.tick(5000); f.reopen();
       const recovered = f.store.row('SELECT * FROM batch_deliveries')!;
       assert.equal(recovered.status, 'blocked');
-      assert.match(String(recovered.error), /上传结果不确定/);
+      assert.match(String(recovered.error), /上传结果待核对/);
       assert.equal(recovered.attempts, 1);
       assert.equal(recovered.enqueuedAt, task.enqueuedAt);
       assert.equal(f.store.row('SELECT status FROM batches')!.status, 'blocked');

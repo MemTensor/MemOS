@@ -35,10 +35,10 @@ export function prepareRequest(config: CloudConnection, endpoint: string, body: 
 }
 
 /** The engineering API wraps all operation data in an object. */
-export function responseData(endpoint: string, data: unknown): Record<string, any> {
+export function responseData(endpoint: string, data: unknown, structured = false): Record<string, any> {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('MemOS ' + endpoint + ' data format is invalid');
     const result = { ...object(data) };
-    if (endpoint === 'search/memory') {
+    if (endpoint === 'search/memory' && !structured) {
         const project = projectSearchContent(result.project_detail_list), personal = personalSearchContent(result);
         return { content: [personal && '个人记忆\n' + personal, project && '项目记忆\n' + project].filter(Boolean).join('\n\n') };
     }

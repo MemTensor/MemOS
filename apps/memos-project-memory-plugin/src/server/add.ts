@@ -3,7 +3,7 @@ import type { Message } from '../adapters/types.ts';
 import { messageRequest } from '../cloud/upload.ts';
 import { connectionError, connectionIdentity } from '../config/config.ts';
 import type { PluginService } from './service.ts';
-import { personalMemory } from './personal.ts';
+import { contextScope, personalMemory } from './personal.ts';
 
 type Delivery =
     | { spaceId: string; status: 'accepted'; taskId: string }
@@ -47,7 +47,7 @@ function addMessages(body: Record<string, unknown>): Message[] | undefined {
     return result.length ? result : undefined;
 }
 
-export async function addMemory(service: PluginService, body: Record<string, unknown>): Promise<AddResult> {
+export async function addMemory(service: PluginService, body: Record<string, unknown>, beforeSubmit?: () => void): Promise<AddResult> {
     if (!body || typeof body !== 'object' || Array.isArray(body)
         || Object.keys(body).some(key => !['text', 'input', 'spaceId', 'context'].includes(key)))
         return fail('INVALID_INPUT', 'Write request contains unsupported fields');
@@ -60,8 +60,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
     if (!identity) return fail('CONTEXT_MISSING', 'Valid current host identity is missing');
     const { store, cloud, config } = service;
     const { agentType, nativeSessionId, nativeTurnId, cwd } = identity;
-    const known = store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', agentType, nativeSessionId);
-    const scope = known ? store.memory.get(String(known.objectId)) : store.memory.resolve(agentType, cwd, false);
+    const scope = contextScope(service, identity);
     if (!scope?.spaceIds.length && !spaceId) {
         const result = await personalMemory(service, { command: 'add', input: { messages }, context: body.context });
         const receipt = object(object(result.data).data ?? result.data);
@@ -96,6 +95,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
             continue;
         }
         try {
+            beforeSubmit?.();
             const receipt = await cloud.call<{ task_id: string }>('add/message', messageRequest(config.value.userId, session, id, messages),
                 { scopeId: scope.id, projectId: scope.projectId, agentType, sessionId: session.id, conversationId: turn ? String(turn.id) : null, spaceId: id });
             deliveries.push({ spaceId: id, status: 'accepted', taskId: receipt.task_id });

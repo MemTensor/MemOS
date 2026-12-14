@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { CodexSnapshot } from '../adapters/codex-cli/types.ts';
 import { Store } from '../storage/store.ts';
 import { HistoryService, type SelectedHistoryTurn } from './history.ts';
-import type { CodexCaptureOptions } from './codex-capture.ts';
+import { CodexCapture, type CodexCaptureOptions, type CodexReadRequest } from './codex-capture.ts';
+import { Configuration } from '../config/config.ts';
 
 export interface HistoryReadRequest {
     jobId: number;
@@ -39,8 +40,17 @@ async function readGroup(request: HistoryReadRequest, group: {session?: Selected
     }
     return result;
 }
-parentPort!.on('message', async (request: HistoryReadRequest) => {
+let capture: CodexCapture | undefined;
+async function handle(request: HistoryReadRequest | CodexReadRequest) {
     try {
+        if ('id' in request) {
+            // Reuse the caller's snapshot without reading or writing configuration files.
+            store.config = request.config ? Object.assign(Object.create(Configuration.prototype), {value: request.config}) : undefined;
+            capture ??= new CodexCapture(store, options);
+            const result = 'capture' in request ? await capture.plan(request.forceDiscovery) : await capture.lookup(request);
+            parentPort!.postMessage({id: request.id, result, headers: capture.sourceHeaders});
+            return;
+        }
         const assertActive = () => {
             if (!store.row('SELECT 1 FROM auto_history_jobs WHERE id=? AND cutoff=?',request.jobId,request.cutoff))
                 throw new Error('自动历史上传任务已结束');
@@ -51,6 +61,10 @@ parentPort!.on('message', async (request: HistoryReadRequest) => {
             : await history.selectTurns(scopeId, selection.from, cutoff, selection.limit, assertActive);
         parentPort!.postMessage({result});
     } catch (error) {
-        parentPort!.postMessage({error: error instanceof Error ? error.message : String(error)});
+        parentPort!.postMessage({...('id' in request ? {id: request.id} : {}), error: error instanceof Error ? error.message : String(error)});
     }
+}
+let reading = Promise.resolve();
+parentPort!.on('message', (request: HistoryReadRequest | CodexReadRequest) => {
+    reading = reading.then(() => handle(request));
 });

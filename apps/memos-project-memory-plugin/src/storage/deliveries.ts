@@ -44,7 +44,7 @@ CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
 
         // A process may have exited after cloud acceptance but before saving its receipt.
         for (const delivery of this.store.rows("SELECT * FROM batch_deliveries WHERE status='sending'"))
-            this.update(delivery, { status: 'blocked', error: '上传期间服务退出，上传结果不确定；请核验结果后显式补传' });
+            this.update(delivery, { status: 'blocked', error: '上传期间服务退出，上传结果待核对；已停止自动重试并保留原快照' });
         for (const delivery of this.store.rows("SELECT * FROM batch_deliveries WHERE status='accepted' AND NULLIF(TRIM(taskId),'') IS NULL"))
             this.update(delivery, { status: 'processing-failed', error: '已接收的上传缺少有效 task_id，无法查询处理结果；保留接收记录以避免重复上传' });
         this.settleAccepted();
@@ -259,7 +259,7 @@ WHERE t.traceId=? AND d.baseUrl=? AND d.connectionId=(SELECT connectionId FROM b
             if (this.store.row("SELECT 1 FROM batch_deliveries WHERE batchId=? AND kind='history'", batch.id)) continue;
             if (!scope || batch.connectionId !== scope.connectionId || batch.conversationId && this.store.creation.turnExcluded(batch.sessionId, batch.conversationId)) {
                 if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id))
-                    this.store.updateBatch(batch.id, { status: 'manual' });
+                    this.store.updateBatch(batch.id, { status: 'local_only' });
                 continue;
             }
             const targets = (batch.spaceIds ?? scope.spaceIds).filter(id => scope.spaceIds.includes(id));
@@ -268,7 +268,7 @@ WHERE t.traceId=? AND d.baseUrl=? AND d.connectionId=(SELECT connectionId FROM b
             const rows = this.rowsForBatch(batch);
             if (this.overlapsUploadPause(batch, rows)) {
                 if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id))
-                    this.store.updateBatch(batch.id, { status: 'manual' });
+                    this.store.updateBatch(batch.id, { status: 'local_only' });
                 continue;
             }
             this.indexBatch(batch, rows);
@@ -277,7 +277,7 @@ WHERE t.traceId=? AND d.baseUrl=? AND d.connectionId=(SELECT connectionId FROM b
             for (const spaceId of targets) {
                 if (seen.has(spaceId)) continue;
                 if (!this.store.creation.liveRowsAllowed(batch.sessionId, spaceId, scope.baseUrl, rows)) continue;
-                // A newly attached Space receives old content only after the user asks.
+                // Older content for a newly attached Space is owned by its automatic history manifest.
                 const binding = this.store.row('SELECT COALESCE(captureStartsAt,boundAt) AS captureStart FROM bindings WHERE objectId=? AND spaceId=?', scope.id, spaceId);
                 const eligible = projected.filter(row => this.store.memory.allows(scope.id, this.time(row)) && this.time(row) >= String(binding?.captureStart ?? scope.enabledAt));
                 const missing = eligible.filter(row => !this.matchMessages([row], this.liveReservations(Number(row.id), scope.baseUrl, spaceId, scope.connectionId)).size);
@@ -285,7 +285,7 @@ WHERE t.traceId=? AND d.baseUrl=? AND d.connectionId=(SELECT connectionId FROM b
                 claims.push({ spaceId, rows: missing, whole: isDeepStrictEqual(missing.map(row => row.message), batch.messages) });
             }
             if (!claims.length) {
-                if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id)) this.store.updateBatch(batch.id, {status:'manual'});
+                if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id)) this.store.updateBatch(batch.id, {status:'local_only'});
                 continue;
             }
             let plans: { spaceId: string; rows: Row[]; original: Batch | undefined }[];
@@ -313,7 +313,7 @@ WHERE t.traceId=? AND d.baseUrl=? AND d.connectionId=(SELECT connectionId FROM b
             if (!reserved && !this.canQueue(Number(existing.n) + plans.length, bytes, batch.id)) continue;
             for (const plan of plans)
                 this.queue(scope.id, batch.sessionId, scope.baseUrl, plan.spaceId, plan.rows, 'live', plan.original);
-            if (!whole && !Number(existing.n)) this.store.updateBatch(batch.id, {status:'manual'});
+            if (!whole && !Number(existing.n)) this.store.updateBatch(batch.id, {status:'local_only'});
         }
     }
     private queue(scopeId: string, sessionId: string, baseUrl: string, spaceId: string, rows: Row[], kind: string, original?: Batch) {
@@ -331,37 +331,6 @@ WHERE t.traceId=? AND d.baseUrl=? AND d.connectionId=(SELECT connectionId FROM b
             .run(batchId, baseUrl, spaceId, kind, error ? 'blocked' : 'pending', error, this.store.memory.get(scopeId)!.connectionId, Date.now(), Date.now());
         return batchId;
     }
-    *historyBatches(scopeId: string, targets: string[], catalog: HistoryRecord[]) {
-        const scope = this.store.memory.get(scopeId);
-        if (!scope?.spaceIds.length || !this.store.matchesConnection(scope.connectionId)) return;
-        const bindings = new Map(targets.map(id => [id, this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', scopeId, id, scope.baseUrl)?.boundAt]));
-        const keyFor = (nativeSessionId: string, sourceId: string) => sourceId.startsWith('codex:v2:') ? sourceId : JSON.stringify([nativeSessionId, sourceId]);
-        const wanted = new Set(catalog.map(row => keyFor(row.nativeSessionId, row.sourceId)));
-        const rows = this.store.rows(`SELECT t.*,s.nativeSessionId,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.sourceOrdinal FROM traces t JOIN sessions s ON s.id=t.sessionId
-LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE s.objectId=?
-ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrdinal,t.id`, scopeId) as Row[];
-        const groups = new Map<string, Row[]>();
-        const selected = new Set<number>();
-        for (const row of rows) {
-            if (row.conversationId && this.store.creation.turnExcluded(String(row.sessionId), String(row.conversationId))) continue;
-            if (wanted.has(keyFor(String(row.nativeSessionId), String(row.sourceId)))) selected.add(Number(row.id));
-            const group = groups.get(String(row.sessionId)) ?? []; group.push(row); groups.set(String(row.sessionId), group);
-        }
-        const ordered = [...groups.values()].filter(group => group.some(row => selected.has(Number(row.id)))).sort((a, b) => this.time(a[0]!).localeCompare(this.time(b[0]!)) || String(a[0]!.sessionId).localeCompare(String(b[0]!.sessionId)));
-        for (const group of ordered) {
-            const sessionId = String(group[0]!.sessionId);
-            // Retire only never-sent capacity failures. Their full local messages remain available.
-            for (const old of this.store.rows("SELECT id FROM batches WHERE sessionId=? AND attempts=0 AND uploaded=0 AND status='blocked' AND error='整轮轨迹超出保守上传容量；完整内容已保留'", sessionId)) {
-                this.store.db.prepare("UPDATE batch_deliveries SET status='cancelled',error=NULL WHERE batchId=? AND attempts=0 AND status='blocked'").run(String(old.id));
-                this.store.updateBatch(String(old.id), {status:'cancelled',error:null});
-            }
-            const projected = this.store.uploadTraces(sessionId, orderCursorTraces(group.map((row): Row => ({ ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId })))).filter(row => selected.has(Number(row.id)));
-            for (const spaceId of targets) {
-                yield* this.packHistory(scopeId, sessionId, spaceId, bindings.get(spaceId), [projected]);
-            }
-        }
-    }
-
     /** The manifest already fixes the owner, turn order and source positions. Keep at most one
      * turn of source bodies plus the current outgoing batch in the automatic upload path. */
     *sessionHistoryBatches(scopeId: string, spaceId: string, nativeSessionId: string, catalog: Iterable<HistoryRecord>) {
@@ -377,7 +346,7 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
         const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?',
             scopeId, scope.connectionId, spaceId);
         if (binding) yield* this.packHistory(scopeId, String(owner.id), spaceId, binding.boundAt,
-            this.selectedTurnMessages(String(owner.id), nativeSessionId, catalog, String(binding.boundAt)), true);
+            this.selectedTurnMessages(String(owner.id), nativeSessionId, catalog, String(binding.boundAt)));
     }
 
     private historicalTurnAllowed(sessionId: string, turnId: string, cutoff: string) {
@@ -413,16 +382,16 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
         if (turn.length) yield project();
     }
 
-    private *packHistory(scopeId: string, sessionId: string, spaceId: string, boundAt: unknown, groups: Iterable<Row[]>, automatic = false) {
+    private *packHistory(scopeId: string, sessionId: string, spaceId: string, boundAt: unknown, groups: Iterable<Row[]>) {
         const scope = this.store.memory.get(scopeId);
         if (!scope || !this.store.matchesConnection(scope.connectionId)) return;
         const validBinding = () => typeof boundAt === 'string' && this.store.matchesConnection(scope.connectionId)
             && this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?', scopeId, scope.connectionId, spaceId)?.boundAt === boundAt;
         const needsUpload = (row: Row) => {
             if (this.matchMessages([row], this.receiptMessages(Number(row.id),scope.baseUrl,spaceId,true)).size) return false;
-            if (automatic && this.store.row(`SELECT 1 FROM batch_traces t JOIN batch_deliveries d ON d.batchId=t.batchId
+            if (this.store.row(`SELECT 1 FROM batch_traces t JOIN batch_deliveries d ON d.batchId=t.batchId
                 WHERE t.traceId=? AND d.connectionId=? AND d.spaceId=? AND d.acceptanceUnknown=1 LIMIT 1`,
-                Number(row.id),scope.connectionId,spaceId)) throw new Error('此 Space 已有上传结果未确认的轨迹，请核对后手动补传');
+                Number(row.id),scope.connectionId,spaceId)) throw new Error('此 Space 已有上传结果待核对的轨迹；已停止自动重试并保留原快照');
             return true;
         };
         let batch: Row[] = [];
@@ -449,16 +418,12 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
         }
         if (batch.length && validBinding()) yield* this.queueHistoryPart(scopeId, sessionId, scope.baseUrl, spaceId, batch, validBinding, needsUpload);
     }
-    queueHistory(scopeId: string, targets: string[], catalog: HistoryRecord[]) {
-        for (const result of this.historyBatches(scopeId, targets, catalog)) if (typeof result === 'number') return false;
-        return true;
-    }
     private *queueHistoryPart(scopeId: string, sessionId: string, baseUrl: string, spaceId: string, rows: Row[],
         validBinding: () => boolean, needsUpload: (row: Row) => boolean): Generator<string | number> {
         let payload: string;
         while (true) {
             if (!validBinding()) return;
-            // Live or manual work can cover buffered rows while any preceding batch is in flight.
+            // Live deliveries can cover buffered rows while a preceding history batch is in flight.
             const exists = this.store.db.prepare('SELECT 1 FROM traces WHERE id=?');
             rows = rows.filter(row => exists.get(Number(row.id)) && needsUpload(row));
             if (!rows.length) return;
@@ -477,85 +442,6 @@ ORDER BY COALESCE(json_extract(t.message,'$.chat_time'),t.createdAt),m.sourceOrd
             this.store.db.exec('RELEASE history_part');
         } catch (error) { this.store.db.exec('ROLLBACK TO history_part; RELEASE history_part'); throw error; }
         yield id;
-    }
-    historyPending(scopeId: string, catalog: HistoryRecord[]) {
-        const scope = this.store.memory.get(scopeId);
-        if (!scope?.spaceIds.length) return 0;
-        if (!catalog.length) return 0;
-        const projections = this.projections(scopeId);
-        // Keep one decoded body per batch, even when many traces share its receipt.
-        const receipts = new Map<string, Map<number, Message[][]>>();
-        const batches = this.store.rows(`SELECT d.spaceId,b.messages,json_group_array(bt.traceId) AS traceIds
-            FROM batch_deliveries d JOIN batches b ON b.id=d.batchId JOIN batch_traces bt ON bt.batchId=b.id
-            JOIN traces t ON t.id=bt.traceId JOIN sessions s ON s.id=t.sessionId
-            WHERE s.objectId=? AND d.baseUrl=? AND d.spaceId IN (SELECT value FROM json_each(?))
-            AND d.connectionId=(SELECT connectionId FROM bindings WHERE objectId=b.objectId LIMIT 1)
-            AND d.status IN ('accepted','completed','processing-failed') GROUP BY b.id,d.spaceId`,
-            scopeId, scope.baseUrl, JSON.stringify(scope.spaceIds));
-        for (const batch of batches) {
-            const space = String(batch.spaceId);
-            if (!receipts.has(space)) receipts.set(space, new Map());
-            const byTrace = receipts.get(space)!;
-            const messages = JSON.parse(String(batch.messages)) as Message[];
-            for (const id of JSON.parse(String(batch.traceIds)) as number[]) {
-                if (!byTrace.has(id)) byTrace.set(id, []);
-                byTrace.get(id)!.push(messages);
-            }
-        }
-        const traces = new Map<string, Row>();
-        for (const row of this.store.rows(`SELECT t.id,t.sourceId AS storedKey,t.sessionId,t.conversationId,s.nativeSessionId
-            FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.objectId=?`, scopeId)) {
-            const key = String(row.storedKey);
-            traces.set(key.startsWith('codex:v2:') ? key : JSON.stringify([row.nativeSessionId,key]), row);
-        }
-        const exclusions = new Map<string, boolean>();
-        const seen = new Set<string>();
-        let count = 0;
-        for (const item of catalog) {
-            const source = internalId('source', item.sourceId);
-            const key = item.sourceId.startsWith('codex:v2:') ? source : JSON.stringify([item.nativeSessionId,source]);
-            if (seen.has(key)) continue;
-            seen.add(key);
-            const trace = traces.get(key);
-            if (!trace) {
-                if (!this.store.isExpiredSource(scope.agentType,item.nativeSessionId,item.sourceId)) count++;
-                continue;
-            }
-            if (trace.conversationId) {
-                const turn = String(trace.conversationId);
-                if (!exclusions.has(turn)) exclusions.set(turn,this.store.creation.turnExcluded(String(trace.sessionId),turn));
-                if (exclusions.get(turn)) continue;
-            }
-            const id = Number(trace.id), projected = projections.get(id);
-            if (projected?.length && scope.spaceIds.some(space => {
-                const bodies = receipts.get(space)?.get(id);
-                return !bodies || this.matchMessages(projected,bodies.flat()).size !== projected.length;
-            })) count++;
-        }
-        return count;
-    }
-    historyRunning(scopeId: string) {
-        const scope = this.store.memory.get(scopeId);
-        if (!scope?.spaceIds.length) return false;
-        return this.store.rows(`SELECT d.spaceId FROM batch_deliveries d JOIN batches b ON b.id=d.batchId WHERE b.objectId=? AND d.connectionId=? AND d.kind='history' AND d.status IN ('pending','sending')`, scopeId, scope.connectionId)
-            .some(row => scope.spaceIds.includes(String(row.spaceId)));
-    }
-    historyError(scopeId: string, sinceBatchId?: string): string | undefined {
-        // Repacking an unsent batch creates newer replacement rows. Include
-        // those failures, while excluding failures from an earlier upload.
-        const failed = this.store.rows(`SELECT d.* FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
-JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.connectionId AND binding.spaceId=d.spaceId
-WHERE b.objectId=? AND d.kind='history' AND d.status IN ('failed','blocked','processing-failed','expired') AND (? IS NULL OR b.rowid >= (SELECT rowid FROM batches WHERE id=?)) ORDER BY b.createdAt DESC`, scopeId, sinceBatchId ?? null, sinceBatchId ?? null);
-        const projections = failed.length ? this.projections(scopeId) : new Map<number, Row[]>();
-        for (const delivery of failed) {
-            const rows = this.store.rows('SELECT traceId FROM batch_traces WHERE batchId=?', String(delivery.batchId));
-            if (rows.every(row => {
-                const id = Number(row.traceId), projected = projections.get(id);
-                return !projected?.length || this.matchMessages(projected,this.receiptMessages(id,String(delivery.baseUrl),String(delivery.spaceId),true,true)).size === projected.length;
-            })) continue;
-            return `${delivery.spaceId}：${delivery.error || (delivery.status === 'processing-failed' ? '云端处理失败' : '发送失败')}`;
-        }
-        return undefined;
     }
     /** Runs in the same transaction as trace deletion, while source projections can still be matched. */
     expireTraces(ids: number[]) {
@@ -637,7 +523,7 @@ AND (d.status='accepted' OR d.enqueuedAt>?) ORDER BY CASE WHEN d.status='pending
 WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, delivery.batchId, delivery.connectionId, delivery.spaceId) as Row | undefined;
         if (!current) return undefined;
         if (Number(current.attempts) > 0 && Number(current.acceptanceUnknown) > 0) {
-            this.update(current, { status: 'blocked', error: '此前上传结果未确认，保留原快照；请核验回执后再显式补传' });
+            this.update(current, { status: 'blocked', error: '此前上传结果待核对；已停止自动重试并保留原快照' });
             return undefined;
         }
         if (Number(current.enqueuedAt) + retentionMs <= Date.now()) {
@@ -651,6 +537,11 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
         }
         if (Number(current.nextRunAt) > Date.now() || config && (config.paused || connectionError(config))
             || !this.store.matchesConnection(String(current.connectionId)) || !scope || scope.connectionId !== current.connectionId || !scope.spaceIds.includes(String(current.spaceId))) return undefined;
+        const session = this.store.session(String(current.sessionId));
+        if (!session || this.store.memory.forSession(session)?.id !== scope.id) {
+            this.update(current, { status: 'cancelled', error: '会话项目目录与上传目标不一致，保留原快照' });
+            return undefined;
+        }
         const row = this.store.row('SELECT * FROM batches WHERE id=?', current.batchId)!;
         const batch = { ...row, messages: JSON.parse(String(row.messages)), uploaded: !!row.uploaded } as Batch;
         if (batch.connectionId !== current.connectionId) return undefined;

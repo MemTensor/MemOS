@@ -6,7 +6,7 @@ import { topicContent } from '../recall/format.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { basename, isAbsolute, resolve, sep } from 'node:path';
+import { basename, isAbsolute, resolve } from 'node:path';
 import { chmodSync, existsSync } from 'node:fs';
 import type { AgentEvent, TraceInput, Message } from '../adapters/types.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS traces(id INTEGER PRIMARY KEY AUTOINCREMENT,sessionId
 CREATE INDEX IF NOT EXISTS trace_source ON traces(sourceId);
 CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY,sessionId TEXT REFERENCES sessions(id),objectId TEXT NOT NULL,spaceId TEXT,messages TEXT NOT NULL,status TEXT NOT NULL,uploaded INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,error TEXT,taskId TEXT,processingStatus TEXT,createdAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recalls(id TEXT PRIMARY KEY,sessionId TEXT REFERENCES sessions(id),conversationId TEXT,kind TEXT NOT NULL,query TEXT,data TEXT,content TEXT,status TEXT NOT NULL,createdAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mcp_tool_contexts(agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,toolCallId TEXT NOT NULL,context TEXT NOT NULL,PRIMARY KEY(agentType,nativeSessionId,toolCallId));
+CREATE TABLE IF NOT EXISTS mcp_submissions(id INTEGER PRIMARY KEY,scopeId TEXT NOT NULL,connectionId TEXT NOT NULL,spaceId TEXT NOT NULL,taskId TEXT,status TEXT NOT NULL,createdAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,message TEXT NOT NULL,createdAt TEXT NOT NULL);`);
         if (!this.rows('PRAGMA table_info(sessions)').some(row => row.name === 'overviewDelivered'))
             this.db.exec('ALTER TABLE sessions ADD COLUMN overviewDelivered INTEGER NOT NULL DEFAULT 0');
@@ -122,6 +124,8 @@ CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,mess
         if (!this.rows('PRAGMA table_info(sessions)').some(row => row.name === 'titleRevision'))
             this.db.exec('ALTER TABLE sessions ADD COLUMN titleRevision INTEGER');
         this.resetLegacyTraces();
+        // Retire the manual-upload label without changing snapshots, receipts or upload eligibility.
+        this.db.exec("UPDATE batches SET status='local_only' WHERE status='manual'");
         // Existing rows have no first-insert provenance. A later live delivery does not prove live capture.
         if (!this.rows('PRAGMA table_info(traces)').some(column => column.name === 'isLive'))
             this.db.exec('ALTER TABLE traces ADD COLUMN isLive INTEGER NOT NULL DEFAULT 0');
@@ -320,10 +324,8 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         this.db.prepare('INSERT INTO projects VALUES(?,?,?,?)').run(project.id, project.name, project.root, project.createdAt);
         return project;
     }
-    projectForDirectory(root: string, agentType?: string): Project | undefined {
-        const cwd = resolve(root);
-        if (agentType === 'doubao-work') return this.row('SELECT * FROM projects WHERE root=? ORDER BY createdAt,rowid LIMIT 1', cwd) as unknown as Project | undefined;
-        return this.rows('SELECT * FROM projects ORDER BY length(root) DESC,createdAt,rowid').find(project => cwd === project.root || cwd.startsWith(String(project.root).endsWith(sep) ? String(project.root) : String(project.root) + sep)) as unknown as Project | undefined;
+    projectForDirectory(root: string): Project | undefined {
+        return this.row('SELECT * FROM projects WHERE root=? ORDER BY createdAt,rowid LIMIT 1', resolve(root)) as unknown as Project | undefined;
     }
     bindProject(name: string, root: string, spaceId: string, baseUrl: string, agentType?: string, spaceName = '', nextTurnOnly = false): Project & { scopeId: string } {
         if (!name.trim() || !isAbsolute(root) || !spaceId.trim() || !agentType?.trim())
@@ -332,19 +334,19 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         spaceId = spaceId.trim();
         this.db.exec('SAVEPOINT bind_project');
         try {
-            const project = this.row('SELECT * FROM projects WHERE root=? ORDER BY createdAt,rowid LIMIT 1', root) as unknown as Project | undefined ?? this.createProject(agentType === 'doubao-work' ? basename(root) || root : name, root);
+            const project = this.projectForDirectory(root) ?? this.createProject(agentType === 'doubao-work' ? basename(root) || root : name, root);
             const scopeId = this.memory.ensure(project.id, agentType);
             if (agentType === 'doubao-work') {
                 const association = this.db.prepare('UPDATE project_agents SET localName=COALESCE(localName, ?) WHERE id=? RETURNING localName').get(name.trim(), scopeId);
                 project.name = String(association!.localName);
             }
-            const sessions = this.rows('SELECT s.* FROM sessions s JOIN tasks t ON t.id=s.taskId WHERE s.agentType=? AND (t.projectId IS NULL OR t.projectId=?)', agentType, project.id).filter(session => this.projectForDirectory(String(session.cwd), agentType)?.id === project.id);
+            const sessions = this.rows('SELECT * FROM sessions WHERE agentType=? AND cwd=? AND (parentNativeSessionId IS NULL OR objectId=?)', agentType, root, scopeId);
             this.bind(scopeId, spaceId, baseUrl, spaceName, nextTurnOnly);
             for (const session of sessions) {
                 // Preserve session/turn identities, raw traces, payloads and retry counters.
                 this.db.prepare('UPDATE tasks SET projectId=?,objectId=? WHERE id=?').run(project.id, scopeId, String(session.taskId));
                 this.db.prepare('UPDATE sessions SET objectId=?,overview=NULL,overviewDelivered=0 WHERE id=?').run(scopeId, String(session.id));
-                this.db.prepare('UPDATE batches SET objectId=? WHERE sessionId=?').run(scopeId, String(session.id));
+                this.db.prepare('UPDATE batches SET objectId=? WHERE sessionId=? AND uploaded=0 AND attempts=0').run(scopeId, String(session.id));
             }
             this.db.exec('RELEASE bind_project');
             return { ...project, scopeId };
@@ -366,7 +368,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         const cwd = resolve(event.cwd);
         const parent = event.parentNativeSessionId ? this.row('SELECT * FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.parentNativeSessionId) as unknown as Session | undefined : undefined;
         const scope = (parent && this.memory.forSession(parent)) || this.memory.resolve(event.agentType, cwd);
-        const project = scope ? this.row('SELECT * FROM projects WHERE id=?', scope.projectId) as unknown as Project : this.projectForDirectory(cwd, event.agentType);
+        const project = scope ? this.row('SELECT * FROM projects WHERE id=?', scope.projectId) as unknown as Project : this.projectForDirectory(cwd);
         const taskId = randomUUID(), objectId = String(scope?.id ?? project?.id ?? taskId), id = randomUUID(), createdAt = now();
         const ownTransaction = !this.db.isTransaction;
         if (ownTransaction) this.db.exec('BEGIN');
@@ -416,7 +418,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
             && !!this.row('SELECT id FROM turns WHERE id=? AND sessionId=? AND completedAt IS NULL', conversationId, sessionId);
     }
     applyCodexSnapshots(snapshots: CodexSnapshot[], options: { prepareUploads?: boolean; requireBinding?: boolean } = {}) { return this.codex.apply(snapshots, options); }
-    prepareCodexUploads(requireBinding = false) { this.codex.prepareUploads(requireBinding); this.onUploadQueued?.(); }
+    prepareCodexUploads(requireBinding = false, rootIds?: string[]) { this.codex.prepareUploads(requireBinding, rootIds); this.onUploadQueued?.(); }
     reserveCodexContext(nativeSessionId: string, nativeTurnId: string, rootTurnId?: string, source?: CodexSnapshot) { return this.codex.reserveContext(nativeSessionId, nativeTurnId, rootTurnId, source); }
     contextForCodex(nativeSessionId: string, nativeTurnId?: string) { return this.codex.context(nativeSessionId, nativeTurnId); }
     spaceDomains(baseUrl: string, spaceId: string, connectionId = this.connectionId(baseUrl)): string[] | undefined {
@@ -727,7 +729,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     /** Late native records can complete a frozen-but-never-sent whole-turn snapshot. */
     refreshUnsentBatches(sessionId: string) {
         const partitioned = this.row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_deliveries'")
-            ? ` OR status='manual' AND EXISTS(
+            ? ` OR status='local_only' AND EXISTS(
                 SELECT 1 FROM batch_traces own JOIN batch_traces part ON part.traceId=own.traceId AND part.batchId<>own.batchId
                 JOIN batch_deliveries d ON d.batchId=part.batchId AND d.kind='live' WHERE own.batchId=b.id)` : '';
         for (const batch of this.rows(`SELECT id,sessionId,conversationId FROM batches b
@@ -823,6 +825,10 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     batches(status?: string): Batch[] {
         return this.rows('SELECT * FROM batches' + (status ? ' WHERE status=?' : '') + ` ORDER BY ${this.batchOrder}`, ...(status ? [status] : [])).map(row => this.decodeBatch(row));
     }
+    batchForTurn(conversationId: string): Batch | undefined {
+        const row = this.row('SELECT * FROM batches WHERE conversationId=?', conversationId);
+        return row ? this.decodeBatch(row) : undefined;
+    }
     sessionBatches(sessionId: string): Batch[] {
         return this.rows(`SELECT * FROM batches WHERE sessionId=? ORDER BY ${this.batchOrder}`, sessionId).map(row => this.decodeBatch(row));
     }
@@ -842,10 +848,15 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     diagnostic(message: string) { this.db.prepare('INSERT INTO diagnostics(message,createdAt) VALUES(?,?)').run(message, now()); }
     orderedSessions() {
         return this.codex.decorateSessions(this.rows(`SELECT s.*,
-            (SELECT count(DISTINCT coalesce(t.conversationId,'trace:' || t.id)) FROM traces t WHERE t.sessionId=s.id
-                AND coalesce(json_extract(t.raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')) AS turnCount,
-            max(s.createdAt,COALESCE((SELECT max(t.createdAt) FROM traces t WHERE t.sessionId=s.id),s.createdAt)) AS updatedAt
-            FROM sessions s`)).sort((left, right) => String(left.sourceStartedAt ?? left.createdAt).localeCompare(String(right.sourceStartedAt ?? right.createdAt)) || String(left.id).localeCompare(String(right.id)));
+            coalesce(t.turnCount,0) AS turnCount,
+            max(s.createdAt,coalesce(t.lastTraceAt,s.createdAt)) AS updatedAt
+            FROM sessions s LEFT JOIN (
+                SELECT t.sessionId,max(t.createdAt) AS lastTraceAt,
+                    count(DISTINCT CASE WHEN s.agentType='codex-cli' THEN NULL
+                        WHEN coalesce(json_extract(t.raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')
+                        THEN coalesce(t.conversationId,'trace:' || t.id) END) AS turnCount
+                FROM traces t JOIN sessions s ON s.id=t.sessionId GROUP BY t.sessionId
+            ) t ON t.sessionId=s.id`)).sort((left, right) => String(left.sourceStartedAt ?? left.createdAt).localeCompare(String(right.sourceStartedAt ?? right.createdAt)) || String(left.id).localeCompare(String(right.id)));
     }
     state() {
         const scope = (objectId: string) => {

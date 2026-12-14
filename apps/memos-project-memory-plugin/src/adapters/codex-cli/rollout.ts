@@ -363,7 +363,7 @@ async function bytes(handle: Awaited<ReturnType<typeof open>>, start: number, si
     return buffer.subarray(0, result.bytesRead);
 }
 /** Persist the returned state atomically with its events. Partial final lines are retried on the next read. */
-export async function readCodexRollout(path: string, previous?: CodexReaderState): Promise<{ snapshot: CodexSnapshot; state: CodexReaderState; changed: boolean }> {
+export async function readCodexRollout(path: string, previous?: CodexReaderState, unchangedSnapshot?: CodexSnapshot): Promise<{ snapshot: CodexSnapshot; state: CodexReaderState; changed: boolean }> {
     const handle = await open(path, 'r');
     try {
         const stat = await handle.stat();
@@ -375,7 +375,7 @@ export async function readCodexRollout(path: string, previous?: CodexReaderState
             reusable = digest(prefix) === previous.prefixDigest && digest(tail) === previous.tailDigest;
         }
         if (reusable && previous && stat.size === previous.observedSize) {
-            return { snapshot: snapshotOf(previous.parser, previous.byteOffset < stat.size), state: previous, changed: false };
+            return { snapshot: unchangedSnapshot ?? snapshotOf(previous.parser, previous.byteOffset < stat.size), state: previous, changed: false };
         }
         const parser = reusable && previous ? structuredClone(previous.parser) : initialState(path);
         let byteOffset = reusable && previous ? previous.byteOffset : 0;

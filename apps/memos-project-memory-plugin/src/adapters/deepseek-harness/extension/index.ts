@@ -103,6 +103,12 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       return state && sessions.get(agent.session?.id) === state && (state.prepared || state.text) ? withMemoryGuidance(state.text) : '';
     },
   });
+  const toolContext = (exec: Data): string => {
+    const state = sessions.get(exec.agent?.session?.id);
+    const step = state?.toolStep;
+    return active && step && step.agent === exec.agent && step.toolSet === exec.toolSet ? step.context : '';
+  };
+  ctx.on('memos/mcp-context', toolContext);
   const removeTool = ctx.tools.register({
     name: 'memos', description: memosToolDescription, parameters: memosToolSchema,
     output: {
@@ -114,9 +120,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       if (!input || Object.keys(input).some(key => key !== 'args')) {
         return {ok: false, status: 'INVALID_INPUT', data: null, error: {message: 'Only business args are supported'}};
       }
-      const state = sessions.get(exec.agent?.session?.id);
-      const step = state?.toolStep;
-      const context = active && step && step.agent === exec.agent && step.toolSet === exec.toolSet ? step.context : '';
+      const context = toolContext(exec);
       return nativeMemos(input.args, context, request ?? ((path, body, headers) =>
         serviceRequest(path, body, undefined, headers, {signal: exec.signal})));
     },

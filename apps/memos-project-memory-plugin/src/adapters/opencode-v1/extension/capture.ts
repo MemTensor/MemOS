@@ -1,7 +1,7 @@
 import type { Message, TraceInput } from '../../types.ts';
 import { Bridge, sendEvent, type Data, type Send } from './bridge.ts';
 import type { CreateIdentity } from '../../_shared/create-context.ts';
-import { isoTime, messagePart } from '../../_shared/transcript.ts';
+import { isoTime, messagePart, object } from '../../_shared/transcript.ts';
 
 /** OpenCode-only decoration; other hosts retain the shared Bridge semantics. */
 export function captureBridge(agent: string, cwd: string, send: Send = sendEvent) {
@@ -62,4 +62,13 @@ export function captureRecords(info: Data, parts: string | Data[], nativeTurnId:
   }
   for (const item of info.tool_calls ?? []) call(item.id, item.function?.name, item.function?.arguments, time);
   return records;
+}
+
+
+/** Both OpenCode database formats keep creation and completion as separate clocks. */
+export function historyMessageTime(info: Record<string, unknown>): string | undefined {
+  return isoTime(object(info.time).created);
+}
+export function historyCompletionTime(info: Record<string, unknown>): string | undefined {
+  return isoTime(object(info.time).completed);
 }

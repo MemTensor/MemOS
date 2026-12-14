@@ -51,9 +51,11 @@ test('late child source completes its parent round and cannot create another vis
     await rename(parent, join(archive, 'rollout-parent.jsonl'));
     await rename(child, join(archive, 'rollout-child.jsonl'));
     await service.captureCodex(true);
-    assert.equal(service.store.rows('SELECT captureStatus FROM codex_rounds')[0]!.captureStatus, 'complete');
+    assert.equal(service.store.rows('SELECT captureStatus FROM codex_rounds')[0]!.captureStatus, 'complete', JSON.stringify(service.store.rows('SELECT * FROM codex_rounds')));
     assert.equal(service.store.sessionDetail(String(sessions[0]!.id),1,10,'turn').groups![0]!.traces.length,6);
     assert.equal(service.store.rows('SELECT * FROM codex_sources WHERE path IN (?,?)',parent,child).length,0);
+    await service.captureCodex(true);
+    assert.equal(service.store.rows('SELECT * FROM codex_sources WHERE path IN (?,?)',parent,child).length,0, 'retired readers stay retired on later polling');
 });
 
 const turnRows = (project: string) => [
@@ -104,13 +106,16 @@ test('closing while a rollout read is in flight leaves the incomplete batch unco
     const path = join(sources, 'rollout-in-flight.jsonl');
     await writeFile(path, jsonl(turnRows(project)));
 
-    // Recovery looks up the last checkpoint immediately before starting the I/O.
-    const row = service.store.row.bind(service.store);
-    t.mock.method(service.store, 'row', (query: string, ...args: (string | number | null)[]) => {
-        if (query === 'SELECT * FROM codex_source_meta WHERE sourcePath=?') queueMicrotask(() => service.close());
-        return row(query, ...args);
+    // Closing while the read-only Worker is running must discard its reply.
+    const capture = service.codex as unknown as { read(force: boolean): Promise<unknown> };
+    const read = capture.read.bind(capture);
+    t.mock.method(capture, 'read', (force: boolean) => {
+        const pending = read(force);
+        queueMicrotask(() => service.close());
+        return pending;
     });
     await service.codex.flush(true);
+    await service.stop();
     assert.equal(service.store.db.isOpen, false);
 
     const reopened = new PluginService(join(dir, 'data'), { codexRoots: [sources] });
