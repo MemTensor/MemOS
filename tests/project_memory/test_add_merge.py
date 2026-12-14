@@ -901,6 +901,49 @@ def test_the_plan_is_not_mutated_by_a_recalled_revision():
     assert plan["recall_topics"]["other"]["decisions"][0]["content"] == "池大小设为 8"
 
 
+def _recalled_card():
+    return {
+        "id": "lesson",
+        "card": {"task_intent": "导出超时", "principle": "先查连接池"},
+        "topic_ids": ["other"],
+        "sources": [],
+        "history": [],
+    }
+
+
+def test_a_decision_draft_does_not_read_a_recalled_experience_card():
+    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
+    other = _foreign_topic()
+    other["experiences"] = [_recalled_card()]
+    plan["recall_topics"] = {"other": other}
+    plan["assignments"][0]["recall"] = {"draft": ["lesson"]}
+
+    change = prepare_merge(Writer(), plan)
+
+    assert change["recalled_topic_ids"] == []
+    (decision,) = change["topics"][0]["topic"]["decisions"]
+    assert decision["content"] == "池大小设为 16"
+    assert not other["experiences"] or other["experiences"][0]["id"] == "lesson"
+
+
+def test_an_experience_draft_does_not_read_a_recalled_decision():
+    draft = {
+        "kind": "experience",
+        "content": "先查连接池上限",
+        "quote": "先查连接池上限",
+        "card": {"task_intent": "导出超时", "principle": "先查连接池上限"},
+    }
+    plan = plan_for(draft)
+    plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
+    plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
+
+    change = prepare_merge(Writer(), plan)
+
+    assert change["recalled_topic_ids"] == []
+    (experience,) = change["topics"][0]["topic"]["experiences"]
+    assert experience["card"]["principle"] == "先查连接池上限"
+
+
 def test_the_plan_records_which_draft_wrote_which_entry():
     plan = plan_for({"kind": "decision", "content": "Export daily."})
 

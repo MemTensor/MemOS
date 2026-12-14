@@ -299,6 +299,13 @@ def _prepare_decision(
     # and a revision of one is written back to the Topic it lives in.
     homes = {row["id"]: snapshot for row in snapshot["decisions"]}
     for home_id, home, row in recalled or []:
+        # A recalled row must be a conclusion: an experience card has no `content` and is
+        # never a candidate here. Recall is filtered by kind upstream; this keeps one stray
+        # row from failing the whole merge.
+        if not isinstance(row.get("content"), str) or isinstance(row.get("card"), dict):
+            if warnings is not None:
+                warnings.append(f"RECALL_KIND_MISMATCH:{row.get('id')}")
+            continue
         if row["id"] not in candidates:
             candidates[row["id"]] = _topic_decision(row, episode, home_id)
             homes[row["id"]] = home
