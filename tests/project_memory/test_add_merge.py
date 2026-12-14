@@ -1,3 +1,5 @@
+import json
+
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -1202,3 +1204,37 @@ def test_one_draft_updates_every_rule_it_corrects():
     }
     # One call for the shortlist, one more for the rule the first call did not name.
     assert writer.calls.count("dec.update") == 2
+
+
+class TwoCardWriter(Writer):
+    """Names one card on the whole shortlist, then the other when asked about it alone."""
+
+    def judge(self, scope, state, questions):
+        return {key: SimpleNamespace(value="yes") for key in questions}
+
+    def write(self, scope, *args):
+        self.calls.append(scope)
+        if scope != "exp.merge":
+            return {}
+        candidates = json.loads(args[2]["{{candidates}}"])
+        ids = [candidate["id"] for candidate in candidates]
+        target = "card-b" if ids == ["card-b"] else "card-a"
+        return {"action": "confirm", "target_id": target, "reason": "补充证据"}
+
+
+def test_one_lesson_confirms_every_card_it_supports():
+    data = _experience_plan()
+    data["assignments"][0]["topic"]["experiences"] = [
+        _card_row("card-a", "导出超时", "先查连接池上限"),
+        _card_row("card-b", "导出超时", "先看失败重试"),
+    ]
+    writer = TwoCardWriter()
+
+    change = prepare_merge(writer, data)
+
+    cards = {row["id"]: row for row in change["topics"][0]["topic"]["experiences"]}
+    assert set(cards) == {"card-a", "card-b"}
+    # Confirming without a verified signal appends the evidence but does not raise confidence.
+    assert all(card["sources"] for card in cards.values())
+    # One call for the shortlist, one more for the card the first call did not name.
+    assert writer.calls.count("exp.merge") == 2
