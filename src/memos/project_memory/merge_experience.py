@@ -229,6 +229,13 @@ def _prepare_experience(
     # live in.
     homes = {row["id"]: snapshot for row in snapshot["experiences"]}
     for home_id, home, row in recalled or []:
+        # A recalled row must be a card: a conclusion has no `card` and is never a candidate
+        # here. Recall is filtered by kind upstream; this keeps one stray row from failing
+        # the whole merge.
+        if not isinstance(row.get("card"), dict):
+            if warnings is not None:
+                warnings.append(f"RECALL_KIND_MISMATCH:{row.get('id')}")
+            continue
         if row["id"] not in homes:
             homes[row["id"]] = home
             cards.append(_card_from(row, episode, home_id))

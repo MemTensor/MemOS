@@ -127,19 +127,37 @@ def _apply_drafts(
     return [draft for _, draft in ordered], written
 
 
-_RECALL_FIELDS = ("decisions", "experiences")
+_RECALL_FIELDS = {"decisions": "decision", "experiences": "experience"}
 
 
-def _recall_index(snapshots: dict[str, dict]) -> tuple[dict, dict]:
-    """Entry id -> its Topic snapshot, and the entry row, over the recalled Topics."""
+def _recall_index(snapshots: dict[str, dict]) -> tuple[dict, dict[str, dict[str, dict]]]:
+    """Entry id -> its Topic snapshot, and kind -> entry id -> row, over the recalled Topics.
+
+    Recalled rows are bucketed by what they are: a decision draft only ever compares against
+    conclusions, an experience draft against cards. Mixing the two made a decision merge read
+    an experience row as a conclusion (it has no `content`) and fail the whole Episode.
+    """
     homes: dict[str, tuple[str, dict]] = {}
-    entries: dict[str, dict] = {}
+    entries: dict[str, dict[str, dict]] = {kind: {} for kind in _RECALL_FIELDS.values()}
     for topic_id, snapshot in snapshots.items():
-        for field in _RECALL_FIELDS:
+        for field, kind in _RECALL_FIELDS.items():
             for row in snapshot.get(field) or []:
                 homes[row["id"]] = (topic_id, snapshot)
-                entries[row["id"]] = row
+                entries[kind][row["id"]] = row
     return homes, entries
+
+
+def _recall_rows(
+    ids: list[str],
+    kind: str,
+    homes: dict[str, tuple[str, dict]],
+    entries: dict[str, dict[str, dict]],
+) -> list[tuple[str, dict, dict]]:
+    """The recalled rows of one draft's kind, as (Topic id, snapshot, row)."""
+    rows = entries.get(kind) or {}
+    return [
+        (homes[eid][0], homes[eid][1], rows[eid]) for eid in ids if eid in rows and eid in homes
+    ]
 
 
 def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple[dict, bool]:
@@ -204,8 +222,9 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         proposed.update(assignment.get("metadata") or {})
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
+        kinds = {draft["draft_id"]: draft["kind"] for ep in episodes for draft in ep["drafts"]}
         recall = {
-            draft_id: [(homes[eid][0], homes[eid][1], entries[eid]) for eid in ids if eid in homes]
+            draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
             for draft_id, ids in (assignment.get("recall") or {}).items()
         }
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
