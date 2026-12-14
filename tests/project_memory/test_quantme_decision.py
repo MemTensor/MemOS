@@ -97,7 +97,14 @@ class _QuestionJudge(Writer):
     doubts the content's values."""
 
     def judge(self, scope, _state, questions):
-        answer = "no" if scope in {"episode.decision.judgment", "episode.content.witnessed"} else ""
+        # The decision gate's `statement` question is answered "no": the member's words ask a
+        # question instead of settling one. The content-witness check also answers "no".
+        if scope == "episode.gate.decision":
+            return {
+                key: Answer(question=key, value="no" if key.startswith("statement:") else "")
+                for key in questions
+            }
+        answer = "no" if scope == "episode.content.witnessed" else ""
         return {key: Answer(question=key, value=answer) for key in questions}
 
 

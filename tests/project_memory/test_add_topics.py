@@ -15,10 +15,14 @@ from memos.project_memory.add_queue.steps import (
 )
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain, extract_reply, model_hub
+from tests.project_memory.helpers import decision_gate, drain, extract_reply, model_hub
 
 
 add_store = test_add_store.add_store
+# The merge asks whether a recalled entry is about the same matter and may be kept; a double
+# that answers "no" would turn every restatement into a second conclusion.
+_MERGE_SCOPES = frozenset({"dec.relevant", "dec.gate", "dec.same_object",
+                           "exp.relevant", "exp.gate"})  # fmt: skip
 
 
 @pytest.fixture
@@ -74,11 +78,19 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
     hub.write.side_effect = write
 
     def judge(scope, _state, questions):
-        # The statements under test are decisions; every other question stays "no".
-        answer = continues if scope == "episode.boundary" else "no"
-        if scope == "episode.decision.judgment":
-            answer = "yes"
-        return {q: Answer(q, answer) for q in questions}
+        # The statements under test are decisions, the staged Episodes are new work worth
+        # forming, and everything the merge asks about is about the same work. Every other
+        # question stays "no": a "no" on `dec.relevant` would add a second conclusion instead
+        # of reaffirming the one already stored.
+        if scope == "episode.gate.decision":
+            return decision_gate(questions)
+        if scope == "episode.boundary":
+            return {q: Answer(q, continues) for q in questions}
+        if scope == "episode.formation.gate":
+            return {q: Answer(q, "yes") for q in questions}
+        if scope in _MERGE_SCOPES:
+            return {q: Answer(q, "yes") for q in questions}
+        return {q: Answer(q, "no") for q in questions}
 
     hub.judge.side_effect = judge
     hub.calls = calls
@@ -168,12 +180,13 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     _add(acceptance, "two", "We ship on Friday.")
     drain(project_db, steps)
     # The third Episode continues the second; every other question stays "no" (a "yes" on
-    # is_preference would drop the Decision draft as a preference), except the judgment
-    # question: the statements above are decisions.
-    hub.judge.side_effect = lambda scope, state, questions: {
-        q: Answer(q, "yes" if scope in {"episode.boundary", "episode.decision.judgment"} else "no")
-        for q in questions
-    }
+    # preference would drop the Decision draft as a personal pick), except the decision gate:
+    # the statements above are decisions.
+    hub.judge.side_effect = lambda scope, state, questions: (
+        decision_gate(questions)
+        if scope == "episode.gate.decision"
+        else {q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions}
+    )
     _add(acceptance, "three", "We keep shipping on Friday.")
     drain(project_db, steps)
     # First Episode: nothing before it; second: does not continue; third: continues.
