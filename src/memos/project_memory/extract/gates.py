@@ -40,6 +40,14 @@ STATEMENT_QUESTION = (
     "`drafts` 里 id 为 `{draft_id}` 的草稿，是成员给出的确定结论、规则或取值"
     "（判断、采纳、确认、规定），而不是提问、征询做法、描述目标或提出希望吗？"
 )
+# The member's own words must state the conclusion; an Agent proposal alone authorizes nothing.
+AUTHORIZE_QUESTION = (
+    "`drafts` 里 id 为 `{draft_id}` 的草稿：成员原话（quote）是否明确说出了这条 content 里的结论，"
+    "即确认、采纳、规定或要求团队照做？只是提到相关话题、只执行了相邻的另一件事、"
+    "或该结论只出现在 Agent 回复（agent_quotes）里而成员没有表态时，答 no。"
+    "origin 为 adopted 时，quote 必须是成员明确采纳该 Agent 方案的原话（如“就按这个”“可以”“改为…”）；"
+    "成员只是继续交代别的工作，答 no。"
+)
 # A reusable practice backed by this Episode's own execution results.
 USABLE_QUESTION = (
     "`drafts` 里 id 为 `{draft_id}` 的经验卡，是否有可复用的做法，且做法有本段证据支持"
@@ -88,6 +96,12 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
                 "id": draft["draft_id"],
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
                 "content": (draft.get("content") or "")[:400],
+                "origin": draft.get("origin") or "member",
+                "agent_quotes": [
+                    (item.get("quote") or "")[:400]
+                    for item in draft.get("agent_citations") or []
+                    if isinstance(item, dict)
+                ][:4],
             }
             for draft in drafts
         ]
@@ -95,12 +109,14 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
 
 
 def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """Two questions per decision draft: a personal pick, and a settled statement."""
+    """Three questions per decision draft: a personal pick, a settled statement, and whether
+    the member's own words authorize the conclusion."""
     questions: dict[str, dict[str, Any]] = {}
     for draft in drafts:
         draft_id = draft["draft_id"]
         questions[f"preference:{draft_id}"] = _noul(PREFERENCE_QUESTION.format(draft_id=draft_id))
         questions[f"statement:{draft_id}"] = _noul(STATEMENT_QUESTION.format(draft_id=draft_id))
+        questions[f"authorize:{draft_id}"] = _noul(AUTHORIZE_QUESTION.format(draft_id=draft_id))
     return questions
 
 
@@ -111,6 +127,12 @@ def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
         return "preference"
     if not _yes(answers, f"statement:{draft_id}", True):
         return "not_a_decision_statement"
+    # This question keeps an explicit no out and lets a judge that did not answer (a test
+    # double, an older backend) keep the draft; an `unsure` answer still drops it, because a
+    # later Agent report must never become a team decision on a guess.
+    answer = answers.get(f"authorize:{draft_id}")
+    if answer is not None and not answer.is_yes:
+        return "member_did_not_authorize"
     return None
 
 
