@@ -195,12 +195,36 @@ def _kind_task(
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
 ) -> tuple[list[dict], list[dict], int]:
-    """One kind of a window, with its own follow-up check: decision drafts pass the gate."""
-    drafts, notes, dropped = _kind(hub, kind, model_inputs, verify)
+    """One kind of a window, with its own follow-up check: decision and timeline drafts pass
+    their gate, and both read only what members and the Agent said."""
+    drafts, notes, dropped = _kind(hub, kind, _for_kind(model_inputs, kind), verify)
     if kind == "decision":
         drafts, rejected = _gate_decisions(hub, drafts, notes)
         dropped += rejected
+    elif kind == "timeline":
+        drafts, rejected = _gate_timelines(hub, drafts, notes)
+        dropped += rejected
     return drafts, notes, dropped
+
+
+# Reading the existing code is not a state change. Decision and timeline read the statements
+# members and the Agent made; tool output stays evidence for experience, not a source of
+# "progress" the Agent merely observed.
+_READING_ROLES = frozenset({"user", "member", "assistant", "agent"})
+
+
+def _for_kind(model_inputs: dict[str, Any], kind: str) -> dict[str, Any]:
+    if kind not in ("decision", "timeline"):
+        return model_inputs
+    return {
+        **model_inputs,
+        "episode": [
+            row for row in model_inputs.get("episode") or [] if row.get("role") in _READING_ROLES
+        ],
+        "prior": [
+            row for row in model_inputs.get("prior") or [] if row.get("role") in _READING_ROLES
+        ],
+    }
 
 
 def _ordered(drafts: list[dict]) -> list[dict]:
@@ -233,6 +257,37 @@ def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tup
                 {
                     "kind": draft["kind"],
                     "reason": reason,
+                    "message_id": draft["source_refs"][0]["message_id"],
+                    "quote": draft.get("quote"),
+                    "content": draft.get("content"),
+                }
+            )
+            continue
+        kept.append(draft)
+    return kept, len(drafts) - len(kept)
+
+
+def _gate_timelines(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
+    """Drop timeline drafts that report no state change this Episode caused.
+
+    An explicit no drops the entry; an answer the backend did not give keeps it, and `unsure`
+    keeps it too: a real modification is worth recording even when the judge is not sure."""
+    judge = getattr(hub, "judge", None)
+    timelines = [draft for draft in drafts if draft["kind"] == "timeline"]
+    if judge is None or not timelines:
+        return drafts, 0
+    answers = judge(
+        gates.TIMELINE_SCOPE,
+        gates.timeline_state(timelines),
+        gates.timeline_questions(timelines),
+    )
+    kept = []
+    for draft in drafts:
+        if draft["kind"] == "timeline" and gates.drop_timeline(answers, draft):
+            notes.append(
+                {
+                    "kind": draft["kind"],
+                    "reason": "not_a_state_change",
                     "message_id": draft["source_refs"][0]["message_id"],
                     "quote": draft.get("quote"),
                     "content": draft.get("content"),
