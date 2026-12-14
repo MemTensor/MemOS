@@ -1,14 +1,10 @@
-"""decision 抽取：提示词、输出字段与偏好过滤。
+"""decision 抽取：提示词与输出字段。
 
-只改这一类时只动这个文件：`RULE` 是判定什么算 decision 的规则，`FIELDS` 是它独有的字段，
-`filter_preferences` 是抽好后对个人偏好的二次过滤。
+只改这一类时只动这个文件：`RULE` 是判定什么算 decision 的规则，`FIELDS` 是它独有的字段。
+抽好后的准入（个人偏好、提问/征询）在 `extract/gates.py`，由 Jev 统一判断。
 """
 
 from __future__ import annotations
-
-from typing import Any
-
-from memos.project_memory.judge import ROUTE_JEV, Answer
 
 from .common import CITATION_RULE, frame
 
@@ -23,7 +19,12 @@ RULE = """decision 只记范围内的规则、对外约定和共同约定。对 
 给出明确结论时才是 decision。
 成员提问、征询做法、描述目标或提出希望（如“要怎么处理呢”“我想让…”）时不是 decision；
 要等成员对某个具体做法作出判断、采纳或确认后才记，quote 用成员这句判断或采纳的原话。
-Agent 提出方案而成员尚未表态时，方案不是 decision。成员采纳 Agent 方案时，把方案原话放进 agent_citations。
+Agent 提出方案而成员尚未明确采纳时，方案不是 decision。成员只是继续交代相邻的另一件事、
+没有对方案表态（如“探针相关的删除吧，然后原来的两个目录移动到对的地方”），也不是采纳。
+成员采纳 Agent 方案时，quote 必须是成员明确采纳的原话（如“就按这个”“可以”“改为…”），
+方案原话放进 agent_citations；quote 里没有采纳语义时不要输出 origin=adopted 的草稿。
+content 必须由成员 quote 直接推出：quote 没提到的对象、状态、做法或取值不得写进 content；
+只在 Agent 回复里出现的结论，即使填进了 agent_citations，也不能变成 decision。
 以下也不是 decision：复述已有的结论，或要求在 README、文档、注释里写明已有结论（如“README 里写明金额还在 journal 正文”）；
 对记忆系统本身或 Agent 记录方式的规定（如“只要改了文件就算冲突”“哪些事该记、哪些不记”）；
 实现时的执行步骤（如“目录没有就先建，再写文件”）。
@@ -45,7 +46,8 @@ FIELDS = """## decision 的专有字段
   「共同约定」= 团队内部做法、命名、流程、默认取值。拿不准就写「共同约定」。
 - agent_citations（可选）：成员判断或采纳所依据的 Agent 原话，逐字引用，每项 message_id 与 quote。
   message_id 必须是本段里的 Agent 消息；提供的每一条都会核对，核对不过整条丢弃。
-  content 里 Agent 说过、成员没直接说的取值必须来自这里。
+  content 里 Agent 说过、成员没直接说的取值必须来自这里，但成员 quote 本身必须已经授权这条结论；
+  agent_citations 不能把一个成员没表态的方案变成 decision。
 - citations（可选）：见下文 citations 一节，填 anchors 里的 id。
 - content 写这一条结论本身：做什么、用什么取值、在什么条件下做。一次性的执行动作、
   某个文件当前改到哪一步、对 Agent 回复语气或格式的要求，都不是 decision。
@@ -74,29 +76,6 @@ SCHEMA = """## 输出
 
 _PROMPT = frame(KIND, LABEL, [PREFERENCE_RULE, RULE, FIELDS, SCHEMA, CITATION_RULE])
 
-# The preference check: one yes/no question per draft, answered by Jev.
-PREFERENCE_QUESTION = (
-    "这句话是说话者个人的偏好、喜好或一次性的主观选择（如“我想…”“我喜欢…”“希望…”“这次先用…”），"
-    "而不是团队要长期遵守的做法、规则或取值吗？"
-)
-
 
 def prompt(limits: dict[str, str]) -> str:
     return _PROMPT.replace("{decision_limit}", limits.get(f"{LIMIT}_limit", ""))
-
-
-def preference_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """One `is_preference` question per decision draft, keyed by the draft's id."""
-    return {
-        f"preference:{draft['draft_id']}": {
-            "type": "noul",
-            "route": ROUTE_JEV,
-            "question": PREFERENCE_QUESTION,
-        }
-        for draft in drafts
-    }
-
-
-def is_preference(answers: dict[str, Answer], draft: dict) -> bool:
-    return bool(answers.get(f"preference:{draft['draft_id']}") and
-                answers[f"preference:{draft['draft_id']}"].is_yes)  # fmt: skip

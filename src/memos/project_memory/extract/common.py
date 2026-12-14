@@ -338,7 +338,7 @@ def _draft(
     if found is None:
         # A quote whose wording differs from the source is judged by the model against the
         # fields that exist, never guessed here; a path-like source_path is only a hint.
-        judged = soft.quote_meaning(judge, row, raw.get("quote") or "", field)
+        judged = soft.quote_meaning(judge, row, raw.get("quote") or "", field, kind)
         found = judged
     owner = _origin_task(member)
     if found is None:
@@ -391,7 +391,7 @@ def _draft(
         # differently; only the model can say so. Without that support the source's own words
         # are stored, so the member's conclusion survives without the unsupported value.
         joined = "\n".join(witness)
-        if not soft.content_witnessed(judge, content, joined, sorted(missing)):
+        if not soft.content_witnessed(judge, content, joined, sorted(missing), kind):
             _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
             content = raw["quote"].strip()
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
@@ -418,8 +418,6 @@ def _draft(
     content = relative_paths(content)
     # A reference may match normalized whitespace, but commit checks the original slice.
     source_quote = text[ref["start"] : ref["end"]]
-    if kind == "decision" and not soft.decision_statement(judge, source_quote):
-        return drop("not_a_decision_statement")
     evidence = [{"ref": ref, "quote": source_quote}]
     if origin == "adopted":
         evidence.extend(proposals)

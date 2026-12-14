@@ -12,10 +12,11 @@
 | PROJECT_MEMORY_LLM_TEMPERATURE | 0 | |
 | PROJECT_MEMORY_LLM_MAX_TOKENS | 4096 | |
 | PROJECT_MEMORY_LLM_THINKING_MODE | 提供方默认 | OpenAI 兼容 Chat Completions 的 thinking.type，可设 enabled 或 disabled |
-| PROJECT_MEMORY_JEV_URL | 无 | Jev 判定服务的地址；不设则判定全部走大模型 |
-| PROJECT_MEMORY_JEV_API_KEY | 无 | Jev 的 Bearer token |
-| PROJECT_MEMORY_JEV_MODEL | 无 | Jev 侧要选的模型名 |
-| PROJECT_MEMORY_JEV_TIMEOUT | 30 | Jev 单次请求超时（秒） |
+| PROJECT_MEMORY_JEV_URL | 无 | 默认 Jev 服务的地址；不设则判定全部走大模型 |
+| PROJECT_MEMORY_JEV_API_KEY | 无 | 默认 Jev 的 Bearer token |
+| PROJECT_MEMORY_JEV_MODEL | 无 | 默认 Jev 侧要选的模型名 |
+| PROJECT_MEMORY_JEV_TIMEOUT | 30 | 默认 Jev 单次请求超时（秒） |
+| PROJECT_MEMORY_JEV_<GROUP>_* | 继承默认组 | 分组 Jev 的 URL / API_KEY / MODEL / TIMEOUT；缺项逐项回退默认组，四组变量都没有 URL 时该组未启用。`<GROUP>` 取 segment / chatter / gate_decision / gate_experience / topic / merge_decision / merge_experience |
 | PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION / SEND_DIMENSIONS |
 | PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | 见 memos.api.config | 连接存储层 memos.project_dbs；Add 共用它的连接池 |
 | PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
@@ -87,17 +88,60 @@ def llm_config() -> dict[str, Any] | None:
     return options
 
 
-def jev_config() -> dict[str, Any] | None:
-    """`JevBackend` 的入参；没配 `PROJECT_MEMORY_JEV_URL` 时返回 None（判定全部走大模型）。"""
-    url = _env("PROJECT_MEMORY_JEV_URL")
+# One Jev service is enough for most deployments; a group may pick its own URL, key, model and
+# timeout when one model answers a kind of question better than another.
+JEV_GROUPS = (
+    "segment",
+    "chatter",
+    "gate.decision",
+    "gate.experience",
+    "topic",
+    "merge.decision",
+    "merge.experience",
+)
+
+
+def _jev_prefix(group: str) -> str:
+    return f"PROJECT_MEMORY_JEV_{group.upper().replace('.', '_')}"
+
+
+def jev_config(group: str | None = None) -> dict[str, Any] | None:
+    """`JevBackend` 的入参；`group` 给定时按该组的变量逐项解析，缺项回退默认的
+    `PROJECT_MEMORY_JEV_*`。解析不到 URL 时返回 None（该组不启用，判定走大模型）。"""
+    fields = ("URL", "API_KEY", "MODEL", "TIMEOUT")
+    prefix = _jev_prefix(group) if group else "PROJECT_MEMORY_JEV"
+    names = {field: f"{prefix}_{field}" for field in fields}
+    url = _env(names["URL"], "PROJECT_MEMORY_JEV_URL")
     if not url:
         return None
     return {
         "url": url,
-        "api_key": _env("PROJECT_MEMORY_JEV_API_KEY"),
-        "model": _env("PROJECT_MEMORY_JEV_MODEL"),
-        "timeout": float(_env("PROJECT_MEMORY_JEV_TIMEOUT", default="30")),
+        "api_key": _env(names["API_KEY"], "PROJECT_MEMORY_JEV_API_KEY"),
+        "model": _env(names["MODEL"], "PROJECT_MEMORY_JEV_MODEL"),
+        "timeout": float(_env(names["TIMEOUT"], "PROJECT_MEMORY_JEV_TIMEOUT", default="30")),
     }
+
+
+def jev_configs() -> dict[str, dict[str, Any]]:
+    """Each enabled Jev group's `JevBackend` arguments, keyed by group.
+
+    A group inherits every field it does not set from the default `PROJECT_MEMORY_JEV_*`, so a
+    deployment that configures only the default URL gets the same service for every group. A
+    group with its own variables but no resolvable URL is warned about and left disabled."""
+    configs: dict[str, dict[str, Any]] = {}
+    for group in JEV_GROUPS:
+        config = jev_config(group)
+        if config is None:
+            prefix = _jev_prefix(group)
+            if any(key.startswith(f"{prefix}_") for key in os.environ):
+                logger.warning(
+                    "[ProjectMemory] %s_* 已配置但没有可用 URL（%s_URL 或 PROJECT_MEMORY_JEV_URL），该组不启用",
+                    prefix,
+                    prefix,
+                )
+            continue
+        configs[group] = config
+    return configs
 
 
 def build_llm() -> Any | None:

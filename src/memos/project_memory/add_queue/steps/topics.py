@@ -25,8 +25,12 @@ from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
-from memos.project_memory.add_index import ranked_topics
-from memos.project_memory.add_merge import VersionConflictError, attach_metadata, prepare_merge
+from memos.project_memory.add_index import index_changeset, ranked_topics
+from memos.project_memory.add_merge import (
+    VersionConflictError,
+    attach_metadata,
+    prepare_merge,
+)
 
 from .common import AddResult, AddStep, RetryLaterError
 
@@ -84,9 +88,17 @@ class TopicStep(AddStep):
                 return AddResult(target=AddStage.DONE)
             plan = attach_metadata(self.ctx.hub, plan)
             return AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
-        return AddResult(
-            target=AddStage.DONE, data={"changeset": prepare_merge(self.ctx.hub, plan)}
+        # A staged Episode has no Topic yet. Its Drafts are still merged and written to
+        # project_entries with no topic, so they can be recalled before Formation files the
+        # Episode; no holding Topic is created.
+        plan["staging_episode"] = episode
+        changeset = index_changeset(
+            prepare_merge(self.ctx.hub, plan),
+            self.ctx.embedder,
+            self.ctx.dim,
+            model_id=self.ctx.embedding_model_id,
         )
+        return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if plan := result.data.get("plan"):

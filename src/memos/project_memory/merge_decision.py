@@ -135,6 +135,71 @@ _SAME_OBJECT = (
     "对象相同、只是做法或取值不同，答 yes。"
 )
 
+_RELEVANT = (
+    "`candidates` 里 id 为 `{cid}` 的已有结论，和 `new` 是不是在给同一个对象定规则、说的是同一件事？"
+    "对象不同时（如早班和夜班、导出和导入、写 README 和改表结构），即使写法相似也答 no；"
+    "对象相同、只是做法或取值不同，答 yes。"
+)
+
+_MERGE_GATE = (
+    "`proposal` 是按 `existing` 处理这条新说法后的结论。把它直接作为当前结论，是否会丢掉新说法或"
+    "旧结论里的意思、或把两件不同的事并成一件？会就答 no，不会答 yes。"
+)
+
+
+def _relevant_decisions(hub: ModelHub, draft: Any, prior: list[Any]) -> list[Any]:
+    """The candidates that rule on the same matter. Only an explicit no excludes one."""
+    judge = getattr(hub, "judge", None)
+    if judge is None or not prior:
+        return prior
+    state = {
+        "new": {"content": draft.content, "quote": draft.quote},
+        "candidates": [
+            {
+                "id": candidate.id,
+                "content": candidate.content,
+                "quote": next((s.quote for s in candidate.sources if s.quote), ""),
+            }
+            for candidate in prior
+        ],
+    }
+    try:
+        answers = judge(
+            "dec.relevant",
+            state,
+            {
+                f"rel:{candidate.id}": {
+                    "type": "noul",
+                    "question": _RELEVANT.format(cid=candidate.id),
+                }
+                for candidate in prior
+            },
+        )
+    except ModelError:
+        return prior
+    return [
+        candidate
+        for candidate in prior
+        if getattr((answers or {}).get(f"rel:{candidate.id}"), "value", None) != "no"
+    ]
+
+
+def _merge_gate(hub: ModelHub, draft: Any, target: Any, memory: Decision) -> bool:
+    """Whether the merged conclusion may stand as current. Only an explicit no sends it to add."""
+    judge = getattr(hub, "judge", None)
+    if judge is None:
+        return True
+    state = {
+        "new": {"content": draft.content, "quote": draft.quote},
+        "existing": {"content": target.content},
+        "proposal": {"content": memory.content},
+    }
+    try:
+        answers = judge("dec.gate", state, {"keep": {"type": "noul", "question": _MERGE_GATE}})
+    except ModelError:
+        return True
+    return getattr((answers or {}).get("keep"), "value", None) != "no"
+
 
 def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
     """False only when the judge says the two rule on different objects; any doubt keeps the plan."""
@@ -159,6 +224,54 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
     return getattr((answers or {}).get("same"), "value", None) != "no"
 
 
+def _add_decision(
+    snapshot: dict,
+    episode: dict,
+    item: dict,
+    topic_id: str,
+    draft: Any,
+    plan: Any,
+    *,
+    timeline: bool,
+    touched: set[str] | None,
+) -> None:
+    """Write the draft as a new conclusion of the Topic, with its progress record."""
+    conversation = episode.get("conversation_id") or ""
+    memory = decision.new_decision(
+        draft,
+        Episode(space_id=episode["space_id"], id=episode["id"], conversation_id=conversation),
+        [topic_id],
+    )
+    memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
+    snapshot["decisions"].append(
+        {
+            "id": memory.id,
+            **memory.to_project(),
+            "citations": list(item.get("citations") or []),
+            "anchor_keys": citation_keys(item.get("citations"), snapshot),
+        }
+    )
+    if touched is not None:
+        touched.add(memory.id)
+    if (
+        timeline
+        and not _already_recorded(snapshot, memory.id, memory.content)
+        and not _covered_by_timeline(snapshot, episode["id"], memory.content)
+    ):
+        record = _progress_record(
+            topic_id,
+            item,
+            episode,
+            plan,
+            content=memory.content,
+            decision_id=memory.id,
+            text=_addition_text(draft.name, memory.content),
+        )
+        snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
+        if touched is not None:
+            touched.add(record["id"])
+
+
 def _prepare_decision(
     hub: ModelHub,
     snapshot: dict,
@@ -168,6 +281,7 @@ def _prepare_decision(
     timeline: bool = True,
     recalled: list[tuple[str, dict, dict]] | None = None,
     touched: set[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> None:
     """Merge one decision draft: add it, join an existing conclusion, record a disagreement,
     rewrite the current conclusion, or archive an earlier statement.
@@ -185,63 +299,122 @@ def _prepare_decision(
     # and a revision of one is written back to the Topic it lives in.
     homes = {row["id"]: snapshot for row in snapshot["decisions"]}
     for home_id, home, row in recalled or []:
+        # A recalled row must be a conclusion: an experience card has no `content` and is
+        # never a candidate here. Recall is filtered by kind upstream; this keeps one stray
+        # row from failing the whole merge.
+        if not isinstance(row.get("content"), str) or isinstance(row.get("card"), dict):
+            if warnings is not None:
+                warnings.append(f"RECALL_KIND_MISMATCH:{row.get('id')}")
+            continue
         if row["id"] not in candidates:
             candidates[row["id"]] = _topic_decision(row, episode, home_id)
             homes[row["id"]] = home
-    prior = list(candidates.values())
-    model = (
-        decision.update(hub, [draft], prior, snapshot["topic_name"], require_complete=True)[0]
-        if prior
-        else {}
-    )
-    plan = decision.decide(draft, model, candidates, judge=getattr(hub, "judge", None))
-    chosen = candidates.get(plan.decision_id or "")
-    if (
-        chosen is not None
-        and plan.action == decision.OP_REWRITE
-        and not _same_object(hub, draft, chosen)
-    ):
-        plan = decision.Plan(
-            action=decision.OP_ADD,
-            reason=plan.reason,
-            guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
+    # Only conclusions about the same matter are worth comparing; an explicit no drops one
+    # before the comparison, so a sibling rule is never mistaken for a revision.
+    prior = _relevant_decisions(hub, draft, list(candidates.values()))
+    kept = {candidate.id for candidate in prior}
+    candidates = {key: value for key, value in candidates.items() if key in kept}
+    homes = {key: value for key, value in homes.items() if key in kept}
+    rows = _decision_rows(hub, draft, prior, snapshot["topic_name"])
+    judge = getattr(hub, "judge", None)
+    plans = []
+    add_plan = None
+    seen: set[str] = set()
+    for row in rows:
+        plan = decision.decide(draft, row, candidates, judge=judge)
+        chosen = candidates.get(plan.decision_id or "")
+        if (
+            chosen is not None
+            and plan.action == decision.OP_REWRITE
+            and not _same_object(hub, draft, chosen)
+        ):
+            plan = decision.Plan(
+                action=decision.OP_ADD,
+                reason=plan.reason,
+                guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
+            )
+        if plan.action == decision.OP_ADD or not plan.decision_id:
+            add_plan = add_plan or plan
+            continue
+        if plan.decision_id in seen:
+            continue
+        seen.add(plan.decision_id)
+        plans.append(plan)
+    if not plans:
+        _add_decision(
+            snapshot,
+            episode,
+            item,
+            topic_id,
+            draft,
+            add_plan or decision.Plan(action=decision.OP_ADD),
+            timeline=timeline,
+            touched=touched,
         )
+        return
+    # Every conclusion this statement rules on is written: one add at most, and one plan per
+    # target, so a correction is never applied twice.
+    for plan in plans:
+        _apply_plan(
+            hub,
+            snapshot,
+            homes,
+            candidates,
+            episode,
+            item,
+            topic_id,
+            draft,
+            plan,
+            timeline=timeline,
+            touched=touched,
+            warnings=warnings,
+        )
+
+
+def _decision_rows(hub: ModelHub, draft: Any, prior: list[Any], topic_name: str) -> list[dict]:
+    """The model's comparison, one row per relevant conclusion.
+
+    The first call sees the whole shortlist and names the conclusion the statement belongs to.
+    Every other relevant conclusion is then asked about on its own: a statement that corrects
+    two rules must not leave the second one silently untouched. The target named by the first
+    call is not asked again.
+    """
+    if not prior:
+        return [{}]
+    rows = [decision.update(hub, [draft], prior, topic_name, require_complete=True)[0]]
+    named = rows[0].get("decision_id")
+    if named is None:
+        # The shortlist saw every candidate and named none: asking each one again would only
+        # spend calls on conclusions the statement does not rule on.
+        return rows
+    for candidate in prior:
+        if candidate.id == named:
+            continue
+        rows.append(
+            decision.update(hub, [draft], [candidate], topic_name, require_complete=True)[0]
+        )
+    return rows
+
+
+def _apply_plan(
+    hub: ModelHub,
+    snapshot: dict,
+    homes: dict,
+    candidates: dict,
+    episode: dict,
+    item: dict,
+    topic_id: str,
+    draft: Any,
+    plan: Any,
+    *,
+    timeline: bool,
+    touched: set[str] | None,
+    warnings: list[str] | None,
+) -> None:
+    """Apply one decision plan to the conclusion it names."""
     conversation = episode.get("conversation_id") or ""
     target = candidates.get(plan.decision_id or "")
     if target is None:
-        memory = decision.new_decision(
-            draft,
-            Episode(space_id=episode["space_id"], id=episode["id"], conversation_id=conversation),
-            [topic_id],
-        )
-        memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
-        snapshot["decisions"].append(
-            {
-                "id": memory.id,
-                **memory.to_project(),
-                "citations": list(item.get("citations") or []),
-                "anchor_keys": citation_keys(item.get("citations"), snapshot),
-            }
-        )
-        if touched is not None:
-            touched.add(memory.id)
-        if (
-            timeline
-            and not _already_recorded(snapshot, memory.id, memory.content)
-            and not _covered_by_timeline(snapshot, episode["id"], memory.content)
-        ):
-            record = _progress_record(
-                topic_id,
-                item,
-                episode,
-                plan,
-                content=memory.content,
-                decision_id=memory.id,
-                text=_addition_text(draft.name, memory.content),
-            )
-            snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
-            if touched is not None:
-                touched.add(record["id"])
         return
     home = homes.get(target.id, snapshot)
     index = next(i for i, row in enumerate(home["decisions"]) if row["id"] == target.id)
@@ -249,6 +422,23 @@ def _prepare_decision(
     memory, plan = decision.apply(target, plan, draft, conversation)
     if memory is None:
         return  # the speaker already backs that conclusion; nothing changes
+    if plan.action in (decision.OP_REWRITE, decision.OP_JOIN) and not _merge_gate(
+        hub, draft, target, memory
+    ):
+        # The merge would lose or distort a statement: keep both, as a new conclusion.
+        if warnings is not None:
+            warnings.append(f"GATE_REJECTED:{item['draft_id']}")
+        _add_decision(
+            snapshot,
+            episode,
+            item,
+            topic_id,
+            draft,
+            decision.Plan(action=decision.OP_ADD, reason=plan.reason),
+            timeline=timeline,
+            touched=touched,
+        )
+        return
     if touched is not None:
         touched.add(target.id)
     statement = draft_source(draft, episode)
@@ -305,7 +495,5 @@ def _prepare_decision(
     if home is not snapshot:
         # A revised entry of another Topic now belongs to this Episode's Topic too, so both
         # Topics read the conclusion this Episode settled.
-        revised["topic_ids"] = list(
-            dict.fromkeys([*(revised.get("topic_ids") or [topic_id]), topic_id])
-        )
+        revised["topic_ids"] = list(dict.fromkeys([*(revised.get("topic_ids") or []), topic_id]))
     home["decisions"][index] = revised
