@@ -113,7 +113,7 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.equal(deliveries.accepted()[0]?.taskId,'cloud-task');
       assert.equal(deliveries.ready(b)?.messages,JSON.stringify(surviving));
       deliveries.update(b,{status:'completed',attempts:1});
-      assert.equal(deliveries.historyPending(scopeId,[first,last]),0);
+      for (const space of ['A', 'B']) assert.deepEqual([...deliveries.sessionHistoryBatches(scopeId,space,'session',[first,last])],[]);
       assert.deepEqual(store.rows('PRAGMA foreign_key_check'),[]);
   });
 
@@ -130,11 +130,10 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.deepEqual(batch(id).map(message => message.content),['surviving']);
       assert.equal(deliveries.isPending(delivery),false);
       assert.equal(store.row('SELECT acceptanceUnknown FROM batch_deliveries WHERE batchId=?',id)?.acceptanceUnknown,1);
-      assert.throws(steps,/结果未确认/);
+      assert.throws(steps,/结果待核对/);
       deliveries.update(delivery,{status:'accepted',taskId:'late-receipt'});
       assert.deepEqual(steps(),[]);
       assert.equal(deliveries.accepted()[0]?.taskId,'late-receipt');
-      assert.equal(deliveries.historyPending(scopeId,[expired,kept]),0);
   });
 
   test('confirmed rejection of a mixed batch can only requeue surviving messages in a new batch', t => {

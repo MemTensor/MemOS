@@ -1,3 +1,4 @@
+import { packageModule } from '../../runtime/paths.ts';
 import { basename, dirname, join } from 'node:path';
 import { skillBundle } from './skill-bundle.ts';
 import type { AdapterProfile } from '../types.ts';
@@ -11,7 +12,7 @@ const directories:Record<string,string>={
  'deepseek-harness':'.memos-project-memory/deepseek-harness',
 };
 async function extensionFiles(profile:AdapterProfile,options:Options,suffix:string,dshHome:string,previous:Record<string,unknown>){
- const entry=new URL(`../${profile.id}/extension/index.${suffix}`,import.meta.url).href;
+ const entry=packageModule(`adapters/${profile.id}/extension/index`).href;
  const wrapperDirectories=new Set(ownedFiles(previous).filter(file=>/^memos-project-memory\.(?:ts|js)$/.test(basename(file.path))).map(file=>dirname(file.path)));
  if(wrapperDirectories.size>1)throw new Error(`Ambiguous installed extension directories for ${profile.id}`);
  const wrapper=join(wrapperDirectories.values().next().value??join(options.home,directories[profile.id]!),`memos-project-memory.${profile.id==='cline-cli'?'ts':suffix}`);

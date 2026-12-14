@@ -1,5 +1,5 @@
 import type { Message, TraceInput } from '../types.ts';
-import { asMessage, object, textField } from '../_shared/transcript.ts';
+import { asMessage, isoTime, object, textField } from '../_shared/transcript.ts';
 
 /** WorkBuddy stores execution events outside ordinary role-bearing messages. */
 export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
@@ -87,4 +87,9 @@ function reasoningContent(value: unknown): { type: string; text: string }[] {
         const text = block.thinking ?? block.text;
         return typeof text === 'string' && text.trim() ? [{ type: 'reasoning', text }] : [];
     });
+}
+
+/** Native WorkBuddy records carry the message timestamp outside provider bookkeeping. */
+export function historyTime(raw: Record<string, unknown>): string | undefined {
+    return isoTime(object(raw.message).chat_time) ?? isoTime(object(raw.message).timestamp) ?? isoTime(raw.timestamp);
 }

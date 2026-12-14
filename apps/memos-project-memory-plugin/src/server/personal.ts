@@ -12,8 +12,7 @@ export function personalFailure(status: string, message: string): PersonalResult
 }
 
 export function contextScope(service: PluginService, identity: CreationContext) {
-    const known = service.store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
-    return known ? service.store.memory.get(String(known.objectId)) : service.store.memory.resolve(identity.agentType, identity.cwd, false);
+    return service.store.memory.resolve(identity.agentType, identity.cwd, false);
 }
 
 export async function personalMemory(service: PluginService, body: Record<string, unknown>): Promise<PersonalResult> {

@@ -593,7 +593,7 @@ body:has(.trace-drawer[open]) {
   font-weight:500;
   color:var(--muted)}
 .binding-table th:first-child {
-  width:30%}
+  width:23%}
 .binding-table th:last-child {
   width:24%}
 .binding-table tr:last-child td {
@@ -606,20 +606,6 @@ body:has(.trace-drawer[open]) {
   font-size:13px}
 .space-list-open {
   padding:5px 0}
-.history-upload:disabled {
-  opacity:1;
-  cursor:not-allowed;
-  background:#f0f2f5;
-  border-color:var(--line);
-  color:var(--muted)}
-.history-upload-failed:disabled {
-  color:#bd4c4c;
-  background:#fff0ef;
-  border-color:#f3cecb}
-.history-upload-error {
-  margin:6px 0 0;
-  color:#bd4c4c;
-  font-size:12px}
 .space-drawer {
   width:min(580px,100vw)}
 .project-binding-card {
@@ -720,8 +706,6 @@ body:has(.trace-drawer[open]) {
   margin-bottom:20px}
 .binding-relations .binding-table th {
   background:#f8f9fc}
-.binding-relations .binding-table th:first-child {
-  width:23%}
 .binding-project-directory {
   display:block;
   font-size:11px;

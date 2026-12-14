@@ -176,7 +176,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   assert.equal(uploads.length,5);
   service.configure({paused:false});
   await service.sync();
-  assert.equal(service.store.batches().filter(batch=>batch.status==='manual').length,1);
+  assert.equal(service.store.batches().filter(batch=>batch.status==='local_only').length,1);
   await appendFile(log,open('104','208','308',a,Date.now(),1));
   local = createLocalServer(service); url = await listen(local);
   assert.equal((await query('104','308','after restart')).status,'FOUND');

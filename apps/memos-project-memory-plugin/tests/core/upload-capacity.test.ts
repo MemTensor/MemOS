@@ -165,7 +165,8 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
       assert.deepEqual(f.service.store.batches().find(batch => batch.id === original.id)!.messages, original.messages);
       assert.ok(f.service.store.rows("SELECT * FROM batch_deliveries WHERE status='cancelled'").every(row => !row.acceptanceUnknown));
       const raw = f.service.store.rows('SELECT sourceId FROM traces');
-      assert.equal(f.service.deliveries.historyPending(f.project.scopeId, raw.map(row => ({ nativeSessionId: 'native', sourceId: String(row.sourceId) }))), 0);
+      f.service.store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run(new Date(Date.now() + 2000).toISOString(), f.project.scopeId);
+      assert.deepEqual([...f.service.deliveries.sessionHistoryBatches(f.project.scopeId, 'space', 'native', raw.map(row => ({ nativeSessionId: 'native', sourceId: String(row.sourceId) })))], []);
   });
 
   test('an indivisible oversized tool argument reports a visible block while retaining all original data', async t => {

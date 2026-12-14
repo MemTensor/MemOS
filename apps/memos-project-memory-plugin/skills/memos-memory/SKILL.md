@@ -11,6 +11,8 @@ In Codex, run each MemOS operation as a standalone Shell command, such as `memos
 
 On other hosts, prefer the native `memos` tool when supplied. Pass only business `args`, for example `{"args":["search","question"]}`. The command examples below map to the same argument arrays. Use the Shell CLI only when the host automatically supplies reliable hidden execution context for the current turn. If no reliable route exists, report the operation unavailable; do not fill in identities, add environment prefixes, or infer sessions from files.
 
+When the eight project MCP tools are available, use their named business parameters: `search_project_memory`, `list_topics`, `list_memories`, `get_memory`, `get_source_messages`, `add_materials`, `add_conclusions`, and `get_task_status`. MCP search is project-only. MCP writes require a binding and exactly one selected target: a unique binding is selected automatically; multiple bindings return candidates without sending anything. Source `conversation_id` identifies historical evidence, never the current caller. Both `get_source_messages` and `memos messages` query that ID using cloud authorization, without requiring local project or Space ownership or a Space selector. Read structured IDs, sources and real task receipts from the result. An uncertain write is not automatically retried. Other commands remain available through their existing supported CLI or Viewer routes.
+
 ## Retrieval in this plugin
 
 Use `memos search` whenever relevant records could clarify context, resolve uncertainty, avoid repeated exploration, or guide a decision. Records can include experience from similar projects, user preferences, project progress, prior attempts, decisions, and solutions.

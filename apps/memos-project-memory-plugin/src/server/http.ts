@@ -1,19 +1,23 @@
+import { resourceRoot } from '../runtime/paths.ts';
+import { mcpToolContext } from '../mcp/identity.ts';
+import { executeMcpTool } from '../mcp/service.ts';
 import { createServer, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { PluginService } from './service.ts';
 import { CaptureCapacityError } from '../storage/capture-capacity.ts';
 import type { AgentEvent } from '../adapters/types.ts';
-import { LOCAL_API_VERSION, currentRuntimeRevision } from '../runtime/revision.ts';
+import { LOCAL_API_VERSION, SUPPORTED_API_VERSIONS, currentRuntimeRevision } from '../runtime/revision.ts';
 import { maxBodyBytes } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
 import { memoryFilters, memorySpaces, memoryPage } from './memory-browser.ts';
 import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
+import { unifiedUrl } from '../config/config.ts';
 
 const maxBusinessRequests = 16;
 const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
 
-export function createLocalServer(service: PluginService) {
+export function createLocalServer(service: PluginService, lifecycle: () => string = () => 'ready') {
     const runtimeRevision = currentRuntimeRevision();
     let active = 0;
     let ordinary = 0;
@@ -26,6 +30,13 @@ export function createLocalServer(service: PluginService) {
             return json({ error: 'Cross-origin access denied' }, 403);
         const url = new URL(req.url ?? '/', `http://${host}`), path = url.pathname;
         const business = !(req.method === 'GET' && (path === '/api/health' || !path.startsWith('/api/')));
+        if (path === '/api/health') return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION,
+            supportedApiVersions: SUPPORTED_API_VERSIONS, runtimeRevision, pid: process.pid, state: lifecycle() });
+        if (business && lifecycle() !== 'ready') { req.resume(); res.setHeader('Retry-After', '1'); return json({ error: 'Local service is upgrading; retry shortly' }, 503); }
+        const protocol = req.headers['x-memos-api-version'];
+        if (business && protocol !== undefined && !SUPPORTED_API_VERSIONS.includes(Number(protocol))) {
+            req.resume(); return json({ error: 'Local service protocol is incompatible; reload the Agent plugin' }, 426);
+        }
         const hook = req.method === 'POST' ? hookPosts.has(path) : req.method === 'GET' && path === '/api/activation';
         // Leave the last business slot available to the existing hook protocol.
         if (business && (active >= maxBusinessRequests || (!hook && ordinary >= maxBusinessRequests - 1))) {
@@ -66,7 +77,7 @@ export function createLocalServer(service: PluginService) {
                 body.deadlineAt = Math.min(deadlineAt, Date.now() + contextWorkMs);
                 throwIfExpired(body.deadlineAt);
             }
-            await dispatchApi(service, req.method, url, body, json, runtimeRevision, req.headers['x-memos-context']);
+            await dispatchApi(service, req.method, url, body, json, req.headers['x-memos-context']);
         } catch (error) {
             if (res.destroyed) return;
             if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
@@ -86,7 +97,7 @@ async function serveAsset(path: string, res: ServerResponse, json: JsonResponse)
     const name = path === '/' ? 'index.html' : path.slice(1);
     if (!['index.html', 'app.js', 'view.js', 'i18n.js', 'style.css'].includes(name))
         return json({ error: 'Not found' }, 404);
-    const content = await readFile(fileURLToPath(new URL(`../../viewer/${name}`, import.meta.url)));
+    const content = await readFile(fileURLToPath(new URL(`viewer/${name}`, resourceRoot)));
     res.writeHead(200, { 'Content-Type': name.endsWith('.css') ? 'text/css' : name.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'", 'Cache-Control': 'no-store' });
     res.end(content);
 }
@@ -104,10 +115,8 @@ function pagination(params: URLSearchParams) {
     };
 }
 
-async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, runtimeRevision: string, hostContext?: unknown) {
+async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, hostContext?: unknown) {
     const path = url.pathname;
-    if (path === '/api/health')
-        return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION, runtimeRevision, pid: process.pid });
     if (method === 'GET' && path === '/api/memories/filters')
         return json(memoryFilters(service));
     if (method === 'GET' && path === '/api/memories/spaces')
@@ -150,6 +159,10 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
             return json({ error: 'This operation does not accept arguments' }, 400);
         return json({ apiKey: service.config.value.apiKey });
     }
+    if (path === '/api/mcp-context' && method === 'POST')
+        return json(await mcpToolContext(service, body));
+    if (path === '/api/mcp' && method === 'POST')
+        return json(await executeMcpTool(service, body));
     if (path === '/api/personal-memory' && method === 'POST')
         return json(await personalMemory(service, body));
     if (path === '/api/admin' && method === 'POST')
@@ -157,8 +170,11 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     if (path === '/api/activation' && method === 'GET')
         return json({ active: await service.activation({ agentType: url.searchParams.get('agentType') ?? '', cwd: url.searchParams.get('cwd') ?? '',
             nativeSessionId: url.searchParams.get('nativeSessionId') ?? undefined, parentNativeSessionId: url.searchParams.get('parentNativeSessionId') ?? undefined }) });
-    if (path === '/api/config' && method === 'PUT')
+    if (path === '/api/config' && method === 'PUT') {
+        if (typeof body.baseUrl === 'string' && !new URL(body.baseUrl).pathname.replace(/\/+$/, ''))
+            body.baseUrl = unifiedUrl(body.baseUrl, '/api/openmem/v1');
         return json(service.configure(body));
+    }
     if (path === '/api/connection-test' && method === 'POST') {
         if (body.spaceId !== undefined && typeof body.spaceId !== 'string')
             return json({ error: 'Space ID must be a string' }, 400);
@@ -177,13 +193,6 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     const projectSpaces = path.match(/^\/api\/projects\/([^/]+)\/spaces$/);
     if (projectSpaces && method === 'GET')
         return json(await service.projectSpaces(decodeURIComponent(projectSpaces[1]!)));
-    const history = path.match(/^\/api\/projects\/([^/]+)\/history(\/scan)?$/);
-    if (history && method === 'POST') {
-        const scopeId = decodeURIComponent(history[1]!);
-        if (history[2]) await service.history.scan(scopeId);
-        else await service.uploadHistory(scopeId);
-        return json(service.history.status(scopeId));
-    }
     if (path === '/api/bind' && method === 'POST')
         return json(await service.bind(String(body.objectId ?? ''), String(body.spaceId ?? '')));
     if (path === '/api/bind' && method === 'GET')
@@ -191,24 +200,20 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     if (path === '/api/bind' && method === 'DELETE')
         return json(service.unbind(String(body.objectId ?? ''), String(body.spaceId ?? '')));
     if ((path === '/api/session-index' || path === '/api/overview') && method === 'GET') {
-        await service.refreshSessionTitles();
-        return json(path === '/api/overview' ? service.viewerOverview() : service.sessionIndex());
+        return json(await (path === '/api/overview' ? service.viewerOverview() : service.sessionIndex()));
     }
     if (path === '/api/state' && method === 'GET') {
-        await service.refreshSessionTitles();
         return json(service.state());
     }
     if (path === '/api/sessions' && method === 'GET') {
-        await service.refreshSessionTitles();
         const projectId = url.searchParams.get('projectId');
         if (Boolean(projectId) === (url.searchParams.get('scope') === 'unassigned'))
             return json({ error: 'Select a project or the unassigned scope' }, 400);
         const { page, size } = pagination(url.searchParams);
-        const result = service.sessionPage(projectId, page, size);
+        const result = await service.sessionPage(projectId, page, size);
         return result ? json(result) : json({ error: 'Project not found' }, 404);
     }
     if (path.startsWith('/api/sessions/') && method === 'GET') {
-        await service.refreshSessionTitles();
         const id = decodeURIComponent(path.slice('/api/sessions/'.length));
         if (!service.visibleSession(id)) return json({ error: 'Session not found' }, 404);
         const { page, size } = pagination(url.searchParams);
@@ -226,10 +231,6 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         if (typeof body.context !== 'string' || !body.context.trim() || 'sessionId' in body || 'conversationId' in body)
             return json({ ok: false, status: 'CONTEXT_MISSING', data: null, error: { message: 'Retrieval requires valid context supplied by the current tool execution' } });
         return json(await service.search(body));
-    }
-    if (path === '/api/sync' && method === 'POST') {
-        await service.sync();
-        return json({ ok: true });
     }
     if (path.startsWith('/api/adapters')) {
         if (path === '/api/adapters/codex-cli/authorization' && method === 'GET')

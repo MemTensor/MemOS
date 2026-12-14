@@ -19,7 +19,7 @@ import { userIdentity, readUserIdentity } from './user-identity.ts';
 
 const standardEvents = ['SessionStart','UserPromptSubmit','PostToolUse','Stop','SessionEnd','PreCompact'];
 export const hookEvents: Record<string,string[]> = {
- 'claude-code':[...standardEvents,'SubagentStop'], 'codex-cli':[...standardEvents,'PreToolUse','PostCompact','Interrupt','SubagentStop'],
+ 'claude-code':[...standardEvents,'PreToolUse','SubagentStop'], 'codex-cli':[...standardEvents,'PreToolUse','PostCompact','Interrupt','SubagentStop'],
  'cursor-cli':['sessionStart','sessionEnd','beforeSubmitPrompt','preToolUse','postToolUse','postToolUseFailure','afterAgentResponse','stop','preCompact','subagentStart','subagentStop'],
  'copilot-cli':['sessionStart','userPromptTransformed','postToolUse','postToolUseFailure','agentStop','sessionEnd'],
  'grok-build':[...standardEvents,'PreToolUse','PostToolUseFailure','SubagentStop'], 'qwen-code':[...standardEvents,'PostToolUseFailure','MessageDisplay'],
@@ -279,7 +279,12 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
      else metadata={...metadata,event:'turn-end'};
     }
    }
-   await createRequest(metadata);
+   const creation=await createRequest(metadata);
+   const callId=textField(rawInput,'tool_use_id','toolUseId','tool_call_id');
+   if(normalizedName(name)==='pretooluse'&&nativeTurnId&&callId&&creation.createContext&&!options.request){
+     const {serviceRequest}=await import('./client.ts');
+     await serviceRequest('/api/mcp-context',{agentType,nativeSessionId:identity.nativeSessionId,toolCallId:callId,context:creation.createContext});
+   }
   }catch{/* Optional creation identity failure never changes observational capture. */}
  }
  throwIfExpired(options.deadlineAt);

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultDataDir } from '../config/config.ts';
 import { PluginService } from '../server/service.ts';
@@ -45,26 +45,46 @@ catch {
 process.on('exit', cleanup);
 // Pair with the repair command's check after acquiring repair.lock.
 checkRepairLock();
-const service = new PluginService(directory), server = createLocalServer(service);
-service.start();
+let state = process.env.MEMOS_PM_MANAGED_START === '1' && process.send ? 'starting' : 'ready';
+const service = new PluginService(directory), server = createLocalServer(service, () => state);
 server.listen(Number(process.env.MEMOS_PM_PORT ?? 0), '127.0.0.1', () => {
     const address = server.address();
     if (!address || typeof address === 'string')
         throw new Error('No local address');
     const url = `http://127.0.0.1:${address.port}`;
-    writeFileSync(endpoint, JSON.stringify({ url, pid: process.pid }), { mode: 0o600 });
-    process.stdout.write(`MemOS 项目记忆 Viewer: ${url}\n`);
+    const activate = () => {
+        if (closing || state === 'draining') return;
+        state = 'ready';
+        const temporary = endpoint + '.' + process.pid;
+        writeFileSync(temporary, JSON.stringify({ url, pid: process.pid }), { mode: 0o600 });
+        const addressPath = join(directory, 'service.address.json');
+        writeFileSync(addressPath + '.' + process.pid, JSON.stringify({ url }), { mode: 0o600 });
+        renameSync(addressPath + '.' + process.pid, addressPath);
+        renameSync(temporary, endpoint);
+        process.stdout.write(`MemOS 项目记忆 Viewer: ${url}\n`);
+        service.start();
+        process.send?.({ type: 'activated' });
+    };
+    if (state === 'starting') {
+        process.send?.({ type: 'ready', url, pid: process.pid });
+        process.on('message', message => { if ((message as { type?: string }).type === 'activate' && state === 'starting') activate(); });
+        process.on('disconnect', () => { if (state === 'starting') close(); });
+    } else activate();
 });
 let closing = false;
 const close = () => {
     if (closing) return;
     closing = true;
-    // Abort network work immediately; never close SQLite under a running task.
-    const deadline = setTimeout(() => { cleanup(); process.exit(1); }, 5000);
+    state = 'draining';
+    // Give in-flight uploads time to persist their cloud receipts before aborting.
+    const deadline = setTimeout(() => {
+        service.cloud.close(); service.personal.close(); server.closeAllConnections();
+        setTimeout(() => { cleanup(); process.exit(1); }, 5000).unref();
+    }, 30000);
     deadline.unref();
     const drained = new Promise<void>(resolve => server.close(() => resolve()));
     server.closeIdleConnections();
-    void service.stop(drained).finally(() => { clearTimeout(deadline); cleanup(); process.exit(0); });
+    void service.stop(drained, true).finally(() => { clearTimeout(deadline); cleanup(); process.exit(0); });
 };
 server.on('error', close);
 process.on('SIGTERM', close);

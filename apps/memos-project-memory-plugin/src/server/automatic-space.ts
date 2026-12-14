@@ -34,10 +34,9 @@ export class AutomaticSpace {
         const profile = profiles.find(item => item.agentId === identity.agentType);
         if (!profile || !await adapterInstalled(profile, { home: this.home }) || this.closed) return;
         if (config.value.paused || connectionError(config.value)) return;
-        const project = this.store.row(`SELECT p.* FROM sessions s JOIN tasks t ON t.id=s.taskId JOIN projects p ON p.id=t.projectId
-            WHERE s.agentType=? AND s.nativeSessionId=?`, identity.agentType, identity.nativeSessionId)
-            ?? this.store.projectForDirectory(identity.cwd, identity.agentType);
-        const root = resolve(String(project?.root ?? identity.cwd));
+        const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
+        const root = resolve(String(host?.cwd ?? identity.cwd));
+        const project = this.store.projectForDirectory(root);
         const connection = connectionIdentity(config.value), key = JSON.stringify([identity.agentType, root, connection]);
         const start = isoTime(identity.createdAt) ?? new Date().toISOString();
         const pending = this.running.get(key);
@@ -55,10 +54,14 @@ export class AutomaticSpace {
         let scopeId: string, spaceId: string | undefined;
         store.db.exec('BEGIN IMMEDIATE');
         try {
-            const project = store.projectForDirectory(root, agentType) ?? store.createProject(name, root);
+            const project = store.projectForDirectory(root) ?? store.createProject(name, root);
             scopeId = store.memory.ensure(project.id, agentType);
             const binding = store.binding(scopeId);
-            if (binding?.spaceIds.length) { store.db.exec('COMMIT'); return; }
+            if (binding?.spaceIds.length) {
+                if (store.row('SELECT 1 FROM sessions WHERE agentType=? AND cwd=? AND parentNativeSessionId IS NULL AND objectId<>? LIMIT 1', agentType, root, scopeId))
+                    store.bindProject(name, root, binding.spaceIds[0]!, config.value.baseUrl, agentType);
+                store.db.exec('COMMIT'); return;
+            }
             if (binding && binding.status !== 'unbound' && binding.connectionId !== connection) throw new Error('自动初始化的云连接已变更，请核对原创建结果');
             const prior = store.row('SELECT pendingSpaceId FROM bindings WHERE objectId=? AND spaceId IS NULL', scopeId);
             spaceId = prior?.pendingSpaceId ? String(prior.pendingSpaceId) : undefined;

@@ -73,6 +73,13 @@ export class CloudClient {
     constructor(config: Configuration, report?: (failure: CloudFailure) => void) { this.config = config; this.report = report; }
     close() { this.lifetime.abort(); this.notifyReleased(); }
     async call<T = Record<string, unknown>>(endpoint: string, body: unknown, context: CloudContext = {}, budget: RequestBudget = {}): Promise<T> {
+        return this.request(endpoint, body, context, budget, false);
+    }
+    /** Structured project tools retain cloud IDs and sources before CLI text projection. */
+    async callRaw<T = Record<string, unknown>>(endpoint: string, body: unknown, context: CloudContext = {}, budget: RequestBudget = {}): Promise<T> {
+        return this.request(endpoint, body, context, budget, true);
+    }
+    private async request<T>(endpoint: string, body: unknown, context: CloudContext, budget: RequestBudget, raw: boolean): Promise<T> {
         const config = { ...this.config.value }, configurationError = connectionError(config);
         if (configurationError) throw Object.assign(new Error(configurationError), { uncertain: false });
         const { apiKey } = config, request = prepareRequest(config, endpoint, body), identity = { ...context };
@@ -108,7 +115,7 @@ export class CloudClient {
             if (result.code !== 0) throw new CloudRequestError('MemOS ' + endpoint + ' business error ' + result.code + detail, 'business');
             if (!Object.hasOwn(result, 'data')) throw new CloudRequestError('MemOS ' + endpoint + ' response lacks data', 'response');
             let data: Record<string, any>;
-            try { data = responseData(endpoint, result.data); validateResponse(endpoint, body, data); }
+            try { data = responseData(endpoint, result.data, raw); validateResponse(endpoint, body, data); }
             catch (error) { throw new CloudRequestError(error instanceof Error ? error.message : String(error), 'response'); }
             if (endpoint === 'get/status' && data.status === 'failed') report('processing', 'MemOS cloud task processing failed');
             return data as T;

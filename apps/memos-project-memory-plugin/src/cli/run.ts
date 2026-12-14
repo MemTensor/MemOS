@@ -10,7 +10,8 @@ export interface CreateResult {
     data: { spaceId: string; spaceName: string; agentType: string; root: string; projectId: string; scopeId: string; uploadStartsNextTurn: true; overview: string | null } | null;
     error: { message: string; spaceId?: string } | null;
 }
-export type CliResult = AddResult | SearchResult | CreateResult | BindResult | UnbindResult | SpacesResult | PersonalResult;
+export type CliResult = (AddResult | SearchResult | CreateResult | BindResult | UnbindResult | SpacesResult | PersonalResult)
+    & { error: { message: string; code?: string } | null };
 export type Request = <T>(path: string, body: unknown, headers?: Record<string, string>) => Promise<T>;
 export async function run(args: string[], request: Request = (path, body, headers) => serviceRequest(path, body, undefined, headers), env: NodeJS.ProcessEnv = process.env): Promise<CliResult> {
     try { args = outputOptions(args).args; }

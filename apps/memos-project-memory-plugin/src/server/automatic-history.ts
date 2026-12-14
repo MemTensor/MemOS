@@ -102,10 +102,6 @@ export class AutomaticHistory {
         } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
     }
 
-    status(scopeId: string) {
-        return this.store.rows('SELECT spaceId,phase,skippedTurns,skippedMessages,error FROM auto_history_jobs WHERE scopeId=? ORDER BY id',scopeId);
-    }
-
     next(sendingTo?: {scopeId:string; spaceId:string}): Job | undefined {
         if (this.closed) return;
         const candidates = this.store.rows(`SELECT j.*, d.status deliveryStatus,d.error deliveryError

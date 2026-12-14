@@ -90,13 +90,16 @@ import { createLocalServer } from '../../src/server/http.ts';
     return {service,post,identity,context,bind,cloudCalls:()=>cloudCalls};
   }
 
-  test('dialog unbind covers all Agents in the directory, uses longest matching directory and protects nested roots',async t=>{
+  test('dialog unbind covers all Agents in the exact directory and protects parent and nested roots',async t=>{
     const {service,post,identity,bind,cloudCalls}=await fixture(t);
     const parent=bind('/work',identity.agentType,'same','父项目');
     const child=bind(identity.cwd,identity.agentType,'same','当前项目');
     const otherAgent=bind(identity.cwd,'claude-code','same','另一个 Agent');
     const nested=await service.createContext({...identity,nativeSessionId:'nested',cwd:identity.cwd+'/src'});
-    assert.equal((await post({context:nested.createContext,spaceId:'same'})).status,'UNBOUND');
+    assert.equal((await post({context:nested.createContext,spaceId:'same'})).status,'NOT_BOUND');
+    assert.deepEqual(service.store.spaces(child.scopeId),[{spaceId:'same',name:'当前项目'}]);
+    const current=await service.createContext({...identity,nativeSessionId:'current'});
+    assert.equal((await post({context:current.createContext,spaceId:'same'})).status,'UNBOUND');
     assert.deepEqual(service.store.spaces(child.scopeId),[]);
     assert.deepEqual(service.store.spaces(parent.scopeId),[{spaceId:'same',name:'父项目'}]);
     assert.deepEqual(service.store.spaces(otherAgent.scopeId),[]);

@@ -33,6 +33,26 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
 
   const all=(node:Node):Node[]=>[node,...node.children.flatMap(all)];
 
+  test('binding relationships render only Agent, project and Space columns', () => {
+    const previous = (globalThis as any).document;
+    (globalThis as any).document = { createElement: (tag: string) => new Node(tag) };
+    try {
+      let opened: unknown;
+      const scope = { id: 'scope', agentType: 'codex-cli', name: '当前项目', root: '/project', spaceIds: ['space'],
+        history: { status: 'ready', pending: 101, canUpload: true, automatic: [{ spaceId: 'space', phase: 'upload' }] } };
+      const table = view.projectBindingTable([scope], [{ agentId: 'codex-cli', name: 'Codex CLI' }], (project: unknown) => { opened = project; }) as Node;
+      const rows = all(table).filter(node => node.tagName === 'tr');
+      assert.deepEqual(rows[0]!.children.map(node => node.text), ['Agent', '项目名称', '已绑定 Space']);
+      assert.equal(rows[1]!.children.length, 3);
+      assert.doesNotMatch(table.text, /历史会话上传|自动补传|上传历史|扫描历史/);
+      const buttons = all(table).filter(node => node.tagName === 'button');
+      assert.equal(buttons.length, 1);
+      buttons[0]!.listeners.click!();
+      assert.equal(opened, scope);
+      assert.equal(view.statusLabel('local_only').toString(), '仅本地保留');
+    } finally { (globalThis as any).document = previous; }
+  });
+
   test('trace cards show the source message time and leave missing times explicit', () => {
     const capture = '2026-12-08T12:00:00Z', chat = '2026-10-01T12:00:00Z';
     const base = { createdAt: capture, message: { role: 'user', content: 'hello' } };

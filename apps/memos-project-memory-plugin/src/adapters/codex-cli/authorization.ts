@@ -6,7 +6,10 @@ import { promisify } from 'node:util';
 import { installPath } from '../_shared/install-files.ts';
 import { object } from '../_shared/transcript.ts';
 
-export interface HookAuthorization { status: 'active' | 'pending' | 'unknown' }
+export interface HookAuthorization {
+  status: 'active' | 'pending' | 'unknown';
+  issues?: Array<{ eventName: string; reason: 'missing' | 'disabled' | 'untrusted' }>;
+}
 interface HookInventory {
   data: Array<{ cwd: string; hooks: Array<{ eventName: string; command?: string; sourcePath: string; enabled: boolean; trustStatus: string }>; errors?: unknown[] }>;
 }
@@ -79,10 +82,15 @@ export const codexAuthorization = {
       const own: HookInventory['data'][number]['hooks'] = [];
       for (const hook of result.data[0].hooks) if (typeof hook.sourcePath === 'string' && await installPath(hook.sourcePath) === configPath) own.push(hook);
       const normalized = (event: string) => event.replace(/[^a-z]/gi, '').toLowerCase();
-      const active = expected.every(expected => own.some(hook => typeof hook.eventName === 'string'
-        && normalized(hook.eventName) === normalized(expected.eventName) && hook.command === expected.command
-        && hook.enabled === true && ['trusted', 'managed'].includes(hook.trustStatus)));
-      return { status: active ? 'active' : 'pending' };
+      const issues: NonNullable<HookAuthorization['issues']> = [];
+      for (const definition of expected) {
+        const matches = own.filter(hook => typeof hook.eventName === 'string'
+          && normalized(hook.eventName) === normalized(definition.eventName) && hook.command === definition.command);
+        if (matches.some(hook => hook.enabled === true && ['trusted', 'managed'].includes(hook.trustStatus))) continue;
+        const reason = !matches.length ? 'missing' : !matches.some(hook => hook.enabled === true) ? 'disabled' : 'untrusted';
+        issues.push({eventName: definition.eventName, reason});
+      }
+      return issues.length ? { status: 'pending', issues } : { status: 'active' };
     } catch { return { status: 'unknown' }; }
   },
 };

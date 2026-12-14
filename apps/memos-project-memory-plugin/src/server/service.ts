@@ -1,6 +1,7 @@
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { realpathSync } from 'node:fs';
+import { Worker } from 'node:worker_threads';
 import { qwenworkRecords } from '../adapters/qwenwork-cn/capture.ts';
 import { isoTime, object } from '../adapters/_shared/transcript.ts';
 import { ClaudeCapture } from '../adapters/claude-code/capture.ts';
@@ -11,7 +12,7 @@ import { PrimeCapture } from '../adapters/prime-agent/capture.ts';
 import { workbuddyConfigDir } from '../adapters/workbuddy/paths.ts';
 import { profile as workbuddyProfile } from '../adapters/workbuddy/profile.ts';
 import { readSessionTitles } from '../adapters/session-titles.ts';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Configuration, connectionError, connectionIdentity } from '../config/config.ts';
 import { Store, type Session } from '../storage/store.ts';
 import { CloudClient, type CloudContext } from '../cloud/client.ts';
@@ -97,6 +98,8 @@ export class PluginService {
     private retrievalWork = new Set<Promise<void>>();
     private retrievalConnectionRevision = 0;
     private closed = false;
+    private viewerReader?: Worker;
+    private sessionRead?: Promise<ReturnType<Store['orderedSessions']>>;
     readonly codex: CodexCapture;
     readonly codexShell = new CodexShellCalls(input => this.bindContext(input));
     readonly claude: ClaudeCapture;
@@ -110,7 +113,6 @@ export class PluginService {
     private readonly automaticSpace: AutomaticSpace;
     private preparing: Promise<void> | null = null;
     private liveQueued = true;
-    private historyUploads = new Map<string, { steps: AsyncGenerator<string | number>; error?: string; batchId?: string; waitingBytes?: number }>();
     private projectCache = new Map<string, Project[]>();
     private projectLoads = new Map<string, Promise<Project[]>>();
     private home?: string;
@@ -144,18 +146,26 @@ export class PluginService {
             batchId: String(delivery.batchId), spaceId: String(delivery.spaceId), ...(delivery.taskId ? { taskId: String(delivery.taskId) } : {}) });
     }
     close() { void this.stop(); }
-    stop(drained?: Promise<unknown>): Promise<void> {
+    stop(drained?: Promise<unknown>, graceful = false): Promise<void> {
         if (this.stopping) return this.stopping;
         this.closed = true;
         this.codexShell.clear();
         this.turnRetrievals.clear();
         clearTimeout(this.timer); clearInterval(this.captureTimer); clearInterval(this.fallbackTimer);
-        this.cloud.close();
-        this.personal.close();
-        this.automatic.close(); this.doubao.close(); this.history.close(); this.claude.close(); this.cursor.close(); this.copilot.close(); this.prime.close(); this.codex.close();
-        const work = [drained, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close()].filter(Boolean);
-        if (!work.length) { this.store.close(); return this.stopping = Promise.resolve(); }
-        return this.stopping = Promise.allSettled(work).then(() => { this.store.close(); });
+        const viewerReader = this.viewerReader;
+        const viewerStopped = graceful ? undefined : viewerReader?.terminate();
+        this.viewerReader = undefined;
+        const release = () => {
+            this.cloud.close(); this.personal.close();
+            this.automatic.close(); this.doubao.close(); this.history.close(); this.claude.close(); this.cursor.close(); this.copilot.close(); this.prime.close(); this.codex.close();
+        };
+        if (!graceful) release();
+        const work = [drained, viewerStopped, this.sessionRead, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close()].filter(Boolean);
+        if (!work.length && !viewerReader) { release(); this.store.close(); return this.stopping = Promise.resolve(); }
+        return this.stopping = Promise.allSettled(work).then(async () => {
+            if (graceful) await viewerReader?.terminate();
+            release(); this.store.close();
+        });
     }
     start() {
         if (this.background || this.closed) return;
@@ -227,7 +237,7 @@ export class PluginService {
         this.doubao.refreshSessionTitles();
         for (const agentType of ['codex-cli', 'deepseek-harness', 'workbuddy']) {
             const sessions = this.store.rows('SELECT id,nativeSessionId,cwd,objectId FROM sessions WHERE agentType=?', agentType)
-                .filter(row => this.store.memory.forSession({agentType, objectId: String(row.objectId)}))
+                .filter(row => this.store.memory.forSession({agentType, objectId: String(row.objectId), cwd: String(row.cwd)}))
                 .map(row => ({id: String(row.id), nativeSessionId: String(row.nativeSessionId), cwd: String(row.cwd), objectId: String(row.objectId)}));
             if (!sessions.length) continue;
             let directory = agentType === 'codex-cli' && this.codex.roots[0] ? dirname(this.codex.roots[0]) : undefined;
@@ -235,11 +245,11 @@ export class PluginService {
                 if (!await adapterInstalled(workbuddyProfile, {home:this.home})) continue;
                 directory = await workbuddyConfigDir(this.home);
             }
-            const titles = await readSessionTitles(agentType, directory, sessions);
+            const titles = agentType === 'codex-cli' ? await this.codex.titles() : await readSessionTitles(agentType, directory, sessions);
             if (this.closed) return;
             for (const session of sessions) {
-                const title = titles.get(session.nativeSessionId);
-                if (title && this.store.memory.forSession({agentType, objectId:session.objectId}))
+                const title = titles?.get(session.nativeSessionId);
+                if (title && this.store.memory.forSession({agentType, objectId:session.objectId, cwd:session.cwd}))
                     this.store.setSessionTitle(session.id, title.title, title.titleRevision);
             }
         }
@@ -277,8 +287,38 @@ export class PluginService {
         const ids = new Set(sessions.map(session => session.id));
         return { ...state, deliveryCapacity: this.deliveries.queueUsage(), captureCapacity: this.store.captureCapacity(), sessions, batches: state.batches.filter(batch => ids.has(batch.sessionId)), recalls: state.recalls.filter(recall => ids.has(recall.sessionId)), bindings: this.bindingState() };
     }
-    sessionIndex() {
-        const all = this.store.orderedSessions();
+    private readSessions(): Promise<ReturnType<Store['orderedSessions']>> {
+        if (this.closed) return Promise.reject(new Error('Service is closed'));
+        if (this.sessionRead) return this.sessionRead;
+        const path = this.store.db.location();
+        if (!path) return Promise.resolve(this.store.orderedSessions());
+        if (!this.viewerReader) {
+            const reader = new Worker(new URL('./viewer-reader.ts', import.meta.url), { workerData: { path, home: this.home } });
+            this.viewerReader = reader;
+            const reset = () => { if (this.viewerReader === reader) this.viewerReader = undefined; };
+            // Also handle idle failures, when there is no request-specific listener.
+            reader.on('error', reset);
+            reader.on('exit', reset);
+        }
+        const reader = this.viewerReader;
+        this.sessionRead = new Promise<ReturnType<Store['orderedSessions']>>((resolve, reject) => {
+            const finish = (error?: Error, sessions?: ReturnType<Store['orderedSessions']>) => {
+                reader.off('message', onMessage); reader.off('error', onError); reader.off('exit', onExit);
+                reader.unref();
+                if (error) reject(error); else resolve(sessions!);
+            };
+            const onMessage = (message: { sessions?: ReturnType<Store['orderedSessions']>; error?: string }) =>
+                finish(message.error ? new Error(message.error) : undefined, message.sessions);
+            const onError = (error: Error) => finish(error);
+            const onExit = (code: number) => finish(new Error(`Viewer reader exited (${code})`));
+            reader.once('message', onMessage); reader.once('error', onError); reader.once('exit', onExit);
+            reader.ref();
+            try { reader.postMessage(null); } catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
+        }).finally(() => { this.sessionRead = undefined; });
+        return this.sessionRead;
+    }
+    async sessionIndex() {
+        const all = await this.readSessions();
         const projects = this.store.rows('SELECT id,name,root FROM projects').map(project => {
             const first = all.find(session => session.projectId === project.id);
             return { ...project, firstActivityAt: first?.sourceStartedAt ?? first?.createdAt ?? null };
@@ -294,8 +334,8 @@ export class PluginService {
         }));
         return { projects, bindings, sessions };
     }
-    viewerOverview() {
-        const index = this.sessionIndex();
+    async viewerOverview() {
+        const index = await this.sessionIndex();
         const visible = JSON.stringify(index.sessions.map(session => session.id));
         const needsAttention = "(status IN ('failed','blocked','processing-failed','expired') OR processingStatus='failed')";
         const where = 'FROM batches WHERE sessionId IN (SELECT value FROM json_each(?))';
@@ -315,27 +355,13 @@ export class PluginService {
     bindingState() {
         return this.store.memory.all().map(scope => {
             const configured = this.store.memory.configured(scope.agentType);
-            if (scope.spaceIds.length) void this.history.refresh(scope.id).catch(() => {});
-            const pending = this.deliveries.historyPending(scope.id, this.history.catalog(scope.id));
-            const queued = this.deliveries.historyRunning(scope.id);
-            const job = this.historyUploads.get(scope.id);
-            const automatic = this.automatic.status(scope.id);
-            const busy = !!job && !job.error || queued || automatic.some(task => task.phase === 'scan' || task.phase === 'upload');
-            const unavailable = !configured ? 'Agent 接入已断开' : pending || busy
-                ? this.config.value.paused ? '上传已暂停，请在概览或设置中恢复上传'
-                    : connectionError(this.config.value) ? connectionError(this.config.value)
-                    : scope.connectionId !== connectionIdentity(this.config.value) ? '绑定空间的云连接与当前配置不一致' : undefined
-                : undefined;
-            const uploading = !unavailable && busy;
-            const uploadError = unavailable || job?.error || (!uploading ? this.deliveries.historyError(scope.id) : undefined);
-            const scan = this.history.status(scope.id);
-            return { ...scope, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0 && scope.connectionId === connectionIdentity(this.config.value), history: { ...scan, automatic, pending, uploadError, historyUploadConfirmCount: this.config.value.historyUploadConfirmCount,
-                uploading, canUpload: !!scope.spaceIds.length && scan.status === 'ready' && pending > 0 && !busy && !unavailable } };
+            return { ...scope, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0
+                && scope.connectionId === connectionIdentity(this.config.value) };
         });
     }
-    sessionPage(projectId: string | null, page: number, size: number) {
+    async sessionPage(projectId: string | null, page: number, size: number) {
         if (projectId && !this.store.row('SELECT id FROM projects WHERE id=?', projectId)) return undefined;
-        const sessions = this.store.orderedSessions().filter(session =>
+        const sessions = (await this.readSessions()).filter(session =>
             (projectId ? session.projectId === projectId : !session.projectId) && this.visibleSession(String(session.id)));
         return { projectId, sessions: sessions.slice((page - 1) * size, page * size), total: sessions.length, page, size };
     }
@@ -355,35 +381,6 @@ export class PluginService {
             || !!this.store.row('SELECT 1 FROM capture_windows WHERE scopeId=? LIMIT 1', session.objectId)
             || !!this.store.row('SELECT 1 FROM batches WHERE sessionId=? AND uploaded=1 LIMIT 1', id));
     }
-    async uploadHistory(scopeId: string) {
-        this.store.requireCaptureSpace();
-        const running = this.historyUploads.get(scopeId);
-        if (running && !running.error) return this.sync();
-        const scope = this.store.memory.get(scopeId);
-        if (!scope?.spaceIds.length) throw new Error('The current Agent and project are not bound to a Space');
-        if (scope.connectionId !== connectionIdentity(this.config.value)) throw new Error('The Space cloud connection does not match the current configuration');
-        if (this.automatic.status(scopeId).some(task => task.phase === 'scan' || task.phase === 'upload')) throw new Error('History for the current binding is uploading automatically');
-        if (this.history.status(scopeId).status !== 'ready') throw new Error('Wait for the history scan to finish');
-        const targets = new Map(scope.spaceIds.map(id => [id, this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', scopeId, id, scope.baseUrl)?.boundAt]));
-        const steps = this.historyUploadSteps(scopeId, targets);
-        const job: {steps: AsyncGenerator<string | number>; error?: string; batchId?: string; waitingBytes?: number} = {steps};
-        this.historyUploads.set(scopeId, job);
-        await this.sync();
-        if (job.error) throw new Error(job.error);
-    }
-    private async *historyUploadSteps(scopeId: string, targets: Map<string, unknown>) {
-        const baseUrl = this.store.memory.get(scopeId)!.baseUrl;
-        const sessions = this.history.materializeSessions(scopeId);
-        try {
-            while (true) {
-                const current = [...targets].filter(([id, boundAt]) => typeof boundAt === 'string' && this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', scopeId, id, baseUrl)?.boundAt === boundAt).map(([id]) => id);
-                if (!current.length) return;
-                const next = await sessions.next();
-                if (next.done) return;
-                yield* this.deliveries.historyBatches(scopeId, current, next.value);
-            }
-        } finally { await sessions.return(undefined); }
-    }
     private refreshAgentConfiguration() {
         const time = new Date().toISOString();
         for (const scope of this.store.memory.all()) {
@@ -396,11 +393,6 @@ export class PluginService {
                     this.deliveries.update(delivery, { status: 'cancelled', error: 'Agent 接入已断开' });
                 }
                 this.store.db.prepare("UPDATE auto_history_jobs SET phase='cancelled',error='Agent 接入已断开' WHERE scopeId=? AND phase IN ('scan','upload')").run(scope.id);
-                const upload = this.historyUploads.get(scope.id);
-                if (upload) {
-                    this.historyUploads.delete(scope.id);
-                    void upload.steps.return(undefined).catch(error => this.diagnostic(error));
-                }
             } else if (!open && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId)) {
                 this.store.memory.activate(scope.id, time);
                 this.store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=?').run(time, scope.id);
@@ -447,11 +439,10 @@ export class PluginService {
         }
         const projects = new Map<string, { name: string; root: string; id?: string; spaceIds?: string[]; bindingStatus?: string }>();
         const scopes = new Map(this.store.memory.all().filter(scope => scope.agentType === agentType).map(scope => [scope.projectId, scope]));
-        const registered = this.store.rows('SELECT * FROM projects ORDER BY length(root) DESC,createdAt,rowid');
+        const registered = this.store.rows('SELECT * FROM projects ORDER BY createdAt,rowid');
         for (const candidate of candidates) {
-            const directory = resolve(candidate.root);
-            const project = registered.find(project => directory === project.root || !['prime-agent','doubao-work'].includes(agentType) && directory.startsWith(String(project.root).endsWith(sep) ? String(project.root) : String(project.root) + sep));
-            const root = project ? String(project.root) : directory;
+            const root = resolve(candidate.root);
+            const project = registered.find(project => root === project.root);
             const scope = project && scopes.get(String(project.id));
             const binding = scope ? this.store.binding(scope.id) : undefined;
             projects.set(root, { name: project && agentType !== 'doubao-work' ? String(project.name) : candidate.name, root, ...(project ? { id: String(project.id) } : {}), ...(binding ? { spaceIds: binding.spaceIds, bindingStatus: binding.status } : {}) });
@@ -651,9 +642,8 @@ export class PluginService {
         if (await this.doubao.verifies(identity)) return this.store.creation.get(token);
     }
     private dialogProject(context: CreationContext) {
-        const project = this.store.row('SELECT p.root,p.name FROM sessions s JOIN tasks t ON t.id=s.taskId JOIN projects p ON p.id=t.projectId WHERE s.agentType=? AND s.nativeSessionId=?', context.agentType, context.nativeSessionId)
-            ?? this.store.projectForDirectory(context.cwd, context.agentType);
-        const root = String(project?.root ?? context.cwd);
+        const root = resolve(context.cwd);
+        const project = this.store.projectForDirectory(root);
         return { root, name: String(project?.name ?? basename(root)) };
     }
     async bindDialog(input: { context?: unknown; spaceId?: unknown }): Promise<BindResult> {
@@ -709,7 +699,6 @@ export class PluginService {
         let root = resolve(project.root);
         if (!this.store.row('SELECT id FROM projects WHERE root=?', root)) {
             try { root = realpathSync(root); } catch { /* Keep the host's absolute path when the directory is unavailable. */ }
-            root = String(this.store.projectForDirectory(root, context.agentType)?.root ?? root);
         }
         const bindings = this.store.rows(`SELECT a.id AS scopeId,b.spaceId,b.name,b.status FROM bindings b
             JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
@@ -1080,7 +1069,7 @@ export class PluginService {
     private async runSync() {
         await this.pruneTraces();
         await this.capture();
-        // Explicit sync remains useful for CLI/tests, but cannot drain forever.
+        // Internal synchronization is bounded so capture and upload cannot drain forever.
         for (let pass = 0; pass < 20 && !this.closed; pass++) {
             await this.upload();
             if (this.closed) return;
@@ -1090,33 +1079,14 @@ export class PluginService {
     }
     private historyReady() {
         return !this.closed && !this.preparing && !this.config.value.paused && !connectionError(this.config.value)
-            && (!!this.automatic.next(this.sendingTo) || [...this.historyUploads].some(([id, job]) => !job.error
-                && this.store.memory.get(id)?.connectionId === connectionIdentity(this.config.value)
-                && this.deliveries.canQueue(1,job.waitingBytes) && !this.deliveries.historyRunning(id)));
+            && !!this.automatic.next(this.sendingTo);
     }
     private prepareHistory(): Promise<void> {
         if (this.preparing) return this.preparing;
         const job = this.automatic.next(this.sendingTo);
-        const step = job ? this.automatic.advance(job) : this.advanceHistory();
-        this.preparing = step.finally(() => { this.preparing = null; });
+        if (!job) return Promise.resolve();
+        this.preparing = this.automatic.advance(job).finally(() => { this.preparing = null; });
         return this.preparing;
-    }
-    private async advanceHistory() {
-        for (const [scopeId, job] of this.historyUploads) {
-            if (this.closed) return;
-            const scope = this.store.memory.get(scopeId);
-            if (!scope?.spaceIds.length) { await job.steps.return(undefined); this.historyUploads.delete(scopeId); continue; }
-            if (scope.connectionId !== connectionIdentity(this.config.value) || job.error) continue;
-            const failure = job.batchId ? this.deliveries.historyError(scopeId, job.batchId) : undefined;
-            if (failure) { job.error = failure; await job.steps.return(undefined); continue; }
-            if (!this.deliveries.canQueue(1,job.waitingBytes) || this.deliveries.historyRunning(scopeId)) continue;
-            try {
-                const next = await job.steps.next();
-                if (next.done) this.historyUploads.delete(scopeId);
-                else if (typeof next.value === 'number') job.waitingBytes = next.value;
-                else { job.batchId = next.value; job.waitingBytes = undefined; }
-            } catch (error) { job.error = this.error(error); }
-        }
     }
     private upload(): Promise<void> {
         if (this.uploading) return this.uploading;
