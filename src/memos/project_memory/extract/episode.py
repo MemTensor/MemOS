@@ -20,7 +20,7 @@ from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import enabled_entry_types
 from memos.project_memory.judge import ModelError
 
-from . import decision, experience, summary, timeline
+from . import decision, experience, gates, summary, timeline
 from .common import (
     _EXTRACTION_ATTEMPTS,
     _GREETING,
@@ -186,7 +186,9 @@ def _kind(
         if drafts or (not failed and not raw):
             break
         failed = True
-    return drafts, notes, dropped
+    # A draft of another kind was never this lane's candidate, so it is not a dropped draft
+    # of this lane either: keep the reason out of the Episode's notes.
+    return drafts, [note for note in notes if note["reason"] != "kind_mismatch"], dropped
 
 
 def _kind_task(
@@ -195,12 +197,36 @@ def _kind_task(
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
 ) -> tuple[list[dict], list[dict], int]:
-    """One kind of a window, with its own follow-up check: decisions lose personal tastes."""
-    drafts, notes, dropped = _kind(hub, kind, model_inputs, verify)
+    """One kind of a window, with its own follow-up check: decision and timeline drafts pass
+    their gate, and both read only what members and the Agent said."""
+    drafts, notes, dropped = _kind(hub, kind, _for_kind(model_inputs, kind), verify)
     if kind == "decision":
-        drafts, preferred = _drop_preferences(hub, drafts, notes)
-        dropped += preferred
+        drafts, rejected = _gate_decisions(hub, drafts, notes)
+        dropped += rejected
+    elif kind == "timeline":
+        drafts, rejected = _gate_timelines(hub, drafts, notes)
+        dropped += rejected
     return drafts, notes, dropped
+
+
+# Reading the existing code is not a state change. Decision and timeline read the statements
+# members and the Agent made; tool output stays evidence for experience, not a source of
+# "progress" the Agent merely observed.
+_READING_ROLES = frozenset({"user", "member", "assistant", "agent"})
+
+
+def _for_kind(model_inputs: dict[str, Any], kind: str) -> dict[str, Any]:
+    if kind not in ("decision", "timeline"):
+        return model_inputs
+    return {
+        **model_inputs,
+        "episode": [
+            row for row in model_inputs.get("episode") or [] if row.get("role") in _READING_ROLES
+        ],
+        "prior": [
+            row for row in model_inputs.get("prior") or [] if row.get("role") in _READING_ROLES
+        ],
+    }
 
 
 def _ordered(drafts: list[dict]) -> list[dict]:
@@ -208,24 +234,95 @@ def _ordered(drafts: list[dict]) -> list[dict]:
     return sorted(drafts, key=lambda draft: _KIND_POSITION.get(draft.get("kind"), len(_KIND_ORDER)))
 
 
-def _drop_preferences(
-    hub: ModelHub, drafts: list[dict], notes: list[dict]
-) -> tuple[list[dict], int]:
-    """Drop decision drafts the preference question marks as a personal taste or one-off pick."""
+def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
+    """Drop decision drafts that are a personal pick, not a settled statement, or not
+    authorized by the member's own words.
+
+    The questions go out once for the window's drafts, each seeing its own draft in the state.
+    A hub without the judge protocol (a test double) keeps every draft; an answer the backend
+    did not give keeps it too, but an `unsure` authorization drops it: a conclusion written
+    only by the Agent must not become a team decision on a guess."""
     judge = getattr(hub, "judge", None)
     decisions = [draft for draft in drafts if draft["kind"] == "decision"]
     if judge is None or not decisions:
-        # A hub without the judge protocol (a test double) skips the check.
         return drafts, 0
-    questions = decision.preference_questions(decisions)
-    answers = judge("episode.extract.decision.preference", {}, questions)
+    answers = judge(
+        gates.DECISION_SCOPE,
+        gates.decision_state(decisions),
+        gates.decision_questions(decisions),
+    )
     kept = []
     for draft in drafts:
-        if draft["kind"] == "decision" and decision.is_preference(answers, draft):
+        reason = gates.drop_decision(answers, draft) if draft["kind"] == "decision" else None
+        if reason:
             notes.append(
                 {
                     "kind": draft["kind"],
-                    "reason": "preference",
+                    "reason": reason,
+                    "message_id": draft["source_refs"][0]["message_id"],
+                    "quote": draft.get("quote"),
+                    "content": draft.get("content"),
+                }
+            )
+            continue
+        kept.append(draft)
+    return kept, len(drafts) - len(kept)
+
+
+def _gate_timelines(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
+    """Drop timeline drafts that report no state change this Episode caused.
+
+    An explicit no drops the entry; an answer the backend did not give keeps it, and `unsure`
+    keeps it too: a real modification is worth recording even when the judge is not sure."""
+    judge = getattr(hub, "judge", None)
+    timelines = [draft for draft in drafts if draft["kind"] == "timeline"]
+    if judge is None or not timelines:
+        return drafts, 0
+    answers = judge(
+        gates.TIMELINE_SCOPE,
+        gates.timeline_state(timelines),
+        gates.timeline_questions(timelines),
+    )
+    kept = []
+    for draft in drafts:
+        if draft["kind"] == "timeline" and gates.drop_timeline(answers, draft):
+            notes.append(
+                {
+                    "kind": draft["kind"],
+                    "reason": "not_a_state_change",
+                    "message_id": draft["source_refs"][0]["message_id"],
+                    "quote": draft.get("quote"),
+                    "content": draft.get("content"),
+                }
+            )
+            continue
+        kept.append(draft)
+    return kept, len(drafts) - len(kept)
+
+
+def _gate_experiences(
+    hub: ModelHub, drafts: list[dict], notes: list[dict]
+) -> tuple[list[dict], int]:
+    """Drop experience cards with no reusable practice or no support in this Episode.
+
+    Asked once for the whole Episode, after the validation check, so the card carries what the
+    execution results showed. An explicit no drops the card; `unsure` keeps it as a candidate."""
+    judge = getattr(hub, "judge", None)
+    experiences = [draft for draft in drafts if draft["kind"] == "experience"]
+    if judge is None or not experiences:
+        return drafts, 0
+    answers = judge(
+        gates.EXPERIENCE_SCOPE,
+        gates.experience_state(experiences),
+        gates.experience_questions(experiences),
+    )
+    kept = []
+    for draft in drafts:
+        if draft["kind"] == "experience" and not gates.keeps_experience(answers, draft):
+            notes.append(
+                {
+                    "kind": draft["kind"],
+                    "reason": "gate_rejected",
                     "message_id": draft["source_refs"][0]["message_id"],
                     "quote": draft.get("quote"),
                     "content": draft.get("content"),
@@ -397,6 +494,26 @@ def extract_episode(
                 if summary_text:
                     model_inputs["running_summary"] = summary_text
 
+            # A window of chatter pays nothing: no summary, no kind. Marking it finished keeps a
+            # retry from asking again, and its carry passes to the next window unchanged.
+            if not (finished >= set(kinds) and summary_done) and gates.chatter(
+                getattr(hub, "judge", None), window
+            ):
+                logger.info("Project Episode window %d is chatter: nothing extracted", index)
+                done = index
+                partial = {}
+                save_window(
+                    index,
+                    window_drafts,
+                    window_notes,
+                    window_dropped,
+                    window_summary,
+                    window_carry,
+                    set(kinds),
+                    True,
+                )
+                continue
+
             # The summary and every unfinished kind of this window go out together: none of
             # them reads another's output. Each task runs in a copy of the caller's context so
             # the usage meter opened by Add sees these calls.
@@ -524,6 +641,8 @@ def extract_episode(
             dropped + len(drafts),
         )
     _witness_validations(drafts, messages, getattr(hub, "judge", None))
+    drafts, gated = _gate_experiences(hub, drafts, notes)
+    dropped += gated
     result.update(
         episode_summary=summary_text if drafts else "",
         drafts=drafts,

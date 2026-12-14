@@ -1,8 +1,10 @@
 import json
+import os
+import time
 
 import pytest
 
-from memos.project_memory.config import jev_config
+from memos.project_memory.config import JEV_GROUPS, jev_config, jev_configs
 from memos.project_memory.judge import (
     NO,
     UNSURE,
@@ -13,6 +15,12 @@ from memos.project_memory.judge import (
     ModelError,
     ModelHub,
 )
+
+
+def _clear_jev_env(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("PROJECT_MEMORY_JEV_"):
+            monkeypatch.delenv(key, raising=False)
 
 
 class FakeLLM:
@@ -50,7 +58,9 @@ def _judge_llm(answers):
 def test_llm_only_hub_answers_every_question_with_the_judge_prompt():
     llm = _judge_llm(["a", "b"])
     hub = ModelHub(llm=llm)
-    out = hub.judge("q", {"x": 1}, {"a": {"type": "noul"}, "b": {"type": "noul"}})
+    out = hub.judge(
+        "episode.quote.semantic", {"x": 1}, {"a": {"type": "noul"}, "b": {"type": "noul"}}
+    )
     assert {k: v.value for k, v in out.items()} == {"a": YES, "b": YES}
     # One call, through the LLM judge protocol.
     assert len(llm.calls) == 1
@@ -64,52 +74,85 @@ def test_write_always_goes_to_the_llm_even_with_jev():
     assert jev.calls == []
 
 
-def test_jev_routed_questions_go_to_jev_and_others_to_the_llm():
-    llm = _judge_llm(["b"])
+def test_a_mapped_scope_goes_to_its_group_and_not_the_llm():
+    llm = _judge_llm(["a"])
     jev = FakeJev({"a": YES})
     hub = ModelHub(llm=llm, jev=jev)
-    questions = {
-        "a": {"type": "noul", "route": "jev"},
-        "b": {"type": "noul", "route": "llm"},
-    }
-    out = hub.judge("q", {}, questions)
-    assert out["a"].value == YES and out["b"].value == YES
-    assert [set(c[2]) for c in jev.calls] == [{"a"}]
-    assert len(llm.calls) == 1
-    # The routing hint is not sent to the backend.
-    assert "route" not in jev.calls[0][2]["a"]
+    out = hub.judge("episode.switch", {}, {"a": {"type": "noul"}})
+    assert out["a"].value == YES
+    assert [call[0] for call in jev.calls] == ["episode.switch"]
+    assert llm.calls == []
 
 
-def test_llm_routed_questions_never_reach_jev():
+def test_a_scope_without_a_group_is_answered_by_the_llm():
     llm = _judge_llm(["a"])
     jev = FakeJev({"a": NO})
     hub = ModelHub(llm=llm, jev=jev)
-    out = hub.judge("q", {}, {"a": {"type": "noul", "route": "llm"}})
-    assert out["a"].value == YES
+    assert hub.judge("episode.quote.semantic", {}, {"a": {"type": "noul"}})["a"].value == YES
     assert jev.calls == []
 
 
-def test_jev_failure_falls_back_to_the_llm_judge():
+def test_a_routing_hint_is_not_sent_to_the_backend():
+    jev = FakeJev({"a": YES})
+    hub = ModelHub(llm=_judge_llm(["a"]), jev=jev)
+    hub.judge("episode.switch", {}, {"a": {"type": "noul", "route": "jev"}})
+    assert "route" not in jev.calls[0][2]["a"]
+
+
+def test_jev_failure_falls_back_to_the_llm_judge_for_the_group():
     llm = _judge_llm(["a"])
     jev = FakeJev(error=ModelError("jev is down"))
     hub = ModelHub(llm=llm, jev=jev)
-    out = hub.judge("q", {}, {"a": {"type": "noul", "route": "jev"}})
+    out = hub.judge("episode.switch", {}, {"a": {"type": "noul"}})
     assert out["a"].value == YES
     assert len(jev.calls) == 1 and len(llm.calls) == 1
 
 
-def test_jev_only_hub_fails_a_jev_question_without_an_llm():
+def test_a_group_marked_unsure_falls_back_without_the_llm():
+    llm = _judge_llm(["a"])
+    jev = FakeJev(error=ModelError("down"))
+    hub = ModelHub(llm=llm, jev=jev)
+    out = hub.judge("episode.chatter", {}, {"a": {"type": "noul"}})
+    assert out["a"].value == UNSURE
+    assert llm.calls == []
+
+
+def test_group_backends_are_selected_by_scope():
+    segment = FakeJev({"a": YES})
+    merge = FakeJev({"a": NO})
+    hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": segment, "merge.decision": merge})
+    assert hub.judge("episode.switch", {}, {"a": {"type": "noul"}})["a"].value == YES
+    assert hub.judge("dec.same_object", {}, {"a": {"type": "noul"}})["a"].value == NO
+    assert segment.calls[0][0] == "episode.switch"
+    assert merge.calls[0][0] == "dec.same_object"
+
+
+def test_an_unconfigured_group_uses_the_llm():
+    hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": FakeJev({})})
+    assert hub.judge("dec.same_object", {}, {"a": {"type": "noul"}})["a"].value == YES
+
+
+def test_jev_only_hub_fails_a_group_question_without_an_llm():
     hub = ModelHub(llm=None, jev=FakeJev(error=ModelError("down")))
     with pytest.raises(ModelError):
-        hub.judge("q", {}, {"a": {"type": "noul", "route": "jev"}})
+        hub.judge("episode.switch", {}, {"a": {"type": "noul"}})
 
 
-def test_default_route_is_the_llm():
-    llm = _judge_llm(["a"])
-    jev = FakeJev({"a": NO})
-    hub = ModelHub(llm=llm, jev=jev)
-    assert hub.judge("q", {}, {"a": {"type": "noul"}})["a"].value == YES
-    assert jev.calls == []
+def test_consecutive_failures_open_the_group_until_the_cooldown_ends(monkeypatch):
+    import memos.project_memory.judge as judge_module
+
+    jev = FakeJev(error=ModelError("down"))
+    hub = ModelHub(llm=_judge_llm(["a"]), jev=jev)
+    for _ in range(judge_module.JEV_FAILURES_BEFORE_OPEN):
+        hub.judge("episode.switch", {}, {"a": {"type": "noul"}})
+    opened = len(jev.calls)
+    hub.judge("episode.switch", {}, {"a": {"type": "noul"}})
+    assert len(jev.calls) == opened  # the group is open: no request is sent
+    # Once the cooldown is over the group is tried again.
+    later = time.monotonic() + judge_module.JEV_COOLDOWN_SECONDS + 1
+    monkeypatch.setattr(judge_module.time, "monotonic", lambda: later)
+    hub.judge("episode.switch", {}, {"a": {"type": "noul"}})
+    assert len(jev.calls) == opened + 1
 
 
 def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
@@ -130,7 +173,9 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
                         "高": {"noul": 0.91},
                         "低": {"noul": 0.05},
                         "中": {"noul": 0.5},
-                        "选": {"choice": "b"},
+                        "选": {"choice": "b", "confidence": 0.42},
+                        "定": {"choice": "a"},
+                        "怪": {"choice": "b", "confidence": "high"},
                         "坏": {"choice": "z"},
                     }
                 }
@@ -146,6 +191,8 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
         "低": {"type": "noul"},
         "中": {"type": "noul"},
         "选": {"type": "choice", "criteria": {"a": {}, "b": {}}},
+        "定": {"type": "choice", "criteria": {"a": {}, "b": {}}},
+        "怪": {"type": "choice", "criteria": {"a": {}, "b": {}}},
         "坏": {"type": "choice", "criteria": {"a": {}, "b": {}}},
     }
     out = backend.answer("dec.same_object", {"s": 1}, questions)
@@ -154,8 +201,14 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
         "低": NO,
         "中": UNSURE,
         "选": "b",
+        "定": "a",
+        "怪": "b",
         "坏": "",
     }
+    # A choice backend may say how sure it is; a missing or unusable value means "sure enough".
+    assert out["选"].confidence == 0.42
+    assert out["定"].confidence is None
+    assert out["怪"].confidence is None
     [(url, body, headers, timeout)] = recorded
     assert url == "https://jev.invalid/judge"
     assert body["model"] == "jev-1" and body["scope"] == "dec.same_object"
@@ -198,11 +251,51 @@ def test_jev_config_reads_environment(monkeypatch):
 
 
 def test_hub_built_from_config_uses_jev_when_configured(monkeypatch):
+    _clear_jev_env(monkeypatch)
     monkeypatch.setenv("PROJECT_MEMORY_JEV_URL", "https://jev.invalid/judge")
-    monkeypatch.delenv("PROJECT_MEMORY_JEV_API_KEY", raising=False)
-    monkeypatch.delenv("PROJECT_MEMORY_JEV_MODEL", raising=False)
-    monkeypatch.delenv("PROJECT_MEMORY_JEV_TIMEOUT", raising=False)
     hub = ModelHub(llm=_judge_llm(["a"]))
     assert isinstance(hub.jev_backend, JevBackend)
     assert hub.jev_backend.timeout == float(30)
     assert isinstance(hub.llm_backend, LLMBackend)
+    # Every group inherits the default service; one backend is built and shared.
+    assert set(hub.jev_backends) == set(judge_module_groups())
+    assert len({id(backend) for backend in hub.jev_backends.values()}) == 1
+
+
+def judge_module_groups():
+    return JEV_GROUPS
+
+
+def test_jev_configs_let_a_group_override_the_default(monkeypatch):
+    _clear_jev_env(monkeypatch)
+    monkeypatch.setenv("PROJECT_MEMORY_JEV_URL", "https://default.invalid/judge")
+    monkeypatch.setenv("PROJECT_MEMORY_JEV_MODEL", "default-model")
+    monkeypatch.setenv("PROJECT_MEMORY_JEV_GATE_DECISION_MODEL", "gate-model")
+    monkeypatch.setenv("PROJECT_MEMORY_JEV_TOPIC_URL", "https://topic.invalid/judge")
+
+    configs = jev_configs()
+    assert configs["segment"] == {
+        "url": "https://default.invalid/judge",
+        "api_key": None,
+        "model": "default-model",
+        "timeout": 30.0,
+    }
+    assert configs["gate.decision"]["model"] == "gate-model"
+    assert configs["gate.decision"]["url"] == "https://default.invalid/judge"
+    assert configs["topic"]["url"] == "https://topic.invalid/judge"
+    assert configs["topic"]["model"] == "default-model"
+
+
+def test_a_group_with_options_but_no_url_is_disabled(monkeypatch, caplog):
+    _clear_jev_env(monkeypatch)
+    monkeypatch.setenv("PROJECT_MEMORY_JEV_TOPIC_MODEL", "topic-model")
+
+    assert "topic" not in jev_configs()
+    assert "PROJECT_MEMORY_JEV_TOPIC_*" in caplog.text
+
+
+def test_no_jev_config_means_no_group_backends(monkeypatch):
+    _clear_jev_env(monkeypatch)
+    assert jev_configs() == {}
+    hub = ModelHub(llm=_judge_llm(["a"]))
+    assert hub.jev_backend is None and hub.jev_backends == {}
