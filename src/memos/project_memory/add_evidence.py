@@ -2,7 +2,7 @@
 
 Anchors follow GitHub Copilot Memory's citations: each records where a code location was
 observed (source_refs), how strongly (a tool edit or write is strong, a prose mention weak) and
-what would relocate it later - the line from the tool arguments (`line_hint`), the hash of the
+what would relocate it later - the line from text or tool arguments (`line_hint`), the hash of the
 edited or read snippet (`snippet_sha256`) and the branch or commit seen in the conversation
 (`observed_ref`). Add runs at ingestion and cannot read the repository, so every anchor is
 written `validation: "unchecked"` with zero confirm / contradict counts; a reader or a later
@@ -24,6 +24,7 @@ _FILE = re.compile(
     r"(?<![\w/@])(?:[.\w@-]+/)*[.\w@-]+\.(?:py|tsx?|jsx?|mjs|cjs|go|rs|java|kt|sh|sql|"
     r"md|ya?ml|json|toml|ini|txt|csv|pdf|docx|xlsx|html|css|cpp|c|h)\b"
 )
+_INLINE_LINE = re.compile(r":([1-9][0-9]{0,8})(?!\w|\.[0-9])")
 _API = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[\w/{}.-]+)")
 _TOOL_PATH = re.compile(
     r'"(?:path|file|file_path|filepath|target_file|notebook_path)"\s*:\s*"([^"\\]+)"'
@@ -472,6 +473,9 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
                 continue
             observation = _observation(row, "/content", match, 0, "file", "mention")
             observation["path"] = path
+            # A written location is only a hint. Keep the exact path span and trust unchanged.
+            if line := _INLINE_LINE.match(body, match.end()):
+                observation["line_hint"] = int(line[1])
             observations.append(observation)
         for match in _API.finditer(body):
             observations.append(_observation(row, "/content", match, 2, "api", "mention"))
