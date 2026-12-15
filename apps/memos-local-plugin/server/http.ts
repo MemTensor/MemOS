@@ -65,7 +65,8 @@ export async function startHttpServer(
   const port = runtimeOptions.port ?? 0;
   const extraHeaders = runtimeOptions.extraHeaders ?? {};
 
-  const routes = buildRoutes(deps, runtimeOptions);
+  const shutdown = new AbortController();
+  const routes = buildRoutes(deps, runtimeOptions, shutdown.signal);
   const closeActiveSseOnShutdown = runtimeOptions.closeActiveSseOnShutdown ?? false;
   const activeSseResponses = new Set<ServerResponse>();
   let closing = false;
@@ -139,6 +140,7 @@ export async function startHttpServer(
       if (closePromise) return closePromise;
       closePromise = (async () => {
         closing = true;
+        shutdown.abort();
         // Stop accepting first, then, when opted in, terminate only
         // long-lived SSE responses.
         // Ordinary in-flight HTTP handlers are allowed to finish before the
