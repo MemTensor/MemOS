@@ -93,6 +93,70 @@ def test_no_candidate_one_stable_shared_insert():
     assert [(row["id"], row["topic_ids"]) for row in rows] == [(new_id, ["A", "B"])]
 
 
+@pytest.mark.parametrize("setting", [None, "true", "1"])
+def test_experience_prefilter_enabled(monkeypatch, setting):
+    key = "PROJECT_MEMORY_EXPERIENCE_PREFILTER"
+    if setting is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, setting)
+    hub = Hub(lambda ids: [action(i) for i in ids])
+    prepare_merge(hub, plan_with("X", "excluded"))
+    assert hub.seen == [["X", "excluded"]]
+    assert hub.batches == [["X"]]
+
+
+def test_prefilter_questions_cover_improvements_and_counterexamples(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", "true")
+    hub = Hub(lambda ids: [action(i) for i in ids])
+    hub.judge = Mock(wraps=hub.judge)
+    prepare_merge(hub, plan_with("X", "Y"))
+    hub.judge.assert_called_once()
+    scope, _, questions = hub.judge.call_args.args
+    assert scope == "exp.relevant"
+    for cid in ("X", "Y"):
+        spec = questions[f"same:{cid}"]
+        assert spec["type"] == "noul"
+        question = spec["question"]
+        assert f"`{cid}`" in question and "潜在的经验更新关系" in question
+        assert "补充、细化、改进或纠正" in question and "推翻旧经验" in question
+        assert "答 yes" in question and "答 no" in question
+        assert "unsure" not in question and "无法确定" not in question
+
+
+@pytest.mark.parametrize("setting", ["false", "0"])
+def test_disabled_prefilter_keeps_all_batches_and_update_gate(monkeypatch, setting):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", setting)
+    proposal = action("excluded", "update")
+    proposal["card"] = {
+        "task_intent": "导出超时",
+        "problem": "连接池不足",
+        "principle": "先查连接池上限",
+        "validation": None,
+        "failed_shape": None,
+        "technical_context": None,
+        "anchors": [],
+    }
+    hub = Hub(lambda ids: [proposal] if "excluded" in ids else [action(None, "add")])
+    hub.judge = Mock(wraps=hub.judge)
+    ids = ["excluded", *map(str, range(10))]
+    result = prepare_merge(hub, plan_with(*ids))
+    assert sorted(hub.batches) == sorted([ids[:10], ids[10:]])
+    hub.judge.assert_called_once()
+    assert hub.judge.call_args.args[0] == "exp.gate"
+    assert result["draft_entries"]["draft"]["entries"] == ["excluded"]
+
+
+def test_invalid_experience_prefilter_setting(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", "invalid")
+    with pytest.raises(ValueError, match="PROJECT_MEMORY_EXPERIENCE_PREFILTER"):
+        prepare_merge(Hub(lambda ids: [action("X")]), plan_with("X"))
+
+
 def test_bad_batch_only_retries_itself():
     def respond(ids):
         if len(ids) == 1:
