@@ -444,7 +444,7 @@ def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experien
 
     assert "把原因随结论写进 content" in _EXTRACT
     assert "已撤回" in _EXTRACT
-    assert "排查或试错后得到的、可复用的做法" in _EXTRACT
+    assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in _EXTRACT
 
 
 def _restated_decision(context):
@@ -997,7 +997,8 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
         assert f"- {name}（" in prompt, name
     for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
         assert value in prompt
-    for kind in ("decision", "timeline", "experience"):
+    assert f"content 最多 {LIMITS.experience} 字" in prompt
+    for kind in ("decision", "timeline"):
         assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
 
 

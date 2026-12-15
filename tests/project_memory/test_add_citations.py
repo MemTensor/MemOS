@@ -110,7 +110,9 @@ def test_an_experience_cites_too_and_no_citations_is_an_empty_list():
 class MergeWriter:
     def __init__(self, decision_action=None, experience=None):
         self.decision_action = decision_action
-        self.experience = experience or {"action": "add"}
+        self.experience = experience or [
+            {"action": "add", "target_id": None, "card": None, "reason": "new"}
+        ]
 
     def write(self, scope, *args):
         if scope == "dec.update":
@@ -184,7 +186,9 @@ def test_experiences_keep_and_union_their_citations():
     stored = {"id": "e1", "card": card, "exp_status": "candidate", "confidence": 0.5,
               "time": "2026-11-19T00:00:00Z", "user_ids": ["user"], "sources": [],
               "history": [], "citations": ["o-old"]}  # fmt: skip
-    confirm = MergeWriter(experience={"action": "confirm", "target_id": "e1", "card": None})
+    confirm = MergeWriter(
+        experience=[{"action": "confirm", "target_id": "e1", "card": None, "reason": "evidence"}]
+    )
     plan = _plan([draft], _topic(experiences=[stored]))
     (confirmed,) = prepare_merge(confirm, plan)["topics"][0]["topic"]["experiences"]
     assert confirmed["citations"] == ["o-old", "o-new"]

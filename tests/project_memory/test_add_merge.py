@@ -1132,12 +1132,22 @@ def test_an_experience_gate_no_adds_the_card_instead():
     data = _experience_plan()
     writer = JudgingWriter(
         {
-            "exp.merge": {
-                "action": "update",
-                "target_id": "card",
-                "card": {"principle": "先预热再发布，预热失败改查连接池"},
-                "reason": "补充证据",
-            }
+            "exp.merge": [
+                {
+                    "action": "update",
+                    "target_id": "card",
+                    "card": {
+                        "principle": "先预热再发布，预热失败改查连接池",
+                        "task_intent": "导出超时",
+                        "problem": "超时",
+                        "technical_context": None,
+                        "failed_shape": None,
+                        "validation": None,
+                        "anchors": [],
+                    },
+                    "reason": "补充证据",
+                }
+            ]
         }
     )
     writer.judge = lambda scope, state, questions: {
@@ -1205,7 +1215,7 @@ def test_one_draft_updates_every_rule_it_corrects():
 
 
 class TwoCardWriter(Writer):
-    """Names one card on the whole shortlist, then the other when asked about it alone."""
+    """Confirms every matching card in a single batch."""
 
     def judge(self, scope, state, questions):
         return {key: SimpleNamespace(value="yes") for key in questions}
@@ -1216,8 +1226,10 @@ class TwoCardWriter(Writer):
             return {}
         candidates = json.loads(args[2]["{{candidates}}"])
         ids = [candidate["id"] for candidate in candidates]
-        target = "card-b" if ids == ["card-b"] else "card-a"
-        return {"action": "confirm", "target_id": target, "reason": "补充证据"}
+        return [
+            {"action": "confirm", "target_id": target, "card": None, "reason": "补充证据"}
+            for target in ids
+        ]
 
 
 def test_one_lesson_confirms_every_card_it_supports():
@@ -1234,5 +1246,4 @@ def test_one_lesson_confirms_every_card_it_supports():
     assert set(cards) == {"card-a", "card-b"}
     # Confirming without a verified signal appends the evidence but does not raise confidence.
     assert all(card["sources"] for card in cards.values())
-    # One call for the shortlist, one more for the card the first call did not name.
-    assert writer.calls.count("exp.merge") == 2
+    assert writer.calls.count("exp.merge") == 1
