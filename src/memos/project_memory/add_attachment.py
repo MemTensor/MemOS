@@ -25,6 +25,7 @@ from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
+from .config import experience_topic_mode
 from .entry_recall import recall_entries
 
 
@@ -152,6 +153,8 @@ def _recall_queries(plan: dict) -> dict[str, str]:
     for assignment in plan["assignments"]:
         for episode in assignment["episodes"]:
             for draft in episode.get("drafts") or []:
+                if draft.get("committed") or draft.get("retry_entry_ids"):
+                    continue
                 if draft.get("kind") in _RECALL_KINDS:
                     text = " ".join(
                         part for part in (draft.get("content"), draft.get("quote")) if part
@@ -168,7 +171,17 @@ def _attach_recall(
     schema = current_schema(cur)
     space = plan["space_id"]
     homes = set()
+    assigned: dict[str, list[str]] = {}
     for assignment in plan["assignments"]:
+        for episode in assignment["episodes"]:
+            for draft in episode.get("drafts") or []:
+                if draft["kind"] == "experience" and not draft.get("committed"):
+                    assigned.setdefault(draft["draft_id"], []).append(assignment["topic"]["id"])
+    if assigned:
+        plan["experience_mode"] = experience_topic_mode()
+    processed = set()
+    for assignment in plan["assignments"]:
+        assignment.pop("recall", None)
         topic_id = assignment["topic"]["id"]
         recalled: dict[str, list[str]] = {}
         for episode in assignment["episodes"]:
@@ -177,15 +190,50 @@ def _attach_recall(
             for draft in episode.get("drafts") or []:
                 if draft.get("kind") not in _RECALL_KINDS:
                     continue
-                rows = recall_entries(
-                    cur,
-                    schema=schema,
-                    space_id=space,
-                    draft=draft,
-                    topic_ids=scope,
-                    episode=episode,
-                    query_vector=vectors.get(draft["draft_id"]),
-                )
+                did = draft["draft_id"]
+                if draft.get("committed") or did in processed:
+                    continue
+                if draft["kind"] == "experience":
+                    processed.add(did)
+                    if retry_ids := draft.get("retry_entry_ids"):
+                        # A changed rank must not orphan a failed cross-Topic update.
+                        cur.execute(
+                            f"""SELECT id, topic_ids FROM {schema}.project_entries
+                                 WHERE space_id = %s AND entry_type = 'experience'
+                                   AND status = 0 AND id = ANY(%s::text[])""",
+                            (space, retry_ids),
+                        )
+                        rows = cur.fetchall()
+                    else:
+                        groups = (
+                            ["assigned", "other"]
+                            if plan["experience_mode"] == "recall"
+                            else ["other"]
+                        )
+                        rows = [
+                            row
+                            for group in groups
+                            for row in recall_entries(
+                                cur,
+                                schema=schema,
+                                space_id=space,
+                                draft=draft,
+                                topic_ids=assigned[did],
+                                episode=episode,
+                                query_vector=vectors.get(did),
+                                experience_scope=group,
+                            )
+                        ]
+                else:
+                    rows = recall_entries(
+                        cur,
+                        schema=schema,
+                        space_id=space,
+                        draft=draft,
+                        topic_ids=scope,
+                        episode=episode,
+                        query_vector=vectors.get(did),
+                    )
                 recalled[draft["draft_id"]] = [row["id"] for row in rows]
                 homes.update(topic for row in rows for topic in row["topic_ids"])
         if recalled:

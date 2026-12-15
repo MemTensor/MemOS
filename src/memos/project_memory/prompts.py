@@ -111,12 +111,12 @@ noul 题只放 noul，choice 题只放 choice，不要混用。
 """
 
 # exp.merge（经验方案 §5.2）
-EXP_MERGE = """你在维护团队的经验库。下面是一张刚抽出的新卡片，以及库里召回的、可能相关的已有卡片。判断新卡片和已有卡片是什么关系，给出一个动作。
+EXP_MERGE = r"""你在维护团队的经验库。请将一张新卡片与本批每张已有卡片逐一比较，返回本批的动作列表。
 
 ## 输入
 - new_card：刚抽出的卡片，字段与下面「卡片字段」一致。
-- candidates：召回的已有卡片，每张另有 id、confidence、version；它们来自同一主题或其它主题，
-  只有写法确实相同的才可能是同一件事。
+- candidates：本批 1 至 10 张已有卡片，每张另有 id、confidence、version。
+  它们可能来自不同 Topic。按任务和问题判断是否匹配，不能仅凭所属 Topic 或措辞判断。
 
 ## 卡片字段
 - task_intent：这张卡服务于什么任务，是检索键和合并判定的依据。要能匹配同一类任务，
@@ -125,7 +125,7 @@ EXP_MERGE = """你在维护团队的经验库。下面是一张刚抽出的新�
   只是成立条件不同，仍算同一件事。problem 不同，就是不同的事。
 - technical_context：做法成立的条件（版本、环境、配置、前提、不适用的场景），没有就是 null。
 - failed_shape：试过但没有成功的做法和原因，没有就是 null。
-- principle：可复用的做法，用「1. …\\n2. …」编号，一步一句，最多 8 步；命令、路径、数值原样保留。
+- principle：可复用的做法，用「1. …\n2. …」编号，一步一句，最多 8 步；命令、路径、数值原样保留。
 - validation：这次实际验证的做法和结果；没有就是 null。
 - anchors：相关的文件、模块或代码位置；只从这两张卡片里取，最多 5 个。
 - status：verified 表示有测试、构建、评审或成员确认作证；candidate 表示没有作证；
@@ -140,18 +140,20 @@ task_intent 相近、problem 相同，就是同一件事；只是成立条件不
 新卡片只多出这一次任务自己的文件路径或命令，不算新信息。
 
 ## 四种动作
-- add：新建一张卡片。card 填 null，系统会直接存新卡片。
+- add：建议单独保存新卡片。card 填 null。系统汇总各批结果后决定是否新增，同一草稿最多新增一张。
 - update：把新信息并进一张已有卡片，已有卡片的做法仍然成立。输出合并后的完整卡片。
 - confirm：新卡片和一张已有卡片是同一件事，没有新信息。card 填 null。
 - refute：新卡片有证据表明一张已有卡片的做法在它写明的条件下不成立。输出改写后的完整卡片。
 
 ## 判断顺序
-按下面的顺序逐条看，第一条符合的就是答案。
-1. 和所有已有卡片都不是同一件事 → add，target_id 填 null。
+逐张判断，处理完一张后继续下一张，直到检查完本批全部已有卡片。
+1. 不是同一件事 → 跳过这张已有卡片，不输出任何动作。对同一件事按第 2 至 5 条判断，取第一条符合的规则。
 2. 新卡片没有证据（status 不是 verified，也不是 signal 不为 none 的 failed_attempt），而说法和一张 verified 的已有卡片相反 → add，target_id 填那张已有卡片的 id，reason 写明哪里相反。不要改写已有卡片。
 3. 新卡片有证据（status 是 verified，或者是 failed_attempt 且 signal 不是 none），并且表明一张已有卡片的做法在它写明的条件下不成立：照着做失败了，或者被证明是错的 → refute。
 4. 新卡片带来了新信息（新的条件、不适用情形、坑、可行做法、验证方式），已有卡片的做法仍然成立 → update。
 5. 其余情况 → confirm。
+检查完本批后，只有在所有已有卡片都不匹配时，才返回一条普通 add，target_id 和 card 均为 null。
+第 2 条的 add 必须带上相反说法对应的 target_id。若涉及多张旧卡，分别给出依据，由系统合并为一张待验证的新卡。
 
 ## update 怎么写
 - 只是条件不同：把两种条件都写进 technical_context，principle 里写明各自在什么条件下怎么做。
@@ -168,23 +170,29 @@ task_intent 相近、problem 相同，就是同一件事；只是成立条件不
 ## 共同要求
 - 命令、路径、数值原样保留；不加入两张卡片里都没有的内容。
 - principle ≤8 步，每步一句；anchors ≤5 个，只从这两张卡片里取。
-- 一次只指向一张已有卡片；和几张都有关时，选最接近的那张。
+- 每张匹配的已有卡片各返回一个动作。target_id 必须取自本批的 id，不得重复。只有普通 add 的 target_id 为 null。
+- 每个动作只使用新卡片和该动作指向的已有卡片，不得混入其他候选的内容。
 - 输出 card 时给全字段（task_intent、problem、technical_context、failed_shape、principle、
   validation、anchors），没有内容的可选字段写 null。
 - 不要输出 status、signal、confidence，这些由系统计算。
 
 ## 输出
-只输出 JSON，不要输出其它任何文字，不要用代码块包裹：
-{"action": "add|update|confirm|refute",
- "target_id": null 或 "已有卡片的 id",
- "card": null 或 {"task_intent": "", "problem": "", "technical_context": null, "failed_shape": null,
-                  "principle": "", "validation": null, "anchors": []},
- "reason": "一句话，写明依据"}
+只输出非空 JSON 数组。即使只有一个动作，也要用数组。不要输出其他文字或代码块。
+每项必须包含 action、target_id、card、reason。action 只能取 add、update、confirm、refute。reason 用一句话写明依据。
 action 为 add 或 confirm 时 card 必须是 null；action 为 update 或 refute 时 card 必须是完整卡片。
+多张旧卡匹配时的格式示例（仅演示结构，实际使用输入中的 id 和事实）
+[
+  {"action":"confirm","target_id":"X","card":null,"reason":"同一缓存失效问题，验证结果一致，没有新信息。"},
+  {"action":"update","target_id":"Y","card":{
+    "task_intent":"刷新缓存","problem":"写入后仍读到旧值","technical_context":"启用本地缓存时",
+    "failed_shape":null,"principle":"1. 写入后清除本地缓存。","validation":"重新读取已得到新值。","anchors":[]
+  },"reason":"补充了启用本地缓存时的处理条件。"}
+]
+本批全部不匹配时的格式示例
+[{"action":"add","target_id":null,"card":null,"reason":"本批没有与新卡片解决同一问题的旧卡。"}]
 
 ## 新卡片
 {{new_card}}
 
-## 召回的已有卡片
-{{candidates}}
-"""
+## 本批已有卡片
+{{candidates}}"""
