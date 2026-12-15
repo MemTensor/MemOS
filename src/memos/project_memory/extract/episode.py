@@ -301,7 +301,7 @@ def _gate_timelines(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tup
 
 
 def _gate_experiences(
-    hub: ModelHub, drafts: list[dict], notes: list[dict]
+    hub: ModelHub, drafts: list[dict], notes: list[dict], sources: list[dict]
 ) -> tuple[list[dict], int]:
     """Drop experience cards with no reusable practice or no support in this Episode.
 
@@ -313,7 +313,7 @@ def _gate_experiences(
         return drafts, 0
     answers = judge(
         gates.EXPERIENCE_SCOPE,
-        gates.experience_state(experiences),
+        gates.experience_state(experiences, sources),
         gates.experience_questions(experiences),
     )
     kept = []
@@ -329,6 +329,10 @@ def _gate_experiences(
                 }
             )
             continue
+        if draft["kind"] == "experience" and draft["card"].get("why"):
+            answer = answers.get(f"why:{draft['draft_id']}")
+            if answer is None or not answer.is_yes:
+                draft["card"]["why"] = None
         kept.append(draft)
     return kept, len(drafts) - len(kept)
 
@@ -641,7 +645,7 @@ def extract_episode(
             dropped + len(drafts),
         )
     _witness_validations(drafts, messages, getattr(hub, "judge", None))
-    drafts, gated = _gate_experiences(hub, drafts, notes)
+    drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
     result.update(
         episode_summary=summary_text if drafts else "",

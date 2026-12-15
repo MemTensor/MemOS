@@ -386,7 +386,7 @@ _EXPERIENCE_KEYS = {
 }
 _SIGNALS = {"test", "build", "review", "user", "agent_note", "none"}
 _ACTIONS = {"add", "confirm", "update", "refute"}
-_CARD_TEXT = ("task_intent", "problem", "principle")
+_CARD_TEXT = ("task", "problem", "apply_steps")
 _EVIDENCE_MAPPED = {"content", "segment_id", *_SOURCE_KEYS, "chat_time", "signal", "action"}
 
 

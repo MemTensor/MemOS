@@ -64,7 +64,7 @@ def service():
           INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
           VALUES ('decision-1',ARRAY['topic_db'],'A','decision','release now',now(),'{}'),
                  ('exp-1',ARRAY['topic_db'],'A','experience','test｜build｜cache',now(),
-                   '{"card":{"task_intent":"test","problem":"build","principle":"cache"},"exp_status":"verified","confidence":0.8}'),
+                   '{"card":{"task":"test","problem":"build","apply_steps":"cache","why":"reuse results"},"exp_status":"verified","confidence":0.8}'),
                  ('event-1',ARRAY['topic_db'],'A','timeline','release complete',now(),'{}');
           INSERT INTO project_entries(id,topic_ids,space_id,entry_type,status,parent_decision_id,content,chat_time)
           VALUES ('old',ARRAY['topic_db'],'A','decision',1,'decision-1','release later',now());
@@ -470,13 +470,15 @@ def test_final_detail_envelopes_and_space_pagination(client, service):
     assert not {"domain", "rank_time", "relativity"} & topic.keys()
     assert "user_labels" not in topic["decisions"][0]
     (experience,) = topic["experiences"]
+    assert experience["card"]["why"] == "reuse results"
     assert experience["content"] == "test｜build｜cache" and experience["version"] == 4
     assert set(experience["card"]) == {
-        "task_intent",
+        "task",
         "problem",
-        "technical_context",
-        "failed_shape",
-        "principle",
+        "apply_conditions",
+        "failed_attempt",
+        "apply_steps",
+        "why",
         "validation",
         "anchors",
     }
@@ -643,7 +645,7 @@ def test_read_and_list_contract(client, service):
     }
     assert decision["history"][0]["reason"] is None
     detail = get(client, "topic_db").json()["data"]
-    assert detail["experiences"][0]["card"]["principle"] == "cache"
+    assert detail["experiences"][0]["card"]["apply_steps"] == "cache"
     listing = client.post(
         "/product/get_memory",
         json={

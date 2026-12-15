@@ -25,7 +25,7 @@ from memos.project_memory.add_evidence import (
     unwitnessed_tokens,
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.types import as_list, stable_uuid, time_key
+from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
 
@@ -427,7 +427,7 @@ def _draft(
                 {"ref": citation_ref, "quote": citation_quote, "kind": "agent_citation"}
             )
     reason_quote = None
-    if reason := quote_ref(row, raw.get("reason_quote")):
+    if kind != "experience" and (reason := quote_ref(row, raw.get("reason_quote"))):
         reason_text = text_at(row, reason["source_path"]) or ""
         reason_quote = reason_text[reason["start"] : reason["end"]]
         evidence.append({"ref": reason, "quote": reason_quote, "kind": "reason"})
@@ -448,7 +448,7 @@ def _draft(
             {"ref": citation_ref, "quote": citation_quote}
             for citation_ref, citation_quote in agent_citations
         ],
-        "reason_quote": reason_quote,
+        **({"reason_quote": reason_quote} if kind != "experience" else {}),
         "authors": [str(author)],
         "author_name": member.get("role_name") or str(author),
         "chat_time": jsonable(row.get("chat_time")),
@@ -459,6 +459,19 @@ def _draft(
         "category": raw.get("category"),
         "card": raw.get("card") if isinstance(raw.get("card"), dict) else {},
     }
+    if kind == "experience":
+        card = draft["card"]
+        draft["card"] = {key: card[key] for key in EXTRACT_CARD_FIELDS if key in card}
+        why = card.get("why")
+        if (
+            not isinstance(why, str)
+            or not why.strip()
+            or why.strip() in (card.get("problem"), card.get("failed_attempt"))
+        ):
+            draft["card"]["why"] = None
+        elif judge is None and not any(why in excerpt for excerpt in (text, *contextual_text)):
+            # Without a judge, keep only an explanation found verbatim in a verified source.
+            draft["card"]["why"] = None
     if kind in _CITING:
         # Citations point only at anchors this Episode observed; others are noted and dropped.
         draft["citations"], unknown = _citations(raw.get("citations"), resolvable or {})

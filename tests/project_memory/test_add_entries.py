@@ -111,7 +111,7 @@ def _lane_hub():
                 if text.startswith("Pool size")
                 else [{**draft, "kind": "timeline"},
                       {**draft, "kind": "experience",
-                       "card": {"task_intent": "pool", "problem": text, "principle": text}}]
+                       "card": {"task": "pool", "problem": text, "apply_steps": text}}]
             )  # fmt: skip
             return extract_reply(
                 scope, {"episode_summary": "connection pool sizing " + text, "drafts": drafts}
@@ -223,7 +223,7 @@ def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space
     assert sorted(t["content"] for t in topic["timeline"]) == sorted(
         [first, second, "member 新增结论「Pool size is 8 connections.」"]
     )
-    assert sorted(e["card"]["principle"] for e in topic["experiences"]) == sorted([first, second])
+    assert sorted(e["card"]["apply_steps"] for e in topic["experiences"]) == sorted([first, second])
     assert topic["version"] == before["version"]  # entries never move the Topic version
     assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged
 
@@ -316,7 +316,7 @@ def test_shared_experience_insert_and_repeated_updates(add_store, space):
             ep["space_id"] = space
             ep["drafts"][0].update(
                 draft_id=f"d{n}",
-                card={"task_intent": "pool", "problem": "timeout", "principle": "inspect"},
+                card={"task": "pool", "problem": "timeout", "apply_steps": "inspect"},
                 content="pool",
             )
         changes = prepare_merge(hub, refresh_topic_plan(add_store, plan))

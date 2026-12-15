@@ -30,7 +30,7 @@ from memos.project_dbs.item import (
 
 
 NOW = datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc)
-CARD = {"task_intent": "压测", "problem": "慢", "principle": "先压测"}
+CARD = {"task": "压测", "problem": "慢", "apply_steps": "先压测"}
 
 
 def test_config_factory_builds_postgres_config():
