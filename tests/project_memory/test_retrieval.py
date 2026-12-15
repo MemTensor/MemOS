@@ -171,3 +171,110 @@ def test_current_policy_search_covers_later_team_updates_without_promoting_a_one
         "Find the current team conventions covering test docstrings versus comments, top-level package exports.",
     )
     assert [row["message_id"] for row in result] == ["test-current", "export-current", "legacy"]
+
+
+def test_general_conventions_recover_user_rules_before_message_cutoff():
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from memos.project_memory.store import RetrievalStore, Scope
+
+    def hit(key, role, content, day=1, score=0.2):
+        return SimpleNamespace(
+            score=score,
+            row=SimpleNamespace(
+                id=key,
+                message_id=key,
+                project_id="p",
+                conversation_key="c",
+                message_seq=key,
+                source_path="/content",
+                role=role,
+                content=content,
+                chat_time=datetime(2026, 1, day, tzinfo=timezone.utc),
+            ),
+        )
+
+    db = Mock()
+    db.transaction.side_effect = lambda *_: nullcontext("cursor")
+    db.savepoint.side_effect = lambda *_: nullcontext()
+    store = RetrievalStore(db)
+    scope = Scope("p", ("s",))
+    filters = [object()]
+    for query, rule in (
+        ("Edit the parser. Follow the team's current conventions.", "We agreed to use UTC."),
+        ("按团队规范修改解析器", "团队决定统一使用 UTC。"),
+    ):
+        db.reset_mock()
+        db.search_message_rows_by_fulltext.side_effect = [
+            [hit(1, "tool", "parser " * 10, score=2.0)],
+            [
+                hit(2, "assistant", "We agreed on YAML."),
+                hit(3, "user", "Use local time for this patch."),
+                hit(4, "user", rule),
+                hit(5, "user", "Maintainers require logging.", score=0.001),
+            ],
+        ]
+        result = store.search_messages(scope, query, None, 1, 0.45, filters)
+        assert [item["message_id"] for item in result] == [4]
+        assert result[0]["content"] == rule
+        assert db.search_message_rows_by_fulltext.call_count == 2
+        for call in db.search_message_rows_by_fulltext.call_args_list:
+            assert call.args[:2] == ("cursor", ["s"])
+            assert call.kwargs["filters"] is filters
+
+    for query in ("edit parser", "compare old and current conventions", "查看团队规范的历史"):
+        db.reset_mock()
+        db.search_message_rows_by_fulltext.side_effect = [[]] * 2
+        assert not store.search_messages(scope, query, None, 1, 0.45)
+        assert db.search_message_rows_by_fulltext.call_count == (2 if "的历史" in query else 1)
+
+
+def test_convention_expansion_is_for_general_requests_only():
+    from memos.project_memory.store import _general_policy
+
+    assert _general_policy("Improve exception handling. Apply current project standards.")
+    assert _general_policy("请按团队约定开发这个模块")
+    assert not _general_policy("List exceptions to current project standards.")
+    assert not _general_policy("Give the original rules verbatim, then current conventions.")
+    assert not _general_policy("Current conventions for database migrations")
+    assert not _general_policy("给出团队约定的历史版本")
+    assert not _general_policy("查找团队规范中关于数据库迁移的条目")
+
+
+def test_convention_expansion_excludes_attachments_and_falls_back_on_timeout():
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from memos.project_dbs.exceptions import QueryAbortedError
+    from memos.project_memory.store import RetrievalStore, Scope
+
+    def message(key: str, path: str, text: str) -> SimpleNamespace:
+        row = SimpleNamespace(
+            project_id="p",
+            conversation_key="c",
+            message_id=key,
+            message_seq=key,
+            id=key,
+            role="user",
+            chat_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            content=text,
+            source_path=path,
+        )
+        return SimpleNamespace(row=row, score=0.2)
+
+    db = Mock()
+    db.transaction.side_effect = lambda *_: nullcontext("cursor")
+    db.savepoint.side_effect = lambda *_: nullcontext()
+    original = message("first", "/content", "The build uses npm.")
+    attachment = message("other", "/attachments/0/text", "We agreed to use yarn.")
+    for extra in ([attachment], QueryAbortedError("timed out")):
+        db.search_message_rows_by_fulltext.side_effect = [[original], extra]
+        result = RetrievalStore(db).search_messages(
+            Scope("p", ("s",)), "Follow current team rules", None, 5, 0.45
+        )
+        assert [row["message_id"] for row in result] == ["first"]
