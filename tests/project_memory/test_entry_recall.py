@@ -92,6 +92,27 @@ def test_a_verified_anchor_outweighs_the_same_entry_cited_by_path():
     assert [row["id"] for row in rows] == ["verified", "cited-by-path"]
 
 
+@pytest.mark.parametrize(
+    ("entry_keys", "expected"),
+    [
+        pytest.param(["path:a.py", "path:b.py"], ["entry", "control"], id="full"),
+        pytest.param(["path:a.py", "path:other.py"], ["control", "entry"], id="partial"),
+        pytest.param(["path:other.py"], ["control"], id="disjoint"),
+    ],
+)
+def test_anchor_score_counts_only_keys_shared_with_the_draft(
+    entry_keys: list[str], expected: list[str]
+) -> None:
+    episode = {"anchor_keys": ["path:a.py", "path:b.py"]}
+    # A single shared key ties with the control, which sorts first by ID.
+    cur = Cursor(
+        anchors=[{"id": "entry", "keys": entry_keys}, {"id": "control", "keys": ["path:a.py"]}],
+        found={"entry": ["t"], "control": ["t"]},
+    )
+
+    assert [row["id"] for row in _recall(cur, episode=episode)] == expected
+
+
 def test_an_anchor_key_every_entry_carries_is_not_a_signal():
     rows = [
         {"id": "common-1", "keys": ["symbol:db.pool"]},
