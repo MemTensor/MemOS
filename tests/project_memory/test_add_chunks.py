@@ -300,3 +300,38 @@ def test_chunk_sizes_come_from_project_memory_limits():
     assert ChunkSettings.from_limits(tuned).dialog_tokens == 512
     with pytest.raises(ValueError):
         load_limits({"PROJECT_MEMORY_LIMIT_CHUNK_OVERLAP_PERCENT": "100"})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "progress ok\n" * 5120,
+        "\n" * 12000 + "中文日志" * 5000 + "\t" * 13000,
+        json.dumps({"path": "abc123缺少" * 7000}, ensure_ascii=False),
+        " x" * 10240 + "\n" * 9000,
+    ],
+    ids=["lines", "whitespace", "json", "tail"],
+)
+def test_tools_count_final_slices_and_keep_whitespace(text):
+    rows = message_rows(msg(1, "tool", text))
+    assert field(rows) == text
+    assert all(r.token_count <= 2048 for r in rows)
+    assert all(a.source_end == b.source_start for a, b in pairwise(rows))
+
+
+def test_tool_error_reaches_embedding_with_prefix():
+    from memos.project_memory.add_vectors import _row_text
+
+    error = "ERROR: connection refused"
+    for text in (
+        "progress ok\n" * 2900 + error + "\nprogress ok" * 2219,
+        "a" * 7950 + " " + error + " " + "a" * 20000,
+    ):
+        messages = [
+            msg(1, "assistant", tool_calls=call("bash", cmd="x" * 200)),
+            msg(2, "tool", text),
+        ]
+        rows = [r for r in rows_of_messages(messages) if r.role == "tool"]
+        assert field(rows) == text
+        assert any(error in _row_text(r) and r.embed_status == "pending" for r in rows)
+        assert all(_row_text(r).endswith(r.content) for r in rows)
