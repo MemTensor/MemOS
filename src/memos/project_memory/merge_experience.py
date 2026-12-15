@@ -18,6 +18,7 @@ from .add_entry_fields import (
     experience_user_id,
     experience_version,
 )
+from .config import experience_prefilter_enabled
 from .entry_recall import DEFAULT_LIMIT
 from .judge import ModelError
 from .merge_common import _submitters, citation_keys
@@ -112,10 +113,18 @@ class _ExperienceSnapshot:
         }
 
 
-_SAME_PRACTICE = (
-    "`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是不是在讲同一项可复用的做法？"
-    "任务相同、做法不同（例如两种排查手段）答 no；做法相同，或只是补充证据、结果不同，答 yes。"
-)
+_SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是否存在潜在的经验更新关系？
+
+满足以下任一条件答 yes：
+1. 描述相同的做法或解决方案。
+2. 新经验对旧经验的做法进行补充、细化、改进或纠正。
+3. 新经验补充了旧经验的验证结果、适用条件、限制或失败案例。
+4. 新经验提供了可能推翻旧经验的证据。
+
+仅当两者解决的问题不同，或虽然属于同一任务但做法相互独立、
+不存在补充、改进或纠正关系时，答 no。
+
+本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
 
 _MERGE_KEEP = (
     "`proposal` 是把这张新经验卡并入 `existing` 后的结果。它是否保留了新旧两边的全部证据，"
@@ -135,7 +144,7 @@ def _card_view(card: ExperienceCard) -> dict:
 def _relevant_cards(
     hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
 ) -> list[ExperienceCard]:
-    """The cards about the same practice. Only an explicit no excludes one."""
+    """Keep potential updates, including corrections. Only an explicit no excludes a card."""
     judge = getattr(hub, "judge", None)
     if judge is None or not candidates:
         return candidates
@@ -307,7 +316,8 @@ def _prepare_experience(
         time=draft["chat_time"],
         **raw,
     )
-    candidates = _relevant_cards(hub, card, candidates)
+    if experience_prefilter_enabled():
+        candidates = _relevant_cards(hub, card, candidates)
     replies = _merge_replies(hub, card, candidates)
     by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
