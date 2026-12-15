@@ -93,6 +93,70 @@ def test_no_candidate_one_stable_shared_insert():
     assert [(row["id"], row["topic_ids"]) for row in rows] == [(new_id, ["A", "B"])]
 
 
+@pytest.mark.parametrize("setting", [None, "true", "1"])
+def test_experience_prefilter_enabled(monkeypatch, setting):
+    key = "PROJECT_MEMORY_EXPERIENCE_PREFILTER"
+    if setting is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, setting)
+    hub = Hub(lambda ids: [action(i) for i in ids])
+    prepare_merge(hub, plan_with("X", "excluded"))
+    assert hub.seen == [["X", "excluded"]]
+    assert hub.batches == [["X"]]
+
+
+def test_prefilter_questions_cover_improvements_and_counterexamples(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", "true")
+    hub = Hub(lambda ids: [action(i) for i in ids])
+    hub.judge = Mock(wraps=hub.judge)
+    prepare_merge(hub, plan_with("X", "Y"))
+    hub.judge.assert_called_once()
+    scope, _, questions = hub.judge.call_args.args
+    assert scope == "exp.relevant"
+    for cid in ("X", "Y"):
+        spec = questions[f"same:{cid}"]
+        assert spec["type"] == "noul"
+        question = spec["question"]
+        assert f"`{cid}`" in question and "潜在的经验更新关系" in question
+        assert "补充、细化、改进或纠正" in question and "推翻旧经验" in question
+        assert "答 yes" in question and "答 no" in question
+        assert "unsure" not in question and "无法确定" not in question
+
+
+@pytest.mark.parametrize("setting", ["false", "0"])
+def test_disabled_prefilter_keeps_all_batches_and_update_gate(monkeypatch, setting):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", setting)
+    proposal = action("excluded", "update")
+    proposal["card"] = {
+        "task": "导出超时",
+        "problem": "连接池不足",
+        "apply_steps": "先查连接池上限",
+        "validation": None,
+        "failed_attempt": None,
+        "apply_conditions": None,
+        "why": None,
+    }
+    hub = Hub(lambda ids: [proposal] if "excluded" in ids else [action(None, "add")])
+    hub.judge = Mock(wraps=hub.judge)
+    ids = ["excluded", *map(str, range(10))]
+    result = prepare_merge(hub, plan_with(*ids))
+    assert sorted(hub.batches) == sorted([ids[:10], ids[10:]])
+    hub.judge.assert_called_once()
+    assert hub.judge.call_args.args[0] == "exp.gate"
+    assert result["draft_entries"]["draft"]["entries"] == ["excluded"]
+
+
+def test_invalid_experience_prefilter_setting(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", "invalid")
+    with pytest.raises(ValueError, match="PROJECT_MEMORY_EXPERIENCE_PREFILTER"):
+        prepare_merge(Hub(lambda ids: [action("X")]), plan_with("X"))
+
+
 def test_bad_batch_only_retries_itself():
     def respond(ids):
         if len(ids) == 1:
@@ -307,13 +371,13 @@ def test_guarded_update_and_match_in_one_batch_still_create_one_pending_card():
     old["exp_status"] = "verified"
     proposal = action("X", "update")
     proposal["card"] = {
-        "task_intent": "pool",
+        "task": "pool",
         "problem": "timeout",
-        "principle": "unverified change",
+        "apply_steps": "unverified change",
         "validation": None,
-        "failed_shape": None,
-        "technical_context": None,
-        "anchors": [],
+        "failed_attempt": None,
+        "apply_conditions": None,
+        "why": None,
     }
     result = prepare_merge(Hub(lambda ids: [proposal, action("Y")]), plan)
     first, second, new = result["topics"][0]["topic"]["experiences"]
@@ -328,3 +392,106 @@ def test_missing_target_after_batch_retry_falls_back_to_one_add():
     changes = prepare_merge(hub, plan_with("X"))
     assert hub.batches == [["X"], ["X"]]
     assert changes["draft_entries"]["draft"]["entries"] == [stable_entry_id("experience", "draft")]
+
+
+def test_update_keeps_null_fields_and_archives_previous_why():
+    plan = _experience_plan()
+    topic = plan["assignments"][0]["topic"]
+    old = topic["experiences"][0]
+    old["card"].update(apply_conditions="高并发", why="旧原因", anchors=["pool.py"])
+    proposal = action(old["id"], "update")
+    proposal["card"] = {
+        "task": "导出超时",
+        "problem": "连接池不足",
+        "apply_steps": "1. 查连接池上限",
+        "apply_conditions": None,
+        "failed_attempt": None,
+        "why": "等待连接超时",
+        "validation": None,
+    }
+    changes = prepare_merge(Hub(lambda ids: [proposal]), plan)
+    (saved,) = changes["topics"][0]["topic"]["experiences"]
+    assert saved["card"] == {
+        **proposal["card"],
+        "apply_conditions": "高并发",
+        "anchors": ["pool.py"],
+    }
+    assert saved["history"][-1]["card"]["why"] == "旧原因"
+
+
+@pytest.mark.parametrize("field", ["anchors", "status", "signal", "confidence"])
+def test_s4_rejects_model_written_system_fields(field):
+    from memos.project_memory.merge_experience import _validate_batch
+
+    proposal = action("X", "update")
+    proposal["card"] = {
+        "task": "导出订单",
+        "problem": "失败",
+        "apply_steps": "1. 分批导出",
+        "apply_conditions": None,
+        "failed_attempt": None,
+        "why": None,
+        "validation": None,
+    }
+    assert _validate_batch([proposal], {"X"}) == [proposal]
+    proposal["card"][field] = []
+    with pytest.raises(ModelError):
+        _validate_batch([proposal], {"X"})
+
+
+def test_weak_update_can_add_a_boundary_but_cannot_replace_verified_evidence():
+    from memos.project_memory.experience import guard
+    from memos.project_memory.types import ExperienceCard
+
+    old = ExperienceCard(
+        task="导出订单",
+        problem="超时",
+        apply_conditions="10 万条",
+        apply_steps="1. 一次导出",
+        validation="10 万条测试通过",
+        signal="test",
+        exp_status="verified",
+    )
+    failed = ExperienceCard(
+        task=old.task,
+        problem=old.problem,
+        failed_attempt="100 万条超时",
+        apply_steps="1. 避免一次导出",
+        signal="test",
+        exp_status="failed_attempt",
+    )
+    boundary = {"apply_conditions": "限 10 万条", "failed_attempt": failed.failed_attempt}
+    assert guard("update", failed, old, boundary)[0] == "update"
+    assert (
+        guard("update", failed, old, {**boundary, "validation": "100 万条超时"})[0] == "add_opposed"
+    )
+    assert guard("update", failed, old, {**boundary, "why": "猜测"})[0] == "add_opposed"
+
+
+def test_refute_replaces_only_the_disproved_step_with_no_invented_solution():
+    plan = _experience_plan("100 万条订单一次导出时内存耗尽")
+    assignment = plan["assignments"][0]
+    old = assignment["topic"]["experiences"][0]
+    old["exp_status"] = "verified"
+    old["card"] = {
+        "task": "导出订单",
+        "problem": "内存耗尽",
+        "apply_conditions": "100 万条订单",
+        "apply_steps": "1. 检查订单数量\n2. 一次导出",
+        "validation": "一次导出通过",
+    }
+    draft = assignment["episodes"][0]["drafts"][0]
+    revised = {
+        **old["card"],
+        "why": None,
+        "failed_attempt": draft["quote"],
+        "apply_steps": "1. 检查订单数量\n2. 待验证：避免一次导出",
+        "validation": draft["quote"],
+    }
+    draft["card"] = {**revised, "status": "failed_attempt", "signal": "test"}
+    proposal = {**action(old["id"], "refute"), "card": revised}
+    changes = prepare_merge(Hub(lambda ids: [proposal]), plan)
+    (saved,) = changes["topics"][0]["topic"]["experiences"]
+    assert saved["sources"][-1]["action"] == "refute"
+    assert saved["card"] == {**revised, "anchors": []}
+    assert saved["history"][-1]["card"]["validation"] == "一次导出通过"

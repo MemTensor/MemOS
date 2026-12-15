@@ -24,6 +24,7 @@
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
 | PROJECT_MEMORY_EXPERIENCE_TOPIC_MODE | all | S4 经验所属 Topic 合并后全取（all）或共同召回 Top 12（recall） |
+| PROJECT_MEMORY_EXPERIENCE_PREFILTER | true | S4 经验合并前预筛（true/1 开启，false/0 关闭）。关闭后全部去重候选直接分批，合并后复核仍执行 |
 | PROJECT_MEMORY_ENTRY_TYPES | decision,experience,timeline | 启用的条目类型（逗号分隔，至少一个）；关闭的类型不抽取、不合并、不提交，也不计入 Topic 新建条件和 summary 输入，用于消融实验 |
 | PROJECT_MEMORY_NAIVE_TZ | UTC | Add 的无时区 chat_time 和读取时的无时区日期筛选共用该配置，可用 `Asia/Shanghai` 等时区名或 `+08:00` 等 UTC 偏移 |
 """
@@ -60,6 +61,15 @@ def experience_topic_mode() -> str:
     if mode not in ("all", "recall"):
         raise ValueError("PROJECT_MEMORY_EXPERIENCE_TOPIC_MODE must be all or recall")
     return mode
+
+
+def experience_prefilter_enabled() -> bool:
+    """Whether S4 should ask exp.relevant before batching experience candidates."""
+    key = "PROJECT_MEMORY_EXPERIENCE_PREFILTER"
+    value = (_env(key) or "true").strip().lower()
+    if value not in {"true", "false", "1", "0"}:
+        raise ValueError(f"{key} must be true, false, 1 or 0")
+    return value in {"true", "1"}
 
 
 def llm_config() -> dict[str, Any] | None:

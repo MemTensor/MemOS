@@ -638,7 +638,7 @@ def test_reads_expose_active_entries_only(pg_db):
 
     now = datetime.now(timezone.utc)
     space = pg_db.create_space("p", "s")
-    card = {"task_intent": "a", "problem": "b", "principle": "c"}
+    card = {"task": "a", "problem": "b", "apply_steps": "c"}
     (created,) = pg_db.apply_changes(
         None,
         TopicChangeSet(

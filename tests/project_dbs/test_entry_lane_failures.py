@@ -16,7 +16,7 @@ from memos.project_dbs.postgres_writer import _apply_lane, _write_lanes
 
 
 T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
-CARD = {"task_intent": "导出", "problem": "丢行", "principle": "先读代码"}
+CARD = {"task": "导出", "problem": "丢行", "apply_steps": "先读代码"}
 
 
 def experience(entry_id: str, version: int, topic: str = "topic") -> Experience:

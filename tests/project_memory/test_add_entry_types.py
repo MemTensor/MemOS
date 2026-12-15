@@ -123,7 +123,7 @@ _DRAFTS = {
         "content": "Pool size 8 after the timeout tests failed.",
         "message_id": "reply",
         "quote": "after the timeout tests failed",
-        "card": {"task_intent": "pool", "problem": "timeouts", "principle": "use 8"},
+        "card": {"task": "pool", "problem": "timeouts", "apply_steps": "use 8"},
     },
 }
 
@@ -181,10 +181,10 @@ def _merge_plan():
          "source_refs": [{"message_id": "progress-message", "source_path": "/content",
                           "start": 0, "end": 9}]},
         {**base, "draft_id": "lesson", "kind": "experience", "content": "池大小按压测结果定",
-         "card": {"task_intent": "调池大小", "problem": "超时", "principle": "按压测定"}},
+         "card": {"task": "调池大小", "problem": "超时", "apply_steps": "按压测定"}},
     ]  # fmt: skip
     plan["assignments"][0]["topic"]["experiences"] = [
-        {"id": "known", "card": {"task_intent": "旧", "problem": "旧", "principle": "旧"}}
+        {"id": "known", "card": {"task": "旧", "problem": "旧", "apply_steps": "旧"}}
     ]
     return plan
 
@@ -199,7 +199,7 @@ def test_merge_skips_a_disabled_type(disabled):
     contents = {
         "decision": [d["content"] for d in proposed["decisions"]],
         "timeline": [t["content"] for t in proposed["timeline"]],
-        "experience": [e["card"]["principle"] for e in proposed["experiences"]],
+        "experience": [e["card"]["apply_steps"] for e in proposed["experiences"]],
     }
     assert contents["decision"] == ([] if disabled == "decision" else ["池大小设为 16"])
     expected_timeline = []
@@ -277,7 +277,7 @@ def test_summary_input_uses_only_enabled_types(disabled):
         "id": "topic",
         "topic_name": "连接池",
         "decisions": [{"content": "决策甲", "time": "2026-11-01T00:00:00Z"}],
-        "experiences": [{"card": {"principle": "经验乙"}}],
+        "experiences": [{"card": {"apply_steps": "经验乙"}}],
         "timeline": [{"content": "进展丙", "time": "2026-11-02T00:00:00Z"}],
     }
     episodes = [

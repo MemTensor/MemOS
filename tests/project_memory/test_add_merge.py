@@ -155,12 +155,12 @@ def test_m05_adds_experience_from_draft_with_evidence():
         "kind": "experience",
         "content": "池大小设为 16",
         "sources": [{"user_ids": ["submitter"]}],
-        "card": {"task_intent": "调整池", "principle": "池大小设为 16"},
+        "card": {"task": "调整池", "apply_steps": "池大小设为 16"},
     }
     writer = Writer()
     change = prepare_merge(writer, plan_for(draft))
     (experience,) = change["topics"][0]["topic"]["experiences"]
-    assert experience["card"]["principle"] == "池大小设为 16"
+    assert experience["card"]["apply_steps"] == "池大小设为 16"
     assert experience["sources"][0]["message_id"] == "message"
     assert experience["sources"][0]["user_ids"] == ["submitter"]
     assert "role_id" not in experience["sources"][0]
@@ -216,13 +216,13 @@ def test_experience_confidence_follows_confirm_and_update():
         )
 
     store = Store()
-    first = ExperienceCard(principle="1. 串行执行", signal="test")
+    first = ExperienceCard(apply_steps="1. 串行执行", signal="test")
     experience.apply(
         store, episode("e1", "user_b", "2026-11-01T10:00:00+08:00"), first, "add", None, None, ""
     )
     assert first.confidence == pytest.approx(0.5)
 
-    again = ExperienceCard(principle="1. 串行执行", signal="test")
+    again = ExperienceCard(apply_steps="1. 串行执行", signal="test")
     experience.apply(
         store,
         episode("e2", "user_d", "2026-11-02T10:00:00+08:00"),
@@ -234,23 +234,23 @@ def test_experience_confidence_follows_confirm_and_update():
     )
     assert first.confidence == pytest.approx(0.55) and first.exp_status == EXP_VERIFIED
 
-    better = ExperienceCard(principle="1. 读之前入队", exp_status=EXP_VERIFIED, signal="test")
+    better = ExperienceCard(apply_steps="1. 读之前入队", exp_status=EXP_VERIFIED, signal="test")
     experience.apply(
         store,
         episode("e3", "user_e", "2026-11-03T10:00:00+08:00"),
         better,
         "update",
         first,
-        {"principle": "1. 读之前入队"},
+        {"apply_steps": "1. 读之前入队"},
         "",
     )
     assert first.confidence == pytest.approx(0.65)
-    assert first.version == 2 and first.principle == "1. 读之前入队"
+    assert first.version == 2 and first.apply_steps == "1. 读之前入队"
     assert set(first.author_ids) == {"user_b", "user_d", "user_e"}
     assert first.time == "2026-11-03T10:00:00+08:00"
     assert len(first.sources) == 3 and len(first.history) == 1
     (archived,) = [c for c in store.cards.values() if c.node_status == "archived"]
-    assert archived.merged_into == first.id and archived.principle == "1. 串行执行"
+    assert archived.merged_into == first.id and archived.apply_steps == "1. 串行执行"
     assert first.history[0]["archived_memory_id"] == archived.id
 
 
@@ -611,7 +611,7 @@ def test_experience_rows_in_the_previous_shape_are_still_read():
     episode = {"space_id": "space"}
     legacy = {
         "id": "old",
-        "card": {"principle": "p"},
+        "card": {"apply_steps": "p"},
         "status": "verified",
         "archived": True,
         "user_id": "alice",
@@ -627,7 +627,7 @@ def test_experience_rows_in_the_previous_shape_are_still_read():
     )
     current = {
         "id": "new",
-        "card": {"principle": "p"},
+        "card": {"apply_steps": "p"},
         "exp_status": "verified",
         "confidence": 0.05,
         "user_ids": ["bob", "carol"],
@@ -653,11 +653,11 @@ def test_experience_history_keeps_the_documented_version_fields():
         "archived_memory_id": "snap",
         "created_at": "2026-11-19T00:00:00Z",
         "replaced_by": "x",
-        "card": {"principle": "old"},
+        "card": {"apply_steps": "old"},
     }
     assert experience_version(stored) == {
         "version": 1,
-        "card": {"principle": "old"},
+        "card": {"apply_steps": "old"},
         "time": "2026-11-19T00:00:00Z",
     }
 
@@ -665,8 +665,8 @@ def test_experience_history_keeps_the_documented_version_fields():
 @pytest.mark.parametrize(("witnessed", "status"), [(True, "verified"), (False, "candidate")])
 def test_witnessed_validation_lets_an_experience_be_verified(witnessed, status):
     card = {
-        "task_intent": "调整池",
-        "principle": "池大小设为 16",
+        "task": "调整池",
+        "apply_steps": "池大小设为 16",
         "validation": "12 passed",
         "signal": "test",
         "status": "verified",
@@ -907,7 +907,7 @@ def test_the_plan_is_not_mutated_by_a_recalled_revision():
 def _recalled_card():
     return {
         "id": "lesson",
-        "card": {"task_intent": "导出超时", "principle": "先查连接池"},
+        "card": {"task": "导出超时", "apply_steps": "先查连接池"},
         "topic_ids": ["other"],
         "sources": [],
         "history": [],
@@ -934,7 +934,7 @@ def test_an_experience_draft_does_not_read_a_recalled_decision():
         "kind": "experience",
         "content": "先查连接池上限",
         "quote": "先查连接池上限",
-        "card": {"task_intent": "导出超时", "principle": "先查连接池上限"},
+        "card": {"task": "导出超时", "apply_steps": "先查连接池上限"},
     }
     plan = plan_for(draft)
     plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
@@ -944,7 +944,7 @@ def test_an_experience_draft_does_not_read_a_recalled_decision():
 
     assert change["recalled_topic_ids"] == []
     (experience,) = change["topics"][0]["topic"]["experiences"]
-    assert experience["card"]["principle"] == "先查连接池上限"
+    assert experience["card"]["apply_steps"] == "先查连接池上限"
 
 
 def test_a_staged_episode_writes_its_drafts_without_a_topic():
@@ -1062,10 +1062,10 @@ def test_a_merge_gate_no_adds_the_statement_instead():
     assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
 
 
-def _card_row(cid, intent, principle):
+def _card_row(cid, intent, apply_steps):
     return {
         "id": cid,
-        "card": {"task_intent": intent, "principle": principle},
+        "card": {"task": intent, "apply_steps": apply_steps},
         "exp_status": "candidate",
         "signal": "none",
         "confidence": 0.5,
@@ -1077,12 +1077,12 @@ def _card_row(cid, intent, principle):
     }
 
 
-def _experience_plan(principle="先查连接池上限"):
+def _experience_plan(apply_steps="先查连接池上限"):
     draft = {
         "kind": "experience",
-        "content": principle,
-        "quote": principle,
-        "card": {"task_intent": "导出超时", "principle": principle},
+        "content": apply_steps,
+        "quote": apply_steps,
+        "card": {"task": "导出超时", "apply_steps": apply_steps},
     }
     data = plan_for(draft)
     data["assignments"][0]["topic"]["experiences"] = [_card_row("card", "缓存预热", "预热后再发布")]
@@ -1095,9 +1095,9 @@ def test_experience_relevance_and_gate_helpers():
     from memos.project_memory.merge_experience import _merge_gate, _relevant_cards
     from memos.project_memory.types import ExperienceCard
 
-    new = ExperienceCard(id="new", task_intent="导出超时", principle="先查连接池上限")
-    related = ExperienceCard(id="related", task_intent="导出超时", principle="先查连接池上限")
-    other = ExperienceCard(id="other", task_intent="缓存预热", principle="预热后再发布")
+    new = ExperienceCard(id="new", task="导出超时", apply_steps="先查连接池上限")
+    related = ExperienceCard(id="related", task="导出超时", apply_steps="先查连接池上限")
+    other = ExperienceCard(id="other", task="缓存预热", apply_steps="预热后再发布")
     hub = SimpleNamespace(
         judge=lambda scope, state, questions: {
             key: SimpleNamespace(value="no" if key == "same:other" else "yes") for key in questions
@@ -1111,7 +1111,7 @@ def test_experience_relevance_and_gate_helpers():
             key: SimpleNamespace(value="no" if scope == "exp.gate" else "yes") for key in questions
         }
     )
-    proposal = {"principle": "先预热再发布，预热失败改查连接池"}
+    proposal = {"apply_steps": "先预热再发布，预热失败改查连接池"}
     assert _merge_gate(hub, new, related, proposal) is False
 
 
@@ -1137,13 +1137,13 @@ def test_an_experience_gate_no_adds_the_card_instead():
                     "action": "update",
                     "target_id": "card",
                     "card": {
-                        "principle": "先预热再发布，预热失败改查连接池",
-                        "task_intent": "导出超时",
+                        "apply_steps": "先预热再发布，预热失败改查连接池",
+                        "task": "导出超时",
                         "problem": "超时",
-                        "technical_context": None,
-                        "failed_shape": None,
+                        "apply_conditions": None,
+                        "failed_attempt": None,
                         "validation": None,
-                        "anchors": [],
+                        "why": None,
                     },
                     "reason": "补充证据",
                 }
@@ -1158,7 +1158,7 @@ def test_an_experience_gate_no_adds_the_card_instead():
 
     assert "exp.merge" in writer.calls
     experiences = change["topics"][0]["topic"]["experiences"]
-    assert [row["card"]["principle"] for row in experiences] == [
+    assert [row["card"]["apply_steps"] for row in experiences] == [
         "预热后再发布",
         "先查连接池上限",
     ]

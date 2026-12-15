@@ -20,7 +20,7 @@ from tests.project_dbs.conftest import DIM
 
 
 NOW = datetime.now(timezone.utc)
-CARD = {"task_intent": "rollback", "problem": "p", "principle": "q"}
+CARD = {"task": "rollback", "problem": "p", "apply_steps": "q"}
 
 
 def vec(*head: float) -> list[float]:
