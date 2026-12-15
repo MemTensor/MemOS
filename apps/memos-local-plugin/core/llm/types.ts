@@ -124,6 +124,8 @@ export interface LlmStatusDetail extends RetryDiagnosticDetails {
   status: "ok" | "fallback" | "error" | "circuit_open";
   provider: LlmProviderName | string;
   model: string;
+  /** Stable configuration key when the model was discovered at runtime. */
+  configuredModel?: string;
   message?: string;
   code?: string;
   at?: number;
@@ -212,8 +214,15 @@ export interface LlmJsonCompletion<T> extends Omit<LlmCompletion, "text"> {
 
 // ─── Streaming ───────────────────────────────────────────────────────────────
 
-/** A single streamed chunk. */
-export interface LlmStreamChunk {
+/** Optional per-request routing metadata for providers that select a model or fall back internally. */
+export interface ProviderRouting {
+  model?: string;
+  servedBy?: LlmProviderName;
+  fallbackReason?: string;
+}
+
+/** A single streamed chunk. Routing metadata is carried by the final chunk. */
+export interface LlmStreamChunk extends ProviderRouting {
   /** Incremental text delta (never the full text so far). */
   delta: string;
   /** True when the provider indicates end-of-stream for this message. */
@@ -282,7 +291,7 @@ export interface ProviderCallInput {
 }
 
 /** What providers return — pre-facade post-processing. */
-export interface ProviderCompletion {
+export interface ProviderCompletion extends ProviderRouting {
   text: string;
   finishReason?: LlmCompletion["finishReason"];
   usage?: LlmUsage;
@@ -310,11 +319,8 @@ export interface LastCallStatus {
    */
   lastError: { at: number; message: string } | null;
   /**
-   * Most recent time the primary provider failed but the host LLM
-   * fallback succeeded. Lets the viewer paint the slot yellow ("running
-   * on host fallback") instead of green or red. `null` when no
-   * fallback has happened in this process or the client has no
-   * `fallbackToHost` configured.
+   * Most recent time the primary provider failed and a fallback succeeded.
+   * The viewer uses this to paint the slot yellow.
    */
   lastFallbackAt: number | null;
 }

@@ -1942,3 +1942,72 @@
     margin-left: 0;
   }
 }
+
+/* Model settings */
+.chatgpt-model {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 6px;
+  font-size: var(--fs-xs);
+}
+.chatgpt-model__label { color: var(--fg-muted); font-weight: var(--fw-med); }
+.chatgpt-model :is(.select, .input) { min-width: 0; flex: 1; text-overflow: ellipsis; }
+.chatgpt-model .btn--icon { flex-shrink: 0; }
+.model-setting-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: var(--sp-4);
+}
+.model-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+.model-setting-copy {
+  display: grid;
+  gap: var(--sp-1);
+  color: var(--fg-muted);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.model-setting-copy strong {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-med);
+  color: var(--fg);
+}
+.chatgpt-login {
+  flex-wrap: wrap;
+  margin-top: var(--sp-4);
+}
+.chatgpt-login .model-setting-copy { flex: 1 1 240px; }
+.chatgpt-login__button {
+  background: var(--fg);
+  color: var(--bg-card);
+  border-color: transparent;
+  border-radius: 999px;
+  height: 38px;
+}
+.chatgpt-login__button:hover { background: var(--fg); opacity: .86; }
+.chatgpt-welcome {
+  width: min(390px, 90vw);
+  color: var(--fg);
+  background: var(--bg-card);
+  padding: var(--sp-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+}
+.chatgpt-welcome::backdrop { background: rgba(0, 0, 0, .45); }
+.chatgpt-fallback {
+  margin-top: var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--fg-muted);
+}
+.chatgpt-fallback summary { cursor: pointer; }
+.chatgpt-fallback[open] summary { margin-bottom: var(--sp-3); }

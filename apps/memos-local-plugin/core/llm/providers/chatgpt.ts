@@ -4,7 +4,7 @@
  * the existing openai_compatible settings (OpenRouter) in the same `llm`
  * block.
  *
- * Sign in once (from the plugin folder): node scripts/chatgpt-login.mjs
+ * Sign in through the Viewer or run node scripts/chatgpt-login.mjs.
  *
  * Endpoint: POST https://api.openai.com/v1/responses with store:false and
  * stream:true. Success only on `response.completed`. `temperature`,
@@ -23,10 +23,15 @@
  *       reasoningEffort: low      # omitted unless set
  */
 
+import { createHash } from "node:crypto";
+
 import { ERROR_CODES, MemosError, type ErrorCode } from "../../../agent-contract/errors.js";
-import { ChatGptAuthError, CHATGPT_API_BASE, getAccessToken, type TokenOptions, type AccessToken } from "../chatgpt-auth.js";
+import {
+  ChatGptAuthError, CHATGPT_API_BASE, fetchChatGptModels, getAccessToken, readChatGptModels,
+  type TokenOptions, type AccessToken,
+} from "../chatgpt-auth.js";
 import { decodeSse } from "../fetcher.js";
-import { OpenAiLlmProvider } from "./openai.js";
+import { DEFAULT_OPENAI_MODEL, OpenAiLlmProvider } from "./openai.js";
 import type {
   ChatGptProviderConfig,
   LlmMessage,
@@ -37,10 +42,10 @@ import type {
   LlmUsage,
   ProviderCallInput,
   ProviderCompletion,
+  ProviderRouting,
 } from "../types.js";
 
 const RESPONSES_URL = `${CHATGPT_API_BASE}/responses`;
-export const DEFAULT_CHATGPT_MODEL = "gpt-6.1-sol";
 
 /** How long to skip ChatGPT after a failure of each kind (ms). */
 export const PAUSE_MS = {
@@ -53,7 +58,14 @@ const RETRYABLE_STATUS = new Set([500, 502, 503, 504]);
 const BACKOFF_MS = [1_000, 3_000];
 
 /** Shared across provider instances in one process (llm / skillEvolver / l3). */
-const pauseState = new Map<string, { until: number; reason: string }>();
+type PauseKind = keyof typeof PAUSE_MS;
+const pauseState = new Map<string, { until: number; reason: string; kind: PauseKind }>();
+
+/** A new grant supersedes an auth failure, but never changes quota or eligibility. */
+export function clearChatGptAuthPause(tokenFile?: string): void {
+  const key = pauseKey({ tokenFile });
+  if (pauseState.get(key)?.kind === "auth") pauseState.delete(key);
+}
 
 export function resetChatGptPauseState(): void {
   pauseState.clear();
@@ -81,7 +93,7 @@ export interface ChatGptDeps {
 
 interface StreamPiece {
   delta?: string;
-  done?: { usage?: LlmUsage };
+  done?: { usage?: LlmUsage; model?: string };
 }
 
 export class ChatGptLlmProvider implements LlmProvider {
@@ -92,6 +104,8 @@ export class ChatGptLlmProvider implements LlmProvider {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly fallbackProvider: LlmProvider;
   private jsonFormatUnsupported = false;
+  // One entry per client. Rotation or an account switch invalidates the selection.
+  private discovered?: { tokenHash: string; model: string };
 
   constructor(deps: ChatGptDeps = {}) {
     this.fetchImpl = deps.fetchImpl ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
@@ -113,11 +127,12 @@ export class ChatGptLlmProvider implements LlmProvider {
     try {
       let text = "";
       let usage: LlmUsage | undefined;
+      let model: string | undefined;
       for await (const piece of this.streamChatGpt(messages, opts, ctx, cg)) {
         if (piece.delta) text += piece.delta;
-        if (piece.done) usage = piece.done.usage;
+        if (piece.done) ({ usage, model } = piece.done);
       }
-      return { text, finishReason: "stop", usage, durationMs: this.now() - start };
+      return { text, model, finishReason: "stop", usage, durationMs: this.now() - start };
     } catch (err) {
       return this.fallbackComplete(messages, opts, ctx, cg, null, err);
     }
@@ -141,7 +156,7 @@ export class ChatGptLlmProvider implements LlmProvider {
           emitted = true;
           yield { delta: piece.delta, done: false };
         }
-        if (piece.done) yield { delta: "", done: true, finishReason: "stop", usage: piece.done.usage };
+        if (piece.done) yield { delta: "", done: true, finishReason: "stop", servedBy: this.name, ...piece.done };
       }
     } catch (err) {
       // Text already reached the caller: a silent switch would duplicate it.
@@ -163,32 +178,43 @@ export class ChatGptLlmProvider implements LlmProvider {
     ctx: LlmProviderCtx,
     cg: ChatGptProviderConfig,
   ): AsyncGenerator<StreamPiece> {
-    const tokenFile = cg.tokenFile && cg.tokenFile.length > 0 ? cg.tokenFile : undefined;
+    const tokenFile = cg.tokenFile?.trim() || undefined;
+    const configured = cg.model?.trim();
+    const maxRetries = Math.max(0, Math.floor(ctx.config.maxRetries ?? 0));
     let token = await this.getToken({ file: tokenFile });
     let refreshedAfter401 = false;
     let droppedJsonFormat = false;
     let attempt = 0;
 
     for (;;) {
-      const body = this.buildBody(messages, opts, cg);
+      if (ctx.signal?.aborted) throw new ChatGptFailure("cancelled", null, "ChatGPT request was cancelled");
+      if (!this.fitsDeadline(ctx, 0)) throw new ChatGptFailure("timeout", null, "ChatGPT deadline expired");
+      const tokenHash = configured ? "" : createHash("sha256").update(token.accessToken).digest("hex");
+      const model = configured || (this.discovered?.tokenHash === tokenHash ? this.discovered.model : undefined);
+      const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
       const signal = mergeSignals(ctx.signal, ctx.config.timeoutMs, ctx.deadlineAt, this.now());
       let resp: Response;
       try {
-        resp = await this.fetchImpl(RESPONSES_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token.accessToken}`,
-            "Content-Type": "application/json",
-            Accept: "text/event-stream",
-          },
-          body: JSON.stringify(body),
-          signal,
-        });
+        if (model) {
+          resp = await this.fetchImpl(RESPONSES_URL, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token.accessToken}`,
+              "Content-Type": "application/json",
+              Accept: "text/event-stream",
+            },
+            body: JSON.stringify(this.buildBody(messages, opts, cg, model)),
+            signal,
+          });
+        } else {
+          resp = await fetchChatGptModels(token.accessToken, this.fetchImpl, signal);
+        }
       } catch (err) {
         const name = (err as Error)?.name ?? "Error";
         if (ctx.signal?.aborted) throw new ChatGptFailure("cancelled", null, "ChatGPT request was cancelled");
-        if (name !== "TimeoutError" && attempt < BACKOFF_MS.length && this.fitsDeadline(ctx, BACKOFF_MS[attempt])) {
-          await this.sleep(BACKOFF_MS[attempt++]);
+        if (name !== "TimeoutError" && attempt < maxRetries && this.fitsDeadline(ctx, delay)) {
+          attempt++;
+          await this.sleep(delay);
           continue;
         }
         throw new ChatGptFailure(name === "TimeoutError" ? "timeout" : "network_error", null, `ChatGPT request failed (${name})`);
@@ -196,6 +222,8 @@ export class ChatGptLlmProvider implements LlmProvider {
 
       if (!resp.ok) {
         const failure = await readHttpFailure(resp);
+        if (attempt >= maxRetries || ctx.signal?.aborted || !this.fitsDeadline(ctx, 0)) throw failure;
+        attempt++;
         if (resp.status === 401 && !refreshedAfter401) {
           refreshedAfter401 = true;
           token = await this.getToken({ file: tokenFile, force: true, staleAccessToken: token.accessToken });
@@ -203,7 +231,7 @@ export class ChatGptLlmProvider implements LlmProvider {
         }
         if (
           failure.code === "subscription_sharing_unsupported_capability" &&
-          opts.jsonMode &&
+          model && opts.jsonMode &&
           !droppedJsonFormat &&
           !this.jsonFormatUnsupported &&
           (!failure.param || failure.param.startsWith("text"))
@@ -217,16 +245,22 @@ export class ChatGptLlmProvider implements LlmProvider {
         const retryable =
           RETRYABLE_STATUS.has(resp.status) &&
           failure.code !== "subscription_sharing_usage_limit_exceeded";
-        if (retryable && attempt < BACKOFF_MS.length && this.fitsDeadline(ctx, BACKOFF_MS[attempt])) {
-          await this.sleep(BACKOFF_MS[attempt++]);
+        if (retryable && this.fitsDeadline(ctx, delay)) {
+          await this.sleep(delay);
           continue;
         }
         throw failure;
       }
+      if (!model) {
+        const [first] = await readChatGptModels(resp);
+        if (!first) throw new ChatGptFailure("no_available_model", null, "No ChatGPT model is available");
+        this.discovered = { tokenHash, model: first.slug };
+        continue;
+      }
       if (!resp.body) throw new ChatGptFailure("empty_body", resp.status, "ChatGPT returned an empty stream");
 
       try {
-        yield* parseResponsesStream(resp.body);
+        yield* parseResponsesStream(resp.body, model);
       } catch (err) {
         if (err instanceof ChatGptFailure) throw err;
         // A dropped connection or timeout while reading the body.
@@ -246,6 +280,7 @@ export class ChatGptLlmProvider implements LlmProvider {
     messages: LlmMessage[],
     opts: ProviderCallInput,
     cg: ChatGptProviderConfig,
+    model: string,
   ): Record<string, unknown> {
     const system = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
     let input = messages
@@ -257,7 +292,7 @@ export class ChatGptLlmProvider implements LlmProvider {
       instructions = "";
     }
     const body: Record<string, unknown> = {
-      model: cg.model && cg.model.length > 0 ? cg.model : DEFAULT_CHATGPT_MODEL,
+      model,
       input,
       store: false,
       stream: true,
@@ -281,8 +316,8 @@ export class ChatGptLlmProvider implements LlmProvider {
   }
 
   private notePause(err: unknown, cg: ChatGptProviderConfig): void {
-    const ms = pauseFor(err);
-    if (ms > 0) pauseState.set(pauseKey(cg), { until: this.now() + ms, reason: failureCode(err) });
+    const kind = pauseFor(err);
+    if (kind) pauseState.set(pauseKey(cg), { until: this.now() + PAUSE_MS[kind], reason: failureCode(err), kind });
   }
 
   /**
@@ -298,9 +333,9 @@ export class ChatGptLlmProvider implements LlmProvider {
     pausedReason: string | null,
     err: unknown,
     stream: boolean,
-  ): void {
+  ): ProviderRouting {
     if (err) this.notePause(err, cg);
-    const hasTarget = Boolean(ctx.config.apiKey) || Boolean(ctx.config.endpoint);
+    const hasTarget = Boolean(ctx.config.apiKey?.trim() || ctx.config.endpoint?.trim());
     // Only ChatGPT outcomes (HTTP / stream / sign-in failures) fall back.
     // Anything else is a local bug: surface it rather than re-sending the
     // prompt to the fallback endpoint.
@@ -308,12 +343,14 @@ export class ChatGptLlmProvider implements LlmProvider {
     if (cg.fallback === false || ctx.signal?.aborted || !hasTarget || (err && !chatgptOutcome)) {
       throw this.toMemosError(err ?? pausedErr(pausedReason), cg, ctx);
     }
+    const reason = pausedReason ? `paused:${pausedReason}` : failureCode(err);
     ctx.log.warn("chatgpt.fallback", {
-      to: "openai_compatible",
-      reason: pausedReason ? `paused:${pausedReason}` : failureCode(err),
+      to: this.fallbackProvider.name,
+      reason,
       status: err instanceof ChatGptFailure ? err.status : undefined,
       stream,
     });
+    return { servedBy: this.fallbackProvider.name, model: ctx.config.model || DEFAULT_OPENAI_MODEL, fallbackReason: reason };
   }
 
   private async fallbackComplete(
@@ -324,8 +361,9 @@ export class ChatGptLlmProvider implements LlmProvider {
     pausedReason: string | null,
     err: unknown,
   ): Promise<ProviderCompletion> {
-    this.beginFallback(ctx, cg, pausedReason, err, false);
-    return this.fallbackProvider.complete(messages, opts, ctx);
+    const route = this.beginFallback(ctx, cg, pausedReason, err, false);
+    const result = await this.fallbackProvider.complete(messages, opts, ctx);
+    return { ...route, ...result };
   }
 
   private async *fallbackStream(
@@ -336,14 +374,16 @@ export class ChatGptLlmProvider implements LlmProvider {
     pausedReason: string | null,
     err: unknown,
   ): AsyncGenerator<LlmStreamChunk> {
-    this.beginFallback(ctx, cg, pausedReason, err, true);
+    const route = this.beginFallback(ctx, cg, pausedReason, err, true);
     if (typeof this.fallbackProvider.stream === "function") {
-      yield* this.fallbackProvider.stream(messages, opts, ctx);
+      for await (const chunk of this.fallbackProvider.stream(messages, opts, ctx)) {
+        yield chunk.done ? { ...route, ...chunk } : chunk;
+      }
       return;
     }
     const res = await this.fallbackProvider.complete(messages, opts, ctx);
     yield { delta: res.text, done: false };
-    yield { delta: "", done: true, finishReason: res.finishReason, usage: res.usage };
+    yield { delta: "", done: true, finishReason: res.finishReason, usage: res.usage, ...route };
   }
 
   private toMemosError(err: unknown, cg: ChatGptProviderConfig, ctx: LlmProviderCtx): MemosError {
@@ -389,7 +429,7 @@ interface ResponsesEvent {
   };
 }
 
-export async function* parseResponsesStream(body: ReadableStream<Uint8Array>): AsyncGenerator<StreamPiece> {
+export async function* parseResponsesStream(body: ReadableStream<Uint8Array>, model?: string): AsyncGenerator<StreamPiece> {
   let sawText = false;
   for await (const payload of decodeSse(body)) {
     if (payload === "[DONE]") break;
@@ -415,7 +455,7 @@ export async function* parseResponsesStream(body: ReadableStream<Uint8Array>): A
             .join("");
           if (text) yield { delta: text };
         }
-        yield { done: { usage: mapUsage(ev.response?.usage) } };
+        yield { done: { usage: mapUsage(ev.response?.usage), model } };
         return;
       }
       case "response.failed": {
@@ -449,7 +489,7 @@ function chatgptConfig(ctx: LlmProviderCtx): ChatGptProviderConfig {
 }
 
 function pauseKey(cg: ChatGptProviderConfig): string {
-  return cg.tokenFile && cg.tokenFile.length > 0 ? cg.tokenFile : "default";
+  return cg.tokenFile?.trim() || "default";
 }
 
 function pausedErr(reason: string | null): ChatGptFailure {
@@ -482,16 +522,16 @@ function memosCodeFor(code: string, status: number | null): ErrorCode {
  */
 const UNPAUSED_AUTH_KINDS = new Set(["not_signed_in", "missing_scope", "reauth_required", "transient", "lock_timeout"]);
 
-function pauseFor(err: unknown): number {
+function pauseFor(err: unknown): PauseKind | undefined {
   if (err instanceof ChatGptAuthError) {
-    return UNPAUSED_AUTH_KINDS.has(err.kind) ? 0 : PAUSE_MS.auth;
+    return UNPAUSED_AUTH_KINDS.has(err.kind) ? undefined : "auth";
   }
   if (err instanceof ChatGptFailure) {
-    if (err.code === "subscription_sharing_usage_limit_exceeded") return PAUSE_MS.usageLimit;
-    if (err.code === "subscription_sharing_user_not_eligible") return PAUSE_MS.notEligible;
-    if (err.status === 401 || err.status === 403) return PAUSE_MS.auth;
+    if (err.code === "subscription_sharing_usage_limit_exceeded") return "usageLimit";
+    if (err.code === "subscription_sharing_user_not_eligible") return "notEligible";
+    if (err.status === 401 || err.status === 403) return "auth";
   }
-  return 0;
+  return undefined;
 }
 
 async function readHttpFailure(resp: Response): Promise<ChatGptFailure> {

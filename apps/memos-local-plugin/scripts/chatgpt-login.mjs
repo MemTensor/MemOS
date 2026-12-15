@@ -48,10 +48,10 @@ async function main() {
     return;
   }
   const res = await runLogin({ file });
-  console.log("");
-  console.log("Signed in to ChatGPT for MemOS.");
-  console.log(`  account:        ${res.email ?? "(no email claim)"}`);
   const planScope = res.scopes.includes(REQUIRED_PLAN_SCOPE);
+  console.log("");
+  console.log(planScope ? "Signed in to ChatGPT for MemOS." : "ChatGPT plan access was not granted.");
+  console.log(`  account:        ${res.email ?? "(no email claim)"}`);
   console.log(`  plan scope:     ${planScope ? "granted" : "MISSING"}`);
   console.log(`  token file:     ${res.file}`);
   console.log(`  access expires: ${new Date(res.expiresAt).toISOString()} (refreshes automatically)`);

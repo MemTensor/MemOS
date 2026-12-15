@@ -3,7 +3,8 @@
  * recovery and host ID. Synthetic token files in a temp folder only.
  */
 
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, get as httpGet } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +14,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   ChatGptAuthError,
+  CHATGPT_JWKS_URL,
+  REQUIRED_PLAN_SCOPE,
   getAccessToken,
   getOrCreateHostId,
   hostIdFile,
@@ -40,6 +43,7 @@ async function tokenFixture(overrides: Record<string, unknown> = {}) {
       version: 1,
       issuer: "https://auth.openai.com",
       client_id: "oaiapp_test",
+      subject: "test-subject",
       ext_agent_host_id: "urn:uuid:11111111-1111-4111-8111-111111111111",
       access_token: "synthetic-access-1",
       refresh_token: "synthetic-refresh-1",
@@ -57,6 +61,24 @@ afterEach(async () => {
 });
 
 describe("chatgpt-auth getAccessToken", () => {
+  it.each(["openid", ""])("persists rotation but refuses a reduced scope (%s) immediately", async (scope) => {
+    const { file } = await tokenFixture();
+    const fetchImpl = vi.fn(async () => jsonResponse({
+      access_token: "rotated", refresh_token: "new-refresh", scope,
+    }, 200));
+    await expect(getAccessToken({ file, now: () => NOW, fetchImpl })).rejects.toMatchObject({ kind: "missing_scope" });
+    expect(JSON.parse(await readFile(file, "utf8")).refresh_token).toBe("new-refresh");
+    await expect(getAccessToken({ file, now: () => NOW, fetchImpl })).rejects.toMatchObject({ kind: "missing_scope" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects malformed credentials before attempting refresh", async () => {
+    const { file } = await tokenFixture({ access_token: {}, refresh_token: 1 });
+    const fetchImpl = vi.fn();
+    await expect(getAccessToken({ file, now: () => NOW, fetchImpl })).rejects.toMatchObject({ kind: "not_signed_in" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("refreshes near expiry, rotates both tokens, and parallel callers refresh only once", async () => {
     const { file } = await tokenFixture();
     let refreshes = 0;
@@ -189,6 +211,14 @@ describe("chatgpt-auth host ID", () => {
 });
 
 describe("chatgpt-auth permissions", () => {
+  it.skipIf(process.platform === "win32")("preserves an existing credential parent when creating the host ID", async () => {
+    const { dir, file } = await tokenFixture();
+    await chmod(dir, 0o755);
+    await getOrCreateHostId(file);
+    expect((await stat(dir)).mode & 0o777).toBe(0o755);
+    expect((await stat(hostIdFile(file))).mode & 0o777).toBe(0o600);
+  });
+
   it("restrictToOwner keeps a folder usable by its owner (directories stay traversable)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "memos-chatgpt-perm-"));
     dirs.push(dir);
@@ -237,6 +267,21 @@ describe("chatgpt-auth id_token verification", () => {
 });
 
 describe("chatgpt-auth runLogin", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+
+  function mockExchange(nonce: string, sub: string | null, scope?: string): void {
+    const encode = (data: object) => Buffer.from(JSON.stringify(data)).toString("base64url");
+    const payload = encode({ iss: "https://auth.openai.com", aud: "oaiapp_test", nonce, sub, exp: Date.now() / 1000 + 600 });
+    const unsigned = encode({ alg: "RS256", kid: "test" }) + "." + payload;
+    const signature = sign("RSA-SHA256", Buffer.from(unsigned), privateKey).toString("base64url");
+    vi.stubGlobal("fetch", vi.fn(async (url) => url === CHATGPT_JWKS_URL
+      ? jsonResponse({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "test" }] }, 200)
+      : jsonResponse({
+          access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 3600,
+          id_token: sub === null ? undefined : unsigned + "." + signature, scope,
+        }, 200)));
+  }
+
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -282,24 +327,74 @@ describe("chatgpt-auth runLogin", () => {
     });
     await expect(login).rejects.toThrow("sign-in failed: access_denied");
     expect(strayStatus).toBe(400);
-    expect(new URL(browserUrl).searchParams.get("id_token_hint")).toBe("synthetic.id.token");
+    expect(new URL(browserUrl).searchParams.has("id_token_hint")).toBe(false);
     expect(printed.join("\n")).not.toContain("synthetic.id.token");
     expect(printed.join("\n")).not.toContain("id_token_hint");
   });
 
-  it("keeps the requested scopes when the token response omits `scope`, and reports a busy port", async () => {
+  it.each([null, "", "other-account"])("does not overwrite an account without a verified matching subject (%s)", async (sub) => {
+    const { file } = await tokenFixture();
+    const original = await readFile(file, "utf8");
+    const login = runLogin({
+      file, port: 0, print: () => {},
+      openBrowser(url) {
+        mockExchange(new URL(url).searchParams.get("nonce")!, sub, REQUIRED_PLAN_SCOPE);
+        void hit(callbackFor(url, { code: "synthetic-code" }));
+      },
+    });
+    await expect(login).rejects.toThrow(/id_token|different ChatGPT account/);
+    expect(await readFile(file, "utf8")).toBe(original);
+  });
+
+  it("cancels a viewer sign-in and releases its loopback listener", async () => {
+    const { file } = await tokenFixture();
+    const controller = new AbortController();
+    let callback: URL;
+    const login = runLogin({
+      file, port: 0, print: () => {}, signal: controller.signal, timeoutMs: 300,
+      openBrowser(url) {
+        callback = callbackFor(url, { code: "unused" });
+        controller.abort();
+      },
+    });
+    await expect(login).rejects.toMatchObject({ name: "AbortError" });
+    await expect(hit(callback!)).rejects.toMatchObject({ code: "ECONNREFUSED" });
+  });
+
+  it("keeps the previous credentials if a viewer grant lacks plan access", async () => {
+    const { file } = await tokenFixture();
+    const original = await readFile(file, "utf8");
+    await expect(runLogin({
+      file, port: 0, print: () => {}, requirePlanScope: true,
+      openBrowser(url) {
+        mockExchange(new URL(url).searchParams.get("nonce")!, "test-subject");
+        void hit(callbackFor(url, { code: "synthetic-code" }));
+      },
+    })).rejects.toMatchObject({ kind: "missing_scope" });
+    expect(await readFile(file, "utf8")).toBe(original);
+  });
+
+  it("does not infer plan permission from the requested or callback scopes", async () => {
+    const { file } = await tokenFixture();
+    const login = await runLogin({
+      file, port: 0, print: () => {},
+      openBrowser(url) {
+        mockExchange(new URL(url).searchParams.get("nonce")!, "test-subject");
+        void hit(callbackFor(url, { code: "synthetic-code", scope: REQUIRED_PLAN_SCOPE }));
+      },
+    });
+    expect(login.scopes).not.toContain(REQUIRED_PLAN_SCOPE);
+    await expect(getAccessToken({ file })).rejects.toMatchObject({ kind: "missing_scope" });
+  });
+
+  it("validates a signed registration, keeps the parent permissions and reports a busy port", async () => {
     const dir = await mkdtemp(join(tmpdir(), "memos-chatgpt-login-"));
     dirs.push(dir);
     const file = join(dir, "chatgpt-oauth.json");
     const blocker = createServer();
     await new Promise<void>((r) => blocker.listen(0, "127.0.0.1", () => r()));
     const busyPort = (blocker.address() as AddressInfo).port;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        jsonResponse({ access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 3600 }, 200),
-      ),
-    );
+    if (process.platform !== "win32") await chmod(dir, 0o755);
     const printed: string[] = [];
     try {
       const res = await runLogin({
@@ -307,6 +402,7 @@ describe("chatgpt-auth runLogin", () => {
         port: busyPort,
         print: (l) => printed.push(l),
         openBrowser: (url) => {
+          mockExchange(new URL(url).searchParams.get("nonce")!, "test-subject", REQUIRED_PLAN_SCOPE);
           void hit(callbackFor(url, { code: "synthetic-code", client_id: "oaiapp_test" }));
         },
         timeoutMs: 10_000,
@@ -314,6 +410,11 @@ describe("chatgpt-auth runLogin", () => {
       expect(res.scopes).toContain("chatgpt.tokens.use.direct");
       expect(printed.some((l) => l.includes(`Port ${busyPort} is busy`))).toBe(true);
       const saved = JSON.parse(await readFile(file, "utf8"));
+      expect(saved.subject).toBe("test-subject");
+      if (process.platform !== "win32") {
+        expect((await stat(dir)).mode & 0o777).toBe(0o755);
+        expect((await stat(file)).mode & 0o777).toBe(0o600);
+      }
       expect(saved.scopes).toContain("chatgpt.tokens.use.direct");
     } finally {
       blocker.close();
