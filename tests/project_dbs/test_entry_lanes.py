@@ -26,7 +26,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id, write_change_set
 
 
 T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
-CARD = {"task_intent": "导出", "problem": "丢行", "principle": "先读代码"}
+CARD = {"task": "导出", "problem": "丢行", "apply_steps": "先读代码"}
 
 
 def at(minutes: float) -> datetime:
@@ -173,12 +173,12 @@ def test_experience_updates_check_the_entry_row_version(pg_db, topic):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
     changed = stored.model_copy(
-        update={"extra": ExperienceExtra(card={**CARD, "principle": "先读代码再改"})}
+        update={"extra": ExperienceExtra(card={**CARD, "apply_steps": "先读代码再改"})}
     )
     _lanes(pg_db, space, _update(topic_id, upsert_entries=[changed]))
     (current,) = _entries(pg_db, topic_id).experiences
-    assert (current.version, current.extra.card.principle) == (stored.version + 1, "先读代码再改")
-    stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "principle": "旧"})})
+    assert (current.version, current.extra.card.apply_steps) == (stored.version + 1, "先读代码再改")
+    stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "apply_steps": "旧"})})
     failures = []
     _lanes(pg_db, space, _update(topic_id, upsert_entries=[stale]), failures=failures)
     assert failures == [
@@ -189,7 +189,7 @@ def test_experience_updates_check_the_entry_row_version(pg_db, topic):
             "reason": "version_conflict",
         }
     ]
-    assert _entries(pg_db, topic_id).experiences[0].extra.card.principle == "先读代码再改"
+    assert _entries(pg_db, topic_id).experiences[0].extra.card.apply_steps == "先读代码再改"
 
 
 def test_decisions_append_history_and_replace_conflicts(pg_db, topic):

@@ -249,7 +249,7 @@ def _search_entry(entry, topic, score: float) -> dict:
         # Keep the same lifecycle calculation as the detail view.
         view = entry_view("experience", entry_item(entry), False)
         data.update(
-            task_intent=extra.card.task_intent,
+            task_intent=extra.card.task,
             exp_status=extra.exp_status,
             confidence=extra.confidence,
             lifecycle=view["lifecycle"],
