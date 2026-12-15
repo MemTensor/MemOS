@@ -6,11 +6,12 @@ import { describe, expect, it } from "vitest";
 const repoRoot = path.resolve(__dirname, "../../..");
 
 describe("production dependency staging", () => {
-  it("pins the packaged runtime transpiler to its validated lock version", () => {
+  it("pins packaged tsx to the version tested with the approved esbuild scripts", () => {
+    // DSH resolves the tarball's production dependencies without our dev lockfile.
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
     const lock = JSON.parse(readFileSync(path.join(repoRoot, "package-lock.json"), "utf8"));
-    // DSH resolves a published tarball with pnpm, which does not use its npm lock.
     expect(pkg.dependencies.tsx).toBe(lock.packages["node_modules/tsx"].version);
+    expect(pkg.allowScripts[`esbuild@${lock.packages["node_modules/esbuild"].version}`]).toBe(true);
   });
 
   it("ignores development-only peer conflicts in the Unix installer", () => {
