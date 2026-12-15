@@ -14,6 +14,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory.add_evidence import text_at
+from memos.project_memory.types import EXTRACT_CARD_FIELDS
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -56,7 +59,10 @@ USABLE_QUESTION = (
 )
 
 _QUESTION_CHARS = 800
-_CARD_FIELDS = ("task_intent", "problem", "principle", "validation", "status", "signal")
+WHY_QUESTION = (
+    "草稿 {draft_id} 的 why 是否概括了该条引文、同一消息或已核实上下文中明确说明的原因或取舍？"
+    "只重复症状或失败经过、从现象倒推原因、没有明确依据时答 no。"
+)
 
 
 def _noul(question: str) -> dict[str, Any]:
@@ -137,30 +143,40 @@ def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     return None
 
 
-def experience_state(drafts: list[dict]) -> dict[str, Any]:
-    return {
-        "drafts": [
-            {
-                "id": draft["draft_id"],
-                "content": (draft.get("content") or "")[:400],
-                "card": {
-                    key: draft["card"][key]
-                    for key in _CARD_FIELDS
-                    if isinstance(draft.get("card"), dict)
-                    and draft["card"].get(key) not in (None, "")
-                },
-            }
-            for draft in drafts
-        ]
-    }
+def experience_state(drafts: list[dict], sources: list[dict]) -> dict[str, Any]:
+    messages = {str(row["message_id"]): row for row in sources}
+    rows = []
+    for draft in drafts:
+        card = draft.get("card") or {}
+        item = {
+            "id": draft["draft_id"],
+            "content": (draft.get("content") or "")[:400],
+            "card": {k: card[k] for k in EXTRACT_CARD_FIELDS if card.get(k) not in (None, "")},
+        }
+        if card.get("why"):
+            # Only expose the source of this draft and the spans already resolved by S2.
+            item["quote"] = draft["quote"]
+            item["message"] = draft["message_text"][:_QUESTION_CHARS]
+            context = []
+            for ref in draft.get("context_refs", []):
+                source = messages.get(ref["message_id"])
+                if source:
+                    text = text_at(source, ref["source_path"]) or ""
+                    context.append(text[ref["start"] : ref["end"]])
+            item["context"] = context
+        rows.append(item)
+    return {"drafts": rows}
 
 
 def experience_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """One question per experience draft: reusable, and backed by this Episode."""
-    return {
-        f"usable:{draft['draft_id']}": _noul(USABLE_QUESTION.format(draft_id=draft["draft_id"]))
-        for draft in drafts
-    }
+    """Judge card usability and optional explanations independently in the same call."""
+    questions = {}
+    for draft in drafts:
+        key = draft["draft_id"]
+        questions[f"usable:{key}"] = _noul(USABLE_QUESTION.format(draft_id=key))
+        if (draft.get("card") or {}).get("why"):
+            questions[f"why:{key}"] = _noul(WHY_QUESTION.format(draft_id=key))
+    return questions
 
 
 def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:

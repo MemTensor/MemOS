@@ -418,7 +418,7 @@ def _metadata_text(topic: dict, limit: int, enabled: frozenset[str]) -> list[str
         reverse=True,
     )
     experiences = [
-        str((item.get("card") or {}).get("principle") or "")
+        str((item.get("card") or {}).get("apply_steps") or "")
         for item in _entries(topic, "experience", "experiences", enabled)
         if not experience_retired(item)
     ]

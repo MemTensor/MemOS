@@ -42,11 +42,12 @@ PLACEHOLDERS = (
 )
 
 EXPERIENCE_CARD = {
-    "task_intent": "连接池调优",
+    "task": "连接池调优",
     "problem": "连接池耗尽",
-    "technical_context": None,
-    "failed_shape": None,
-    "principle": "1. 查看连接数\n2. 调大上限",
+    "apply_conditions": None,
+    "failed_attempt": None,
+    "why": None,
+    "apply_steps": "1. 查看连接数\n2. 调大上限",
     "validation": None,
     "signal": "none",
     "status": "candidate",

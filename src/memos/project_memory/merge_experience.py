@@ -18,9 +18,10 @@ from .add_entry_fields import (
     experience_user_id,
     experience_version,
 )
+from .config import experience_prefilter_enabled
 from .entry_recall import DEFAULT_LIMIT
 from .judge import ModelError
-from .merge_common import _submitters, citation_keys
+from .merge_common import _submitters, citation_keys, cited_anchors
 from .types import (
     CARD_FIELDS,
     EXP_ACTIONS,
@@ -31,6 +32,7 @@ from .types import (
     EXP_REFUTE,
     EXP_UPDATE,
     EXP_VERIFIED,
+    MERGE_CARD_FIELDS,
     ROLE_MEMBER,
     Episode,
     ExperienceCard,
@@ -112,10 +114,18 @@ class _ExperienceSnapshot:
         }
 
 
-_SAME_PRACTICE = (
-    "`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是不是在讲同一项可复用的做法？"
-    "任务相同、做法不同（例如两种排查手段）答 no；做法相同，或只是补充证据、结果不同，答 yes。"
-)
+_SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是否存在潜在的经验更新关系？
+
+先比较 task 和 problem。问题明确不同答 no。任务相近且问题相同，即使适用条件不同也答 yes。
+其余情况满足以下任一条件答 yes：
+1. 描述相同的做法或解决方案。
+2. 新经验对旧经验的做法进行补充、细化、改进或纠正。
+3. 新经验补充了旧经验的验证结果、适用条件、限制或失败案例。
+4. 新经验提供了可能推翻旧经验的证据。
+
+不要仅凭所属 Topic、具体路径或措辞判断。
+
+本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
 
 _MERGE_KEEP = (
     "`proposal` 是把这张新经验卡并入 `existing` 后的结果。它是否保留了新旧两边的全部证据，"
@@ -135,7 +145,7 @@ def _card_view(card: ExperienceCard) -> dict:
 def _relevant_cards(
     hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
 ) -> list[ExperienceCard]:
-    """The cards about the same practice. Only an explicit no excludes one."""
+    """Keep potential updates, including corrections. Only an explicit no excludes a card."""
     judge = getattr(hub, "judge", None)
     if judge is None or not candidates:
         return candidates
@@ -218,21 +228,18 @@ def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> l
             if merged is not None:
                 raise ModelError("add/confirm require a null card")
             continue
-        if not isinstance(merged, dict) or set(merged) != set(CARD_FIELDS):
+        if not isinstance(merged, dict) or set(merged) != set(MERGE_CARD_FIELDS):
             raise ModelError("exp.merge returned an incomplete card")
         if any(
             not isinstance(merged[k], str) or not merged[k].strip()
-            for k in ("task_intent", "problem", "principle")
+            for k in ("task", "problem", "apply_steps")
         ):
             raise ModelError("exp.merge omitted a required card field")
         if any(
             merged[k] is not None and not isinstance(merged[k], str)
-            for k in ("technical_context", "failed_shape", "validation")
+            for k in ("apply_conditions", "failed_attempt", "why", "validation")
         ):
             raise ModelError("exp.merge returned invalid card text")
-        anchors = merged["anchors"]
-        if not isinstance(anchors, list) or any(not isinstance(a, str) for a in anchors):
-            raise ModelError("exp.merge returned invalid anchors")
     return replies
 
 
@@ -279,12 +286,10 @@ def _prepare_experience(
     """Apply one draft to a detached set of cards. Return only the changed rows."""
     payload = draft.get("card") or {}
     raw = {
-        key: experience.redact(str(payload[key]))
-        for key in CARD_FIELDS
-        if key != "anchors" and payload.get(key)
+        key: experience.redact(str(payload[key])) for key in MERGE_CARD_FIELDS if payload.get(key)
     }
-    raw.setdefault("task_intent", episode.get("episode_summary") or draft["content"])
-    raw.setdefault("principle", experience.redact(draft["content"]))
+    raw.setdefault("task", episode.get("episode_summary") or draft["content"])
+    raw.setdefault("apply_steps", experience.redact(draft["content"]))
     signal = payload.get("signal")
     if signal not in ("test", "build", "review", "user") or not payload.get("validation"):
         signal = "none"
@@ -307,7 +312,8 @@ def _prepare_experience(
         time=draft["chat_time"],
         **raw,
     )
-    candidates = _relevant_cards(hub, card, candidates)
+    if experience_prefilter_enabled():
+        candidates = _relevant_cards(hub, card, candidates)
     replies = _merge_replies(hub, card, candidates)
     by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
@@ -322,9 +328,7 @@ def _prepare_experience(
         merged = reply["card"]
         if merged:
             merged = {
-                key: experience.redact(val)
-                for key, val in merged.items()
-                if key != "anchors" and isinstance(val, str)
+                key: experience.redact(val) for key, val in merged.items() if isinstance(val, str)
             }
         action, guard_reason = experience.guard(action, card, target, merged)
         if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
@@ -393,6 +397,14 @@ def _prepare_experience(
         cited = draft.get("citations") or [] if key in cited_ids else []
         if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
             result["citations"] = citations
+            locations = list(dict.fromkeys(updated.anchors))
+            for anchor in cited_anchors(citations, *anchors):
+                location = anchor.get("path") or anchor.get("qualified_name") or anchor.get("route")
+                if location and location not in locations:
+                    locations.append(location)
+                if len(locations) >= experience.MAX_ANCHORS:
+                    break
+            result["card"]["anchors"] = locations[: experience.MAX_ANCHORS]
         keys = set(prior.get("anchor_keys") or []) | set(citation_keys(citations, *anchors))
         if keys:
             result["anchor_keys"] = sorted(keys)

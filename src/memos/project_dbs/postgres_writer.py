@@ -184,10 +184,10 @@ def merge_anchors(
 
 
 def experience_content(card: JsonPart) -> str:
-    """content of an experience: task_intent, problem and principle joined, within the
+    """content of an experience: task, problem and apply_steps joined, within the
     experience limit of memos.configs.project_memory_limits."""
     data = card.model_dump()
-    parts = (str(data[k]) for k in ("task_intent", "problem", "principle") if data.get(k))
+    parts = (str(data[k]) for k in ("task", "problem", "apply_steps") if data.get(k))
     return cut_at_sentence(EXPERIENCE_SEPARATOR.join(parts), LIMITS.experience)[0]
 
 
