@@ -13,9 +13,9 @@ def _episode(pg_db, space_id, topic_id, start=1, end=1, conversation="c1"):
     with pg_db._tx() as cur:
         cur.execute(
             """INSERT INTO project_memory.episodes (id, space_id, conversation_key,
-                   message_seq_start, message_seq_end, topic_id, first_chat_time, last_chat_time)
+                   message_seq_start, message_seq_end, topic_ids, first_chat_time, last_chat_time)
                VALUES (%s, %s, %s, %s, %s, %s, now(), now())""",
-            (episode_id, space_id, conversation, start, end, topic_id),
+            (episode_id, space_id, conversation, start, end, [topic_id] if topic_id else []),
         )
     return episode_id
 
@@ -101,6 +101,7 @@ def test_init_creates_tables_and_is_idempotent(pg_db):
             "episodes",
             "messages",
             "project_entries",
+            "schema_migrations",
             "spaces",
             "topics",
         ]
@@ -260,7 +261,7 @@ def test_written_rows_have_embedding_and_search_tsv(pg_db):
         assert cur.fetchone()[0]
         cur.execute(
             "SELECT count(*) FROM project_memory.project_entries "
-            "WHERE topic_id = %s AND search_tsv IS NOT NULL",
+            "WHERE %s = ANY(topic_ids) AND search_tsv IS NOT NULL",
             (topic_id,),
         )
         assert cur.fetchone()[0] == 1
@@ -667,9 +668,9 @@ def test_deleting_topics_unfiles_episodes(pg_db):
     space = pg_db.create_space("p", "s")
     a, b = add_topic(pg_db, space.id, "开发"), add_topic(pg_db, space.id, "开发")
     ea, eb = _episode(pg_db, space.id, a, 1, 2), _episode(pg_db, space.id, b, 3, 4)
-    sql = "SELECT topic_id FROM project_memory.episodes WHERE id = %s"
+    sql = "SELECT topic_ids FROM project_memory.episodes WHERE id = %s"
     assert pg_db.delete_topics([a]) is None
-    assert _row(pg_db, sql, (ea,)) == (None,) and _row(pg_db, sql, (eb,)) == (b,)
+    assert _row(pg_db, sql, (ea,)) == ([],) and _row(pg_db, sql, (eb,)) == ([b],)
     pg_db.delete_space(space.id)
 
 
