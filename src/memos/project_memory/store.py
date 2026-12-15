@@ -1,5 +1,6 @@
 """Scoped reads from the same PostgreSQL rows that Add commits."""
 
+import os
 import re
 
 from collections import Counter, defaultdict
@@ -134,6 +135,44 @@ def _search_rows(db: BaseProjectDB, cur, kind, params):
     except QueryAbortedError:
         return text, [], True
     return text, [r for r in semantic if 1 - r["measure"] >= 0.35], False
+
+
+def _unique_anchor_topic(db: BaseProjectDB, cur, params: dict) -> str | None:
+    """Match a resource lookup only. A sentence may be referring to a retired endpoint."""
+    if os.getenv("PROJECT_MEMORY_EXACT_ANCHOR_SEARCH") != "1" or params["filters"]:
+        return None
+    from memos.project_memory.add_evidence import _API, _QUALIFIED_SYMBOL
+
+    query = params["query"].strip()
+    if api := _API.fullmatch(query):
+        key = f"api:{api[1]}:{api[2]}"
+    elif symbol := _QUALIFIED_SYMBOL.fullmatch(query):
+        key = f"symbol:{symbol[1]}"
+    else:
+        return None
+
+    # Use the existing GIN index. Check uniqueness across the whole authorized scope.
+    schema = getattr(db, "schema", None)
+    if not isinstance(schema, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", schema):
+        return None
+    try:
+        with db.savepoint(cur, budget(35)):
+            cur.execute(
+                f"""SELECT id, anchors FROM {schema}.topics
+                    WHERE space_id = ANY(%s::text[]) AND anchor_keys @> ARRAY[%s]::text[]
+                    LIMIT 2""",
+                (params["spaces"], key),
+            )
+            matches = cur.fetchall()
+    except QueryAbortedError:
+        return None
+    if len(matches) != 1:
+        return None
+    tid, anchors = matches[0]
+    evidence = [a for a in anchors if isinstance(a, dict) and a.get("key") == key]
+    if not evidence or any(a.get("validation") in ("missing", "contradicted") for a in evidence):
+        return None
+    return tid
 
 
 def _rank_topics(lexical, semantic, session):
@@ -583,12 +622,18 @@ class RetrievalStore:
             for topic_id in row["topic_ids"]:
                 entries[topic_id].append((score, rank, row))
 
+        exact = _unique_anchor_topic(self.db, cur, params)
+
         def priority(tid):
+            if tid == exact:
+                return -1.0, -1.0, tid
             root = roots.get(tid, (0, 0, None))
             score, rank, _ = max([root, *entries[tid]], key=lambda hit: hit[:2])
             return -score, -rank, tid
 
         candidates = set(entries) | roots.keys()
+        if exact is not None:
+            candidates.add(exact)
         ids = [tid for tid in sorted(candidates, key=priority) if -priority(tid)[0] >= threshold][
             : params["k"]
         ]
