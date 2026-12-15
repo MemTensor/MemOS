@@ -95,7 +95,7 @@ def _anchors(cur: Any, schema: str, space_id: str, keys: dict[str, float], limit
     common = max(3, len(rows) // 3)
     scored = []
     for row in rows:
-        score = sum(keys[key] for key in row["keys"] or [] if counts[key] <= common)
+        score = sum(keys[key] for key in row["keys"] or [] if key in keys and counts[key] <= common)
         if score:
             scored.append((score, row["id"]))
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
