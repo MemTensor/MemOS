@@ -19,6 +19,7 @@ import { saveSettingsAndRestart } from "../settings-save";
 import { t, locale, setLocale } from "../stores/i18n";
 import { theme, setTheme } from "../stores/theme";
 import { health } from "../stores/health";
+import { ChatGptModelSelect, ChatGptSignIn, useChatGptCatalog } from "../components/ChatGptSignIn";
 import { Icon } from "../components/Icon";
 import { HubAdminPanel } from "../components/HubAdminPanel";
 import {
@@ -33,6 +34,7 @@ type Tab = "models" | "hub" | "general";
 
 interface ProviderBlock {
   provider?: string;
+  chatgpt?: { model?: string; fallback?: boolean };
   endpoint?: string;
   model?: string;
   apiKey?: string;
@@ -46,8 +48,6 @@ interface ProviderBlock {
     offline?: boolean;
     loadTimeoutMs?: number;
   };
-  /** provider = "chatgpt" only (edited in config.yaml). */
-  chatgpt?: { model?: string; tokenFile?: string };
 }
 
 interface AlgorithmBlock {
@@ -192,7 +192,12 @@ export function SettingsView({ initialTab }: { initialTab?: Tab } = {}) {
     if (base === undefined || base === null) return patchVal as ResolvedConfig[K];
     if (patchVal === undefined || patchVal === null) return base;
     if (typeof base === "object" && typeof patchVal === "object") {
-      return { ...base, ...(patchVal as object) } as ResolvedConfig[K];
+      const merged = { ...base, ...(patchVal as object) };
+      // Keep local ChatGPT options visible while submitting only edited fields.
+      if ("chatgpt" in base && "chatgpt" in patchVal) {
+        Object.assign(merged, { chatgpt: { ...base.chatgpt, ...patchVal.chatgpt } });
+      }
+      return merged as ResolvedConfig[K];
     }
     return patchVal as ResolvedConfig[K];
   };
@@ -334,7 +339,6 @@ function ModelsTab({
         block={embedding}
         providers={EMBEDDING_PROVIDERS}
         type="embedding"
-        localHint={t("settings.embedding.localHint")}
         onPatch={onPatchEmbedding}
       />
 
@@ -375,7 +379,6 @@ function ModelCard({
   extra,
   withTemperature,
   inheritsLabel,
-  localHint,
   onPatch,
 }: {
   icon: "plug" | "sparkles" | "wand-sparkles";
@@ -387,7 +390,6 @@ function ModelCard({
   extra?: preact.ComponentChildren;
   withTemperature?: boolean;
   inheritsLabel?: string;
-  localHint?: string;
   onPatch: (p: Partial<ProviderBlock>) => void;
 }) {
   const [testing, setTesting] = useState(false);
@@ -418,14 +420,16 @@ function ModelCard({
     setTesting(true);
     setResult(null);
     try {
-      const r = await api.post<typeof result>(`/api/v1/models/test`, {
+      const r = await api.post<typeof result>(`/api/v1/models/test`, block.provider === "chatgpt" ? {
+        type,
+        provider: block.provider,
+      } : {
         type,
         provider: block.provider,
         endpoint: block.endpoint,
         model: block.model,
         local: block.local,
         apiKey: sanitizeApiKey(block.apiKey),
-        chatgpt: block.provider === "chatgpt" ? { tokenFile: block.chatgpt?.tokenFile } : undefined,
       });
       setResult(r);
     } catch (err) {
@@ -448,6 +452,49 @@ function ModelCard({
 
   const inherits = (type === "skillEvolver" || type === "summarizer") && !block.provider;
   const isLocal = type === "embedding" && block.provider === "local";
+  const isChatGpt = type !== "embedding" && block.provider === "chatgpt";
+  const catalog = useChatGptCatalog(isChatGpt ? type : null);
+  const modelField = (
+    <Field label={t("settings.model")}>
+      <input
+        class="input"
+        type="text"
+        value={block.model ?? ""}
+        placeholder="e.g. gpt-4o-mini"
+        onInput={(e) => onPatch({ model: (e.target as HTMLInputElement).value })}
+      />
+    </Field>
+  );
+  const connectionFields = (
+    <>
+      <Field label={t("settings.endpoint")}>
+        <input
+          class="input"
+          type="url"
+          value={block.endpoint ?? ""}
+          placeholder="https://api.openai.com/v1"
+          onInput={(e) => onPatch({ endpoint: (e.target as HTMLInputElement).value })}
+        />
+      </Field>
+      <Field label={t("settings.apiKey")}>
+        <input
+          class="input"
+          type="password"
+          // Don't echo the masked "••••" back into the input — it
+          // would ship bullet chars to /models/test and crash fetch
+          // with "Cannot convert argument to a ByteString" (the
+          // legacy viewer had the same bug until its 3.x rewrite).
+          // Empty input = "keep the saved key"; the placeholder
+          // makes that state legible.
+          value={API_KEY_MASKED(block.apiKey) ? "" : block.apiKey ?? ""}
+          placeholder={
+            API_KEY_MASKED(block.apiKey) ? t("settings.apiKey.saved") : "sk-…"
+          }
+          onInput={(e) => onPatch({ apiKey: (e.target as HTMLInputElement).value })}
+        />
+      </Field>
+    </>
+  );
 
   return (
     <section class="card">
@@ -471,7 +518,7 @@ function ModelCard({
           title={inherits ? inheritsLabel : undefined}
         >
           <Icon name={testing ? "loader-2" : "plug"} size={14} class={testing ? "spin" : ""} />
-          {testing ? t("common.loading") : t("settings.test")}
+          {testing ? t("common.loading") : isChatGpt ? t("settings.chatgpt.test") : t("settings.test")}
         </button>
       </div>
 
@@ -480,73 +527,49 @@ function ModelCard({
           {inheritsLabel}
         </div>
       )}
-      {block.provider === "chatgpt" && (
-        <div style={HINT_STYLE}>
-          {t("settings.chatgpt.hint", {
-            path: type === "skillEvolver" ? "skillEvolver.chatgpt.model" : "llm.chatgpt.model",
-          })}
-        </div>
-      )}
-      {isLocal && localHint && (
-        <div style={HINT_STYLE}>
-          {localHint}
-        </div>
+      {isLocal && (
+        <label class="model-setting-row" style="margin-bottom:var(--sp-4);cursor:pointer">
+          <span class="model-setting-copy">
+            <strong>{t("settings.embedding.offline")}</strong>
+            <span id="embedding-source-hint">
+              {block.local?.offline ? t("settings.embedding.offlineHint") : t("settings.embedding.localHint")}
+            </span>
+          </span>
+          <ToggleSwitch
+            label={t("settings.embedding.offline")}
+            describedBy="embedding-source-hint"
+            checked={block.local?.offline ?? false}
+            onChange={(offline) => onPatch({ local: { ...block.local, offline } })}
+          />
+        </label>
       )}
       {isLocal && testing && <div role="status" class="muted">{t("settings.embedding.loading")}</div>}
 
-      <div
-        style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:var(--sp-4)"
-      >
+      <div class="model-setting-grid">
         <Field label={t("settings.provider")}>
           <select
             class="select"
             value={block.provider ?? providers[0]}
-            onChange={(e) =>
-              onPatch({ provider: (e.target as HTMLSelectElement).value })
-            }
+            onChange={(e) => {
+              setResult(null);
+              onPatch({ provider: e.currentTarget.value });
+            }}
           >
             {providers.map((p) => (
               <option key={p} value={p}>
-                {p || "(inherit)"}
+                {p === "chatgpt" ? "ChatGPT" : p || "(inherit)"}
               </option>
             ))}
           </select>
         </Field>
-        <Field label={t("settings.model")}>
-          <input
-            class="input"
-            type="text"
-            value={block.model ?? ""}
-            placeholder="e.g. gpt-4o-mini"
-            onInput={(e) => onPatch({ model: (e.target as HTMLInputElement).value })}
+        {isChatGpt ? (
+          <ChatGptModelSelect
+            catalog={catalog}
+            value={block.chatgpt?.model ?? ""}
+            onChange={(model) => onPatch({ chatgpt: { model } })}
           />
-        </Field>
-        {!isLocal && <Field label={t("settings.endpoint")}>
-          <input
-            class="input"
-            type="url"
-            value={block.endpoint ?? ""}
-            placeholder="https://api.openai.com/v1"
-            onInput={(e) => onPatch({ endpoint: (e.target as HTMLInputElement).value })}
-          />
-        </Field>}
-        {!isLocal && <Field label={t("settings.apiKey")}>
-          <input
-            class="input"
-            type="password"
-            // Don't echo the masked "••••" back into the input — it
-            // would ship bullet chars to /models/test and crash fetch
-            // with "Cannot convert argument to a ByteString" (the
-            // legacy viewer had the same bug until its 3.x rewrite).
-            // Empty input = "keep the saved key"; the placeholder
-            // makes that state legible.
-            value={API_KEY_MASKED(block.apiKey) ? "" : block.apiKey ?? ""}
-            placeholder={
-              API_KEY_MASKED(block.apiKey) ? t("settings.apiKey.saved") : "sk-…"
-            }
-            onInput={(e) => onPatch({ apiKey: (e.target as HTMLInputElement).value })}
-          />
-        </Field>}
+        ) : modelField}
+        {!isChatGpt && !isLocal && connectionFields}
         {isLocal && ([
           ["remoteHost", "settings.embedding.remoteHost"],
           ["modelPath", "settings.embedding.modelPath"],
@@ -555,10 +578,6 @@ function ModelCard({
           <input class="input" type="text" value={block.local?.[key] ?? ""}
             onInput={(event) => onPatch({ local: { ...block.local, [key]: (event.target as HTMLInputElement).value } })} />
         </Field>)}
-        {isLocal && <Field label={t("settings.embedding.offline")}>
-          <input type="checkbox" checked={block.local?.offline ?? false}
-            onChange={(event) => onPatch({ local: { ...block.local, offline: (event.target as HTMLInputElement).checked } })} />
-        </Field>}
         {isLocal && <Field label={t("settings.embedding.loadTimeout")}>
           <input class="input" type="number" min={1} max={3600} step={1} value={(block.local?.loadTimeoutMs ?? 120_000) / 1000}
             onInput={(event) => onPatch({ local: { ...block.local, loadTimeoutMs: Math.min(3600, Math.max(1, Number((event.target as HTMLInputElement).value) || 120)) * 1000 } })} />
@@ -629,6 +648,22 @@ function ModelCard({
         )}
         {extra}
       </div>
+
+      {isChatGpt && (
+        <>
+          <ChatGptSignIn type={type} state={catalog.state} onStart={() => setResult(null)} />
+          {block.chatgpt?.fallback !== false && (
+            <details class="chatgpt-fallback">
+              <summary>{t("settings.chatgpt.fallback")}</summary>
+              {type === "skillEvolver" && <p>{t("settings.chatgpt.inherit")}</p>}
+              <div class="model-setting-grid">
+                {modelField}
+                {connectionFields}
+              </div>
+            </details>
+          )}
+        </>
+      )}
 
       {result && (
         <div
@@ -1283,14 +1318,21 @@ function Field({
 
 function ToggleSwitch({
   checked,
+  label,
+  describedBy,
   onChange,
 }: {
   checked: boolean;
+  label?: string;
+  describedBy?: string;
   onChange: (v: boolean) => void;
 }) {
   return (
     <button
+      type="button"
       role="switch"
+      aria-label={label}
+      aria-describedby={describedBy}
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       style={`

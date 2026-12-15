@@ -8,13 +8,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Value } from "@sinclair/typebox/value";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { resolveConfig } from "../../../core/config/index.js";
 import { ConfigSchema } from "../../../core/config/schema.js";
 import { createLlmClientWithProvider, makeProviderFor } from "../../../core/llm/client.js";
+import { registerHostLlmBridge } from "../../../core/llm/host-bridge.js";
 import {
   ChatGptLlmProvider,
+  clearChatGptAuthPause,
   PAUSE_MS,
   resetChatGptPauseState,
 } from "../../../core/llm/providers/chatgpt.js";
@@ -88,7 +90,7 @@ function baseConfig(chatgpt: ChatGptProviderConfig): LlmConfig {
     openRouter: true,
     endpoint: "https://openrouter.ai/api/v1",
     apiKey: "sk-fallback-test",
-    chatgpt,
+    chatgpt: { model: "plan-model", ...chatgpt },
   };
 }
 
@@ -147,6 +149,76 @@ async function collect(it: AsyncIterable<LlmStreamChunk>): Promise<LlmStreamChun
 
 describe("ChatGptLlmProvider", () => {
   beforeEach(() => resetChatGptPauseState());
+  afterEach(() => registerHostLlmBridge(null));
+
+  it("keeps the host out of disabled fallback, including when the circuit is open", async () => {
+    const complete = vi.fn(async () => ({ text: "{}", model: "host", durationMs: 1 }));
+    registerHostLlmBridge({ id: "test", complete });
+    const s = setup({
+      responses: [jsonResponse({ error: { code: "forbidden" } }, 403)],
+      chatgpt: { fallback: false },
+    });
+    const client = createLlmClientWithProvider({ ...s.ctx.config, fallbackToHost: true }, s.provider);
+    await expect(client.completeJson(msgs)).rejects.toMatchObject({ code: "llm_unavailable" });
+    expect(client.stats().circuitOpen).toBe(true);
+    await expect(client.complete(msgs)).rejects.toMatchObject({ details: { circuitOpen: true } });
+    expect(complete).not.toHaveBeenCalled();
+    expect(s.fb.calls.complete).toBe(0);
+  });
+
+  it("discovers the first visible model per access token when the slug is blank", async () => {
+    let account = "one";
+    const requested: string[] = [];
+    const fetchImpl = vi.fn(async (url, init) => {
+      if (String(url).endsWith("/models")) {
+        return jsonResponse({ models: [
+          { slug: "hidden", visibility: "hide" },
+          { slug: account, visibility: "list" },
+          { slug: "other", visibility: "list" },
+        ] }, 200);
+      }
+      requested.push(JSON.parse(String(init.body)).model);
+      return streamResponse(sse(okEvents(["ok"])));
+    });
+    const provider = new ChatGptLlmProvider({
+      fetchImpl,
+      getToken: async () => ({ accessToken: account, expiresAt: Date.now() + 3_600_000 }),
+    });
+    const onStatus = vi.fn();
+    const client = createLlmClientWithProvider({ ...baseConfig({ model: " ", fallback: false }), onStatus }, provider);
+    expect((await client.complete(msgs)).model).toBe("one");
+    expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({ model: "one", configuredModel: "auto" }));
+    await client.complete(msgs);
+    account = "two";
+    expect((await client.complete(msgs)).model).toBe("two");
+    expect(requested).toEqual(["one", "one", "two"]);
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+  });
+
+  it("does not guess a slug or send a prompt when the model list is empty", async () => {
+    const fetchImpl = vi.fn(async (_url: Parameters<typeof fetch>[0]) => jsonResponse({ models: [] }, 200));
+    const provider = new ChatGptLlmProvider({
+      fetchImpl,
+      getToken: async () => ({ accessToken: "synthetic", expiresAt: Date.now() + 3_600_000 }),
+    });
+    const client = createLlmClientWithProvider(baseConfig({ model: "", fallback: false }), provider);
+    await expect(client.complete(msgs)).rejects.toThrow(/no_available_model/);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0][0]).toMatch(/\/models$/);
+  });
+
+  it.each(["complete", "stream"] as const)("reports the actual fallback for %s", async (op) => {
+    const s = setup({ responses: [jsonResponse({ error: { code: "forbidden" } }, 403)] });
+    const onStatus = vi.fn();
+    const client = createLlmClientWithProvider({ ...s.ctx.config, onStatus }, s.provider);
+    const result = op === "stream" ? (await collect(client.stream(msgs))).at(-1) : await client.complete(msgs);
+    expect(result).toMatchObject({ servedBy: "openai_compatible", model: "openai/fallback-model" });
+    expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({
+      status: "fallback", provider: "chatgpt", model: "plan-model",
+      fallbackProvider: "openai_compatible", fallbackModel: "openai/fallback-model",
+    }));
+    expect(client.stats()).toMatchObject({ lastOkAt: null, lastFallbackAt: expect.any(Number), hostFallbacks: 0 });
+  });
 
   it("streams deltas, completes only on response.completed, and sends the required body", async () => {
     const s = setup({ responses: [streamResponse(sse(okEvents(["Hel", "lo"])))], chatgpt: { model: "m-test" } });
@@ -177,6 +249,7 @@ describe("ChatGptLlmProvider", () => {
     expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("from-fallback");
     expect(s.fb.calls.complete).toBe(1);
     // Inside the pause window: straight to the fallback, no ChatGPT fetch.
+    clearChatGptAuthPause();
     expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("from-fallback");
     expect(s.requests).toHaveLength(1);
     // After the pause ChatGPT is tried again (empty queue → fetch throws → retries → fallback).
@@ -217,17 +290,32 @@ describe("ChatGptLlmProvider", () => {
     const s = setup({
       responses: [jsonResponse({ error: { code: "invalid_token" } }, 401), streamResponse(sse(okEvents(["ok"])))],
     });
+    s.ctx.config.maxRetries = 1;
     expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("ok");
     expect(s.tokenCalls).toHaveLength(2);
     expect(s.tokenCalls[1]).toMatchObject({ force: true, staleAccessToken: "tok-A" });
     expect(headers(s.requests[1]!.init).Authorization).toBe("Bearer tok-B");
   });
 
-  it("retries a 503 with bounded backoff, then falls back", async () => {
-    const busy = () => jsonResponse({ error: { code: "subscription_sharing_usage_unavailable" } }, 503);
-    const s = setup({ responses: [busy, busy, busy] });
+  it.each([0, 1, 3])("honours maxRetries=%i on HTTP and transport failures", async (maxRetries) => {
+    const busy = () => jsonResponse({}, 503);
+    const offline = () => { throw new TypeError("offline"); };
+    const s = setup({ responses: [busy, offline, busy, busy, busy] });
+    s.ctx.config.maxRetries = maxRetries;
     expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("from-fallback");
-    expect(s.requests).toHaveLength(3);
+    expect(s.requests).toHaveLength(maxRetries + 1);
+  });
+
+  it("does not issue another POST for a 401 or a rejected format when retries are disabled", async () => {
+    for (const response of [
+      jsonResponse({}, 401),
+      jsonResponse({ error: { code: "subscription_sharing_unsupported_capability", param: "text.format" } }, 400),
+    ]) {
+      const s = setup({ responses: [response] });
+      await s.provider.complete(msgs, { ...call, jsonMode: true }, s.ctx);
+      expect(s.requests).toHaveLength(1);
+      resetChatGptPauseState();
+    }
   });
 
   it("asks for json_object in JSON mode and drops text.format once if the route rejects it", async () => {
@@ -237,6 +325,7 @@ describe("ChatGptLlmProvider", () => {
         streamResponse(sse(okEvents(['{"a":', "1}"]))),
       ],
     });
+    s.ctx.config.maxRetries = 1;
     const out = await s.provider.complete(msgs, { ...call, jsonMode: true }, s.ctx);
     expect(out.text).toBe('{"a":1}');
     expect(s.requests[0]!.body.text).toEqual({ format: { type: "json_object" } });
@@ -251,6 +340,7 @@ describe("ChatGptLlmProvider", () => {
     });
     expect(res.value).toEqual({ score: 0.5 });
     expect(res.servedBy).toBe("chatgpt");
+    expect(res.model).toBe("plan-model");
     // The facade's JSON hint must arrive as instructions, not as a system input item.
     const body = s.requests[0]!.body as { instructions: string; input: Array<{ role: string }> };
     expect(body.instructions.length).toBeGreaterThan(0);
@@ -379,6 +469,18 @@ describe("ChatGptLlmProvider", () => {
     expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("from-fallback");
     expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("from-fallback");
     expect(s.requests).toHaveLength(1);
+  });
+
+  it("only resumes the relevant authentication pause when the Viewer signs in", async () => {
+    const s = setup({
+      chatgpt: { tokenFile: "slot-file" },
+      responses: [jsonResponse({ error: { code: "forbidden" } }, 403), streamResponse(sse(okEvents(["ready"])))],
+    });
+    expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("from-fallback");
+    clearChatGptAuthPause("unrelated-file");
+    expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("from-fallback");
+    clearChatGptAuthPause("slot-file");
+    expect((await s.provider.complete(msgs, call, s.ctx)).text).toBe("ready");
   });
 });
 

@@ -1,7 +1,7 @@
 /**
  * "Sign in with ChatGPT" credentials for the `chatgpt` LLM provider.
  *
- * Sign in (from the plugin folder, after `npm run build`):
+ * Sign in through Viewer settings or from the plugin folder after `npm run build`:
  *   node scripts/chatgpt-login.mjs
  *
  * Flow (developers.openai.com/siwc/token-sharing-open-source/sign-in):
@@ -13,11 +13,8 @@
  *   - Access token ~1h; refresh token rotates on every refresh.
  *
  * Secrets rule: nothing in this file logs, prints or throws a token. Error
- * messages carry OAuth error codes only. One known limit: on a re-sign-in
- * the browser is opened with an `id_token_hint` (the previous ID token,
- * which identifies the account but grants no API access) as a command-line
- * argument to the OS URL opener, which other local users can see in the
- * process list for that short moment. The printed address never carries it.
+ * messages carry OAuth error codes only. Omit the optional id_token_hint
+ * because the OS browser launcher exposes its arguments in process lists.
  */
 
 import {
@@ -56,7 +53,7 @@ const DEFAULT_CALLBACK_PORT = 1455;
 /** Refresh when fewer than this many ms remain on the access token. */
 export const REFRESH_MARGIN_MS = 5 * 60_000;
 const LOCK_STALE_MS = 60_000;
-const LOCK_WAIT_MS = 20_000;
+const LOCK_WAIT_MS = 45_000; // allow a peer's 30s refresh and atomic write to finish
 
 /** Refresh-token errors that mean "sign in again" (errors-and-recovery). */
 const REAUTH_ERRORS = new Set([
@@ -88,6 +85,8 @@ export interface ChatGptCredentials {
 }
 
 export type ChatGptAuthErrorKind =
+  | "denied"
+  | "timeout"
   | "not_signed_in"
   | "reauth_required"
   | "missing_scope"
@@ -131,36 +130,46 @@ export async function readCredentials(file: string): Promise<ChatGptCredentials 
     !parsed ||
     typeof parsed !== "object" ||
     typeof parsed.client_id !== "string" ||
+    typeof parsed.access_token !== "string" ||
+    typeof parsed.refresh_token !== "string" ||
     !Array.isArray(parsed.scopes) ||
-    typeof parsed.expires_at !== "number"
+    !parsed.scopes.every((s) => typeof s === "string") ||
+    !Number.isFinite(parsed.expires_at)
   ) {
     throw new ChatGptAuthError("not_signed_in", "ChatGPT credential file is malformed");
   }
   return parsed;
 }
 
-/**
- * Atomic owner-only write: temp file in the same folder, then rename.
- * Resolves false when owner-only permissions could not be applied.
- */
-export async function writeCredentials(file: string, creds: ChatGptCredentials): Promise<boolean> {
+// Custom token paths may live in a shared folder or the working directory.
+// Restrict only newly created directories and our own temporary files.
+async function writePrivateFile(file: string, contents: string): Promise<void> {
   const dir = path.dirname(file);
-  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  const created = await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  if (created && process.platform === "win32" && !(await restrictToOwner(dir))) {
+    throw new Error("Cannot secure the ChatGPT credential directory");
+  }
   const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   const handle = await fsp.open(tmp, "wx", 0o600);
   try {
-    await handle.writeFile(JSON.stringify(creds, null, 2), "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
+    try {
+      if (process.platform === "win32" && !(await restrictToOwner(tmp))) {
+        throw new Error("Cannot secure the ChatGPT credential file");
+      }
+      await handle.writeFile(contents, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await fsp.rename(tmp, file);
   } catch (err) {
     await fsp.rm(tmp, { force: true });
     throw err;
   }
-  return restrictToOwner(file);
+}
+
+export async function writeCredentials(file: string, creds: ChatGptCredentials): Promise<void> {
+  await writePrivateFile(file, JSON.stringify(creds, null, 2));
 }
 
 /**
@@ -198,21 +207,28 @@ export async function restrictToOwner(target: string): Promise<boolean> {
 
 // ─── Lock (serialise refreshes across MemOS processes) ───────────────────────
 
-async function withFileLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
+async function withFileLock<T>(file: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const lock = `${file}.lock`;
   // Unique per acquisition, so a holder never removes a lock that a peer
   // re-created after treating this one as stale.
   const owner = `${process.pid}.${randomBytes(8).toString("hex")}`;
   const started = Date.now();
   for (;;) {
+    signal?.throwIfAborted();
     // Checked on every pass, so no path below can spin past the wait limit.
     if (Date.now() - started > LOCK_WAIT_MS) {
       throw new ChatGptAuthError("lock_timeout", "timed out waiting for the ChatGPT token lock");
     }
     try {
       const h = await fsp.open(lock, "wx", 0o600);
-      await h.writeFile(owner);
-      await h.close();
+      try {
+        await h.writeFile(owner);
+        await h.close();
+      } catch (err) {
+        await h.close().catch(() => undefined);
+        await fsp.rm(lock, { force: true }).catch(() => undefined);
+        throw err;
+      }
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
@@ -226,6 +242,7 @@ async function withFileLock<T>(file: string, fn: () => Promise<T>): Promise<T> {
     }
   }
   try {
+    signal?.throwIfAborted();
     return await fn();
   } finally {
     const current = await fsp.readFile(lock, "utf8").catch(() => null);
@@ -274,6 +291,8 @@ export async function getAccessToken(opts: TokenOptions = {}): Promise<AccessTok
       return { accessToken: fresh.access_token, expiresAt: fresh.expires_at, email: fresh.email };
     }
     const updated = await refreshCredentials(fresh, file, opts.fetchImpl ?? fetch, now);
+    // Persist rotating tokens even when the new grant no longer permits inference.
+    assertUsable(updated);
     return { accessToken: updated.access_token, expiresAt: updated.expires_at, email: updated.email };
   });
 }
@@ -282,7 +301,10 @@ function assertUsable(creds: ChatGptCredentials | null): asserts creds is ChatGp
   if (!creds) {
     throw new ChatGptAuthError("not_signed_in", "not signed in to ChatGPT (run scripts/chatgpt-login.mjs)");
   }
-  if (creds.reauth_required || !creds.refresh_token || !creds.access_token) {
+  if (
+    creds.reauth_required || !creds.refresh_token || !creds.access_token ||
+    typeof creds.subject !== "string" || !creds.subject.trim()
+  ) {
     throw new ChatGptAuthError("reauth_required", "ChatGPT sign-in expired (run scripts/chatgpt-login.mjs)");
   }
   if (!creds.scopes.includes(REQUIRED_PLAN_SCOPE)) {
@@ -324,7 +346,7 @@ async function refreshCredentials(
     throw new ChatGptAuthError("transient", `ChatGPT token refresh failed: ${(err as Error).name}`);
   }
   const body = (await resp.json().catch(() => ({}))) as TokenEndpointResponse;
-  if (!resp.ok || !body.access_token) {
+  if (!resp.ok || typeof body.access_token !== "string" || !body.access_token) {
     const code = body.error ?? `http_${resp.status}`;
     if (REAUTH_ERRORS.has(code)) {
       // Docs: clear the unusable tokens, keep the issued client_id for re-sign-in.
@@ -344,14 +366,14 @@ async function refreshCredentials(
     // 5xx / network / unknown: keep credentials untouched.
     throw new ChatGptAuthError("transient", `ChatGPT token refresh failed (${code})`);
   }
+  // Retain only the identity verified during interactive sign-in.
   const updated: ChatGptCredentials = {
     ...creds,
     access_token: body.access_token,
     refresh_token: body.refresh_token ?? creds.refresh_token,
-    id_token: body.id_token ?? creds.id_token,
     token_type: body.token_type ?? creds.token_type,
     expires_at: now() + (body.expires_in ?? 3600) * 1000,
-    scopes: body.scope ? body.scope.split(/\s+/).filter(Boolean) : creds.scopes,
+    scopes: body.scope === undefined ? creds.scopes : grantedScopes(body.scope),
     saved_at: new Date(now()).toISOString(),
     reauth_required: false,
   };
@@ -368,10 +390,18 @@ export interface ChatGptModel {
 
 /** GET /v1/models, keeping entries with visibility "list". */
 export async function listChatGptModels(accessToken: string, fetchImpl: typeof fetch = fetch): Promise<ChatGptModel[]> {
-  const resp = await fetchImpl(`${CHATGPT_API_BASE}/models`, {
+  return readChatGptModels(await fetchChatGptModels(accessToken, fetchImpl, AbortSignal.timeout(30_000)));
+}
+
+// The provider handles non-2xx responses with the same refresh/retry budget as inference.
+export function fetchChatGptModels(accessToken: string, fetchImpl: typeof fetch, signal: AbortSignal): Promise<Response> {
+  return fetchImpl(`${CHATGPT_API_BASE}/models`, {
     headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
-    signal: AbortSignal.timeout(30_000),
+    signal,
   });
+}
+
+export async function readChatGptModels(resp: Response): Promise<ChatGptModel[]> {
   const body = (await resp.json().catch(() => ({}))) as {
     models?: Array<{ slug?: string; id?: string; display_name?: string; visibility?: string }>;
     data?: Array<{ slug?: string; id?: string; display_name?: string; visibility?: string }>;
@@ -380,12 +410,16 @@ export async function listChatGptModels(accessToken: string, fetchImpl: typeof f
   if (!resp.ok) {
     throw new Error(`model list failed: HTTP ${resp.status} ${body.error?.code ?? ""}`.trim());
   }
-  const rows = body.models ?? body.data ?? [];
+  const rows = body?.models ?? body?.data;
+  if (!Array.isArray(rows)) return [];
   return rows
     // ChatGPT-plan listings mark usable models "list"; a plain OpenAI-style
     // listing has no visibility field, so keep those rows too.
-    .filter((m) => m.visibility === undefined || m.visibility === "list")
-    .map((m) => ({ slug: m.slug ?? m.id ?? "", displayName: m.display_name }))
+    .filter((m) => m && (m.visibility === "list" || (!body.models && m.visibility === undefined)))
+    .map((m) => {
+      const slug = m.slug ?? m.id;
+      return { slug: typeof slug === "string" ? slug.trim() : "", displayName: m.display_name };
+    })
     .filter((m) => m.slug.length > 0);
 }
 
@@ -398,6 +432,9 @@ export interface LoginOptions {
   print?: (line: string) => void;
   openBrowser?: (url: string) => void;
   timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Preserve existing credentials when a Viewer sign-in lacks plan access. */
+  requirePlanScope?: boolean;
 }
 
 export interface LoginResult {
@@ -410,6 +447,7 @@ export interface LoginResult {
 }
 
 export async function runLogin(opts: LoginOptions = {}): Promise<LoginResult> {
+  opts.signal?.throwIfAborted();
   const file = opts.file ?? defaultTokenFile();
   const print = opts.print ?? ((l: string) => console.log(l));
   const existing = await readCredentials(file).catch(() => null);
@@ -423,6 +461,7 @@ export async function runLogin(opts: LoginOptions = {}): Promise<LoginResult> {
   const nonce = b64url(randomBytes(24));
 
   const preferredPort = opts.port ?? DEFAULT_CALLBACK_PORT;
+  opts.signal?.throwIfAborted();
   const { server, port } = await listenLoopback(preferredPort);
   const redirectUri = `http://127.0.0.1:${port}${CALLBACK_PATH}`;
   if (preferredPort !== 0 && port !== preferredPort) {
@@ -445,26 +484,26 @@ export async function runLogin(opts: LoginOptions = {}): Promise<LoginResult> {
     ext_agent_host_id: extAgentHostId,
   });
   if (!savedClientId) params.set("agent_name_hint", AGENT_NAME_HINT);
-  // The printed address never carries the ID token: `id_token_hint` is an
-  // optional hint, so it only goes into the URL handed to the browser.
-  const printableUrl = `${CHATGPT_AUTHORIZE_URL}?${params.toString()}`;
-  if (savedClientId && existing?.id_token) params.set("id_token_hint", existing.id_token);
   const authorizeUrl = `${CHATGPT_AUTHORIZE_URL}?${params.toString()}`;
 
   print("Opening your browser to sign in with ChatGPT.");
   print("If it does not open, paste this address into your browser:");
-  print(printableUrl);
-  (opts.openBrowser ?? openInBrowser)(authorizeUrl);
-
+  print(authorizeUrl);
   let callback: URLSearchParams;
   try {
-    callback = await waitForCallback(server, state, opts.timeoutMs ?? 15 * 60_000);
+    opts.signal?.throwIfAborted();
+    const launch = new AbortController();
+    const signal = opts.signal ? AbortSignal.any([opts.signal, launch.signal]) : launch.signal;
+    if (opts.openBrowser) opts.openBrowser(authorizeUrl);
+    else openInBrowser(authorizeUrl, () => launch.abort(new Error("Could not open the browser")));
+    callback = await waitForCallback(server, state, opts.timeoutMs ?? 15 * 60_000, signal);
   } finally {
     server.close();
   }
 
   if (callback.get("state") !== state) throw new Error("sign-in failed: state mismatch");
   const oauthErr = callback.get("error");
+  if (oauthErr === "access_denied") throw new ChatGptAuthError("denied", "sign-in failed: access_denied");
   if (oauthErr) throw new Error(`sign-in failed: ${oauthErr}`);
   const code = callback.get("code");
   if (!code) throw new Error("sign-in failed: no authorization code returned");
@@ -482,7 +521,12 @@ export async function runLogin(opts: LoginOptions = {}): Promise<LoginResult> {
     clientId = returnedClientId;
   }
 
-  const tokenResp = await fetch(CHATGPT_TOKEN_URL, {
+  opts.signal?.throwIfAborted();
+  const loginFetch: typeof fetch = (input, init) => {
+    const timeout = init?.signal ?? AbortSignal.timeout(30_000);
+    return fetch(input, { ...init, signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout });
+  };
+  const tokenResp = await loginFetch(CHATGPT_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
     body: new URLSearchParams({
@@ -496,22 +540,23 @@ export async function runLogin(opts: LoginOptions = {}): Promise<LoginResult> {
     signal: AbortSignal.timeout(30_000),
   });
   const tok = (await tokenResp.json().catch(() => ({}))) as TokenEndpointResponse;
-  if (!tokenResp.ok || !tok.access_token) {
+  if (!tokenResp.ok || typeof tok.access_token !== "string" || !tok.access_token) {
     throw new Error(`token exchange failed: ${tok.error ?? `HTTP ${tokenResp.status}`}`);
   }
-  if (!tok.refresh_token) throw new Error("token exchange returned no refresh token (offline_access not granted)");
-  // RFC 6749 §5.1: `scope` may be omitted when the grant equals the request.
-  const scopes = (tok.scope ?? callback.get("scope") ?? CHATGPT_SCOPES.join(" ")).split(/\s+/).filter(Boolean);
-
-  let subject: string | undefined;
-  let email: string | undefined;
-  if (tok.id_token) {
-    const claims = await verifyIdToken(tok.id_token, clientId, nonce);
-    subject = claims.sub;
-    email = typeof claims.email === "string" ? claims.email : undefined;
-    if (existing?.subject && savedClientId && existing.subject !== subject) {
-      throw new Error("sign-in failed: a different ChatGPT account signed in for this registration");
-    }
+  if (typeof tok.refresh_token !== "string" || !tok.refresh_token) {
+    throw new Error("token exchange returned no refresh token (offline_access not granted)");
+  }
+  if (typeof tok.id_token !== "string" || !tok.id_token) throw new Error("token exchange returned no id_token");
+  const claims = await verifyIdToken(tok.id_token, clientId, nonce, loginFetch);
+  const subject = claims.sub;
+  const email = typeof claims.email === "string" ? claims.email : undefined;
+  if (existing?.subject && savedClientId && existing.subject !== subject) {
+    throw new Error("sign-in failed: a different ChatGPT account signed in for this registration");
+  }
+  // Neither the authorization request nor a loopback parameter proves a grant.
+  const scopes = grantedScopes(tok.scope);
+  if (opts.requirePlanScope && !scopes.includes(REQUIRED_PLAN_SCOPE)) {
+    throw new ChatGptAuthError("missing_scope", "ChatGPT plan access was not granted");
   }
 
   const creds: ChatGptCredentials = {
@@ -529,12 +574,7 @@ export async function runLogin(opts: LoginOptions = {}): Promise<LoginResult> {
     scopes,
     saved_at: new Date().toISOString(),
   };
-  await fsp.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const dirRestricted = await restrictToOwner(path.dirname(file));
-  const fileRestricted = await writeCredentials(file, creds);
-  if (!dirRestricted || !fileRestricted) {
-    print(`Warning: could not restrict ${file} to your user account; check its permissions.`);
-  }
+  await withFileLock(file, () => writeCredentials(file, creds), opts.signal);
   return { email, subject, scopes, expiresAt: creds.expires_at, file, newRegistration: !savedClientId };
 }
 
@@ -543,7 +583,7 @@ export async function describeCredentials(file = defaultTokenFile()): Promise<Re
   const c = await readCredentials(file);
   if (!c) return { signedIn: false, file };
   return {
-    signedIn: !c.reauth_required && Boolean(c.refresh_token),
+    signedIn: !c.reauth_required && Boolean(c.subject && c.access_token && c.refresh_token),
     file,
     email: c.email,
     planScope: c.scopes.includes(REQUIRED_PLAN_SCOPE),
@@ -589,22 +629,15 @@ export async function getOrCreateHostId(tokenFile: string, fromCredentials?: str
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   const id = `urn:uuid:${randomUUID()}`; // randomUUID() is v4
-  const dir = path.dirname(f);
-  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-  await restrictToOwner(dir);
-  const tmp = path.join(dir, `.host-id.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-  await fsp.writeFile(tmp, id, { encoding: "utf8", mode: 0o600, flag: "wx" });
-  try {
-    await fsp.rename(tmp, f);
-  } catch (err) {
-    await fsp.rm(tmp, { force: true });
-    throw err;
-  }
-  await restrictToOwner(f);
+  await writePrivateFile(f, id);
   return id;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function grantedScopes(scope: unknown): string[] {
+  return typeof scope === "string" ? scope.split(/\s+/).filter(Boolean) : [];
+}
 
 function b64url(buf: Buffer): string {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -628,23 +661,34 @@ function listenLoopback(preferred: number): Promise<{ server: http.Server; port:
  * Stray requests (browser prefetch, retries, other local processes) get a
  * 400 and the listener keeps waiting, so they cannot end the sign-in.
  */
-function waitForCallback(server: http.Server, state: string, timeoutMs: number): Promise<URLSearchParams> {
+function waitForCallback(server: http.Server, state: string, timeoutMs: number, signal: AbortSignal): Promise<URLSearchParams> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("sign-in timed out")), timeoutMs);
+    signal.throwIfAborted();
+    const abort = () => reject(signal.reason);
+    const timer = setTimeout(() => reject(new ChatGptAuthError("timeout", "sign-in timed out")), timeoutMs);
+    signal.addEventListener("abort", abort, { once: true });
+    server.once("close", () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    });
     server.on("request", (req, res) => {
-      const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (url.pathname !== CALLBACK_PATH) {
+      if (req.method !== "GET" || !req.url?.startsWith(CALLBACK_PATH + "?")) {
         res.writeHead(404).end();
         return;
       }
+      const url = new URL(req.url, "http://127.0.0.1");
       if (url.searchParams.get("state") !== state) {
         res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" }).end("Unknown sign-in request.");
         return;
       }
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer", "Connection": "close",
+      });
       res.end(
         "<!doctype html><title>MemOS</title><p style=\"font-family:sans-serif\">" +
-          "MemOS received the ChatGPT sign-in. You can close this tab.</p>",
+          "Return to MemOS to check your ChatGPT sign-in. You can close this tab.<br>" +
+          "请返回 MemOS 查看 ChatGPT 登录结果。可以关闭此页面。</p>",
       );
       clearTimeout(timer);
       resolve(url.searchParams);
@@ -652,14 +696,15 @@ function waitForCallback(server: http.Server, state: string, timeoutMs: number):
   });
 }
 
-function openInBrowser(url: string): void {
+function openInBrowser(url: string, onError: () => void): void {
+  const done = (error: Error | null) => { if (error) onError(); };
   if (process.platform === "win32") {
     // rundll32 avoids cmd.exe treating '&' in the URL as a command separator.
-    execFile("rundll32", ["url.dll,FileProtocolHandler", url], { windowsHide: true }, () => undefined);
+    execFile("rundll32", ["url.dll,FileProtocolHandler", url], { windowsHide: true }, done);
   } else if (process.platform === "darwin") {
-    execFile("open", [url], () => undefined);
+    execFile("open", [url], done);
   } else {
-    execFile("xdg-open", [url], () => undefined);
+    execFile("xdg-open", [url], done);
   }
 }
 
@@ -709,5 +754,6 @@ export async function verifyIdToken(
   if (!aud.includes(clientId)) throw new Error("id_token audience mismatch");
   if (typeof claims.exp !== "number" || claims.exp * 1000 < Date.now() - 60_000) throw new Error("id_token expired");
   if (claims.nonce !== nonce) throw new Error("id_token nonce mismatch");
+  if (typeof claims.sub !== "string" || !claims.sub.trim()) throw new Error("id_token subject missing");
   return claims;
 }

@@ -164,14 +164,17 @@ function dedicatedFallbackTarget(
   provider: string,
   mainLlm: ResolvedConfig["llm"],
 ): { endpoint: string; apiKey: string } {
-  const endpoint = slot?.endpoint ?? "";
-  const apiKey = slot?.apiKey ?? "";
+  if (provider !== "chatgpt") {
+    return { endpoint: slot?.endpoint ?? "", apiKey: slot?.apiKey ?? "" };
+  }
+  const endpoint = slot?.endpoint?.trim() ?? "";
+  const apiKey = slot?.apiKey?.trim() ?? "";
   const inherit =
-    provider === "chatgpt" &&
+    slot?.chatgpt?.fallback !== false &&
     !endpoint &&
     !apiKey &&
     (mainLlm.provider === "openai_compatible" || mainLlm.provider === "chatgpt");
-  if (inherit) return { endpoint: mainLlm.endpoint, apiKey: mainLlm.apiKey };
+  if (inherit) return { endpoint: mainLlm.endpoint.trim(), apiKey: mainLlm.apiKey.trim() };
   return { endpoint, apiKey };
 }
 
@@ -459,13 +462,14 @@ export async function bootstrapMemoryCoreFull(
 
   // Build a dedicated LLM for L2 induction and skills from skillEvolver
   // config when the user has configured a stronger model there. Falls
-  // back to the main `llm` when skillEvolver.model is blank.
+  // back to the main `llm` when skillEvolver.model is blank, except for
+  // ChatGPT where that field only selects the optional fallback.
   let reflectLlm: ReturnType<typeof createLlmClient> | null = null;
   try {
     const evolver = (config as { skillEvolver?: DedicatedLlmConfig }).skillEvolver;
     const evolverModel = (evolver?.model ?? "").trim();
     const evolverProvider = (evolver?.provider ?? "").trim();
-    if (evolverModel && evolverProvider) {
+    if (evolverProvider && (evolverModel || evolverProvider === "chatgpt")) {
       const evolverTarget = dedicatedFallbackTarget(evolver, evolverProvider, config.llm);
       reflectLlm = createLlmClient({
         provider: evolverProvider,
@@ -481,7 +485,7 @@ export async function bootstrapMemoryCoreFull(
         maxTokens: evolver?.maxTokens,
         headers: evolver?.headers,
         chatgpt: evolver?.chatgpt,
-        maxRetries: 3,
+        maxRetries: evolverProvider === "chatgpt" ? config.llm.maxRetries : 3,
         // V7 §0.x — when the user's dedicated skill-evolver model is
         // down (auth, model name typo, server outage), prefer falling
         // back to the host agent's main LLM via the stdio host
@@ -508,7 +512,7 @@ export async function bootstrapMemoryCoreFull(
       } as never);
       log.info("reflectLlm.ready", {
         provider: evolverProvider,
-        model: evolverModel,
+        model: reflectLlm.model,
         source: "skillEvolver",
       });
     }
@@ -531,7 +535,7 @@ export async function bootstrapMemoryCoreFull(
     const l3c = (config as { l3Llm?: DedicatedLlmConfig }).l3Llm;
     const l3Model = (l3c?.model ?? "").trim();
     const l3Provider = (l3c?.provider ?? "").trim();
-    if (l3Model && l3Provider) {
+    if (l3Provider && (l3Model || l3Provider === "chatgpt")) {
       const l3Target = dedicatedFallbackTarget(l3c, l3Provider, config.llm);
       l3Llm = createLlmClient({
         provider: l3Provider,
@@ -547,14 +551,14 @@ export async function bootstrapMemoryCoreFull(
         maxTokens: l3c?.maxTokens,
         headers: l3c?.headers,
         chatgpt: l3c?.chatgpt,
-        maxRetries: 3,
+        maxRetries: l3Provider === "chatgpt" ? config.llm.maxRetries : 3,
         fallbackToHost: true,
         onError: (d: { provider: string; model: string; message: string; code?: string; at?: number }) =>
           log.warn("l3Llm.llm_error", d),
       } as never);
       log.info("l3Llm.ready", {
         provider: l3Provider,
-        model: l3Model,
+        model: l3Llm.model,
         source: "l3Llm",
       });
     }
@@ -5657,6 +5661,7 @@ function findLatestPersistedModelStatus(
           status?: unknown;
           provider?: unknown;
           model?: unknown;
+          configuredModel?: unknown;
           message?: unknown;
         };
         if (out.role !== role) continue;
@@ -5664,7 +5669,7 @@ function findLatestPersistedModelStatus(
         // This prevents an old 404 for a typo'd model from keeping the
         // card red after the operator fixes Settings and restarts.
         if (String(out.provider ?? "") !== provider) continue;
-        if (String(out.model ?? "") !== model) continue;
+        if (String(out.configuredModel ?? out.model ?? "") !== model) continue;
         if (out.status !== "ok" && out.status !== "fallback" && out.status !== "error") {
           continue;
         }
@@ -5830,9 +5835,10 @@ function resolveSkillEvolver(
   inheritedLlmInfo: CoreHealth["llm"],
   fallbackTs: number | null,
 ): CoreHealth["skillEvolver"] {
-  const evolver = (config as { skillEvolver?: { provider?: string; model?: string } })
-    .skillEvolver;
-  const own = (evolver?.model ?? "").trim();
+  const evolver = config.skillEvolver;
+  const own = evolver?.provider === "chatgpt"
+    ? evolver.chatgpt?.model?.trim() || "auto"
+    : (evolver?.model ?? "").trim();
   if (own) {
     // `llm` here is the dedicated `reflectLlm` instance built from the
     // skillEvolver config (see `bootstrapMemoryCoreFull`). Reading its
@@ -5884,11 +5890,13 @@ function applyConfiguredModelDisplay(
   embedderInfo: CoreHealth["embedder"],
 ): void {
   const cfg = config as {
-    llm?: { model?: unknown; provider?: unknown };
+    llm?: ResolvedConfig["llm"];
     embedding?: { model?: unknown; provider?: unknown };
   };
   if (cfg.llm) {
-    if (typeof cfg.llm.model === "string") {
+    if (cfg.llm.provider === "chatgpt") {
+      llmInfo.model = cfg.llm.chatgpt?.model?.trim() || "auto";
+    } else if (typeof cfg.llm.model === "string") {
       llmInfo.model = cfg.llm.model;
     }
     if (typeof cfg.llm.provider === "string" && cfg.llm.provider.length > 0) {

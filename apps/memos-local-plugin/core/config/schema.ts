@@ -105,9 +105,9 @@ const ReasoningSchema = Type.Object({
  * openai_compatible fallback.
  */
 const ChatGptSchema = Type.Object({
-  /** Model slug from GET /v1/models. Blank = provider default. */
+  /** Model slug from GET /v1/models. Blank selects the first visible model. */
   model: Type.Optional(Type.String()),
-  /** Fall back to the openai_compatible settings on failure. Default true. */
+  /** False disables both the OpenAI-compatible fallback and the host bridge. */
   fallback: Type.Optional(Type.Boolean()),
   /** Credential file. Default ~/.config/memos-local/chatgpt-oauth.json. */
   tokenFile: Type.Optional(Type.String()),
@@ -159,8 +159,8 @@ const LlmSchema = Type.Object({
  * skill generation writes code that will be invoked by the agent.
  *
  * All fields are optional. When `model` is empty we fall back to the
- * main `llm.*` settings — this matches the legacy plugin's "使用
- * Summarizer" button and keeps fresh installs zero-config.
+ * main `llm.*` settings, except for ChatGPT, which selects its primary
+ * model independently via `chatgpt.model`.
  */
 const SkillEvolverSchema = Type.Object({
   provider: Type.Union([

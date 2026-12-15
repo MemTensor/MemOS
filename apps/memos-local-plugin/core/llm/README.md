@@ -106,6 +106,11 @@ we call the host once as a best-effort fallback. The resulting completion's
 `servedBy` is `"host_fallback"` so downstream dashboards can distinguish
 host wins from primary wins.
 
+For `chatgpt`, setting `chatgpt.fallback: false` also disables the host
+bridge, including when the circuit breaker is open. A successful internal
+fallback reports `servedBy: "openai_compatible"` and the compatible model.
+The status event records the primary provider and the fallback separately.
+
 Registering from an adapter:
 
 ```ts

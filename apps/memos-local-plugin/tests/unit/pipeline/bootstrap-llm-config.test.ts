@@ -209,6 +209,37 @@ skillEvolver:
     });
   });
 
+  it("keeps ChatGPT slots active without a fallback model, including disabled fallback", async () => {
+    const { bootstrapMemoryCore } = await import("../../../core/pipeline/memory-core.js");
+    home = await makeTmpHome({
+      agent: "openclaw",
+      configYaml: `
+llm:
+  provider: openai_compatible
+  endpoint: https://example.invalid/v1
+  model: main
+  maxRetries: 0
+skillEvolver:
+  provider: chatgpt
+  chatgpt:
+    model: skill-plan
+    fallback: false
+l3Llm:
+  provider: chatgpt
+  endpoint: "  "
+  apiKey: " "
+  chatgpt:
+    model: l3-plan
+`,
+    });
+    core = await bootstrapMemoryCore({ agent: "openclaw", home: home.home, config: home.config, pkgVersion: "test" });
+    const slots = capturedLlmConfigs.filter((c) => c.provider === "chatgpt");
+    expect(slots).toHaveLength(2);
+    expect(slots.map((c) => c.maxRetries)).toEqual([0, 0]);
+    expect(slots[0].chatgpt).toMatchObject({ model: "skill-plan", fallback: false });
+    expect(slots[1]).toMatchObject({ endpoint: "https://example.invalid/v1", chatgpt: { model: "l3-plan" } });
+  });
+
   it("does not inherit the main llm endpoint/key for non-chatgpt skill evolvers", async () => {
     const { bootstrapMemoryCore } = await import("../../../core/pipeline/memory-core.js");
     home = await makeTmpHome({
