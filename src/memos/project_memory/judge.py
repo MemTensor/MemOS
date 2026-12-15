@@ -101,7 +101,7 @@ class Backend(Protocol):
 
     def generate(
         self, scope: str, prompt: str, inputs: Any, placeholders: dict[str, str] | None = None
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any] | list[dict[str, Any]]: ...
 
 
 # ── 解析 ───────────────────────────────────────────────────────────────────
@@ -185,7 +185,7 @@ class LLMBackend:
         self.llm = llm
         self.retries = retries
 
-    def _call(self, scope: str, system: str, user: str) -> dict[str, Any]:
+    def _call(self, scope: str, system: str, user: str) -> dict[str, Any] | list[dict[str, Any]]:
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -197,6 +197,11 @@ class LLMBackend:
                 # Backends that do not meter provider usage still count as a usage-less call.
                 with expect_usage(CHAT, model if isinstance(model, str) else None):
                     raw = self.llm.generate(messages)
+                if scope == "exp.merge":
+                    result = json.loads(_FENCE.sub("", raw.strip()))
+                    if not isinstance(result, list) or not result:
+                        raise ModelError("exp.merge requires a non-empty array")
+                    return result
                 return parse_json(raw)
             except Exception as e:
                 last = e
@@ -215,7 +220,7 @@ class LLMBackend:
 
     def generate(
         self, scope: str, prompt: str, inputs: Any, placeholders: dict[str, str] | None = None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | list[dict[str, Any]]:
         ph = dict(placeholders or {})
         if inputs is not None:
             ph.setdefault("{inputs}", to_json_text(inputs))
@@ -479,7 +484,7 @@ class ModelHub:
         prompt: str,
         inputs: Any | None = None,
         placeholders: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | list[dict[str, Any]]:
         return self._require(self.llm_backend).generate(scope, prompt, inputs, placeholders)
 
 

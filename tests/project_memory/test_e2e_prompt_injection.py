@@ -120,7 +120,7 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
             ]
         }
     if scope == "exp.merge":
-        return {"action": "add", "target_id": None, "card": None, "reason": "new"}
+        return [{"action": "add", "target_id": None, "card": None, "reason": "new"}]
     raise AssertionError(f"Unexpected model operation {scope}")
 
 

@@ -212,7 +212,7 @@ def test_s2_waits_for_pending_attachments():
 
     parser = SimpleNamespace(claim_seconds=120)
     step = ExtractStep(Mock(), SimpleNamespace(attachments=parser, store=Mock()))
-    job = SimpleNamespace(episode_id="ep")
+    job = SimpleNamespace(episode_id="ep", organize_result=None)
     with (
         patch.object(extract_module, "ensure_attachments", return_value=2),
         raises(RetryLaterError) as retry,
