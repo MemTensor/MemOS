@@ -124,7 +124,8 @@ def _anchors(
     common = max(3, len(rows) // 3)
     scored = []
     for row in rows:
-        score = sum(keys[key] for key in row["keys"] or [] if counts[key] <= common)
+        # The SQL overlap filter returns all of the entry's keys, including unrelated ones.
+        score = sum(keys[key] for key in row["keys"] or [] if key in keys and counts[key] <= common)
         if score:
             scored.append((score, row["id"]))
     scored.sort(key=lambda pair: (-pair[0], pair[1]))
