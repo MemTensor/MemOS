@@ -171,6 +171,7 @@ def _experience_item(entry: Experience) -> dict:
         "sources": [_experience_evidence(s) for s in extra.get("sources") or []],
         "version": version,
         "row_version": entry.version,
+        "topic_ids": list(entry.topic_ids),
     }
     if entry.status == EntryStatus.ARCHIVED:
         item["archived"] = True
@@ -466,6 +467,7 @@ def entry_model(
         model = _decision_model(item, fallback, vectors, new=new)
     elif kind == "experience":
         model = _experience_model(item, fallback)
+        model.topic_ids = list(item.get("topic_ids") or [])
     else:
         model = _timeline_model(item, fallback)
     if not new:

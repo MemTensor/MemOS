@@ -22,7 +22,7 @@ from .config import ENTRY_TYPE_NAMES, enabled_entry_types
 from .judge import ModelError, fill
 from .merge_common import _extend, _identity
 from .merge_decision import _prepare_decision
-from .merge_experience import _prepare_experience
+from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
 from .types import as_list, time_key
 
@@ -142,15 +142,8 @@ def _apply_drafts(
                 warnings=warnings,
             )
         elif draft["kind"] == "experience":
-            _prepare_experience(
-                hub,
-                topic,
-                episode,
-                draft,
-                recalled=(recall or {}).get(draft["draft_id"]) or [],
-                touched=touched,
-                warnings=warnings,
-            )
+            # Already handled once across all assignments, not once per Topic.
+            continue
         elif draft["kind"] == "timeline":
             prepare_timeline(topic, episode, draft, touched)
         written[draft["draft_id"]] = {"kind": draft["kind"], "entries": sorted(touched)}
@@ -218,7 +211,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     """Reuse verified Drafts to prepare a detached ChangeSet; drafts of entry types that are
     not enabled (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given) are skipped.
 
-    New entries get stable ids (`stable_entry_id` of the Topic and the draft), so merging the
+    New entries get stable ids (experience ids depend on the draft alone), so merging the
     same drafts again proposes the same rows. Each Topic edit keeps the snapshot it was merged
     on (`basis`): an entry-lane commit diffs against it, not against what is stored by then.
     `lanes` says which entry types this change set commits and which are switched off."""
@@ -260,10 +253,21 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     recalled_basis = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
     homes, entries = _recall_index(recalled_topics)
     revised: dict[str, set[str]] = {}
+    proposals = {a["topic"]["id"]: deepcopy(a["topic"]) for a in assignments}
+    if "experience" in enabled:
+        out["draft_entries"] = prepare_experiences(
+            hub,
+            assignments,
+            proposals,
+            recalled_topics,
+            mode=plan.get("experience_mode", "all"),
+            warnings=out["warnings"],
+            revised=revised,
+        )
     for assignment in assignments:
         basis = assignment["topic"]
         is_unfiled = bool(assignment.get("topicless"))
-        proposed = deepcopy(basis)
+        proposed = proposals[basis["id"]]
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
         # The summary and description S3 generated for this Topic (attach_metadata).
@@ -277,6 +281,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
             else {
                 draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
                 for draft_id, ids in (assignment.get("recall") or {}).items()
+                if kinds.get(draft_id) == "decision"
             }
         )
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}

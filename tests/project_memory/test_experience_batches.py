@@ -1,0 +1,330 @@
+"""Experience-only contract for shared S4 writes and batched decisions."""
+
+import json
+
+from copy import deepcopy
+from threading import Barrier
+from types import SimpleNamespace
+
+import pytest
+
+from memos.project_dbs.postgres_writer import stable_entry_id
+from memos.project_memory.add_merge import prepare_merge
+from memos.project_memory.extract import experience
+from memos.project_memory.judge import LLMBackend, ModelError
+from tests.project_memory.test_add_merge import _card_row, _experience_plan
+
+
+def action(target=None, op="confirm"):
+    return {"action": op, "target_id": target, "card": None, "reason": "same evidence"}
+
+
+class Hub:
+    def __init__(self, respond):
+        self.respond = respond
+        self.seen = []
+        self.batches = []
+
+    def judge(self, scope, state, questions):
+        if scope == "exp.relevant":
+            self.seen.append([row["id"] for row in state["candidates"]])
+        return {
+            key: SimpleNamespace(value="no" if key == "same:excluded" else "yes")
+            for key in questions
+        }
+
+    def write(self, scope, prompt, inputs, placeholders):
+        assert scope == "exp.merge"
+        ids = [item["id"] for item in json.loads(placeholders["{{candidates}}"])]
+        self.batches.append(ids)
+        return self.respond(ids)
+
+
+def plan_with(*ids):
+    plan = _experience_plan()
+    a = plan["assignments"][0]
+    a["topic"].update(id="A", experiences=[_card_row(i, "导出超时", "检查连接池") for i in ids])
+    b = deepcopy(a)
+    b["topic"]["id"] = "B"
+    b["topic"]["experiences"] = b["topic"]["experiences"][:1]
+    plan["assignments"].append(b)
+    return plan
+
+
+def test_revised_experience_prompt():
+    prompt = experience.prompt({"experience_limit": "123"})
+    assert "content 最多 123 字" in prompt
+    assert "同一问题的失败尝试、纠正和对应验证放在同一张卡里" in prompt
+    assert prompt.count("## 输出\n") == 1 and "{inputs}" in prompt
+
+
+def test_only_experience_merge_parses_arrays():
+    model = SimpleNamespace(generate=lambda _: json.dumps([action("X"), action("Y")]))
+    llm = LLMBackend(model, retries=0)
+    assert llm.generate("exp.merge", "prompt", None) == [action("X"), action("Y")]
+    assert isinstance(llm.generate("dec.update", "prompt", None), dict)
+
+
+def test_parallel_batches_after_one_prefilter_and_one_write_per_shared_card():
+    ids = [str(i) for i in range(22)]
+    plan = plan_with(*ids, "excluded")
+    barrier = Barrier(3, timeout=5)
+
+    def respond(batch):
+        barrier.wait()
+        return [action(i) for i in batch] if "0" in batch else [action(None, "add")]
+
+    hub = Hub(respond)
+    changes = prepare_merge(hub, plan)
+    assert hub.seen == [[*ids, "excluded"]]
+    assert sorted(map(len, hub.batches)) == [2, 10, 10]
+    assert len(changes["draft_entries"]["draft"]["entries"]) == 10
+    assert {card["id"] for edit in changes["topics"] for card in edit["topic"]["experiences"]} == {
+        *ids,
+        "excluded",
+    }
+
+
+def test_no_candidate_one_stable_shared_insert():
+    hub = Hub(lambda ids: pytest.fail("no candidates"))
+    changes = prepare_merge(hub, plan_with("excluded"))
+    new_id = stable_entry_id("experience", "draft")
+    rows = [item for edit in changes["topics"] for item in edit["append"]["experiences"]]
+    assert [(row["id"], row["topic_ids"]) for row in rows] == [(new_id, ["A", "B"])]
+
+
+def test_bad_batch_only_retries_itself():
+    def respond(ids):
+        if len(ids) == 1:
+            if hub.batches.count(ids) == 1:
+                return [action("out-of-batch")]
+            return [action(ids[0])]
+        return [action(None, "add")]
+
+    hub = Hub(respond)
+    change = prepare_merge(hub, plan_with(*map(str, range(11))))
+    assert sorted(map(len, hub.batches)) == [1, 1, 10]
+    assert change["draft_entries"]["draft"]["entries"] == ["10"]
+
+
+@pytest.mark.parametrize(
+    "bad", [[], {}, [{"action": "update"}], [action("X", "update")], [action("X"), action("X")]]
+)
+def test_invalid_batch_fails_closed(bad):
+    with pytest.raises(ModelError):
+        prepare_merge(Hub(lambda _: bad), plan_with("X"))
+
+
+def test_multiple_oppositions_keep_both_records_and_only_one_new_card():
+    plan = plan_with("X", "Y")
+    for assignment in plan["assignments"]:
+        for item in assignment["topic"]["experiences"]:
+            item.update(row_version=7, exp_status="verified")
+    changes = prepare_merge(Hub(lambda ids: [action(i, "add") for i in ids]), plan)
+    new_id = stable_entry_id("experience", "draft")
+    rows = changes["topics"][0]["topic"]["experiences"]
+    assert len(rows) == 3
+    for old in rows[:2]:
+        assert old["row_version"] == 7 and old["sources"][-1]["opposed_by"] == new_id
+    assert rows[-1]["id"] == new_id and rows[-1]["exp_status"] == "candidate"
+
+
+def test_topic_scope_is_applied_before_ranking_for_all_channels():
+    from memos.project_memory.entry_recall import recall_entries
+    from tests.project_memory.test_entry_recall import Cursor
+
+    for group in ("assigned", "other"):
+        cur = Cursor()
+        recall_entries(
+            cur,
+            schema="s",
+            space_id="space",
+            draft={"kind": "experience", "content": "pool"},
+            topic_ids=["A", "B"],
+            episode={"anchor_keys": ["path:test"]},
+            query_vector=[],
+            experience_scope=group,
+        )
+        assert len(cur.statements) == (4 if group == "assigned" else 3)
+        for sql, params in cur.statements:
+            assert "entry_type = 'experience'" in sql
+            assert "topic_ids &&" in sql and ["A", "B"] in params
+            assert ("NOT (topic_ids &&" in sql) == (group == "other")
+
+
+def test_retry_revisits_only_failed_card():
+    from memos.project_memory.add_queue.steps.entries import _mark_committed
+
+    plan = plan_with("X", "Y")
+    _mark_committed(
+        plan, {"draft"}, {"draft": {"kind": "experience", "entries": ["X", "Y"]}}, {"Y"}
+    )
+    hub = Hub(lambda ids: [action(i) for i in ids])
+    prepare_merge(hub, plan)
+    assert hub.seen == [["Y"]]
+    assert hub.batches == [["Y"]]
+
+
+def test_each_draft_sees_previous_changes_in_time_order():
+    plan = plan_with()
+    for a in plan["assignments"]:
+        ep = a["episodes"][0]
+        ep["drafts"].insert(
+            0, {**ep["drafts"][0], "draft_id": "later", "chat_time": "2026-11-20T03:02:00Z"}
+        )
+    hub = Hub(lambda ids: [action(ids[0])])
+    result = prepare_merge(hub, plan)
+    (row,) = result["topics"][0]["topic"]["experiences"]
+    assert hub.seen == [[stable_entry_id("experience", "draft")]]
+    assert len(row["sources"]) == 2
+    assert result["draft_entries"]["draft"] == result["draft_entries"]["later"]
+
+
+def test_recalled_old_card_keeps_original_membership_and_citation():
+    plan = plan_with()
+    old = _card_row("X", "timeout", "inspect")
+    old.update(topic_ids=["C", "D"], row_version=3)
+    plan["assignments"][0]["recall"] = {"draft": ["X"]}
+    plan["recall_topics"] = {
+        "C": {"id": "C", "space_id": "space", "version": 2, "experiences": [old]}
+    }
+    for a in plan["assignments"]:
+        a["episodes"][0]["drafts"][0]["citations"] = ["obs"]
+        a["topic"]["anchors"] = [{"observation_id": "obs", "binding_id": "b", "path": "db.py"}]
+    result = prepare_merge(Hub(lambda ids: [action("X")]), plan)
+    assert result["recalled_topic_ids"] == ["C"]
+    revised = result["topics"][-1]["topic"]["experiences"][0]
+    assert revised["topic_ids"] == ["C", "D"] and revised["row_version"] == 3
+    assert revised["citations"] == ["obs"] and "path:b:db.py" in revised["anchor_keys"]
+
+
+def test_recall_mode_uses_only_ranked_cards_and_other_topic_hits(monkeypatch):
+    from memos.project_memory import add_attachment as attach
+    from tests.project_memory.test_entry_recall import Cursor
+
+    plan = plan_with("A1", "A2")
+    plan["assignments"][1]["topic"]["experiences"] = [_card_row("B1", "t", "p")]
+    plan["assignments"][0]["episodes"][0]["drafts"][0]["content"] = "pool"
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_TOPIC_MODE", "recall")
+    calls = []
+
+    def retrieve(*args, **kwargs):
+        calls.append((kwargs["experience_scope"], kwargs["topic_ids"]))
+        if kwargs["experience_scope"] == "assigned":
+            return [{"id": "B1", "topic_ids": ["B"]}]
+        return [{"id": "C1", "topic_ids": ["C"]}]
+
+    monkeypatch.setattr(attach, "current_schema", lambda _: "s")
+    monkeypatch.setattr(attach, "recall_entries", retrieve)
+    monkeypatch.setattr(
+        attach,
+        "_snapshots",
+        lambda *args: {"C": {"id": "C", "experiences": [_card_row("C1", "t", "p")]}},
+    )
+    attach._attach_recall(Cursor(), plan, {"A": {}, "B": {}}, {}, {})
+    hub = Hub(lambda ids: [action(None, "add")])
+    result = prepare_merge(hub, plan)
+    assert calls == [("assigned", ["A", "B"]), ("other", ["A", "B"])]
+    assert hub.seen == [["B1", "C1"]]
+    assert result["recalled_topic_ids"] == []
+
+
+def test_retry_does_not_turn_a_failed_update_into_duplicate_add():
+    from memos.project_memory.add_queue.steps.entries import _mark_committed
+
+    plan = plan_with("X", "Y")
+    _mark_committed(
+        plan, {"draft"}, {"draft": {"kind": "experience", "entries": ["X", "Y"]}}, {"Y"}
+    )
+    result = prepare_merge(Hub(lambda _: [action(None, "add")]), plan)
+    assert not any(edit["append"]["experiences"] for edit in result["topics"])
+
+
+def test_staged_episode_receipt_ignores_recalled_topics_and_retains_both_assignments():
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_commit import _receipt_moved
+
+    cur = Mock()
+    changes = {
+        "topics": [{"topic": {"id": tid}, "episode_ids": ["staged"]} for tid in ("A", "B", "C")],
+        "recalled_topic_ids": ["C"],
+    }
+    _receipt_moved(cur, changes, {k: k for k in "ABC"}, None, None)
+    receipts = [
+        params for ((sql, params), _) in cur.execute.call_args_list if "UPDATE add_jobs" in sql
+    ]
+    assert receipts == [(["A", "B"], None, ["staged"])]
+
+
+def test_recall_mode_keeps_top_twelve_when_earlier_draft_adds_card():
+    plan = plan_with(*map(str, range(12)))
+    plan["experience_mode"] = "recall"
+    for assign in plan["assignments"]:
+        d = assign["episodes"][0]["drafts"][0]
+        assign["episodes"][0]["drafts"].append(
+            {**d, "draft_id": "later", "chat_time": "2026-11-20T01:00:00Z"}
+        )
+        assign["recall"] = {"later": list(map(str, range(12)))}
+    hub = Hub(lambda ids: [action(None, "add")])
+    prepare_merge(hub, plan)
+    assert len(hub.seen) == 1 and len(hub.seen[0]) == 12
+    assert stable_entry_id("experience", "draft") in hub.seen[0]
+
+
+def test_moved_episode_waits_for_failed_experience_commit():
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_commit import _receipt_moved
+
+    cur = Mock()
+    changes = {
+        "topics": [{"topic": {"id": "A"}, "episode_ids": ["moved"]}],
+        "draft_entries": {
+            "d": {"kind": "experience", "episode_id": "moved", "entries": ["X", "Y"]}
+        },
+    }
+    _receipt_moved(cur, changes, {"A": "A"}, None, None, [{"entry_ids": ["Y"]}])
+    cur.execute.assert_not_called()
+
+
+def test_shared_card_cannot_add_membership_outside_s3_assignment():
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_commit import EpisodeFenceError, _bound_episodes
+
+    plan = plan_with()
+    plan["attachment"] = {"created_topic_ids": []}
+    changes = prepare_merge(None, plan)
+    changes["topics"][0]["append"]["experiences"][0]["topic_ids"].append("outside")
+    with pytest.raises(EpisodeFenceError, match="assignment"):
+        _bound_episodes(Mock(), changes, plan)
+
+
+def test_guarded_update_and_match_in_one_batch_still_create_one_pending_card():
+    plan = plan_with("X", "Y")
+    old = plan["assignments"][0]["topic"]["experiences"][0]
+    old["exp_status"] = "verified"
+    proposal = action("X", "update")
+    proposal["card"] = {
+        "task_intent": "pool",
+        "problem": "timeout",
+        "principle": "unverified change",
+        "validation": None,
+        "failed_shape": None,
+        "technical_context": None,
+        "anchors": [],
+    }
+    result = prepare_merge(Hub(lambda ids: [proposal, action("Y")]), plan)
+    first, second, new = result["topics"][0]["topic"]["experiences"]
+    assert old["card"].items() <= first["card"].items()
+    assert first["sources"][-1]["opposed_by"] == new["id"]
+    assert second["sources"][-1]["action"] == "confirm"
+    assert new["exp_status"] == "candidate"
+
+
+def test_missing_target_after_batch_retry_falls_back_to_one_add():
+    hub = Hub(lambda ids: [action("unknown")])
+    changes = prepare_merge(hub, plan_with("X"))
+    assert hub.batches == [["X"], ["X"]]
+    assert changes["draft_entries"]["draft"]["entries"] == [stable_entry_id("experience", "draft")]

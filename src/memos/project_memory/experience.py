@@ -76,7 +76,7 @@ def merge_payload(card: ExperienceCard, cands: list[ExperienceCard]) -> tuple[di
     return new, olds
 
 
-def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> dict[str, Any]:
+def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> list[dict[str, Any]]:
     import json
 
     new, olds = merge_payload(card, cands)
@@ -176,6 +176,20 @@ def _archive_version(
     )
 
 
+def record_opposition(
+    store: ExperienceStore, ep: Episode, card: ExperienceCard, target: ExperienceCard
+) -> None:
+    """Link each opposed target to the one pending card for this draft."""
+    target.sources.append(
+        {
+            **_evidence(EXP_ADD, card, ep),
+            "note": "有成员提出相反说法（未验证）",
+            "opposed_by": card.id,
+        }
+    )
+    store.put_experience(target, expected_rev=target.rev)
+
+
 def apply(
     store: ExperienceStore,
     ep: Episode,
@@ -212,15 +226,7 @@ def apply(
             "reason": reason,
         }
         if action == "add_opposed" and target is not None:
-            # 先条件写被反对的那张卡：撞了就整体重判，不会留下一张多出来的新卡
-            target.sources.append(
-                {
-                    **_evidence(EXP_ADD, card, ep),
-                    "note": "有成员提出相反说法（未验证）",
-                    "opposed_by": card.id,
-                }
-            )
-            store.put_experience(target, expected_rev=target.rev)
+            record_opposition(store, ep, card, target)
             out["opposes"] = target.id
         store.put_experience(card)
         return out
