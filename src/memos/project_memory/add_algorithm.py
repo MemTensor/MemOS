@@ -652,12 +652,119 @@ def _choose_topics(
 ) -> list[dict]:
     if not candidates:
         return []
+    if formation_rejected is None:
+        # None means no usable Jev answer (stage, low confidence, no derivable basis); an empty
+        # list means Jev answered but the code guardrails kept the Episode staged.
+        choices = _jev_choose_topics(hub, episode, candidates)
+        if choices is not None:
+            return choices
     inputs = _assignment_input(episode, candidates)
     if formation_rejected:
         inputs = {"formation_rejected": formation_rejected, **inputs}
     prompt = _with_space_rules(_ASSIGN, instructions, _judgement_context(episode, candidates))
     output = hub.write("episode.assign", prompt, inputs)
     return _assignment_choices(output, candidates, episode)
+
+
+# Jev sees a short choice list: every certain candidate, then the best of the rest.
+_JEV_CANDIDATES = 8
+# A Jev pick below this is treated as no answer and left to the LLM.
+_JEV_CONFIDENCE = 0.6
+
+
+def _jev_candidates(candidates: list[dict]) -> list[dict]:
+    """The choice list: certain candidates all stay, the rest fill up to eight in recall order."""
+    certain = [c for c in candidates if (c.get("recall") or {}).get("must_consider")]
+    room = max(0, _JEV_CANDIDATES - len(certain))
+    rest = [c for c in candidates if c not in certain][:room]
+    kept = {id(c) for c in [*certain, *rest]}
+    return [c for c in candidates if id(c) in kept]
+
+
+def _jev_basis(recall: dict) -> str | None:
+    """The strongest guardrail basis the recall channels can prove, or None."""
+    if recall.get("previous"):
+        return "previous_episode"
+    if recall.get("shared_strong_anchors"):
+        return "shared_anchor"
+    if "explicit_reference" in (recall.get("channels") or []):
+        return "explicit_reference"
+    return None
+
+
+def _jev_criteria(candidates: list[dict]) -> dict[str, str]:
+    criteria = {
+        candidate["id"]: _clip(
+            " ".join(
+                str(candidate.get(key) or "")
+                for key in ("topic_name", "deliverable", "topic_summary")
+            ).strip()
+        )
+        for candidate in candidates
+    }
+    criteria["stage"] = "不属于任何已有 Topic（暂存等待 Formation）"
+    return criteria
+
+
+def _jev_attachment(candidate: dict) -> dict | None:
+    """The assignment a Jev pick stands for, through the same guardrails as an LLM answer."""
+    basis = _jev_basis(candidate.get("recall") or {})
+    if basis is None:
+        return None
+    return {
+        "topic_id": candidate["id"],
+        "same_deliverable": True,
+        "relationship": "same_work",
+        "independently_deliverable": False,
+        "affects_existing_decisions": False,
+        "positive_basis": basis,
+    }
+
+
+def _jev_pick(answer: Any) -> str | None:
+    """The candidate id a Jev choice stands for, or None when it is no usable answer."""
+    if answer is None or answer.value in ("stage", ""):
+        return None
+    if answer.confidence is not None and answer.confidence < _JEV_CONFIDENCE:
+        return None
+    return answer.value
+
+
+def _jev_choose_topics(hub: ModelHub, episode: dict, candidates: list[dict]) -> list[dict] | None:
+    """One Jev choice over the trimmed candidates; None leaves the LLM to assign."""
+    judge = getattr(hub, "judge", None)
+    trimmed = _jev_candidates(candidates)
+    if judge is None or not trimmed:
+        return None
+    answers = judge(
+        "episode.assign",
+        {
+            "episode_summary": str(episode.get("episode_summary") or "")[:1200],
+            "evidence": [row.get("quote") or "" for row in _evidence(episode)][:6],
+            "candidates": [
+                {
+                    "id": candidate["id"],
+                    "title": candidate.get("topic_name"),
+                    "deliverable": candidate.get("deliverable"),
+                    "summary": candidate.get("topic_summary"),
+                }
+                for candidate in trimmed
+            ],
+        },
+        {
+            "topic": {
+                "type": "choice",
+                "question": "这个 Episode 推进的是哪个已有 Topic？都不匹配就选 stage。",
+                "criteria": _jev_criteria(trimmed),
+            }
+        },
+    )
+    picked = _jev_pick(answers.get("topic"))
+    candidate = next((c for c in trimmed if c["id"] == picked), None)
+    attachment = _jev_attachment(candidate) if candidate is not None else None
+    if attachment is None:
+        return None
+    return _assignment_choices({"attachments": [attachment]}, candidates, episode)
 
 
 # A group that cannot be its own Topic may still be progress of a Topic a member recalled. An
@@ -690,7 +797,9 @@ def _attach_rejected(
         for eid in row["episode_ids"]
         if candidates.get(eid)
     ]
-    chosen = []
+    chosen = _jev_attach_rejected(hub, rows, by_id, candidates)
+    attached = {ep["id"] for _, grouped in chosen for ep in grouped}
+    rows = [row for row in rows if row["episode_id"] not in attached]
     for start in range(0, len(rows), _ASSIGN_BATCH_SIZE):
         batch = rows[start : start + _ASSIGN_BATCH_SIZE]
         expected = {row["episode_id"] for row in batch}
@@ -719,6 +828,66 @@ def _attach_rejected(
             expected.remove(eid)
             for target in _assignment_choices(answer, candidates[eid], by_id.get(eid)):
                 chosen.append((target, [by_id[eid]]))
+    return chosen
+
+
+def _jev_attach_rejected(
+    hub: ModelHub,
+    rows: list[dict],
+    by_id: dict[str, dict],
+    candidates: dict[str, list[dict]],
+) -> list[tuple[dict, list[dict]]]:
+    """One Jev choice per rejected Episode; rows it does not confidently place stay for the LLM."""
+    judge = getattr(hub, "judge", None)
+    if judge is None or not rows:
+        return []
+    trimmed = {row["episode_id"]: _jev_candidates(candidates[row["episode_id"]]) for row in rows}
+    questions = {
+        f"assign:{row['episode_id']}": {
+            "type": "choice",
+            "question": "这个 Episode 推进的是哪个已有 Topic？都不匹配就选 stage。",
+            "criteria": _jev_criteria(trimmed[row["episode_id"]]),
+        }
+        for row in rows
+    }
+    answers = judge(
+        "episode.assign.batch",
+        {
+            "episodes": [
+                {
+                    "episode_id": row["episode_id"],
+                    "summary": str(by_id[row["episode_id"]].get("episode_summary") or "")[:600],
+                    "evidence": [
+                        quote.get("quote") or ""
+                        for quote in _evidence(by_id[row["episode_id"]])[:4]
+                    ],
+                    "candidates": [
+                        {
+                            "id": candidate["id"],
+                            "title": candidate.get("topic_name"),
+                            "deliverable": candidate.get("deliverable"),
+                            "summary": candidate.get("topic_summary"),
+                        }
+                        for candidate in trimmed[row["episode_id"]]
+                    ],
+                }
+                for row in rows
+            ]
+        },
+        questions,
+    )
+    chosen = []
+    for row in rows:
+        eid = row["episode_id"]
+        picked = _jev_pick(answers.get(f"assign:{eid}"))
+        candidate = next((c for c in trimmed[eid] if c["id"] == picked), None)
+        attachment = _jev_attachment(candidate) if candidate is not None else None
+        if attachment is None:
+            continue
+        for target in _assignment_choices(
+            {"attachments": [attachment]}, candidates[eid], by_id[eid]
+        ):
+            chosen.append((target, [by_id[eid]]))
     return chosen
 
 
@@ -1200,6 +1369,39 @@ def organize_staged(
     return jsonable(plan)
 
 
+_FORMATION_GATE_QUESTION = (
+    "这些暂存 Episode 是否包含值得单独形成新 Topic 的新工作？已有 Topic 的进展、"
+    "对已有做法的补充、同一交付物的后续改动，以及没有可记录结论的对话都不算新工作。"
+)
+
+
+def _formation_gate(hub: ModelHub, pending: list[dict], topics: list[dict]) -> bool:
+    """Whether the pending Episodes hold new work worth forming. Unsure forms, as before."""
+    judge = getattr(hub, "judge", None)
+    if judge is None or not pending:
+        return True
+    answers = judge(
+        "episode.formation.gate",
+        {
+            "episodes": [
+                {
+                    "episode_id": ep["id"],
+                    "summary": str(ep.get("episode_summary") or "")[:600],
+                }
+                for ep in pending
+            ],
+            "topics": [
+                str(topic.get("topic_name") or "") for topic in topics if topic.get("topic_name")
+            ][:100],
+        },
+        {"new_work": {"type": "noul", "question": _FORMATION_GATE_QUESTION}},
+    )
+    answer = answers.get("new_work")
+    if answer is None or answer.value == "unsure":
+        return True
+    return answer.is_yes
+
+
 def _form(
     hub: ModelHub,
     plan: dict,
@@ -1221,13 +1423,21 @@ def _form(
         pending_candidates.setdefault(ep["id"], recall_candidates(ep, topics))
     selected = []
     try:
-        rejected: list[dict] = []
+        # A cheap gate decides whether this round has anything new to form at all; when it does
+        # not, the pending Episodes go straight to attachment with their reason recorded.
+        gate_rejected = (
+            []
+            if _formation_gate(hub, pending, topics)
+            else [{"episode_ids": [ep["id"] for ep in pending], "reason": "not_new_work"}]
+        )
+        rejected: list[dict] = list(gate_rejected)
         warnings: list[str] = []
         # One clustering round: each group either becomes a Topic or names one it continues.
         # A group that cannot be a Topic then gets one batched attach round (see below).
-        selected.extend(
-            _formation_topics(hub, pending, pending_candidates, space, rejected, warnings)
-        )
+        if not gate_rejected:
+            selected.extend(
+                _formation_topics(hub, pending, pending_candidates, space, rejected, warnings)
+            )
         selected.extend(
             _attach_rejected(
                 hub,

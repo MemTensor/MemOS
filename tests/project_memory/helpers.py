@@ -180,3 +180,20 @@ def extract_reply(scope, reply):
         return {"episode_summary": reply.get("episode_summary") or ""}
     kind = scope.rsplit(".", 1)[-1]
     return {"drafts": [d for d in reply.get("drafts") or [] if d.get("kind") == kind]}
+
+
+def decision_gate(questions, *, statement="yes", preference="no", authorize="yes"):
+    """Answer one `episode.gate.decision` call: three questions per decision draft.
+
+    The questions are keyed `preference:` / `statement:` / `authorize:`, so a double has to
+    answer them one by one: a blanket "yes" would drop the draft as a personal preference."""
+    from memos.project_memory.judge import Answer
+
+    def pick(key):
+        if key.startswith("preference:"):
+            return preference
+        if key.startswith("authorize:"):
+            return authorize
+        return statement
+
+    return {key: Answer(key, pick(key)) for key in questions}

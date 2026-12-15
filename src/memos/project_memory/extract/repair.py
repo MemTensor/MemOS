@@ -12,6 +12,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from memos.project_memory.prompts import DRAFT_REPAIR
+from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
 
 if TYPE_CHECKING:
@@ -41,11 +42,14 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
         return draft
     repaired = deepcopy(draft)
     for key in _EDITABLE:
-        if key not in fixed:
+        if key not in fixed or (draft.get("kind") == "experience" and key == "reason_quote"):
             continue
         value = fixed[key]
-        if key == "card" and not isinstance(value, dict):
-            continue
+        if key == "card":
+            if not isinstance(value, dict):
+                continue
+            if draft.get("kind") == "experience":
+                value = {field: value[field] for field in EXTRACT_CARD_FIELDS if field in value}
         if key == "citations" and not isinstance(value, list):
             continue
         repaired[key] = value

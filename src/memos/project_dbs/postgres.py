@@ -156,6 +156,18 @@ CREATE INDEX IF NOT EXISTS idx_episodes_topic
     ON project_memory.episodes USING gin (topic_ids);
 """,
     ),
+    (
+        # A staged Episode's conclusions and lessons are written before Formation files the
+        # Episode into a Topic: its entries carry no topic until then. The array stays NOT
+        # NULL, but empty means "not filed yet" instead of being rejected.
+        "topicless-entries",
+        """
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_topic_ids_check;
+ALTER TABLE project_memory.project_entries
+    ALTER COLUMN topic_ids SET DEFAULT '{}';
+""",
+    ),
 )
 
 
@@ -944,11 +956,13 @@ class PostgresProjectDB(BaseProjectDB):
             where += " AND x.entry_type = ANY(%s)"
             scope_params.append(list(entry_types))
         # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
-        # in both and a Topic's per_topic budget counts it as its own.
+        # in both and a Topic's per_topic budget counts it as its own. An entry not filed into
+        # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
         matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
-                owned.topic_id, {measure} AS measure
+                COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
+                {measure} AS measure
             FROM {self.schema}.project_entries x
-            CROSS JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id){joins}{terms}
+            LEFT JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id) ON true{joins}{terms}
             WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
               AND {where} AND {condition}"""
         best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
@@ -980,8 +994,12 @@ class PostgresProjectDB(BaseProjectDB):
             # only to be dropped. The SQL store loaded the final hits once.
             entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
         return [
-            EntryHit(entry=entries[entry_id], score=1 - measure if semantic else measure)
-            for _, entry_id, measure in rows
+            EntryHit(
+                entry=entries[entry_id],
+                score=1 - measure if semantic else measure,
+                topic_id=None if topic_id.startswith("unfiled:") else topic_id,
+            )
+            for topic_id, entry_id, measure in rows
             if entry_id in entries
         ]
 

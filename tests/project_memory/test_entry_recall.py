@@ -113,6 +113,26 @@ def test_anchor_score_counts_only_keys_shared_with_the_draft(
     assert [row["id"] for row in _recall(cur, episode=episode)] == expected
 
 
+@pytest.mark.parametrize("scope", ["assigned", "other"])
+def test_recall_scores_only_anchors_shared_with_the_draft(scope):
+    shared = "path:reports.json"
+    cur = Cursor(
+        anchors=[
+            {"id": "partial", "keys": [shared, "path:old_test.py"]},
+            {"id": "both", "keys": [shared, "path:new_test.py"]},
+        ],
+        found={"partial": ["t"], "both": ["t"]},
+    )
+
+    rows = _recall(
+        cur,
+        episode={"anchor_keys": [shared, "path:new_test.py"]},
+        experience_scope=scope,
+    )
+
+    assert [row["id"] for row in rows] == ["both", "partial"]
+
+
 def test_an_anchor_key_every_entry_carries_is_not_a_signal():
     rows = [
         {"id": "common-1", "keys": ["symbol:db.pool"]},
