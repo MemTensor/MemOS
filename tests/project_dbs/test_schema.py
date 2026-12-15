@@ -2,6 +2,7 @@
 
 import pytest
 
+from memos.project_dbs.postgres_writer import forget_topics
 from tests.project_dbs.conftest import DIM
 
 
@@ -30,9 +31,9 @@ def cur(pg_conn, scratch_schema):
 
 def entry(c, entry_id, entry_type="decision", status=0, parent=None, topic="t1"):
     c.execute(
-        f"""INSERT INTO {S}.project_entries (id, topic_id, space_id, entry_type, status,
+        f"""INSERT INTO {S}.project_entries (id, topic_ids, space_id, entry_type, status,
                 parent_decision_id, content, chat_time)
-            VALUES (%s, %s, 'sp', %s, %s, %s, 'c', now())""",
+            VALUES (%s, ARRAY[%s], 'sp', %s, %s, %s, 'c', now())""",
         (entry_id, topic, entry_type, status, parent),
     )
 
@@ -84,15 +85,17 @@ def test_entry_status_and_child_row_checks(cur):
     entry(cur, "a1", status=1, parent="d1")
     entry(cur, "c1", status=2, parent="d1")
     entry(cur, "x1", "experience", status=1)  # retired experience: no parent
-    insert = f"""INSERT INTO {S}.project_entries (id, topic_id, space_id, entry_type, status,
+    insert = f"""INSERT INTO {S}.project_entries (id, topic_ids, space_id, entry_type, status,
                      parent_decision_id, content, chat_time)
-                 VALUES (%s, %s, 'sp', %s, %s, %s, 'c', now())"""
+                 VALUES (%s, ARRAY[%s], 'sp', %s, %s, %s, 'c', now())"""
     violates(cur, "CheckViolation", insert, ("e1", "t1", "decision", 3, None))
     violates(cur, "CheckViolation", insert, ("e2", "t1", "decision", 1, None))  # orphan child
     violates(cur, "CheckViolation", insert, ("e3", "t1", "decision", 0, "d1"))  # active child
     violates(cur, "CheckViolation", insert, ("e4", "t1", "timeline", 2, None))  # conflict
     violates(cur, "CheckViolation", insert, ("e5", "t1", "note", 0, None))
-    violates(cur, "ForeignKeyViolation", insert, ("e6", "t2", "decision", 1, "d1"))  # other topic
+    violates(
+        cur, "ForeignKeyViolation", insert, ("e6", "t2", "decision", 1, "missing")
+    )  # missing parent
     cur.execute(f"DELETE FROM {S}.project_entries WHERE id = 'd1'")
     cur.execute(f"SELECT id FROM {S}.project_entries ORDER BY id")
     assert [r[0] for r in cur.fetchall()] == ["x1"]  # children cascaded
@@ -101,6 +104,7 @@ def test_entry_status_and_child_row_checks(cur):
 def test_entries_cascade_with_topic(cur):
     entry(cur, "d1")
     entry(cur, "a1", status=1, parent="d1")
+    forget_topics(cur, ["t1"], S)
     cur.execute(f"DELETE FROM {S}.topics WHERE id = 't1'")
     cur.execute(f"SELECT count(*) FROM {S}.project_entries")
     assert cur.fetchone()[0] == 0
@@ -109,9 +113,9 @@ def test_entries_cascade_with_topic(cur):
 def episode(c, episode_id, start, end, conversation="c1", topic=None):
     c.execute(
         f"""INSERT INTO {S}.episodes (id, space_id, conversation_key, message_seq_start,
-                message_seq_end, topic_id, first_chat_time, last_chat_time)
+                message_seq_end, topic_ids, first_chat_time, last_chat_time)
             VALUES (%s, 'sp', %s, %s, %s, %s, now(), now())""",
-        (episode_id, conversation, start, end, topic),
+        (episode_id, conversation, start, end, [topic] if topic else []),
     )
 
 
@@ -125,9 +129,10 @@ def test_episode_ranges_do_not_overlap(cur):
     violates(cur, "ExclusionViolation", insert, ("e4", 5, 7))
     violates(cur, "ExclusionViolation", insert, ("e5", 2, 3))
     violates(cur, "CheckViolation", insert, ("e6", 9, 8))
+    forget_topics(cur, ["t1"], S)
     cur.execute(f"DELETE FROM {S}.topics WHERE id = 't1'")
-    cur.execute(f"SELECT topic_id FROM {S}.episodes WHERE id = 'e1'")
-    assert cur.fetchone() == (None,)  # ON DELETE SET NULL keeps the Episode
+    cur.execute(f"SELECT topic_ids FROM {S}.episodes WHERE id = 'e1'")
+    assert cur.fetchone() == ([],)  # removing the last Topic keeps the Episode
 
 
 MESSAGE_ROW = f"""INSERT INTO {S}.messages (id, project_id, conversation_key, message_id,

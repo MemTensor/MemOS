@@ -126,11 +126,11 @@ def world(pg_db):
         for eid, space, conv, start, end, topic, summary, embedding, created in episodes:
             cur.execute(
                 """INSERT INTO project_memory.episodes (id, space_id, conversation_key,
-                       message_seq_start, message_seq_end, topic_id, episode_summary,
+                       message_seq_start, message_seq_end, topic_ids, episode_summary,
                        first_chat_time, last_chat_time, embedding, create_time)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, now(), now(), %s::vector,
                            COALESCE(%s::timestamptz, now()))""",
-                (f"{h}_{eid}", space, conv, start, end, topic and f"{h}_{topic}", summary,
+                (f"{h}_{eid}", space, conv, start, end, [f"{h}_{topic}"] if topic else [], summary,
                  embedding and json.dumps(embedding), created),
             )  # fmt: skip
     yield ids

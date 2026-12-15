@@ -36,7 +36,7 @@ from tests.project_dbs.conftest import DIM
 
 
 T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
-CARD = {"task_intent": "导出", "problem": "丢行", "principle": "先读代码"}
+CARD = {"task": "导出", "problem": "丢行", "apply_steps": "先读代码"}
 
 
 def at(minutes: float) -> datetime:
@@ -431,17 +431,15 @@ def test_experiences_can_be_retired_and_reactivated(db, space):
         space,
         name="exp",
         entries=[
-            experience(status="verified", task_intent="kept"),
-            experience(task_intent="born retired").model_copy(
-                update={"status": EntryStatus.ARCHIVED}
-            ),
+            experience(status="verified", task="kept"),
+            experience(task="born retired").model_copy(update={"status": EntryStatus.ARCHIVED}),
             decision(status=EntryStatus.ARCHIVED),  # ignored: decisions stay ACTIVE
             timeline().model_copy(update={"status": EntryStatus.ARCHIVED}),  # ignored too
         ],
     )
     topic = detail(db, topic_id)
     (x,) = topic.experiences
-    assert x.extra.card.task_intent == "kept"
+    assert x.extra.card.task == "kept"
     assert [len(topic.decisions), len(topic.timeline)] == [1, 1]
     assert topic.decisions[0].status == topic.timeline[0].status == EntryStatus.ACTIVE
 
@@ -564,12 +562,12 @@ def test_list_topics_previews_latest_chat_time_entries_per_type(db, space):
         db,
         space,
         entries=[decision("d_old1", 9), decision("d_old2", 1), timeline("t0", 35),
-                 experience(1, status="verified", task_intent="x_old")],
+                 experience(1, status="verified", task="x_old")],
     )  # fmt: skip
     old = {d.content: d for d in detail(db, topic_id).decisions}
     update(db, space, topic_id=topic_id, expected_version=1,
            upsert_entries=[decision("d_new", 0), timeline("t1", 30),
-                           experience(2, task_intent="x_new")])  # fmt: skip
+                           experience(2, task="x_new")])  # fmt: skip
     update(db, space, topic_id=topic_id, expected_version=2,
            upsert_entries=[decision("d_old1", 9, id=old["d_old1"].id), timeline("t2", 31)])  # fmt: skip
     (topic,) = db.list_topics(space.id, preview_size=2).items
@@ -578,7 +576,7 @@ def test_list_topics_previews_latest_chat_time_entries_per_type(db, space):
     assert [d.content for d in topic.decisions] == ["d_old1", "d_old2"]
     assert all(d.history == [] and d.conflicts == [] for d in topic.decisions)
     # verified status and confidence do not order the preview
-    assert [e.extra.card.task_intent for e in topic.experiences] == ["x_new", "x_old"]
+    assert [e.extra.card.task for e in topic.experiences] == ["x_new", "x_old"]
     assert [t.content for t in topic.timeline] == ["t0", "t2"]
     (empty,) = db.list_topics(space.id, preview_size=0).items
     assert empty.decisions == [] and empty.timeline == []

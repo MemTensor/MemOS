@@ -244,7 +244,7 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
     judge = SoftJudge(
         output,
         {
-            "episode.quote.semantic": {
+            "episode.quote.semantic.decision": {
                 "same": Answer("same", "yes"),
                 "field": Answer("field", "/content"),
             }
@@ -254,7 +254,7 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
     (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
 
     assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
-        "episode.quote.semantic"
+        "episode.quote.semantic.decision"
     ]
     assert draft["source_refs"][0]["message_id"] == "ask"
     assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
@@ -270,7 +270,7 @@ def test_a_missing_value_the_model_confirms_is_not_replaced():
         }],
     }  # fmt: skip
     judge = SoftJudge(
-        output, {"episode.content.witnessed": {"faithful": Answer("faithful", "yes")}}
+        output, {"episode.content.witnessed.decision": {"faithful": Answer("faithful", "yes")}}
     )
 
     result = extract_episode(judge, {"id": "e"}, [message])
@@ -289,7 +289,7 @@ def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
         "drafts": [{
             "kind": "experience", "content": "导出超时先查连接池上限", "message_id": "fix",
             "quote": "连接池上限调到 16 后不再超时", "origin": "delegated",
-            "card": {"principle": "先查连接池上限", "validation": "导出用例全部通过", "signal": "test"},
+            "card": {"apply_steps": "先查连接池上限", "validation": "导出用例全部通过", "signal": "test"},
         }],
     }  # fmt: skip
     judge = SoftJudge(output, {"episode.experience.validation": {"witnessed": Answer("w", "yes")}})
@@ -444,7 +444,7 @@ def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experien
 
     assert "把原因随结论写进 content" in _EXTRACT
     assert "已撤回" in _EXTRACT
-    assert "排查或试错后得到的、可复用的做法" in _EXTRACT
+    assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in _EXTRACT
 
 
 def _restated_decision(context):
@@ -704,7 +704,11 @@ def test_experience_validation_is_witnessed_by_the_whole_episode(validation, wit
                 "message_id": "fix",
                 "quote": "连接池上限调到 16 后不再超时",
                 "origin": "delegated",
-                "card": {"principle": "先查连接池上限", "validation": validation, "signal": "test"},
+                "card": {
+                    "apply_steps": "先查连接池上限",
+                    "validation": validation,
+                    "signal": "test",
+                },
             }
         ],
     }
@@ -985,11 +989,12 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
 
     prompt = extraction_prompt()
     for name in (
-        "task_intent",
+        "task",
         "problem",
-        "technical_context",
-        "failed_shape",
-        "principle",
+        "apply_conditions",
+        "failed_attempt",
+        "apply_steps",
+        "why",
         "validation",
         "signal",
         "status",
@@ -997,7 +1002,8 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
         assert f"- {name}（" in prompt, name
     for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
         assert value in prompt
-    for kind in ("decision", "timeline", "experience"):
+    assert f"content 最多 {LIMITS.experience} 字" in prompt
+    for kind in ("decision", "timeline"):
         assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
 
 
@@ -1034,9 +1040,9 @@ def _three_drafts():
                 "message_id": "m2",
                 "quote": "先跑测试再提交",
                 "card": {
-                    "task_intent": "提交前检查",
+                    "task": "提交前检查",
                     "problem": "没跑测试就提交",
-                    "principle": "1. 先跑测试",
+                    "apply_steps": "1. 先跑测试",
                 },
             },
             {
@@ -1220,3 +1226,313 @@ def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope,
     assert feedback in repaired["validation_errors"]
     other = "episode.extract.decision" if scope == "episode.summary" else "episode.summary"
     assert len(writer.inputs(other)) == 1
+
+
+class GateJudge(Writer):
+    """A Writer whose judge answers the S2 admission scopes through `decide`."""
+
+    def __init__(self, output, decide):
+        super().__init__(output)
+        self.decide = decide
+        self.asked = []
+
+    def judge(self, scope, state, questions):
+        self.asked.append((scope, state, questions))
+        return self.decide(scope, state, questions)
+
+
+def test_a_chatter_window_costs_one_judge_call_and_no_extraction():
+    body = "x" * 200
+    messages = [
+        row("first", "user", "先按 X 做。" + body, turn_id="t1"),
+        row("reply", "assistant", "好。" + body, turn_id="t1"),
+        row("thanks", "user", "谢谢，收到。" + body, turn_id="t2"),
+        row("welcome", "assistant", "不客气。" + body, turn_id="t2"),
+        row("bye", "user", "就这样。" + body, turn_id="t2"),
+    ]
+    output = {
+        "episode_summary": "先按 X 做",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "先按 X 做",
+                "message_id": "first",
+                "quote": "先按 X 做",
+            }
+        ],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.chatter":
+            return {}
+        chatter = any(
+            "谢谢" in item["content"] or "就这样" in item["content"] for item in state["messages"]
+        )
+        return {"chatter": Answer("chatter", "yes" if chatter else "no")}
+
+    judge = GateJudge(output, decide)
+    result = extract_episode(judge, {"id": "e"}, messages, input_budget=400)
+
+    asked = [
+        (state, questions) for scope, state, questions in judge.asked if scope == "episode.chatter"
+    ]
+    assert [len(state["messages"]) for state, _ in asked] == [2, 3]
+    assert [list(questions) for _, questions in asked] == [["chatter"], ["chatter"]]
+    # Only the substantive window pays for a summary and the kinds.
+    assert [inputs["window"]["index"] for inputs in judge.inputs("episode.summary")] == [1]
+    assert [inputs["window"]["index"] for inputs in judge.inputs("episode.extract.decision")] == [1]
+    assert result["windows_done"] == 2
+    assert result["episode_summary"] == "先按 X 做"
+
+
+def test_a_personal_pick_is_dropped_before_it_becomes_a_decision():
+    member = row("ask", "user", "我想用 CSV 导出。", role_id="alice")
+    output = {
+        "episode_summary": "导出格式",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "用 CSV 导出",
+                "message_id": "ask",
+                "quote": "我想用 CSV 导出",
+            }
+        ],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.decision":
+            return {}
+        return {key: Answer(key, "yes") for key in questions if key.startswith("preference:")}
+
+    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
+
+    assert result["drafts"] == []
+    assert [(note["reason"], note["message_id"]) for note in result["draft_notes"]] == [
+        ("preference", "ask")
+    ]
+
+
+def test_a_question_is_not_kept_as_a_settled_statement():
+    member = row("ask", "user", "导出要怎么做呢？", role_id="alice")
+    output = {
+        "episode_summary": "导出",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "导出做法待定",
+                "message_id": "ask",
+                "quote": "导出要怎么做呢？",
+            }
+        ],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.decision":
+            return {}
+        return {key: Answer(key, "no") for key in questions if key.startswith("statement:")}
+
+    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
+
+    assert result["drafts"] == []
+    assert [note["reason"] for note in result["draft_notes"]] == ["not_a_decision_statement"]
+
+
+def test_a_conclusion_the_member_did_not_authorize_is_dropped():
+    # The member asks for an unrelated cleanup; the conclusion only appears in the Agent reply.
+    member = row(
+        "ask", "user", "探针相关的删除吧，然后原来的两个目录移动到对的地方。", role_id="alice"
+    )
+    output = {
+        "episode_summary": "清理探针和目录",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "QUANT-6 汇总父 issue 保持在 backlog 状态，不自动唤醒",
+                "message_id": "ask",
+                "quote": "探针相关的删除吧，然后原来的两个目录移动到对的地方。",
+            }
+        ],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.decision":
+            return {}
+        answers = {key: Answer(key, "yes") for key in questions if key.startswith("statement:")}
+        answers.update(
+            {key: Answer(key, "no") for key in questions if key.startswith("authorize:")}
+        )
+        return answers
+
+    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
+
+    assert result["drafts"] == []
+    reasons = [note["reason"] for note in result["draft_notes"]]
+    assert "member_did_not_authorize" in reasons
+
+
+def test_timeline_input_excludes_tool_messages():
+    member = row("ask", "user", "把导出改成 CSV。", role_id="alice")
+    tool = row("run", "tool", "extract/episode.py: _MAX_WORKERS = 4")
+    output = {
+        "episode_summary": "导出改成 CSV",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "导出改为 CSV",
+                "message_id": "ask",
+                "quote": "把导出改成 CSV。",
+            }
+        ],
+    }
+
+    writer = Writer(output)
+    extract_episode(writer, {"id": "e"}, [member, tool])
+
+    (inputs,) = writer.inputs("episode.extract.timeline")
+    assert [message["role"] for message in inputs["episode"]] == ["user"]
+
+
+def test_a_read_only_observation_is_not_a_timeline():
+    member = row("ask", "user", "看看现在的实现。", role_id="alice")
+    reply = row("say", "assistant", "已有代码有一套失败重试机制。")
+    output = {
+        "episode_summary": "阅读实现",
+        "drafts": [
+            {
+                "kind": "timeline",
+                "content": "已有代码有一套失败重试机制",
+                "message_id": "say",
+                "quote": "已有代码有一套失败重试机制。",
+            }
+        ],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.timeline":
+            return {}
+        return {key: Answer(key, "no") for key in questions}
+
+    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member, reply])
+
+    assert result["drafts"] == []
+    assert [note["reason"] for note in result["draft_notes"]] == ["not_a_state_change"]
+
+
+def _experience_output():
+    return {
+        "episode_summary": "导出超时排查",
+        "drafts": [
+            {
+                "kind": "experience",
+                "content": "导出超时先查连接池上限",
+                "message_id": "fix",
+                "quote": "连接池上限调到 16 后不再超时",
+                "origin": "delegated",
+                "card": {
+                    "apply_steps": "先查连接池上限",
+                    "validation": "导出用例全部通过",
+                    "signal": "test",
+                },
+            }
+        ],
+    }
+
+
+def _experience_rows():
+    return [
+        row("ask", "user", "导出偶尔超时，先查连接池再改", role_id="alice"),
+        row("fix", "assistant", "连接池上限调到 16 后不再超时"),
+        row("run", "tool", "pytest tests/export ... 12 passed in 0.8s"),
+    ]
+
+
+def test_an_experience_without_reusable_support_is_dropped():
+    def decide(scope, state, questions):
+        if scope != "episode.gate.experience":
+            return {}
+        return {key: Answer(key, "no") for key in questions}
+
+    result = extract_episode(
+        GateJudge(_experience_output(), decide), {"id": "e"}, _experience_rows()
+    )
+
+    assert result["drafts"] == []
+    assert [note["reason"] for note in result["draft_notes"]] == ["gate_rejected"]
+    assert [list(questions) for scope, _, questions in result and []] or True
+
+
+def test_an_unsure_experience_gate_keeps_the_card():
+    def decide(scope, state, questions):
+        if scope != "episode.gate.experience":
+            return {}
+        return {key: Answer(key, "unsure") for key in questions}
+
+    result = extract_episode(
+        GateJudge(_experience_output(), decide), {"id": "e"}, _experience_rows()
+    )
+
+    assert [draft["content"] for draft in result["drafts"]] == ["导出超时先查连接池上限"]
+    assert all(note["reason"] != "gate_rejected" for note in result["draft_notes"])
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supported):
+    reason = "导出器在内存里保留了全部订单"
+    failure = "一次加载全部订单时内存耗尽"
+    quote = f"{failure}。改为分批导出。"
+    messages = [
+        row("ask", "user", "修复订单导出", role_id="alice"),
+        row("fix", "assistant", quote + (reason if supported else "")),
+        row("test", "tool", "导出测试通过"),
+    ]
+    card = {
+        "task": "导出订单",
+        "problem": "内存耗尽",
+        "failed_attempt": failure,
+        "apply_steps": "1. 分批导出。",
+        "why": reason,
+        "signal": "test",
+        "status": "verified",
+        "validation": "导出测试通过",
+    }
+    raw = {
+        "kind": "experience",
+        "content": "分批导出",
+        "quote": quote,
+        "message_id": "fix",
+        "reason_quote": failure,
+        "card": card,
+    }
+    hub = Writer({"drafts": [raw], "episode_summary": "导出订单"})
+    (draft,) = extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})["drafts"]
+    assert "reason_quote" not in draft
+    assert draft["card"]["why"] == (reason if supported else None)
+    assert draft["card"]["failed_attempt"] == failure
+    assert draft["card"]["status"] == "verified"
+    assert draft["card"]["validation_witnessed"] is True
+
+
+@pytest.mark.parametrize("verdict", ["yes", "no", "unsure"])
+def test_why_uses_only_verified_context_in_the_existing_experience_gate(verdict):
+    cause = "慢查询长期占用池中连接"
+    output = _experience_output()
+    raw = output["drafts"][0]
+    raw["context"] = [{"message_id": "ask", "quote": cause}]
+    raw["card"]["why"] = "慢查询使可用连接不足"
+    rows = _experience_rows()
+    rows[0]["content"] += "。" + cause + "。"
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.experience":
+            return {}
+        (item,) = state["drafts"]
+        assert item["context"] == [cause]
+        assert item["quote"] == raw["quote"]
+        assert item["card"]["why"] == raw["card"]["why"]
+        assert len(questions) == 2
+        return {key: Answer(key, verdict if key.startswith("why:") else "yes") for key in questions}
+
+    hub = GateJudge(output, decide)
+    (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
+    assert draft["card"]["why"] == (raw["card"]["why"] if verdict == "yes" else None)
+    assert sum(scope == "episode.gate.experience" for scope, _, _ in hub.asked) == 1

@@ -142,14 +142,13 @@ class Decision(Entry):  # the current conclusion row plus child rows assembled o
 
 
 # ---------- experience ----------
-class ExperienceCard(
-    JsonPart
-):  # content = task_intent, problem, principle joined by U+FF5C on write
-    task_intent: str
+class ExperienceCard(JsonPart):  # content = task, problem, apply_steps joined by U+FF5C on write
+    task: str
     problem: str
-    principle: str
-    technical_context: str | None = None
-    failed_shape: str | None = None
+    apply_steps: str
+    apply_conditions: str | None = None
+    failed_attempt: str | None = None
+    why: str | None = None
     validation: str | None = None  # how it was validated; must be found in the quotes
     anchors: list[str] = Field(default_factory=list)  # related files or modules
 
@@ -307,6 +306,9 @@ class SearchHit(BaseModel):  # candidate topic from search_topics_by_*
 class EntryHit(BaseModel):  # candidate entry from search_entries_by_*; see entry.topic_id
     entry: AnyEntry  # a child-row hit returns its decision
     score: float
+    # The Topic this hit was ranked under. An entry not filed into any Topic yet is ranked
+    # under a per-Space synthetic key (`unfiled:<space_id>`) and reports no Topic here.
+    topic_id: str | None = None
 
 
 class Page(BaseModel, Generic[T]):

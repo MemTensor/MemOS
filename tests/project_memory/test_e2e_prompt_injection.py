@@ -22,7 +22,7 @@ from memos.project_memory.judge import (
     to_json_text,
 )
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain, extract_reply
+from tests.project_memory.helpers import decision_gate, drain, extract_reply
 from tests.project_memory.test_add_topics import _add
 
 
@@ -42,11 +42,12 @@ PLACEHOLDERS = (
 )
 
 EXPERIENCE_CARD = {
-    "task_intent": "连接池调优",
+    "task": "连接池调优",
     "problem": "连接池耗尽",
-    "technical_context": None,
-    "failed_shape": None,
-    "principle": "1. 查看连接数\n2. 调大上限",
+    "apply_conditions": None,
+    "failed_attempt": None,
+    "why": None,
+    "apply_steps": "1. 查看连接数\n2. 调大上限",
     "validation": None,
     "signal": "none",
     "status": "candidate",
@@ -120,7 +121,7 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
             ]
         }
     if scope == "exp.merge":
-        return {"action": "add", "target_id": None, "card": None, "reason": "new"}
+        return [{"action": "add", "target_id": None, "card": None, "reason": "new"}]
     raise AssertionError(f"Unexpected model operation {scope}")
 
 
@@ -157,9 +158,24 @@ class RecordingHub:
         self.records.append(
             {"scope": scope, "prompt": None, "inputs": state, "questions": questions}
         )
-        # Continuation and decision judgment are "yes"; every other question stays "no".
-        answer = "yes" if scope in {"episode.boundary", "episode.decision.judgment"} else "no"
-        return {q: Answer(q, answer) for q in questions}
+        # Continuation, the decision gate, Formation's new-work gate and the merge checks all
+        # answer "yes"; every other question stays "no". A "no" on the decision gate would drop
+        # the statement as not a decision, and a "no" on Formation's gate would leave the
+        # staged Episode without a Topic.
+        if scope == "episode.gate.decision":
+            return decision_gate(questions)
+        keep = {
+            "episode.boundary",
+            "episode.formation.gate",
+            "episode.gate.timeline",
+            "episode.gate.experience",
+            "dec.relevant",
+            "dec.gate",
+            "dec.same_object",
+            "exp.relevant",
+            "exp.gate",
+        }
+        return {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
 
 
 def _expected(rec):

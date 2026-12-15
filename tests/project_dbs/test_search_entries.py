@@ -20,7 +20,7 @@ from tests.project_dbs.conftest import DIM
 
 
 NOW = datetime.now(timezone.utc)
-CARD = {"task_intent": "rollback", "problem": "p", "principle": "q"}
+CARD = {"task": "rollback", "problem": "p", "apply_steps": "q"}
 
 
 def vec(*head: float) -> list[float]:
@@ -116,7 +116,8 @@ def world(pg_db):
     create(other.id, "foreign", [decision("rollback foreign", Q)])
     with pg_db._tx() as cur:
         cur.execute(
-            "UPDATE project_memory.project_entries SET status = 1 WHERE topic_id = %s", (retired,)
+            "UPDATE project_memory.project_entries SET status = 1 WHERE %s = ANY(topic_ids)",
+            (retired,),
         )
     yield {"space": space, "a": a, "b": b, "ops": ops, "old": old, "retired": retired,
            "topics": [a, b, retired, ops, old]}  # fmt: skip
@@ -136,7 +137,7 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
         filters=RECENT,
         per_topic=2,
     )
-    got = [(h.entry.topic_id, h.entry.content, round(h.score, 3)) for h in hits]
+    got = [(h.entry.topic_ids[0], h.entry.content, round(h.score, 3)) for h in hits]
     assert set(got[:2]) == {
         (world["a"], "use plan B", 1.0),  # its history row matched exactly
         (world["old"], "rollback old", 1.0),  # the entry is recent even though its topic is old
@@ -155,7 +156,7 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
 def test_embedding_scope_filters(pg_db, world):
     space_id, topics = world["space"].id, world["topics"]
     found = {
-        h.entry.topic_id
+        h.entry.topic_ids[0]
         for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics)
     }
     assert found == {world["a"], world["b"], world["ops"], world["old"]}  # retired skipped
@@ -221,7 +222,7 @@ def tied(pg_db):
     with pg_db._tx() as cur:  # retire the experience of the first topic
         cur.execute(
             """UPDATE project_memory.project_entries SET status = 1
-               WHERE topic_id = %s AND entry_type = 'experience'""",
+               WHERE %s = ANY(topic_ids) AND entry_type = 'experience'""",
             (topics[0],),
         )
     # t2 has no source conversation: its conversation_ids is empty (ties without a session)
@@ -232,7 +233,7 @@ def tied(pg_db):
 def test_topic_ids_stay_inside_the_scope_and_the_given_topics(pg_db, tied, world):
     space_id = tied["space"].id
     hits = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[tied["topics"][1]])
-    assert {h.entry.topic_id for h in hits} == {tied["topics"][1]}
+    assert {h.entry.topic_ids[0] for h in hits} == {tied["topics"][1]}
     # topics of another space are not recalled through topic_ids
     assert pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[world["a"]]) == []
     assert pg_db.search_entries_by_fulltext(None, [space_id], "rollback", topic_ids=[]) == []

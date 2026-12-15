@@ -13,7 +13,7 @@ timeline 不召回（它只有追加）。四路召回用 RRF（k=60）融合：
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from memos.project_memory.add_evidence import anchor_keys as anchor_keys_of
 
@@ -51,41 +51,70 @@ def _weighted_keys(keys: Iterable[str]) -> dict[str, float]:
     }
 
 
-def _fts(cur: Any, schema: str, space_id: str, text: str, limit: int) -> list[str]:
+def _scope_filter(
+    group: Literal["assigned", "other"] | None, topics: list[str]
+) -> tuple[str, tuple]:
+    """A shared predicate for every channel, before ranking, anchor counts and LIMIT."""
+    if group == "assigned":
+        return "entry_type = 'experience' AND topic_ids && %s::text[]", (topics,)
+    if group == "other":
+        return (
+            "entry_type = 'experience' AND cardinality(topic_ids) > 0 "
+            "AND NOT (topic_ids && %s::text[])",
+            (topics,),
+        )
+    return "entry_type <> 'timeline'", ()
+
+
+def _fts(
+    cur: Any, schema: str, space_id: str, text: str, limit: int, scope: tuple[str, tuple]
+) -> list[str]:
     cur.execute(
         f"""SELECT id FROM {schema}.project_entries
             WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline' AND search_tsv @@ plainto_tsquery(%s, %s)
+              AND {scope[0]} AND search_tsv @@ plainto_tsquery(%s, %s)
             ORDER BY ts_rank_cd(search_tsv, plainto_tsquery(%s, %s)) DESC, chat_time DESC
             LIMIT %s""",
-        (space_id, f"{schema}.zh", text, f"{schema}.zh", text, limit),
+        (space_id, *scope[1], f"{schema}.zh", text, f"{schema}.zh", text, limit),
     )
     return [row["id"] for row in cur.fetchall()]
 
 
 def _vector(
-    cur: Any, schema: str, space_id: str, query_vector: list[float], limit: int
+    cur: Any,
+    schema: str,
+    space_id: str,
+    query_vector: list[float],
+    limit: int,
+    scope: tuple[str, tuple],
 ) -> list[str]:
     cur.execute(
         f"""SELECT id FROM {schema}.project_entries
             WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline' AND embedding IS NOT NULL
+              AND {scope[0]} AND embedding IS NOT NULL
             ORDER BY embedding <=> %s::vector LIMIT %s""",
-        (space_id, _vector_text(query_vector), limit),
+        (space_id, *scope[1], _vector_text(query_vector), limit),
     )
     return [row["id"] for row in cur.fetchall()]
 
 
-def _anchors(cur: Any, schema: str, space_id: str, keys: dict[str, float], limit: int) -> list[str]:
+def _anchors(
+    cur: Any,
+    schema: str,
+    space_id: str,
+    keys: dict[str, float],
+    limit: int,
+    scope: tuple[str, tuple],
+) -> list[str]:
     if not keys:
         return []
     cur.execute(
         f"""SELECT id, COALESCE(extra->'anchor_keys', '[]'::jsonb) AS keys
             FROM {schema}.project_entries
             WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline'
+              AND {scope[0]}
               AND COALESCE(extra->'anchor_keys', '[]'::jsonb) ?| %s::text[]""",
-        (space_id, list(keys)),
+        (space_id, *scope[1], list(keys)),
     )
     rows = cur.fetchall()
     counts: dict[str, int] = defaultdict(int)
@@ -95,6 +124,7 @@ def _anchors(cur: Any, schema: str, space_id: str, keys: dict[str, float], limit
     common = max(3, len(rows) // 3)
     scored = []
     for row in rows:
+        # The SQL overlap filter returns all of the entry's keys, including unrelated ones.
         score = sum(keys[key] for key in row["keys"] or [] if key in keys and counts[key] <= common)
         if score:
             scored.append((score, row["id"]))
@@ -103,16 +133,16 @@ def _anchors(cur: Any, schema: str, space_id: str, keys: dict[str, float], limit
 
 
 def _same_topic(
-    cur: Any, schema: str, space_id: str, topic_ids: list[str], limit: int
+    cur: Any, schema: str, space_id: str, topic_ids: list[str], limit: int, scope: tuple[str, tuple]
 ) -> list[str]:
     if not topic_ids:
         return []
     cur.execute(
         f"""SELECT id FROM {schema}.project_entries
             WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline' AND topic_ids && %s
+              AND {scope[0]} AND topic_ids && %s
             ORDER BY chat_time DESC, id COLLATE "C" LIMIT %s""",
-        (space_id, list(topic_ids), limit),
+        (space_id, *scope[1], list(topic_ids), limit),
     )
     return [row["id"] for row in cur.fetchall()]
 
@@ -132,6 +162,7 @@ def recall_entries(
     topic_ids: list[str],
     episode: dict | None = None,
     limit: int = DEFAULT_LIMIT,
+    experience_scope: Literal["assigned", "other"] | None = None,
     query_vector: list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """The entries of the Space that may be the same rule or the same lesson, best first.
@@ -142,15 +173,17 @@ def recall_entries(
     text = _query_text(draft)
     if not text.strip():
         return []
+    scope = _scope_filter(experience_scope, topic_ids)
     channels = {
-        "fts": _fts(cur, schema, space_id, text, limit),
+        "fts": _fts(cur, schema, space_id, text, limit, scope),
         "anchor": _anchors(
-            cur, schema, space_id, _weighted_keys(_draft_anchor_keys(draft, episode)), limit
+            cur, schema, space_id, _weighted_keys(_draft_anchor_keys(draft, episode)), limit, scope
         ),
-        "topic": _same_topic(cur, schema, space_id, topic_ids, limit),
     }
+    if experience_scope != "other":
+        channels["topic"] = _same_topic(cur, schema, space_id, topic_ids, limit, scope)
     if query_vector is not None:
-        channels["vector"] = _vector(cur, schema, space_id, query_vector, limit)
+        channels["vector"] = _vector(cur, schema, space_id, query_vector, limit, scope)
     scores: dict[str, float] = defaultdict(float)
     for ids in channels.values():
         for rank, entry_id in enumerate(ids, start=1):

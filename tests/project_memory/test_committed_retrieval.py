@@ -5,7 +5,7 @@ import uuid
 
 import pytest
 
-from memos.project_memory.add_commit import commit_changeset
+from memos.project_memory.add_commit import _bind_episode_topics, commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.add_store import json_value
@@ -73,6 +73,37 @@ def _episode(store, space, eid, text):
                 eid,
                 space,
                 eid,
+                json_value(
+                    {
+                        "task_ranges": {"task": [1, 1]},
+                        "task_owners": {"task": {"user_id": "user"}},
+                    }
+                ),
+            ),
+        )
+
+
+def _staged_episode(store, space, eid, text, draft):
+    """An Episode at S4 that Formation has not filed into a Topic yet."""
+    with store.transaction() as cursor:
+        cursor.execute("SELECT project_id FROM spaces WHERE id = %s", (space,))
+        project_id = cursor.fetchone()["project_id"]
+        insert_message(cursor, project_id, eid, eid, 1, "user", text)
+        cursor.execute(
+            """INSERT INTO episodes(id, space_id, conversation_key, message_seq_start,
+                          message_seq_end, first_chat_time, last_chat_time)
+               VALUES (%s,%s,%s,1,1,now(),now())""",
+            (eid, space, eid),
+        )
+        cursor.execute(
+            """INSERT INTO add_jobs(episode_id, space_id, conversation_key, user_id,
+                          task_ids, stage, accept_time, drafts, organize_result)
+               VALUES (%s,%s,%s,'user','{task}',4,now(),%s,%s)""",
+            (
+                eid,
+                space,
+                eid,
+                json_value([draft]),
                 json_value(
                     {
                         "task_ranges": {"task": [1, 1]},
@@ -325,3 +356,64 @@ def test_episode_search_and_detail_check_scope_and_own_time(setup):
     assert detail["episode_text"] == "Complete rollback turn"
     assert retrieval.get(scope, hit["id"], excluded) is None
     assert retrieval.get(other, hit["id"]) is None
+
+
+def test_an_episode_not_filed_into_a_topic_is_still_searchable(setup):
+    store, _, retrieval, tenant, space, project_db = setup
+    text = "连接池大小改为 16"
+    draft = {
+        "kind": "decision",
+        "content": text,
+        "draft_id": "d1",
+        "episode_id": "staged",
+        "origin_task_id": "task",
+        "origin": "member",
+        "authors": ["user"],
+        "chat_time": "2026-11-19T11:00:00+08:00",
+        "quote": text,
+        "source_refs": [
+            {"message_id": "staged", "source_path": "/content", "start": 0, "end": len(text)}
+        ],
+    }
+    _staged_episode(store, space, "staged", text, draft)
+    changes = prepare_merge(
+        None,
+        {
+            "episode_id": "staged",
+            "space_id": space,
+            "staging": {"episode_id": "staged", "reason": "NO_CONFIRMED_TOPIC"},
+            "staged_updates": [],
+            "formation": None,
+            "warnings": [],
+            "assignments": [],
+            "staging_episode": {
+                "id": "staged",
+                "space_id": space,
+                "drafts": [draft],
+                "speaker_ids": ["user"],
+                "anchors": [],
+                "first_chat_time": "2026-11-19T11:00:00+08:00",
+                "last_chat_time": "2026-11-19T11:00:00+08:00",
+            },
+        },
+    )
+    with store.transaction() as cursor:
+        receipt = commit_changeset(cursor, "staged", changes, key="staged:1")
+        cursor.execute("SELECT id, topic_ids FROM project_entries WHERE entry_type = 'decision'")
+        (row,) = cursor.fetchall()
+    assert receipt["outcome"] == "staged" and receipt["topic_ids"] == []
+    assert row["topic_ids"] == []
+    assert project_db.get_entry(row["id"]).id == row["id"]
+    hits, _ = retrieval.recall(Scope(tenant, (space,)), text, None, None, 9, 0)
+    assert any(hit.data["id"] == row["id"] for hit in hits)
+    # Formation files the Episode: its unfiled entries follow the Topic, not copied.
+    with store.transaction() as cursor:
+        cursor.execute(
+            """INSERT INTO topics(id, space_id, topic_name, topic_summary,
+                     topic_description, first_chat_time, last_chat_time)
+               VALUES ('topic-real',%s,'连接池','连接池','连接池配置',now(),now())""",
+            (space,),
+        )
+        _bind_episode_topics(cursor, ["staged"], "topic-real")
+        cursor.execute("SELECT topic_ids FROM project_entries WHERE id = %s", (row["id"],))
+        assert cursor.fetchone()["topic_ids"] == ["topic-real"]

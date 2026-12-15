@@ -171,6 +171,7 @@ def _experience_item(entry: Experience) -> dict:
         "sources": [_experience_evidence(s) for s in extra.get("sources") or []],
         "version": version,
         "row_version": entry.version,
+        "topic_ids": list(entry.topic_ids),
     }
     if entry.status == EntryStatus.ARCHIVED:
         item["archived"] = True
@@ -385,7 +386,7 @@ _EXPERIENCE_KEYS = {
 }
 _SIGNALS = {"test", "build", "review", "user", "agent_note", "none"}
 _ACTIONS = {"add", "confirm", "update", "refute"}
-_CARD_TEXT = ("task_intent", "problem", "principle")
+_CARD_TEXT = ("task", "problem", "apply_steps")
 _EVIDENCE_MAPPED = {"content", "segment_id", *_SOURCE_KEYS, "chat_time", "signal", "action"}
 
 
@@ -466,6 +467,7 @@ def entry_model(
         model = _decision_model(item, fallback, vectors, new=new)
     elif kind == "experience":
         model = _experience_model(item, fallback)
+        model.topic_ids = list(item.get("topic_ids") or [])
     else:
         model = _timeline_model(item, fallback)
     if not new:
