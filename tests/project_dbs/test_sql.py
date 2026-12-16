@@ -16,15 +16,10 @@ STATEMENT = re.compile(
 
 def test_no_inline_statements():
     paths = [
-        ROOT / "project_dbs/postgres_rows.py",
-        ROOT / "project_memory/add_acceptance.py",
-        ROOT / "project_memory/add_attachment.py",
-        ROOT / "project_memory/add_attachments.py",
-        ROOT / "project_memory/add_commit.py",
-        ROOT / "project_memory/add_index.py",
-        ROOT / "project_memory/add_layout.py",
-        ROOT / "project_memory/add_store.py",
-        ROOT / "project_memory/add_view.py",
+        p
+        for pkg in ("project_memory", "project_dbs")
+        for p in (ROOT / pkg).rglob("*.py")
+        if p.name not in ("sql.py", "postgres.py", "postgres_writer.py")
     ]
     leaks = []
     for path in paths:

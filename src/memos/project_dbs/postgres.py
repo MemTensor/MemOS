@@ -157,11 +157,6 @@ _HIT_FIELDS = (*_ROW_FIELDS, "episode_id", "space_id", "topic_ids")
 _ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::tsquery"
 
 
-def _vector_text(query_vec: list[float]) -> str:
-    """A query vector as JSON text, the way retrieval sends it."""
-    return json.dumps([float(x) for x in query_vec], allow_nan=False)
-
-
 def _episode(row: tuple) -> Episode:
     return Episode.model_validate(dict(zip(_EPISODE_FIELDS, row, strict=True)))
 
@@ -739,7 +734,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[SearchHit]:
         semantic = not isinstance(query, str)
         if semantic:
-            measure, measure_params = "t.embedding <=> %s::vector", [_vector_text(query)]
+            measure, measure_params = "t.embedding <=> %s::vector", [sql.vector_text(query)]
             terms, terms_params = "", []
             match, order = "t.embedding IS NOT NULL", "ASC"
         else:
@@ -814,7 +809,7 @@ class PostgresProjectDB(BaseProjectDB):
         1 - cosine distance."""
         semantic = not isinstance(query, str)
         if semantic:
-            measure, measure_params = "x.embedding <=> %s::vector", [_vector_text(query)]
+            measure, measure_params = "x.embedding <=> %s::vector", [sql.vector_text(query)]
             terms, terms_params = "", []
             condition, order = "x.embedding IS NOT NULL", "ASC"
         else:
@@ -974,7 +969,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EpisodeHit]:
         semantic = not isinstance(query, str)
         if semantic:
-            measure, terms, head = "e.embedding <=> %s::vector", "", [_vector_text(query)]
+            measure, terms, head = "e.embedding <=> %s::vector", "", [sql.vector_text(query)]
             match, order = "e.embedding IS NOT NULL", "ASC"
         else:
             measure, head = "ts_rank_cd(e.search_tsv, q.value)", [self._ts_config, query]
@@ -1083,7 +1078,7 @@ class PostgresProjectDB(BaseProjectDB):
                     WHERE m.embedding IS NOT NULL{time_clause}
                     ORDER BY m.embedding <=> %s::vector, m.conversation_key, m.chunk_seq
                     LIMIT %s""",
-                [_vector_text(query_vec), *params, _vector_text(query_vec), top_k],
+                [sql.vector_text(query_vec), *params, sql.vector_text(query_vec), top_k],
             )
             rows = cur.fetchall()
         return [_hit(row) for row in rows]
@@ -1115,7 +1110,7 @@ class PostgresProjectDB(BaseProjectDB):
                                  m.turn_embedding <=> %s::vector, m.message_seq, m.chunk_seq)
                     SELECT * FROM hit ORDER BY measure DESC, conversation_key, turn_seq
                     LIMIT %s""",
-                [_vector_text(query_vec), *params, _vector_text(query_vec), top_k],
+                [sql.vector_text(query_vec), *params, sql.vector_text(query_vec), top_k],
             )
             rows = cur.fetchall()
         return [_hit(row) for row in rows]
@@ -1328,7 +1323,11 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(
                 f"""UPDATE {self.schema}.episodes SET episode_summary = %s, embedding = %s::vector
                     WHERE id = %s""",
-                (summary, _vector_text(embedding) if embedding is not None else None, episode_id),
+                (
+                    summary,
+                    sql.vector_text(embedding) if embedding is not None else None,
+                    episode_id,
+                ),
             )
 
     # ---------- Add: message rows and their vectors ----------
@@ -1364,7 +1363,7 @@ class PostgresProjectDB(BaseProjectDB):
                             embed_attempt = embed_attempt + 1, update_time = clock_timestamp()
                         WHERE id = %s AND embed_status IN ('pending', 'failed')""",
                     (
-                        _vector_text(vector) if vector is not None else None,
+                        sql.vector_text(vector) if vector is not None else None,
                         "done" if vector is not None else "failed",
                         row_id,
                     ),
@@ -1408,7 +1407,7 @@ class PostgresProjectDB(BaseProjectDB):
                           AND turn_embed_status IN ('pending', 'failed')
                           AND turn_embed_attempt < %s""",
                     (
-                        _vector_text(vector) if vector is not None else None,
+                        sql.vector_text(vector) if vector is not None else None,
                         "done" if vector is not None else "failed",
                         project_id,
                         conversation_key,

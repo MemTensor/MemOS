@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
+from memos.project_dbs import sql
 from memos.project_memory.add_evidence import anchor_keys as anchor_keys_of
 
 
@@ -53,12 +54,7 @@ def _weighted_keys(keys: Iterable[str]) -> dict[str, float]:
 
 def _fts(cur: Any, schema: str, space_id: str, text: str, limit: int) -> list[str]:
     cur.execute(
-        f"""SELECT id FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline' AND search_tsv @@ plainto_tsquery(%s, %s)
-            ORDER BY ts_rank_cd(search_tsv, plainto_tsquery(%s, %s)) DESC, chat_time DESC
-            LIMIT %s""",
-        (space_id, f"{schema}.zh", text, f"{schema}.zh", text, limit),
+        sql.recall_text(schema), (space_id, f"{schema}.zh", text, f"{schema}.zh", text, limit)
     )
     return [row["id"] for row in cur.fetchall()]
 
@@ -66,27 +62,14 @@ def _fts(cur: Any, schema: str, space_id: str, text: str, limit: int) -> list[st
 def _vector(
     cur: Any, schema: str, space_id: str, query_vector: list[float], limit: int
 ) -> list[str]:
-    cur.execute(
-        f"""SELECT id FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline' AND embedding IS NOT NULL
-            ORDER BY embedding <=> %s::vector LIMIT %s""",
-        (space_id, _vector_text(query_vector), limit),
-    )
+    cur.execute(sql.recall_vector(schema), (space_id, sql.vector_text(query_vector), limit))
     return [row["id"] for row in cur.fetchall()]
 
 
 def _anchors(cur: Any, schema: str, space_id: str, keys: dict[str, float], limit: int) -> list[str]:
     if not keys:
         return []
-    cur.execute(
-        f"""SELECT id, COALESCE(extra->'anchor_keys', '[]'::jsonb) AS keys
-            FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline'
-              AND COALESCE(extra->'anchor_keys', '[]'::jsonb) ?| %s::text[]""",
-        (space_id, list(keys)),
-    )
+    cur.execute(sql.recall_anchors(schema), (space_id, list(keys)))
     rows = cur.fetchall()
     counts: dict[str, int] = defaultdict(int)
     for row in rows:
@@ -107,20 +90,8 @@ def _same_topic(
 ) -> list[str]:
     if not topic_ids:
         return []
-    cur.execute(
-        f"""SELECT id FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND entry_type <> 'timeline' AND topic_ids && %s
-            ORDER BY chat_time DESC, id COLLATE "C" LIMIT %s""",
-        (space_id, list(topic_ids), limit),
-    )
+    cur.execute(sql.recall_same_topic(schema), (space_id, list(topic_ids), limit))
     return [row["id"] for row in cur.fetchall()]
-
-
-def _vector_text(query_vec: list[float]) -> str:
-    import json
-
-    return json.dumps([float(x) for x in query_vec], allow_nan=False)
 
 
 def recall_entries(
@@ -158,11 +129,7 @@ def recall_entries(
     picked = sorted(scores, key=lambda entry_id: (-scores[entry_id], entry_id))[:limit]
     if not picked:
         return []
-    cur.execute(
-        f"""SELECT id, topic_ids FROM {schema}.project_entries
-            WHERE id = ANY(%s::text[])""",
-        (picked,),
-    )
+    cur.execute(sql.recalled_topics(schema), (picked,))
     found = {row["id"]: row for row in cur.fetchall()}
     return [
         {"id": entry_id, "topic_ids": list(found[entry_id]["topic_ids"])}
