@@ -34,6 +34,7 @@ from memos.project_dbs.exceptions import VersionConflictError as StorageVersionC
 from memos.project_dbs.item import AddOutcome, TopicChangeSet, TopicUpdate
 from memos.project_dbs.postgres_writer import (
     experience_content,
+    refresh_topic_ranks,
     write_change_set,
     write_unfiled_entries,
 )
@@ -362,7 +363,11 @@ def _write_topics(
                 marks["topic_embedding_model_id"] = model
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
     if batch := changeset.get("decision_batch"):
-        apply_status(cursor, space, batch, ids, scoped)
+        # The ordinary writer ranked its Topics before the Space-wide changes.
+        # A replacement may also retire an entry in a different Topic.
+        affected = apply_status(cursor, space, batch, ids, scoped)
+        if affected:
+            refresh_topic_ranks(cursor, sorted(affected), current_schema(cursor))
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
