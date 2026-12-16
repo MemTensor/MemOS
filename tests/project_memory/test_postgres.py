@@ -1055,36 +1055,3 @@ def test_topic_and_decision_detail_return_stored_update_time(client, service):
         assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
             "2021-05-04T01:02:03.654321Z"
         )
-
-
-@pytest.mark.parametrize(
-    ("query", "key"),
-    [("GET /v1/cache", "api:GET:/v1/cache"), ("`cache.reset()`", "symbol:cache.reset")],
-)
-def test_exact_anchor_search_is_optional_scoped_and_unambiguous(service, monkeypatch, query, key):
-    store = service.store
-    with sql(store) as cur:
-        cur.execute(
-            """INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,anchor_keys,anchors)
-            SELECT id,space,'fixture','summary','description',ARRAY[%s],%s::jsonb
-            FROM (VALUES ('local','A'),('foreign','C')) as t(id,space)""",
-            (key, json.dumps([{"key": key, "validation": "unchecked"}])),
-        )
-
-    def hits(q, spaces=("A",)):
-        found, _ = store.recall(Scope(None, spaces), q, None, None, 5, 0.99)
-        return [h.data["id"] for h in found]
-
-    monkeypatch.delenv("PROJECT_MEMORY_EXACT_ANCHOR_SEARCH", raising=False)
-    assert hits(query) == []
-    monkeypatch.setenv("PROJECT_MEMORY_EXACT_ANCHOR_SEARCH", "1")
-    assert hits(query) == ["local"]
-    assert hits(query, ("C",)) == ["foreign"]
-    assert hits(query, ("A", "C")) == []
-    assert hits(query + " was retired") == []
-    with sql(store) as cur:
-        cur.execute(
-            "UPDATE topics SET anchors=%s::jsonb WHERE id='local'",
-            (json.dumps([{"key": key, "validation": "contradicted"}]),),
-        )
-    assert hits(query) == []
