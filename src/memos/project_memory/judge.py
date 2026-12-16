@@ -62,6 +62,7 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.assign.batch": "topic",
     "episode.formation.gate": "topic",
     "dec.select": "merge.decision",
+    "dec.retained": "merge.decision",
     "dec.explicit_change": "merge.decision",
     "dec.same_object": "merge.decision",
     "dec.relevant": "merge.decision",

@@ -46,6 +46,7 @@ of the prior value for the remaining cases to the subsequent status judgment."""
 
 CHECK_SCOPES = frozenset(
     {
+        "dec.retained",
         "episode.gate.decision",
         "episode.quote.semantic.decision",
         "episode.content.witnessed.decision",
@@ -75,6 +76,15 @@ GATE_QUESTIONS = {
         "An agent proposal requires explicit acceptance. Rank or silence is insufficient."
     ),
 }
+
+RETAINED_SCOPE = (
+    "For {key}, do the retained rules together cover exactly the obligations of the "
+    "original decision that remain after all replacements? Check the actual actors, "
+    "conditions, exclusions, actions and values against the quotes. Honor previous "
+    "exclusions. Reject any overlap with the changed obligation, omitted unaffected "
+    "cases, unsupported restriction or new obligation. A separate unchanged obligation "
+    "can still apply to the same actors. Answer unsure if evidence is insufficient."
+)
 
 SAME_QUOTE = (
     "Does the indicated message convey the same claim as quote, including speaker, "
@@ -172,6 +182,8 @@ _PARTIAL = """
 If a confirmed, lasting change displaces only PART of an active decision, archive
 that original and make the replacement active. Preserve the unaffected obligations
 in partial_replacements in this SAME response. Never edit an input statement.
+The old_id can also be an earlier new_decisions item when every replacement
+has a strictly later chat_time. Archive that earlier item in updates as usual.
 For each displaced old ID, combine all its active replacements before writing
 what remains. Exclude all changed cases explicitly. Write the actual previous value,
 unit or action in each surviving requirement. It must be usable on its own. Phrases
