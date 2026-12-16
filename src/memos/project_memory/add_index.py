@@ -10,6 +10,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
+from memos.project_dbs import sql
 
 from .add_entry_fields import experience_retired
 from .add_layout import child_key
@@ -84,23 +85,11 @@ def ranked_topics(
     # The shared topics.search_tsv is generated with the schema's text search configuration.
     config = getattr(store, "text_search_config", "simple")
     with store.transaction(readonly=True) as cursor:
-        cursor.execute(
-            """SELECT t.id FROM topics t
-               WHERE t.space_id = %s
-                 AND t.search_tsv @@ websearch_to_tsquery(%s::regconfig, %s)
-               ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.id
-               LIMIT %s""",
-            (space, config, query, config, query, limit),
-        )
+        cursor.execute(sql.RANK_TOPICS_TEXT, (space, config, query, config, query, limit))
         lexical = cursor.fetchall()
         semantic = []
         if vector is not None:
-            cursor.execute(
-                """SELECT t.id FROM topics t
-                   WHERE t.space_id = %s AND t.embedding IS NOT NULL
-                   ORDER BY t.embedding <=> %s::vector, t.id LIMIT %s""",
-                (space, vector, limit),
-            )
+            cursor.execute(sql.RANK_TOPICS_VECTOR, (space, vector, limit))
             semantic = cursor.fetchall()
     scores: Counter[str] = Counter()
     for ranking in (lexical, semantic):
