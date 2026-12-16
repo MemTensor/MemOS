@@ -7,8 +7,8 @@
   matching an error pattern are embedded (the others are `skipped`: full text only). The call's
   arguments are a row of their own, full text only.
 - code: a diff is split per `diff --git` file and then per `@@` section, other code per fenced
-  block; adjacent small pieces merge up to `code_chars` non-whitespace characters (never down
-  to single functions).
+  block. Large Python fences keep fitting statements intact. Adjacent small pieces merge up
+  to `code_chars` non-whitespace characters.
 - attachment: parsed Markdown split by heading hierarchy, sections merged to
   `section_min_tokens`..`section_max_tokens`, code blocks and tables kept whole; one row per
   image description.
