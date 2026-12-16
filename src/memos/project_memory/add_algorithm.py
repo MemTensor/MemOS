@@ -14,6 +14,7 @@ from .add_evidence import strong_anchor_keys, unwitnessed_tokens
 from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
 from .config import enabled_entry_types
+from .index import reciprocal_rank
 from .judge import ModelError, answered_yes, noul
 from .types import stable_uuid, time_key
 
@@ -542,7 +543,7 @@ def recall_candidates(
     matches: dict[str, list[str]] = {}
     for channel, (weight, order) in channels.items():
         for index, tid in enumerate(dict.fromkeys(order), start=1):
-            scores[tid] += weight / (60 + index)
+            scores[tid] += reciprocal_rank(index, weight)
             matches.setdefault(tid, []).append(channel)
     order = sorted(scores, key=lambda tid: (-scores[tid], tid))
     # A gated predecessor may have no channel score left, but ``certain`` still keeps it as a

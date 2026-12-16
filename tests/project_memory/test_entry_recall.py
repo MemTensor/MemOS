@@ -169,3 +169,12 @@ def test_the_result_is_capped(limit):
     cur = Cursor(fts=ids, found={entry_id: ["t"] for entry_id in ids})
 
     assert len(_recall(cur, limit=limit)) == limit
+
+
+def test_rank_fusion_combines_channels_and_breaks_ties_by_id():
+    from memos.project_memory.index import fuse_rankings, reciprocal_rank
+
+    scores = fuse_rankings([["b", "shared"], ["a", "shared"]], limit=3)
+    assert scores == [("shared", 2 / 62), ("a", 1 / 61), ("b", 1 / 61)]
+    assert fuse_rankings([["b", "a"], ["a", "b"]], limit=1) == [("a", 1 / 61 + 1 / 62)]
+    assert reciprocal_rank(2, weight=1.5) == 1.5 / 62

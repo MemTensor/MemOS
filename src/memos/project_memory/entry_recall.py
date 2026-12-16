@@ -17,16 +17,15 @@ from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
 from memos.project_memory.add_evidence import anchor_keys as anchor_keys_of
+from memos.project_memory.index import fuse_rankings
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 
-RRF_K = 60
 DEFAULT_LIMIT = 12
 _ANCHOR_WEIGHT = {"anchor:": 3.0}
-_IDLE = 1.0  # a channel's weight for entries it ranks
 
 
 def _query_text(draft: dict) -> str:
@@ -122,11 +121,7 @@ def recall_entries(
     }
     if query_vector is not None:
         channels["vector"] = _vector(cur, schema, space_id, query_vector, limit)
-    scores: dict[str, float] = defaultdict(float)
-    for ids in channels.values():
-        for rank, entry_id in enumerate(ids, start=1):
-            scores[entry_id] += _IDLE / (RRF_K + rank)
-    picked = sorted(scores, key=lambda entry_id: (-scores[entry_id], entry_id))[:limit]
+    picked = [key for key, _ in fuse_rankings(channels.values(), limit=limit)]
     if not picked:
         return []
     cur.execute(sql.recalled_topics(schema), (picked,))
