@@ -19,8 +19,8 @@ from .add_entry_fields import (
     experience_user_id,
     experience_version,
 )
-from .judge import ModelError
-from .merge_common import _submitters, citation_keys
+from .judge import ModelError, noul
+from .merge_common import _submitters, citation_keys, rejected_keys
 from .types import (
     CARD_FIELDS,
     EXP_ACTIONS,
@@ -141,25 +141,12 @@ def _relevant_cards(
         "new": _card_view(card),
         "candidates": [{"id": other.id, **_card_view(other)} for other in candidates],
     }
-    try:
-        answers = judge(
-            "exp.relevant",
-            state,
-            {
-                f"same:{other.id}": {
-                    "type": "noul",
-                    "question": _SAME_PRACTICE.format(cid=other.id),
-                }
-                for other in candidates
-            },
-        )
-    except ModelError:
-        return candidates
-    return [
-        other
-        for other in candidates
-        if getattr((answers or {}).get(f"same:{other.id}"), "value", None) != "no"
-    ]
+    questions = {
+        f"same:{candidate.id}": noul(_SAME_PRACTICE.format(cid=candidate.id))
+        for candidate in candidates
+    }
+    rejected = rejected_keys(judge, "exp.relevant", state, questions)
+    return [candidate for candidate in candidates if f"same:{candidate.id}" not in rejected]
 
 
 def _merge_gate(
@@ -174,11 +161,7 @@ def _merge_gate(
         "existing": _card_view(target),
         "proposal": merged if merged is not None else _card_view(target),
     }
-    try:
-        answers = judge("exp.gate", state, {"keep": {"type": "noul", "question": _MERGE_KEEP}})
-    except ModelError:
-        return True
-    return getattr((answers or {}).get("keep"), "value", None) != "no"
+    return "keep" not in rejected_keys(judge, "exp.gate", state, {"keep": noul(_MERGE_KEEP)})
 
 
 def _merge_replies(

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory.judge import answered_yes, noul
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -59,17 +61,6 @@ _QUESTION_CHARS = 800
 _CARD_FIELDS = ("task_intent", "problem", "principle", "validation", "status", "signal")
 
 
-def _noul(question: str) -> dict[str, Any]:
-    return {"type": "noul", "question": question}
-
-
-def _yes(answers: dict[str, Answer], key: str, default: bool) -> bool:
-    answer = answers.get(key)
-    if answer is None or answer.value == "unsure":
-        return default
-    return answer.is_yes
-
-
 def chatter_state(rows: list[dict]) -> dict[str, Any]:
     return {
         "messages": [
@@ -85,7 +76,7 @@ def chatter(judge: Callable | None, rows: list[dict]) -> bool:
     state = chatter_state(rows)
     if judge is None or not state["messages"]:
         return False
-    answers = judge(CHATTER_SCOPE, state, {"chatter": _noul(CHATTER_QUESTION)})
+    answers = judge(CHATTER_SCOPE, state, {"chatter": noul(CHATTER_QUESTION)})
     answer = answers.get("chatter")
     return answer is not None and answer.is_yes
 
@@ -115,18 +106,18 @@ def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
     questions: dict[str, dict[str, Any]] = {}
     for draft in drafts:
         draft_id = draft["draft_id"]
-        questions[f"preference:{draft_id}"] = _noul(PREFERENCE_QUESTION.format(draft_id=draft_id))
-        questions[f"statement:{draft_id}"] = _noul(STATEMENT_QUESTION.format(draft_id=draft_id))
-        questions[f"authorize:{draft_id}"] = _noul(AUTHORIZE_QUESTION.format(draft_id=draft_id))
+        questions[f"preference:{draft_id}"] = noul(PREFERENCE_QUESTION.format(draft_id=draft_id))
+        questions[f"statement:{draft_id}"] = noul(STATEMENT_QUESTION.format(draft_id=draft_id))
+        questions[f"authorize:{draft_id}"] = noul(AUTHORIZE_QUESTION.format(draft_id=draft_id))
     return questions
 
 
 def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     """The reason a decision draft does not enter memory, or None to keep it."""
     draft_id = draft["draft_id"]
-    if _yes(answers, f"preference:{draft_id}", False):
+    if answered_yes(answers, f"preference:{draft_id}", default=False):
         return "preference"
-    if not _yes(answers, f"statement:{draft_id}", True):
+    if not answered_yes(answers, f"statement:{draft_id}", default=True):
         return "not_a_decision_statement"
     # This question keeps an explicit no out and lets a judge that did not answer (a test
     # double, an older backend) keep the draft; an `unsure` answer still drops it, because a
@@ -158,14 +149,14 @@ def experience_state(drafts: list[dict]) -> dict[str, Any]:
 def experience_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
     """One question per experience draft: reusable, and backed by this Episode."""
     return {
-        f"usable:{draft['draft_id']}": _noul(USABLE_QUESTION.format(draft_id=draft["draft_id"]))
+        f"usable:{draft['draft_id']}": noul(USABLE_QUESTION.format(draft_id=draft["draft_id"]))
         for draft in drafts
     }
 
 
 def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
     """An explicit no drops the card; unsure keeps it as a candidate."""
-    return _yes(answers, f"usable:{draft['draft_id']}", True)
+    return answered_yes(answers, f"usable:{draft['draft_id']}", default=True)
 
 
 # A progress entry is a change someone made, not a fact the Agent read.
@@ -191,7 +182,7 @@ def timeline_state(drafts: list[dict]) -> dict[str, Any]:
 
 def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
     return {
-        f"state_change:{draft['draft_id']}": _noul(
+        f"state_change:{draft['draft_id']}": noul(
             TIMELINE_QUESTION.format(draft_id=draft["draft_id"])
         )
         for draft in drafts
@@ -200,5 +191,4 @@ def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
 
 def drop_timeline(answers: dict[str, Answer], draft: dict) -> bool:
     """An explicit no drops the entry; unsure or no answer keeps it."""
-    answer = answers.get(f"state_change:{draft['draft_id']}")
-    return answer is not None and answer.value != "unsure" and not answer.is_yes
+    return not answered_yes(answers, f"state_change:{draft['draft_id']}", default=True)

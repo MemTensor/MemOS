@@ -14,7 +14,7 @@ from .add_evidence import strong_anchor_keys, unwitnessed_tokens
 from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
 from .config import enabled_entry_types
-from .judge import ModelError
+from .judge import ModelError, answered_yes, noul
 from .types import stable_uuid, time_key
 
 
@@ -1394,12 +1394,9 @@ def _formation_gate(hub: ModelHub, pending: list[dict], topics: list[dict]) -> b
                 str(topic.get("topic_name") or "") for topic in topics if topic.get("topic_name")
             ][:100],
         },
-        {"new_work": {"type": "noul", "question": _FORMATION_GATE_QUESTION}},
+        {"new_work": noul(_FORMATION_GATE_QUESTION)},
     )
-    answer = answers.get("new_work")
-    if answer is None or answer.value == "unsure":
-        return True
-    return answer.is_yes
+    return answered_yes(answers, "new_work", default=True)
 
 
 def _form(
