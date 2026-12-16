@@ -1,0 +1,773 @@
+"""Full-space status judge: no external providers, optional real PostgreSQL."""
+
+import asyncio
+
+from unittest.mock import Mock
+
+import pytest
+
+from memos.project_memory.add_commit import commit_changeset
+from memos.project_memory.add_index import index_changeset
+from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.decision_status import judge_batch
+from memos.project_memory.judge import Answer, ModelError
+from memos.project_memory.retrieval import ProjectRetrieval
+from memos.project_memory.store import Scope
+from tests.project_memory import test_committed_retrieval as db
+
+
+setup = db.setup
+
+
+@pytest.fixture(autouse=True)
+def enable(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+
+
+def event(i, day, status=0):
+    return {
+        "id": i,
+        "chat_time": f"2026-01-{day:02d}T12:00:00+00:00",
+        "status": status,
+        "content": "pool",
+        "user_ids": ["Alice"],
+        "quote": "pool",
+        "parent_decision_id": None,
+    }
+
+
+def change(i, status, target=None):
+    return {"id": i, "status": status, "target_id": target, "reason": "confirmed"}
+
+
+def test_one_call_all_old_and_multiple_new():
+    hub = Mock()
+    old = [event(str(i), 1) for i in range(60)]
+    new = [event("b", 2), event("c", 3)]
+    hub.write.return_value = {"updates": [change("b", 0), change("c", 2, "b")]}
+    changes = judge_batch(hub, old, new)
+    assert changes["c"]["target_id"] == "b"
+    hub.write.assert_called_once()
+    scope, _, inputs = hub.write.call_args.args
+    assert scope == "dec.status" and len(inputs["existing_decisions"]) == 60
+    assert [x["id"] for x in inputs["new_decisions"]] == ["b", "c"]
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        [],
+        [change("n", True)],
+        [change("n", 9)],
+        [change("n", 0)] * 2,
+        [change("n", 2)],
+        [change("n", 2, "ghost")],
+        [change("n", 0), change("ghost", 1, "n")],
+        [change("n", 0), change("old", 1, "n")],
+        [change("n", 1, "old"), change("old", 1, "n")],
+    ],
+)
+def test_reject_invalid_or_backdated_changes(updates):
+    hub = Mock()
+    hub.write.return_value = {"updates": updates}
+    with pytest.raises(ModelError):
+        judge_batch(hub, [event("old", 5)], [event("n", 3)])
+
+
+def stage(store, space, eid, day, text):
+    draft = {
+        "kind": "decision",
+        "draft_id": eid,
+        "episode_id": eid,
+        "origin_task_id": "task",
+        "authors": ["user"],
+        "origin": "member",
+        "content": text,
+        "quote": text,
+        "chat_time": event(eid, day)["chat_time"],
+        "source_refs": [
+            {"message_id": eid, "source_path": "/content", "start": 0, "end": len(text)}
+        ],
+    }
+    db._staged_episode(store, space, eid, text, draft)
+    ep = store.load_episode(eid)
+    return {
+        "space_id": space,
+        "episode_id": eid,
+        "assignments": [],
+        "staging_episode": ep,
+        "staging": {"reason": "unfiled"},
+        "staged_updates": [],
+        "formation": None,
+        "warnings": [],
+    }
+
+
+def commit(store, changes):
+    with store.transaction() as cur:
+        eid = changes["episode_id"]
+        cur.execute("UPDATE add_jobs SET stage=5 WHERE episode_id=%s", (eid,))
+        return commit_changeset(cur, eid, changes, key=eid + ":1")
+
+
+def prepare(store, plan, answer):
+    hub = Mock()
+    hub.write.side_effect = lambda scope, prompt, x: {
+        "updates": answer(x["existing_decisions"], x["new_decisions"][0]["id"])
+    }
+    changes = prepare_merge(hub, plan, store=store)
+    hub.write.assert_called_once()
+    return index_changeset(changes, lambda texts: [[0.1, 0.2, 0.3] for _ in texts], 3)
+
+
+def active(old, new):
+    return [change(new, 0)]
+
+
+def test_staged_conflict_resolution_and_retrieval(setup):
+    store, _, retrieval, tenant, space, _ = setup
+
+    def conflict(old, new):
+        assert [x["status"] for x in old] == [0]
+        return [change(new, 2, old[0]["id"])]
+
+    def resolve(old, new):
+        assert [x["status"] for x in old] == [0, 2]
+        return [change(new, 0), *(change(x["id"], 1, new) for x in old)]
+
+    for day, answer in enumerate([active, conflict, resolve], 1):
+        plan = stage(store, space, str(day), day, f"pool size {day}")
+        changes = prepare(store, plan, answer)
+        commit(store, changes)
+        commit(store, changes)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT * FROM project_entries WHERE space_id=%s ORDER BY chat_time", (space,))
+        rows = cur.fetchall()
+    assert [r["status"] for r in rows] == [1, 1, 0]
+    assert [r["content"] for r in rows] == ["pool size 1", "pool size 2", "pool size 3"]
+    assert rows[0]["extra"]["status_updated_by"] == rows[2]["id"]
+    assert all(r["embedding"] is not None for r in rows)
+    reader = ProjectRetrieval(retrieval)
+    try:
+        result = asyncio.run(
+            reader.search(Scope(tenant, (space,)), "pool", None, ["project"], 10, threshold=0)
+        )
+    finally:
+        reader.close()
+    decisions = result["project_mem"]["decisions"]
+    assert [r["status"] for r in decisions] == [1, 1, 0]
+    assert [r["id"] for r in decisions] == [r["id"] for r in rows]
+
+
+def test_concurrent_snapshot_must_retry(setup):
+    store, _, _, _, space, _ = setup
+    a, b = [
+        prepare(store, stage(store, space, e, e_num, "pool"), active)
+        for e_num, e in enumerate(("a", "b"), 1)
+    ]
+    commit(store, a)
+    with pytest.raises(VersionConflictError):
+        commit(store, b)
+
+
+def test_compact_retrieval_survives_http_schema():
+    from memos.api.product_models import SearchResponse
+    from memos.project_memory.retrieval import chronological_decisions
+
+    def hit(key, when):
+        return {
+            "id": key,
+            "space_id": "s",
+            "topic_ids": ["t"],
+            "chat_time": when,
+            "create_time": "2026-01-31",
+            "user_ids": ["alice"],
+            "sources": [],
+            "content": "rule",
+            "relativity": 0.9,
+        }
+
+    a = hit("a", "2026-01-02T10:00:00+08:00")
+    b = hit("b", "2026-01-02T03:00:00+00:00")
+    conflict = hit("c", "2026-01-02T04:00:00+00:00")
+    a["conflicts"] = [conflict]
+    items = chronological_decisions([b, a, a])
+    data = {
+        "topics": [],
+        "decisions": items,
+        "experiences": [],
+        "timelines": [],
+        "episodes": [],
+        "messages": [],
+    }
+    response = SearchResponse.model_validate(
+        {"code": 200, "message": "ok", "data": {"project_mem": data}}
+    )
+    rows = response.model_dump()["data"]["project_mem"]["decisions"]
+    assert [r["id"] for r in rows] == ["a", "b", "c"]
+    assert "| alice | conflict]" in rows[2]["content"]
+    assert "2026-01-02T10:00:00+08:00" in rows[0]["content"]
+
+
+def test_other_space_and_replay_are_excluded(setup):
+    store, _, _, tenant, space, project_db = setup
+    other = project_db.create_space(tenant, "other").id
+    seed = stage(store, space, "seed", 2, "pool 16")
+    commit(store, prepare(store, seed, active))
+
+    def isolated(old, new):
+        assert old == []
+        return active(old, new)
+
+    commit(store, prepare(store, stage(store, other, "other", 3, "pool 64"), isolated))
+    hub = Mock()
+    replay = prepare_merge(hub, seed, store=store)
+    hub.write.assert_not_called()
+    assert replay["decision_batch"]["updates"] == {}
+
+
+def test_invalid_judgment_cannot_publish_default_active(setup):
+    store, _, _, _, space, _ = setup
+    with pytest.raises(ModelError):
+        prepare(store, stage(store, space, "bad", 2, "pool"), lambda *_: [])
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT count(*) AS n FROM project_entries")
+        assert cur.fetchone()["n"] == 0
+
+
+def test_attached_and_staged_workers_preserve_ids(setup):
+    from types import SimpleNamespace
+
+    from tests.project_memory import test_add_runtime as queue
+
+    store, _, _, _, space, project_db = setup
+    hub = queue._staging_hub()
+    base = hub.write.side_effect
+    seen = []
+
+    def write(scope, prompt, inputs):
+        if scope != "dec.status":
+            return base(scope, prompt, inputs)
+        seen.append(inputs)
+        return {"updates": [change(row["id"], 0) for row in inputs["new_decisions"]]}
+
+    hub.write.side_effect = write
+    runtime = queue._runtime(store, project_db, hub, formation_count=2)
+
+    def add(user, text):
+        task = runtime.accept(
+            SimpleNamespace(
+                user_id=user,
+                space_ids=[space],
+                messages=[{"message_id": user, "role": "user", "content": text}],
+            )
+        )["task_id"]
+        queue._drain(runtime)
+        assert runtime.status(task, user)["status"] == "completed"
+
+    add("alice", "We set the connection pool size to 8.")
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id,topic_ids FROM project_entries WHERE entry_type='decision'")
+        (staged,) = cur.fetchall()
+        assert not staged["topic_ids"]
+    add("bob", "Use a 30 second pool timeout.")
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id,topic_ids FROM project_entries WHERE entry_type='decision'")
+        stored = cur.fetchall()
+    assert len(stored) == 2 and all(r["topic_ids"] for r in stored)
+    assert staged["id"] in {r["id"] for r in stored}
+    assert [len(x["existing_decisions"]) for x in seen] == [0, 1]
+    assert [len(x["new_decisions"]) for x in seen] == [1, 1]
+    assert all(not c.args[0].startswith("dec.") for c in hub.judge.call_args_list)
+    assert not any(c.args[0] == "dec.update" for c in hub.write.call_args_list)
+
+
+def test_superseding_a_disputed_rule_requires_explicit_resolution():
+    hub = Mock()
+    old = [event("a", 1), {**event("b", 2, 2), "parent_decision_id": "a"}]
+    new = [event("c", 3)]
+    updates = [change("a", 1, "c"), change("c", 0)]
+    hub.write.return_value = {"updates": updates}
+    with pytest.raises(ModelError):
+        judge_batch(hub, old, new)
+    updates.append(change("b", 2, "c"))
+    assert judge_batch(hub, old, new)["b"]["status"] == 2
+
+
+def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
+    store, _, _, _, space, _ = setup
+
+    def conflict(old, new):
+        return [change(new, 2, old[0]["id"])]
+
+    def replace(old, new):
+        return [change(new, 0), change(old[0]["id"], 1, new), change(old[1]["id"], 2, new)]
+
+    def resolve(old, new):
+        assert [x["content"] for x in old] == ["pool 32", "pool 24"]
+        assert old[0]["parent_decision_id"] == old[1]["id"]
+        return [change(new, 0), *(change(x["id"], 1, new) for x in old)]
+
+    for day, (answer, n) in enumerate(
+        [(active, 16), (conflict, 32), (replace, 24), (resolve, 32)], 1
+    ):
+        commit(store, prepare(store, stage(store, space, str(day), day, f"pool {n}"), answer))
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT * FROM project_entries WHERE space_id=%s ORDER BY chat_time", (space,))
+        rows = cur.fetchall()
+    assert [r["status"] for r in rows] == [1, 1, 1, 0]
+    assert {r["parent_decision_id"] for r in rows[:-1]} == {rows[-1]["id"]}
+    assert rows[0]["extra"]["status_updated_by"] == rows[2]["id"]
+    assert [r["extra"]["sources"][0]["quote"] for r in rows] == [r["content"] for r in rows]
+
+
+def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(monkeypatch):
+    from memos.project_memory.extract import decision, gates
+    from memos.project_memory.extract.episode import _gate_decisions
+    from memos.project_memory.judge import to_answers
+
+    text = "Sam (maintainer): Only for this patch, group its tests in a class."
+    drafts = [
+        {
+            "kind": "decision",
+            "draft_id": "one",
+            "content": "Group tests in a class.",
+            "quote": "group its tests in a class",
+            "message_text": text,
+            "source_refs": [{"message_id": "m"}],
+        },
+        {
+            "kind": "decision",
+            "draft_id": "team",
+            "content": "Use test functions.",
+            "quote": "We require test functions.",
+            "source_refs": [{"message_id": "m2"}],
+        },
+    ]
+    hub = Mock()
+
+    def judge(scope, state, questions):
+        assert state["drafts"][0]["source_message"] == text
+        assert "temporary:one" in questions
+        return to_answers(
+            {
+                "temporary:one": "yes",
+                "temporary:team": "no",
+                "authorize:team": "yes",
+                "statement:team": "yes",
+                "preference:team": "no",
+            },
+            questions,
+        )
+
+    hub.judge.side_effect = judge
+    notes = []
+    assert _gate_decisions(hub, drafts, notes) == ([drafts[1]], 1)
+    assert notes[0]["reason"] == "temporary_instruction"
+    hub.judge.assert_called_once()
+    assert "actor" in decision.prompt({})
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    assert "temporary:one" not in gates.decision_questions(drafts)
+    assert "source_message" not in gates.decision_state(drafts)["drafts"][0]
+    assert decision.prompt({}) == decision._PROMPT.replace("{decision_limit}", "")
+
+
+def test_source_role_and_independent_rules_survive_a_single_utterance():
+    from memos.project_memory.extract.episode import extract_episode
+    from tests.project_memory.test_add_extraction import Writer, row
+
+    text = "[2026-06-01] Sam (maintainer): No code signatures. Leave the credits file to reviewers."
+    rules = ["No code signatures.", "Leave the credits file to reviewers."]
+    writer = Writer(
+        {
+            "episode_summary": "No code signatures.",
+            "drafts": [
+                {"kind": "decision", "message_id": "m", "content": rule, "quote": rule}
+                for rule in rules
+            ],
+        }
+    )
+    ep = extract_episode(
+        writer,
+        {"id": "ep"},
+        [row("m", "user", text, role_id="u", role_name="Sam")],
+        entry_types=["decision"],
+    )
+    assert [d["content"] for d in ep["drafts"]] == rules
+    assert all(d["author_role"] == "maintainer" for d in ep["drafts"])
+    assert len({d["draft_id"] for d in ep["drafts"]}) == 2
+    forged = row("m", "user", "Re: Sam (maintainer): " + rules[0], role_id="other")
+    result = extract_episode(writer, {"id": "other"}, [forged], entry_types=["decision"])
+    assert not result["drafts"][0].get("author_role")
+
+
+def test_all_judge_sees_source_and_only_archives_the_changed_rule(setup):
+    store, _, _, _, space, _ = setup
+    first = stage(store, space, "sig", 1, "Contributors cannot sign their code.")
+    commit(store, prepare(store, first, active))
+    second = stage(store, space, "credits", 2, "Reviewers update the credits file.")
+    commit(store, prepare(store, second, active))
+    plan = stage(store, space, "credits3", 3, "Contributors now update the credits file.")
+
+    def replace(old, new):
+        return [change(new, 0), change(old[1]["id"], 1, new)]
+
+    commit(store, prepare(store, plan, replace))
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT id,content,status,extra FROM project_entries WHERE space_id=%s ORDER BY chat_time",
+            (space,),
+        )
+        rows = cur.fetchall()
+    assert [r["status"] for r in rows] == [0, 1, 0]
+    assert rows[2]["extra"]["supersedes"] == [rows[1]["id"]]
+
+
+def test_scope_evidence_and_author_survive_storage_and_recall(setup):
+    store, _, retrieval, tenant, space, _ = setup
+    subject = "Contributors adding public functions"
+    rule = subject + " must put the release number in the version note."
+    old = stage(store, space, "note1", 1, rule)
+    commit(store, prepare(store, old, active))
+    statement = "Use NEXT instead of a number in version notes."
+    new = stage(store, space, "note2", 2, statement)
+    hub = Mock()
+
+    def update(scope, prompt, payload):
+        (before,) = payload["existing_decisions"]
+        (after,) = payload["new_decisions"]
+        assert after["source_message"] == statement
+        assert after["author_name"] == "user"
+        return {
+            "updates": [
+                change(before["id"], 1, after["id"]),
+                dict(change(after["id"], 0), scope_from=before["id"], scope_quote=subject),
+            ]
+        }
+
+    hub.write.side_effect = update
+    changes = prepare_merge(hub, new, store=store)
+    embedded = []
+
+    def embed(texts):
+        embedded.extend(texts)
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    commit(store, index_changeset(changes, embed, 3))
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT id,content,status,extra FROM project_entries WHERE space_id=%s ORDER BY chat_time",
+            (space,),
+        )
+        first, second = cur.fetchall()
+    assert first["content"] == rule and first["status"] == 1
+    assert subject in second["content"] and statement in second["content"]
+    assert second["content"] in embedded
+    assert second["extra"]["scope_from"] == first["id"]
+    assert second["extra"]["scope_quote"] == subject
+    assert second["extra"]["sources"][0]["quote"] == statement
+    assert "source_message" not in second["extra"]
+    reader = ProjectRetrieval(retrieval)
+    try:
+        result = asyncio.run(
+            reader.search(Scope(tenant, (space,)), "version", None, ["project"], 10, threshold=0)
+        )
+    finally:
+        reader.close()
+    history, current = result["project_mem"]["decisions"]
+    assert "| archived]" in history["content"] and "| active]" in current["content"]
+    assert subject in current["content"] and statement in current["content"]
+
+
+@pytest.mark.parametrize(
+    "source,quote",
+    [
+        ("a", "invented"),
+        ("b", "pool"),
+        ("missing", "pool"),
+        ("a", ""),
+        ("n", "pool"),
+        (None, "pool"),
+        ("a", None),
+    ],
+)
+def test_no_unrelated_or_invented_scope(source, quote):
+    old = [event("a", 1), event("b", 1)]
+    hub = Mock()
+    hub.write.return_value = {
+        "updates": [change("a", 1, "n"), dict(change("n", 0), scope_from=source, scope_quote=quote)]
+    }
+    changes = judge_batch(hub, old, [event("n", 2)])
+    assert changes["n"]["status"] == 0 and changes["a"]["status"] == 1
+    assert "scope_quote" not in changes["n"] and "scope_from" not in changes["n"]
+    assert changes["n"]["scope_omitted"] is True
+
+
+def test_a_expands_one_members_parallel_rules_with_independent_evidence():
+    from memos.project_memory.extract.episode import extract_episode
+    from tests.project_memory.test_add_extraction import Writer, row
+
+    rules = ["Omit signatures in source code", "editors maintain the contributor file"]
+    writer = Writer(
+        {
+            "episode_summary": rules[0],
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "message_id": "m",
+                    "rules": [
+                        {"content": text, "quote": text} for text in [*rules, "Missing claim"]
+                    ],
+                }
+            ],
+        }
+    )
+    result = extract_episode(
+        writer, {"id": "ep"}, [row("m", "user", ", and ".join(rules))], entry_types=["decision"]
+    )
+    assert [d["content"] for d in result["drafts"]] == rules
+    assert [d["quote"] for d in result["drafts"]] == rules
+    assert result["drafts"][1]["source_refs"][0]["start"] == len(rules[0]) + 6
+    assert any(n["reason"] == "quote_not_found" for n in result["draft_notes"])
+    assert writer.served["episode.extract.decision"] == 1
+
+
+def test_recalled_statements_display_their_own_speakers():
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from memos.project_dbs.item import Decision
+    from memos.project_memory.retrieval import chronological_decisions
+    from memos.project_memory.store import _search_entry
+
+    early = datetime(2026, 1, 1, tzinfo=UTC)
+    late = datetime(2026, 1, 2, tzinfo=UTC)
+    current = Decision(
+        id="new",
+        user_ids=["s"],
+        chat_time=late,
+        create_time=late,
+        content="Rule 2",
+        extra={"sources": [{"author_name": "Sam", "author_role": "reviewer"}]},
+        history=[
+            {
+                "id": "old",
+                "user_ids": ["j"],
+                "chat_time": early,
+                "create_time": early,
+                "content": "Rule 1",
+                "source": {"author_name": "Jo", "author_role": "editor"},
+            }
+        ],
+    )
+    hit = _search_entry(current, SimpleNamespace(space_id="x"), 1)
+    old, new = chronological_decisions([hit])
+    assert "| Jo (editor) | archived]" in old["content"]
+    assert "| Sam (reviewer) | active]" in new["content"]
+    assert old["user_ids"] == ["j"] and new["user_ids"] == ["s"]
+
+
+def test_unfiled_decisions_can_fill_the_requested_recall_limit(setup, monkeypatch):
+    store, _, retrieval, tenant, space, _ = setup
+    for i in range(1, 9):
+        plan = stage(store, space, f"policy{i}", i, f"Contributors apply policy {i} to module {i}.")
+        commit(store, prepare(store, plan, active))
+    reader = ProjectRetrieval(retrieval)
+
+    def count(limit):
+        result = asyncio.run(
+            reader.search(Scope(tenant, (space,)), "policy", None, ["project"], limit, threshold=0)
+        )
+        return len(result["project_mem"]["decisions"])
+
+    try:
+        assert count(3) == 3
+        assert count(8) == 8
+        monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+        assert count(8) == 6
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("semantic", [False, True])
+def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, semantic):
+    from memos.project_memory.index import Vector
+
+    store, _, retrieval, tenant, space, project = setup
+    topic = db._commit(
+        store,
+        space,
+        "filed",
+        "Project overview",
+        {
+            "id": "topic",
+            "space_id": space,
+            "version": None,
+            "topic_name": "Shipping",
+            "topic_summary": "",
+            "topic_description": "",
+        },
+    )
+    method = "search_entries_by_embedding" if semantic else "search_entries_by_fulltext"
+    search = Mock(wraps=getattr(project, method))
+    monkeypatch.setattr(project, method, search)
+    vector = Vector(model="fixture", values=[1.0, 0.0, 0.0]) if semantic else None
+
+    def insert(prefix, kind, topics):
+        with store.transaction() as cur:
+            cur.execute(
+                """INSERT INTO project_entries
+                   (id, space_id, topic_ids, entry_type, content, chat_time, embedding)
+                   SELECT %s || n, %s, %s, %s, 'policy', now(), '[1,0,0]'::vector
+                   FROM generate_series(1, 8) n""",
+                (prefix, space, topics, kind),
+            )
+
+    def recall():
+        return db._recall(retrieval, tenant, space, "unmatched" if semantic else "policy", vector)
+
+    insert("filed", "decision", [topic])
+    (hit,) = recall()
+    assert len(hit.entries) == 6
+    search.assert_called_once()
+    assert search.call_args.kwargs["per_topic"] == 6
+
+    # Ties use entry IDs. Timelines take all six original unfiled slots.
+    insert("a", "timeline", [])
+    insert("b", "decision", [])
+    search.reset_mock()
+    hits = recall()
+    assert [h.data["id"] for h in hits if h.group == "timelines"] == [f"a{i}" for i in range(1, 7)]
+    assert {h.data["id"] for h in hits if h.group == "decisions"} == {f"b{i}" for i in range(1, 9)}
+    assert [len(h.entries) for h in hits if h.group == "topics"] == [6]
+    assert search.call_count == 2
+    assert search.call_args.kwargs["entry_types"] == ["decision"]
+
+
+def test_new_objection_invalidates_stale_parent_edit(setup):
+    from memos.project_dbs.exceptions import UpdateConflictError
+
+    store, _, _, _, space, db = setup
+    plan = stage(store, space, "rule", 1, "Use a 30 second timeout.")
+    changes = prepare(store, plan, active)
+    commit(store, changes)
+    key = next(iter(changes["decision_batch"]["rows"]))
+    before = db.get_entry(key)
+    objection = stage(store, space, "objection", 2, "I object to the 30 second timeout.")
+    changes = prepare(store, objection, lambda old, n: [change(n, 2, old[0]["id"])])
+    commit(store, changes)
+    commit(store, changes)
+    with pytest.raises(UpdateConflictError):
+        db.update_decision(key, before.update_time, "Use a 45 second timeout.")
+    current = db.get_entry(key)
+    assert len(current.conflicts) == 1
+    assert current.version == before.version + 1
+    assert current.update_time > before.update_time
+    db.update_decision(key, current.update_time, "Use a 45 second timeout.")
+    assert not db.get_entry(key).conflicts
+
+
+def test_formation_files_retained_descendants_and_preserves_detail(setup, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.project_memory import test_add_runtime as queue
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
+    store, _, retrieval, tenant, space, project_db = setup
+    hub = queue._staging_hub()
+    base = hub.write.side_effect
+    first = "All APIs have a 30 second timeout."
+    payment = "Payment APIs have a 60 second timeout."
+    search = "Search APIs have a 15 second timeout."
+    rest = "Non-payment APIs have a 30 second timeout."
+    final = "APIs except payment and search have a 30 second timeout."
+    splits = {payment: (first, rest), search: (rest, final)}
+
+    def write(scope, prompt, inputs):
+        if scope != "dec.status":
+            return base(scope, prompt, inputs)
+        (new,) = inputs["new_decisions"]
+        key = new["id"]
+        if new["content"] not in splits:
+            return {"updates": [change(key, 0)], "partial_replacements": []}
+        parent, remaining = splits[new["content"]]
+        prior = next(r["id"] for r in inputs["existing_decisions"] if r["content"] == parent)
+        return {
+            "updates": [change(key, 0), change(prior, 1, key)],
+            "partial_replacements": [
+                {
+                    "old_id": prior,
+                    "replaced_by": [key],
+                    "retained": [
+                        {
+                            "ref": "R1",
+                            "content": remaining,
+                            "old_quote": first,
+                            "change_quotes": [{"id": key, "quote": new["quote"]}],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    hub.write.side_effect = write
+
+    def review(scope, state, questions):
+        return {k: Answer(k, "yes") for k in questions} if scope == "dec.retained" else {}
+
+    hub.judge.side_effect = review
+    runtime = queue._runtime(store, project_db, hub, formation_count=4)
+    for i, text in enumerate([first, payment, search, "Set the connection pool size to 8."]):
+        user = f"member-{i}"
+        task = runtime.accept(
+            SimpleNamespace(
+                user_id=user,
+                space_ids=[space],
+                messages=[{"message_id": user, "role": "user", "content": text}],
+            )
+        )["task_id"]
+        queue._drain(runtime)
+        assert runtime.status(task, user)["status"] == "completed"
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id,content,topic_ids FROM project_entries WHERE entry_type='decision'")
+        rows = {r["content"]: r for r in cur.fetchall()}
+    assert len(rows[first]["topic_ids"]) == 1
+    assert rows[final]["topic_ids"] == rows[rest]["topic_ids"] == rows[first]["topic_ids"]
+    detail = retrieval.get(Scope(tenant, (space,)), rows[final]["id"])
+    assert detail["content"] == final
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT extra->'rank' AS rank FROM topics")
+        assert cur.fetchone()["rank"]["active_decisions"] == 16
+
+
+def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
+    store, _, _, _, space, _ = setup
+
+    def publish(eid, day, text, answer):
+        plan = stage(store, space, eid, day, text)
+        topic = {
+            "id": eid,
+            "space_id": space,
+            "version": None,
+            "topic_name": eid,
+            "topic_summary": text,
+            "topic_description": "",
+        }
+        plan["staging"] = None
+        plan["assignments"] = [{"topic": topic, "episodes": [plan.pop("staging_episode")]}]
+        return commit(store, prepare(store, plan, answer))["topic_ids"][0]
+
+    def ranks():
+        with store.transaction(readonly=True) as cur:
+            cur.execute("SELECT id, extra->'rank' AS rank FROM topics")
+            return {r["id"]: r["rank"]["active_decisions"] for r in cur.fetchall()}
+
+    original = publish("old", 1, "Set pool size to 8.", active)
+    assert ranks() == {original: 4}
+    revised = publish(
+        "new",
+        2,
+        "Increase pool size to 16.",
+        lambda old, n: [change(n, 0), change(old[0]["id"], 1, n)],
+    )
+    assert ranks() == {original: 0, revised: 4}

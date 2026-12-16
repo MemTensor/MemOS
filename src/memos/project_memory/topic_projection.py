@@ -6,7 +6,7 @@ from typing import Any
 from memos.project_dbs.evidence import source_records
 
 from .add_entry_fields import experience_retired, experience_status
-from .index import Topic
+from .index import Decision, Entry, Experience, Topic
 from .types import time_key
 
 
@@ -44,33 +44,32 @@ def _experience_order(item: dict) -> tuple:
     )
 
 
-def topic_snapshot(row: dict) -> Topic:
-    """The public Topic view of a committed topic, with entries in detail order."""
-    from .add_index import topic_item_content
+def entry_snapshot(kind: str, item: dict) -> Entry | None:
+    """Project a single entry with or without a Topic, keeping its own evidence."""
+    if kind == "decision":
+        return Decision.model_validate(
+            {
+                "id": item["id"],
+                **_statement(item, "update_time"),
+                "user_labels": item.get("user_labels") or {},
+                "history": [
+                    {
+                        **_statement(h, "reason"),
+                        "change_sources": source_records(h, "change_source")
+                        or source_records(h, "change_sources"),
+                    }
+                    for h in item.get("history") or []
+                ],
+                "conflicts": [_statement(c) for c in item.get("conflicts") or []],
+            }
+        )
+    if kind == "experience":
+        from .add_index import topic_item_content
 
-    decisions = [
-        {
-            "id": item["id"],
-            **_statement(item, "update_time"),
-            "user_labels": item.get("user_labels") or {},
-            "history": [
-                {
-                    **_statement(h, "reason"),
-                    "change_sources": source_records(h, "change_source")
-                    or source_records(h, "change_sources"),
-                }
-                for h in item.get("history") or []
-            ],
-            "conflicts": [_statement(c) for c in item.get("conflicts") or []],
-        }
-        for item in sorted(row["decisions"] or [], key=_decision_order)
-    ]
-    experiences = []
-    for item in sorted(row["experiences"] or [], key=_experience_order):
         if experience_retired(item):
-            continue
+            return None
         card = item.get("card") or {}
-        experiences.append(
+        return Experience.model_validate(
             {
                 "id": item["id"],
                 "content": item.get("content") or topic_item_content("experience", item) or "",
@@ -84,10 +83,24 @@ def topic_snapshot(row: dict) -> Topic:
                 "sources": source_records(item),
             }
         )
+    return Entry(id=item["id"], **_statement(item)) if item.get("id") else None
+
+
+def topic_snapshot(row: dict) -> Topic:
+    """The public Topic view of a committed topic, with entries in detail order."""
+    decisions = [
+        entry_snapshot("decision", item)
+        for item in sorted(row["decisions"] or [], key=_decision_order)
+    ]
+    experiences = [
+        projected
+        for item in sorted(row["experiences"] or [], key=_experience_order)
+        if (projected := entry_snapshot("experience", item)) is not None
+    ]
     timeline = [
-        {"id": item["id"], **_statement(item)}
+        projected
         for item in sorted(row["timeline"] or [], key=lambda item: time_key(item.get("time")))
-        if item.get("id")
+        if (projected := entry_snapshot("timeline", item)) is not None
     ]
     return Topic.model_validate(
         {

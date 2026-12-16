@@ -101,10 +101,10 @@ def test_entry_status_and_child_row_checks(cur):
     assert [r[0] for r in cur.fetchall()] == ["x1"]  # children cascaded
 
 
-def test_entries_cascade_with_topic(cur):
+def test_forgetting_the_last_topic_removes_entries_and_children(cur):
     entry(cur, "d1")
     entry(cur, "a1", status=1, parent="d1")
-    forget_topics(cur, ["t1"], S)
+    forget_topics(cur, ["t1"], schema=S)
     cur.execute(f"DELETE FROM {S}.topics WHERE id = 't1'")
     cur.execute(f"SELECT count(*) FROM {S}.project_entries")
     assert cur.fetchone()[0] == 0
@@ -129,10 +129,10 @@ def test_episode_ranges_do_not_overlap(cur):
     violates(cur, "ExclusionViolation", insert, ("e4", 5, 7))
     violates(cur, "ExclusionViolation", insert, ("e5", 2, 3))
     violates(cur, "CheckViolation", insert, ("e6", 9, 8))
-    forget_topics(cur, ["t1"], S)
+    forget_topics(cur, ["t1"], schema=S)
     cur.execute(f"DELETE FROM {S}.topics WHERE id = 't1'")
     cur.execute(f"SELECT topic_ids FROM {S}.episodes WHERE id = 'e1'")
-    assert cur.fetchone() == ([],)  # removing the last Topic keeps the Episode
+    assert cur.fetchone() == ([],)  # the unfiled Episode remains
 
 
 MESSAGE_ROW = f"""INSERT INTO {S}.messages (id, project_id, conversation_key, message_id,

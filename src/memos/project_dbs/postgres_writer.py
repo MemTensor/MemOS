@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
+from memos.project_dbs import sql
 from memos.project_dbs.exceptions import (
     EntryNotFoundError,
     SpaceClearedError,
@@ -40,23 +41,19 @@ from memos.project_dbs.item import (
     TopicCreate,
     TopicUpdate,
 )
-from memos.project_dbs.postgres_rows import SCHEMA
 from memos.project_dbs.ranking import RankSignals, rank_time
+from memos.project_dbs.sql import SCHEMA
 
 
 EXPERIENCE_SEPARATOR = "｜"
 _CARD_COLUMNS = {"id", "content", "chat_time", "user_ids", "embedding"}
 
-_INSERT_ENTRY = """INSERT INTO {schema}.project_entries (id, topic_ids, space_id, entry_type,
-        status, parent_decision_id, content, chat_time, user_ids, extra, embedding,
-        create_time, update_time) VALUES %s"""
 # Lanes in the order they are applied; each is one entry type.
 LANES: tuple[Literal["timeline", "experience", "decision"], ...] = (
     "timeline",
     "experience",
     "decision",
 )
-_ENTRY_TEMPLATE = "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s)"
 
 
 @contextmanager
@@ -236,11 +233,13 @@ def _insert_rows(
     if rows:
         from psycopg2.extras import execute_values
 
-        sql = _INSERT_ENTRY.format(schema=schema)
-        if skip_existing:
-            sql += " ON CONFLICT (id) DO NOTHING"
         # Parents precede their children, and each page finishes before the next starts.
-        execute_values(cur, sql, rows, template=_ENTRY_TEMPLATE)
+        execute_values(
+            cur,
+            sql.insert_entries(schema, skip_existing=skip_existing),
+            rows,
+            template=sql.ENTRY_TEMPLATE,
+        )
 
 
 def new_entry_id(entry_type: str) -> str:
@@ -323,11 +322,12 @@ def write_unfiled_entries(
     with tuple_cursor(cursor) as cur:
         stamp = now
         if stamp is None:
-            cur.execute("SELECT clock_timestamp()")
+            cur.execute(sql.CURRENT_TIME)
             stamp = cur.fetchone()[0]
         rows = _new_rows(space_id, None, entries, stamp)
         _insert_rows(cur, rows, schema)
-    return [row[0] for row in rows if row[6] is None]
+    # _new_rows puts the inputs first, followed by their history and conflict rows.
+    return [row[0] for row in rows[: len(entries)]]
 
 
 def _replace_children(
@@ -344,10 +344,7 @@ def _replace_children(
     ARCHIVED (status 1) and gains the reason and change_source, instead of a new row being
     inserted. A member supports at most one conclusion, so the current row and the conflict
     rows cannot share a user (the ChangeSet gate)."""
-    cur.execute(
-        f"SELECT id, status FROM {schema}.project_entries WHERE parent_decision_id = %s",
-        (decision.id,),
-    )
+    cur.execute(sql.child_statuses(schema), (decision.id,))
     existing = dict(cur.fetchall())
     kept = [c for c in decision.conflicts if c.id is not None]
     for card in kept:
@@ -380,8 +377,7 @@ def _replace_children(
             "conflicting"
         )
     cur.execute(
-        f"""DELETE FROM {schema}.project_entries
-            WHERE parent_decision_id = %s AND status = %s AND NOT (id = ANY(%s))""",
+        sql.delete_conflicts(schema),
         (
             decision.id,
             int(EntryStatus.CONFLICT),
@@ -391,10 +387,7 @@ def _replace_children(
     for row_id, card in resolved.items():
         extra = card.model_dump(mode="json", exclude=_CARD_COLUMNS, exclude_none=True)
         cur.execute(
-            f"""UPDATE {schema}.project_entries
-                SET status = %s, extra = extra || %s::jsonb, version = version + 1,
-                    update_time = %s
-                WHERE id = %s AND status = %s""",
+            sql.resolve_conflict(schema),
             (
                 int(EntryStatus.ARCHIVED),
                 json.dumps(extra),
@@ -404,13 +397,7 @@ def _replace_children(
             ),
         )
     for card in kept:
-        cur.execute(
-            f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s,
-                    user_ids = %s, extra = %s::jsonb, embedding = %s::vector,
-                    version = version + 1, update_time = %s
-                WHERE id = %s""",
-            (*_card_values(card), stamp, card.id),
-        )
+        cur.execute(sql.update_conflict(schema), (*_card_values(card), stamp, card.id))
     for card in decision.conflicts:
         if card.id is None:
             new_rows.append(
@@ -431,11 +418,7 @@ def _overwrite_entry(
     change. Experiences may be retired or re-activated through status."""
     entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
     cur.execute(
-        f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s, user_ids = %s,
-                extra = %s::jsonb, embedding = %s::vector, status = %s, version = version + 1,
-                update_time = %s
-            WHERE id = %s AND %s = ANY(topic_ids) AND status = ANY(%s) AND entry_type = %s
-              AND parent_decision_id IS NULL""",
+        sql.overwrite_entry(schema),
         (content, chat_time, user_ids, extra, embedding, entry_status(entry), stamp, entry.id,
          topic_id, _overwritable(entry), entry_type),
     )  # fmt: skip
@@ -465,13 +448,9 @@ def _apply_lane(
     `entry_ids`, `reason`) instead of rolling back the lane: the other entries of this commit
     stand, and the caller can retry the failed ones."""
     ids = [entry.id for _, entry in upserts if entry.id]
-    stored: dict[str, tuple[str, int]] = {}
+    stored: dict[str, tuple[list[str], int]] = {}
     if ids:
-        cur.execute(
-            f"""SELECT id, topic_ids, version FROM {schema}.project_entries
-                WHERE id = ANY(%s) AND parent_decision_id IS NULL ORDER BY id FOR UPDATE""",
-            (ids,),
-        )
+        cur.execute(sql.lock_entries(schema), (ids,))
         stored = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
     rows: list[tuple] = []
     failures: list[dict[str, Any]] = []
@@ -506,8 +485,7 @@ def _apply_lane(
     _insert_rows(cur, rows, schema, skip_existing=lane == "timeline")
     for topic_id, entry_ids in deletes:  # ACTIVE rows of this type only; child rows cascade
         cur.execute(
-            f"""DELETE FROM {schema}.project_entries
-                WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s AND entry_type = %s""",
+            sql.delete_entries(schema, by_type=True),
             (topic_id, entry_ids, int(EntryStatus.ACTIVE), lane),
         )
     return failures
@@ -531,13 +509,13 @@ def _write_lanes(
         if not upserts and not deletes:
             continue
         savepoint = f"project_entry_lane_{lane}"
-        cur.execute(f"SAVEPOINT {savepoint}")
+        cur.execute(sql.savepoint(savepoint))
         try:
             failures.extend(_apply_lane(cur, space_id, lane, upserts, deletes, stamp, schema))
         except BaseException:
-            cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            cur.execute(sql.rollback_to(savepoint))
             raise
-        cur.execute(f"RELEASE SAVEPOINT {savepoint}")
+        cur.execute(sql.release(savepoint))
     return failures
 
 
@@ -554,11 +532,7 @@ def _create_topic(
     topic_id = f"topic_{uuid.uuid4().hex}"
     sources = merge_sources([], item.sources)
     cur.execute(
-        f"""INSERT INTO {schema}.topics (id, space_id, topic_name, topic_summary,
-                topic_description, sources, conversation_ids, embedding, anchors, anchor_keys,
-                first_chat_time, last_chat_time, create_time, update_time, commit_time)
-            VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::vector, %s::jsonb,
-                    %s::text[], %s, %s, %s, %s, %s)""",
+        sql.create_topic(schema),
         (
             topic_id,
             space_id,
@@ -594,19 +568,7 @@ def _update_topic(
     sources = merge_sources(current_sources, item.add_sources)
     anchors = None if item.anchors is None else [a.model_dump(mode="json") for a in item.anchors]
     cur.execute(
-        f"""UPDATE {schema}.topics SET
-                topic_summary = COALESCE(%s, topic_summary),
-                topic_description = COALESCE(%s, topic_description),
-                embedding = CASE WHEN %s THEN %s::vector ELSE embedding END,
-                anchors = COALESCE(%s::jsonb, anchors),
-                anchor_keys = COALESCE(%s::text[], anchor_keys),
-                sources = %s::jsonb,
-                conversation_ids = %s::text[],
-                last_chat_time = COALESCE(%s, last_chat_time),
-                update_time = %s,
-                commit_time = %s,
-                version = version + 1
-            WHERE id = %s AND space_id = %s AND version = %s""",
+        sql.update_topic(schema),
         (
             item.topic_summary,
             item.topic_description,
@@ -630,8 +592,7 @@ def _update_topic(
         )
     if item.delete_entry_ids:  # ACTIVE rows only; child rows cascade
         cur.execute(
-            f"""DELETE FROM {schema}.project_entries
-                WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s""",
+            sql.delete_entries(schema),
             (item.topic_id, list(item.delete_entry_ids), int(EntryStatus.ACTIVE)),
         )
     new = [e for e in item.upsert_entries if e.id is None]
@@ -656,22 +617,7 @@ def _merge_topic_header(
     sources = merge_sources(current[0], item.add_sources)
     anchors = merge_anchors(current[1], item.anchors or [])
     cur.execute(
-        f"""UPDATE {schema}.topics SET
-                version = version + CASE
-                    WHEN %s::text IS DISTINCT FROM topic_summary AND %s::text IS NOT NULL
-                      OR %s::text IS DISTINCT FROM topic_description AND %s::text IS NOT NULL
-                    THEN 1 ELSE 0 END,
-                topic_summary = COALESCE(%s, topic_summary),
-                topic_description = COALESCE(%s, topic_description),
-                embedding = CASE WHEN %s THEN %s::vector ELSE embedding END,
-                anchors = %s::jsonb,
-                anchor_keys = %s::text[],
-                sources = %s::jsonb,
-                conversation_ids = %s::text[],
-                last_chat_time = GREATEST(last_chat_time, COALESCE(%s, last_chat_time)),
-                update_time = %s,
-                commit_time = %s
-            WHERE id = %s AND space_id = %s""",
+        sql.merge_topic_header(schema),
         (
             item.topic_summary,
             item.topic_summary,
@@ -706,27 +652,13 @@ def forget_topics(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> No
     gone = list(topic_ids)
     # A child row follows its decision's Topics, so re-sync before anything is dropped: a
     # child that only listed a deleted Topic must not disappear while its decision stays.
-    cursor.execute(
-        f"""UPDATE {schema}.project_entries c SET topic_ids = p.topic_ids
-            FROM {schema}.project_entries p
-            WHERE c.parent_decision_id = p.id AND c.topic_ids && %s::text[]""",
-        (gone,),
-    )
+    cursor.execute(sql.sync_child_topics(schema), (gone,))
     # Entries whose every Topic goes away are removed here. An entry that is not filed into
     # any Topic (`topic_ids = '{}'`, a staged Episode's commit) is not a "leftover" of this
     # delete: the empty array is contained in every array, so it is excluded explicitly.
-    cursor.execute(
-        f"""DELETE FROM {schema}.project_entries
-            WHERE cardinality(topic_ids) > 0 AND topic_ids <@ %s::text[]""",
-        (gone,),
-    )
+    cursor.execute(sql.delete_orphans(schema), (gone,))
     for table in ("project_entries", "episodes"):
-        cursor.execute(
-            f"""UPDATE {schema}.{table}
-                SET topic_ids = ARRAY(SELECT x FROM unnest(topic_ids) AS x WHERE x <> ALL(%s::text[]))
-                WHERE topic_ids && %s::text[]""",
-            (gone, gone),
-        )
+        cursor.execute(sql.unlink_topics(schema, table), (gone, gone))
 
 
 def write_change_set(
@@ -755,10 +687,7 @@ def write_change_set(
     (`Entry.version`, the version it was read at). Creates keep their entries' ids too."""
     space_id = change_set.space_id
     with tuple_cursor(cursor) as cur:
-        cur.execute(
-            f"SELECT clear_time FROM {schema}.spaces WHERE id = %s FOR KEY SHARE",
-            (space_id,),
-        )
+        cur.execute(sql.space_clear_time(schema), (space_id,))
         row = cur.fetchone()
         if row is None:
             raise SpaceNotFoundError(f"Space not found: {space_id}")
@@ -772,14 +701,13 @@ def write_change_set(
             # Lock in id order so concurrent change sets cannot deadlock on each other; writers
             # of one topic take turns here, which also serializes its decision lane.
             cur.execute(
-                f"""SELECT id, sources, anchors FROM {schema}.topics WHERE id = ANY(%s)
-                    AND space_id = %s ORDER BY id FOR NO KEY UPDATE""",
+                sql.lock_topics(schema),
                 (sorted({u.topic_id for u in change_set.updates}), space_id),
             )
             for topic_id, sources, anchors in cur.fetchall():
                 current_sources[topic_id], current_anchors[topic_id] = sources, anchors
         if now is None:
-            cur.execute("SELECT clock_timestamp()")
+            cur.execute(sql.CURRENT_TIME)
             now = cur.fetchone()[0]
 
         results = []
@@ -807,29 +735,6 @@ def write_change_set(
     return results
 
 
-_RANK_SIGNALS = """
-SELECT t.id, t.last_chat_time,
-    (SELECT count(*) FROM {schema}.project_entries e
-        WHERE t.id = ANY(e.topic_ids) AND e.status = 2),
-    (SELECT count(*) FROM {schema}.project_entries e
-        WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'decision' AND e.status = 0),
-    (SELECT count(*) FROM {schema}.project_entries e
-        WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'experience' AND e.status = 0
-          AND e.extra->>'exp_status' = 'verified'),
-    (SELECT count(DISTINCT m.u) FROM (
-        SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
-            WHERE t.id = ANY(e.topic_ids) AND e.status = 0
-        UNION ALL
-        SELECT jsonb_array_elements_text(CASE jsonb_typeof(COALESCE(s->'user_ids', s->'user_id'))
-                WHEN 'array' THEN COALESCE(s->'user_ids', s->'user_id')
-                WHEN 'string' THEN jsonb_build_array(COALESCE(s->'user_ids', s->'user_id'))
-                ELSE '[]'::jsonb END)
-            FROM jsonb_array_elements(t.sources) s) m
-        WHERE m.u <> ''),
-    cardinality(t.conversation_ids)
-FROM {schema}.topics t WHERE t.id = ANY(%s)"""
-
-
 def refresh_topic_ranks(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> None:
     """Recompute topics.extra.rank_time / extra.rank (see ranking.py) for the given topics,
     in the caller's transaction."""
@@ -838,16 +743,13 @@ def refresh_topic_ranks(cursor: Any, topic_ids: list[str], schema: str = SCHEMA)
     from psycopg2.extras import execute_values
 
     with tuple_cursor(cursor) as cur:
-        cur.execute(_RANK_SIGNALS.format(schema=schema), (list(set(topic_ids)),))
+        cur.execute(sql.rank_signals(schema), (list(set(topic_ids)),))
         values = []
         for topic_id, last_chat_time, *counts in cur.fetchall():
             key, bonus = rank_time(last_chat_time, RankSignals(*counts))
             values.append((topic_id, key.astimezone(timezone.utc).isoformat(), json.dumps(bonus)))
         execute_values(
             cur,
-            f"""UPDATE {schema}.topics t
-                SET extra = t.extra || jsonb_build_object('rank_time', v.rank_time,
-                                                          'rank', v.rank::jsonb)
-                FROM (VALUES %s) AS v(id, rank_time, rank) WHERE t.id = v.id""",
+            sql.set_topic_ranks(schema),
             values,
         )

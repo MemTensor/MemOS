@@ -23,6 +23,10 @@
 | PROJECT_MEMORY_LIMITS_FILE | 无 | 长度上限的 YAML/JSON 文件，只写要改的键；默认值见 memos/configs/project_memory_limits.yaml |
 | PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
 | PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
+| PROJECT_MEMORY_DECISION_MODE | legacy | legacy 走原合并流程，all 启用 Space 级 Decision 状态判定 |
+| PROJECT_MEMORY_DECISION_STATUS_TOP_K | 0 | all 模式下，正整数启用多路历史召回。0 使用全部有效 Decision 和未决异议 |
+| PROJECT_MEMORY_DECISION_SELECT | false | all 模式下，启用 dec.select 筛选，每条新 Decision 最多关联 3 条历史主项 |
+| PROJECT_MEMORY_DECISION_PARTIAL | false | all 模式下，允许 dec.status 生成并校验部分替代后的保留项 |
 | PROJECT_MEMORY_EXPERIENCE_TOPIC_MODE | all | S4 经验所属 Topic 合并后全取（all）或共同召回 Top 12（recall） |
 | PROJECT_MEMORY_EXPERIENCE_PREFILTER | true | S4 经验合并前预筛（true/1 开启，false/0 关闭）。关闭后全部去重候选直接分批，合并后复核仍执行 |
 | PROJECT_MEMORY_ENTRY_TYPES | decision,experience,timeline | 启用的条目类型（逗号分隔，至少一个）；关闭的类型不抽取、不合并、不提交，也不计入 Topic 新建条件和 summary 输入，用于消融实验 |
@@ -53,6 +57,38 @@ def _env(name: str, *fallbacks: str, default: str | None = None) -> str | None:
         if val not in (None, ""):
             return val
     return default
+
+
+def all_decisions() -> bool:
+    """Use the full Space for status judgment. Defaults to the existing merge algorithm."""
+    mode = (_env("PROJECT_MEMORY_DECISION_MODE") or "legacy").strip().lower()
+    if mode not in ("legacy", "all"):
+        raise ValueError("PROJECT_MEMORY_DECISION_MODE must be legacy or all")
+    return mode == "all"
+
+
+def decision_status_top_k() -> int:
+    """Maximum prior decisions in one status judgment. Zero keeps full history."""
+    key = "PROJECT_MEMORY_DECISION_STATUS_TOP_K"
+    raw = (_env(key) or "0").strip()
+    if not raw.isdecimal():
+        raise ValueError(f"{key} must be a non-negative integer")
+    return int(raw)
+
+
+def _decision_flag(key: str) -> bool:
+    value = (_env(key) or "false").strip().lower()
+    if value not in {"true", "false", "1", "0"}:
+        raise ValueError(f"{key} must be true or false")
+    return value in {"1", "true"}
+
+
+def decision_selection_enabled() -> bool:
+    return _decision_flag("PROJECT_MEMORY_DECISION_SELECT")
+
+
+def decision_partial_enabled() -> bool:
+    return _decision_flag("PROJECT_MEMORY_DECISION_PARTIAL")
 
 
 def experience_topic_mode() -> str:

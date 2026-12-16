@@ -93,7 +93,7 @@ class TopicStep(AddStep):
         # Episode; no holding Topic is created.
         plan["staging_episode"] = episode
         changeset = index_changeset(
-            prepare_merge(self.ctx.hub, plan),
+            prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),
             self.ctx.embedder,
             self.ctx.dim,
             model_id=self.ctx.embedding_model_id,

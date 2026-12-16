@@ -140,6 +140,21 @@ def test_clear_deletes_open_episodes_and_their_jobs(add_store, project_db):
         assert [row["previous_episode_id"] for row in cursor.fetchall()] == [None]
 
 
+def test_clear_topics_removes_only_that_spaces_unfiled_entries(add_store, project_db):
+    for sid in ("clear", "keep"):
+        seed_space(add_store, sid, "project-a", sid)
+        with add_store.transaction() as cursor:
+            cursor.execute(
+                """INSERT INTO project_entries (id, space_id, entry_type, content, chat_time)
+                   VALUES (%s, %s, 'decision', 'Pool', now())""",
+                (sid, sid),
+            )
+    view = RelationalProjectView(add_store)
+    assert view.clear_space_topics("clear") == []
+    assert project_db.get_entry("clear") is None
+    assert project_db.get_entry("keep").topic_ids == []
+
+
 def test_clear_deletes_staged_episodes(add_store, project_db):
     seed_space(add_store, "space", "project-a", "A")
     accept = AddAcceptance(add_store)

@@ -1,0 +1,91 @@
+"""Project memory SQL belongs in project_dbs.sql, including dynamic query builders."""
+
+import ast
+import re
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2] / "src" / "memos"
+STATEMENT = re.compile(
+    r"^\s*(?:SELECT\s|INSERT INTO\s|UPDATE\s|DELETE FROM\s|WITH\s"
+    r"|CREATE (?:SCHEMA|TABLE|TEXT SEARCH)\s|SET (?:LOCAL|TRANSACTION)\s|SAVEPOINT\s"
+    r"|(?:RELEASE|ROLLBACK TO) SAVEPOINT\s)"
+)
+
+
+def test_no_inline_statements():
+    paths = [
+        p
+        for pkg in ("project_memory", "project_dbs")
+        for p in (ROOT / pkg).rglob("*.py")
+        if p != ROOT / "project_dbs/sql.py"
+    ]
+    leaks = []
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and STATEMENT.match(node.value)
+            ):
+                leaks.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+    assert not leaks, leaks
+
+
+def test_topic_page_binds_space_and_applies_publication_filter_to_count_and_rows():
+    from memos.project_dbs import sql
+
+    space = "space with 'quotes'"
+    count, rows, params = sql.topic_page("sandbox", space, None, published_only=True)
+    assert params == [space]
+    for statement in (count, rows):
+        assert "sandbox.topics" in statement
+        assert "committed_at" in statement
+        assert space not in statement
+    assert rows.count("%s") == count.count("%s") + 2  # limit and offset
+
+
+def test_topic_search_binds_conversation_between_measure_and_scope():
+    from memos.project_dbs import sql
+
+    text, args = sql.search_topics("sandbox", ["space"], "query", None, 5, "session")
+    assert args == ["session", "sandbox.zh", "query", ["space"], 5]
+    vector, args = sql.search_topics("sandbox", ["space"], [], None, 5, "session")
+    assert args == ["[]", "session", ["space"], 5]
+    assert "ORDER BY measure DESC" in text
+    assert "ORDER BY measure ASC" in vector
+
+
+def test_message_visibility_distinguishes_unrestricted_and_empty_scopes():
+    from memos.project_dbs import sql
+
+    all_spaces, params = sql.covering_episode("tenant", None)
+    assert params == [] and "ANY(%s)" not in all_spaces
+    restricted, params = sql.covering_episode("tenant", [])
+    assert params == [[]] and "e.space_id = ANY(%s)" in restricted
+    for statement in (all_spaces, restricted):
+        assert "s.project_id = m.project_id" in statement
+        assert "m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end" in statement
+
+
+def test_schema_substitution_only_replaces_complete_identifiers():
+    from memos.project_dbs import sql
+
+    template = "SELECT project_memory_id FROM project_memory.spaces"
+    assert sql.for_schema(template, "sandbox") == "SELECT project_memory_id FROM sandbox.spaces"
+    assert sql.for_schema(template, sql.SCHEMA) == template
+
+
+def test_migration_runs_once_in_the_configured_schema(pg_conn, scratch_schema):
+    from memos.project_dbs.postgres import migrate_schema
+
+    schema = scratch_schema("pm_sql_migration_test")
+    migrations = (("test", "CREATE TABLE project_memory.test_marker (id int)"),)
+    with pg_conn.cursor() as cur:
+        cur.execute(f"CREATE SCHEMA {schema}")
+        assert migrate_schema(cur, migrations, schema) == ["test"]
+        assert migrate_schema(cur, migrations, schema) == []
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.test_marker",))
+        assert cur.fetchone() == (True,)

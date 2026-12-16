@@ -13,7 +13,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 
 from . import decision
 from .add_limits import LIMITS, count_units, cut_at_sentence
-from .judge import ModelError
+from .judge import noul
 from .merge_common import (
     _extend,
     _iso_utc,
@@ -23,6 +23,7 @@ from .merge_common import (
     citation_keys,
     draft_source,
     normalized_text,
+    rejected_keys,
 )
 from .types import Decision, DecisionDraft, Episode
 
@@ -163,25 +164,11 @@ def _relevant_decisions(hub: ModelHub, draft: Any, prior: list[Any]) -> list[Any
             for candidate in prior
         ],
     }
-    try:
-        answers = judge(
-            "dec.relevant",
-            state,
-            {
-                f"rel:{candidate.id}": {
-                    "type": "noul",
-                    "question": _RELEVANT.format(cid=candidate.id),
-                }
-                for candidate in prior
-            },
-        )
-    except ModelError:
-        return prior
-    return [
-        candidate
-        for candidate in prior
-        if getattr((answers or {}).get(f"rel:{candidate.id}"), "value", None) != "no"
-    ]
+    questions = {
+        f"rel:{candidate.id}": noul(_RELEVANT.format(cid=candidate.id)) for candidate in prior
+    }
+    rejected = rejected_keys(judge, "dec.relevant", state, questions)
+    return [candidate for candidate in prior if f"rel:{candidate.id}" not in rejected]
 
 
 def _merge_gate(hub: ModelHub, draft: Any, target: Any, memory: Decision) -> bool:
@@ -194,11 +181,7 @@ def _merge_gate(hub: ModelHub, draft: Any, target: Any, memory: Decision) -> boo
         "existing": {"content": target.content},
         "proposal": {"content": memory.content},
     }
-    try:
-        answers = judge("dec.gate", state, {"keep": {"type": "noul", "question": _MERGE_GATE}})
-    except ModelError:
-        return True
-    return getattr((answers or {}).get("keep"), "value", None) != "no"
+    return "keep" not in rejected_keys(judge, "dec.gate", state, {"keep": noul(_MERGE_GATE)})
 
 
 def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
@@ -213,15 +196,8 @@ def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
             "quote": next((s.quote for s in target.sources if s.quote), ""),
         },
     }
-    try:
-        answers = judge(
-            "dec.same_object",
-            state,
-            {"same": {"type": "noul", "route": "jev", "instructions": _SAME_OBJECT}},
-        )
-    except ModelError:
-        return True
-    return getattr((answers or {}).get("same"), "value", None) != "no"
+    questions = {"same": {"type": "noul", "route": "jev", "instructions": _SAME_OBJECT}}
+    return "same" not in rejected_keys(judge, "dec.same_object", state, questions)
 
 
 def _add_decision(
@@ -243,10 +219,15 @@ def _add_decision(
         [topic_id],
     )
     memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
+    # Multiple rejected revisions can fall back to the same draft. Preserve the first
+    # addition and its progress record while still processing other revision targets.
+    if any(row["id"] == memory.id for row in snapshot["decisions"]):
+        return
     snapshot["decisions"].append(
         {
             "id": memory.id,
             **memory.to_project(),
+            "origin_draft_id": item["draft_id"],
             "citations": list(item.get("citations") or []),
             "anchor_keys": citation_keys(item.get("citations"), snapshot),
         }
@@ -421,7 +402,11 @@ def _apply_plan(
     stored = home["decisions"][index]
     memory, plan = decision.apply(target, plan, draft, conversation)
     if memory is None:
-        return  # the speaker already backs that conclusion; nothing changes
+        # The speaker already backs that option. Formation still needs the target
+        # for a previously published ID, even though the statement is unchanged.
+        if touched is not None:
+            touched.add(target.id)
+        return
     if plan.action in (decision.OP_REWRITE, decision.OP_JOIN) and not _merge_gate(
         hub, draft, target, memory
     ):

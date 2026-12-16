@@ -5,15 +5,16 @@ from __future__ import annotations
 import math
 import re
 
-from collections import Counter
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
+from memos.project_dbs import sql
 
 from .add_entry_fields import experience_retired
 from .add_layout import child_key
 from .add_limits import LIMITS, cut_at_sentence
+from .index import fuse_rankings
 from .judge import ModelError
 
 
@@ -82,30 +83,15 @@ def ranked_topics(
     # The shared topics.search_tsv is generated with the schema's text search configuration.
     config = getattr(store, "text_search_config", "simple")
     with store.transaction(readonly=True) as cursor:
-        cursor.execute(
-            """SELECT t.id FROM topics t
-               WHERE t.space_id = %s
-                 AND t.search_tsv @@ websearch_to_tsquery(%s::regconfig, %s)
-               ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.id
-               LIMIT %s""",
-            (space, config, query, config, query, limit),
-        )
+        cursor.execute(sql.RANK_TOPICS_TEXT, (space, config, query, config, query, limit))
         lexical = cursor.fetchall()
         semantic = []
         if vector is not None:
-            cursor.execute(
-                """SELECT t.id FROM topics t
-                   WHERE t.space_id = %s AND t.embedding IS NOT NULL
-                   ORDER BY t.embedding <=> %s::vector, t.id LIMIT %s""",
-                (space, vector, limit),
-            )
+            cursor.execute(sql.RANK_TOPICS_VECTOR, (space, vector, limit))
             semantic = cursor.fetchall()
-    scores: Counter[str] = Counter()
-    for ranking in (lexical, semantic):
-        for index, row in enumerate(ranking, start=1):
-            scores[row["id"]] += 1.0 / (60 + index)
-    ids = sorted(scores, key=lambda tid: (-scores[tid], tid))[:limit]
-    return [(scores[tid], {"id": tid}) for tid in ids], vector is None
+    rankings = ([row["id"] for row in lane] for lane in (lexical, semantic))
+    ranked = fuse_rankings(rankings, limit=limit)
+    return [(score, {"id": tid}) for tid, score in ranked], vector is None
 
 
 def index_changeset(
@@ -121,6 +107,16 @@ def index_changeset(
     out = deepcopy(changeset)
     texts: list[str] = []
     destinations: list[tuple[dict, str]] = []
+    batch = out.get("decision_batch")
+    if batch:
+        for key, row in batch["rows"].items():
+            if key not in batch["snapshot"] and not row.get("embedding"):
+                texts.append(row["content"])
+                destinations.append((row, "embedding"))
+        for row in batch.get("retained", {}).values():
+            if not row.get("embedding"):
+                texts.append(row["content"])
+                destinations.append((row, "embedding"))
     for edit in out["topics"]:
         topic = edit["topic"]
         edit.update(embedding_model_id=model_id, item_embeddings={})
@@ -136,6 +132,8 @@ def index_changeset(
             ("experience", "experiences"),
             ("timeline", "timeline"),
         ):
+            if kind == "decision" and batch:
+                continue  # prior decision bodies and their embeddings are immutable
             for item in topic.get(field) or []:
                 text = topic_item_content(kind, item)
                 retired = item.get("archived") or (

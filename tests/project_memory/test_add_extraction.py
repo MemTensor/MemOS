@@ -432,19 +432,29 @@ def test_draft_preserves_original_whitespace_in_source_and_reason_quotes():
     assert draft["reason_quote"] == draft["evidence"][1]["quote"] == reason_quote
 
 
-def test_extraction_prompt_excludes_reply_style_and_execution_steps():
-    from memos.project_memory.add_extraction import _EXTRACT
+@pytest.fixture(params=["legacy", "all"])
+def decision_instructions(request, monkeypatch):
+    from memos.project_memory.add_extraction import extraction_prompt
 
-    assert "Agent 回复格式或表达方式的要求" in _EXTRACT
-    assert "执行步骤" in _EXTRACT
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", request.param)
+    return request.param, extraction_prompt(("decision", "experience", "timeline"))
 
 
-def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experience():
-    from memos.project_memory.add_extraction import _EXTRACT
+def test_extraction_prompt_excludes_reply_style_and_execution_steps(decision_instructions):
+    mode, prompt = decision_instructions
+    assert ("reply style" if mode == "all" else "Agent 回复格式或表达方式的要求") in prompt
+    assert ("execution steps" if mode == "all" else "执行步骤") in prompt
 
-    assert "把原因随结论写进 content" in _EXTRACT
-    assert "已撤回" in _EXTRACT
-    assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in _EXTRACT
+
+def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experience(
+    decision_instructions,
+):
+    mode, prompt = decision_instructions
+    assert (
+        "stated rationale in content" if mode == "all" else "把原因随结论写进 content"
+    ) in prompt
+    assert "已撤回" in prompt
+    assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in prompt
 
 
 def _restated_decision(context):
@@ -679,11 +689,14 @@ def test_same_turn_agent_reply_witnesses_a_normalized_value(context, kept):
     assert writer.calls
 
 
-def test_extraction_prompt_splits_rules_and_keeps_completion_reports():
-    from memos.project_memory.add_extraction import _EXTRACT
-
-    assert "每条单独输出一个 decision" in _EXTRACT
-    assert "“会先…”“将…”“准备…”都不记" in _EXTRACT
+def test_extraction_prompt_splits_rules_and_keeps_completion_reports(decision_instructions):
+    mode, prompt = decision_instructions
+    assert (
+        "Split independently changeable requirements"
+        if mode == "all"
+        else "每条单独输出一个 decision"
+    ) in prompt
+    assert "“会先…”“将…”“准备…”都不记" in prompt
 
 
 @pytest.mark.parametrize(
@@ -827,25 +840,35 @@ def test_empty_extraction_without_validation_errors_is_skipped():
     assert len({scope for scope, _ in writer.calls}) == len(writer.calls)  # each kind once
 
 
-def test_extraction_prompt_states_the_v3_review_rules():
+def test_extraction_prompt_states_the_v3_review_rules(decision_instructions):
     """Restatements, rules about memory itself and execution steps are not decisions; an
     Agent describing delivered behaviour with “会” reports a result, a wait is a plan."""
-    from memos.project_memory.add_extraction import _EXTRACT
-
-    for phrase in (
+    mode, prompt = decision_instructions
+    legacy = (
         "复述已有的结论",
         "README 里写明金额还在 journal 正文",
         "对记忆系统本身或 Agent 记录方式的规定",
         "目录没有就先建，再写文件",
+        "没有被任何引文支持的 Agent 回复里的取值不要写",
+        "不要把一条更正拆成丢掉修改说法",
+        "content 里的路径写相对位置",
+    )
+    english = (
+        "restatements",
+        "memory storage",
+        "execution steps",
+        "unsupported values",
+        "old and new values together",
+        "relative paths",
+    )
+    for phrase in (
+        *(english if mode == "all" else legacy),
         "描述代码或产出已经具备的行为",
         "保留路径、文件名和格式",
         "等 dry-run 报告",
-        "没有被任何引文支持的 Agent 回复里的取值不要写",
         "agent_citations",
-        "不要把一条更正拆成丢掉修改说法",
-        "content 里的路径写相对位置",
     ):
-        assert phrase in _EXTRACT
+        assert phrase in prompt
 
 
 def _with_attachment(text, status="done"):
@@ -983,11 +1006,12 @@ def test_extraction_windows_keep_a_multiple_user_request_intact():
     assert "previous_summary" not in second
 
 
-def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits():
-    from memos.project_memory.add_extraction import extraction_prompt
+def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits(
+    decision_instructions,
+):
     from memos.project_memory.add_limits import LIMITS
 
-    prompt = extraction_prompt()
+    mode, prompt = decision_instructions
     for name in (
         "task",
         "problem",
@@ -1003,8 +1027,11 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
     for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
         assert value in prompt
     assert f"content 最多 {LIMITS.experience} 字" in prompt
-    for kind in ("decision", "timeline"):
-        assert f"content 字数上限：{kind} {LIMITS.entry(kind)} 字" in prompt
+    assert f"content 字数上限：timeline {LIMITS.timeline} 字" in prompt
+    if mode == "all":
+        assert f"Limit content to {LIMITS.decision} words" in prompt
+    else:
+        assert f"content 字数上限：decision {LIMITS.decision} 字" in prompt
 
 
 class BarrierWriter(Writer):
@@ -1473,6 +1500,41 @@ def test_an_unsure_experience_gate_keeps_the_card():
 
     assert [draft["content"] for draft in result["drafts"]] == ["导出超时先查连接池上限"]
     assert all(note["reason"] != "gate_rejected" for note in result["draft_notes"])
+
+
+def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
+    from memos.project_memory.extract import gates, timeline
+
+    prompt = timeline.prompt({"timeline_limit": "73"})
+    assert "timeline 73 字" in prompt
+    assert "本窗口明确报告的结果" in prompt
+    assert "之后的合并另算一次" in prompt
+    assert "不要把工具名当作完成证据" in prompt
+    assert "是验证结果的主要来源" not in prompt
+    question = gates.timeline_questions([{"draft_id": "t1"}])["state_change:t1"]["question"]
+    assert "`t1`" in question and "局部结果扩大到全局" in question
+
+
+@pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
+def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
+    from memos.project_memory.extract import soft
+
+    questions = {}
+
+    def judge(scope, state, specs):
+        questions.update(specs)
+        return {}
+
+    soft.quote_meaning(judge, {"message_id": "m", "content": "已合并"}, "已提交", kind=kind)
+    soft.content_witnessed(judge, "发布 20%", "测试 20%", ["20%"], kind)
+    quote = questions["same"]["question"]
+    content = questions["faithful"]["question"]
+    assert "已提交" in quote and "发布 20%" in content
+    if kind == "timeline":
+        assert "提交与合并" in quote and "不同验证范围" in content
+    else:
+        assert quote == soft._QUOTE_QUESTION.format(quote="已提交")
+        assert content == soft._CONTENT_QUESTION.format(missing="20%", content="发布 20%")
 
 
 @pytest.mark.parametrize("supported", [True, False])

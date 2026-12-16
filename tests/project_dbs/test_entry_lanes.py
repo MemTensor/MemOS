@@ -22,7 +22,11 @@ from memos.project_dbs.item import (
     TopicCreate,
     TopicUpdate,
 )
-from memos.project_dbs.postgres_writer import stable_entry_id, write_change_set
+from memos.project_dbs.postgres_writer import (
+    stable_entry_id,
+    write_change_set,
+    write_unfiled_entries,
+)
 
 
 T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -31,6 +35,56 @@ CARD = {"task": "导出", "problem": "丢行", "apply_steps": "先读代码"}
 
 def at(minutes: float) -> datetime:
     return T0 + timedelta(minutes=minutes)
+
+
+def test_unfiled_writer_returns_only_top_level_ids_in_order(pg_db):
+    space = pg_db.create_space("unfiled", "ids")
+    entries = [
+        Decision(
+            content="First",
+            chat_time=at(1),
+            user_ids=["alice"],
+            conflicts=[ConflictCard(content="Other", chat_time=at(2), user_ids=["bob"])],
+        ),
+        Timeline(content="Second", chat_time=at(3), user_ids=[]),
+    ]
+    with pg_db._tx() as cur:
+        ids = write_unfiled_entries(cur, space.id, entries)
+    assert [pg_db.get_entry(key).content for key in ids] == ["First", "Second"]
+    assert pg_db.get_entry(ids[0]).conflicts[0].id not in ids
+
+
+def test_clear_space_deletes_unfiled_entries_only_in_that_space(pg_db):
+    space = pg_db.create_space("unfiled", "clear")
+    other = pg_db.create_space("unfiled", "keep")
+    with pg_db._tx() as cur:
+        for sid in (space.id, other.id):
+            write_unfiled_entries(
+                cur, sid, [Decision(content="Pool", chat_time=at(1), user_ids=[])]
+            )
+    pg_db.clear_space(space.id)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT space_id FROM project_memory.project_entries WHERE space_id=ANY(%s)",
+            ([space.id, other.id],),
+        )
+        assert cur.fetchall() == [(other.id,)]
+
+
+def test_unfiled_rows_left_by_an_older_clear_are_not_visible(pg_db):
+    space = pg_db.create_space("unfiled", "old-clear")
+    decision = Decision(content="Pool", chat_time=at(1), user_ids=[])
+    with pg_db._tx() as cur:
+        (old,) = write_unfiled_entries(cur, space.id, [decision])
+        cur.execute(
+            "UPDATE project_memory.spaces SET clear_time=clock_timestamp() WHERE id=%s",
+            (space.id,),
+        )
+        (new,) = write_unfiled_entries(cur, space.id, [decision])
+    assert pg_db.get_entry(old) is None
+    assert pg_db.get_entry(new).content == "Pool"
+    hits = pg_db.search_entries_by_fulltext(None, [space.id], "Pool")
+    assert [hit.entry.id for hit in hits] == [new]
 
 
 def _anchor(key, observation, **extra):
@@ -221,25 +275,30 @@ def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
     assert [c.content for c in decisions["另一条"].conflicts] == ["x"]
 
 
-def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):
+@pytest.mark.parametrize("duplicate_id", [True, False])
+def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic, duplicate_id):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
-    from psycopg2.errors import UniqueViolation
+    from psycopg2.errors import DataException, UniqueViolation
 
     # Stale versions now return individual failures. Force a real SQL error in the
     # experience lane to verify its savepoint still protects earlier lanes.
     duplicate = stored.model_copy(update={"id": stable_entry_id("experience", "duplicate")})
+    invalid = stored.model_copy(update={"embedding": [0.5]})
+    errors = [duplicate, duplicate] if duplicate_id else [invalid]
     conn = pg_db.pool.getconn()
     try:
         update = _update(
             topic_id,
             upsert_entries=[
                 Timeline(content="先写进展", chat_time=at(70), user_ids=[]),
-                duplicate,
-                duplicate,
+                *errors,
             ],
         )
-        with pytest.raises(UniqueViolation):
+        with pytest.raises(
+            UniqueViolation if duplicate_id else DataException,
+            match=None if duplicate_id else "dimensions",
+        ):
             _lanes(pg_db, space, update, conn=conn)
         with conn.cursor() as cur:  # the transaction is still usable after the lane's rollback
             cur.execute(
