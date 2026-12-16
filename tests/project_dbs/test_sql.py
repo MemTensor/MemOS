@@ -19,7 +19,7 @@ def test_no_inline_statements():
         p
         for pkg in ("project_memory", "project_dbs")
         for p in (ROOT / pkg).rglob("*.py")
-        if p.name not in ("sql.py", "postgres.py", "postgres_writer.py")
+        if p.name not in ("sql.py", "postgres.py")
     ]
     leaks = []
     for path in paths:

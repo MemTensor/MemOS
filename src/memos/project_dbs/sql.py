@@ -185,13 +185,19 @@ SET_TIMEOUT = "SET LOCAL statement_timeout = %s"
 READ_TIMEOUT = "SELECT current_setting('statement_timeout')"
 
 
-SAVEPOINT = "SAVEPOINT project_db_savepoint"
+DB_SAVEPOINT = "project_db_savepoint"
 
 
-ROLLBACK = "ROLLBACK TO SAVEPOINT project_db_savepoint"
+def savepoint(savepoint: str) -> str:
+    return f"SAVEPOINT {savepoint}"
 
 
-RELEASE = "RELEASE SAVEPOINT project_db_savepoint"
+def rollback_to(savepoint: str) -> str:
+    return f"ROLLBACK TO SAVEPOINT {savepoint}"
+
+
+def release(savepoint: str) -> str:
+    return f"RELEASE SAVEPOINT {savepoint}"
 
 
 INSTALLED_EXTENSIONS = "SELECT extname FROM pg_extension WHERE extname = ANY(%s)"
@@ -784,13 +790,7 @@ FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 
 # ---------- Add queue, segmentation and retries ----------
 
 
-ADD_SAVEPOINT = "SAVEPOINT add_step"
-
-
-ROLLBACK_ADD = "ROLLBACK TO SAVEPOINT add_step"
-
-
-RELEASE_ADD = "RELEASE SAVEPOINT add_step"
+ADD_STEP = "add_step"
 
 
 FAIL_STEP = """UPDATE add_jobs SET stage = %s, failed_stage = %s, error = %s
@@ -994,3 +994,162 @@ JOIN spaces s ON s.id = e.space_id
 JOIN messages m ON m.project_id = s.project_id
     AND m.conversation_key = e.conversation_key AND m.message_id = r.message_id
     AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
+
+
+# ---------- Entry writes, decision children and lane savepoints ----------
+
+
+ENTRY_TEMPLATE = "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s)"
+
+
+def insert_entries(schema: str, *, skip_existing: bool) -> str:
+    statement = f"""INSERT INTO {schema}.project_entries (id, topic_ids, space_id, entry_type,
+        status, parent_decision_id, content, chat_time, user_ids, extra, embedding,
+        create_time, update_time) VALUES %s"""
+    return statement + " ON CONFLICT (id) DO NOTHING" if skip_existing else statement
+
+
+def child_statuses(schema: str) -> str:
+    return f"SELECT id, status FROM {schema}.project_entries WHERE parent_decision_id = %s"
+
+
+def delete_conflicts(schema: str) -> str:
+    return f"""DELETE FROM {schema}.project_entries
+    WHERE parent_decision_id = %s AND status = %s AND NOT (id = ANY(%s))"""
+
+
+def resolve_conflict(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries
+    SET status = %s, extra = extra || %s::jsonb, version = version + 1,
+        update_time = %s
+    WHERE id = %s AND status = %s"""
+
+
+def update_conflict(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s,
+        user_ids = %s, extra = %s::jsonb, embedding = %s::vector,
+        version = version + 1, update_time = %s
+    WHERE id = %s"""
+
+
+def overwrite_entry(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s, user_ids = %s,
+        extra = %s::jsonb, embedding = %s::vector, status = %s, version = version + 1,
+        update_time = %s
+    WHERE id = %s AND %s = ANY(topic_ids) AND status = ANY(%s) AND entry_type = %s
+      AND parent_decision_id IS NULL"""
+
+
+def lock_entries(schema: str) -> str:
+    return f"""SELECT id, topic_ids, version FROM {schema}.project_entries
+    WHERE id = ANY(%s) AND parent_decision_id IS NULL ORDER BY id FOR UPDATE"""
+
+
+def delete_entries(schema: str, *, by_type: bool = False) -> str:
+    return f"""DELETE FROM {schema}.project_entries
+    WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s""" + (
+        " AND entry_type = %s" if by_type else ""
+    )
+
+
+# ---------- Topic writes, removal and rank signals ----------
+
+
+def create_topic(schema: str) -> str:
+    return f"""INSERT INTO {schema}.topics (id, space_id, topic_name, topic_summary,
+        topic_description, sources, conversation_ids, embedding, anchors, anchor_keys,
+        first_chat_time, last_chat_time, create_time, update_time, commit_time)
+    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::vector, %s::jsonb,
+            %s::text[], %s, %s, %s, %s, %s)"""
+
+
+def update_topic(schema: str) -> str:
+    return f"""UPDATE {schema}.topics SET
+        topic_summary = COALESCE(%s, topic_summary),
+        topic_description = COALESCE(%s, topic_description),
+        embedding = CASE WHEN %s THEN %s::vector ELSE embedding END,
+        anchors = COALESCE(%s::jsonb, anchors),
+        anchor_keys = COALESCE(%s::text[], anchor_keys),
+        sources = %s::jsonb,
+        conversation_ids = %s::text[],
+        last_chat_time = COALESCE(%s, last_chat_time),
+        update_time = %s,
+        commit_time = %s,
+        version = version + 1
+    WHERE id = %s AND space_id = %s AND version = %s"""
+
+
+def merge_topic_header(schema: str) -> str:
+    return f"""UPDATE {schema}.topics SET
+        version = version + CASE
+            WHEN %s::text IS DISTINCT FROM topic_summary AND %s::text IS NOT NULL
+              OR %s::text IS DISTINCT FROM topic_description AND %s::text IS NOT NULL
+            THEN 1 ELSE 0 END,
+        topic_summary = COALESCE(%s, topic_summary),
+        topic_description = COALESCE(%s, topic_description),
+        embedding = CASE WHEN %s THEN %s::vector ELSE embedding END,
+        anchors = %s::jsonb,
+        anchor_keys = %s::text[],
+        sources = %s::jsonb,
+        conversation_ids = %s::text[],
+        last_chat_time = GREATEST(last_chat_time, COALESCE(%s, last_chat_time)),
+        update_time = %s,
+        commit_time = %s
+    WHERE id = %s AND space_id = %s"""
+
+
+def sync_child_topics(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries c SET topic_ids = p.topic_ids
+    FROM {schema}.project_entries p
+    WHERE c.parent_decision_id = p.id AND c.topic_ids && %s::text[]"""
+
+
+def delete_orphans(schema: str) -> str:
+    return f"""DELETE FROM {schema}.project_entries
+    WHERE cardinality(topic_ids) > 0 AND topic_ids <@ %s::text[]"""
+
+
+def unlink_topics(schema: str, table: str) -> str:
+    return f"""UPDATE {schema}.{table}
+    SET topic_ids = ARRAY(SELECT x FROM unnest(topic_ids) AS x WHERE x <> ALL(%s::text[]))
+    WHERE topic_ids && %s::text[]"""
+
+
+def space_clear_time(schema: str) -> str:
+    return f"SELECT clear_time FROM {schema}.spaces WHERE id = %s FOR KEY SHARE"
+
+
+def lock_topics(schema: str) -> str:
+    return f"""SELECT id, sources, anchors FROM {schema}.topics WHERE id = ANY(%s)
+    AND space_id = %s ORDER BY id FOR NO KEY UPDATE"""
+
+
+def rank_signals(schema: str) -> str:
+    return f"""
+    SELECT t.id, t.last_chat_time,
+        (SELECT count(*) FROM {schema}.project_entries e
+            WHERE t.id = ANY(e.topic_ids) AND e.status = 2),
+        (SELECT count(*) FROM {schema}.project_entries e
+            WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'decision' AND e.status = 0),
+        (SELECT count(*) FROM {schema}.project_entries e
+            WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'experience' AND e.status = 0
+              AND e.extra->>'exp_status' = 'verified'),
+        (SELECT count(DISTINCT m.u) FROM (
+            SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
+                WHERE t.id = ANY(e.topic_ids) AND e.status = 0
+            UNION ALL
+            SELECT jsonb_array_elements_text(CASE jsonb_typeof(COALESCE(s->'user_ids', s->'user_id'))
+                    WHEN 'array' THEN COALESCE(s->'user_ids', s->'user_id')
+                    WHEN 'string' THEN jsonb_build_array(COALESCE(s->'user_ids', s->'user_id'))
+                    ELSE '[]'::jsonb END)
+                FROM jsonb_array_elements(t.sources) s) m
+            WHERE m.u <> ''),
+        cardinality(t.conversation_ids)
+    FROM {schema}.topics t WHERE t.id = ANY(%s)"""
+
+
+def set_topic_ranks(schema: str) -> str:
+    return f"""UPDATE {schema}.topics t
+    SET extra = t.extra || jsonb_build_object('rank_time', v.rank_time,
+                                              'rank', v.rank::jsonb)
+    FROM (VALUES %s) AS v(id, rank_time, rank) WHERE t.id = v.id"""

@@ -162,15 +162,15 @@ class AddStep(BaseStep):
         assert isinstance(result, AddResult)
         with add_cursor(tx, self.store.schema_name) as cur:
             if result.error is None:
-                cur.execute(sql.ADD_SAVEPOINT)
+                cur.execute(sql.savepoint(sql.ADD_STEP))
                 try:
                     self.write(cur, tx, job, result)
                 except TERMINAL_ERRORS as exc:
-                    cur.execute(sql.ROLLBACK_ADD)
+                    cur.execute(sql.rollback_to(sql.ADD_STEP))
                     terminal = self._terminal(job, exc)
                     result.error, result.target = terminal.error, terminal.target
                 else:
-                    cur.execute(sql.RELEASE_ADD)
+                    cur.execute(sql.release(sql.ADD_STEP))
             if result.error is not None:
                 # advance_job cleared the error and set the target: end the job failed here.
                 # failed_stage keeps the stage that failed for the claim gates of later

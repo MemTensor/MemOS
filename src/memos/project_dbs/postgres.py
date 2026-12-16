@@ -362,16 +362,16 @@ class PostgresProjectDB(BaseProjectDB):
         with tuple_cursor(cur) as cur:
             cur.execute(sql.READ_TIMEOUT)
             (previous,) = cur.fetchone()
-            cur.execute(sql.SAVEPOINT)
+            cur.execute(sql.savepoint(sql.DB_SAVEPOINT))
             cur.execute(sql.SET_TIMEOUT, (f"{round(timeout_ms)}ms",))
             try:
                 yield
             except (DataError, OperationalError) as e:
-                cur.execute(sql.ROLLBACK)
+                cur.execute(sql.rollback_to(sql.DB_SAVEPOINT))
                 raise QueryAbortedError(str(e)) from e
             finally:
                 # RELEASE keeps a SET LOCAL made inside the savepoint: restore the timeout.
-                cur.execute(sql.RELEASE)
+                cur.execute(sql.release(sql.DB_SAVEPOINT))
                 cur.execute(sql.SET_TIMEOUT, (previous,))
 
     def _check_extensions(self) -> None:
