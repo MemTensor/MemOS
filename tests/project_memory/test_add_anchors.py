@@ -225,3 +225,42 @@ def test_inline_line_hint_requires_an_explicit_positive_bounded_integer() -> Non
         anchors = collect_anchors([_row("m", "user", "cache.py" + suffix)])
         assert len(anchors) == 1 and anchors[0]["line_hint"] is None
     assert not collect_anchors([_row("m", "user", "https://test.invalid/src/cache.py:42")])
+
+
+def test_short_symbols_only_attach_to_one_explicit_file_location():
+    from memos.project_memory.add_evidence import anchor_keys, strong_anchor_keys
+
+    body = (
+        "a/x.py:42 `reset()` and `flush()`\n"
+        "b/x.py:7 `reset()`\n"
+        "`lonely()`\n"
+        "x.py:1 y.py:2 `ambiguous()`\n"
+        "no_line.py `guess()`\n"
+        "keep `Class.reset()`"
+    )
+    anchors = collect_anchors([_row("ask", "user", body)])
+    keys = anchor_keys(anchors)
+    assert {k for k in keys if k.startswith("symbol:")} == {
+        "symbol:a/x.py#reset",
+        "symbol:a/x.py#flush",
+        "symbol:b/x.py#reset",
+        "symbol:Class.reset",
+    }
+    assert not strong_anchor_keys(anchors)
+    for a in anchors:
+        if a["qualified_name"]:
+            ref = a["source_refs"][0]
+            assert body[ref["start"] : ref["end"]] == a["qualified_name"]
+            assert a["change_kind"] == "mention"
+
+
+def test_a_file_binding_does_not_verify_its_function():
+    from memos.project_memory.add_evidence import strong_anchor_keys
+
+    items = collect_anchors(
+        [_row("ask", "user", "a.py:2 `open_file()`")],
+        [{"binding_id": "repo", "paths": {"a.py": "file-id"}}],
+    )
+    symbol = next(a for a in items if a["qualified_name"])
+    assert symbol["key"] == "symbol:repo:a.py#open_file"
+    assert symbol["trust"] == "inferred" and not strong_anchor_keys([symbol])
