@@ -15,12 +15,12 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, Literal
 
 from memos.configs.project_db import PostgresProjectDBConfig
 from memos.dependency import require_python_package
 from memos.log import get_logger
+from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import (
     AmbiguousConversationError,
@@ -74,6 +74,13 @@ from memos.project_dbs.postgres_writer import (
     tuple_cursor,
     write_change_set,
 )
+from memos.project_dbs.sql import (
+    _INIT_LOCK_KEY,
+    INIT_SQL,
+    MIGRATIONS,
+    render_ddl,
+    required_extensions,
+)
 
 
 __all__ = [
@@ -93,131 +100,13 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-INIT_SQL = Path(__file__).with_name("sql") / "postgres_init.sql"
-# pg_advisory_lock key: only one instance runs the DDL when several start together.
-_INIT_LOCK_KEY = 0x50524F4A  # "PROJ"
-
-# Schema changes an existing install needs after `postgres_init.sql` moved on. Each entry runs
-# once, in order, and is recorded in `<schema>.schema_migrations`; a fresh install runs the
-# current DDL and records every version without running any of them.
-MIGRATIONS: tuple[tuple[str, str], ...] = (
-    (
-        # An entry or an Episode may belong to several Topics: the single topic column becomes
-        # an array. Dropping the old column also drops its foreign key, unique constraint and
-        # index; the replacements are added here.
-        "2026-12-08-topic-ids",
-        """
-ALTER TABLE project_memory.project_entries ADD COLUMN IF NOT EXISTS topic_ids TEXT[];
-UPDATE project_memory.project_entries SET topic_ids = ARRAY[topic_id]
-    WHERE topic_ids IS NULL AND topic_id IS NOT NULL;
-DO $$ BEGIN
-    IF EXISTS (SELECT 1 FROM information_schema.columns
-               WHERE table_schema = 'project_memory' AND table_name = 'project_entries'
-                 AND column_name = 'topic_id') THEN
-        ALTER TABLE project_memory.project_entries DROP COLUMN topic_id;
-    END IF;
-END $$;
-ALTER TABLE project_memory.project_entries ALTER COLUMN topic_ids SET NOT NULL;
-ALTER TABLE project_memory.project_entries
-    DROP CONSTRAINT IF EXISTS project_entries_topic_ids_check;
-ALTER TABLE project_memory.project_entries
-    ADD CONSTRAINT project_entries_topic_ids_check CHECK (cardinality(topic_ids) > 0);
-ALTER TABLE project_memory.project_entries
-    DROP CONSTRAINT IF EXISTS project_entries_space_id_fkey;
-ALTER TABLE project_memory.project_entries
-    ADD CONSTRAINT project_entries_space_id_fkey
-    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE;
-ALTER TABLE project_memory.project_entries
-    DROP CONSTRAINT IF EXISTS project_entries_parent_decision_id_fkey;
-ALTER TABLE project_memory.project_entries
-    ADD CONSTRAINT project_entries_parent_decision_id_fkey
-    FOREIGN KEY (parent_decision_id)
-    REFERENCES project_memory.project_entries (id) ON DELETE CASCADE;
-DROP INDEX IF EXISTS project_memory.idx_entries_topic;
-CREATE INDEX IF NOT EXISTS idx_entries_topic
-    ON project_memory.project_entries USING gin (topic_ids);
-DROP INDEX IF EXISTS project_memory.idx_entries_space_type;
-CREATE INDEX IF NOT EXISTS idx_entries_space_type
-    ON project_memory.project_entries (space_id, entry_type, status, chat_time);
-
-ALTER TABLE project_memory.episodes
-    ADD COLUMN IF NOT EXISTS topic_ids TEXT[] NOT NULL DEFAULT '{}';
-UPDATE project_memory.episodes SET topic_ids = ARRAY[topic_id]
-    WHERE topic_ids = '{}' AND topic_id IS NOT NULL;
-DO $$ BEGIN
-    IF EXISTS (SELECT 1 FROM information_schema.columns
-               WHERE table_schema = 'project_memory' AND table_name = 'episodes'
-                 AND column_name = 'topic_id') THEN
-        ALTER TABLE project_memory.episodes DROP COLUMN topic_id;
-    END IF;
-END $$;
-DROP INDEX IF EXISTS project_memory.idx_episodes_topic;
-CREATE INDEX IF NOT EXISTS idx_episodes_topic
-    ON project_memory.episodes USING gin (topic_ids);
-""",
-    ),
-    (
-        # A staged Episode's conclusions and lessons are written before Formation files the
-        # Episode into a Topic: its entries carry no topic until then. The array stays NOT
-        # NULL, but empty means "not filed yet" instead of being rejected.
-        "topicless-entries",
-        """
-ALTER TABLE project_memory.project_entries
-    DROP CONSTRAINT IF EXISTS project_entries_topic_ids_check;
-ALTER TABLE project_memory.project_entries
-    ALTER COLUMN topic_ids SET DEFAULT '{}';
-""",
-    ),
-)
-
-
-def required_extensions(text_search_parser: str) -> list[str]:
-    """Extensions a privileged account must install before init: vector for the embedding
-    columns, btree_gist for the episodes EXCLUDE constraint, zhparser when configured."""
-    required = ["vector", "btree_gist"]
-    if text_search_parser == "zhparser":
-        required.append("zhparser")
-    return required
-
-
-def render_ddl(
-    embedding_dimension: int, text_search_parser: str = "zhparser", schema: str = SCHEMA
-) -> str:
-    """postgres_init.sql with its placeholders filled; `schema` replaces project_memory
-    (tests install into scratch schemas)."""
-    if not re.fullmatch(r"[a-z_][a-z0-9_]*", schema):
-        raise ValueError("Project memory schema names must be lowercase identifiers")
-    if text_search_parser == "zhparser":
-        create = (
-            f"CREATE TEXT SEARCH CONFIGURATION {schema}.zh (PARSER = zhparser); "
-            f"ALTER TEXT SEARCH CONFIGURATION {schema}.zh "
-            "ADD MAPPING FOR n, v, a, i, e, l WITH simple;"
-        )
-    else:
-        create = f"CREATE TEXT SEARCH CONFIGURATION {schema}.zh (COPY = simple);"
-    # Guarded so a pre-existing configuration does not break init.
-    text_search = (
-        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_ts_config c "
-        "JOIN pg_namespace n ON n.oid = c.cfgnamespace "
-        f"WHERE c.cfgname = 'zh' AND n.nspname = '{schema}') THEN {create} END IF; END $$;"
-    )
-    template = INIT_SQL.read_text(encoding="utf-8")
-    for placeholder in ("{embedding_dimension}", "{text_search_config}"):
-        if placeholder not in template:
-            raise ProjectDBError(f"Placeholder {placeholder} missing in {INIT_SQL.name}")
-    if schema != SCHEMA:
-        template = re.sub(rf"\b{SCHEMA}\b", schema, template)
-    return template.replace("{embedding_dimension}", str(int(embedding_dimension))).replace(
-        "{text_search_config}", text_search
-    )
-
 
 def install_schema(cursor: Any, ddl: str, schema: str = SCHEMA) -> str:
     """Create the schema when project_entries is missing; a current install is left untouched so
     a restart needs no DDL privileges. Run in one transaction under _INIT_LOCK_KEY. Returns
     "created" or "current"."""
     with tuple_cursor(cursor) as cur:
-        cur.execute("SELECT to_regclass(%s)", (f"{schema}.project_entries",))
+        cur.execute(sql.REGCLASS, (f"{schema}.project_entries",))
         if cur.fetchone()[0] is None:
             cur.execute(ddl)
             return "created"
@@ -237,13 +126,8 @@ def migrate_schema(
     recorded as applied without running it. Otherwise each pending migration runs once, in
     order, inside the caller's transaction, so a failure leaves nothing half applied."""
     with tuple_cursor(cursor) as cur:
-        cur.execute(
-            f"""CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (
-                    version      TEXT PRIMARY KEY,
-                    applied_time TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )"""
-        )
-        cur.execute(f"SELECT version FROM {schema}.schema_migrations")
+        cur.execute(sql.create_migration_table(schema))
+        cur.execute(sql.migration_versions(schema))
         applied = {row[0] for row in cur.fetchall()}
         pending = [(version, body) for version, body in migrations if version not in applied]
         if not pending:
@@ -251,14 +135,11 @@ def migrate_schema(
         if not created:
             for version, body in pending:
                 cur.execute(re.sub(rf"\b{SCHEMA}\b", schema, body))
-                cur.execute(
-                    f"INSERT INTO {schema}.schema_migrations (version) VALUES (%s)", (version,)
-                )
+                cur.execute(sql.record_migration(schema), (version,))
         else:
             for version, _ in pending:
                 cur.execute(
-                    f"""INSERT INTO {schema}.schema_migrations (version) VALUES (%s)
-                        ON CONFLICT DO NOTHING""",
+                    sql.mark_migration_applied(schema),
                     (version,),
                 )
         return [version for version, _ in pending]
@@ -478,9 +359,9 @@ class PostgresProjectDB(BaseProjectDB):
         try:
             with conn, conn.cursor() as cur:
                 if snapshot:  # one snapshot for every statement of the block
-                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    cur.execute(sql.REPEATABLE_READ)
                 if timeout_ms is not None:
-                    cur.execute("SET LOCAL statement_timeout = %s", (f"{round(timeout_ms)}ms",))
+                    cur.execute(sql.SET_TIMEOUT, (f"{round(timeout_ms)}ms",))
                 yield cur
         finally:
             self._release(conn)
@@ -490,24 +371,24 @@ class PostgresProjectDB(BaseProjectDB):
         from psycopg2 import DataError, OperationalError
 
         with tuple_cursor(cur) as cur:
-            cur.execute("SELECT current_setting('statement_timeout')")
+            cur.execute(sql.READ_TIMEOUT)
             (previous,) = cur.fetchone()
-            cur.execute("SAVEPOINT project_db_savepoint")
-            cur.execute("SET LOCAL statement_timeout = %s", (f"{round(timeout_ms)}ms",))
+            cur.execute(sql.SAVEPOINT)
+            cur.execute(sql.SET_TIMEOUT, (f"{round(timeout_ms)}ms",))
             try:
                 yield
             except (DataError, OperationalError) as e:
-                cur.execute("ROLLBACK TO SAVEPOINT project_db_savepoint")
+                cur.execute(sql.ROLLBACK)
                 raise QueryAbortedError(str(e)) from e
             finally:
                 # RELEASE keeps a SET LOCAL made inside the savepoint: restore the timeout.
-                cur.execute("RELEASE SAVEPOINT project_db_savepoint")
-                cur.execute("SET LOCAL statement_timeout = %s", (previous,))
+                cur.execute(sql.RELEASE)
+                cur.execute(sql.SET_TIMEOUT, (previous,))
 
     def _check_extensions(self) -> None:
         required = required_extensions(self.config.text_search_parser)
         with self._tx() as cur:
-            cur.execute("SELECT extname FROM pg_extension WHERE extname = ANY(%s)", (required,))
+            cur.execute(sql.INSTALLED_EXTENSIONS, (required,))
             installed = {row[0] for row in cur.fetchall()}
         missing = [name for name in required if name not in installed]
         if missing:
@@ -527,7 +408,7 @@ class PostgresProjectDB(BaseProjectDB):
     def _init_schema(self) -> None:
         ddl = self._render_ddl()
         with self._tx() as cur:
-            cur.execute("SELECT pg_advisory_xact_lock(%s)", (_INIT_LOCK_KEY,))
+            cur.execute(sql.LOCK_INIT, (_INIT_LOCK_KEY,))
             outcome = install_schema(cur, ddl, self.schema)
             migrated = migrate_schema(cur, schema=self.schema, created=outcome == "created")
         if outcome != "current":
