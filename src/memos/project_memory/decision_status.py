@@ -502,8 +502,8 @@ def _metadata(change: dict) -> dict:
     }
 
 
-def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> None:
-    """Called under the existing Space lock after witness validation, in the receipt transaction."""
+def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> set[str]:
+    """Write under the Space lock and return Topics whose ranking signals may have changed."""
     from .add_merge import VersionConflictError
     from .decision_retained import prepare_retained
 
@@ -517,6 +517,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
     if _snapshot(prior) != batch["snapshot"]:
         raise VersionConflictError("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
+    affected = {t for r in prior if r["id"] in changes for t in r.get("topic_ids", ())}
     active = {r["id"]: r["content"] for r in prior if r["status"] == ACTIVE}
     pending = {}
     for key, r in rows.items():
@@ -551,6 +552,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         if key in batch["snapshot"]:
             # Formation re-files staged statements, including ones since superseded.
             if topics:
+                affected.update(topics)
                 cur.execute(
                     sql.BIND_DECISION_TOPICS,
                     (space, key, topics, topics),
@@ -572,6 +574,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
             }
     # Insert active parents first, including those targeted by an existing conflict.
     for key, r in sorted(pending.items(), key=lambda kv: changes[kv[0]]["status"]):
+        affected.update(r["topic_ids"])
         c = changes[key]
         cur.execute(
             sql.INSERT_DECISION,
@@ -617,3 +620,4 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
     surviving = (parents & active.keys()) - changes.keys()
     if surviving:
         cur.execute(sql.TOUCH_DISPUTED_DECISIONS, (space, sorted(surviving)))
+    return affected

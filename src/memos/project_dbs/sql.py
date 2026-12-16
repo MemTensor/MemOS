@@ -969,7 +969,7 @@ AND ((status=0 AND id=ANY(%s::text[])) OR
 
 
 def decision_statements(*, lock: bool) -> str:
-    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids,
+    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids, topic_ids,
            version, extra->>'effective_time' AS effective_time,
            extra->'retained_history' AS retained_history,
            extra->'sources'->0->>'quote' AS quote,
