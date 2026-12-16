@@ -15,12 +15,12 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
-from .decision_prompts import status_prompt
+from .decision_prompts import RETAINED_SCOPE, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import select_decisions
 from .entry_recall import _draft_anchor_keys
-from .judge import ModelError, ModelHub, to_json_text
+from .judge import ModelError, ModelHub, answered_yes, noul, to_json_text
 from .types import time_key
 
 
@@ -68,21 +68,61 @@ def judge_batch(
         inputs["groups"] = groups
         pairs = _review_pairs(groups, old)
     prompt = status_prompt(grouped=groups is not None, partial=retained is not None)
+    disputed_splits: set[str] = set()
     for attempt in range(2):
         result = hub.write("dec.status", prompt, inputs)
         if isinstance(result, dict) and result.get("needs_evidence"):
             raise ModelError("dec.status requested missing evidence")
         try:
-            return _validated_status(result, old, new, known, pending, pairs, retained)
+            # Publish only the successful attempt. A rejected plan must not leave
+            # derived rows in the caller's output, even if the next reply differs.
+            parts = {} if retained is not None else None
+            changes = _validated_status(result, old, new, known, pending, pairs, parts)
+            for key in disputed_splits:
+                if changes.get(key, {}).get("status") == ARCHIVED and not any(
+                    p["old_id"] == key for p in (parts or {}).values()
+                ):
+                    raise ModelError("dec.status retry dropped an unverified retained scope")
+            if parts and retained is not None:
+                _review_retained(hub, known, parts)
+                retained.update(parts)
+            return changes
         except ModelError as exc:
             if attempt or not (groups is not None or retained is not None):
                 raise
+            # A retry cannot turn a rejected split into a silent full retirement.
+            splits = result.get("partial_replacements") if isinstance(result, dict) else None
+            if isinstance(splits, list):
+                disputed_splits = {
+                    p["old_id"]
+                    for p in splits
+                    if isinstance(p, dict) and isinstance(p.get("old_id"), str)
+                }
             # Retry only a malformed plan. No update has been published or applied.
             prompt = prompt.replace(
                 "[user]", f"Correct the previous validation error: {exc}\n[user]"
             )
             inputs = {"validation_error": str(exc), **inputs}
     raise AssertionError("unreachable")
+
+
+def _review_retained(hub: ModelHub, known: dict, parts: dict) -> None:
+    """Check coverage per parent, including every replacement and surviving clause."""
+    state = {}
+    for part in parts.values():
+        key = part["old_id"]
+        if key not in state:
+            state[key] = {
+                "original": known[key],
+                "replacements": [known[k] for k in part["replaced_by"]],
+                "retained": [],
+            }
+        state[key]["retained"].append(part["content"])
+    questions = {key: noul(RETAINED_SCOPE.format(key=key)) for key in state}
+    answers = hub.judge("dec.retained", state, questions)
+    for key in state:
+        if not answered_yes(answers, key, default=False):
+            raise ModelError(f"dec.status verify retained scope and coverage for {key}")
 
 
 def _shared_sources(new: list[dict]) -> dict:

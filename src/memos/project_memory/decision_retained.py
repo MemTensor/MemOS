@@ -108,6 +108,21 @@ def _check_retained_value(content: str, quote: str, changes: list[dict], source:
             )
 
 
+def _measured_clause(text: str) -> str | None:
+    """Detect direct restatements of a changed rule with a different measurement.
+
+    Keep exclusions, unqualified numbers (e.g. client IDs) and other qualifiers.
+    The independent scope review handles paraphrases and non-numeric rules.
+    """
+    # Multiple quantities may themselves distinguish the applicable ranges.
+    if sum(bool(m[2]) for m in _QUANTITY.finditer(text)) != 1:
+        return None
+    clause = _QUANTITY.sub(lambda m: "#" if m[2] else m[0], text.casefold())
+    clause = re.sub(r"\b(?:has|have|uses?|retains?|keeps?)\s+(?:(?:a|an|the)\s+)?(?=#)", "", clause)
+    clause = re.sub(r"(?:改为|调整为|保持|维持)\s*(?=#)", "", clause)
+    return " ".join(clause.strip(" .。").split())
+
+
 def _text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
 
@@ -167,6 +182,7 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
         source = prior[key] if key in prior else pending[key]
         effective = time_key(source.get("effective_time") or source["chat_time"])
         contents = {source["content"].strip()}
+        replaced_clauses = set()
         for target in targets:
             replaced_at = time_key(pending[target]["chat_time"])
             if (
@@ -176,6 +192,8 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
             ):
                 raise ModelError("dec.status partial replacement needs later active decisions")
             contents.add(pending[target]["content"].strip())
+            if clause := _measured_clause(pending[target]["content"]):
+                replaced_clauses.add(clause)
         for row in retained:
             if not isinstance(row, dict) or row.keys() != {
                 "ref",
@@ -198,6 +216,8 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
                 raise ModelError("dec.status unsupported or duplicate retained statement")
             _check_quotes(row["change_quotes"], pending, targets)
             _check_retained_value(content, quote, row["change_quotes"], source)
+            if _measured_clause(content) in replaced_clauses:
+                raise ModelError("dec.status retained scope repeats a changed rule")
             # An excluded path or account number may first appear in the change.
             # Only the verified spans may introduce new identifiers.
             witness = "\n".join(
