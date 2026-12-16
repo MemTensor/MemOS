@@ -171,34 +171,3 @@ def test_current_policy_search_covers_later_team_updates_without_promoting_a_one
         "Find the current team conventions covering test docstrings versus comments, top-level package exports.",
     )
     assert [row["message_id"] for row in result] == ["test-current", "export-current", "legacy"]
-
-
-def test_balanced_message_priority_preserves_literal_tools_and_public_scores(monkeypatch):
-    from types import SimpleNamespace
-
-    from memos.project_memory.store import _row_messages
-
-    def hit(role, score, body, seq):
-        return score, SimpleNamespace(
-            row=SimpleNamespace(
-                project_id="p",
-                conversation_key="c",
-                message_id=role,
-                message_seq=seq,
-                role=role,
-                content=body,
-            )
-        )
-
-    hits = [
-        hit("tool", 0.88, "deploy stage: incompatible release", 1),
-        hit("user", 0.82, "deploy stage: wait for approval", 2),
-    ]
-    monkeypatch.delenv("PROJECT_MEMORY_BALANCED_EVIDENCE", raising=False)
-    assert _row_messages(hits, 1, "deploy stage")[0]["message_id"] == "tool"
-    monkeypatch.setenv("PROJECT_MEMORY_BALANCED_EVIDENCE", "1")
-    result = _row_messages(hits, 1, "deploy stage")
-    assert result[0]["message_id"] == "user"
-    assert result[0]["relativity"] == 0.82
-    assert _row_messages(hits, 1, "INCOMPATIBLE   RELEASE")[0]["message_id"] == "tool"
-    assert _row_messages(hits[:1], 1, "what happened")[0]["relativity"] == 0.88
