@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from memos.project_dbs.exceptions import ProjectDBError
-from memos.project_dbs.item import AddStage, EntryStatus, Message, TopicFilter
+from memos.project_dbs.item import AddJob, AddStage, EntryStatus, Message, TopicFilter
 from memos.project_dbs.message_rows import ROW_COLUMNS
 
 
@@ -1686,3 +1686,156 @@ def delete_messages(schema: str) -> str:
     return f"""DELETE FROM {schema}.messages
     WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s)
     RETURNING message_seq"""
+
+
+# ---------- Add job claims, leases and retries ----------
+
+
+JOB_FIELDS = tuple(AddJob.model_fields)
+
+
+def task_jobs(schema: str) -> str:
+    return f"""SELECT {", ".join(JOB_FIELDS)} FROM {schema}.add_jobs
+    WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id"""
+
+
+def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
+    # The stage is a literal, not a parameter, so the plan uses the partial claim index.
+    # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
+    # only that it failed), so later Episodes of its conversation wait on it at the failed
+    # stage and above. An expired lease is claimed again without counting as a failure;
+    # SKIP LOCKED keeps claims apart. user_inflight_limit caps how many jobs one user
+    # holds at once, so a bulk import cannot occupy every thread.
+    gate = ""
+    if stage != AddStage.EXTRACT:
+        # The previous Episode is the one episodes.previous_episode_id names.
+        gate = f"""JOIN {schema}.episodes e ON e.id = j.episode_id
+            LEFT JOIN {schema}.add_jobs p ON p.episode_id = e.previous_episode_id
+            WHERE (p.episode_id IS NULL
+                   OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
+                   OR (p.stage = {int(AddStage.FAILED)}
+                       AND COALESCE(p.failed_stage, 0) > {int(stage)}))
+              AND"""
+    busy_cte = ""
+    busy_filter = ""
+    if limit_inflight:
+        busy_cte = f"""busy AS (
+                    SELECT user_id FROM {schema}.add_jobs
+                    WHERE lease_until > now()
+                    GROUP BY user_id HAVING count(*) >= %(inflight_limit)s
+                ),
+                """
+        busy_filter = "AND j.user_id NOT IN (SELECT user_id FROM busy)"
+    return f"""WITH {busy_cte}claimable AS (
+        SELECT j.episode_id FROM {schema}.add_jobs j
+        {gate or "WHERE"} j.stage = {int(stage)}
+          AND (j.lease_until IS NULL OR j.lease_until < now())
+          AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
+          {busy_filter}
+        ORDER BY j.accept_time, j.episode_id
+        LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
+    UPDATE {schema}.add_jobs j
+    SET lease_token = %(token)s, lease_until = now() + %(lease)s, update_time = now(),
+        stage_events = j.stage_events || jsonb_build_object(
+            'event', 'claimed', 'at', clock_timestamp(),
+            'stage', %(label)s::text, 'attempt', j.attempt,
+            'detail', jsonb_build_object('label', %(label)s::text,
+                                         'token', %(token)s::text))
+    FROM claimable WHERE j.episode_id = claimable.episode_id
+    RETURNING {", ".join(f"j.{name}" for name in JOB_FIELDS)}"""
+
+
+_HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
+    AND lease_until > now()"""
+
+
+def advance_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+    SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
+        organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
+        failed_stage = NULL, lease_token = NULL, lease_until = NULL,
+        next_retry_time = NULL, update_time = now()
+    {_HELD_JOB}"""
+
+
+def fail_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+    SET attempt = attempt + 1,
+        stage = CASE WHEN attempt + 1 >= %s THEN {int(AddStage.FAILED)}
+                     ELSE stage END,
+        failed_stage = CASE WHEN attempt + 1 >= %s THEN stage
+                            ELSE failed_stage END,
+        error = %s, lease_token = NULL, lease_until = NULL,
+        next_retry_time = NULL, update_time = now()
+    {_HELD_JOB}"""
+
+
+def retry_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+    SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,
+        stage = CASE WHEN %s AND attempt + 1 >= %s
+                     THEN {int(AddStage.FAILED)} ELSE stage END,
+        failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
+                            ELSE failed_stage END,
+        error = %s, drafts = %s, organize_result = %s,
+        lease_token = NULL, lease_until = NULL,
+        next_retry_time = now() + %s, update_time = now()
+    {_HELD_JOB}"""
+
+
+# ---------- Episode closure and splitting ----------
+
+
+def due_jobs(schema: str) -> str:
+    return f"""SELECT episode_id FROM {schema}.add_jobs
+    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND close_due_time <= now()
+    ORDER BY close_due_time, episode_id LIMIT %s"""
+
+
+def open_jobs(schema: str, space_id: str, conversation_key: str | None) -> tuple[str, list[Any]]:
+    where, params = "space_id = %s", [space_id]
+    if conversation_key is not None:
+        where += " AND conversation_key = %s"
+        params.append(conversation_key)
+    return (
+        f"""SELECT episode_id FROM {schema}.add_jobs
+    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND {where}
+    ORDER BY accept_time, episode_id""",
+        params,
+    )
+
+
+def close_jobs(schema: str, chosen: str) -> str:
+    return f"""WITH due AS ({chosen} FOR UPDATE SKIP LOCKED)
+    UPDATE {schema}.add_jobs j
+    SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL, update_time = now()
+    FROM due WHERE j.episode_id = due.episode_id RETURNING j.episode_id"""
+
+
+def lock_split_job(schema: str) -> str:
+    return f"SELECT 1 FROM {schema}.add_jobs WHERE episode_id = %s FOR UPDATE"
+
+
+def shrink_episode(schema: str) -> str:
+    return f"""UPDATE {schema}.episodes
+        SET message_seq_start = %s, message_seq_end = %s, first_chat_time = %s,
+            last_chat_time = %s
+        WHERE id = %s"""
+
+
+def insert_episodes(schema: str) -> str:
+    return f"""INSERT INTO {schema}.episodes (id, space_id, conversation_key,
+            message_seq_start, message_seq_end, previous_episode_id,
+            first_chat_time, last_chat_time) VALUES %s"""
+
+
+def insert_split_jobs(schema: str) -> str:
+    return f"""INSERT INTO {schema}.add_jobs (stage, user_id, task_ids,
+            drafts, organize_result, topic_ids, episode_id, space_id,
+            conversation_key, accept_time, stage_events)
+        VALUES %s"""
+
+
+def relink_episodes(schema: str) -> str:
+    return f"""UPDATE {schema}.episodes SET previous_episode_id = %s
+        WHERE previous_episode_id = %s AND NOT (id = ANY(%s))"""
