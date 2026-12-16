@@ -8,7 +8,6 @@ PostgresProjectDB names its tables with config.schema_name.
 """
 
 import json
-import re
 import threading
 import uuid
 
@@ -126,15 +125,11 @@ def migrate_schema(
         cur.execute(sql.migration_versions(schema))
         applied = {row[0] for row in cur.fetchall()}
         pending = [(version, body) for version, body in migrations if version not in applied]
-        if not pending:
-            return []
-        if not created:
-            for version, body in pending:
-                cur.execute(re.sub(rf"\b{SCHEMA}\b", schema, body))
-                cur.execute(sql.record_migration(schema), (version,))
-        else:
-            for version, _ in pending:
-                cur.execute(sql.mark_migration_applied(schema), (version,))
+        record = sql.mark_migration_applied(schema) if created else sql.record_migration(schema)
+        for version, body in pending:
+            if not created:
+                cur.execute(sql.for_schema(body, schema))
+            cur.execute(record, (version,))
         return [version for version, _ in pending]
 
 
