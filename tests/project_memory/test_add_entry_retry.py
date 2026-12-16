@@ -270,3 +270,13 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
     ]
     assert repaired["retry"]["status"] == "repaired"
     assert job.drafts[0].model_dump(mode="json")["content"] == "新"
+
+
+def test_experience_repair_only_accepts_extracted_card_fields():
+    card = {"task": "导出", "problem": "超时", "apply_steps": "1. 分批导出"}
+    draft = {"kind": "experience", "content": "分批导出", "quote": "分批导出", "card": card}
+    fixed = {**card, "why": "单批处理时间过长"}
+    hub = RepairHub({"draft": {"reason_quote": "超时", "card": {**fixed, "anchors": ["x.py"]}}})
+    repaired = repair_draft(hub, draft, "repair")
+    assert "reason_quote" not in repaired
+    assert repaired["card"] == fixed

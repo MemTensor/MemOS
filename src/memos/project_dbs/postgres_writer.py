@@ -181,10 +181,10 @@ def merge_anchors(
 
 
 def experience_content(card: JsonPart) -> str:
-    """content of an experience: task_intent, problem and principle joined, within the
+    """content of an experience: task, problem and apply_steps joined, within the
     experience limit of memos.configs.project_memory_limits."""
     data = card.model_dump()
-    parts = (str(data[k]) for k in ("task_intent", "problem", "principle") if data.get(k))
+    parts = (str(data[k]) for k in ("task", "problem", "apply_steps") if data.get(k))
     return cut_at_sentence(EXPERIENCE_SEPARATOR.join(parts), LIMITS.experience)[0]
 
 
@@ -270,8 +270,12 @@ def _new_rows(
     for entry in entries:
         entry_id = (entry.id if keep_ids else None) or new_entry_id(entry.entry_type)
         entry_type, content, chat_time, user_ids, extra, embedding = _entry_values(entry)
+        # Only attached S4 experience inserts carry the complete, fenced assignment.
+        members = topic_ids
+        if keep_ids and entry_type == "experience" and topic_id and entry.topic_ids:
+            members = list(dict.fromkeys([topic_id, *entry.topic_ids]))
         rows.append(
-            (entry_id, topic_ids, space_id, entry_type, entry_status(entry), None, content,
+            (entry_id, members, space_id, entry_type, entry_status(entry), None, content,
              chat_time, user_ids, extra, embedding, stamp, stamp)
         )  # fmt: skip
         if entry.entry_type == "decision":

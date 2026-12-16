@@ -68,7 +68,7 @@ TOPIC = {
             "id": "placeholder-experience",
             "time": "2026-11-19T03:00:00+00:00",
             "user_ids": ["alice"],
-            "card": {"task_intent": "Debug exports", "problem": "Rows lost", "principle": "Read"},
+            "card": {"task": "Debug exports", "problem": "Rows lost", "apply_steps": "Read"},
             "exp_status": "candidate",
             "confidence": 0.5,
             "last_supported_at": "",
@@ -153,7 +153,7 @@ def test_entries_round_trip_with_storage_ids_and_chat_time_order(store):
     assert topic["timeline"][0]["message_ids"] == ["m"]
     assert topic["timeline"][0]["role_id"] == "alice"
     (experience,) = topic["experiences"]
-    assert experience["card"]["principle"] == "Read"
+    assert experience["card"]["apply_steps"] == "Read"
     assert experience["use_count"] == 2 and experience["version"] == 1
     assert experience["sources"][0]["content"] == "Read it"
     assert experience["sources"][0]["segment_id"] == "ep"

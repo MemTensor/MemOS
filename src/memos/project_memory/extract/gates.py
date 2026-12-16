@@ -14,7 +14,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory.add_evidence import text_at
+from memos.project_memory.config import all_decisions
+from memos.project_memory.decision_prompts import GATE_QUESTIONS
 from memos.project_memory.judge import answered_yes, noul
+from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
 
 if TYPE_CHECKING:
@@ -58,7 +62,10 @@ USABLE_QUESTION = (
 )
 
 _QUESTION_CHARS = 800
-_CARD_FIELDS = ("task_intent", "problem", "principle", "validation", "status", "signal")
+WHY_QUESTION = (
+    "草稿 {draft_id} 的 why 是否概括了该条引文、同一消息或已核实上下文中明确说明的原因或取舍？"
+    "只重复症状或失败经过、从现象倒推原因、没有明确依据时答 no。"
+)
 
 
 def chatter_state(rows: list[dict]) -> dict[str, Any]:
@@ -89,6 +96,15 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
                 "content": (draft.get("content") or "")[:400],
                 "origin": draft.get("origin") or "member",
+                **(
+                    {
+                        "source_message": draft.get("message_text") or draft.get("quote"),
+                        "author_name": draft.get("author_name"),
+                        "author_role": draft.get("author_role"),
+                    }
+                    if all_decisions()
+                    else {}
+                ),
                 "agent_quotes": [
                     (item.get("quote") or "")[:400]
                     for item in draft.get("agent_citations") or []
@@ -101,20 +117,29 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
 
 
 def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """Three questions per decision draft: a personal pick, a settled statement, and whether
+    """Check each decision draft for a personal pick, a settled statement, and whether
     the member's own words authorize the conclusion."""
-    questions: dict[str, dict[str, Any]] = {}
-    for draft in drafts:
-        draft_id = draft["draft_id"]
-        questions[f"preference:{draft_id}"] = noul(PREFERENCE_QUESTION.format(draft_id=draft_id))
-        questions[f"statement:{draft_id}"] = noul(STATEMENT_QUESTION.format(draft_id=draft_id))
-        questions[f"authorize:{draft_id}"] = noul(AUTHORIZE_QUESTION.format(draft_id=draft_id))
-    return questions
+    templates = (
+        GATE_QUESTIONS
+        if all_decisions()
+        else {
+            "preference": PREFERENCE_QUESTION,
+            "statement": STATEMENT_QUESTION,
+            "authorize": AUTHORIZE_QUESTION,
+        }
+    )
+    return {
+        f"{key}:{draft['draft_id']}": noul(text.format(draft_id=draft["draft_id"]))
+        for draft in drafts
+        for key, text in templates.items()
+    }
 
 
 def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     """The reason a decision draft does not enter memory, or None to keep it."""
     draft_id = draft["draft_id"]
+    if all_decisions() and answered_yes(answers, f"temporary:{draft_id}", default=False):
+        return "temporary_instruction"
     if answered_yes(answers, f"preference:{draft_id}", default=False):
         return "preference"
     if not answered_yes(answers, f"statement:{draft_id}", default=True):
@@ -128,30 +153,40 @@ def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     return None
 
 
-def experience_state(drafts: list[dict]) -> dict[str, Any]:
-    return {
-        "drafts": [
-            {
-                "id": draft["draft_id"],
-                "content": (draft.get("content") or "")[:400],
-                "card": {
-                    key: draft["card"][key]
-                    for key in _CARD_FIELDS
-                    if isinstance(draft.get("card"), dict)
-                    and draft["card"].get(key) not in (None, "")
-                },
-            }
-            for draft in drafts
-        ]
-    }
+def experience_state(drafts: list[dict], sources: list[dict]) -> dict[str, Any]:
+    messages = {str(row["message_id"]): row for row in sources}
+    rows = []
+    for draft in drafts:
+        card = draft.get("card") or {}
+        item = {
+            "id": draft["draft_id"],
+            "content": (draft.get("content") or "")[:400],
+            "card": {k: card[k] for k in EXTRACT_CARD_FIELDS if card.get(k) not in (None, "")},
+        }
+        if card.get("why"):
+            # Only expose the source of this draft and the spans already resolved by S2.
+            item["quote"] = draft["quote"]
+            item["message"] = draft["message_text"][:_QUESTION_CHARS]
+            context = []
+            for ref in draft.get("context_refs", []):
+                source = messages.get(ref["message_id"])
+                if source:
+                    text = text_at(source, ref["source_path"]) or ""
+                    context.append(text[ref["start"] : ref["end"]])
+            item["context"] = context
+        rows.append(item)
+    return {"drafts": rows}
 
 
 def experience_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """One question per experience draft: reusable, and backed by this Episode."""
-    return {
-        f"usable:{draft['draft_id']}": noul(USABLE_QUESTION.format(draft_id=draft["draft_id"]))
-        for draft in drafts
-    }
+    """Judge card usability and optional explanations independently in the same call."""
+    questions = {}
+    for draft in drafts:
+        key = draft["draft_id"]
+        questions[f"usable:{key}"] = noul(USABLE_QUESTION.format(draft_id=key))
+        if (draft.get("card") or {}).get("why"):
+            questions[f"why:{key}"] = noul(WHY_QUESTION.format(draft_id=key))
+    return questions
 
 
 def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:

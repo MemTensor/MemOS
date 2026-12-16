@@ -218,17 +218,19 @@ def test_sibling_rules_from_one_message_never_revise_each_other():
 
 
 def test_experience_guard():
-    target = ExperienceCard(id="k", principle="1. 串行执行", exp_status=EXP_VERIFIED, signal="test")
-    weak = ExperienceCard(principle="并行就行", exp_status=EXP_CANDIDATE, signal="none")
+    target = ExperienceCard(
+        id="k", apply_steps="1. 串行执行", exp_status=EXP_VERIFIED, signal="test"
+    )
+    weak = ExperienceCard(apply_steps="并行就行", exp_status=EXP_CANDIDATE, signal="none")
     assert exp.guard("refute", weak, target, None)[0] == "add_opposed", "没有证据不能推翻"
-    assert exp.guard("update", weak, target, {"principle": "并行就行"})[0] == "add_opposed"
-    strong = ExperienceCard(principle="读之前入队", exp_status=EXP_VERIFIED, signal="test")
-    assert exp.guard("update", strong, target, {"principle": "读之前入队"})[0] == "update", (
+    assert exp.guard("update", weak, target, {"apply_steps": "并行就行"})[0] == "add_opposed"
+    strong = ExperienceCard(apply_steps="读之前入队", exp_status=EXP_VERIFIED, signal="test")
+    assert exp.guard("update", strong, target, {"apply_steps": "读之前入队"})[0] == "update", (
         "有证据的 update 可以改"
     )
-    eight = {"principle": "；".join(f"{i}. 步骤{i}" for i in range(1, 9))}
+    eight = {"apply_steps": "；".join(f"{i}. 步骤{i}" for i in range(1, 9))}
     assert exp.guard("update", strong, target, eight)[0] == "update", "8 步以内可以合并"
-    oversized = {"principle": "；".join(f"{i}. 步骤{i}" for i in range(1, 10))}
+    oversized = {"apply_steps": "；".join(f"{i}. 步骤{i}" for i in range(1, 10))}
     assert exp.guard("update", strong, target, oversized)[0] == "add_opposed", (
         "合并结果超过 8 步（T2 §5.2 的约束）→ 不写进已有卡片"
     )

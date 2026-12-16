@@ -76,7 +76,7 @@ def topic_snapshot(row: dict) -> Topic:
                 "content": item.get("content") or topic_item_content("experience", item) or "",
                 "time": _iso(item.get("time")),
                 "user_ids": list(item.get("user_ids") or []),
-                "task_intent": card.get("task_intent"),
+                "task_intent": card.get("task"),
                 "exp_status": experience_status(item),
                 "confidence": item.get("confidence"),
                 "card": card,

@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .prompts import EXP_MERGE
 from .types import (
-    CARD_FIELDS,
     EXP_ADD,
     EXP_CANDIDATE,
     EXP_CONFIRM,
     EXP_REFUTE,
     EXP_UPDATE,
     EXP_VERIFIED,
+    MERGE_CARD_FIELDS,
     Episode,
     ExperienceCard,
     later,
@@ -76,7 +76,7 @@ def merge_payload(card: ExperienceCard, cands: list[ExperienceCard]) -> tuple[di
     return new, olds
 
 
-def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> dict[str, Any]:
+def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> list[dict[str, Any]]:
     import json
 
     new, olds = merge_payload(card, cands)
@@ -91,12 +91,12 @@ def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> d
     )
 
 
-def steps(principle: str | None) -> list[str]:
-    if not principle:
+def steps(apply_steps: str | None) -> list[str]:
+    if not apply_steps:
         return []
-    parts = re.split(r"(?:^|\s|；|;)\d+[.、．]\s*", principle)
+    parts = re.split(r"(?:^|\s|；|;)\d+[.、．]\s*", apply_steps)
     parts = [p.strip(" ；;。") for p in parts if p and p.strip(" ；;。")]
-    return parts or [principle.strip()]
+    return parts or [apply_steps.strip()]
 
 
 def guard(
@@ -110,9 +110,9 @@ def guard(
     if action == EXP_REFUTE and not card.has_evidence():
         return "add_opposed", "refute 但新卡片没有证据"
     if action in (EXP_UPDATE, EXP_REFUTE) and merged is not None:
-        n = len(steps(merged.get("principle")))
+        n = len(steps(merged.get("apply_steps")))
         if n > MAX_STEPS:
-            # T2 §5.2 的合并约束：principle ≤8 步（原为 5）。模型给的合并结果超了就是不合规的输出，
+            # T2 §5.2 的合并约束：apply_steps ≤8 步（原为 5）。模型给的合并结果超了就是不合规的输出，
             # 不写进已有卡片（否则卡片会越并越长，后续每次 update 都像在删步骤）。
             return "add_opposed", f"合并结果 {n} 步，超过 {MAX_STEPS} 步的约束：按新增（待验证）"
     if (
@@ -121,10 +121,17 @@ def guard(
         and merged is not None
         and target.exp_status == EXP_VERIFIED
         and card.exp_status != EXP_VERIFIED
-        and steps(merged.get("principle")) != steps(target.principle)
     ):
-        # T2 §5.2「已有卡片是 verified、新卡片不是 verified：不要改动 principle」
-        return "add_opposed", "未验证的新卡想改已验证卡片的做法：新卡单独存为待验证"
+        # A weaker update may only add exceptions and failed attempts.
+        for field in ("task", "problem", "apply_steps", "why", "validation"):
+            value = merged.get(field)
+            if value is None:
+                continue
+            prior = getattr(target, field)
+            if field == "apply_steps":
+                value, prior = steps(value), steps(prior)
+            if value != prior:
+                return "add_opposed", "未验证的新卡试图改写已验证结论，单独存为待验证"
     return action, ""
 
 
@@ -176,6 +183,20 @@ def _archive_version(
     )
 
 
+def record_opposition(
+    store: ExperienceStore, ep: Episode, card: ExperienceCard, target: ExperienceCard
+) -> None:
+    """Link each opposed target to the one pending card for this draft."""
+    target.sources.append(
+        {
+            **_evidence(EXP_ADD, card, ep),
+            "note": "有成员提出相反说法（未验证）",
+            "opposed_by": card.id,
+        }
+    )
+    store.put_experience(target, expected_rev=target.rev)
+
+
 def apply(
     store: ExperienceStore,
     ep: Episode,
@@ -207,20 +228,12 @@ def apply(
         out = {
             "op": action,
             "id": card.id,
-            "task_intent": card.task_intent,
+            "task_intent": card.task,
             "confidence": card.confidence,
             "reason": reason,
         }
         if action == "add_opposed" and target is not None:
-            # 先条件写被反对的那张卡：撞了就整体重判，不会留下一张多出来的新卡
-            target.sources.append(
-                {
-                    **_evidence(EXP_ADD, card, ep),
-                    "note": "有成员提出相反说法（未验证）",
-                    "opposed_by": card.id,
-                }
-            )
-            store.put_experience(target, expected_rev=target.rev)
+            record_opposition(store, ep, card, target)
             out["opposes"] = target.id
         store.put_experience(card)
         return out
@@ -241,11 +254,9 @@ def apply(
             k.confidence = _clip(k.confidence + 0.05)
     elif action in (EXP_UPDATE, EXP_REFUTE):
         _archive_version(store, k, reason, ev["message_id"])
-        for f in CARD_FIELDS:
+        for f in MERGE_CARD_FIELDS:
             if merged and f in merged and merged[f] is not None:
                 setattr(k, f, merged[f])
-        allowed = set(card.anchors) | set(target.anchors)
-        k.anchors = [a for a in k.anchors if a in allowed][:MAX_ANCHORS]
         k.version += 1
         k.confidence = _clip(k.confidence + (0.10 if action == EXP_UPDATE else -0.20))
         if action == EXP_REFUTE and card.validation:
@@ -265,7 +276,7 @@ def apply(
     return {
         "op": action,
         "id": k.id,
-        "task_intent": k.task_intent,
+        "task_intent": k.task,
         "confidence": k.confidence,
         "delta": round(k.confidence - before, 4),
         "version": k.version,
