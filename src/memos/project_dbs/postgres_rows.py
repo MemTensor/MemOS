@@ -16,9 +16,7 @@ from memos.project_dbs.item import (
     Topic,
     TopicFilter,
 )
-
-
-SCHEMA = "project_memory"  # the default schema; queries take the configured one
+from memos.project_dbs.sql import SCHEMA as SCHEMA
 
 
 _TOPIC_COLS = (

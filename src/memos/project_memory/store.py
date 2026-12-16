@@ -21,7 +21,7 @@ from memos.project_dbs.item import (
 )
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
-from memos.project_memory.add_store import task_at
+from memos.project_memory.add_store import add_cursor, task_at
 from memos.project_memory.index import Vector, terms
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.types import as_list
@@ -467,20 +467,13 @@ class RetrievalStore:
     @contextmanager
     def _evidence_cursor(self, existing=None) -> Iterator:
         """A dictionary cursor on the store schema for evidence_reads."""
-        from psycopg2 import sql
-        from psycopg2.extras import RealDictCursor
 
         with (
             (
                 nullcontext(existing) if existing is not None else self.db.transaction(budget(240))
             ) as cur,
-            cur.connection.cursor(cursor_factory=RealDictCursor) as evidence,
+            add_cursor(cur, self.db.schema) as evidence,
         ):
-            evidence.execute(
-                sql.SQL("SET LOCAL search_path TO {}, public").format(
-                    sql.Identifier(self.db.schema)
-                )
-            )
             yield evidence
 
     def _fill_submitters(self, entries: Iterable[AnyEntry], cursor=None) -> None:
