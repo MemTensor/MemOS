@@ -81,6 +81,8 @@ from memos.project_dbs.sql import (
     render_ddl,
     required_extensions,
 )
+from memos.project_dbs.sql import MESSAGE_COLS as _ROW_COLS
+from memos.project_dbs.sql import MESSAGE_FIELDS as _ROW_FIELDS
 
 
 __all__ = [
@@ -138,10 +140,7 @@ def migrate_schema(
                 cur.execute(sql.record_migration(schema), (version,))
         else:
             for version, _ in pending:
-                cur.execute(
-                    sql.mark_migration_applied(schema),
-                    (version,),
-                )
+                cur.execute(sql.mark_migration_applied(schema), (version,))
         return [version for version, _ in pending]
 
 
@@ -150,11 +149,6 @@ _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "m
                    "previous_episode_id", "topic_ids", "episode_summary", "content",
                    "first_chat_time", "last_chat_time", "create_time")  # fmt: skip
 _EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
-# The columns of a messages row a Message takes; its two vectors are written and read on their own.
-_ROW_FIELDS = tuple(
-    name for name in Message.model_fields if name not in ("embedding", "turn_embedding")
-)
-_ROW_COLS = ", ".join(f"m.{name}" for name in _ROW_FIELDS)
 # A row read through the first Episode visible in the given spaces.
 _HIT_COLS = f"{_ROW_COLS}, e.id AS episode_id, e.space_id, e.topic_ids"
 _HIT_FIELDS = (*_ROW_FIELDS, "episode_id", "space_id", "topic_ids")
@@ -207,7 +201,7 @@ def _row_values(row: Message) -> dict[str, Any]:
     """One row's insertable values (its vectors are written later, never here)."""
     values = row.model_dump(mode="json")
     return {
-        name: _json(values[name])
+        name: json_value(values[name])
         if name == "attachment" and values[name] is not None
         else values[name]
         for name in _ROW_FIELDS
@@ -222,25 +216,20 @@ def insert_message_rows(cur: Any, rows: list[Message], schema: str = "") -> list
     """
     if not rows:
         return []
-    table = f"{schema}.messages" if schema else "messages"
+    last_chunk = sql.last_chunk(schema)
+    insert = sql.insert_message(schema)
     last: dict[tuple[str, str], int] = {}
     out: list[Message] = []
     for row in rows:
         key = (row.project_id, row.conversation_key)
         if key not in last:
-            cur.execute(
-                f"""SELECT COALESCE(MAX(chunk_seq), 0) AS last FROM {table}
-                    WHERE project_id = %s AND conversation_key = %s""",
-                key,
-            )
+            cur.execute(last_chunk, key)
             found = cur.fetchone()
             # A dictionary cursor (Add) or a tuple cursor (storage).
             last[key] = found["last"] if isinstance(found, dict) else found[0]
         last[key] += 1
         values = {**_row_values(row), "chunk_seq": last[key]}
-        columns = ", ".join(values)
-        marks = ", ".join(["%s"] * len(values))
-        cur.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(values.values()))
+        cur.execute(insert, tuple(values.values()))
         out.append(row.model_copy(update={"chunk_seq": last[key]}))
     return out
 
@@ -255,15 +244,20 @@ def _job_values(job: AddJob) -> tuple:
     return (
         job.user_id,
         list(job.task_ids),
-        _json([d.model_dump(mode="json") for d in job.drafts]),
-        _json(job.organize_result.model_dump(mode="json"))
+        json_value([d.model_dump(mode="json") for d in job.drafts]),
+        json_value(job.organize_result.model_dump(mode="json"))
         if job.organize_result is not None
         else None,
         list(job.topic_ids),
     )
 
 
-def _json(value: Any) -> Any:
+def lock_add_key(cur: Any, schema: str, kind: str, key: str) -> None:
+    """Serialize acceptance, splits and attachment writes on the same transaction key."""
+    cur.execute(sql.LOCK_ADD_KEY, (json.dumps([schema, kind, key]),))
+
+
+def json_value(value: Any) -> Any:
     from psycopg2.extras import Json
 
     return Json(value)
@@ -1583,7 +1577,7 @@ class PostgresProjectDB(BaseProjectDB):
                 (
                     MAX_JOB_ATTEMPTS,
                     MAX_JOB_ATTEMPTS,
-                    _json(error),
+                    json_value(error),
                     job.episode_id,
                     int(job.stage),
                     job.lease_token,
@@ -1620,9 +1614,9 @@ class PostgresProjectDB(BaseProjectDB):
                     MAX_JOB_ATTEMPTS,
                     count_attempt,
                     MAX_JOB_ATTEMPTS,
-                    _json(error),
-                    _json([draft.model_dump(mode="json") for draft in job.drafts]),
-                    _json(job.organize_result.model_dump(mode="json"))
+                    json_value(error),
+                    json_value([draft.model_dump(mode="json") for draft in job.drafts]),
+                    json_value(job.organize_result.model_dump(mode="json"))
                     if job.organize_result
                     else None,
                     delay,
@@ -1750,7 +1744,7 @@ class PostgresProjectDB(BaseProjectDB):
                             j.space_id,
                             j.conversation_key,
                             j.accept_time,
-                            _json([event.model_dump(mode="json") for event in j.stage_events]),
+                            json_value([event.model_dump(mode="json") for event in j.stage_events]),
                         )
                         for *values, j in rows
                     ],  # fmt: skip
@@ -1773,5 +1767,4 @@ class PostgresProjectDB(BaseProjectDB):
 
     def _lock_add_conversation(self, cur: Any, conversation_key: str) -> None:
         # Same key as Add acceptance, so split and opening a successor cannot interleave.
-        key = json.dumps([self.schema, "conversation", conversation_key])
-        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+        lock_add_key(cur, self.schema, "conversation", conversation_key)

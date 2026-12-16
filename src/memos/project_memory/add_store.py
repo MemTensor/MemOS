@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Any
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.message_rows import rebuild_messages
+from memos.project_dbs.postgres import json_value as json_value
 from memos.project_dbs.sql import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_dbs.sql import KEEP_PERSISTENT as KEEP_PERSISTENT
 from memos.project_memory.types import as_list
@@ -88,13 +89,6 @@ def add_cursor(cursor: Any, schema: str) -> Iterator[Any]:
     with cursor.connection.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(sql.search_path(schema))
         yield cur
-
-
-def json_value(value: Any) -> Any:
-    """Bind a Python value as JSONB through the optional PostgreSQL driver."""
-    from psycopg2.extras import Json
-
-    return Json(value)
 
 
 def _parsed(value: Any) -> datetime | None:
@@ -250,10 +244,7 @@ def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, A
     """A Space row with Add's Formation state under its historical names, and the database
     clock. `staged_since_last_formation` counts the Episodes staged after the last Formation
     (Formation stamps its own changes and spaces.last_formation_time with one clock)."""
-    cursor.execute(
-        sql.read_space(lock),
-        (space_id,),
-    )
+    cursor.execute(sql.read_space(lock), (space_id,))
     return cursor.fetchone()
 
 
@@ -292,10 +283,7 @@ class PostgresAddStore:
 
         The database is built beforehand or by memos.project_dbs with PROJECT_DB_AUTO_INIT=true.
         """
-        cursor.execute(
-            sql.HAS_TEXT_CONFIG,
-            (self.schema_name,),
-        )
+        cursor.execute(sql.HAS_TEXT_CONFIG, (self.schema_name,))
         # An installed zh configuration is used as is, whatever parser it was created with.
         zh_installed = cursor.fetchone() is not None
         needs_parser = self.text_search_parser == "zhparser" and not zh_installed
@@ -313,10 +301,7 @@ class PostgresAddStore:
         cursor.execute(sql.HAS_SCHEMA, (self.schema_name,))
         if cursor.fetchone() is None:
             cursor.execute(sql.create_schema(self.schema_name))
-        cursor.execute(
-            sql.EMBEDDING_DIMENSION,
-            (f"{self.schema_name}.topics",),
-        )
+        cursor.execute(sql.EMBEDDING_DIMENSION, (f"{self.schema_name}.topics",))
         installed = cursor.fetchone()
         if installed and installed["atttypmod"] > 0 and installed["atttypmod"] != self.dim:
             raise RuntimeError(
@@ -385,29 +370,20 @@ class PostgresAddStore:
     def staged_count(self, space_id: str) -> int:
         """Staged Episodes of a Space, without the read_staged page limit."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(
-                sql.STAGED_COUNT,
-                (space_id,),
-            )
+            cursor.execute(sql.STAGED_COUNT, (space_id,))
             return int(cursor.fetchone()["n"])
 
     def unfinished_episode_ids(self, space_id: str) -> list[str]:
         """Closed Episodes of a Space that are still moving through the Add stages."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(
-                sql.UNFINISHED_EPISODES,
-                (space_id,),
-            )
+            cursor.execute(sql.UNFINISHED_EPISODES, (space_id,))
             return [row["episode_id"] for row in cursor.fetchall()]
 
     def read_staged(self, space_id: str, limit: int = 50) -> list[dict[str, Any]]:
         """Staged Episodes, latest conversation time first, with their Turn count and where
         their predecessor went."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(
-                sql.READ_STAGED,
-                (space_id, limit),
-            )
+            cursor.execute(sql.READ_STAGED, (space_id, limit))
             rows = cursor.fetchall()
         staged = []
         for row in rows:
@@ -433,10 +409,7 @@ class PostgresAddStore:
 def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[str, Any] | None:
     """One Episode view with its messages (annotated, message_seq order, each with its
     `attachments` and their parse state) and Turns; `lock` takes the add_jobs row FOR UPDATE."""
-    cursor.execute(
-        sql.load_episode(lock),
-        (episode_id,),
-    )
+    cursor.execute(sql.load_episode(lock), (episode_id,))
     row = cursor.fetchone()
     if row is None:
         return None

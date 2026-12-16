@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from memos.project_dbs.exceptions import ProjectDBError
-from memos.project_dbs.item import AddStage
+from memos.project_dbs.item import AddStage, Message
 
 
 # ---------- Schema installation and transactions ----------
@@ -353,3 +353,188 @@ LOCK_SPACE_FOR_CLEAR = "SELECT clock_timestamp() AS cleared_at FROM spaces WHERE
 
 
 REMOVE_TOPICS = "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id, space_id"
+
+
+# ---------- Messages, conversation locks and Add acceptance ----------
+
+
+# The columns of a messages row a Message takes; its two vectors are written and read on their own.
+MESSAGE_FIELDS = tuple(
+    name for name in Message.model_fields if name not in ("embedding", "turn_embedding")
+)
+MESSAGE_COLS = ", ".join(f"m.{name}" for name in MESSAGE_FIELDS)
+
+
+LOCK_ADD_KEY = "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))"
+
+
+def _messages(schema: str) -> str:
+    return f"{schema}.messages" if schema else "messages"
+
+
+def last_chunk(schema: str) -> str:
+    return f"""SELECT COALESCE(MAX(chunk_seq), 0) AS last FROM {_messages(schema)}
+    WHERE project_id = %s AND conversation_key = %s"""
+
+
+def insert_message(schema: str) -> str:
+    columns = ", ".join(MESSAGE_FIELDS)
+    marks = ", ".join(["%s"] * len(MESSAGE_FIELDS))
+    return f"INSERT INTO {_messages(schema)} ({columns}) VALUES ({marks})"
+
+
+CURRENT_TIME = "SELECT clock_timestamp() AS current_time"
+
+
+LOCK_ACCEPTANCE_SPACES = """SELECT s.id, s.project_id, s.resource_bindings
+FROM spaces s WHERE s.id = ANY(%s::text[])
+ORDER BY s.id FOR SHARE OF s"""
+
+
+CONVERSATION_SEQUENCES = """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
+       COALESCE(MAX(turn_seq), 0) AS last_turn
+FROM messages WHERE project_id = %s AND conversation_key = %s"""
+
+
+LOCK_OPEN_EPISODE = f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
+       e.message_seq_start, e.message_seq_end
+FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+WHERE j.space_id = %s AND j.conversation_key = %s
+  AND j.stage = {int(AddStage.EPISODE_OPEN)} FOR UPDATE OF j"""
+
+
+EPISODE_VOLUME = """SELECT COUNT(DISTINCT field.turn_seq) AS turns,
+       COALESCE(SUM(field.length), 0) AS size
+FROM (SELECT m.turn_seq, m.message_seq, m.source_path,
+             MAX(m.source_end) AS length
+      FROM messages m
+      WHERE m.project_id = %s AND m.conversation_key = %s
+        AND m.message_seq BETWEEN %s AND %s
+      GROUP BY m.turn_seq, m.message_seq, m.source_path) field"""
+
+
+OPEN_EPISODE = f"""INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
+                      message_seq_end, previous_episode_id, first_chat_time,
+                      last_chat_time, create_time)
+VALUES (%s, %s, %s, %s, %s, (
+     SELECT e.id FROM episodes e
+       JOIN add_jobs j ON j.episode_id = e.id
+     WHERE e.space_id = %s AND e.conversation_key = %s
+       AND j.stage <> {int(AddStage.EPISODE_OPEN)}
+       AND e.message_seq_end < %s AND %s
+     ORDER BY e.message_seq_end DESC LIMIT 1
+), %s, %s, %s)"""
+
+
+OPEN_JOB = f"""INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+                      stage, accept_time, close_due_time, organize_result,
+                      update_time)
+VALUES (%s, %s, %s, %s, %s, {int(AddStage.EPISODE_OPEN)}, %s, %s, %s, %s)"""
+
+
+EXTEND_EPISODE = """UPDATE episodes SET message_seq_end = %s,
+       last_chat_time = GREATEST(last_chat_time, %s),
+       first_chat_time = LEAST(first_chat_time, %s)
+WHERE id = %s"""
+
+
+EXTEND_JOB = """UPDATE add_jobs SET
+   task_ids = CASE WHEN task_ids @> ARRAY[%(task)s]::text[] THEN task_ids
+                   ELSE task_ids || ARRAY[%(task)s]::text[] END,
+   organize_result = jsonb_set(jsonb_set(
+       organize_result, ARRAY['task_ranges', %(task)s],
+       jsonb_build_array(COALESCE(
+           (organize_result->'task_ranges'->%(task)s->>0)::bigint, %(start)s),
+           %(end)s::bigint)),
+       ARRAY['task_owners', %(task)s],
+       COALESCE(organize_result->'task_owners'->%(task)s, %(owner)s::jsonb)),
+   close_due_time = %(due)s, update_time = %(now)s
+WHERE episode_id = %(id)s"""
+
+
+CLOSE_JOB = f"""UPDATE add_jobs SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL,
+       organize_result = COALESCE(organize_result, '{{}}'::jsonb)
+           || jsonb_build_object('close',
+                  jsonb_build_object('reason', %s::text, 'at', %s::text)),
+       update_time = %s
+WHERE episode_id = %s AND stage = {int(AddStage.EPISODE_OPEN)}"""
+
+
+RECORD_CLOSURE = """UPDATE add_jobs SET organize_result =
+    COALESCE(organize_result, '{}'::jsonb) || jsonb_build_object('close',
+        jsonb_build_object('reason', COALESCE(%s::text,
+            CASE WHEN accept_time + %s * interval '1 second' <= %s
+                 THEN 'max_wait' ELSE 'idle' END),
+            'at', %s::text))
+WHERE episode_id = ANY(%s)
+RETURNING episode_id, organize_result->'close'->>'reason' AS reason"""
+
+
+SPACE_PROJECT = "SELECT project_id FROM spaces WHERE id = %s"
+
+
+# ---------- Attachment parsing ----------
+
+
+# Attachment parsing reads a Message without its vector processing state.
+_ATTACHMENT_FIELDS = tuple(
+    name
+    for name in MESSAGE_FIELDS
+    if name not in ("embed_status", "embed_attempt", "turn_embed_status", "turn_embed_attempt")
+)
+_ATTACHMENT_COLUMNS = ", ".join(_ATTACHMENT_FIELDS)
+
+
+MESSAGE_ATTACHMENTS = f"""SELECT {_ATTACHMENT_COLUMNS} FROM messages
+WHERE project_id = %s AND conversation_key = %s
+  AND message_id = ANY(%s::text[]) AND attachment->>'status' = 'pending'
+ORDER BY message_seq, chunk_seq"""
+
+
+_PENDING_IN_EPISODE = """FROM episodes e JOIN spaces s ON s.id = e.space_id
+  JOIN messages m ON m.project_id = s.project_id
+   AND m.conversation_key = e.conversation_key
+   AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+WHERE e.id = %s AND m.attachment->>'status' = 'pending'"""
+
+EPISODE_ATTACHMENTS = f"""SELECT {", ".join(f"m.{name}" for name in _ATTACHMENT_FIELDS)}
+{_PENDING_IN_EPISODE}
+ORDER BY m.message_seq, m.chunk_seq"""
+
+
+PENDING_ATTACHMENTS = f"""SELECT count(*) AS pending
+{_PENDING_IN_EPISODE}"""
+
+
+ATTACHMENT_CONTEXT = """SELECT content FROM messages
+WHERE project_id = %s AND conversation_key = %s AND message_seq = %s
+  AND source_path = '/content' ORDER BY chunk_seq"""
+
+
+CLAIM_ATTACHMENT = """UPDATE messages SET attachment = attachment || jsonb_build_object(
+           'attempt', %(next)s, 'error', NULL, 'update_time', %(now)s::text)
+WHERE id = %(id)s AND attachment->>'status' = 'pending'
+  AND COALESCE((attachment->>'attempt')::int, 0) = %(attempt)s
+  AND (attachment->>'error' IS NOT NULL
+       OR attachment->>'update_time' IS NULL
+       OR (attachment->>'update_time')::timestamptz <= %(stale)s)"""
+
+
+FINISH_ATTACHMENT = f"""UPDATE messages SET attachment = attachment || %(values)s::jsonb
+   WHERE id = %(id)s AND attachment->>'status' = 'pending'
+     AND (attachment->>'attempt')::int = %(attempt)s
+RETURNING {_ATTACHMENT_COLUMNS}"""
+
+
+REPLACE_PLACEHOLDER = """UPDATE messages SET chunk_kind = %s, prefix = %s, source_path = %s,
+       source_start = %s, source_end = %s, content = %s, token_count = %s,
+       attachment = %s, embed_status = %s, embed_attempt = 0,
+       update_time = clock_timestamp()
+WHERE id = %s"""
+
+
+COPY_TURN_VECTOR = """UPDATE messages m SET turn_embedding = p.turn_embedding,
+       turn_embed_status = p.turn_embed_status,
+       turn_embed_attempt = p.turn_embed_attempt
+FROM messages p
+WHERE p.id = %s AND m.id = ANY(%s::text[])"""

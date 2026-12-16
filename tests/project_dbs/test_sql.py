@@ -15,7 +15,12 @@ STATEMENT = re.compile(
 
 
 def test_no_inline_statements():
-    paths = [ROOT / "project_memory/add_store.py", ROOT / "project_memory/add_view.py"]
+    paths = [
+        ROOT / "project_memory/add_acceptance.py",
+        ROOT / "project_memory/add_attachments.py",
+        ROOT / "project_memory/add_store.py",
+        ROOT / "project_memory/add_view.py",
+    ]
     leaks = []
     for path in paths:
         tree = ast.parse(path.read_text(encoding="utf-8"))
