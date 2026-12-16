@@ -335,3 +335,26 @@ def test_tool_error_reaches_embedding_with_prefix():
         assert field(rows) == text
         assert any(error in _row_text(r) and r.embed_status == "pending" for r in rows)
         assert all(_row_text(r).endswith(r.content) for r in rows)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "alpha\n\nbeta\n\n" * 900,
+        "a" * 9500 + " FINAL_APPROVAL",
+        "a" * 9000 + "中文变更" * 1200,
+        " " * 10000 + "approved" + "\n" * 14000,
+    ],
+    ids=["paragraph-cost", "vector-tail", "mixed-density", "padding"],
+)
+def test_dialogue_checks_final_budget_and_embedding(text):
+    from memos.project_memory.add_vectors import _row_text
+
+    rows = message_rows(msg(1, "user", text))
+    assert field(rows) == text
+    assert all(row.chunk_kind == "dialog" for row in rows)
+    assert all(_row_text(r) == r.prefix + "\n" + r.content for r in rows)
+    assert all(r.token_count <= 1024 for r in rows)
+    assert all(
+        a.source_start < b.source_start <= a.source_end < b.source_end for a, b in pairwise(rows)
+    )
