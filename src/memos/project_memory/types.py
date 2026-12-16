@@ -651,9 +651,11 @@ class ExperienceCard:
         )
 
     def has_evidence(self) -> bool:
-        """ev(k)：verified，或带作证来源的 failed_attempt（经验方案 §5.2）。"""
-        return self.exp_status == EXP_VERIFIED or (
-            self.exp_status == EXP_FAILED and self.signal not in ("", "none", None)
+        """成功与失败均须有相应的作证来源和验证引文。"""
+        return (
+            self.exp_status in (EXP_VERIFIED, EXP_FAILED)
+            and self.signal in ("test", "build", "review", "user")
+            and bool((self.validation or "").strip())
         )
 
 

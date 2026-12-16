@@ -54,7 +54,7 @@ def plan_with(*ids):
 def test_revised_experience_prompt():
     prompt = experience.prompt({"experience_limit": "123"})
     assert "content 最多 123 字" in prompt
-    assert "同一问题的失败尝试、纠正和对应验证放在同一张卡里" in prompt
+    assert "同一问题的重试、纠正和复验合写一条" in prompt
     assert prompt.count("## 输出\n") == 1 and "{inputs}" in prompt
 
 
@@ -382,7 +382,7 @@ def test_guarded_update_and_match_in_one_batch_still_create_one_pending_card():
     result = prepare_merge(Hub(lambda ids: [proposal, action("Y")]), plan)
     first, second, new = result["topics"][0]["topic"]["experiences"]
     assert old["card"].items() <= first["card"].items()
-    assert first["sources"][-1]["opposed_by"] == new["id"]
+    assert first["sources"] == old["sources"]
     assert second["sources"][-1]["action"] == "confirm"
     assert new["exp_status"] == "candidate"
 
@@ -462,10 +462,8 @@ def test_weak_update_can_add_a_boundary_but_cannot_replace_verified_evidence():
     )
     boundary = {"apply_conditions": "限 10 万条", "failed_attempt": failed.failed_attempt}
     assert guard("update", failed, old, boundary)[0] == "update"
-    assert (
-        guard("update", failed, old, {**boundary, "validation": "100 万条超时"})[0] == "add_opposed"
-    )
-    assert guard("update", failed, old, {**boundary, "why": "猜测"})[0] == "add_opposed"
+    assert guard("update", failed, old, {**boundary, "validation": "100 万条超时"})[0] == "add"
+    assert guard("update", failed, old, {**boundary, "why": "猜测"})[0] == "add"
 
 
 def test_refute_replaces_only_the_disproved_step_with_no_invented_solution():
@@ -492,6 +490,86 @@ def test_refute_replaces_only_the_disproved_step_with_no_invented_solution():
     proposal = {**action(old["id"], "refute"), "card": revised}
     changes = prepare_merge(Hub(lambda ids: [proposal]), plan)
     (saved,) = changes["topics"][0]["topic"]["experiences"]
+    assert saved["exp_status"] == "failed_attempt" and saved["signal"] == "test"
     assert saved["sources"][-1]["action"] == "refute"
     assert saved["card"] == {**revised, "anchors": []}
     assert saved["history"][-1]["card"]["validation"] == "一次导出通过"
+
+
+@pytest.mark.parametrize(
+    ("op", "status", "expected"),
+    [
+        ("update", "verified", "verified"),
+        ("confirm", "verified", "verified"),
+        ("update", "failed_attempt", "candidate"),
+        ("confirm", "candidate", "candidate"),
+    ],
+)
+def test_candidate_promotion_requires_success_and_copies_evidence(op, status, expected):
+    plan = _experience_plan()
+    a = plan["assignments"][0]
+    draft = a["episodes"][0]["drafts"][0]
+    draft["card"].update(
+        status=status, signal="test", validation="pool check", validation_witnessed=True
+    )
+    proposal = action("card", op)
+    if op == "update":
+        proposal["card"] = {
+            "task": "pool",
+            "problem": "timeout",
+            "apply_steps": "check",
+            "apply_conditions": None,
+            "failed_attempt": "failed" if status == "failed_attempt" else None,
+            "why": None,
+            "validation": None,
+        }
+    saved = prepare_merge(Hub(lambda _: [proposal]), plan)["topics"][0]["topic"]["experiences"][0]
+    assert saved["exp_status"] == expected
+    if expected == "verified":
+        assert (saved["signal"], saved["card"]["validation"]) == ("test", "pool check")
+
+
+def test_blocked_updates_do_not_create_opposition_or_duplicate_pending_cards():
+    plan = plan_with("X", "Y")
+    draft = plan["assignments"][0]["episodes"][0]["drafts"][0]
+    draft["card"].update(
+        status="verified", signal="test", validation="ok", validation_witnessed=True
+    )
+    long_steps = "\n".join(f"{i}. step" for i in range(1, 10))
+    proposal = {
+        "task": "pool",
+        "problem": "timeout",
+        "apply_steps": long_steps,
+        "apply_conditions": None,
+        "failed_attempt": None,
+        "why": None,
+        "validation": "ok",
+    }
+    changes = prepare_merge(
+        Hub(lambda ids: [{**action(k, "update"), "card": proposal} for k in ids]), plan
+    )
+    x, y, added = changes["topics"][0]["topic"]["experiences"]
+    assert x["sources"] == y["sources"] == []
+    assert added["exp_status"] == "candidate"
+
+
+@pytest.mark.parametrize("result", ["  ", "check run …[省略]… 12 passed"])
+def test_s4_keeps_only_witnessed_nonblank_evidence_without_expanding_it(result):
+    plan = _experience_plan()
+    a = plan["assignments"][0]
+    a["topic"]["experiences"] = []
+    draft = a["episodes"][0]["drafts"][0]
+    draft["card"].update(
+        status="verified", signal="test", validation=result, validation_witnessed=True
+    )
+    (saved,) = prepare_merge(Hub(lambda _: []), plan)["topics"][0]["topic"]["experiences"]
+    assert "validation_witnessed" not in saved["card"]
+    if result.strip():
+        assert (saved["exp_status"], saved["signal"], saved["card"]["validation"]) == (
+            "verified",
+            "test",
+            result,
+        )
+    else:
+        assert (saved["exp_status"], saved["signal"]) == ("candidate", "none")
+        assert not saved["card"].get("validation")

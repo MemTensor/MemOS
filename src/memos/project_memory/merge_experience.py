@@ -128,8 +128,9 @@ _SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是
 本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
 
 _MERGE_KEEP = (
-    "`proposal` 是把这张新经验卡并入 `existing` 后的结果。它是否保留了新旧两边的全部证据，"
-    "并且没有加入原文没有支持的内容？是就答 yes，否则答 no。"
+    "`new` 和 `existing` 是否在解决同一个具体问题，且"
+    " `proposal` 保留了双方仍成立的条件、关键步骤、验收标准和证据？"
+    "若只因症状相似而合并、丢失有效边界、引入无依据的做法或扩大验证范围，答 no。符合要求答 yes。"
 )
 
 
@@ -282,7 +283,7 @@ def _prepare_experience(
     witnessed = payload.get("validation_witnessed")
     if witnessed is None:
         witnessed = isinstance(validation, str) and validation in draft.get("quote", "")
-    if not isinstance(validation, str) or not witnessed:
+    if not isinstance(validation, str) or not validation.strip() or witnessed is not True:
         raw.pop("validation", None)
         signal = "none"
     status = payload.get("status")
@@ -303,6 +304,7 @@ def _prepare_experience(
     # A plain add reports a miss in one batch. An evidence veto requires a separate
     # card even if another batch matched. Keep all opposed targets for their sources.
     separate = False
+    blocked = ""
     for reply in replies:
         action = reply["action"]
         target = by_id.get(reply.get("target_id"))
@@ -314,6 +316,11 @@ def _prepare_experience(
                 key: experience.redact(val) for key, val in merged.items() if isinstance(val, str)
             }
         action, guard_reason = experience.guard(action, card, target, merged)
+        if action == EXP_ADD and target is not None:
+            # A blocked edit is not a claim that the target is wrong.
+            blocked = guard_reason
+            separate = True
+            continue
         if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
             warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
             separate = True
@@ -322,7 +329,7 @@ def _prepare_experience(
     # A prior successful match still suppresses ordinary adds on a partial retry.
     missed = not operations and not draft.get("committed_entry_ids")
     if missed or (separate and not any(op[0] == "add_opposed" for op in operations)):
-        operations.append((EXP_ADD, None, None, ""))
+        operations.append((EXP_ADD, None, None, blocked))
     reference = draft["source_refs"][0]
     author = draft["authors"][0]
     evidence = {
@@ -356,12 +363,15 @@ def _prepare_experience(
     for action, target, merged, reason in operations:
         if action in (EXP_ADD, "add_opposed"):
             if added:
-                if target is not None:
+                if action == "add_opposed" and target is not None:
                     experience.record_opposition(scratch, legacy, card, target)
                 continue
             added = True
         # A pending addition must not downgrade the evidence of a different target.
-        experience.apply(scratch, legacy, deepcopy(card), action, target, merged, reason)
+        incoming = deepcopy(card)
+        if action == EXP_ADD and blocked:
+            incoming.exp_status = EXP_CANDIDATE
+        experience.apply(scratch, legacy, incoming, action, target, merged, reason)
     # The new card, or every card this draft confirmed, updated or refuted, gains its citations.
     cited_ids = {
         card.id if action in (EXP_ADD, "add_opposed") else target.id
