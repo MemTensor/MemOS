@@ -90,6 +90,17 @@ class Answer:
         return self.value == YES
 
 
+def noul(question: str) -> dict[str, str]:
+    """Build a yes/no/unsure question for the configured judge."""
+    return {"type": "noul", "question": question}
+
+
+def answered_yes(answers: Mapping[str, Answer], key: str, *, default: bool) -> bool:
+    """Use the caller's fallback only for missing or uncertain answers."""
+    answer = answers.get(key)
+    return default if answer is None or answer.value == UNSURE else answer.is_yes
+
+
 class ModelError(RuntimeError):
     """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
 
