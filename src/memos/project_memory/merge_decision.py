@@ -243,6 +243,10 @@ def _add_decision(
         [topic_id],
     )
     memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
+    # Multiple rejected revisions can fall back to the same draft. Preserve the first
+    # addition and its progress record while still processing other revision targets.
+    if any(row["id"] == memory.id for row in snapshot["decisions"]):
+        return
     snapshot["decisions"].append(
         {
             "id": memory.id,
