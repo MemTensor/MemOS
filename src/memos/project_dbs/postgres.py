@@ -67,19 +67,15 @@ from memos.project_dbs.postgres_writer import (
 )
 from memos.project_dbs.sql import (
     _ENTRY_COLS,
-    _EPISODE_COLS,
     _EPISODE_FIELDS,
     _INIT_LOCK_KEY,
     _TOPIC_COLS,
     INIT_SQL,
-    MESSAGE_TIME_COLUMNS,
     MIGRATIONS,
     SCHEMA,
-    filters_sql,
     render_ddl,
     required_extensions,
 )
-from memos.project_dbs.sql import MESSAGE_COLS as _ROW_COLS
 from memos.project_dbs.sql import MESSAGE_FIELDS as _ROW_FIELDS
 
 
@@ -143,8 +139,6 @@ def migrate_schema(
 
 
 # ---------- rows of the retrieval reads: Episodes, messages ----------
-# A row read through the first Episode visible in the given spaces.
-_HIT_COLS = f"{_ROW_COLS}, e.id AS episode_id, e.space_id, e.topic_ids"
 _HIT_FIELDS = (*_ROW_FIELDS, "episode_id", "space_id", "topic_ids")
 
 
@@ -760,25 +754,6 @@ class PostgresProjectDB(BaseProjectDB):
         )  # fmt: skip
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
-    # A message or Turn is read through the first Episode visible in the given spaces, ordered
-    # by space id and Episode id. clear_space deletes a space's Episodes, so no
-    # Episode from before a clear is left to hide.
-    def _covering_episode(self, alias: str, space_ids: list[str] | None) -> tuple[str, list[Any]]:
-        """LATERAL join on `e`: the first visible Episode of the same project and conversation
-        whose message range covers row `m` (its message_seq)."""
-        visible, params = sql.visible_episodes(space_ids)
-        return (
-            f"""JOIN LATERAL (
-                SELECT e.id, e.space_id, e.topic_ids
-                FROM {self.schema}.episodes e JOIN {self.schema}.spaces s ON s.id = e.space_id
-                WHERE s.project_id = {alias}.project_id
-                  AND e.conversation_key = {alias}.conversation_key
-                  AND {alias}.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                  AND {visible}
-                ORDER BY e.space_id, e.id LIMIT 1) e ON true""",
-            params,
-        )
-
     def _search_episodes(
         self,
         cur: Any | None,
@@ -823,6 +798,26 @@ class PostgresProjectDB(BaseProjectDB):
             return []
         return self._search_episodes(cur, space_ids, query_vec, top_k, filters)
 
+    def _message_hits(
+        self,
+        cur: Any | None,
+        space_ids: list[str] | None,
+        query: str | list[float],
+        top_k: int,
+        filters: list[TopicFilter] | None,
+        *,
+        turns: bool = False,
+    ) -> list[MessageRowHit]:
+        if top_k <= 0 or (space_ids is not None and not space_ids):
+            return []
+        statement, params = sql.message_hits(
+            self.schema, space_ids, query, top_k, filters, turns=turns
+        )
+        with self._cursor(cur) as cur:
+            cur.execute(statement, params)
+            rows = cur.fetchall()
+        return [_hit(row) for row in rows]
+
     def search_message_rows_by_fulltext(
         self,
         cur: Any | None,
@@ -833,25 +828,9 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
     ) -> list[MessageRowHit]:
         """Rows matching any query term, each through one visible Episode."""
-        if not query_text.strip() or top_k <= 0:
+        if not query_text.strip():
             return []
-        if space_ids is not None and not space_ids:
-            return []
-        covering, params = self._covering_episode("m", space_ids)
-        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
-        with self._cursor(cur) as cur:
-            cur.execute(
-                f"""SELECT {_HIT_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
-                    FROM {self.schema}.messages m
-                    {sql._QUERY_TERMS}
-                    {covering}
-                    WHERE m.search_tsv @@ q.value{time_clause}
-                    ORDER BY measure DESC, m.conversation_key, m.chunk_seq
-                    LIMIT %s""",
-                [self._ts_config, query_text, *params, top_k],
-            )
-            rows = cur.fetchall()
-        return [_hit(row) for row in rows]
+        return self._message_hits(cur, space_ids, query_text, top_k, filters)
 
     def search_message_rows_by_embedding(
         self,
@@ -863,23 +842,7 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
     ) -> list[MessageRowHit]:
         """Rows with a vector, each through one visible Episode, nearest first."""
-        if top_k <= 0:
-            return []
-        if space_ids is not None and not space_ids:
-            return []
-        covering, params = self._covering_episode("m", space_ids)
-        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
-        with self._cursor(cur) as cur:
-            cur.execute(
-                f"""SELECT {_HIT_COLS}, 1 - (m.embedding <=> %s::vector) AS measure
-                    FROM {self.schema}.messages m {covering}
-                    WHERE m.embedding IS NOT NULL{time_clause}
-                    ORDER BY m.embedding <=> %s::vector, m.conversation_key, m.chunk_seq
-                    LIMIT %s""",
-                [sql.vector_text(query_vec), *params, sql.vector_text(query_vec), top_k],
-            )
-            rows = cur.fetchall()
-        return [_hit(row) for row in rows]
+        return self._message_hits(cur, space_ids, query_vec, top_k, filters)
 
     def search_turns_by_embedding(
         self,
@@ -891,27 +854,7 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
     ) -> list[MessageRowHit]:
         """Turns with a vector, nearest first, one hit per turn_seq (its best row)."""
-        if top_k <= 0:
-            return []
-        if space_ids is not None and not space_ids:
-            return []
-        covering, params = self._covering_episode("m", space_ids)
-        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
-        with self._cursor(cur) as cur:
-            cur.execute(
-                f"""WITH hit AS (
-                        SELECT DISTINCT ON (m.project_id, m.conversation_key, m.turn_seq)
-                               {_HIT_COLS}, 1 - (m.turn_embedding <=> %s::vector) AS measure
-                        FROM {self.schema}.messages m {covering}
-                        WHERE m.turn_embedding IS NOT NULL{time_clause}
-                        ORDER BY m.project_id, m.conversation_key, m.turn_seq,
-                                 m.turn_embedding <=> %s::vector, m.message_seq, m.chunk_seq)
-                    SELECT * FROM hit ORDER BY measure DESC, conversation_key, turn_seq
-                    LIMIT %s""",
-                [sql.vector_text(query_vec), *params, sql.vector_text(query_vec), top_k],
-            )
-            rows = cur.fetchall()
-        return [_hit(row) for row in rows]
+        return self._message_hits(cur, space_ids, query_vec, top_k, filters, turns=True)
 
     # Thin reads of whole messages for retrieval (their interface predates the rows layout):
     # the visible rows of a message are joined back into it; a message's rows share its
@@ -925,26 +868,10 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[MessageHit]:
         if not query_text.strip() or top_k <= 0:
             return []
-        covering, params = self._covering_episode("m", space_ids)
+        covering, params = sql.covering_episode(self.schema, space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""WITH hit AS (
-                        SELECT m.project_id, m.conversation_key, m.message_seq, m.message_id,
-                               e.space_id, e.id AS episode_id, e.topic_ids,
-                               max(ts_rank_cd(m.search_tsv, q.value)) AS measure
-                        FROM {self.schema}.messages m
-                        {sql._QUERY_TERMS}
-                        {covering}
-                        WHERE m.search_tsv @@ q.value
-                        GROUP BY 1, 2, 3, 4, 5, 6, 7
-                        ORDER BY measure DESC, m.message_id, e.space_id, m.conversation_key
-                        LIMIT %s)
-                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_ids, hit.measure
-                    FROM hit JOIN {self.schema}.messages m
-                      ON (m.project_id, m.conversation_key, m.message_seq) =
-                         (hit.project_id, hit.conversation_key, hit.message_seq)
-                    ORDER BY hit.measure DESC, hit.message_id, hit.space_id,
-                             hit.conversation_key, m.chunk_seq""",
+                sql.search_messages(self.schema, covering),
                 [self._ts_config, query_text, *params, top_k],
             )
             rows = cur.fetchall()
@@ -964,17 +891,7 @@ class PostgresProjectDB(BaseProjectDB):
         visible, params = sql.visible_episodes(space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""SELECT {_ROW_COLS}, e.space_id, e.id, e.topic_ids, hit.n
-                    FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY
-                        AS hit(episode_id, message_id, n)
-                    JOIN {self.schema}.episodes e ON e.id = hit.episode_id
-                    JOIN {self.schema}.spaces s ON s.id = e.space_id
-                    JOIN {self.schema}.messages m ON m.project_id = s.project_id
-                        AND m.conversation_key = e.conversation_key
-                        AND m.message_id = hit.message_id
-                        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                    WHERE {visible}
-                    ORDER BY hit.n, m.message_seq, m.chunk_seq""",
+                sql.messages_by_ids(self.schema, visible),
                 [[p[0] for p in pairs], [p[1] for p in pairs], *params],
             )
             rows = cur.fetchall()
@@ -991,32 +908,9 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EvidenceMessage]:
         """A message id repeats when it was delivered twice: each (space, conversation)
         reads its latest occurrence."""
-        visible, params = sql.visible_episodes(space_ids)
-        if conversation_key is not None:
-            visible += " AND m.conversation_key = %s"
-            params.append(conversation_key)
+        visible, params = sql.visible_episodes(space_ids, conversation_key, message=True)
         with self._tx() as cur:
-            cur.execute(
-                f"""WITH hit AS (
-                        SELECT DISTINCT ON (e.space_id, m.conversation_key)
-                               m.project_id, m.conversation_key, m.message_seq,
-                               e.space_id, e.id AS episode_id, e.topic_ids
-                        FROM {self.schema}.messages m
-                        JOIN {self.schema}.episodes e
-                            ON e.conversation_key = m.conversation_key
-                            AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                        JOIN {self.schema}.spaces s
-                            ON s.id = e.space_id AND s.project_id = m.project_id
-                        WHERE m.message_id = %s AND {visible}
-                        ORDER BY e.space_id, m.conversation_key, m.message_seq DESC
-                        LIMIT 2)
-                    SELECT {_ROW_COLS}, hit.space_id, hit.episode_id, hit.topic_ids
-                    FROM hit JOIN {self.schema}.messages m
-                      ON (m.project_id, m.conversation_key, m.message_seq) =
-                         (hit.project_id, hit.conversation_key, hit.message_seq)
-                    ORDER BY hit.space_id, hit.conversation_key, m.chunk_seq""",
-                [memory_id, *params],
-            )
+            cur.execute(sql.find_message(self.schema, visible), [memory_id, *params])
             rows = cur.fetchall()
         return [
             EvidenceMessage.model_validate(m)
@@ -1030,28 +924,11 @@ class PostgresProjectDB(BaseProjectDB):
         limit: int | None,
     ) -> list[ConversationMessage]:
         visible, params = sql.visible_episodes(space_ids)
-        covered = f"""SELECT 1 FROM {self.schema}.episodes e
-            JOIN {self.schema}.spaces s ON s.id = e.space_id
-            WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
-              AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
         with self._tx() as cur:
             # One statement: the number of projects the visible messages belong to, and the
             # rows of the page of messages; a single row of NULLs when the page is empty.
             cur.execute(
-                f"""WITH visible AS (
-                        SELECT DISTINCT m.project_id, m.conversation_key, m.message_seq
-                        FROM {self.schema}.messages m
-                        WHERE m.conversation_key = %s AND EXISTS ({covered})),
-                    page AS (
-                        SELECT * FROM visible ORDER BY message_seq DESC LIMIT %s)
-                    SELECT n.projects, {_ROW_COLS}
-                    FROM (SELECT count(DISTINCT project_id) AS projects FROM visible) n
-                    LEFT JOIN page ON true
-                    LEFT JOIN {self.schema}.messages m
-                      ON (m.project_id, m.conversation_key, m.message_seq) =
-                         (page.project_id, page.conversation_key, page.message_seq)
-                    ORDER BY m.message_seq, m.chunk_seq""",
-                [conversation_key, *params, limit],
+                sql.conversation_messages(self.schema, visible), [conversation_key, *params, limit]
             )
             rows = cur.fetchall()
         if rows[0][0] > 1:
@@ -1069,17 +946,9 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         conversation_key: str | None = None,
     ) -> list[Episode]:
-        visible, params = sql.visible_episodes(space_ids)
-        if conversation_key is not None:
-            visible += " AND e.conversation_key = %s"
-            params.append(conversation_key)
+        visible, params = sql.visible_episodes(space_ids, conversation_key)
         with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {_EPISODE_COLS}
-                    FROM {self.schema}.episodes e JOIN {self.schema}.spaces s ON s.id = e.space_id
-                    WHERE e.id = %s AND e.episode_summary <> '' AND {visible}""",
-                [memory_id, *params],
-            )
+            cur.execute(sql.find_episode(self.schema, visible), [memory_id, *params])
             return [_episode(row) for row in cur.fetchall()]
 
     # ---------- Add: Episodes, messages, Turns ----------
@@ -1087,26 +956,14 @@ class PostgresProjectDB(BaseProjectDB):
         if not episode_ids:
             return []
         with self._tx() as cur:
-            cur.execute(
-                f"SELECT {_EPISODE_COLS} FROM {self.schema}.episodes e WHERE e.id = ANY(%s)",
-                (list(episode_ids),),
-            )
+            cur.execute(sql.get_episodes(self.schema), (list(episode_ids),))
             found = {row[0]: _episode(row) for row in cur.fetchall()}
         return [found[i] for i in dict.fromkeys(episode_ids) if i in found]
 
     def list_episode_messages(self, episode_id: str) -> list[SourceMessage]:
         """The Episode's messages, rebuilt whole from the rows of their fields."""
         with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {_ROW_COLS}
-                    FROM {self.schema}.episodes e
-                    JOIN {self.schema}.spaces s ON s.id = e.space_id
-                    JOIN {self.schema}.messages m ON m.project_id = s.project_id
-                        AND m.conversation_key = e.conversation_key
-                        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                    WHERE e.id = %s ORDER BY m.message_seq, m.chunk_seq""",
-                (episode_id,),
-            )
+            cur.execute(sql.episode_messages(self.schema), (episode_id,))
             rows = [dict(zip(_ROW_FIELDS, row, strict=True)) for row in cur.fetchall()]
         return [SourceMessage.model_validate(m) for m in rebuild_messages(rows)]
 
@@ -1119,8 +976,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> None:
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""UPDATE {self.schema}.episodes SET episode_summary = %s, embedding = %s::vector
-                    WHERE id = %s""",
+                sql.update_episode(self.schema),
                 (
                     summary,
                     sql.vector_text(embedding) if embedding is not None else None,
@@ -1141,12 +997,7 @@ class PostgresProjectDB(BaseProjectDB):
         """Rows waiting for their own vector: pending, or failed fewer than max_attempts times;
         least recently updated first. Skipped rows never get one."""
         with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {_ROW_COLS} FROM {self.schema}.messages m
-                    WHERE m.embed_status IN ('pending', 'failed') AND m.embed_attempt < %s
-                    ORDER BY m.update_time, m.id LIMIT %s""",
-                (max_attempts, limit),
-            )
+            cur.execute(sql.pending_message_vectors(self.schema), (max_attempts, limit))
             return [_row(row) for row in cur.fetchall()]
 
     def set_message_vectors(self, cur: Any | None, results: dict[str, list[float] | None]) -> None:
@@ -1156,10 +1007,7 @@ class PostgresProjectDB(BaseProjectDB):
         with self._cursor(cur) as cur:
             for row_id, vector in results.items():
                 cur.execute(
-                    f"""UPDATE {self.schema}.messages
-                        SET embedding = %s::vector, embed_status = %s,
-                            embed_attempt = embed_attempt + 1, update_time = clock_timestamp()
-                        WHERE id = %s AND embed_status IN ('pending', 'failed')""",
+                    sql.set_message_vector(self.schema),
                     (
                         sql.vector_text(vector) if vector is not None else None,
                         "done" if vector is not None else "failed",
@@ -1173,16 +1021,7 @@ class PostgresProjectDB(BaseProjectDB):
         """Turns waiting for a turn vector: (project_id, conversation_key, turn_seq), least
         recently updated first."""
         with self._tx() as cur:
-            cur.execute(
-                f"""SELECT m.project_id, m.conversation_key, m.turn_seq
-                    FROM {self.schema}.messages m
-                    WHERE m.turn_embed_status IN ('pending', 'failed')
-                      AND m.turn_embed_attempt < %s
-                    GROUP BY m.project_id, m.conversation_key, m.turn_seq
-                    ORDER BY min(m.update_time), m.project_id, m.conversation_key, m.turn_seq
-                    LIMIT %s""",
-                (max_attempts, limit),
-            )
+            cur.execute(sql.pending_turns(self.schema), (max_attempts, limit))
             return [(row[0], row[1], row[2]) for row in cur.fetchall()]
 
     def set_turn_vectors(
@@ -1197,13 +1036,7 @@ class PostgresProjectDB(BaseProjectDB):
         with self._cursor(cur) as cur:
             for (project_id, conversation_key, turn_seq), vector in results.items():
                 cur.execute(
-                    f"""UPDATE {self.schema}.messages
-                        SET turn_embedding = %s::vector, turn_embed_status = %s,
-                            turn_embed_attempt = turn_embed_attempt + 1,
-                            update_time = clock_timestamp()
-                        WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
-                          AND turn_embed_status IN ('pending', 'failed')
-                          AND turn_embed_attempt < %s""",
+                    sql.set_turn_vector(self.schema),
                     (
                         sql.vector_text(vector) if vector is not None else None,
                         "done" if vector is not None else "failed",
@@ -1219,12 +1052,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[SourceMessage]:
         """The messages of one turn, rebuilt whole (the input of its vector)."""
         with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {_ROW_COLS} FROM {self.schema}.messages m
-                    WHERE m.project_id = %s AND m.conversation_key = %s AND m.turn_seq = %s
-                    ORDER BY m.message_seq, m.chunk_seq""",
-                (project_id, conversation_key, turn_seq),
-            )
+            cur.execute(sql.turn_messages(self.schema), (project_id, conversation_key, turn_seq))
             rows = [dict(zip(_ROW_FIELDS, row, strict=True)) for row in cur.fetchall()]
         return [SourceMessage.model_validate(m) for m in rebuild_messages(rows)]
 
@@ -1236,10 +1064,7 @@ class PostgresProjectDB(BaseProjectDB):
             return 0
         with self._cursor(cur) as cur:
             cur.execute(
-                f"""DELETE FROM {self.schema}.messages
-                    WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s)
-                    RETURNING message_seq""",
-                (project_id, conversation_key, list(message_ids)),
+                sql.delete_messages(self.schema), (project_id, conversation_key, list(message_ids))
             )
             return len({row[0] for row in cur.fetchall()})
 

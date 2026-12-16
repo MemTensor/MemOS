@@ -56,3 +56,15 @@ def test_topic_search_binds_conversation_between_measure_and_scope():
     assert args == ["[]", "session", ["space"], 5]
     assert "ORDER BY measure DESC" in text
     assert "ORDER BY measure ASC" in vector
+
+
+def test_message_visibility_distinguishes_unrestricted_and_empty_scopes():
+    from memos.project_dbs import sql
+
+    all_spaces, params = sql.covering_episode("tenant", None)
+    assert params == [] and "ANY(%s)" not in all_spaces
+    restricted, params = sql.covering_episode("tenant", [])
+    assert params == [[]] and "e.space_id = ANY(%s)" in restricted
+    for statement in (all_spaces, restricted):
+        assert "s.project_id = m.project_id" in statement
+        assert "m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end" in statement

@@ -1424,13 +1424,19 @@ def search_entries(
     return statement, [*params, per_topic, conversation_id, top_k]
 
 
-def visible_episodes(space_ids: list[str] | None) -> tuple[str, list[Any]]:
+def visible_episodes(
+    space_ids: list[str] | None, conversation_key: str | None = None, *, message: bool = False
+) -> tuple[str, list[Any]]:
     """Conditions on an Episode `e` joined with its space `s`."""
     where = "TRUE"
     params: list[Any] = []
     if space_ids is not None:
         where += " AND e.space_id = ANY(%s)"
         params.append(list(space_ids))
+    if conversation_key is not None:
+        alias = "m" if message else "e"
+        where += f" AND {alias}.conversation_key = %s"
+        params.append(conversation_key)
     return where, params
 
 
@@ -1457,3 +1463,226 @@ def search_episodes(
     WHERE e.episode_summary <> '' AND {match} AND {visible}{time_clause}
     ORDER BY measure {order}, e.id, e.space_id LIMIT %s"""
     return statement, [*_search_params(schema, query), *params, top_k]
+
+
+# ---------- Message and Turn search, visible through Episode ranges ----------
+
+
+# A row read through the first Episode visible in the given spaces.
+_HIT_COLS = f"{MESSAGE_COLS}, e.id AS episode_id, e.space_id, e.topic_ids"
+
+
+# A message or Turn is read through the first Episode visible in the given spaces, ordered
+# by space id and Episode id. clear_space deletes a space's Episodes, so no
+# Episode from before a clear is left to hide.
+def covering_episode(schema: str, space_ids: list[str] | None) -> tuple[str, list[Any]]:
+    """LATERAL join on `e`: the first visible Episode of the same project and conversation
+    whose message range covers row `m` (its message_seq)."""
+    visible, params = visible_episodes(space_ids)
+    return (
+        f"""JOIN LATERAL (
+            SELECT e.id, e.space_id, e.topic_ids
+            FROM {schema}.episodes e JOIN {schema}.spaces s ON s.id = e.space_id
+            WHERE s.project_id = m.project_id
+              AND e.conversation_key = m.conversation_key
+              AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+              AND {visible}
+            ORDER BY e.space_id, e.id LIMIT 1) e ON true""",
+        params,
+    )
+
+
+def _text_rows(schema: str, covering: str, time_clause: str) -> str:
+    return f"""SELECT {_HIT_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
+    FROM {schema}.messages m
+    {_QUERY_TERMS}
+    {covering}
+    WHERE m.search_tsv @@ q.value{time_clause}
+    ORDER BY measure DESC, m.conversation_key, m.chunk_seq
+    LIMIT %s"""
+
+
+def _vector_rows(schema: str, covering: str, time_clause: str) -> str:
+    return f"""SELECT {_HIT_COLS}, 1 - (m.embedding <=> %s::vector) AS measure
+    FROM {schema}.messages m {covering}
+    WHERE m.embedding IS NOT NULL{time_clause}
+    ORDER BY m.embedding <=> %s::vector, m.conversation_key, m.chunk_seq
+    LIMIT %s"""
+
+
+def _vector_turns(schema: str, covering: str, time_clause: str) -> str:
+    return f"""WITH hit AS (
+        SELECT DISTINCT ON (m.project_id, m.conversation_key, m.turn_seq)
+               {_HIT_COLS}, 1 - (m.turn_embedding <=> %s::vector) AS measure
+        FROM {schema}.messages m {covering}
+        WHERE m.turn_embedding IS NOT NULL{time_clause}
+        ORDER BY m.project_id, m.conversation_key, m.turn_seq,
+                 m.turn_embedding <=> %s::vector, m.message_seq, m.chunk_seq)
+    SELECT * FROM hit ORDER BY measure DESC, conversation_key, turn_seq
+    LIMIT %s"""
+
+
+def search_messages(schema: str, covering: str) -> str:
+    return f"""WITH hit AS (
+        SELECT m.project_id, m.conversation_key, m.message_seq, m.message_id,
+               e.space_id, e.id AS episode_id, e.topic_ids,
+               max(ts_rank_cd(m.search_tsv, q.value)) AS measure
+        FROM {schema}.messages m
+        {_QUERY_TERMS}
+        {covering}
+        WHERE m.search_tsv @@ q.value
+        GROUP BY 1, 2, 3, 4, 5, 6, 7
+        ORDER BY measure DESC, m.message_id, e.space_id, m.conversation_key
+        LIMIT %s)
+    SELECT {MESSAGE_COLS}, hit.space_id, hit.episode_id, hit.topic_ids, hit.measure
+    FROM hit JOIN {schema}.messages m
+      ON (m.project_id, m.conversation_key, m.message_seq) =
+         (hit.project_id, hit.conversation_key, hit.message_seq)
+    ORDER BY hit.measure DESC, hit.message_id, hit.space_id,
+             hit.conversation_key, m.chunk_seq"""
+
+
+def messages_by_ids(schema: str, visible: str) -> str:
+    return f"""SELECT {MESSAGE_COLS}, e.space_id, e.id, e.topic_ids, hit.n
+    FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY
+        AS hit(episode_id, message_id, n)
+    JOIN {schema}.episodes e ON e.id = hit.episode_id
+    JOIN {schema}.spaces s ON s.id = e.space_id
+    JOIN {schema}.messages m ON m.project_id = s.project_id
+        AND m.conversation_key = e.conversation_key
+        AND m.message_id = hit.message_id
+        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+    WHERE {visible}
+    ORDER BY hit.n, m.message_seq, m.chunk_seq"""
+
+
+def find_message(schema: str, visible: str) -> str:
+    return f"""WITH hit AS (
+        SELECT DISTINCT ON (e.space_id, m.conversation_key)
+               m.project_id, m.conversation_key, m.message_seq,
+               e.space_id, e.id AS episode_id, e.topic_ids
+        FROM {schema}.messages m
+        JOIN {schema}.episodes e
+            ON e.conversation_key = m.conversation_key
+            AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+        JOIN {schema}.spaces s
+            ON s.id = e.space_id AND s.project_id = m.project_id
+        WHERE m.message_id = %s AND {visible}
+        ORDER BY e.space_id, m.conversation_key, m.message_seq DESC
+        LIMIT 2)
+    SELECT {MESSAGE_COLS}, hit.space_id, hit.episode_id, hit.topic_ids
+    FROM hit JOIN {schema}.messages m
+      ON (m.project_id, m.conversation_key, m.message_seq) =
+         (hit.project_id, hit.conversation_key, hit.message_seq)
+    ORDER BY hit.space_id, hit.conversation_key, m.chunk_seq"""
+
+
+def conversation_messages(schema: str, visible: str) -> str:
+    covered = f"""SELECT 1 FROM {schema}.episodes e
+        JOIN {schema}.spaces s ON s.id = e.space_id
+        WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
+          AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
+    return f"""WITH visible AS (
+        SELECT DISTINCT m.project_id, m.conversation_key, m.message_seq
+        FROM {schema}.messages m
+        WHERE m.conversation_key = %s AND EXISTS ({covered})),
+    page AS (
+        SELECT * FROM visible ORDER BY message_seq DESC LIMIT %s)
+    SELECT n.projects, {MESSAGE_COLS}
+    FROM (SELECT count(DISTINCT project_id) AS projects FROM visible) n
+    LEFT JOIN page ON true
+    LEFT JOIN {schema}.messages m
+      ON (m.project_id, m.conversation_key, m.message_seq) =
+         (page.project_id, page.conversation_key, page.message_seq)
+    ORDER BY m.message_seq, m.chunk_seq"""
+
+
+def find_episode(schema: str, visible: str) -> str:
+    return f"""SELECT {_EPISODE_COLS}
+    FROM {schema}.episodes e JOIN {schema}.spaces s ON s.id = e.space_id
+    WHERE e.id = %s AND e.episode_summary <> '' AND {visible}"""
+
+
+def message_hits(
+    schema: str,
+    space_ids: list[str] | None,
+    query: str | list[float],
+    top_k: int,
+    filters: list[TopicFilter] | None,
+    *,
+    turns: bool = False,
+) -> tuple[str, list[Any]]:
+    covering, params = covering_episode(schema, space_ids)
+    time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
+    if isinstance(query, str):
+        return _text_rows(schema, covering, time_clause), [f"{schema}.zh", query, *params, top_k]
+    statement = _vector_turns if turns else _vector_rows
+    vector = vector_text(query)
+    return statement(schema, covering, time_clause), [vector, *params, vector, top_k]
+
+
+# ---------- Episode and message storage, embedding updates ----------
+
+
+def get_episodes(schema: str) -> str:
+    return f"SELECT {_EPISODE_COLS} FROM {schema}.episodes e WHERE e.id = ANY(%s)"
+
+
+def episode_messages(schema: str) -> str:
+    return f"""SELECT {MESSAGE_COLS}
+    FROM {schema}.episodes e
+    JOIN {schema}.spaces s ON s.id = e.space_id
+    JOIN {schema}.messages m ON m.project_id = s.project_id
+        AND m.conversation_key = e.conversation_key
+        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+    WHERE e.id = %s ORDER BY m.message_seq, m.chunk_seq"""
+
+
+def update_episode(schema: str) -> str:
+    return f"""UPDATE {schema}.episodes SET episode_summary = %s, embedding = %s::vector
+    WHERE id = %s"""
+
+
+def pending_message_vectors(schema: str) -> str:
+    return f"""SELECT {MESSAGE_COLS} FROM {schema}.messages m
+    WHERE m.embed_status IN ('pending', 'failed') AND m.embed_attempt < %s
+    ORDER BY m.update_time, m.id LIMIT %s"""
+
+
+def set_message_vector(schema: str) -> str:
+    return f"""UPDATE {schema}.messages
+    SET embedding = %s::vector, embed_status = %s,
+        embed_attempt = embed_attempt + 1, update_time = clock_timestamp()
+    WHERE id = %s AND embed_status IN ('pending', 'failed')"""
+
+
+def pending_turns(schema: str) -> str:
+    return f"""SELECT m.project_id, m.conversation_key, m.turn_seq
+    FROM {schema}.messages m
+    WHERE m.turn_embed_status IN ('pending', 'failed')
+      AND m.turn_embed_attempt < %s
+    GROUP BY m.project_id, m.conversation_key, m.turn_seq
+    ORDER BY min(m.update_time), m.project_id, m.conversation_key, m.turn_seq
+    LIMIT %s"""
+
+
+def set_turn_vector(schema: str) -> str:
+    return f"""UPDATE {schema}.messages
+    SET turn_embedding = %s::vector, turn_embed_status = %s,
+        turn_embed_attempt = turn_embed_attempt + 1,
+        update_time = clock_timestamp()
+    WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
+      AND turn_embed_status IN ('pending', 'failed')
+      AND turn_embed_attempt < %s"""
+
+
+def turn_messages(schema: str) -> str:
+    return f"""SELECT {MESSAGE_COLS} FROM {schema}.messages m
+    WHERE m.project_id = %s AND m.conversation_key = %s AND m.turn_seq = %s
+    ORDER BY m.message_seq, m.chunk_seq"""
+
+
+def delete_messages(schema: str) -> str:
+    return f"""DELETE FROM {schema}.messages
+    WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s)
+    RETURNING message_seq"""
