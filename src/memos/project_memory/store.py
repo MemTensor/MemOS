@@ -429,6 +429,31 @@ def _policy_choices(
     return list(dict.fromkeys(picked))
 
 
+def _source_priorities(
+    candidates: dict[int, tuple[float, Message, set[str]]], query: str
+) -> dict[int, float]:
+    """Prefer instructions over incidental logs, but keep literal diagnostics searchable."""
+    priorities = {
+        i: 0.06 if row.role in {"user", "tool"} else 0.0 for i, (_, row, _) in candidates.items()
+    }
+    if os.getenv("PROJECT_MEMORY_BALANCED_EVIDENCE") != "1":
+        return priorities
+
+    # A shared 16-character substring is a cue for looking up a specific output.
+    width = 16
+    normalized = " ".join(query.lower().split())
+    quotes = {normalized[i : i + width] for i in range(len(normalized) - width + 1)}
+    for index, (_, row, _) in candidates.items():
+        if row.role != "tool":
+            continue
+        text = " ".join(row.content.lower().split())
+        if not quotes or not any(
+            text[i : i + width] in quotes for i in range(len(text) - width + 1)
+        ):
+            priorities[index] -= 0.20
+    return priorities
+
+
 def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: str) -> list[dict]:
     """Choose original fragments that cover different parts of the query."""
     best = {}
@@ -456,6 +481,7 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
     covered: set[str] = set()
     selected = []
     emitted: set[tuple[str, str]] = set()
+    priorities = _source_priorities(candidates, query)
     similarity = dict.fromkeys(candidates, 0.0)
     while candidates and len(selected) < limit:
 
@@ -464,7 +490,7 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
             overlap = words & query_words
             gain = sum(weights[word] for word in sorted(overlap - covered))
             novelty = gain / (1 + gain)
-            source = 0.06 if row.role in {"user", "tool"} else 0
+            source = priorities[index]
             return score + 0.32 * novelty + source - 0.24 * similarity[index]
 
         index = policy.pop(0) if policy else max(candidates, key=priority)
