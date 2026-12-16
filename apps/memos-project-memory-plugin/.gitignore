@@ -20,3 +20,9 @@ coverage/
 *.db-shm
 *.pem
 *.key
+
+# Local development material
+/origin skill/
+/docs/
+/tests/REDUCTION.md
+/tests/README.md
