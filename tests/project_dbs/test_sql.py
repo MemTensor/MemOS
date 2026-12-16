@@ -45,3 +45,14 @@ def test_topic_page_binds_space_and_applies_publication_filter_to_count_and_rows
         assert "committed_at" in statement
         assert space not in statement
     assert rows.count("%s") == count.count("%s") + 2  # limit and offset
+
+
+def test_topic_search_binds_conversation_between_measure_and_scope():
+    from memos.project_dbs import sql
+
+    text, args = sql.search_topics("sandbox", ["space"], "query", None, 5, "session")
+    assert args == ["session", "sandbox.zh", "query", ["space"], 5]
+    vector, args = sql.search_topics("sandbox", ["space"], [], None, 5, "session")
+    assert args == ["[]", "session", ["space"], 5]
+    assert "ORDER BY measure DESC" in text
+    assert "ORDER BY measure ASC" in vector
