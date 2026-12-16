@@ -148,7 +148,11 @@ def _apply_drafts(
             continue
         elif draft["kind"] == "timeline":
             prepare_timeline(topic, episode, draft, touched)
-        written[draft["draft_id"]] = {"kind": draft["kind"], "entries": sorted(touched)}
+        written[draft["draft_id"]] = {
+            "kind": draft["kind"],
+            "episode_id": episode["id"],
+            "entries": sorted(touched),
+        }
     return [draft for _, draft in ordered], written
 
 

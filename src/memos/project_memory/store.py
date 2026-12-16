@@ -24,7 +24,7 @@ from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import task_at
 from memos.project_memory.config import all_decisions
 from memos.project_memory.index import Vector, terms
-from memos.project_memory.topic_projection import topic_snapshot
+from memos.project_memory.topic_projection import entry_snapshot, topic_snapshot
 from memos.project_memory.types import as_list
 from memos.project_memory.views import (
     ENTRY_FIELDS,
@@ -187,6 +187,15 @@ def _entries(topic):
     return [*topic.decisions, *topic.experiences, *topic.timeline]
 
 
+def _entry_payload(entry: AnyEntry) -> dict:
+    item = entry_item(entry)
+    if entry.entry_type == "decision":
+        item["update_time"] = entry.update_time.isoformat()
+    if entry.entry_type == "experience":
+        item.update(content=entry.content, version=entry.version)
+    return item
+
+
 def _snapshot(topic, entries=None):
     """Project the stored topic timestamps and selected entries into the read snapshot."""
     row = {
@@ -200,18 +209,13 @@ def _snapshot(topic, entries=None):
         **{field: [] for field in ENTRY_FIELDS.values()},
     }
     for entry in _entries(topic) if entries is None else entries:
-        item = entry_item(entry)
-        if entry.entry_type == "decision":
-            item["update_time"] = entry.update_time.isoformat()
-        if entry.entry_type == "experience":
-            item.update(content=entry.content, version=entry.version)
-        row[ENTRY_FIELDS[entry.entry_type]].append(item)
+        row[ENTRY_FIELDS[entry.entry_type]].append(_entry_payload(entry))
     return topic_snapshot(row).model_dump(exclude_none=True)
 
 
-def _in_scope(scope, topic):
-    """Whether a topic read by id lies in the scope's spaces."""
-    return scope.spaces is None or topic.space_id in scope.spaces
+def _in_scope(scope, item):
+    """Whether a topic or entry read by id lies in the scope's spaces."""
+    return scope.spaces is None or item.space_id in scope.spaces
 
 
 def _header(snapshot):
@@ -220,15 +224,6 @@ def _header(snapshot):
 
 def _items(snapshot):
     return [(kind, item) for kind, field in ENTRY_FIELDS.items() for item in snapshot[field]]
-
-
-def _component(header, item):
-    return {
-        **item,
-        "topic_ids": [header["id"]],
-        "space_id": header["space_id"],
-        "topic_name": header["topic_name"],
-    }
 
 
 def _search_source(evidence) -> dict:
@@ -962,17 +957,25 @@ class RetrievalStore:
             }
         if time_filter and not time_filter.matches(entry.create_time, entry.update_time):
             return None
-        topics = self.db.get_topics_detail(None, list(entry.topic_ids), with_entries=False)
-        if not topics or not _in_scope(scope, topics[0]):
+        if not _in_scope(scope, entry):
             return None
+        # Staged entries have no Topic. A dangling Topic ID still fails closed.
+        context = {"space_id": entry.space_id, "topic_ids": []}
+        if entry.topic_ids:
+            topics = self.db.get_topics_detail(None, list(entry.topic_ids), with_entries=False)
+            if not topics or topics[0].space_id != entry.space_id:
+                return None
+            context.update(topic_ids=[topics[0].id], topic_name=topics[0].topic_name)
         self._fill_submitters([entry])
-        snap = _snapshot(topics[0], [entry])
-        header = {**_header(snap), "space_id": entry.space_id}
-        result = next(((k, i) for k, i in _items(snap) if i["id"] == entry.id), None)
-        if result is None:
+        kind = entry.entry_type
+        item = entry_snapshot(kind, _entry_payload(entry))
+        if item is None:
             return None
-        kind, item = result
-        return {**_component(header, entry_view(kind, item, True)), "kind": kind}
+        return {
+            **entry_view(kind, item.model_dump(exclude_none=True), True),
+            **context,
+            "kind": kind,
+        }
 
     def list_topics(self, scope: Scope, page: int, size: int, filters: dict) -> dict:
         scope = self.validate(scope)

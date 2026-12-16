@@ -327,7 +327,8 @@ def write_unfiled_entries(
             stamp = cur.fetchone()[0]
         rows = _new_rows(space_id, None, entries, stamp)
         _insert_rows(cur, rows, schema)
-    return [row[0] for row in rows if row[6] is None]
+    # _new_rows puts the inputs first, followed by their history and conflict rows.
+    return [row[0] for row in rows[: len(entries)]]
 
 
 def _replace_children(

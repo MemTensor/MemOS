@@ -13,6 +13,7 @@ from memos.project_memory.add_view import RelationalProjectView
 from memos.project_memory.config import postgres_config
 from memos.project_memory.index import Vector
 from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.views import parse_time_filter
 from tests.project_memory.helpers import add_store_on, insert_message, project_db_on
 
 
@@ -328,8 +329,6 @@ def test_list_orders_topics_by_conversation_time_and_entries_by_page_order(setup
 
 
 def test_episode_search_and_detail_check_scope_and_own_time(setup):
-    from memos.project_memory.views import parse_time_filter
-
     store, _, retrieval, tenant, space, project_db = setup
     _episode(store, space, "episode-original", "Record the release rollback procedure")
     with store.transaction() as cursor:
@@ -406,6 +405,19 @@ def test_an_episode_not_filed_into_a_topic_is_still_searchable(setup):
     assert project_db.get_entry(row["id"]).id == row["id"]
     hits, _ = retrieval.recall(Scope(tenant, (space,)), text, None, None, 9, 0)
     assert any(hit.data["id"] == row["id"] for hit in hits)
+    scope = Scope(tenant, (space,))
+    detail = retrieval.get(scope, row["id"])
+    assert detail is not None
+    assert detail["topic_ids"] == [] and detail["space_id"] == space
+    assert not detail.get("topic_name")
+    assert detail["kind"] == "decision" and detail["content"] == text
+    assert detail["sources"][0]["quote"] == text
+    assert retrieval.get(Scope(tenant, ("another-space",)), row["id"]) is None
+    assert retrieval.get(scope, draft["draft_id"]) is None
+    included = parse_time_filter({"updated_at": detail["update_time"]})
+    excluded = parse_time_filter({"created_at": {"lt": "2000-01-01"}})
+    assert retrieval.get(scope, row["id"], included) == detail
+    assert retrieval.get(scope, row["id"], excluded) is None
     # Formation files the Episode: its unfiled entries follow the Topic, not copied.
     with store.transaction() as cursor:
         cursor.execute(
