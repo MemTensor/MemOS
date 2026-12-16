@@ -358,3 +358,49 @@ def test_dialogue_checks_final_budget_and_embedding(text):
     assert all(
         a.source_start < b.source_start <= a.source_end < b.source_end for a, b in pairwise(rows)
     )
+
+
+@pytest.mark.parametrize("fence", ["~~~python", "```py", "```Python"])
+def test_python_declarations_stay_intact_in_large_classes(fence, monkeypatch):
+    monkeypatch.delenv("PROJECT_MEMORY_PYTHON_CAST", raising=False)
+    methods = [
+        f"    @check({i})\r\n    async def calculate_{i}(self):\r\n        return '结果 {i}'"
+        for i in range(10)
+    ]
+    source = "class Example:\r\n" + "\r\n\r\n".join(methods)
+    body = f"Before\r\n{fence}\r\n{source}\r\n{fence[:3]}\r\nAfter"
+    settings = ChunkSettings(code_chars=90)
+    rows = run([msg(1, "assistant", body)], settings)
+    assert field(rows) == body
+    assert all(r.chunk_kind == "code" and len("".join(r.content.split())) <= 90 for r in rows)
+    assert all(any(method in r.content for r in rows) for method in methods)
+    monkeypatch.setenv("PROJECT_MEMORY_PYTHON_CAST", "0")
+    legacy = run([msg(1, "assistant", body)], settings)
+    assert field(legacy) == body
+    assert any(not any(method in r.content for r in legacy) for method in methods)
+
+
+def test_python_oversized_definition_keeps_nested_declarations_and_comments():
+    nested = [f"    def helper_{i}():\n        return {i} + 123" for i in range(9)]
+    body = "~~~python\ndef outer():\n" + "\n    # detail\n".join(nested) + "\n~~~"
+    rows = run([msg(1, "user", body)], ChunkSettings(code_chars=64))
+    assert field(rows) == body
+    assert all(any(fn in r.content for r in rows) for fn in nested)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "~~~python\ndef x(:\n",
+        "~~~js\nfunction x(){}",
+        "~~~python\nx=" + "-" * 5000 + "1",
+        "~~~python\ndef x():\n   pass\n" * 2,
+    ],
+)
+def test_invalid_or_unsupported_python_keeps_line_fallback(source, monkeypatch):
+    body = source + "\n# comment\n" * 10 + "~~~"
+    settings = ChunkSettings(code_chars=35)
+    rows = run([msg(1, "user", body)], settings)
+    assert field(rows) == body
+    monkeypatch.setenv("PROJECT_MEMORY_PYTHON_CAST", "0")
+    assert [r.content for r in rows] == [r.content for r in run([msg(1, "user", body)], settings)]
