@@ -16,8 +16,10 @@ from typing import Any
 
 from memos.log import get_logger
 from memos.project_memory.add_evidence import (
+    OMISSION,
     anchor_keys,
     message_witnesses,
+    omitted_spans,
     quote_ref,
     resolve_quote,
     source_ref,
@@ -42,7 +44,7 @@ AGENT_NOTE = "agent_note"
 _EXPERIENCE_NOTE = re.compile(r"<experience_note>(.*?)</experience_note>", re.I | re.S)
 _ROLE_MEMBER = {"user", "member"}
 _ROLE_AGENT = {"assistant", "agent"}
-_OMITTED = " …[省略]… "
+_OMITTED = f" {OMISSION} "
 _EXTRACTION_ATTEMPTS = 3
 # A member's machine home in an extracted value; the quote keeps the original absolute path.
 _HOME_PATH = re.compile(r"(?<![\w:/])/(?:Users|home)/[^/\s]+/")
@@ -319,6 +321,7 @@ def _draft(
     resolvable: dict[str, str] | None = None,
     judge: Any | None = None,
     episode_messages: dict[str, dict] | None = None,
+    clipped: bool = False,
 ) -> dict | None:
     def drop(reason: str) -> None:
         _note(notes, raw, reason)
@@ -334,7 +337,7 @@ def _draft(
         or not isinstance(field, str)
     ):
         return drop("invalid_shape")
-    found = resolve_quote(row, raw.get("quote"), field)
+    found = resolve_quote(row, raw.get("quote"), field, clipped=clipped and kind == "experience")
     if found is None:
         # A quote whose wording differs from the source is judged by the model against the
         # fields that exist, never guessed here; a path-like source_path is only a hint.
@@ -506,39 +509,64 @@ def _note_basis(raw: dict, ref: dict, notes: list[dict]) -> dict | None:
     )
 
 
-def _witness_validations(drafts: Any, messages: list[dict], judge: Any | None = None) -> None:
-    """Mark each experience whose stated validation is shown by this Episode's execution.
-
-    Test, build and review results usually arrive in tool output or a later Agent reply,
-    not in the one message an experience quotes, so the whole Episode is the witness. The
-    Agent's `<experience_note>` blocks are not: a note claiming a result is no execution result.
-    A verbatim occurrence is witnessed by the rule; wording that differs is put to the model,
-    which reads the results instead of matching strings.
-    """
-    raw = "\n".join(
-        f"{_EXPERIENCE_NOTE.sub(' ', message.get('content') or '')}\n"
-        f"{json.dumps(message.get('tool_calls') or '')}"
-        for message in messages
-    )
-    episode_text = " ".join(raw.split())
-    pending: dict[str, str] = {}
-    for draft in drafts:
-        card = draft.get("card") or {}
-        validation = card.get("validation")
-        if (
-            draft["kind"] != "experience"
-            or not isinstance(validation, str)
-            or not validation.strip()
-        ):
-            continue
-        if " ".join(validation.split()) in episode_text:
-            card["validation_witnessed"] = True
+def _witness_validations(
+    drafts: list[dict],
+    messages: list[dict],
+    judge: Any | None = None,
+    *,
+    truncated: set[str] | None = None,
+) -> None:
+    """Check each result in its own source. Only unmatched claims go to the judge."""
+    pending = {}
+    checks = [
+        d
+        for d in drafts
+        if d["kind"] == "experience"
+        and isinstance((d.get("card") or {}).get("validation"), str)
+        and d["card"]["validation"].strip()
+    ]
+    if not checks:
+        return
+    # Neither a tool invocation nor the Agent's self-authored note is an execution result.
+    sources = []
+    for row in messages:
+        mid = str(row["message_id"])
+        body = _EXPERIENCE_NOTE.sub(" ", row.get("content") or "")
+        for text in [body, *(item["text"] for item in _attachment_inputs(row))]:
+            if text.strip():
+                sources.append((mid, row["role"], text))
+    normalized = [" ".join(text.split()) for _, _, text in sources]
+    for draft in checks:
+        card = draft["card"]
+        quote = card["validation"]
+        needle = " ".join(quote.split())
+        roles = [
+            role for (_, role, _), text in zip(sources, normalized, strict=True) if needle in text
+        ]
+        if not roles and OMISSION in quote:
+            roles = [
+                role
+                for mid, role, text in sources
+                if truncated and mid in truncated
+                for _ in omitted_spans(text, quote)
+            ]
+            if len(roles) != 1:
+                roles = []
+        if roles:
+            card["validation_witnessed"] = card.get("signal") != "user" or any(
+                role in _ROLE_MEMBER for role in roles
+            )
+        elif card.get("signal") == "user":
+            # A paraphrase is not an explicit member confirmation.
+            card["validation_witnessed"] = False
         else:
-            pending[draft["draft_id"]] = validation
-    answers = soft.validation_witnessed_many(judge, pending, episode_text)
-    for draft in drafts:
-        if draft["draft_id"] in answers:
-            draft.setdefault("card", {})["validation_witnessed"] = answers[draft["draft_id"]]
+            pending[draft["draft_id"]] = card
+    if pending and judge is not None:
+        answers = soft.validation_witnessed_many(judge, pending, sources)
+    else:
+        answers = {}
+    for key, card in pending.items():
+        card["validation_witnessed"] = answers.get(key, False)
 
 
 def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
@@ -593,6 +621,7 @@ def _verify_drafts(
     agent_notes: list[dict] | None = None,
     aliases: dict[str, str] | None = None,
     judge: Any | None = None,
+    truncations: list[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     by_id = {str(row["message_id"]): row for row in messages}
     witnesses = message_witnesses(messages)
@@ -645,6 +674,7 @@ def _verify_drafts(
             resolvable,
             judge,
             episode_messages=by_id,
+            clipped=mid in (truncations or ()),
         )
         if draft:
             valid[draft["draft_id"]] = draft

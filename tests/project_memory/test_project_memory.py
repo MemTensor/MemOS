@@ -222,16 +222,19 @@ def test_experience_guard():
         id="k", apply_steps="1. 串行执行", exp_status=EXP_VERIFIED, signal="test"
     )
     weak = ExperienceCard(apply_steps="并行就行", exp_status=EXP_CANDIDATE, signal="none")
-    assert exp.guard("refute", weak, target, None)[0] == "add_opposed", "没有证据不能推翻"
-    assert exp.guard("update", weak, target, {"apply_steps": "并行就行"})[0] == "add_opposed"
+    assert exp.guard("refute", weak, target, None)[0] == "add", "没有证据不能推翻"
+    assert exp.guard("update", weak, target, {"apply_steps": "并行就行"})[0] == "add"
     strong = ExperienceCard(apply_steps="读之前入队", exp_status=EXP_VERIFIED, signal="test")
+    assert exp.guard("refute", strong, target, None)[0] == "add"
+    assert exp.guard("update", strong, target, {"apply_steps": "读之前入队"})[0] == "add"
+    strong.validation = "入队测试通过"
     assert exp.guard("update", strong, target, {"apply_steps": "读之前入队"})[0] == "update", (
         "有证据的 update 可以改"
     )
     eight = {"apply_steps": "；".join(f"{i}. 步骤{i}" for i in range(1, 9))}
     assert exp.guard("update", strong, target, eight)[0] == "update", "8 步以内可以合并"
     oversized = {"apply_steps": "；".join(f"{i}. 步骤{i}" for i in range(1, 10))}
-    assert exp.guard("update", strong, target, oversized)[0] == "add_opposed", (
+    assert exp.guard("update", strong, target, oversized)[0] == "add", (
         "合并结果超过 8 步（T2 §5.2 的约束）→ 不写进已有卡片"
     )
     assert exp.guard("confirm", strong, None, None)[0] == "add"

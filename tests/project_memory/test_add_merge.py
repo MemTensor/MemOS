@@ -222,7 +222,9 @@ def test_experience_confidence_follows_confirm_and_update():
     )
     assert first.confidence == pytest.approx(0.5)
 
-    again = ExperienceCard(apply_steps="1. 串行执行", signal="test")
+    again = ExperienceCard(
+        apply_steps="1. 串行执行", signal="test", validation="串行执行通过", exp_status=EXP_VERIFIED
+    )
     experience.apply(
         store,
         episode("e2", "user_d", "2026-11-02T10:00:00+08:00"),
@@ -233,18 +235,25 @@ def test_experience_confidence_follows_confirm_and_update():
         "",
     )
     assert first.confidence == pytest.approx(0.55) and first.exp_status == EXP_VERIFIED
+    assert first.validation == "串行执行通过" and first.signal == "test"
 
-    better = ExperienceCard(apply_steps="1. 读之前入队", exp_status=EXP_VERIFIED, signal="test")
+    better = ExperienceCard(
+        apply_steps="1. 读之前入队",
+        exp_status=EXP_VERIFIED,
+        signal="review",
+        validation="入队后复核通过",
+    )
     experience.apply(
         store,
         episode("e3", "user_e", "2026-11-03T10:00:00+08:00"),
         better,
         "update",
         first,
-        {"apply_steps": "1. 读之前入队"},
+        {"apply_steps": "1. 读之前入队", "validation": better.validation},
         "",
     )
     assert first.confidence == pytest.approx(0.65)
+    assert (first.signal, first.validation) == ("review", "入队后复核通过")
     assert first.version == 2 and first.apply_steps == "1. 读之前入队"
     assert set(first.author_ids) == {"user_b", "user_d", "user_e"}
     assert first.time == "2026-11-03T10:00:00+08:00"

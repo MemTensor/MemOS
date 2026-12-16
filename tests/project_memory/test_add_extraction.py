@@ -1536,3 +1536,137 @@ def test_why_uses_only_verified_context_in_the_existing_experience_gate(verdict)
     (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
     assert draft["card"]["why"] == (raw["card"]["why"] if verdict == "yes" else None)
     assert sum(scope == "episode.gate.experience" for scope, _, _ in hub.asked) == 1
+
+
+def test_shortened_experience_quotes_restore_only_the_main_quote():
+    output = _experience_output()
+    draft = output["drafts"][0]
+    draft["quote"] = "检查 [a]+ …[省略]… (完成)."
+    short = "run [ok] …[省略]… 12 passed"
+    draft["card"].update(validation=short, status="verified")
+    messages = _experience_rows()
+    messages[1]["content"] = "前缀检查 [a]+\n" + "甲" * 2000 + "\n(完成).后缀"
+    messages[2]["content"] = "run [ok]\n" + "a" * 2000 + "\n12 passed"
+    hub = GateJudge(output, lambda *_: {})
+    result = extract_episode(
+        hub, {"id": "e"}, messages, input_budget=350, entry_types={"experience"}
+    )
+    (saved,) = result["drafts"]
+    assert saved["quote"] == messages[1]["content"][2:-2]
+    ref = saved["source_refs"][0]
+    assert messages[1]["content"][ref["start"] : ref["end"]] == saved["quote"]
+    assert saved["card"]["validation"] == short
+    assert saved["card"]["validation_witnessed"]
+    assert not any(
+        scope.startswith(("episode.quote", "episode.experience.validation"))
+        for scope, *_ in hub.asked
+    )
+
+
+def test_gate_includes_original_source_when_why_is_absent():
+    output = _experience_output()
+    output["drafts"][0]["context"] = [{"message_id": "ask", "quote": "先查连接池"}]
+    messages = _experience_rows()
+    messages[1]["content"] += "x" * 900
+    hub = GateJudge(output, lambda *_: {})
+    extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})
+    (gate,) = [(s, q) for scope, s, q in hub.asked if scope == "episode.gate.experience"]
+    (item,) = gate[0]["drafts"]
+    assert item["message"] == messages[1]["content"][:800]
+    assert item["context"] == ["先查连接池"]
+    assert item["quote"] == output["drafts"][0]["quote"]
+    assert len(gate[1]) == 1
+    assert "尚未验证" in next(iter(gate[1].values()))["question"]
+
+
+@pytest.mark.parametrize("role", ["tool", "assistant", "user"])
+def test_user_confirmation_requires_member_source(role):
+    output = _experience_output()
+    output["drafts"][0]["card"].update(
+        signal="user", validation="我确认修复有效", status="verified"
+    )
+    messages = [*_experience_rows(), row("confirmation", role, "我确认修复有效")]
+    hub = GateJudge(output, lambda *_: {})
+    (draft,) = extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})["drafts"]
+    assert draft["card"]["validation_witnessed"] is (role == "user")
+    assert not any(s == "episode.experience.validation" for s, *_ in hub.asked)
+
+
+def test_omission_match_requires_one_pair_in_a_single_clipped_field():
+    from memos.project_memory.add_evidence import omitted_spans
+
+    quote = "a+ …[省略]… c?"
+    assert omitted_spans("xa+\n.b\nc?y", quote) == [(1, 9)]
+    for text in ("a+ b c? c?", "a+ a+ b c?", "aaa b c?", "c? b a+"):
+        assert len(omitted_spans(text, quote)) != 1
+    assert not omitted_spans("a+b c?", "…[省略]… c?")
+    assert not omitted_spans("a+b c?", "a+ …[省略]…")
+
+
+def test_validation_does_not_join_messages_or_guess_between_clipped_sources():
+    from memos.project_memory.extract.common import _witness_validations
+
+    ms = [
+        row("l", "tool", "left"),
+        row("r", "tool", "right"),
+        row("a", "tool", "start 1 end"),
+        row("b", "tool", "start 2 end"),
+    ]
+    cards = [
+        {"kind": "experience", "draft_id": str(i), "card": {"validation": s, "signal": "test"}}
+        for i, s in enumerate(["left right", "start …[省略]… end", "start 1 end"])
+    ]
+    _witness_validations(cards, ms, truncated={"a", "b"})
+    assert [d["card"]["validation_witnessed"] for d in cards] == [False, False, True]
+    _witness_validations(cards, ms, truncated=set())
+    assert not cards[1]["card"]["validation_witnessed"]
+
+
+def test_validation_fallback_uses_late_evidence_and_one_shared_budget():
+    from memos.project_memory.extract.common import _witness_validations
+
+    left = "passed test_connection_one"
+    right = "passed test_connection_two"
+    messages = [
+        row("head", "assistant", "early context " + "x" * 8000),
+        row("one", "tool", "first result " + left + " " + "y" * 8000),
+        row("two", "tool", "second result " + right + " " + "z" * 8000),
+    ]
+    cards = [
+        {
+            "kind": "experience",
+            "draft_id": str(i),
+            "card": {"validation": v, "signal": "test", "apply_steps": "check pool"},
+        }
+        for i, v in enumerate(
+            [left, left + " …[省略]… " + right, "no match", "second result " + right + " extra"]
+        )
+    ]
+    calls = []
+
+    def judge(scope, state, questions):
+        calls.append((scope, state, questions))
+        return {k: Answer(k, "yes") for k in questions}
+
+    _witness_validations(cards, messages, judge)
+    (call,) = calls
+    assert call[0] == "episode.experience.validation"
+    assert set(call[2]) == {"witnessed:1", "witnessed:2", "witnessed:3"}
+    snippets = call[1]["episode"]
+    assert sum(len(s["text"]) for s in snippets) <= 6000
+    text = " ".join(s["text"] for s in snippets)
+    assert left in text and right in text and "early context" in text
+    assert text.count(right) == 1
+    assert "check pool" in str(call)
+    assert all(d["card"]["validation_witnessed"] for d in cards)
+
+
+def test_validation_context_preserves_distant_hits_in_one_tool_result():
+    from memos.project_memory.extract.soft import _validation_context
+
+    left, right = "run integration suite", "integration suite passed"
+    sources = [("a", "tool", left + "x" * 12000 + right)]
+    excerpts = _validation_context({"d": {"validation": f"{left} …[省略]… {right}!"}}, sources)
+    text = " ".join(item["text"] for item in excerpts)
+    assert left in text and right in text
+    assert len(text) <= 6001

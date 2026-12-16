@@ -424,6 +424,7 @@ def extract_episode(
         "anchors": anchors,
         "agent_notes": agent_notes,
         "aliases": aliases,
+        "truncations": truncations,
         "judge": getattr(hub, "judge", None),
     }
 
@@ -644,7 +645,7 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    _witness_validations(drafts, messages, getattr(hub, "judge", None))
+    _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=set(truncations))
     drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
     result.update(
