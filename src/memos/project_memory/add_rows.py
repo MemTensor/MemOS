@@ -41,6 +41,7 @@ from .add_chunks import (
     _has_code,
     _merge,
     _non_space,
+    _overlap_start,
     _Piece,
     _prose_windows,
     _sections,
@@ -112,7 +113,7 @@ def _code_windows(text: str, settings: ChunkSettings, parts: tuple[str, ...]) ->
     return out
 
 
-def _tool_end(text: str, start: int, stop: int, budget: int, count: Count) -> int:
+def _fit_end(text: str, start: int, stop: int, budget: int, count: Count) -> int:
     """Fit a raw slice, including separators. Bound every probe by the vector input size."""
     if count(text[start:stop]) > budget:
         low, high = start, stop
@@ -124,6 +125,11 @@ def _tool_end(text: str, start: int, stop: int, budget: int, count: Count) -> in
                 high = mid
         # A single code point is indivisible even with a custom one-token limit.
         stop = max(start + 1, low)
+    return stop
+
+
+def _tool_end(text: str, start: int, stop: int, budget: int, count: Count) -> int:
+    stop = _fit_end(text, start, stop, budget, count)
     if stop == len(text):
         return stop
     # Tokenizers can merge across a separator. Recheck after backing up.
@@ -164,16 +170,49 @@ def _tool_windows(
     return windows
 
 
-def _dialog_windows(text: str, settings: ChunkSettings, count: Count) -> list[_Window]:
+def _dialog_windows(text: str, settings: ChunkSettings, count: Count, prefix: str) -> list[_Window]:
     start, end = _trim(text, 0, len(text))
     if start >= end:
         return []
-    if count(text[start:end]) <= settings.split_tokens:
-        return [(start, end, "dialog", (), "pending")]
-    return [
-        (s, e, "dialog", (), "pending")
-        for s, e in _prose_windows(text, start, end, settings, count)
-    ]
+    width = max(1, EMBED_CHARS - len(prefix) - 1)
+    if len(text) <= width and count(text) <= settings.split_tokens:
+        return [(0, len(text), "dialog", (), "pending")]
+
+    # Keep the usual paragraph boundaries when the actual slices fit. Separators,
+    # padding restored by _cover, and non-uniform token density can invalidate estimates.
+    budget = settings.dialog_tokens
+    windows = _cover(
+        [
+            (s, e, "dialog", (), "pending")
+            for s, e in _prose_windows(text, start, end, settings, count)
+        ],
+        len(text),
+    )
+    if all(e - s <= width and count(text[s:e]) <= budget for s, e, *_ in windows):
+        return windows
+
+    # Repack the entire field to avoid a tiny extra row at each overflowing boundary.
+    windows = []
+    pos = previous_end = 0
+    need = budget * settings.overlap_percent / 100
+    while pos < len(text):
+        stop = _fit_end(text, pos, min(pos + width, len(text)), budget, count)
+        if stop <= previous_end:
+            pos = previous_end
+            continue
+        if stop < len(text):
+            lower = max(previous_end, pos + (stop - pos) // 2)
+            for sep in ("\n\n", "\n", " "):
+                match = text.rfind(sep, lower, stop)
+                if match >= 0 and count(text[pos : match + len(sep)]) <= budget:
+                    stop = match + len(sep)
+                    break
+        windows.append((pos, stop, "dialog", (), "pending"))
+        if stop == len(text):
+            break
+        previous_end = stop
+        pos = _overlap_start(text, pos, stop, need, count) if need else stop
+    return windows
 
 
 def _attachment_windows(
@@ -299,7 +338,8 @@ def message_rows(
     elif _has_code(text):
         windows = _code_windows(text, settings, ())
     else:
-        windows = _dialog_windows(text, settings, count)
+        prefix = " | ".join(part for part in (rows.time, message["role"]) if part)
+        windows = _dialog_windows(text, settings, count, prefix)
     rows.add("/content", text, windows, **extra)
     for index, call in enumerate(message.get("tool_calls") or []):
         function = call.get("function") or {}
