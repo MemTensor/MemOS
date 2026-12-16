@@ -22,7 +22,11 @@ from memos.project_dbs.item import (
     TopicCreate,
     TopicUpdate,
 )
-from memos.project_dbs.postgres_writer import stable_entry_id, write_change_set
+from memos.project_dbs.postgres_writer import (
+    stable_entry_id,
+    write_change_set,
+    write_unfiled_entries,
+)
 
 
 T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -31,6 +35,56 @@ CARD = {"task": "导出", "problem": "丢行", "apply_steps": "先读代码"}
 
 def at(minutes: float) -> datetime:
     return T0 + timedelta(minutes=minutes)
+
+
+def test_unfiled_writer_returns_only_top_level_ids_in_order(pg_db):
+    space = pg_db.create_space("unfiled", "ids")
+    entries = [
+        Decision(
+            content="First",
+            chat_time=at(1),
+            user_ids=["alice"],
+            conflicts=[ConflictCard(content="Other", chat_time=at(2), user_ids=["bob"])],
+        ),
+        Timeline(content="Second", chat_time=at(3), user_ids=[]),
+    ]
+    with pg_db._tx() as cur:
+        ids = write_unfiled_entries(cur, space.id, entries)
+    assert [pg_db.get_entry(key).content for key in ids] == ["First", "Second"]
+    assert pg_db.get_entry(ids[0]).conflicts[0].id not in ids
+
+
+def test_clear_space_deletes_unfiled_entries_only_in_that_space(pg_db):
+    space = pg_db.create_space("unfiled", "clear")
+    other = pg_db.create_space("unfiled", "keep")
+    with pg_db._tx() as cur:
+        for sid in (space.id, other.id):
+            write_unfiled_entries(
+                cur, sid, [Decision(content="Pool", chat_time=at(1), user_ids=[])]
+            )
+    pg_db.clear_space(space.id)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT space_id FROM project_memory.project_entries WHERE space_id=ANY(%s)",
+            ([space.id, other.id],),
+        )
+        assert cur.fetchall() == [(other.id,)]
+
+
+def test_unfiled_rows_left_by_an_older_clear_are_not_visible(pg_db):
+    space = pg_db.create_space("unfiled", "old-clear")
+    decision = Decision(content="Pool", chat_time=at(1), user_ids=[])
+    with pg_db._tx() as cur:
+        (old,) = write_unfiled_entries(cur, space.id, [decision])
+        cur.execute(
+            "UPDATE project_memory.spaces SET clear_time=clock_timestamp() WHERE id=%s",
+            (space.id,),
+        )
+        (new,) = write_unfiled_entries(cur, space.id, [decision])
+    assert pg_db.get_entry(old) is None
+    assert pg_db.get_entry(new).content == "Pool"
+    hits = pg_db.search_entries_by_fulltext(None, [space.id], "Pool")
+    assert [hit.entry.id for hit in hits] == [new]
 
 
 def _anchor(key, observation, **extra):

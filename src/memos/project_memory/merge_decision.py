@@ -227,6 +227,7 @@ def _add_decision(
         {
             "id": memory.id,
             **memory.to_project(),
+            "origin_draft_id": item["draft_id"],
             "citations": list(item.get("citations") or []),
             "anchor_keys": citation_keys(item.get("citations"), snapshot),
         }
@@ -401,7 +402,11 @@ def _apply_plan(
     stored = home["decisions"][index]
     memory, plan = decision.apply(target, plan, draft, conversation)
     if memory is None:
-        return  # the speaker already backs that conclusion; nothing changes
+        # The speaker already backs that option. Formation still needs the target
+        # for a previously published ID, even though the statement is unchanged.
+        if touched is not None:
+            touched.add(target.id)
+        return
     if plan.action in (decision.OP_REWRITE, decision.OP_JOIN) and not _merge_gate(
         hub, draft, target, memory
     ):

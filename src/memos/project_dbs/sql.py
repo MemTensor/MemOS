@@ -761,6 +761,31 @@ DROP_UNFILED_ENTRIES = f"""DELETE FROM project_entries e {_UNFILED_ENTRIES}
   AND e.extra->>'decision_mode' IS DISTINCT FROM 'all'"""
 
 
+LOCK_STAGED_DECISIONS = """SELECT id, content, extra, version,
+       extra->'sources'->0->>'episode_id' AS episode_id
+FROM project_entries
+WHERE space_id = %s AND entry_type = 'decision' AND status = 0 AND topic_ids = '{}'
+  AND extra->>'decision_mode' IS DISTINCT FROM 'all'
+  AND extra->'sources'->0->>'episode_id' = ANY(%s)
+ORDER BY id FOR UPDATE"""
+
+
+ALIAS_UNCHANGED_DECISION = """UPDATE project_entries SET
+    extra = jsonb_set(extra, '{merged_decision_ids}',
+        COALESCE(extra->'merged_decision_ids', '[]'::jsonb) || %s::jsonb),
+    version = version + 1, update_time = clock_timestamp()
+WHERE id = %s AND space_id = %s AND entry_type = 'decision'
+  AND status = 0 AND cardinality(topic_ids) > 0"""
+
+
+BIND_STAGED_DECISIONS = """WITH filed AS (
+    UPDATE project_entries e SET topic_ids = ARRAY[d.topic_id]
+    FROM unnest(%s::text[], %s::text[]) AS d(id, topic_id)
+    WHERE e.id = d.id AND e.space_id = %s RETURNING e.id
+)
+DELETE FROM project_entries WHERE parent_decision_id IN (SELECT id FROM filed)"""
+
+
 _DROP_DRAFTS = ", drafts = '[]'::JSONB"
 
 
@@ -1286,8 +1311,8 @@ def clear_space(schema: str) -> str:
     WHERE id = %s"""
 
 
-def space_topic_ids(schema: str) -> str:
-    return f"SELECT id FROM {schema}.topics WHERE space_id = %s"
+def delete_space_entries(schema: str) -> str:
+    return f"DELETE FROM {schema}.project_entries WHERE space_id = %s"
 
 
 def delete_space_topics(schema: str) -> str:
@@ -1365,12 +1390,29 @@ def topic_entries(schema: str) -> str:
     WHERE e.topic_ids && %s AND e.status = %s ORDER BY e.chat_time, e.id"""
 
 
+def _entry_visible(schema: str, alias: str) -> str:
+    # Earlier Space clears could leave rows with no Topic. Check storage time,
+    # since a later Add may legitimately replay a message from before the clear.
+    return f"""(cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
+        SELECT 1 FROM {schema}.spaces s WHERE s.id = {alias}.space_id
+          AND s.clear_time >= {alias}.create_time))"""
+
+
 def get_entry(schema: str) -> str:
     return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
     WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
                   FROM {schema}.project_entries c
                   WHERE c.id = %s
-                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))"""
+                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))
+      AND {_entry_visible(schema, "e")}"""
+
+
+def get_merged_decision(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    WHERE e.entry_type = 'decision' AND e.status = %s
+      AND e.extra->'merged_decision_ids' ? %s
+      AND {_entry_visible(schema, "e")}
+    ORDER BY e.id LIMIT 1"""
 
 
 def update_decision(schema: str) -> str:
@@ -1463,6 +1505,7 @@ def search_entries(
     params = _search_params(schema, query)
     params.append(list(space_ids))
     joins, where = "", "x.space_id = ANY(%s)"
+    where += " AND " + _entry_visible(schema, "x")
     if filters:
         # A history or conflict hit is filtered on its parent decision.
         joins = f" JOIN {schema}.project_entries e ON e.id = COALESCE(x.parent_decision_id, x.id)"
