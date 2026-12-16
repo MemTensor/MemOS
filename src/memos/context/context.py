@@ -10,8 +10,9 @@ import functools
 import os
 import threading
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, TypeVar
 
@@ -20,6 +21,22 @@ T = TypeVar("T")
 
 # Global context variable for request-scoped data
 _request_context: ContextVar[dict[str, Any] | None] = ContextVar("request_context", default=None)
+_model_log_fields: ContextVar[dict[str, str] | None] = ContextVar("model_log_fields", default=None)
+
+
+def get_model_log_fields() -> dict[str, str]:
+    """Extra labels for existing model timers, empty outside a labelled call."""
+    return _model_log_fields.get() or {}
+
+
+@contextmanager
+def model_log_context(**fields: str) -> Iterator[None]:
+    """Nest a model scope inside a request or worker scene, even across exceptions."""
+    token = _model_log_fields.set({**get_model_log_fields(), **fields})
+    try:
+        yield
+    finally:
+        _model_log_fields.reset(token)
 
 
 class RequestContext:
