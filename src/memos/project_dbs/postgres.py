@@ -73,9 +73,7 @@ from memos.project_dbs.sql import (
     INIT_SQL,
     MESSAGE_TIME_COLUMNS,
     MIGRATIONS,
-    RECENT_ORDER,
     SCHEMA,
-    TOPIC_ORDER,
     TOPIC_TIME_COLUMNS,
     filters_sql,
     render_ddl,
@@ -409,16 +407,9 @@ class PostgresProjectDB(BaseProjectDB):
         self.pool.closeall()
 
     # ---------- spaces ----------
-    _SPACE_COLS = "id, project_id, space_name, instructions, create_time, update_time, clear_time"
-    # Add-only columns: read by get_space alone, so the hot paths never parse them.
-    _SPACE_ADD_COLS = "resource_bindings, last_formation_time, formation_version"
-
     @staticmethod
     def _space(row: tuple) -> Space:
-        names = ("id", "project_id", "space_name", "instructions", "create_time", "update_time",
-                 "clear_time", "resource_bindings", "last_formation_time",
-                 "formation_version")  # fmt: skip
-        return Space.model_validate(dict(zip(names, row, strict=False)))
+        return Space.model_validate(dict(zip(sql.SPACE_FIELDS, row, strict=False)))
 
     def create_space(
         self,
@@ -429,8 +420,7 @@ class PostgresProjectDB(BaseProjectDB):
         space_id = str(uuid.uuid4())
         with self._tx() as cur:
             cur.execute(
-                f"""INSERT INTO {self.schema}.spaces (id, project_id, space_name, instructions)
-                    VALUES (%s, %s, %s, %s) RETURNING {self._SPACE_COLS}""",
+                sql.create_space(self.schema),
                 (space_id, project_id, space_name, instructions or None),
             )
             return self._space(cur.fetchone())
@@ -440,10 +430,7 @@ class PostgresProjectDB(BaseProjectDB):
         if not ordered:
             return []
         with self._tx() as cur:
-            cur.execute(
-                f"SELECT {self._SPACE_COLS} FROM {self.schema}.spaces WHERE id = ANY(%s)",
-                (ordered,),
-            )
+            cur.execute(sql.spaces_by_id(self.schema), (ordered,))
             found = {row[0]: self._space(row) for row in cur.fetchall()}
         missing = [space for space in ordered if space not in found]
         if missing:
@@ -453,18 +440,8 @@ class PostgresProjectDB(BaseProjectDB):
     def update_space(
         self, space_id: str, space_name: str | None = None, instructions: str | None = None
     ) -> None:
-        sets, params = ["update_time = now()"], []
-        if space_name is not None:
-            sets.append("space_name = %s")
-            params.append(space_name)
-        if instructions is not None:
-            sets.append("instructions = %s")
-            params.append(instructions or None)
         with self._tx() as cur:
-            cur.execute(
-                f"UPDATE {self.schema}.spaces SET {', '.join(sets)} WHERE id = %s",
-                [*params, space_id],
-            )
+            cur.execute(*sql.update_space(self.schema, space_id, space_name, instructions))
 
     def delete_space(self, space_id: str) -> None:
         # Topics, entries and Episodes go with it through ON DELETE CASCADE.
@@ -472,19 +449,26 @@ class PostgresProjectDB(BaseProjectDB):
             if not self._lock_space(cur, space_id, exclusive=True):
                 return
             self._lock_space_jobs(cur, space_id)
-            cur.execute(f"DELETE FROM {self.schema}.spaces WHERE id = %s", (space_id,))
+            cur.execute(sql.delete_space(self.schema), (space_id,))
 
     def get_space(self, space_id: str) -> Space | None:
         with self._tx() as cur:
-            cur.execute(
-                f"SELECT {self._SPACE_COLS}, {self._SPACE_ADD_COLS} FROM {self.schema}.spaces "
-                "WHERE id = %s",
-                (space_id,),
-            )
+            cur.execute(sql.get_space(self.schema), (space_id,))
             row = cur.fetchone()
         return self._space(row) if row else None
 
     # ---------- topic and entry reads ----------
+    @staticmethod
+    def _page(
+        cur: Any, queries: tuple[str, str, list[Any]], page: int, size: int | None
+    ) -> tuple[int, list[tuple]]:
+        count, rows, params = queries
+        cur.execute(count, params)
+        total = cur.fetchone()[0]
+        # LIMIT NULL is no limit.
+        cur.execute(rows, [*params, size, (page - 1) * size if size is not None else 0])
+        return total, cur.fetchall()
+
     def list_topics(
         self,
         space_id: str,
@@ -495,38 +479,16 @@ class PostgresProjectDB(BaseProjectDB):
         *,
         published_only: bool = False,
     ) -> Page[Topic]:
-        params: list[Any] = [space_id]
-        where = "t.space_id = %s" + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
-        if published_only:
-            # A Topic S3 created only as a plan is not published until S4 commits its entries
-            # (mark_topics writes committed_at at commit time). List shows published memory.
-            where += " AND t.extra->>'committed_at' IS NOT NULL"
+        queries = sql.topic_page(self.schema, space_id, filters, published_only=published_only)
         with self._tx() as cur:
-            cur.execute(f"SELECT count(*) FROM {self.schema}.topics t WHERE {where}", params)
-            total = cur.fetchone()[0]
-            cur.execute(
-                f"""SELECT {_TOPIC_COLS} FROM {self.schema}.topics t
-                    WHERE {where} ORDER BY {TOPIC_ORDER} LIMIT %s OFFSET %s""",
-                # LIMIT NULL is no limit
-                [*params, size, (page - 1) * size if size is not None else 0],
-            )
-            topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
+            total, rows = self._page(cur, queries, page, size)
+            topics = {row[0]: topic_from_row(row) for row in rows}
             if topics and preview_size > 0:
                 # The latest modified entries per type, newest first (timeline too).
                 cur.execute(
                     # An entry may belong to several Topics: fan it out once per Topic so the
                     # newest N are picked per Topic, then append it to each Topic of the page.
-                    f"""SELECT {_ENTRY_COLS} FROM (
-                            SELECT e.*, owned.topic_id AS owner_topic_id,
-                                   row_number() OVER (
-                                       PARTITION BY owned.topic_id, e.entry_type
-                                       ORDER BY {RECENT_ORDER}
-                                   ) AS rn
-                            FROM {self.schema}.project_entries e
-                            CROSS JOIN LATERAL unnest(e.topic_ids) AS owned(topic_id)
-                            WHERE owned.topic_id = ANY(%s) AND e.status = %s) e
-                        WHERE e.rn <= %s
-                        ORDER BY e.owner_topic_id, e.entry_type, e.rn""",
+                    sql.preview_entries(self.schema),
                     (list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
                 attach_entries(
@@ -542,35 +504,17 @@ class PostgresProjectDB(BaseProjectDB):
         page: int = 1,
         size: int = 10,
     ) -> Page[AnyEntry]:
-        params: list[Any] = [topic_id, entry_type, int(EntryStatus.ACTIVE)]
-        where = "%s = ANY(e.topic_ids) AND e.entry_type = %s AND e.status = %s"
-        where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
+        queries = sql.entry_page(self.schema, topic_id, entry_type, filters)
         with self._tx() as cur:
-            cur.execute(
-                f"SELECT count(*) FROM {self.schema}.project_entries e WHERE {where}", params
-            )
-            total = cur.fetchone()[0]
-            cur.execute(
-                f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e WHERE {where}
-                    ORDER BY {RECENT_ORDER} LIMIT %s OFFSET %s""",
-                [*params, size, (page - 1) * size],
-            )
-            items = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=self.schema)
+            total, rows = self._page(cur, queries, page, size)
+            items = entries_from_rows(cur, rows, with_children=True, schema=self.schema)
         return Page[AnyEntry](items=items, total=total, page=page, size=size)
 
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
-        cur.execute(
-            f"""SELECT {_TOPIC_COLS} FROM {self.schema}.topics t
-                WHERE t.id = ANY(%s)""",
-            (list(topic_ids),),
-        )
+        cur.execute(sql.topics_by_id(self.schema), (list(topic_ids),))
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
         if topics and with_entries:
-            cur.execute(
-                f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
-                    WHERE e.topic_ids && %s AND e.status = %s ORDER BY e.chat_time, e.id""",
-                (list(topics), int(EntryStatus.ACTIVE)),
-            )
+            cur.execute(sql.topic_entries(self.schema), (list(topics), int(EntryStatus.ACTIVE)))
             attach_entries(
                 topics,
                 entries_from_rows(cur, cur.fetchall(), with_children=True, schema=self.schema),
@@ -589,14 +533,7 @@ class PostgresProjectDB(BaseProjectDB):
     def get_entry(self, entry_id: str) -> AnyEntry | None:
         with self._tx() as cur:
             # A child row id resolves to its decision in the same statement.
-            cur.execute(
-                f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
-                    WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
-                                  FROM {self.schema}.project_entries c
-                                  WHERE c.id = %s
-                                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))""",
-                (entry_id, int(EntryStatus.ACTIVE)),
-            )
+            cur.execute(sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows:
                 return None
@@ -620,17 +557,7 @@ class PostgresProjectDB(BaseProjectDB):
         with self._tx() as cur:
             # The conflicts go only when the decision was updated.
             cur.execute(
-                f"""WITH updated AS (
-                        UPDATE {self.schema}.project_entries SET content = %s,
-                            embedding = %s::vector, version = version + 1,
-                            update_time = clock_timestamp()
-                        WHERE id = %s AND entry_type = 'decision' AND status = %s
-                          AND update_time = %s
-                        RETURNING id, topic_ids),
-                    conflicts AS (
-                        DELETE FROM {self.schema}.project_entries c USING updated
-                        WHERE c.parent_decision_id = updated.id AND c.status = %s)
-                    SELECT topic_ids FROM updated""",
+                sql.update_decision(self.schema),
                 (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time,
                  int(EntryStatus.CONFLICT)),
             )  # fmt: skip
@@ -648,7 +575,7 @@ class PostgresProjectDB(BaseProjectDB):
             # An entry or Episode can belong to several Topics: a deleted Topic is taken out of
             # the array, and a row left with no Topic is removed (children follow their decision).
             forget_topics(cur, list(topic_ids), self.schema)
-            cur.execute(f"DELETE FROM {self.schema}.topics WHERE id = ANY(%s)", (list(topic_ids),))
+            cur.execute(sql.delete_topics(self.schema), (list(topic_ids),))
 
     def clear_space(self, space_id: str) -> None:
         with self._tx() as cur:
@@ -660,34 +587,23 @@ class PostgresProjectDB(BaseProjectDB):
             # clock_timestamp(), not now(): stamp the moment the clear takes effect, after
             # waiting for in-flight write-backs, so tasks accepted before it are rejected.
             # A new Formation round starts from scratch.
-            cur.execute(
-                f"""UPDATE {self.schema}.spaces SET clear_time = clock_timestamp(),
-                        last_formation_time = NULL, formation_version = formation_version + 1
-                    WHERE id = %s""",
-                (space_id,),
-            )
+            cur.execute(sql.clear_space(self.schema), (space_id,))
             # No foreign key ties an entry to its Topics any more: take the space's Topics out
             # of every entry and Episode array, and drop the entries left with none.
-            cur.execute(f"SELECT id FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
+            cur.execute(sql.space_topic_ids(self.schema), (space_id,))
             forget_topics(cur, [row[0] for row in cur.fetchall()], self.schema)
-            cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
+            cur.execute(sql.delete_space_topics(self.schema), (space_id,))
             # add_jobs, including its events, cascades with the Episodes; messages and Turns
             # belong to the project and may be shared with other spaces, so they stay.
-            cur.execute(f"DELETE FROM {self.schema}.episodes WHERE space_id = %s", (space_id,))
+            cur.execute(sql.delete_space_episodes(self.schema), (space_id,))
 
     def _lock_space(self, cur: Any, space_id: str, *, exclusive: bool = False) -> bool:
         """Acquire the Space gate used before job and Episode rows."""
-        mode = "UPDATE" if exclusive else "KEY SHARE"
-        cur.execute(f"SELECT 1 FROM {self.schema}.spaces WHERE id = %s FOR {mode}", (space_id,))
+        cur.execute(sql.lock_space(self.schema, exclusive=exclusive), (space_id,))
         return cur.fetchone() is not None
 
     def _lock_space_jobs(self, cur: Any, space_id: str) -> None:
-        cur.execute(
-            f"""SELECT j.episode_id FROM {self.schema}.episodes e
-                JOIN {self.schema}.add_jobs j ON j.episode_id = e.id
-                WHERE e.space_id = %s ORDER BY j.episode_id FOR UPDATE OF j""",
-            (space_id,),
-        )
+        cur.execute(sql.lock_space_jobs(self.schema), (space_id,))
 
     # ---------- search ----------
     @staticmethod
