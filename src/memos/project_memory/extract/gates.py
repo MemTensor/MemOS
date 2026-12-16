@@ -52,10 +52,12 @@ AUTHORIZE_QUESTION = (
     "origin 为 adopted 时，quote 必须是成员明确采纳该 Agent 方案的原话（如“就按这个”“可以”“改为…”）；"
     "成员只是继续交代别的工作，答 no。"
 )
-# A reusable practice backed by this Episode's own execution results.
+# A supported practice may be reusable before it has been verified.
 USABLE_QUESTION = (
-    "`drafts` 里 id 为 `{draft_id}` 的经验卡，是否有可复用的做法，且做法有本段证据支持"
-    "（测试、构建、评审结果或成员确认，而不只是经验笔记里的声称）？"
+    "`drafts` 里 id 为 `{draft_id}` 的经验卡，是否给出了有本段依据、下次可执行的做法或可避开的失败尝试？"
+    "有具体依据但尚未验证的方案可作为候选，不能仅因缺少成功结果而拒绝。"
+    "只有过程、空泛建议、无依据的猜测或仅有笔记自述时答 no。"
+    "材料不全、无法判断时答 unsure。"
 )
 
 _QUESTION_CHARS = 800
@@ -153,17 +155,16 @@ def experience_state(drafts: list[dict], sources: list[dict]) -> dict[str, Any]:
             "content": (draft.get("content") or "")[:400],
             "card": {k: card[k] for k in EXTRACT_CARD_FIELDS if card.get(k) not in (None, "")},
         }
-        if card.get("why"):
-            # Only expose the source of this draft and the spans already resolved by S2.
-            item["quote"] = draft["quote"]
-            item["message"] = draft["message_text"][:_QUESTION_CHARS]
-            context = []
-            for ref in draft.get("context_refs", []):
-                source = messages.get(ref["message_id"])
-                if source:
-                    text = text_at(source, ref["source_path"]) or ""
-                    context.append(text[ref["start"] : ref["end"]])
-            item["context"] = context
+        # Only expose the source of this draft and the spans already resolved by S2.
+        item["quote"] = draft["quote"]
+        item["message"] = draft["message_text"][:_QUESTION_CHARS]
+        context = []
+        for ref in draft.get("context_refs", []):
+            source = messages.get(ref["message_id"])
+            if source:
+                text = text_at(source, ref["source_path"]) or ""
+                context.append(text[ref["start"] : ref["end"]])
+        item["context"] = context
         rows.append(item)
     return {"drafts": rows}
 
