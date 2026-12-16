@@ -68,3 +68,24 @@ def test_message_visibility_distinguishes_unrestricted_and_empty_scopes():
     for statement in (all_spaces, restricted):
         assert "s.project_id = m.project_id" in statement
         assert "m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end" in statement
+
+
+def test_schema_substitution_only_replaces_complete_identifiers():
+    from memos.project_dbs import sql
+
+    template = "SELECT project_memory_id FROM project_memory.spaces"
+    assert sql.for_schema(template, "sandbox") == "SELECT project_memory_id FROM sandbox.spaces"
+    assert sql.for_schema(template, sql.SCHEMA) == template
+
+
+def test_migration_runs_once_in_the_configured_schema(pg_conn, scratch_schema):
+    from memos.project_dbs.postgres import migrate_schema
+
+    schema = scratch_schema("pm_sql_migration_test")
+    migrations = (("test", "CREATE TABLE project_memory.test_marker (id int)"),)
+    with pg_conn.cursor() as cur:
+        cur.execute(f"CREATE SCHEMA {schema}")
+        assert migrate_schema(cur, migrations, schema) == ["test"]
+        assert migrate_schema(cur, migrations, schema) == []
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.test_marker",))
+        assert cur.fetchone() == (True,)

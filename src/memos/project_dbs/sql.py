@@ -110,6 +110,13 @@ def required_extensions(text_search_parser: str) -> list[str]:
     return required
 
 
+def for_schema(template: str, schema: str) -> str:
+    """Render the default schema references in installation and migration SQL."""
+    if schema == SCHEMA:
+        return template
+    return re.sub(rf"\b{SCHEMA}\b", schema, template)
+
+
 def render_ddl(
     embedding_dimension: int, text_search_parser: str = "zhparser", schema: str = SCHEMA
 ) -> str:
@@ -135,8 +142,7 @@ def render_ddl(
     for placeholder in ("{embedding_dimension}", "{text_search_config}"):
         if placeholder not in template:
             raise ProjectDBError(f"Placeholder {placeholder} missing in {INIT_SQL.name}")
-    if schema != SCHEMA:
-        template = re.sub(rf"\b{SCHEMA}\b", schema, template)
+    template = for_schema(template, schema)
     return template.replace("{embedding_dimension}", str(int(embedding_dimension))).replace(
         "{text_search_config}", text_search
     )
