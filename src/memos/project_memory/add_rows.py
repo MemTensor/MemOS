@@ -51,6 +51,7 @@ from .add_chunks import (
     _trim,
     _units,
 )
+from .add_python import python_windows
 
 
 if TYPE_CHECKING:
@@ -96,11 +97,14 @@ def _code_windows(text: str, settings: ChunkSettings, parts: tuple[str, ...]) ->
     """A diff per file and section, other code per fenced block; small neighbours merged up
     to code_chars non-whitespace characters."""
     budget = settings.code_chars
+    diff = _DIFF_FILE.search(text)
     pieces = []
     for s, e, files in _code_pieces(text, 0, len(text)):
         size = _non_space(text[s:e])
         windows = [(s, e, size)]
         if size > budget:
+            windows = [] if diff else python_windows(text, s, e, budget)
+        if not windows:
             lines = [(ls, le, _non_space(text[ls:le])) for ls, le in _spans(text, s, e, _NEWLINE)]
             windows = _greedy(lines, budget)
         for ws, we, n in windows:
