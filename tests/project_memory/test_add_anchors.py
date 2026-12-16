@@ -264,3 +264,17 @@ def test_a_file_binding_does_not_verify_its_function():
     symbol = next(a for a in items if a["qualified_name"])
     assert symbol["key"] == "symbol:repo:a.py#open_file"
     assert symbol["trust"] == "inferred" and not strong_anchor_keys([symbol])
+
+
+def test_file_locations_are_not_limited_to_a_fixed_list_of_languages():
+    body = (
+        "docs/api.rst:123 src/ext.pyx:40:2 i18n/en.po:12 "
+        "https://example.org/docs/x.rst:42 v1.2.3:999 x/y.rst:0 "
+        "a/b.rst:12.5 a/b.rst:12ms arbitrary.host:443"
+    )
+    observations = collect_anchors([_row("ask", "user", body)])
+    assert [(a["path"], a["line_hint"]) for a in observations] == [
+        ("docs/api.rst", 123),
+        ("src/ext.pyx", 40),
+        ("i18n/en.po", 12),
+    ]

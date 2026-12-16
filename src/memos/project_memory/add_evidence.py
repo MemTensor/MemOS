@@ -25,6 +25,13 @@ _FILE = re.compile(
     r"md|ya?ml|json|toml|ini|txt|csv|pdf|docx|xlsx|html|css|cpp|c|h)\b"
 )
 _INLINE_LINE = re.compile(r":([1-9][0-9]{0,8})(?!\w|\.[0-9])")
+# A directory and an explicit line disambiguate less common file extensions.
+_BODY_FILE = re.compile(
+    r"(?<![\w/@])(?:[.\w@-]+/)+[.\w@-]+\.[A-Za-z0-9]+(?="
+    + _INLINE_LINE.pattern
+    + r")|"
+    + _FILE.pattern
+)
 _API = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[\w/{}.-]+)")
 _TOOL_PATH = re.compile(
     r'"(?:path|file|file_path|filepath|target_file|notebook_path)"\s*:\s*"([^"\\]+)"'
@@ -468,7 +475,7 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
         found = len(observations)
         body = row.get("content") or ""
         urls = _spans(_URL, body)
-        for match in _FILE.finditer(body):
+        for match in _BODY_FILE.finditer(body):
             path = anchor_path(body, match.start(), match[0], urls=urls)
             if path is None:
                 continue
