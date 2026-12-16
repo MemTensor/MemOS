@@ -1245,3 +1245,18 @@ def test_assignment_single_choice_defers_parallel_work_to_full_judgment():
         '{"assignments": [{"episode_id": "<输入的 episode_id>", "attachments": []}]}'
         in _ASSIGN_BATCH
     )
+
+
+def test_formation_prompt_distinguishes_new_work_and_uses_configured_name_limit(monkeypatch):
+    from memos.project_memory import add_algorithm
+    from memos.project_memory.add_limits import LengthSettings
+
+    monkeypatch.setattr(add_algorithm, "LIMITS", LengthSettings(topic_name=12))
+    writer = Writer([{"clusters": []}])
+    add_algorithm._formation_topics(writer, [episode("new")], {}, {})
+    (prompt,) = writer.prompts
+    assert prompt.count("12 字以内") == 2
+    assert "名称不参与分组判断" in prompt
+    assert "work_evidence_sufficient 为 false 时不单独建题" in prompt
+    assert "省略该组" in prompt
+    assert "只有每一项都明确没有新工作才答 no" in add_algorithm._FORMATION_GATE_QUESTION
