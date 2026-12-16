@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resourceRoot } from './paths.ts';
 
-export const LOCAL_API_VERSION = 17;
-export const SUPPORTED_API_VERSIONS = [LOCAL_API_VERSION];
+export const LOCAL_API_VERSION = 19;
+export const SUPPORTED_API_VERSIONS = [LOCAL_API_VERSION, 18];
 // Bump this before introducing a storage change that an older release cannot read.
 export const STORAGE_EPOCH = 1;
 

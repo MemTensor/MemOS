@@ -47,7 +47,7 @@ for (const agent of Object.keys(hookEvents)) test(`${agent}: startup and submit 
     for (const hook_event_name of [start, submit, 'PostToolUse']) {
         const output = await processHook(agent, { ...input, hook_event_name }, { request: send, env: { HOME: home } });
         visible(output);
-        if (hook_event_name === submit && agent !== 'grok-build') assert.match(JSON.stringify(output), /PERSONAL_RECALL[\s\S]*PROJECT_RECALL/);
+        if (hook_event_name === submit) assert.match(JSON.stringify(output), /PERSONAL_RECALL[\s\S]*PROJECT_RECALL/);
     }
     send.activation = async () => false;
     visible(await processHook(agent, { ...input, hook_event_name: submit }, { request: send, env: { HOME: home } }));

@@ -32,6 +32,7 @@ export async function resolveMcpContext(metadata:unknown,agentType='codex-cli',e
     if ('sessionId' in meta && meta.sessionId!==nativeSessionId) return '';
     if(sessions[agentType]&&nativeSessionId!==sessions[agentType])return '';
     let identity:Record<string,unknown>;
+    if ('context' in meta && (typeof meta.context!=='string'||!meta.context)) return '';
     if (typeof meta.context==='string'&&meta.context) {
         identity={agentType,context:meta.context,
             ...(typeof nativeSessionId==='string'?{nativeSessionId}:{}),
@@ -49,6 +50,6 @@ export async function resolveMcpContext(metadata:unknown,agentType='codex-cli',e
         if(typeof result.context!=='string'||!result.context)return '';
         identity={agentType,nativeSessionId,context:result.context};
     }
-    const context=object(await request('/api/bind-context',identity)).context;
+    const {context}=object(await request('/api/mcp-bind-context',identity));
     return typeof context==='string'?context:'';
 }

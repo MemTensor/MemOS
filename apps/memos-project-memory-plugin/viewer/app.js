@@ -138,7 +138,7 @@ async function reload() {
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
-    if (health.apiVersion !== 17 && !health.supportedApiVersions?.includes(17)) {
+    if (health.apiVersion !== 19 && !health.supportedApiVersions?.includes(19)) {
       serviceError = '后台服务版本已过期，请重新打开 Viewer 更新服务。';
       throw new Error(serviceError);
     }
@@ -527,7 +527,9 @@ function displayProjectOptions(agentType, projects) {
   const bindings = (state.bindings ?? []).filter(scope => scope.agentType === agentType);
   projectOptions = projects.map(project => {
     const binding = bindings.find(scope => scope.root === project.root);
-    return binding ? { ...project, name: agentType === 'doubao-work' ? project.name : binding.name, spaceIds: binding.spaceIds, bindingStatus: binding.spaceIds.length ? 'bound' : 'unbound' } : project;
+    if (!binding) return project;
+    const bindingStatus = binding.spaceIds.length ? 'bound' : binding.bindingStatus ?? project.bindingStatus ?? 'unbound';
+    return { ...project, name: agentType === 'doubao-work' ? project.name : binding.name, spaceIds: binding.spaceIds, bindingStatus };
   });
   const options = [el('option', !agentType ? t("先选择 Agent") : projects.length ? t("选择本地项目") : projectCache.has(agentType) ? t("未发现项目") : t("正在读取项目…"))];
   options[0].value = '';
@@ -611,9 +613,12 @@ function openCustomDomain() {
   $('#domain-custom-name').focus();
   updateProjectSelection();
 }
+function projectSpaceBlocked(project) {
+  return project?.bindingStatus === 'creating';
+}
 function updateProjectSelection() {
   const form = $('#project-form'), project = projectOptions.find(project => project.root === form.elements.root.value);
-  const blocked = project && ['creating', 'uncertain'].includes(project.bindingStatus);
+  const blocked = projectSpaceBlocked(project);
   const create = projectSpaceMode === 'create';
   form.elements.agentType.disabled = projectSaving;
   form.elements.root.disabled = projectSaving || !projectOptions.length;
@@ -629,8 +634,9 @@ function updateProjectSelection() {
   const value = create ? form.elements.spaceName.value : form.elements.spaceId.value;
   form.querySelector('button[type="submit"]').disabled = projectSaving || !project || !!blocked || !create && !value.trim() || create && $('#domain-custom-dialog').open;
   setText($('#project-submit-label'), projectSaving ? create ? t("正在创建…") : t("正在绑定…") : create ? t("新建并绑定") : t("绑定 Space"));
-  setText($('#project-space-help'), blocked ? t("空间创建结果尚待确认，暂不可绑定。") : '');
-  $('#project-space-help').hidden = !blocked;
+  const help = blocked ? t("云端正在创建 Space，请稍后重试。") : '';
+  setText($('#project-space-help'), help);
+  $('#project-space-help').hidden = !help;
   $('#project-directory').hidden = !project;
   setText($('#project-directory'), project?.root ?? '');
 }
@@ -880,9 +886,21 @@ async function renderAgents() {
   const list = clear('#agent-list');
   for (const agent of adapters) {
     const authorization = agent.id === 'codex-cli' && agent.installed ? codexHookStatus(agent.authorization) : undefined;
-    const card = el('section', '', 'card'), heading = el('div', '', 'agent-title'); heading.append(el('h2', agent.name ?? agent.id), badge(authorization?.tone ?? (agent.installed ? 'installed' : 'unverified'), authorization?.label ?? (agent.installed ? t("已适配") : t("未适配")))); card.append(heading);
+    const incompatible = agent.support === 'incompatible';
+    const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
+    const status = incompatible ? badge('blocked', agent.installed ? t("已安装") : t("不兼容"))
+      : badge(authorization?.tone ?? (agent.installed ? 'installed' : 'unverified'), authorization?.label ?? (agent.installed ? t("已适配") : t("未适配")));
+    heading.append(el('h2', agent.name ?? agent.id), status); card.append(heading);
     if (authorization) card.append(el('p', authorization.message, 'muted'));
-    info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), agent.version], [t("适配版本"), Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null)], [t("兼容核对"), agent.support === 'version-matched' ? t("版本匹配") : agent.support === 'not-detected' ? t("未检测到宿主") : t("待核实")]]);
+    const supported = agent.versionBefore ? t("早于 {0}", agent.versionBefore)
+      : Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null);
+    const compatibility = {
+      'version-matched': t("版本匹配"), 'range-matched': t("符合范围"),
+      'not-detected': t("未检测到宿主"), incompatible: t("不兼容"),
+    };
+    info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), agent.version],
+      [t("适配版本"), supported], [t("兼容核对"), compatibility[agent.support] ?? t("待核实")]]);
+    if (agent.id === 'cursor-cli' && incompatible) card.append(el('p', t("此版本请通过 Grok Build 接入。"), 'muted'));
     const usageNotes = agentUsageNotes(agent);
     if (usageNotes.length) {
       const notes = el('details', '', 'detail'), items = el('ul', '', 'agent-notes');
@@ -901,7 +919,15 @@ async function renderAgents() {
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
     notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
     for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("卸载 MemOS 接入"), 'uninstall']] : [[t("安装 MemOS 接入"), 'install']]) {
-      controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value), operation === 'install' ? '' : 'secondary'));
+      const blocked = operation !== 'uninstall' && (incompatible || (agent.versionBefore && !agent.detected));
+      if (blocked) {
+        const control = el('button', label, 'unavailable');
+        control.type = 'button';
+        control.disabled = true;
+        controls.append(control);
+      } else {
+        controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value), operation === 'install' ? '' : 'secondary'));
+      }
     }
     if (authorization) controls.append(button(t("重新检查授权"), async () => {
       const generation = noticeGeneration;
@@ -960,7 +986,51 @@ function selectOverviewTab(name, load = true) {
   if (name !== 'diagnostics') diagnosticListRequest++;
   if (load && name === 'diagnostics') return loadDiagnostics(1);
 }
+let reviewPage = 1, reviewRequest = 0;
+async function loadReviews(page = reviewPage) {
+  const request = ++reviewRequest, panel = $('#upload-reviews');
+  if (!panel) return;
+  try {
+    const result = await api('/api/upload-reviews?page=' + page);
+    if (request !== reviewRequest || overviewTab !== 'diagnostics') return;
+    reviewPage = result.page;
+    panel.hidden = !result.total;
+    const target = clear('#review-items');
+    setText($('#review-total'), t("共 {0} 个批次", result.total));
+    for (const item of result.items) {
+      const details = el('details'), summary = el('summary'), actions = el('div', '', 'actions');
+      summary.append(el('strong', agentName(item.agentType)), el('span', joinText([item.spaceId, formatDate(item.enqueuedAt), t("{0} 条消息，约 {1} tokens", item.messageCount, item.tokens)])));
+      details.append(summary);
+      info(details, [[t("会话 ID"), item.sessionId], ['Space ID', item.spaceId], [t("批次 ID"), item.batchId], [t("错误原因"), errorText(item.error)]]);
+      const refs = el('details');
+      refs.append(el('summary', t("查看消息 ID 和原始时间")));
+      for (const ref of item.references) refs.append(el('p', [ref.role, ref.id, ref.chat_time].filter(Boolean).join(' · '), 'hint'));
+      details.append(refs);
+      const resolve = async decision => {
+        const prompt = decision === 'received' ? t("已核实该 Space 收到了整个批次？确认后将停止重传。")
+          : t("已核实该 Space 未收到该批次？将按当前容量重新拆批并排队，误判可能造成重复上传。");
+        if (!window.confirm(String(prompt) + '\n' + item.spaceId + ' / ' + item.batchId)) return;
+        const {queued} = await api('/api/upload-reviews', {batchId:item.batchId, spaceId:item.spaceId, connectionId:item.connectionId, decision});
+        notify(decision === 'received' ? t("已记录接收确认") : t("已重新排队 {0} 个批次", queued));
+        await loadReviews();
+      };
+      actions.append(button(t("确认已接收"), () => resolve('received')), button(t("确认未接收，重新拆批"), () => resolve('retry')),
+        button(t("暂不处理"), () => { details.open = false; }, 'text-button'));
+      details.append(actions); target.append(details);
+    }
+    const pages = Math.ceil(result.total / result.size);
+    if (pages > 1) {
+      const bar = el('div', '', 'pagination'), prev = button(t("← 上一页"), () => loadReviews(reviewPage-1)), next = button(t("下一页 →"), () => loadReviews(reviewPage+1));
+      prev.disabled = reviewPage <= 1; next.disabled = reviewPage >= pages;
+      bar.append(prev, el('span', t("第 {0} / {1} 页", reviewPage, pages)), next); target.append(bar);
+    }
+  } catch (error) {
+    if (request !== reviewRequest) return;
+    panel.hidden = false; clear('#review-items'); setText($('#review-total'), errorText(error.message));
+  }
+}
 async function loadDiagnostics(page = 1) {
+  void loadReviews();
   const request = ++diagnosticListRequest, endpoint = $('#diagnostic-filter').value || '';
   setText($('#diagnostic-total'), t("正在读取…"));
   clear('#diagnostic-pagination');
@@ -1124,7 +1194,7 @@ $('#project-form').addEventListener('submit', async (event) => {
   const dialog = $('#space-create-dialog');
   if (projectSaving || dialog.open) return;
   const project = projectOptions.find(project => project.root === form.elements.root.value);
-  if (!project || !form.elements.agentType.value || ['creating', 'uncertain'].includes(project.bindingStatus)) return;
+  if (!project || !form.elements.agentType.value || projectSpaceBlocked(project)) return;
   const create = projectSpaceMode === 'create', value = (create ? form.elements.spaceName.value : form.elements.spaceId.value).trim();
   const domain = create ? projectDomain() : '';
   if (!create && !value || create && $('#domain-custom-dialog').open) return;

@@ -1,3 +1,4 @@
+import { encodeTraceRaw, readTrace } from '../storage/trace-content.ts';
 import { createHash } from 'node:crypto';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { hasTaskContent } from '../adapters/_shared/message-content.ts';
@@ -127,7 +128,7 @@ export class HistoryService {
         const records = row.captureStatus
             ? this.store.codex.orderedRoundRecords(id).map(record => ({...record,sourceId:'codex:v2:'+record.sourceId}))
             : orderCursorTraces(this.store.rows('SELECT * FROM traces WHERE conversationId=? ORDER BY id',id)
-                .map(record => ({...record, sourceId:String(record.sourceId), raw:JSON.parse(String(record.raw)),message:JSON.parse(String(record.message))})));
+                .map(record => ({...record, sourceId:String(record.sourceId), ...readTrace(record)})));
         return {key:String(row.nativeKey), completedAt:String(row.completedAt), localId:id, records:records as TraceInput[]};
     }
     private evidence(agentType: string, sessionId: string, turn: SessionTurn, cutoff: string, localManifest = false) {
@@ -376,7 +377,7 @@ export class HistoryService {
                 }
                 if (existing[index] && record.message.chat_time !== JSON.parse(String(existing[index]!.message)).chat_time) consistent = false;
                 this.store.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
-                    .run(session.id, String(turn.id), this.store.sourceKey(record.sourceId), JSON.stringify(record.raw), JSON.stringify(record.message), new Date().toISOString());
+                    .run(session.id, String(turn.id), this.store.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(record.message), new Date().toISOString());
             }
             this.store.db.prepare('UPDATE turns SET completedAt=COALESCE(completedAt,?) WHERE id=?').run(item.completedAt, String(turn.id));
         }

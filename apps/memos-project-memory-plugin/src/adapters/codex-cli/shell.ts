@@ -1,3 +1,4 @@
+import { commandArgs } from '../_shared/shell-command.ts';
 import { nativeMemos, routingEnvironmentKeys } from '../_shared/native-memos-tool.ts';
 import { isCliCommand } from '../../cli/personal.ts';
 import { serviceRequest } from '../_shared/client.ts';
@@ -8,28 +9,6 @@ import type { HookAuthorization } from './authorization.ts';
 const correlationKey = 'MEMOS_PM_CODEX_CALL_ID';
 const safeCallId = /^[A-Za-z0-9_-]{1,256}$/;
 const local: Request = (path, body, headers) => serviceRequest(path, body, undefined, headers);
-
-/** Recognize a single literal command. Never expand or execute the hook's shell input. */
-function commandArgs(command: string): string[] | undefined {
-  if (!/^[ \t]*memos[ \t]+/.test(command) || /[\r\0]/.test(command)) return;
-  const words: string[] = [];
-  // Each alternative is one literal shell fragment. Unmatched syntax (including operators,
-  // globbing, substitutions, and unquoted expansions) leaves the command on the ordinary path.
-  const fragments = /([ \t]+)|'([^']*)'|"((?:[^"\\$`!]|\\["\\$`])*)"|\\(.)|([\p{L}\p{M}\p{N}_.\/,:+@-]+)/guy;
-  let word: string | undefined;
-  while (fragments.lastIndex < command.length) {
-    const part = fragments.exec(command);
-    if (!part) return;
-    if (part[1]) {
-      if (word !== undefined) words.push(word);
-      word = undefined;
-    } else {
-      word = (word ?? '') + (part[2] ?? part[3]?.replace(/\\(["\\$`])/g, '$1') ?? part[4] ?? part[5]);
-    }
-  }
-  if (word !== undefined) words.push(word);
-  return words[0] === 'memos' && isCliCommand(words.slice(1)) ? words.slice(1) : undefined;
-}
 
 export async function codexShellHook(name: string, input: unknown, request: Request = local) {
   const raw = object(input), tool = object(raw.tool_input);

@@ -9,7 +9,7 @@ import type { Store } from '../storage/store.ts';
 import { throwIfExpired, type RequestBudget } from '../adapters/_shared/deadline.ts';
 import type { AutomaticHistory } from './automatic-history.ts';
 
-type Pending = { start: string; work: Promise<void> };
+type Pending = { start: string; work: Promise<void>; scopeId?: string };
 
 /** A project owns its initialization, even when several native sessions arrive together. */
 export class AutomaticSpace {
@@ -19,9 +19,23 @@ export class AutomaticSpace {
     private home?: string;
     private closed = false;
     private running = new Map<string, Pending>();
+    private manual = new Set<string>();
+
+    isManualCreation(agentType: string, root: string) {
+        return this.manual.has(JSON.stringify([agentType, resolve(root)]));
+    }
+
+    startManualCreation(agentType: string, root: string) {
+        const key = JSON.stringify([agentType, resolve(root)]);
+        this.manual.add(key);
+        return () => this.manual.delete(key);
+    }
 
     constructor(store: Store, cloud: CloudClient, history: AutomaticHistory, home?: string) {
         this.store = store; this.cloud = cloud; this.history = history; this.home = home;
+        // This service owns the creation jobs. A prior process cannot still deliver its receipt.
+        // Keep any saved ID so the next session can finish binding without another cloud create.
+        store.db.exec("UPDATE bindings SET status='unbound' WHERE spaceId IS NULL AND status IN ('creating','uncertain')");
     }
 
     close() { this.closed = true; return [...this.running.values()].map(job => job.work); }
@@ -36,20 +50,32 @@ export class AutomaticSpace {
         if (config.value.paused || connectionError(config.value)) return;
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
         const root = resolve(String(host?.cwd ?? identity.cwd));
+        if (this.isManualCreation(identity.agentType, root)) return;
         const project = this.store.projectForDirectory(root);
         const connection = connectionIdentity(config.value), key = JSON.stringify([identity.agentType, root, connection]);
         const start = isoTime(identity.createdAt) ?? new Date().toISOString();
         const pending = this.running.get(key);
-        if (pending) { if (start < pending.start) pending.start = start; return pending.work; }
+        if (pending) {
+            if (start < pending.start) pending.start = start;
+            if (pending.scopeId) this.claimAttempt(pending.scopeId, connection, identity.nativeSessionId);
+            return pending.work;
+        }
         const job: Pending = { start, work: Promise.resolve() };
-        job.work = this.initialize(identity.agentType, root, String(project?.name ?? (basename(root) || root)), connection, job, budget)
+        job.work = this.initialize(identity, root, String(project?.name ?? (basename(root) || root)), connection, job, budget)
             .catch(error => { if (!this.closed) this.store.diagnostic(error instanceof Error ? error.message : String(error)); })
             .finally(() => { this.running.delete(key); });
         this.running.set(key, job);
         return job.work;
     }
 
-    private async initialize(agentType: string, root: string, name: string, connection: string, job: Pending, budget: RequestBudget) {
+    // Session-start and turn-start can both fire, including after a service restart.
+    private claimAttempt(scopeId: string, connection: string, sessionId: string) {
+        return this.store.db.prepare('INSERT OR IGNORE INTO auto_space_attempts(scopeId,connectionId,nativeSessionId) VALUES(?,?,?)')
+            .run(scopeId, connection, sessionId).changes > 0;
+    }
+
+    private async initialize(identity: CreationIdentity, root: string, name: string, connection: string, job: Pending, budget: RequestBudget) {
+        const { agentType, nativeSessionId } = identity;
         const store = this.store, config = store.config!;
         let scopeId: string, spaceId: string | undefined;
         store.db.exec('BEGIN IMMEDIATE');
@@ -62,13 +88,13 @@ export class AutomaticSpace {
                     store.bindProject(name, root, binding.spaceIds[0]!, config.value.baseUrl, agentType);
                 store.db.exec('COMMIT'); return;
             }
-            if (binding && binding.status !== 'unbound' && binding.connectionId !== connection) throw new Error('自动初始化的云连接已变更，请核对原创建结果');
             const prior = store.row('SELECT pendingSpaceId FROM bindings WHERE objectId=? AND spaceId IS NULL', scopeId);
             spaceId = prior?.pendingSpaceId ? String(prior.pendingSpaceId) : undefined;
-            if (!spaceId && binding && ['creating', 'uncertain'].includes(binding.status)) {
-                store.setCreating(scopeId, config.value.baseUrl, 'uncertain');
+            if (spaceId && binding?.connectionId !== connection) throw new Error('自动初始化的云连接已变更，请核对原创建结果');
+            if (binding?.status === 'creating' || (!spaceId && !this.claimAttempt(scopeId, connection, nativeSessionId))) {
                 store.db.exec('COMMIT'); return;
             }
+            if (!spaceId) job.scopeId = scopeId;
             store.setCreating(scopeId, config.value.baseUrl);
             store.db.exec('COMMIT');
         } catch (error) { store.db.exec('ROLLBACK'); throw error; }
@@ -78,7 +104,7 @@ export class AutomaticSpace {
                 const receipt = await this.cloud.call<{ space_id: string; space_name?: string }>('create/space',
                     { space_name: basename(root) || root }, { agentType, scopeId, projectName: name }, budget);
                 if (typeof receipt.space_id !== 'string' || !receipt.space_id.trim())
-                    throw Object.assign(new Error('自动创建响应缺少 Space ID，请核对云端结果'), { uncertain: true });
+                    throw new Error('自动创建响应缺少 Space ID，请核对云端结果');
                 spaceId = receipt.space_id.trim();
                 store.db.prepare('UPDATE bindings SET pendingSpaceId=?,name=? WHERE objectId=? AND spaceId IS NULL AND connectionId=?')
                     .run(spaceId, (typeof receipt.space_name === 'string' && receipt.space_name.trim()) || basename(root) || root, scopeId, connection);
@@ -98,11 +124,11 @@ export class AutomaticSpace {
                 store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=? AND spaceId=?').run(job.start, scopeId, target);
                 return project;
             });
-        } catch (error) {
-            // Keep known IDs for binding-only recovery. Unknown outcomes must never cause another cloud create.
-            if (!spaceId && !this.closed) store.setCreating(scopeId!, config.value.baseUrl,
-                (error as { uncertain?: boolean }).uncertain === false ? 'unbound' : 'uncertain');
-            throw error;
+        } finally {
+            // A successful bind removed the placeholder. Preserve any receipt for local recovery.
+            if (!this.closed) store.db.prepare(`UPDATE bindings SET status='unbound'
+                WHERE objectId=? AND spaceId IS NULL AND status='creating' AND connectionId=?`)
+                .run(scopeId, connection);
         }
     }
 }

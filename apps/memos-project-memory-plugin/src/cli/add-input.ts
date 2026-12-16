@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { maxBodyBytes } from '../adapters/_shared/client.ts';
+import { PayloadTooLarge, maxBodyBytes } from '../adapters/_shared/client.ts';
 
 type AddMaterial = { spaceId?: string } & ({ text: string } | { input: object });
 
@@ -10,7 +10,7 @@ async function readJson(path: string): Promise<unknown> {
     for await (const chunk of source) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         bytes += buffer.byteLength;
-        if (bytes > maxBodyBytes) throw new Error('Input file or stdin exceeds 2 MiB');
+        if (bytes > maxBodyBytes) throw new PayloadTooLarge('Input file or stdin');
         chunks.push(buffer);
     }
     try {

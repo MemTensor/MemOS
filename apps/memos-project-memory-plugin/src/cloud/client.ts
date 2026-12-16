@@ -1,6 +1,11 @@
 import { connectionError, type Configuration } from '../config/config.ts';
-import { prepareRequest, responseData, validateResponse } from './protocol.ts';
+import { cloudHeaders, prepareRequest, responseData, validateResponse } from './protocol.ts';
 import { budgetSignal, type RequestBudget } from '../adapters/_shared/deadline.ts';
+
+// A token error can arrive after the cloud has already stored the submitted messages.
+export function uploadLimitError(code: unknown): string | undefined {
+    if (code === 40305 || code === '40305') return 'UPLOAD_TOO_LARGE (40305) Input token limit exceeded. Messages may already be stored. Verify before resending.';
+}
 
 export interface CloudContext {
     sessionId?: string | null;
@@ -26,7 +31,8 @@ export interface CloudFailure {
     context: CloudContext;
 }
 export function redactCloudText(text: string, apiKey: string): string {
-    const safe = apiKey ? text.replaceAll(apiKey, '[REDACTED]') : text;
+    const key = apiKey.trim().replace(/^(?:Token|Bearer)\s+/i, '');
+    const safe = key ? text.replaceAll(key, '[REDACTED]') : text;
     try {
         let changed = false;
         const value = JSON.parse(safe, (key, value) => {
@@ -35,7 +41,8 @@ export function redactCloudText(text: string, apiKey: string): string {
         });
         return changed ? JSON.stringify(value, null, 2) : safe;
     } catch {
-        return safe.replace(/((?:Authorization|api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]');
+        return safe.replace(/((?:Authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)["']?\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]')
+            .replace(/\b(Bearer|Token)\s+[\w.~-]{10,}/gi, '$1 [REDACTED]');
     }
 }
 class CloudRequestError extends Error {
@@ -73,13 +80,18 @@ export class CloudClient {
     constructor(config: Configuration, report?: (failure: CloudFailure) => void) { this.config = config; this.report = report; }
     close() { this.lifetime.abort(); this.notifyReleased(); }
     async call<T = Record<string, unknown>>(endpoint: string, body: unknown, context: CloudContext = {}, budget: RequestBudget = {}): Promise<T> {
-        return this.request(endpoint, body, context, budget, false);
+        return this.request(endpoint, body, context, budget, 'data');
     }
     /** Structured project tools retain cloud IDs and sources before CLI text projection. */
     async callRaw<T = Record<string, unknown>>(endpoint: string, body: unknown, context: CloudContext = {}, budget: RequestBudget = {}): Promise<T> {
-        return this.request(endpoint, body, context, budget, true);
+        return this.request(endpoint, body, context, budget, 'structured');
     }
-    private async request<T>(endpoint: string, body: unknown, context: CloudContext, budget: RequestBudget, raw: boolean): Promise<T> {
+    // Status consumers need the validated cloud envelope, including any response metadata.
+    taskStatus(taskId: string) {
+        return this.request<{ code: number; data: Record<string, unknown> }>('get/status', { task_id: taskId }, {}, {}, 'envelope');
+    }
+    private async request<T>(endpoint: string, body: unknown, context: CloudContext, budget: RequestBudget,
+        projection: 'data' | 'structured' | 'envelope'): Promise<T> {
         const config = { ...this.config.value }, configurationError = connectionError(config);
         if (configurationError) throw Object.assign(new Error(configurationError), { uncertain: false });
         const { apiKey } = config, request = prepareRequest(config, endpoint, body), identity = { ...context };
@@ -109,23 +121,26 @@ export class CloudClient {
             try { const parsed = JSON.parse(responseBody); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) result = parsed; } catch { /* Keep non-JSON gateway responses. */ }
             if (typeof result?.code === 'number' || typeof result?.code === 'string') businessCode = result.code;
             if (typeof result?.reason === 'string') reason = redactCloudText(result.reason, apiKey);
-            const detail = typeof result?.message === 'string' ? ': ' + result.message : '';
+            const description = result?.message ?? result?.msg;
+            const detail = typeof description === 'string' ? ': ' + description.slice(0, 2000) : '';
             if (!response.ok) throw new CloudRequestError('MemOS ' + endpoint + ' HTTP ' + response.status + detail, 'http');
             if (!result || typeof result.code !== 'number') throw new CloudRequestError('MemOS ' + endpoint + ' response format is invalid', 'response');
             if (result.code !== 0) throw new CloudRequestError('MemOS ' + endpoint + ' business error ' + result.code + detail, 'business');
             if (!Object.hasOwn(result, 'data')) throw new CloudRequestError('MemOS ' + endpoint + ' response lacks data', 'response');
             let data: Record<string, any>;
-            try { data = responseData(endpoint, result.data, raw); validateResponse(endpoint, body, data); }
+            try { data = responseData(endpoint, result.data, projection === 'structured', body); validateResponse(endpoint, body, data); }
             catch (error) { throw new CloudRequestError(error instanceof Error ? error.message : String(error), 'response'); }
             if (endpoint === 'get/status' && data.status === 'failed') report('processing', 'MemOS cloud task processing failed');
-            return data as T;
+            return (projection === 'envelope' ? { ...result, data } : data) as T;
         } catch (error) {
             const name = error instanceof Error ? error.name : '';
             const kind = error instanceof CloudRequestError ? error.kind : ['AbortError', 'TimeoutError'].includes(name) ? 'timeout' : 'network';
             const message = error instanceof Error ? error.message : String(error);
             report(kind, message);
-            const uncertain = dispatched && ['add/message', 'create/space'].includes(endpoint) && (['network', 'timeout', 'response'].includes(kind) || httpStatus !== null && httpStatus >= 500);
-            throw Object.assign(new Error(redactCloudText(message, apiKey), { cause: error }), { kind, httpStatus, businessCode, reason, uncertain, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
+            const limitError = endpoint === 'add/message' ? uploadLimitError(businessCode) : undefined;
+            const uncertain = dispatched && ['add/message', 'create/space'].includes(endpoint)
+                && (!!limitError || ['network', 'timeout', 'response'].includes(kind) || httpStatus !== null && httpStatus >= 500);
+            throw Object.assign(new Error(limitError ?? redactCloudText(message, apiKey), { cause: error }), { kind, httpStatus, businessCode, reason, uncertain, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
         } finally { this.release(); }
     }
     async probe(spaceId?: string): Promise<{ ok: boolean; reachable: boolean; verified: boolean; message: string; baseUrl: string }> {
@@ -137,8 +152,7 @@ export class CloudClient {
                 await this.call('get/space', { space_id: spaceId.trim() });
                 return { ...common, ok: true, reachable: true, verified: true, message: 'Connection, authentication, and Space read verification succeeded' };
             }
-            const headers: Record<string, string> = {};
-            if (config.authMode !== 'none') headers.Authorization = (config.authMode === 'bearer' ? 'Bearer ' : 'Token ') + config.apiKey;
+            const headers = cloudHeaders(config);
             this.acquire();
             try {
                 const response = await fetch(config.baseUrl, { method: 'GET', headers, redirect: 'error', signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15000)]) });

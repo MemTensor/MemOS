@@ -4,7 +4,7 @@ import { skillBundle } from './skill-bundle.ts';
 import type { AdapterProfile } from '../types.ts';
 import {prepareDshConfig,hasDshConfig,type DshConfig} from '../deepseek-harness/config.ts';
 import { readText as read, ownedFiles, skillRoot, digest as hash, type InstallPlan } from './install-files.ts';
-interface Options {home:string;cwd:string;dshHome?:string}
+interface Options {home:string;cwd:string;dshHome?:string;executable?:string}
 type Manifest = {installed:boolean;files:Array<{path:string;hash:string}>;dshConfig?:DshConfig};
 const manifestPath=(p:AdapterProfile,o:Pick<Options,'home'>)=>join(o.home,'.memos-project-memory','adapters',`${p.id}.json`);
 const directories:Record<string,string>={
@@ -16,7 +16,8 @@ async function extensionFiles(profile:AdapterProfile,options:Options,suffix:stri
  const wrapperDirectories=new Set(ownedFiles(previous).filter(file=>/^memos-project-memory\.(?:ts|js)$/.test(basename(file.path))).map(file=>dirname(file.path)));
  if(wrapperDirectories.size>1)throw new Error(`Ambiguous installed extension directories for ${profile.id}`);
  const wrapper=join(wrapperDirectories.values().next().value??join(options.home,directories[profile.id]!),`memos-project-memory.${profile.id==='cline-cli'?'ts':suffix}`);
- const text=profile.id==='deepseek-harness'?`export {name,inject,apply} from ${JSON.stringify(entry)};\n`:`export {default} from ${JSON.stringify(entry)};\n`;
+ const mcp=packageModule('adapters/_shared/native-mcp').href,node=JSON.stringify(options.executable??process.execPath);
+ const text=profile.id==='pi'?`import {createBashToolDefinition} from '@earendil-works/pi-coding-agent';\nimport extension from ${JSON.stringify(entry)};\nexport default pi => extension(pi,undefined,createBashToolDefinition);\n`:profile.id==='opencode-v2'?`import {createPlugin} from ${JSON.stringify(entry)};\nimport {createNativeMcp} from ${JSON.stringify(mcp)};\nexport default createPlugin(undefined,createNativeMcp('opencode-v2',undefined,${node}));\n`:profile.id==='opencode-v1'?`import {createHooks} from ${JSON.stringify(entry)};\nimport {createNativeMcp} from ${JSON.stringify(mcp)};\nexport default async input => { const sdk='@opencode-ai/plugin'; const {tool}=await import(sdk); return createHooks(input,undefined,'opencode-v1',{schema:tool.schema,mcp:createNativeMcp('opencode-v1',undefined,${node})}); };\n`:profile.id==='deepseek-harness'?`export {name,inject,apply} from ${JSON.stringify(entry)};\n`:`export {default} from ${JSON.stringify(entry)};\n`;
  const root=skillRoot(previous,profile.id==='deepseek-harness'?join(dshHome,'skills'):join(options.home,profile.skillPath));
  return [{path:wrapper,text},...await skillBundle(root)];
 }

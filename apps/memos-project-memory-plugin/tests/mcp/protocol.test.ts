@@ -14,6 +14,14 @@ test('MCP exposes exactly the eight project tools and rejects the former CLI dis
     }
     assert.equal(calls, 0);
 });
+test('list_topics supports omitted arguments, but other required fields and invalid selectors still fail', async () => {
+    const seen: unknown[] = [];
+    const deps = {context:async ()=>'host',run:async (_name:string,args:unknown)=>{seen.push(args);return {ok:true};}};
+    for (const params of [{name:'list_topics'},{name:'list_topics',arguments:{space_id:'bound'}},
+        {name:'list_topics',arguments:{space_id:''}},{name:'list_memories'},{name:'get_task_status'}])
+        await handleMcp({jsonrpc:'2.0',id:1,method:'tools/call',params},deps);
+    assert.deepEqual(seen,[{},{space_id:'bound'}]);
+});
 test('protocol validates business arguments and keeps host metadata outside tool arguments/results', async () => {
     let seen: unknown;
     const dependencies = { context: async (meta: unknown) => { seen = meta; return 'private'; }, run: async (name: string, args: unknown, context: string) => { assert.equal(name, 'search_project_memory'); assert.deepEqual(args, { query: 'question' }); assert.equal(context, 'private'); return { ok: true, status: 'FOUND', data: { content: 'answer' }, error: null }; } };

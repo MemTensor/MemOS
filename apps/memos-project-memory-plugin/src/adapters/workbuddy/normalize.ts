@@ -54,7 +54,9 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
         if (sessionId && nativeTurnId) {
             const prefix = `workbuddy:${sessionId}:${nativeTurnId}`;
             const hook = String(raw.hook_event_name ?? '').toLowerCase();
-            if (message.role === 'user' && (object(raw.providerData).startsNewUserRequest === true || hook === 'userpromptsubmit')) sourceId = `${prefix}:user`;
+            if (message.role === 'user' && (hook === 'userpromptsubmit' || object(raw.providerData).startsNewUserRequest === true
+                || raw.type === 'message' && raw.role === 'user' && object(raw.providerData).startsNewUserRequest !== false
+                  && textField(object(raw.providerData), 'conversationRequestId') === nativeTurnId)) sourceId = `${prefix}:user`;
             else if (message.role === 'tool' && typeof message.tool_call_id === 'string') sourceId = `${prefix}:result:${message.tool_call_id}`;
             else if (raw.type === 'function_call' && typeof raw.callId === 'string') sourceId = `${prefix}:call:${raw.callId}`;
             else if (message.role === 'assistant' && ['stop', 'sessionend'].includes(hook)) sourceId = `${prefix}:answer`;

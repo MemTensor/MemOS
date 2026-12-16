@@ -1,6 +1,11 @@
+import { rememberHistoryDownload } from '../storage/history-downloads.ts';
 import type { PluginService } from './service.ts';
+import { contextScope, isProjectId, projectAccess } from './memory-access.ts';
+import { operationFailure } from '../cloud/errors.ts';
+export { contextScope } from './memory-access.ts';
+import { taskStatus } from './task-status.ts';
 import { listMemory } from './list.ts';
-import { isPersonalMutation, type PersonalResult } from '../cloud/personal.ts';
+import { accountSpaceList, defaultMessageLimit, isPersonalMutation, type PersonalResult } from '../cloud/personal.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { profiles } from '../adapters/registry.ts';
 import type { CreationContext } from '../storage/create-contexts.ts';
@@ -11,8 +16,21 @@ export function personalFailure(status: string, message: string): PersonalResult
     return { ok: false, status, data: null, error: { message } };
 }
 
-export function contextScope(service: PluginService, identity: CreationContext) {
-    return service.store.memory.resolve(identity.agentType, identity.cwd, false);
+export async function readSourceMessages(service: PluginService, input: Record<string, unknown>,
+    identity?: CreationContext, mcp = false): Promise<PersonalResult> {
+    const revision = service.config.revision;
+    const result = await service.personal.execute('messages', input);
+    if (service.config.revision !== revision)
+        return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
+    if (!result.ok) return result;
+    const envelope = object(result.data);
+    const data = object(envelope.data ?? envelope);
+    const rows = data.message_detail_list ?? data.messages ?? data.message_list;
+    if (!Array.isArray(rows)) return personalFailure('INVALID_RESPONSE', 'Cloud response lacks source messages');
+    const response = mcp ? { ok: true, status: 'OK', error: null,
+        data: { conversation_id: input.conversation_id, messages: rows.slice(0, Number(input.message_limit_number ?? defaultMessageLimit)) } } : result;
+    if (identity) rememberHistoryDownload(service.store.db, identity, response);
+    return response;
 }
 
 export async function personalMemory(service: PluginService, body: Record<string, unknown>): Promise<PersonalResult> {
@@ -27,10 +45,19 @@ export async function personalMemory(service: PluginService, body: Record<string
         if (['search', 'add'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
             return personalFailure('INVALID_INPUT', 'Use the project search or add route for a bound session');
     }
-    if (body.command === 'list') {
-        // An accepted read finishes against its initial bindings, even if the host advances meanwhile.
-        const spaceIds = [...(identity ? contextScope(service, identity)?.spaceIds ?? [] : [])];
-        return listMemory(service, input, spaceIds);
+    if (body.command === 'messages') return readSourceMessages(service, input, identity);
+    if (body.command === 'list' || body.command === 'show' || body.command === 'status') {
+        const scope = identity && contextScope(service, identity);
+        const access = scope?.spaceIds.length ? projectAccess(service, scope, () => service.projectContext(body.context)) : undefined;
+        try {
+            if (body.command === 'status') return await taskStatus(service, input, scope, access?.assertBindings);
+            access?.assertBindings();
+            if (body.command === 'list') return await listMemory(service, input, scope?.spaceIds ?? [], access?.assertBindings);
+            if (identity && typeof input.memory_id === 'string') {
+                if (access) return (await access.readOwnedMemory(input.memory_id, input)).result;
+                if (isProjectId(input.memory_id)) return personalFailure('NOT_BOUND', 'No usable project Space binding');
+            }
+        } catch (error) { return operationFailure(error, service.error(error)); }
     }
     if (['add', 'extract', 'feedback', 'chat'].includes(body.command)) {
         const defaults = service.config.value.personalDefaults ?? {};
@@ -44,11 +71,31 @@ export async function personalMemory(service: PluginService, body: Record<string
         }
         if (['add', 'feedback', 'chat'].includes(body.command) && defaults.app_id) input.app_id ??= defaults.app_id;
     }
+    const revision = service.config.revision;
     const result = await service.personal.execute(body.command, input);
     if (identity && !await service.projectContext(body.context)) {
         const failure = personalFailure(isPersonalMutation(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
         if (['add', 'feedback'].includes(body.command)) failure.data = result.data;
         return failure;
+    }
+    if (body.command === 'space list' && result.ok) {
+        if (revision !== service.config.revision)
+            return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
+        const names = new Map<string, string>();
+        for (const item of accountSpaceList(result.data) ?? []) {
+            const { space_id, space_name } = object(item);
+            if (typeof space_id === 'string' && space_id.trim() && typeof space_name === 'string' && space_name.trim())
+                names.set(space_id.trim(), space_name);
+        }
+        if (names.size) {
+            try { service.store.cacheSpaceNames(names); }
+            catch (error) { service.store.diagnostic('Space name refresh failed: ' + service.error(error)); }
+        }
+    }
+    if (body.command === 'show' && identity && result.ok) {
+        const envelope = object(result.data);
+        if (object(envelope.data ?? envelope).space_id !== undefined)
+            return personalFailure('NOT_BOUND', 'No usable project Space binding');
     }
     if (body.command === 'search' && result.ok)
         return { ...result, data: { content: personalSearchContent(result.data) } };

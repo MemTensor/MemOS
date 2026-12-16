@@ -65,11 +65,12 @@ test('account-space results arriving after the originating turn changes are disc
     let calls = 0;
     t.mock.method(f.service.personal, 'execute', async () => {
         calls++; await f.open('new');
-        return { ok: true, status: 'OK', data: { spaces: [{ id: 'late-result' }] }, error: null };
+        return { ok: true, status: 'OK', data: { code: 0, data: { list: [{ space_id: 'late-result', space_name: 'Expired' }] } }, error: null };
     });
     const result = await f.post('/api/spaces/list', { scope: 'account' }, old.token);
     assert.equal(result.status, 'CONTEXT_MISSING');
     assert.equal(result.data, null);
+    assert.equal(f.service.store.row("SELECT 1 FROM space_names WHERE spaceId='late-result'"), undefined);
     assert.equal(calls, 1);
 });
 

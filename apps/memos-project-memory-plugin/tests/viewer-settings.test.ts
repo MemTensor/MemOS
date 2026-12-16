@@ -235,8 +235,8 @@ test('the automatic history settings heading switches between Chinese and Englis
     runInNewContext(source + `
     let reloadCount = 0;
     reload = async () => { reloadCount++; };
-    globalThis.app = { setProjectSpaceMode, loadProjectOptions, setBindings(bindings) { state.bindings = bindings; }, get reloadCount() { return reloadCount; },
-      select() { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'Codex CLI',installed:true}]; projectOptions=[{name:'First',root:'/first'}]; }
+    globalThis.app = { setProjectSpaceMode, loadProjectOptions, displayProjectOptions, setBindings(bindings) { state.bindings = bindings; }, get reloadCount() { return reloadCount; },
+      select(bindingStatus) { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'Codex CLI',installed:true}]; projectOptions=[{name:'First',root:'/first',bindingStatus}]; }
     };`, context);
     context.app.select(); form.elements.agentType.value = 'codex-cli'; form.elements.root.value = '/first';
     const event = (currentTarget: Element) => ({ currentTarget, target: currentTarget, preventDefault() {} });
@@ -245,6 +245,29 @@ test('the automatic history settings heading switches between Chinese and Englis
     return { app: context.app, form, node, requests, alerts, submit, click };
   }
   const body = (request: Request) => JSON.parse(request.options.body);
+
+  test('Viewer blocks only active creation and re-enables both actions when unbound', async () => {
+    const h = await harness();
+    h.form.elements.spaceId.value = 'existing';
+    h.app.select('creating');
+    h.app.setProjectSpaceMode('bind');
+    assert.equal(h.form.elements.submit.disabled, true);
+    await h.submit();
+    assert.equal(h.requests.length, 0);
+    h.app.setBindings([{ agentType: 'codex-cli', name: 'First', root: '/first', spaceIds: [], bindingStatus: 'unbound' }]);
+    h.app.displayProjectOptions('codex-cli', [{ name: 'First', root: '/first', bindingStatus: 'creating' }]);
+    h.form.elements.root.value = '/first';
+    h.app.setProjectSpaceMode('create');
+    assert.equal(h.form.elements.submit.disabled, false);
+    assert.equal(h.node('#project-space-help').hidden, true);
+    h.app.setProjectSpaceMode('bind');
+    assert.equal(h.form.elements.spaceId.disabled, false);
+    assert.equal(h.form.elements.submit.disabled, false);
+    const binding = h.submit();
+    assert.deepEqual(body(h.requests[0]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'existing' });
+    h.requests[0]!.finish({ id: 'project', scopeId: 'scope' }); await binding;
+    assert.equal(h.app.reloadCount, 1);
+  });
 
   test('a known created Space ID survives binding failure and retry uses only existing binding', async () => {
     const h = await harness(); h.app.setProjectSpaceMode('create'); h.form.elements.spaceName.value = '已创建空间'; await h.submit();

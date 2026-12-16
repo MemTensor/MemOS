@@ -1,4 +1,7 @@
 import { resourceRoot } from '../runtime/paths.ts';
+import { dirname } from 'node:path';
+import { captureTransfers, CaptureTransferError } from './capture-transfer.ts';
+import { restoreCapture } from '../adapters/_shared/capture-transport.ts';
 import { mcpToolContext } from '../mcp/identity.ts';
 import { executeMcpTool } from '../mcp/service.ts';
 import { createServer, type ServerResponse } from 'node:http';
@@ -8,7 +11,7 @@ import type { PluginService } from './service.ts';
 import { CaptureCapacityError } from '../storage/capture-capacity.ts';
 import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, SUPPORTED_API_VERSIONS, currentRuntimeRevision } from '../runtime/revision.ts';
-import { maxBodyBytes } from '../adapters/_shared/client.ts';
+import { maxBodyBytes, PayloadTooLarge } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
 import { memoryFilters, memorySpaces, memoryPage } from './memory-browser.ts';
 import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
@@ -19,9 +22,10 @@ const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-d
 
 export function createLocalServer(service: PluginService, lifecycle: () => string = () => 'ready') {
     const runtimeRevision = currentRuntimeRevision();
+    const transfers = captureTransfers(dirname(service.config.path), maxBusinessRequests, () => service.store.requireCaptureSpace());
     let active = 0;
     let ordinary = 0;
-    return createServer(async (req, res) => {
+    const server = createServer(async (req, res) => {
         const json = (value: unknown, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
         const host = req.headers.host ?? '';
         if (!/^127\.0\.0\.1(?::\d+)?$/.test(host) && !/^localhost(?::\d+)?$/.test(host))
@@ -53,12 +57,15 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
                 return await serveAsset(path, res, json);
             let body: Record<string, any> = {};
             if (req.method !== 'GET') {
-                if (!req.headers['content-type']?.startsWith('application/json'))
+                const transfer = path === '/api/events' && req.method === 'POST' && req.headers['content-type'] === 'application/octet-stream'
+                    ? req.headers['x-memos-transfer'] : undefined;
+                if (!transfer && !req.headers['content-type']?.startsWith('application/json'))
                     return json({ error: 'JSON required' }, 415);
                 const tooLarge = () => {
                     // Discard the remaining stream so the sender can read the early response.
                     req.resume();
-                    json({ error: 'Local request body exceeds 2 MiB' }, 413);
+                    const error = new PayloadTooLarge();
+                    json({ code: error.code, error: error.message }, 413);
                 };
                 if (Number(req.headers['content-length']) > maxBodyBytes) return tooLarge();
                 const chunks: Buffer[] = [];
@@ -68,7 +75,11 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
                     if (bytes > maxBodyBytes) return tooLarge();
                     chunks.push(chunk);
                 }
-                body = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8') || '{}');
+                const payload = Buffer.concat(chunks, bytes);
+                const text = transfer ? await transfers.receive(req.headers, payload) : payload.toString('utf8');
+                if (typeof text === 'number') return json({ offset: text }, 202);
+                body = JSON.parse(text || '{}');
+                if (path === '/api/events') restoreCapture(body as AgentEvent);
             }
             const rawDeadline = req.headers['x-memos-deadline-at'];
             if (hookPosts.has(path) && typeof rawDeadline === 'string') {
@@ -80,6 +91,7 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
             await dispatchApi(service, req.method, url, body, json, req.headers['x-memos-context']);
         } catch (error) {
             if (res.destroyed) return;
+            if (error instanceof CaptureTransferError) return json({ error: error.message }, error.status);
             if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
             json(requestError(service, error), 400);
         } finally {
@@ -89,6 +101,8 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
             }
         }
     });
+    server.once('close', transfers.close);
+    return server;
 }
 
 type JsonResponse = (value: unknown, status?: number) => void;
@@ -123,6 +137,10 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await memorySpaces(service));
     if (method === 'GET' && (path === '/api/memories/topics' || path === '/api/memories/entries'))
         return json(await memoryPage(service, url.searchParams, path === '/api/memories/topics' ? 'topics' : 'entries'));
+    if (path === '/api/upload-reviews' && method === 'GET')
+        return json(service.deliveries.reviews(Number(url.searchParams.get('page') ?? 1)));
+    if (path === '/api/upload-reviews' && method === 'POST')
+        return json(service.deliveries.resolveReview(body));
     if (path === '/api/diagnostics' && method === 'GET')
         return json(service.store.cloudDiagnostics.list({ endpoint: url.searchParams.get('endpoint') ?? '', page: Number(url.searchParams.get('page') ?? 1), size: Number(url.searchParams.get('size') ?? 50) }));
     if (path === '/api/diagnostics/export' && method === 'GET')
@@ -144,12 +162,27 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.listSpaces(body, hostContext));
     if (path === '/api/project-spaces' && method === 'POST')
         return json(await service.projectSpacesDialog(body));
-    if (path === '/api/codex-shell-call' && method === 'POST')
-        return json(await service.codexShell.register(body));
-    if (path === '/api/codex-shell-context' && method === 'POST')
-        return json(await service.codexShell.redeem(body));
-    if (path === '/api/codex-shell-call/end' && method === 'POST')
-        return json(service.codexShell.end(body));
+    if ((path === '/api/codex-shell-call'||path==='/api/shell-call') && method === 'POST')
+        return json(await service.shellCalls.register(body));
+    if ((path === '/api/codex-shell-context'||path==='/api/shell-context') && method === 'POST')
+        return json(await service.shellCalls.redeem(body));
+    if ((path === '/api/codex-shell-call/end'||path==='/api/shell-call/end') && method === 'POST')
+        return json(service.shellCalls.end(body));
+    if (method === 'POST' && body?.agentType === 'cursor-cli') {
+        if (path === '/api/cursor-mcp/register') return json(await service.cursorMcpCalls.register(body));
+        if (path === '/api/cursor-mcp/redeem') return json(await service.cursorMcpCalls.redeemKey('cursor-cli', body.key, body.args));
+        if (path === '/api/cursor-mcp/end') return json(service.cursorMcpCalls.end(body));
+    }
+    if (method === 'POST' && body?.agentType === 'grok-build') {
+        if (path === '/api/grok-mcp/register') return json(await service.grokMcpCalls.register(body));
+        if (path === '/api/grok-mcp/redeem') return json(await service.grokMcpCalls.redeem(body));
+        if (path === '/api/grok-mcp/end') return json(service.grokMcpCalls.end(body));
+    }
+    if (path === '/api/mcp-bind-context' && method === 'POST') {
+        const result = await service.bindMcpContext(body);
+        if (result.code) return json({code:result.code,error:'Invalid MCP host context'}, 401);
+        return json(result);
+    }
     if (path === '/api/bind-context' && method === 'POST')
         return json(await service.bindContext(body));
     if (path === '/api/config' && method === 'GET')

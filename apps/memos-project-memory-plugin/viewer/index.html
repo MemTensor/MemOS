@@ -36,6 +36,11 @@
         </div>
       </div>
       <div id="overview-diagnostics" role="tabpanel" aria-labelledby="overview-diagnostics-tab" hidden>
+        <section id="upload-reviews" class="card" hidden>
+          <div class="card-heading"><h2>待核对批次</h2><span id="review-total" class="hint"></span></div>
+          <p class="hint">请先核对目标 Space 中的会话。结果不确定时可暂不处理，插件会保留原快照并暂停该批次重传。</p>
+          <div id="review-items" aria-live="polite"></div>
+        </section>
         <section class="card"><div class="card-heading"><div><h2>诊断记录</h2></div><button id="export-diagnostics" type="button" class="secondary">导出诊断 JSON</button></div>
           <div class="diagnostic-filters"><label>云服务操作<select id="diagnostic-filter"><option value="">全部操作</option><option value="create/space">新建 Space</option><option value="get/space">读取 Space</option><option value="get/memory">读取记忆概览</option><option value="search/memory">记忆检索</option><option value="add/message">轨迹上传</option><option value="get/status">查询处理状态</option></select></label><span id="diagnostic-total" class="hint"></span></div>
           <div class="diagnostic-table-scroll"><table class="diagnostic-table"><thead><tr><th>最近发生</th><th>云服务操作</th><th>错误摘要与范围</th><th>次数</th><th>详情</th></tr></thead><tbody id="diagnostics"></tbody></table></div><div id="diagnostic-pagination"></div>

@@ -17,16 +17,38 @@ const turn = (id: string, ordinal: number, content = id) => [
   row('event_msg', { type: 'task_complete', turn_id: id }, ordinal + 3),
 ];
 const jsonl = (rows: unknown[]) => rows.map(value => JSON.stringify(value)).join('\n') + '\n';
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, configure = false) {
   const directory = await mkdtemp(join(tmpdir(), 'pm-codex-incremental-'));
   const sources = join(directory, 'sources'), project = join(directory, 'project');
   await mkdir(sources); await mkdir(project);
   const service = new PluginService(join(directory, 'data'), { codexRoots: [sources] });
+  if (configure) service.configure({apiKey:'fixture'});
   service.store.bindProject('Project', project, 'A', service.config.value.baseUrl, 'codex-cli');
   service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
   t.after(async () => { await service.stop(); await rm(directory, { recursive: true, force: true }); });
   return { service, sources, project };
 }
+
+test('a Codex rollout appended after acceptance queues just the late record at its source time', async t => {
+  const {service,sources,project}=await fixture(t,true);
+  const path=join(sources,'rollout-accepted.jsonl');
+  service.store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z',captureStartsAt='2025-01-01T00:00:00.000Z'");
+  await writeFile(path,jsonl([meta('accepted',project),...turn('first',1)]));
+  await service.codex.flush(true);
+  const {deliveries,store}=service;
+  deliveries.queueLive();
+  const original=deliveries.nextPending()!;
+  assert.ok(original);
+  deliveries.update(original,{status:'accepted',attempts:1,taskId:'first'});
+  const extra=row('response_item',{type:'message',id:'extra',role:'assistant',content:'late',phase:'final_answer'},5);
+  await appendFile(path,jsonl([extra]));
+  await service.codex.flush(true);
+  deliveries.queueLive();
+  deliveries.queueLive();
+  assert.equal(store.row('SELECT messages FROM batches WHERE id=?',original.batchId)?.messages,original.messages);
+  const messages=deliveries.pending().flatMap(batch=>JSON.parse(batch.messages));
+  assert.deepEqual(messages.map(m=>[m.content,m.chat_time]),[['late',extra.timestamp]]);
+});
 
 test('an appended Codex turn leaves unrelated rounds, trace ownership and batches untouched', async t => {
   const { service, sources, project } = await fixture(t);

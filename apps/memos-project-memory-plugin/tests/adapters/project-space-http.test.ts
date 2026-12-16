@@ -25,7 +25,7 @@ for (const agentType of ['qwen-code']) test(`${agentType}: dialog CLI and truste
   t.mock.method(service['automaticSpace'], 'ensure', async () => {});
   const identity = { agentType, nativeSessionId: 'dialog', cwd: '/current-project', event: 'turn-start', turnKey: 'one' };
   const context = await service.createContext(identity);
-  assert.deepEqual(Object.keys(context), ['createContext']);
+  assert.deepEqual(Object.keys(context), ['createContext', 'mcpContext']);
   const env = { ...process.env, MEMOS_PM_URL: `http://127.0.0.1:${address.port}`,
     CODEX_THREAD_ID: '', DSH_SESSION_ID: '', COPILOT_AGENT_SESSION_ID: '', RLM_SESSION_ID: '',
     MEMOS_PM_BIND_CONTEXT: '', MEMOS_PM_BIND_SESSION: '' };

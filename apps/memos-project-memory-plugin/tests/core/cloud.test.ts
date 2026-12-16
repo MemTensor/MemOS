@@ -35,6 +35,21 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     return { calls, config, client, failures, respond(data: unknown, code = 0, status = 200, extra = {}) { response = { status, body: { code, data, ...extra } }; } };
   }
 
+  test('40305 leaves project and personal writes uncertain, including HTTP 429 responses', async t => {
+    const f = await setup(t);
+    const personal = new PersonalCloud(f.config);
+    t.after(() => { f.client.close(); personal.close(); });
+    const body = { messages: [{ role: 'user', content: 'test' }], conversation_id: 'session' };
+    for (const status of [200, 429, 403]) {
+      f.respond(null, 40305, status);
+      await assert.rejects(f.client.call('add/message', body), { uncertain: true, businessCode: 40305 });
+      const result = await personal.execute('add', body);
+      assert.equal(result.status, 'UNCERTAIN');
+      assert.match(result.error!.message, /40305/);
+    }
+    assert.equal(f.calls.length, 6);
+  });
+
   test('project search reads all engineering hit groups and distinguishes empty from invalid responses', async t => {
     const f = await setup(t);
     const home = mkdtempSync(join(tmpdir(), 'pm-engineering-search-'));
@@ -73,7 +88,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     assert.match((await search()).data!.content, /partial-chat.*partial message/);
     for (const invalid of [{}, {topic_detail_list: []}, {project_detail_list: {topics: []}}, {project_detail_list: {...empty, topics: 'invalid'}}]) {
       f.respond(invalid);
-      assert.equal((await search()).status, 'UNAVAILABLE');
+      assert.equal((await search()).status, 'INVALID_RESPONSE');
     }
   });
 
@@ -114,7 +129,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       }
       f.respond({ memory_detail_list: personal, project_detail_list: { topics: [] } });
       const malformed = await service.search({ ...identity, query: 'malformed combined response' });
-      assert.equal(malformed.status, 'UNAVAILABLE', 'a malformed project response must not masquerade as complete personal results');
+      assert.equal(malformed.status, 'INVALID_RESPONSE', 'a malformed project response must not masquerade as complete personal results');
     }
   });
 }

@@ -66,7 +66,7 @@ export async function prepareMcpInstallation(plan: InstallPlan, options: Options
         const candidates = plan.id === 'kilo-cli' ? ['.config/kilo/kilo.jsonc','.config/kilo/kilo.json','.config/kilo/opencode.json'] : ['.config/opencode/opencode.jsonc','.config/opencode/opencode.json'];
         let path=options.path(candidates[1]!);
         for(const candidate of candidates){const selected=options.path(candidate);if(await readText(selected)!==null){path=selected;break;}}
-        await prepareJsonMcp(plan, path, ['mcp', 'memos'], { type: 'local', command: [options.executable, ...args], enabled: true });
+        await prepareJsonMcp(plan, path, ['mcp', 'memos'], { type: 'local', command: [options.executable, ...args], enabled: !['opencode-v1','opencode-v2'].includes(plan.id) });
     } else if (plan.id === 'trae') {
         const root = process.platform === 'darwin' ? 'Library/Application Support/Trae CN' : process.platform === 'win32' ? 'AppData/Roaming/Trae CN' : '.config/Trae CN';
         await prepareJsonMcp(plan, options.path(root + '/User/mcp.json'), ['mcpServers', 'memos'], server);
@@ -81,7 +81,7 @@ export async function prepareMcpInstallation(plan: InstallPlan, options: Options
     } else {
         const target = jsonTargets[plan.id];
         if (!target) throw new McpConfigurationUnavailable(`MCP configuration destination for ${plan.id} still requires host-specific verification`);
-        const entry = plan.id === 'copilot-cli' ? { ...server, type: 'local', tools: ['*'] } : plan.id === 'prime-agent' ? {...server,type:'stdio'} : server;
+        const entry = plan.id === 'pi' ? {...server,enabled:false} : plan.id === 'copilot-cli' ? { ...server, type: 'local', tools: ['*'] } : plan.id === 'prime-agent' ? {...server,type:'stdio'} : server;
         await prepareJsonMcp(plan, options.path(target.path), target.keys, entry);
     }
     plan.manifest!.mcp = { status: 'configured' };
