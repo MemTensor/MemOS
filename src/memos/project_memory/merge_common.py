@@ -9,13 +9,23 @@ from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.postgres_writer import merge_anchors
 
 from .add_evidence import anchor_keys
+from .judge import NO, ModelError
 from .types import as_list, time_key
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from .types import DecisionDraft
+
+
+def rejected_keys(judge: Callable, scope: str, state: dict, questions: dict) -> set[str]:
+    """Only an explicit no excludes a merge candidate or blocks a proposal."""
+    try:
+        answers = judge(scope, state, questions) or {}
+    except ModelError:
+        return set()
+    return {key for key in questions if getattr(answers.get(key), "value", None) == NO}
 
 
 def _iso_utc(value: Any) -> str:

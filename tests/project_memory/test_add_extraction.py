@@ -1502,6 +1502,41 @@ def test_an_unsure_experience_gate_keeps_the_card():
     assert all(note["reason"] != "gate_rejected" for note in result["draft_notes"])
 
 
+def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
+    from memos.project_memory.extract import gates, timeline
+
+    prompt = timeline.prompt({"timeline_limit": "73"})
+    assert "timeline 73 字" in prompt
+    assert "本窗口明确报告的结果" in prompt
+    assert "之后的合并另算一次" in prompt
+    assert "不要把工具名当作完成证据" in prompt
+    assert "是验证结果的主要来源" not in prompt
+    question = gates.timeline_questions([{"draft_id": "t1"}])["state_change:t1"]["question"]
+    assert "`t1`" in question and "局部结果扩大到全局" in question
+
+
+@pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
+def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
+    from memos.project_memory.extract import soft
+
+    questions = {}
+
+    def judge(scope, state, specs):
+        questions.update(specs)
+        return {}
+
+    soft.quote_meaning(judge, {"message_id": "m", "content": "已合并"}, "已提交", kind=kind)
+    soft.content_witnessed(judge, "发布 20%", "测试 20%", ["20%"], kind)
+    quote = questions["same"]["question"]
+    content = questions["faithful"]["question"]
+    assert "已提交" in quote and "发布 20%" in content
+    if kind == "timeline":
+        assert "提交与合并" in quote and "不同验证范围" in content
+    else:
+        assert quote == soft._QUOTE_QUESTION.format(quote="已提交")
+        assert content == soft._CONTENT_QUESTION.format(missing="20%", content="发布 20%")
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supported):
     reason = "导出器在内存里保留了全部订单"

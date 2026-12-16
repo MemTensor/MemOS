@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
 from memos.project_dbs.item import (
@@ -21,9 +22,9 @@ from memos.project_dbs.item import (
 )
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
-from memos.project_memory.add_store import task_at
+from memos.project_memory.add_store import add_cursor, task_at
 from memos.project_memory.config import all_decisions
-from memos.project_memory.index import Vector, terms
+from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.topic_projection import entry_snapshot, topic_snapshot
 from memos.project_memory.types import as_list
 from memos.project_memory.views import (
@@ -178,7 +179,11 @@ def _rank_topics(lexical, semantic, session):
             if row["current"] and row["kind"] == "topic":
                 score = min(1, score + 0.1)
             strength, rrf, _ = scores.get(key, (0, 0, row))
-            scores[key] = max(strength, score), rrf + (0 if key in seen else 1 / (60 + rank)), row
+            scores[key] = (
+                max(strength, score),
+                rrf + (0 if key in seen else reciprocal_rank(rank)),
+                row,
+            )
             seen.add(key)
     return sorted(scores.values(), key=lambda item: (-item[0], -item[1], item[2]["id"]))
 
@@ -572,20 +577,13 @@ class RetrievalStore:
     @contextmanager
     def _evidence_cursor(self, existing=None) -> Iterator:
         """A dictionary cursor on the store schema for evidence_reads."""
-        from psycopg2 import sql
-        from psycopg2.extras import RealDictCursor
 
         with (
             (
                 nullcontext(existing) if existing is not None else self.db.transaction(budget(240))
             ) as cur,
-            cur.connection.cursor(cursor_factory=RealDictCursor) as evidence,
+            add_cursor(cur, self.db.schema) as evidence,
         ):
-            evidence.execute(
-                sql.SQL("SET LOCAL search_path TO {}, public").format(
-                    sql.Identifier(self.db.schema)
-                )
-            )
             yield evidence
 
     def _fill_submitters(self, entries: Iterable[AnyEntry], cursor=None) -> None:
@@ -611,19 +609,7 @@ class RetrievalStore:
             return
         with self._evidence_cursor(cursor) as cur:
             cur.execute(
-                """SELECT r.pos, m.message_seq, m.task_id, j.organize_result->'task_ranges' AS ranges,
-                          j.organize_result->'task_owners' AS owners,
-                          CASE WHEN cardinality(j.task_ids) = 1 THEN j.user_id END AS sole_submitter
-                   FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
-                        AS r(space_id, episode_id, conversation_id, message_id, pos)
-                   JOIN episodes e ON e.space_id = r.space_id
-                       AND (r.episode_id IS NULL OR r.episode_id = e.id)
-                       AND (r.conversation_id IS NULL OR r.conversation_id = e.conversation_key)
-                   JOIN add_jobs j ON j.episode_id = e.id
-                   JOIN spaces s ON s.id = e.space_id
-                   JOIN messages m ON m.project_id = s.project_id
-                       AND m.conversation_key = e.conversation_key AND m.message_id = r.message_id
-                       AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end""",
+                sql.EVIDENCE_SUBMITTERS,
                 (
                     [sid for sid, _ in missing],
                     [s.episode_id for _, s in missing],
