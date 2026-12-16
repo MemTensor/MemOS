@@ -730,3 +730,39 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
     assert rows[final]["topic_ids"] == rows[rest]["topic_ids"] == rows[first]["topic_ids"]
     detail = retrieval.get(Scope(tenant, (space,)), rows[final]["id"])
     assert detail["content"] == final
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT extra->'rank' AS rank FROM topics")
+        assert cur.fetchone()["rank"]["active_decisions"] == 16
+
+
+def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
+    store, _, _, _, space, _ = setup
+
+    def publish(eid, day, text, answer):
+        plan = stage(store, space, eid, day, text)
+        topic = {
+            "id": eid,
+            "space_id": space,
+            "version": None,
+            "topic_name": eid,
+            "topic_summary": text,
+            "topic_description": "",
+        }
+        plan["staging"] = None
+        plan["assignments"] = [{"topic": topic, "episodes": [plan.pop("staging_episode")]}]
+        return commit(store, prepare(store, plan, answer))["topic_ids"][0]
+
+    def ranks():
+        with store.transaction(readonly=True) as cur:
+            cur.execute("SELECT id, extra->'rank' AS rank FROM topics")
+            return {r["id"]: r["rank"]["active_decisions"] for r in cur.fetchall()}
+
+    original = publish("old", 1, "Set pool size to 8.", active)
+    assert ranks() == {original: 4}
+    revised = publish(
+        "new",
+        2,
+        "Increase pool size to 16.",
+        lambda old, n: [change(n, 0), change(old[0]["id"], 1, n)],
+    )
+    assert ranks() == {original: 0, revised: 4}
