@@ -172,6 +172,8 @@ _PARTIAL = """
 If a confirmed, lasting change displaces only PART of an active decision, archive
 that original and make the replacement active. Preserve the unaffected obligations
 in partial_replacements in this SAME response. Never edit an input statement.
+The old_id can also be an earlier new_decisions item when every replacement
+has a strictly later chat_time. Archive that earlier item in updates as usual.
 For each displaced old ID, combine all its active replacements before writing
 what remains. Exclude all changed cases explicitly. Write the actual previous value,
 unit or action in each surviving requirement. It must be usable on its own. Phrases

@@ -127,7 +127,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
     if (
         retained is not None
         and "partial_replacements" not in result
-        and any(r["status"] == ACTIVE and r["id"] in changes for r in old)
+        and any(c["status"] == ARCHIVED for c in changes.values())
     ):
         raise ModelError("dec.status specify partial_replacements, or [] for full replacement")
     raw = result.get("partial_replacements", [])
@@ -494,8 +494,9 @@ def plan_status(
     return {"snapshot": snapshot, "rows": rows, "updates": updates, **extra}
 
 
-def _metadata(change: dict) -> dict:
+def _metadata(change: dict, split: dict | None) -> dict:
     return {
+        **({"partial_replacement": split} if split else {}),
         "status_reason": change["reason"],
         "status_updated_by": change["target_id"],
         "reason": change["reason"],
@@ -562,7 +563,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
     links = {}
     if batch.get("retained"):
         try:
-            retained, links = prepare_retained(cur, space, batch, prior)
+            retained, links = prepare_retained(cur, space, batch, prior, pending)
         except ModelError as exc:
             raise VersionConflictError("dec.status retained decision lost its witness") from exc
         pending.update(retained)
@@ -576,6 +577,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
     for key, r in sorted(pending.items(), key=lambda kv: changes[kv[0]]["status"]):
         affected.update(r["topic_ids"])
         c = changes[key]
+        metadata = _metadata(c, links.get(key))
         cur.execute(
             sql.INSERT_DECISION,
             (
@@ -587,7 +589,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
                 r["content"],
                 r["chat_time"],
                 r["user_ids"],
-                json_value({**r["extra"], **_metadata(c)}),
+                json_value({**r["extra"], **metadata}),
                 r.get("embedding"),
             ),
         )
@@ -600,9 +602,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
             sql.REPARENT_DECISION_HISTORY,
             (c["target_id"], space, key),
         )
-        metadata = _metadata(c)
-        if key in links:
-            metadata["partial_replacement"] = links[key]
+        metadata = _metadata(c, links.get(key))
         cur.execute(
             sql.UPDATE_DECISION_STATUS,
             (c["status"], c["target_id"], json_value(metadata), space, key),
