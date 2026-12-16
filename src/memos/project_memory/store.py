@@ -22,6 +22,7 @@ from memos.project_dbs.item import (
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import task_at
+from memos.project_memory.config import all_decisions
 from memos.project_memory.index import Vector, terms
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.types import as_list
@@ -32,6 +33,10 @@ from memos.project_memory.views import (
     parse_time_filter,
     topic_detail,
 )
+
+
+_ENTRY_TOPIC_LIMIT = 6
+_MIN_ENTRY_SIMILARITY = 0.35
 
 
 class MissingSpaceError(LookupError):
@@ -116,7 +121,8 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
     if kind == "entry":
         search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
         hits = search(
-            cur, spaces, query, top_k=params["entry_candidates"], per_topic=6,
+            cur, spaces, query, top_k=params["entry_candidates"],
+            per_topic=params.get("per_topic", _ENTRY_TOPIC_LIMIT),
             entry_types=params["entry_types"], conversation_id=session, filters=params["filters"],
         )  # fmt: skip
         return [_entry_row(hit, semantic) for hit in hits]
@@ -133,7 +139,32 @@ def _search_rows(db: BaseProjectDB, cur, kind, params):
             semantic = _ranked(db, cur, kind, params, semantic=True)
     except QueryAbortedError:
         return text, [], True
-    return text, [r for r in semantic if 1 - r["measure"] >= 0.35], False
+    return text, [r for r in semantic if 1 - r["measure"] >= _MIN_ENTRY_SIMILARITY], False
+
+
+def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
+    """Only a full synthetic per-Space bucket can hide more unfiled Decisions."""
+    counts = Counter(row["space_id"] for row in rows if row["group_id"] is None)
+    spaces = [space for space, count in counts.items() if count >= _ENTRY_TOPIC_LIMIT]
+    if not spaces:
+        return
+    extra = {
+        **params,
+        "spaces": spaces,
+        "entry_types": ["decision"],
+        "per_topic": params["unfiled_decision_limit"],
+    }
+    with db.savepoint(cur, budget(75)):
+        candidates = _ranked(db, cur, "entry", extra, semantic=semantic)
+    seen = {row["id"] for row in rows}
+    rows.extend(
+        row
+        for row in candidates
+        if row["group_id"] is None
+        and not row["topic_ids"]
+        and row["id"] not in seen
+        and (not semantic or 1 - row["measure"] >= _MIN_ENTRY_SIMILARITY)
+    )
 
 
 def _rank_topics(lexical, semantic, session):
@@ -207,17 +238,24 @@ def _search_source(evidence) -> dict:
     return source
 
 
-def _search_statement(card) -> dict:
-    return {
+def _search_statement(card, evidence=None) -> dict:
+    data = {
         "content": card.content,
         "create_time": card.create_time.isoformat(),
         "user_ids": card.user_ids,
     }
+    if all_decisions() and evidence is not None:
+        name = getattr(evidence, "author_name", None)
+        role = getattr(evidence, "author_role", None)
+        if name:
+            data["speaker"] = f"{name} ({role})" if role else name
+    return data
 
 
 def _search_entry(entry, topic, score: float) -> dict:
+    source = entry.extra.sources[0] if isinstance(entry, Decision) and entry.extra.sources else None
     data = {
-        **_search_statement(entry),
+        **_search_statement(entry, source),
         "id": entry.id,
         "topic_ids": list(entry.topic_ids),
         "space_id": topic.space_id,
@@ -225,10 +263,17 @@ def _search_entry(entry, topic, score: float) -> dict:
     }
     extra = entry.extra
     if isinstance(entry, Decision):
+        if all_decisions():
+            data.update(status=0, chat_time=entry.chat_time.isoformat())
         if entry.history:
             data["history"] = [
                 {
-                    **_search_statement(card),
+                    **_search_statement(card, card.source),
+                    **(
+                        {"id": card.id, "chat_time": card.chat_time.isoformat()}
+                        if all_decisions()
+                        else {}
+                    ),
                     "reason": card.reason or None,
                     "sources": [_search_source(card.source)] if card.source else [],
                     "change_sources": [_search_source(card.change_source)]
@@ -240,7 +285,12 @@ def _search_entry(entry, topic, score: float) -> dict:
         if entry.conflicts:
             data["conflicts"] = [
                 {
-                    **_search_statement(card),
+                    **_search_statement(card, card.source),
+                    **(
+                        {"id": card.id, "chat_time": card.chat_time.isoformat()}
+                        if all_decisions()
+                        else {}
+                    ),
                     "sources": [_search_source(card.source)] if card.source else [],
                 }
                 for card in entry.conflicts
@@ -618,6 +668,7 @@ class RetrievalStore:
             "spaces": list(scope.spaces or ()),
             "k": max(10, limit * 2),
             "entry_candidates": max(60, limit * 12),
+            "unfiled_decision_limit": limit if all_decisions() else 0,
             "filters": filters,
             "query": query,
             "session": session,
@@ -634,6 +685,12 @@ class RetrievalStore:
             self.db, cur, "entry", {**params, "entry_types": sorted(ENTRY_FIELDS)}
         )
         partial |= missing
+        if params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT:
+            for rows, semantic in ((text, False), (vec, True)):
+                try:
+                    _extend_unfiled_decisions(self.db, cur, params, rows, semantic=semantic)
+                except QueryAbortedError:
+                    partial = True  # Preserve the ordinary mixed results on timeout.
         ranked = _rank_topics(text, vec, session)
         unfiled = []
         for score, rank, row in ranked:
@@ -665,7 +722,7 @@ class RetrievalStore:
             (
                 row["entry"]
                 for tid in ids
-                for strength, _, row in entries[tid][:6]
+                for strength, _, row in entries[tid][:_ENTRY_TOPIC_LIMIT]
                 if strength >= threshold
             ),
             cur,
@@ -676,7 +733,7 @@ class RetrievalStore:
             score, rank, _ = priority(tid)
             related = tuple(
                 Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
-                for strength, entry_rank, row in entries[tid][:6]
+                for strength, entry_rank, row in entries[tid][:_ENTRY_TOPIC_LIMIT]
                 if strength >= threshold
             )
             if params["filters"] and not any(

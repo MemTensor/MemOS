@@ -13,7 +13,9 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory import decision_prompts
 from memos.project_memory.add_evidence import field_texts, source_ref
+from memos.project_memory.config import all_decisions
 
 
 if TYPE_CHECKING:
@@ -77,11 +79,16 @@ def quote_meaning(
     ]
     if not fields:
         return None
+    decision = kind == "decision" and all_decisions()
     questions = {
-        "same": _noul(_QUOTE_QUESTION.format(quote=quote[:400])),
+        "same": _noul(
+            decision_prompts.SAME_QUOTE if decision else _QUOTE_QUESTION.format(quote=quote[:400])
+        ),
         "field": {
             "type": "choice",
-            "question": "这句引文出自材料的哪个字段？",
+            "question": decision_prompts.QUOTE_FIELD
+            if decision
+            else "这句引文出自材料的哪个字段？",
             "criteria": {pointer: text[:200] for pointer, text in fields},
         },
     }
@@ -151,7 +158,11 @@ def content_witnessed(
         {"content": content[:800], "witness": witness[:4000]},
         {
             "faithful": _noul(
-                _CONTENT_QUESTION.format(missing="、".join(missing or []), content=content[:800])
+                decision_prompts.SUPPORTED_VALUES.format(missing=", ".join(missing or []))
+                if kind == "decision" and all_decisions()
+                else _CONTENT_QUESTION.format(
+                    missing="、".join(missing or []), content=content[:800]
+                )
             )
         },
     )

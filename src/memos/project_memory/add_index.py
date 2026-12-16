@@ -121,6 +121,16 @@ def index_changeset(
     out = deepcopy(changeset)
     texts: list[str] = []
     destinations: list[tuple[dict, str]] = []
+    batch = out.get("decision_batch")
+    if batch:
+        for key, row in batch["rows"].items():
+            if key not in batch["snapshot"] and not row.get("embedding"):
+                texts.append(row["content"])
+                destinations.append((row, "embedding"))
+        for row in batch.get("retained", {}).values():
+            if not row.get("embedding"):
+                texts.append(row["content"])
+                destinations.append((row, "embedding"))
     for edit in out["topics"]:
         topic = edit["topic"]
         edit.update(embedding_model_id=model_id, item_embeddings={})
@@ -136,6 +146,8 @@ def index_changeset(
             ("experience", "experiences"),
             ("timeline", "timeline"),
         ):
+            if kind == "decision" and batch:
+                continue  # prior decision bodies and their embeddings are immutable
             for item in topic.get(field) or []:
                 text = topic_item_content(kind, item)
                 retired = item.get("archived") or (

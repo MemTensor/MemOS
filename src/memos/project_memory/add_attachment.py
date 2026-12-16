@@ -25,7 +25,7 @@ from .add_extraction import jsonable
 from .add_layout import current_schema, load_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
-from .config import experience_topic_mode
+from .config import all_decisions, experience_topic_mode
 from .entry_recall import recall_entries
 
 
@@ -144,7 +144,8 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
     return out
 
 
-_RECALL_KINDS = frozenset({"decision", "experience"})
+def _needs_recall(kind: str | None) -> bool:
+    return kind == "experience" or (kind == "decision" and not all_decisions())
 
 
 def _recall_queries(plan: dict) -> dict[str, str]:
@@ -155,7 +156,7 @@ def _recall_queries(plan: dict) -> dict[str, str]:
             for draft in episode.get("drafts") or []:
                 if draft.get("committed") or draft.get("retry_entry_ids"):
                     continue
-                if draft.get("kind") in _RECALL_KINDS:
+                if _needs_recall(draft.get("kind")):
                     text = " ".join(
                         part for part in (draft.get("content"), draft.get("quote")) if part
                     )
@@ -188,7 +189,7 @@ def _attach_recall(
             # An Episode may be filed under several Topics; its entries live under all of them.
             scope = list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
             for draft in episode.get("drafts") or []:
-                if draft.get("kind") not in _RECALL_KINDS:
+                if not _needs_recall(draft.get("kind")):
                     continue
                 did = draft["draft_id"]
                 if draft.get("committed") or did in processed:

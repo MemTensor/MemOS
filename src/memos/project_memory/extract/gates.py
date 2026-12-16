@@ -15,6 +15,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from memos.project_memory.add_evidence import text_at
+from memos.project_memory.config import all_decisions
+from memos.project_memory.decision_prompts import GATE_QUESTIONS
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
 
@@ -104,6 +106,15 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
                 "content": (draft.get("content") or "")[:400],
                 "origin": draft.get("origin") or "member",
+                **(
+                    {
+                        "source_message": draft.get("message_text") or draft.get("quote"),
+                        "author_name": draft.get("author_name"),
+                        "author_role": draft.get("author_role"),
+                    }
+                    if all_decisions()
+                    else {}
+                ),
                 "agent_quotes": [
                     (item.get("quote") or "")[:400]
                     for item in draft.get("agent_citations") or []
@@ -116,20 +127,29 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
 
 
 def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """Three questions per decision draft: a personal pick, a settled statement, and whether
+    """Check each decision draft for a personal pick, a settled statement, and whether
     the member's own words authorize the conclusion."""
-    questions: dict[str, dict[str, Any]] = {}
-    for draft in drafts:
-        draft_id = draft["draft_id"]
-        questions[f"preference:{draft_id}"] = _noul(PREFERENCE_QUESTION.format(draft_id=draft_id))
-        questions[f"statement:{draft_id}"] = _noul(STATEMENT_QUESTION.format(draft_id=draft_id))
-        questions[f"authorize:{draft_id}"] = _noul(AUTHORIZE_QUESTION.format(draft_id=draft_id))
-    return questions
+    templates = (
+        GATE_QUESTIONS
+        if all_decisions()
+        else {
+            "preference": PREFERENCE_QUESTION,
+            "statement": STATEMENT_QUESTION,
+            "authorize": AUTHORIZE_QUESTION,
+        }
+    )
+    return {
+        f"{key}:{draft['draft_id']}": _noul(text.format(draft_id=draft["draft_id"]))
+        for draft in drafts
+        for key, text in templates.items()
+    }
 
 
 def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     """The reason a decision draft does not enter memory, or None to keep it."""
     draft_id = draft["draft_id"]
+    if all_decisions() and _yes(answers, f"temporary:{draft_id}", False):
+        return "temporary_instruction"
     if _yes(answers, f"preference:{draft_id}", False):
         return "preference"
     if not _yes(answers, f"statement:{draft_id}", True):

@@ -25,9 +25,22 @@ from memos.project_memory.add_evidence import (
     unwitnessed_tokens,
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
+from memos.project_memory.config import all_decisions
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
+
+
+def _speaker_role(member: dict, name: str) -> str | None:
+    """A role declared in a speaker header is context, never proof of authority."""
+    if role := member.get("author_role"):
+        return role if isinstance(role, str) else None
+    # Require the actual member name at the start, not a third party in quoted prose.
+    header = re.match(
+        rf"^(?:\[[^\]\n]{{1,64}}\]\s*)?{re.escape(name)}\s*\(([^()\r\n]{{1,64}})\)",
+        member.get("content") or "",
+    )
+    return header.group(1).strip() if header else None
 
 
 _GREETING = re.compile(
@@ -472,6 +485,8 @@ def _draft(
         elif judge is None and not any(why in excerpt for excerpt in (text, *contextual_text)):
             # Without a judge, keep only an explanation found verbatim in a verified source.
             draft["card"]["why"] = None
+    if kind == "decision" and all_decisions():
+        draft["author_role"] = _speaker_role(member, draft["author_name"])
     if kind in _CITING:
         # Citations point only at anchors this Episode observed; others are noted and dropped.
         draft["citations"], unknown = _citations(raw.get("citations"), resolvable or {})
