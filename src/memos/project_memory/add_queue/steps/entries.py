@@ -102,7 +102,7 @@ class EntryStep(AddStep):
             plan = attach_metadata(self.ctx.hub, plan)
         plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
         changeset = index_changeset(
-            prepare_merge(self.ctx.hub, plan),
+            prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),
             self.ctx.embedder,
             self.ctx.dim,
             model_id=self.ctx.embedding_model_id,

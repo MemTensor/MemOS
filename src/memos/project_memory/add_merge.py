@@ -18,7 +18,8 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
-from .config import ENTRY_TYPE_NAMES, enabled_entry_types
+from .config import ENTRY_TYPE_NAMES, all_decisions, enabled_entry_types
+from .decision_status import plan_status
 from .judge import ModelError, fill
 from .merge_common import _extend, _identity
 from .merge_decision import _prepare_decision
@@ -28,8 +29,9 @@ from .types import as_list, time_key
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
+    from .add_store import PostgresAddStore
     from .judge import ModelHub
 
 
@@ -207,7 +209,14 @@ def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple
     )
 
 
-def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | None = None) -> dict:
+def prepare_merge(
+    hub: ModelHub,
+    plan: dict,
+    *,
+    entry_types: Iterable[str] | None = None,
+    store: PostgresAddStore | None = None,
+    embedder: Callable[[list[str]], list[list[float]]] | None = None,
+) -> dict:
     """Reuse verified Drafts to prepare a detached ChangeSet; drafts of entry types that are
     not enabled (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given) are skipped.
 
@@ -245,6 +254,19 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
+    if "decision" in enabled and all_decisions():
+        # A decision belongs to the Space, even before a Topic is assigned.
+        # Don't also feed it to legacy per-Topic merging or derive progress from it.
+        enabled = enabled - {"decision"}
+        if batch := plan_status(store, hub, out["space_id"], assignments, embedder=embedder):
+            out["decision_batch"] = batch
+            for key, row in batch["rows"].items():
+                out["draft_entries"][row["draft_id"]] = {
+                    "kind": "decision",
+                    "episode_id": row["episode_id"],
+                    "entries": [key],
+                }
+            out["kind"] = "modify"
     # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their
     # snapshots are complete, so the lane diff sees exactly the entries this change set edits.
     recalled_topics = {
@@ -255,14 +277,16 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     revised: dict[str, set[str]] = {}
     proposals = {a["topic"]["id"]: deepcopy(a["topic"]) for a in assignments}
     if "experience" in enabled:
-        out["draft_entries"] = prepare_experiences(
-            hub,
-            assignments,
-            proposals,
-            recalled_topics,
-            mode=plan.get("experience_mode", "all"),
-            warnings=out["warnings"],
-            revised=revised,
+        out["draft_entries"].update(
+            prepare_experiences(
+                hub,
+                assignments,
+                proposals,
+                recalled_topics,
+                mode=plan.get("experience_mode", "all"),
+                warnings=out["warnings"],
+                revised=revised,
+            )
         )
     for assignment in assignments:
         basis = assignment["topic"]

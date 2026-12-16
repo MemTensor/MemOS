@@ -49,6 +49,7 @@ from .add_store import (
     load_episode,
     read_space,
 )
+from .decision_status import apply_status
 from .types import time_key
 
 
@@ -263,6 +264,8 @@ def _write_topics(
                 # The header vector was written with the entries, under the same model.
                 marks["topic_embedding_model_id"] = model
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
+    if batch := changeset.get("decision_batch"):
+        apply_status(cursor, space, batch, ids, scoped)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -471,7 +474,7 @@ def _drop_unfiled_entries(cursor: Any, episode_ids: list[str]) -> None:
     """
     cursor.execute(
         """DELETE FROM project_entries e
-           WHERE e.space_id IN (SELECT space_id FROM episodes WHERE id = ANY(%s::text[]))
+           WHERE e.extra->>'decision_mode' IS DISTINCT FROM 'all' AND e.space_id IN (SELECT space_id FROM episodes WHERE id = ANY(%s::text[]))
              AND cardinality(e.topic_ids) = 0
              AND (
                EXISTS (

@@ -11,6 +11,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
+from memos.project_memory.config import all_decisions
+from memos.project_memory.decision_prompts import REPAIR
 from memos.project_memory.prompts import DRAFT_REPAIR
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
@@ -36,7 +38,8 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
     """One draft with the problem behind `reason` fixed; the draft itself when it cannot be."""
     if hub is None:
         return draft
-    reply = hub.write("draft.repair", DRAFT_REPAIR, {"draft": draft, "reason": reason})
+    prompt = REPAIR if draft.get("kind") == "decision" and all_decisions() else DRAFT_REPAIR
+    reply = hub.write("draft.repair", prompt, {"draft": draft, "reason": reason})
     fixed = reply.get("draft") if isinstance(reply, dict) else None
     if not isinstance(fixed, dict):
         return draft
