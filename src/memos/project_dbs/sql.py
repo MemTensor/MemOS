@@ -1314,3 +1314,146 @@ def update_decision(schema: str) -> str:
 
 def delete_topics(schema: str) -> str:
     return f"DELETE FROM {schema}.topics WHERE id = ANY(%s)"
+
+
+# ---------- Full-text and vector search ----------
+
+
+_EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
+                   "previous_episode_id", "topic_ids", "episode_summary", "content",
+                   "first_chat_time", "last_chat_time", "create_time")  # fmt: skip
+_EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
+
+
+# Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
+# Parameters: the text search configuration, the query text.
+_ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::tsquery"
+
+
+_QUERY_TERMS = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
+
+
+def _ranking(alias: str, query: str | list[float]) -> tuple[str, str, str, str]:
+    """Measure, join, predicate and order for one ranked table."""
+    if isinstance(query, str):
+        return (
+            f"ts_rank_cd({alias}.search_tsv, q.value)",
+            _QUERY_TERMS,
+            f"{alias}.search_tsv @@ q.value",
+            "DESC",
+        )
+    return f"{alias}.embedding <=> %s::vector", "", f"{alias}.embedding IS NOT NULL", "ASC"
+
+
+def _search_params(schema: str, query: str | list[float], *projection: Any) -> list[Any]:
+    # The vector is bound in SELECT, text in the JOIN after any other projected values.
+    if isinstance(query, str):
+        return [*projection, f"{schema}.zh", query]
+    return [vector_text(query), *projection]
+
+
+def search_topics(
+    schema: str,
+    space_ids: list[str],
+    query: str | list[float],
+    filters: list[TopicFilter] | None,
+    top_k: int,
+    conversation_id: str | None,
+) -> tuple[str, list[Any]]:
+    measure, terms, match, order = _ranking("t", query)
+    params = _search_params(schema, query, conversation_id)
+    params.append(list(space_ids))
+    where = "t.space_id = ANY(%s)" + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+    statement = f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
+           %s = ANY(t.conversation_ids) AS in_conversation
+    FROM {schema}.topics t{terms}
+    WHERE {where} AND {match}
+    ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
+    LIMIT %s"""
+    return statement, [*params, top_k]
+
+
+def search_entries(
+    schema: str,
+    space_ids: list[str],
+    query: str | list[float],
+    filters: list[TopicFilter] | None,
+    top_k: int | None,
+    per_topic: int,
+    topic_ids: list[str] | None,
+    entry_types: list[str] | None,
+    conversation_id: str | None,
+) -> tuple[str, list[Any]]:
+    measure, terms, condition, order = _ranking("x", query)
+    params = _search_params(schema, query)
+    params.append(list(space_ids))
+    joins, where = "", "x.space_id = ANY(%s)"
+    if filters:
+        # A history or conflict hit is filtered on its parent decision.
+        joins = f" JOIN {schema}.project_entries e ON e.id = COALESCE(x.parent_decision_id, x.id)"
+        where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
+    if topic_ids is not None:
+        # An entry may belong to several Topics: any of the requested ones qualifies.
+        where += " AND x.topic_ids && %s"
+        params.append(list(topic_ids))
+    if entry_types is not None:
+        where += " AND x.entry_type = ANY(%s)"
+        params.append(list(entry_types))
+    # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
+    # in both and a Topic's per_topic budget counts it as its own. An entry not filed into
+    # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
+    matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
+            COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
+            {measure} AS measure
+        FROM {schema}.project_entries x
+        LEFT JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id) ON true{joins}{terms}
+        WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
+          AND {where} AND {condition}"""
+    best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
+        ORDER BY topic_id, id, measure {order}"""
+    # Same tie-break as the topic stage, also without a conversation: NULL = ANY(ids) is
+    # FALSE for a topic without conversations and NULL otherwise, so those topics come first.
+    current = f""" (SELECT %s = ANY(t.conversation_ids) FROM {schema}.topics t
+        WHERE t.id = ranked.topic_id) DESC NULLS LAST,"""
+    statement = f"""SELECT topic_id, id, measure FROM (
+            SELECT scored.*, row_number() OVER (
+                PARTITION BY topic_id ORDER BY measure {order}, id) AS position
+            FROM ({best}) scored) ranked
+        WHERE position <= %s
+        ORDER BY measure {order},{current} id, space_id LIMIT %s"""
+    return statement, [*params, per_topic, conversation_id, top_k]
+
+
+def visible_episodes(space_ids: list[str] | None) -> tuple[str, list[Any]]:
+    """Conditions on an Episode `e` joined with its space `s`."""
+    where = "TRUE"
+    params: list[Any] = []
+    if space_ids is not None:
+        where += " AND e.space_id = ANY(%s)"
+        params.append(list(space_ids))
+    return where, params
+
+
+def search_episodes(
+    schema: str,
+    space_ids: list[str] | None,
+    query: str | list[float],
+    top_k: int,
+    filters: list[TopicFilter] | None,
+) -> tuple[str, list[Any]]:
+    measure, terms, match, order = _ranking("e", query)
+    visible, params = visible_episodes(space_ids)
+    time_clause = filters_sql(
+        filters,
+        params,
+        {
+            "create_time": "e.create_time",
+            "update_time": "GREATEST(e.create_time, e.last_chat_time)",
+        },
+    )
+    statement = f"""SELECT {_EPISODE_COLS}, {measure} AS measure
+    FROM {schema}.episodes e
+    JOIN {schema}.spaces s ON s.id = e.space_id{terms}
+    WHERE e.episode_summary <> '' AND {match} AND {visible}{time_clause}
+    ORDER BY measure {order}, e.id, e.space_id LIMIT %s"""
+    return statement, [*_search_params(schema, query), *params, top_k]

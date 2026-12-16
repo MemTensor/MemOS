@@ -67,14 +67,14 @@ from memos.project_dbs.postgres_writer import (
 )
 from memos.project_dbs.sql import (
     _ENTRY_COLS,
+    _EPISODE_COLS,
+    _EPISODE_FIELDS,
     _INIT_LOCK_KEY,
     _TOPIC_COLS,
-    ENTRY_TIME_COLUMNS,
     INIT_SQL,
     MESSAGE_TIME_COLUMNS,
     MIGRATIONS,
     SCHEMA,
-    TOPIC_TIME_COLUMNS,
     filters_sql,
     render_ddl,
     required_extensions,
@@ -143,16 +143,9 @@ def migrate_schema(
 
 
 # ---------- rows of the retrieval reads: Episodes, messages ----------
-_EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
-                   "previous_episode_id", "topic_ids", "episode_summary", "content",
-                   "first_chat_time", "last_chat_time", "create_time")  # fmt: skip
-_EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
 # A row read through the first Episode visible in the given spaces.
 _HIT_COLS = f"{_ROW_COLS}, e.id AS episode_id, e.space_id, e.topic_ids"
 _HIT_FIELDS = (*_ROW_FIELDS, "episode_id", "space_id", "topic_ids")
-# Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
-# Parameters: the text search configuration, the query text.
-_ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::tsquery"
 
 
 def _episode(row: tuple) -> Episode:
@@ -606,34 +599,6 @@ class PostgresProjectDB(BaseProjectDB):
         cur.execute(sql.lock_space_jobs(self.schema), (space_id,))
 
     # ---------- search ----------
-    @staticmethod
-    def _topic_scope(
-        space_ids: list[str],
-        filters: list[TopicFilter] | None,
-    ) -> tuple[str, list[Any]]:
-        """Restrict Topics to the requested spaces and time filters."""
-        params: list[Any] = [list(space_ids)]
-        where = "t.space_id = ANY(%s)"
-        where += filters_sql(filters, params, TOPIC_TIME_COLUMNS)
-        return where, params
-
-    def _entry_scope(
-        self,
-        alias: str,
-        space_ids: list[str],
-        filters: list[TopicFilter] | None,
-    ) -> tuple[str, str, list[Any]]:
-        """Apply the time window to the entry returned for the match."""
-        joins, where, params = "", f"{alias}.space_id = ANY(%s)", [list(space_ids)]
-        if filters:
-            # A history or conflict hit is returned as its parent decision.
-            joins = (
-                f" JOIN {self.schema}.project_entries e"
-                f" ON e.id = COALESCE({alias}.parent_decision_id, {alias}.id)"
-            )
-            where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
-        return joins, where, params
-
     # TODO(perf): the vector searches order by distance plus tie-breakers (ids), so the HNSW
     # indexes are never used: each one scans and sorts every row with a vector, across all
     # projects. Dropping the tie-breakers would use the index, but HNSW filters after taking
@@ -649,26 +614,11 @@ class PostgresProjectDB(BaseProjectDB):
         conversation_id: str | None,
     ) -> list[SearchHit]:
         semantic = not isinstance(query, str)
-        if semantic:
-            measure, measure_params = "t.embedding <=> %s::vector", [sql.vector_text(query)]
-            terms, terms_params = "", []
-            match, order = "t.embedding IS NOT NULL", "ASC"
-        else:
-            measure, measure_params = "ts_rank_cd(t.search_tsv, q.value)", []
-            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
-            terms_params = [self._ts_config, query]
-            match, order = "t.search_tsv @@ q.value", "DESC"
-        where, params = self._topic_scope(space_ids, filters)
+        statement, params = sql.search_topics(
+            self.schema, space_ids, query, filters, top_k, conversation_id
+        )
         with self._cursor(cur) as cur:
-            cur.execute(
-                f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
-                        %s = ANY(t.conversation_ids) AS in_conversation
-                    FROM {self.schema}.topics t{terms}
-                    WHERE {where} AND {match}
-                    ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
-                    LIMIT %s""",
-                [*measure_params, conversation_id, *terms_params, *params, top_k],
-            )
+            cur.execute(statement, params)
             rows = cur.fetchall()
         return [
             SearchHit(
@@ -724,56 +674,19 @@ class PostgresProjectDB(BaseProjectDB):
         conversation_id first; at most top_k (None: all). Scores are ts_rank_cd, or
         1 - cosine distance."""
         semantic = not isinstance(query, str)
-        if semantic:
-            measure, measure_params = "x.embedding <=> %s::vector", [sql.vector_text(query)]
-            terms, terms_params = "", []
-            condition, order = "x.embedding IS NOT NULL", "ASC"
-        else:
-            measure, measure_params = "ts_rank_cd(x.search_tsv, q.value)", []
-            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
-            terms_params = [self._ts_config, query]
-            condition, order = "x.search_tsv @@ q.value", "DESC"
-        joins, where, scope_params = self._entry_scope("x", space_ids, filters)
-        if topic_ids is not None:
-            # An entry may belong to several Topics: any of the requested ones qualifies.
-            where += " AND x.topic_ids && %s"
-            scope_params.append(list(topic_ids))
-        if entry_types is not None:
-            where += " AND x.entry_type = ANY(%s)"
-            scope_params.append(list(entry_types))
-        # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
-        # in both and a Topic's per_topic budget counts it as its own. An entry not filed into
-        # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
-        matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
-                COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
-                {measure} AS measure
-            FROM {self.schema}.project_entries x
-            LEFT JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id) ON true{joins}{terms}
-            WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
-              AND {where} AND {condition}"""
-        best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
-            ORDER BY topic_id, id, measure {order}"""
-        # Same tie-break as the topic stage, also without a conversation: NULL = ANY(ids) is
-        # FALSE for a topic without conversations and NULL otherwise, so those topics come first.
-        current = f""" (SELECT %s = ANY(t.conversation_ids) FROM {self.schema}.topics t
-            WHERE t.id = ranked.topic_id) DESC NULLS LAST,"""
+        statement, params = sql.search_entries(
+            self.schema,
+            space_ids,
+            query,
+            filters,
+            top_k,
+            per_topic,
+            topic_ids,
+            entry_types,
+            conversation_id,
+        )
         with self._cursor(cur) as cur:
-            cur.execute(
-                f"""SELECT topic_id, id, measure FROM (
-                        SELECT scored.*, row_number() OVER (
-                            PARTITION BY topic_id ORDER BY measure {order}, id) AS position
-                        FROM ({best}) scored) ranked
-                    WHERE position <= %s
-                    ORDER BY measure {order},{current} id, space_id LIMIT %s""",
-                [
-                    *measure_params,
-                    *terms_params,
-                    *scope_params,
-                    per_topic,
-                    conversation_id,
-                    top_k,
-                ],  # fmt: skip
-            )
+            cur.execute(statement, params)
             rows = cur.fetchall()
             # TODO(perf): each lane loads its entries (with children) in full; an entry hit by
             # both lanes loads twice, and vector hits under the caller's threshold are loaded
@@ -850,19 +763,10 @@ class PostgresProjectDB(BaseProjectDB):
     # A message or Turn is read through the first Episode visible in the given spaces, ordered
     # by space id and Episode id. clear_space deletes a space's Episodes, so no
     # Episode from before a clear is left to hide.
-    def _visible(self, space_ids: list[str] | None) -> tuple[str, list[Any]]:
-        """Conditions on an Episode `e` joined with its space `s`."""
-        where = "TRUE"
-        params: list[Any] = []
-        if space_ids is not None:
-            where += " AND e.space_id = ANY(%s)"
-            params.append(list(space_ids))
-        return where, params
-
     def _covering_episode(self, alias: str, space_ids: list[str] | None) -> tuple[str, list[Any]]:
         """LATERAL join on `e`: the first visible Episode of the same project and conversation
         whose message range covers row `m` (its message_seq)."""
-        visible, params = self._visible(space_ids)
+        visible, params = sql.visible_episodes(space_ids)
         return (
             f"""JOIN LATERAL (
                 SELECT e.id, e.space_id, e.topic_ids
@@ -884,31 +788,9 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None,
     ) -> list[EpisodeHit]:
         semantic = not isinstance(query, str)
-        if semantic:
-            measure, terms, head = "e.embedding <=> %s::vector", "", [sql.vector_text(query)]
-            match, order = "e.embedding IS NOT NULL", "ASC"
-        else:
-            measure, head = "ts_rank_cd(e.search_tsv, q.value)", [self._ts_config, query]
-            terms = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
-            match, order = "e.search_tsv @@ q.value", "DESC"
-        visible, params = self._visible(space_ids)
-        time_clause = filters_sql(
-            filters,
-            params,
-            {
-                "create_time": "e.create_time",
-                "update_time": "GREATEST(e.create_time, e.last_chat_time)",
-            },
-        )
+        statement, params = sql.search_episodes(self.schema, space_ids, query, top_k, filters)
         with self._cursor(cur) as cur:
-            cur.execute(
-                f"""SELECT {_EPISODE_COLS}, {measure} AS measure
-                    FROM {self.schema}.episodes e
-                    JOIN {self.schema}.spaces s ON s.id = e.space_id{terms}
-                    WHERE e.episode_summary <> '' AND {match} AND {visible}{time_clause}
-                    ORDER BY measure {order}, e.id, e.space_id LIMIT %s""",
-                [*head, *params, top_k],
-            )
+            cur.execute(statement, params)
             rows = cur.fetchall()
         return [
             EpisodeHit(episode=_episode(row[:-1]), score=1 - row[-1] if semantic else row[-1])
@@ -961,7 +843,7 @@ class PostgresProjectDB(BaseProjectDB):
             cur.execute(
                 f"""SELECT {_HIT_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
                     FROM {self.schema}.messages m
-                    CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
+                    {sql._QUERY_TERMS}
                     {covering}
                     WHERE m.search_tsv @@ q.value{time_clause}
                     ORDER BY measure DESC, m.conversation_key, m.chunk_seq
@@ -1051,7 +933,7 @@ class PostgresProjectDB(BaseProjectDB):
                                e.space_id, e.id AS episode_id, e.topic_ids,
                                max(ts_rank_cd(m.search_tsv, q.value)) AS measure
                         FROM {self.schema}.messages m
-                        CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)
+                        {sql._QUERY_TERMS}
                         {covering}
                         WHERE m.search_tsv @@ q.value
                         GROUP BY 1, 2, 3, 4, 5, 6, 7
@@ -1079,7 +961,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EvidenceMessage]:
         if not pairs:
             return []
-        visible, params = self._visible(space_ids)
+        visible, params = sql.visible_episodes(space_ids)
         with self._cursor(cur) as cur:
             cur.execute(
                 f"""SELECT {_ROW_COLS}, e.space_id, e.id, e.topic_ids, hit.n
@@ -1109,7 +991,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> list[EvidenceMessage]:
         """A message id repeats when it was delivered twice: each (space, conversation)
         reads its latest occurrence."""
-        visible, params = self._visible(space_ids)
+        visible, params = sql.visible_episodes(space_ids)
         if conversation_key is not None:
             visible += " AND m.conversation_key = %s"
             params.append(conversation_key)
@@ -1147,7 +1029,7 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         limit: int | None,
     ) -> list[ConversationMessage]:
-        visible, params = self._visible(space_ids)
+        visible, params = sql.visible_episodes(space_ids)
         covered = f"""SELECT 1 FROM {self.schema}.episodes e
             JOIN {self.schema}.spaces s ON s.id = e.space_id
             WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
@@ -1187,7 +1069,7 @@ class PostgresProjectDB(BaseProjectDB):
         space_ids: list[str] | None,
         conversation_key: str | None = None,
     ) -> list[Episode]:
-        visible, params = self._visible(space_ids)
+        visible, params = sql.visible_episodes(space_ids)
         if conversation_key is not None:
             visible += " AND e.conversation_key = %s"
             params.append(conversation_key)
