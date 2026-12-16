@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.exceptions import SpaceNotFoundError
 from memos.project_dbs.item import AddStage, add_status
 
@@ -160,17 +161,6 @@ def _open_message_count(cursor: Any, spans: list[tuple[str, str, int, int]]) -> 
     from the messages table; a message accepted into several Spaces counts once."""
     if not spans:
         return 0
-    values = ", ".join(["(%s, %s, %s, %s)"] * len(spans))
     params = [value for span in spans for value in span]
-    cursor.execute(
-        f"""SELECT count(*) AS total FROM (
-                SELECT DISTINCT m.conversation_key, m.message_seq
-                FROM messages m
-                JOIN spaces sp ON sp.project_id = m.project_id
-                JOIN (VALUES {values}) AS span(space_id, conversation_key, seq_start, seq_end)
-                  ON sp.id = span.space_id
-                 AND m.conversation_key = span.conversation_key
-                 AND m.message_seq BETWEEN span.seq_start AND span.seq_end) d""",
-        params,
-    )
+    cursor.execute(sql.open_message_count(len(spans)), params)
     return int(cursor.fetchone()["total"])

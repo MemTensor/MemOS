@@ -6,6 +6,7 @@ Pass request values separately to the driver. Add uses a transaction-local
 search_path, while the storage API names its schema explicitly.
 """
 
+import json
 import re
 
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 
 from memos.project_dbs.exceptions import ProjectDBError
 from memos.project_dbs.item import AddStage, Message, TopicFilter
+from memos.project_dbs.message_rows import ROW_COLUMNS
 
 
 # ---------- Schema installation and transactions ----------
@@ -777,3 +779,218 @@ WHERE id = %s"""
 
 FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan')
        || %s::jsonb WHERE episode_id = %s"""
+
+
+# ---------- Add queue, segmentation and retries ----------
+
+
+ADD_SAVEPOINT = "SAVEPOINT add_step"
+
+
+ROLLBACK_ADD = "ROLLBACK TO SAVEPOINT add_step"
+
+
+RELEASE_ADD = "RELEASE SAVEPOINT add_step"
+
+
+FAIL_STEP = """UPDATE add_jobs SET stage = %s, failed_stage = %s, error = %s
+WHERE episode_id = %s"""
+
+
+CLEAR_ENTRY_FAILURES = """UPDATE add_jobs SET organize_result = organize_result - 'entries_failed'
+WHERE episode_id = %s"""
+
+
+COMPLETE_ENTRY_RETRY = """UPDATE add_jobs
+SET organize_result = (organize_result - 'retry') || %s::jsonb
+WHERE episode_id = %s"""
+
+
+RETRY_ENTRIES = """UPDATE add_jobs
+SET stage = %s, attempt = 0, error = NULL, lease_token = NULL,
+    lease_until = NULL, next_retry_time = NULL,
+    organize_result = (organize_result - 'retry' - 'entries_failed')
+        || %s::jsonb
+WHERE episode_id = %s AND stage = %s"""
+
+
+SET_EPISODE_CONTENT = "UPDATE episodes SET content = %s WHERE id = %s"
+
+
+MOVE_TURN_EVENTS = """WITH moved AS (
+    SELECT value, ordinality FROM add_jobs
+    CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+    WHERE episode_id = %s AND value->>'event' = 'turn'
+      AND value->'detail'->>'turn_id' = ANY(%s::text[])
+), retained AS (
+    UPDATE add_jobs SET stage_events = COALESCE((
+        SELECT jsonb_agg(value ORDER BY ordinality)
+        FROM jsonb_array_elements(stage_events) WITH ORDINALITY
+        WHERE ordinality NOT IN (SELECT ordinality FROM moved)
+    ), '[]'::jsonb) WHERE episode_id = %s
+)
+UPDATE add_jobs SET stage_events = stage_events || COALESCE((
+    SELECT jsonb_agg(value ORDER BY ordinality) FROM moved
+), '[]'::jsonb) WHERE episode_id = %s"""
+
+
+# ---------- Task status and metrics ----------
+
+
+def open_message_count(span_count: int) -> str:
+    values = ", ".join(["(%s, %s, %s, %s)"] * span_count)
+    return f"""SELECT count(*) AS total FROM (
+        SELECT DISTINCT m.conversation_key, m.message_seq
+        FROM messages m
+        JOIN spaces sp ON sp.project_id = m.project_id
+        JOIN (VALUES {values}) AS span(space_id, conversation_key, seq_start, seq_end)
+          ON sp.id = span.space_id
+         AND m.conversation_key = span.conversation_key
+         AND m.message_seq BETWEEN span.seq_start AND span.seq_end) d"""
+
+
+def task_episodes(
+    project_id: str | None, task_id: str, user_id: str | None
+) -> tuple[str, list[Any]]:
+    filters = ["j.task_ids @> ARRAY[%s]::text[]"]
+    params: list[Any] = [task_id]
+    if project_id is not None:
+        filters.append("s.project_id = %s")
+        params.append(project_id)
+    if user_id is not None:
+        filters.append("j.organize_result->'task_owners'->%s->>'user_id' = %s")
+        params.extend([task_id, user_id])
+    return (
+        f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
+           j.update_time AS updated_at, e.create_time AS opened_at,
+           j.organize_result->'close'->>'reason' AS close_reason,
+           (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
+           (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
+               AS accepted_at,
+           j.organize_result ? 'extract' AS extracted
+    FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+    JOIN spaces s ON s.id = j.space_id
+    WHERE {" AND ".join(filters)}
+    ORDER BY e.create_time, j.episode_id""",
+        [task_id, *params],
+    )
+
+
+TASK_EVENTS = """SELECT j.episode_id, events.value->>'event' AS event,
+       (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
+       (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
+FROM add_jobs j
+CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
+WHERE j.episode_id = ANY(%s::text[])
+ORDER BY j.episode_id, at, events.ordinality"""
+
+
+# ---------- Entry recall for merging ----------
+
+
+def vector_text(query_vec: list[float]) -> str:
+    """A query vector as JSON text, the way retrieval sends it."""
+    return json.dumps([float(x) for x in query_vec], allow_nan=False)
+
+
+def _merge_candidates(schema: str) -> str:
+    return f"""FROM {schema}.project_entries
+    WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
+      AND entry_type <> 'timeline'"""
+
+
+def recall_text(schema: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema)} AND search_tsv @@ plainto_tsquery(%s, %s)
+    ORDER BY ts_rank_cd(search_tsv, plainto_tsquery(%s, %s)) DESC, chat_time DESC
+    LIMIT %s"""
+
+
+def recall_vector(schema: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema)} AND embedding IS NOT NULL
+    ORDER BY embedding <=> %s::vector LIMIT %s"""
+
+
+def recall_anchors(schema: str) -> str:
+    return f"""SELECT id, COALESCE(extra->'anchor_keys', '[]'::jsonb) AS keys
+    {_merge_candidates(schema)}
+      AND COALESCE(extra->'anchor_keys', '[]'::jsonb) ?| %s::text[]"""
+
+
+def recall_same_topic(schema: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema)} AND topic_ids && %s
+    ORDER BY chat_time DESC, id COLLATE "C" LIMIT %s"""
+
+
+def recalled_topics(schema: str) -> str:
+    return f"""SELECT id, topic_ids FROM {schema}.project_entries
+    WHERE id = ANY(%s::text[])"""
+
+
+# ---------- Message evidence and submitters ----------
+
+
+GRANTS = """
+    SELECT s.project_id, e.conversation_key, e.space_id,
+           e.message_seq_start AS first_seq, e.message_seq_end AS last_seq
+    FROM episodes e JOIN spaces s ON s.id = e.space_id
+    WHERE (%(tenant)s::text IS NULL OR s.project_id=%(tenant)s)
+      AND (%(spaces)s::text[] IS NULL OR s.id=ANY(%(spaces)s))
+"""
+
+VISIBLE = f"""EXISTS (SELECT 1 FROM ({GRANTS}) g WHERE g.project_id=m.project_id
+    AND g.conversation_key=m.conversation_key
+    AND m.message_seq BETWEEN g.first_seq AND g.last_seq)"""
+
+# A row's columns, in ROW_COLUMNS order.
+ROW_SELECT = ", ".join(f"m.{name}" for name in ROW_COLUMNS)
+
+
+EVIDENCE_INSTALLED = """SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('messages')
+AND attname='chunk_kind' AND NOT attisdropped
+AND to_regclass('episodes') IS NOT NULL"""
+
+
+READ_MESSAGE_FIELD = f"""SELECT {ROW_SELECT} FROM messages m
+WHERE m.message_id=%(message_id)s AND m.conversation_key=%(conversation)s
+  AND m.source_path=%(path)s AND {VISIBLE}
+ORDER BY m.message_seq DESC, m.chunk_seq"""
+
+
+TURN_STARTS = """SELECT DISTINCT ON (m.conversation_key, m.turn_seq)
+        m.conversation_key, m.turn_seq, m.message_id
+ FROM messages m
+ WHERE m.project_id = ANY(%(projects)s)
+   AND m.conversation_key = ANY(%(conversations)s)
+   AND m.turn_seq = ANY(%(turns)s)
+ ORDER BY m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
+
+
+GREP_MESSAGES = f"""WITH matched AS (
+    SELECT DISTINCT m.project_id, m.conversation_key, m.message_seq
+    FROM messages m
+    WHERE (%(conversation)s::text IS NULL OR m.conversation_key=%(conversation)s)
+      AND (%(role)s::text IS NULL OR m.role=%(role)s)
+      AND (%(tool)s::text IS NULL OR m.tool_name=%(tool)s)
+      AND (%(after_conversation)s::text IS NULL
+           OR (m.conversation_key COLLATE "C",m.message_seq)
+              >= (%(after_conversation)s,%(after_seq)s))
+      AND m.content ~ %(regex)s
+      AND {VISIBLE})
+SELECT {ROW_SELECT} FROM messages m
+JOIN matched u USING (project_id, conversation_key, message_seq)
+ORDER BY m.conversation_key COLLATE "C", m.message_seq, m.chunk_seq"""
+
+
+EVIDENCE_SUBMITTERS = """SELECT r.pos, m.message_seq, m.task_id, j.organize_result->'task_ranges' AS ranges,
+       j.organize_result->'task_owners' AS owners,
+       CASE WHEN cardinality(j.task_ids) = 1 THEN j.user_id END AS sole_submitter
+FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
+     AS r(space_id, episode_id, conversation_id, message_id, pos)
+JOIN episodes e ON e.space_id = r.space_id
+    AND (r.episode_id IS NULL OR r.episode_id = e.id)
+    AND (r.conversation_id IS NULL OR r.conversation_id = e.conversation_key)
+JOIN add_jobs j ON j.episode_id = e.id
+JOIN spaces s ON s.id = e.space_id
+JOIN messages m ON m.project_id = s.project_id
+    AND m.conversation_key = e.conversation_key AND m.message_id = r.message_id
+    AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"""

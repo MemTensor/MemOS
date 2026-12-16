@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
 from memos.project_dbs.item import (
@@ -499,19 +500,7 @@ class RetrievalStore:
             return
         with self._evidence_cursor(cursor) as cur:
             cur.execute(
-                """SELECT r.pos, m.message_seq, m.task_id, j.organize_result->'task_ranges' AS ranges,
-                          j.organize_result->'task_owners' AS owners,
-                          CASE WHEN cardinality(j.task_ids) = 1 THEN j.user_id END AS sole_submitter
-                   FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
-                        AS r(space_id, episode_id, conversation_id, message_id, pos)
-                   JOIN episodes e ON e.space_id = r.space_id
-                       AND (r.episode_id IS NULL OR r.episode_id = e.id)
-                       AND (r.conversation_id IS NULL OR r.conversation_id = e.conversation_key)
-                   JOIN add_jobs j ON j.episode_id = e.id
-                   JOIN spaces s ON s.id = e.space_id
-                   JOIN messages m ON m.project_id = s.project_id
-                       AND m.conversation_key = e.conversation_key AND m.message_id = r.message_id
-                       AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end""",
+                sql.EVIDENCE_SUBMITTERS,
                 (
                     [sid for sid, _ in missing],
                     [s.episode_id for _, s in missing],
