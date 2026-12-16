@@ -275,25 +275,30 @@ def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
     assert [c.content for c in decisions["另一条"].conflicts] == ["x"]
 
 
-def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):
+@pytest.mark.parametrize("duplicate_id", [True, False])
+def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic, duplicate_id):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
-    from psycopg2.errors import UniqueViolation
+    from psycopg2.errors import DataException, UniqueViolation
 
     # Stale versions now return individual failures. Force a real SQL error in the
     # experience lane to verify its savepoint still protects earlier lanes.
     duplicate = stored.model_copy(update={"id": stable_entry_id("experience", "duplicate")})
+    invalid = stored.model_copy(update={"embedding": [0.5]})
+    errors = [duplicate, duplicate] if duplicate_id else [invalid]
     conn = pg_db.pool.getconn()
     try:
         update = _update(
             topic_id,
             upsert_entries=[
                 Timeline(content="先写进展", chat_time=at(70), user_ids=[]),
-                duplicate,
-                duplicate,
+                *errors,
             ],
         )
-        with pytest.raises(UniqueViolation):
+        with pytest.raises(
+            UniqueViolation if duplicate_id else DataException,
+            match=None if duplicate_id else "dimensions",
+        ):
             _lanes(pg_db, space, update, conn=conn)
         with conn.cursor() as cur:  # the transaction is still usable after the lane's rollback
             cur.execute(

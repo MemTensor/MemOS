@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from memos.log import get_logger
 from memos.project_memory.config import all_decisions
-from memos.project_memory.index import Vector, terms
+from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.store import Hit, Scope
 from memos.project_memory.types import time_key
 from memos.project_memory.views import budget
@@ -38,7 +38,7 @@ def mix(lanes: list[list[Hit]], limit: int) -> tuple[list[Hit], bool]:
         seen = set()
         for rank, hit in enumerate(lane, 1):
             if hit.key not in seen:
-                scores[hit.key] = scores.get(hit.key, 0.0) + 1 / (60 + rank)
+                scores[hit.key] = scores.get(hit.key, 0.0) + reciprocal_rank(rank)
                 hits.setdefault(hit.key, hit)
                 seen.add(hit.key)
     if not hits:

@@ -42,13 +42,15 @@ from contextlib import contextmanager
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.message_rows import rebuild_messages
-from memos.project_dbs.postgres import _INIT_LOCK_KEY as INIT_LOCK_KEY
+from memos.project_dbs.postgres import json_value as json_value
+from memos.project_dbs.sql import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_memory.types import as_list
 
 from .add_evidence import anchor_keys
-from .add_layout import aware_time, load_topics
+from .add_layout import aware_time, load_space_topics
 
 
 if TYPE_CHECKING:
@@ -70,29 +72,6 @@ PERSISTENT_KEYS = (
     "topic_plan",
     "warnings",
 )
-# organize_result reduced to its persistent keys; bind list(PERSISTENT_KEYS) as the parameter.
-KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::jsonb)
-    FROM jsonb_each(COALESCE(organize_result, '{}'::jsonb)) kv WHERE kv.key = ANY(%s::text[]))"""
-
-EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end, e.content,
-       e.previous_episode_id, e.topic_ids, e.episode_summary, e.first_chat_time, e.last_chat_time,
-       e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage,
-       j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
-       j.organize_result, j.topic_ids AS receipt_topic_ids, j.error, j.update_time"""
-# The tenant of an Episode is the project of its Space.
-EPISODE_FROM = (
-    "episodes e JOIN add_jobs j ON j.episode_id = e.id JOIN spaces sp ON sp.id = e.space_id"
-)
-
-
-def staged_jobs(alias: str = "") -> str:
-    """The SQL predicate of a job in the Default Topic, as item.add_outcome derives "staged":
-    finished, no Topic, drafts kept. `alias` qualifies the add_jobs columns."""
-    prefix = f"{alias}." if alias else ""
-    return (
-        f"{prefix}stage = {int(AddStage.DONE)} AND {prefix}topic_ids = '{{}}' "
-        f"AND {prefix}drafts <> '[]'::JSONB"
-    )
 
 
 def stage_name(stage: int) -> str:
@@ -104,19 +83,11 @@ def stage_name(stage: int) -> str:
 def add_cursor(cursor: Any, schema: str) -> Iterator[Any]:
     """A dictionary cursor on the connection of `cursor`, so in its transaction, with Add's
     unqualified table names resolved in `schema` for the rest of that transaction."""
-    from psycopg2 import sql
     from psycopg2.extras import RealDictCursor
 
     with cursor.connection.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute(sql.SQL("SET LOCAL search_path TO {}, public").format(sql.Identifier(schema)))
+        cur.execute(sql.search_path(schema))
         yield cur
-
-
-def json_value(value: Any) -> Any:
-    """Bind a Python value as JSONB through the optional PostgreSQL driver."""
-    from psycopg2.extras import Json
-
-    return Json(value)
 
 
 def _parsed(value: Any) -> datetime | None:
@@ -263,11 +234,7 @@ def record_event(
     If supplied, the project must match the project of the Episode's Space.
     """
     cursor.execute(
-        """UPDATE add_jobs j SET stage_events = j.stage_events || jsonb_build_object(
-                   'event', %s::text, 'at', COALESCE(%s::timestamptz, clock_timestamp()),
-                   'stage', %s::text, 'attempt', %s::int, 'detail', %s::jsonb)
-           WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
-               SELECT 1 FROM spaces s WHERE s.id = j.space_id AND s.project_id = %s))""",
+        sql.RECORD_EVENT,
         (event, at, stage, attempt, json_value(detail or {}), episode_id, project_id, project_id),
     )
 
@@ -276,17 +243,7 @@ def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, A
     """A Space row with Add's Formation state under its historical names, and the database
     clock. `staged_since_last_formation` counts the Episodes staged after the last Formation
     (Formation stamps its own changes and spaces.last_formation_time with one clock)."""
-    cursor.execute(
-        f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
-                   (SELECT COUNT(*) FROM add_jobs j
-                     WHERE j.space_id = s.id AND {staged_jobs("j")}
-                       AND (s.last_formation_time IS NULL
-                            OR j.update_time > s.last_formation_time))
-                   AS staged_since_last_formation,
-                   clock_timestamp() AS commit_clock
-            FROM spaces s WHERE s.id = %s {"FOR UPDATE OF s" if lock else ""}""",
-        (space_id,),
-    )
+    cursor.execute(sql.read_space(lock), (space_id,))
     return cursor.fetchone()
 
 
@@ -299,7 +256,6 @@ class PostgresAddStore:
 
     def __init__(self, config: dict[str, Any], *, pool: Any) -> None:
         try:
-            from psycopg2 import sql
             from psycopg2.extras import RealDictCursor
         except ImportError as exc:
             raise ImportError("Project memory Add requires the psycopg2 PostgreSQL driver") from exc
@@ -313,32 +269,26 @@ class PostgresAddStore:
         self.text_search_config = f"{self.schema_name}.zh"
         if not 1 <= self.dim <= 16000:
             raise ValueError("Project memory embedding dimension must be between 1 and 16000")
-        self._search_path = sql.SQL("SET LOCAL search_path TO {}, public").format(
-            sql.Identifier(self.schema_name)
-        )
+        self._search_path = sql.search_path(self.schema_name)
         self._cursor_factory = RealDictCursor
         self.pool = pool
         with self.transaction() as cursor:
             # Same lock as memos.project_dbs, so the two installers never race.
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (INIT_LOCK_KEY,))
-            self._install(cursor, sql)
+            cursor.execute(sql.LOCK_INIT, (INIT_LOCK_KEY,))
+            self._install(cursor)
 
-    def _install(self, cursor: Any, sql: Any) -> None:
-        """Check the shared schema and migrate legacy Add-only Formation state.
+    def _install(self, cursor: Any) -> None:
+        """Check the shared schema, extensions and vector dimension.
 
         The database is built beforehand or by memos.project_dbs with PROJECT_DB_AUTO_INIT=true.
         """
-        cursor.execute(
-            """SELECT 1 FROM pg_ts_config c JOIN pg_namespace n ON n.oid = c.cfgnamespace
-               WHERE c.cfgname = 'zh' AND n.nspname = %s""",
-            (self.schema_name,),
-        )
+        cursor.execute(sql.HAS_TEXT_CONFIG, (self.schema_name,))
         # An installed zh configuration is used as is, whatever parser it was created with.
         zh_installed = cursor.fetchone() is not None
         needs_parser = self.text_search_parser == "zhparser" and not zh_installed
         # vector: embedding columns; btree_gist: the EXCLUDE constraint on Episode ranges.
-        required = ["vector", "btree_gist"] + (["zhparser"] if needs_parser else [])
-        cursor.execute("SELECT extname FROM pg_extension WHERE extname = ANY(%s)", (required,))
+        required = sql.required_extensions("zhparser" if needs_parser else "simple")
+        cursor.execute(sql.INSTALLED_EXTENSIONS, (required,))
         missing = sorted(set(required) - {row["extname"] for row in cursor.fetchall()})
         if missing:
             raise RuntimeError(
@@ -347,18 +297,10 @@ class PostgresAddStore:
                 "PROJECT_DB_TEXT_SEARCH_PARSER=simple without zhparser"
             )
 
-        def present(name: str) -> bool:
-            cursor.execute("SELECT to_regclass(%s) AS present", (f"{self.schema_name}.{name}",))
-            return cursor.fetchone()["present"] is not None
-
-        cursor.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self.schema_name,))
+        cursor.execute(sql.HAS_SCHEMA, (self.schema_name,))
         if cursor.fetchone() is None:
-            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema_name)))
-        cursor.execute(
-            """SELECT atttypmod FROM pg_attribute
-               WHERE attrelid = to_regclass(%s) AND attname = 'embedding'""",
-            (f"{self.schema_name}.topics",),
-        )
+            cursor.execute(sql.create_schema(self.schema_name))
+        cursor.execute(sql.EMBEDDING_DIMENSION, (f"{self.schema_name}.topics",))
         installed = cursor.fetchone()
         if installed and installed["atttypmod"] > 0 and installed["atttypmod"] != self.dim:
             raise RuntimeError(
@@ -373,7 +315,7 @@ class PostgresAddStore:
         try:
             with connection, connection.cursor(cursor_factory=self._cursor_factory) as cursor:
                 if readonly:
-                    cursor.execute("SET TRANSACTION READ ONLY")
+                    cursor.execute(sql.READ_ONLY)
                 cursor.execute(self._search_path)
                 yield cursor
         finally:
@@ -388,7 +330,7 @@ class PostgresAddStore:
     def load_episode(self, episode_id: str) -> dict[str, Any] | None:
         """Load an Episode with its messages and Turns, and its predecessor likewise."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute(sql.REPEATABLE_READ)
             episode = load_episode(cursor, episode_id)
             if episode is not None:
                 previous_id = episode["previous_episode_id"]
@@ -407,76 +349,32 @@ class PostgresAddStore:
     ) -> list[dict[str, Any]]:
         """A Space's Topics."""
         with self.transaction(readonly=True) as cursor:
-            return load_topics(
-                cursor,
-                "t.space_id = %s AND (%s::text[] IS NULL OR t.id = ANY(%s::text[]))",
-                (
-                    space_id,
-                    None if topic_ids is None else list(topic_ids),
-                    None if topic_ids is None else list(topic_ids),
-                ),
-            )
+            return load_space_topics(cursor, space_id, topic_ids)
 
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:
         """Spaces that still hold staged Episodes awaiting Formation."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(
-                f"SELECT DISTINCT space_id FROM add_jobs WHERE {staged_jobs()} ORDER BY space_id"
-            )
+            cursor.execute(sql.STAGED_SPACE_IDS)
             return [row["space_id"] for row in cursor.fetchall()]
 
     def staged_count(self, space_id: str) -> int:
         """Staged Episodes of a Space, without the read_staged page limit."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(
-                f"SELECT COUNT(*) AS n FROM add_jobs WHERE space_id = %s AND {staged_jobs()}",
-                (space_id,),
-            )
+            cursor.execute(sql.STAGED_COUNT, (space_id,))
             return int(cursor.fetchone()["n"])
 
     def unfinished_episode_ids(self, space_id: str) -> list[str]:
         """Closed Episodes of a Space that are still moving through the Add stages."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(
-                f"""SELECT episode_id FROM add_jobs
-                    WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
-                                                   AND {int(AddStage.ORGANIZE_ENTRIES)}
-                    ORDER BY episode_id""",
-                (space_id,),
-            )
+            cursor.execute(sql.UNFINISHED_EPISODES, (space_id,))
             return [row["episode_id"] for row in cursor.fetchall()]
 
     def read_staged(self, space_id: str, limit: int = 50) -> list[dict[str, Any]]:
         """Staged Episodes, latest conversation time first, with their Turn count and where
         their predecessor went."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(
-                f"""SELECT {EPISODE_COLUMNS},
-                           (SELECT COUNT(DISTINCT m.message_seq) FROM messages m
-                             WHERE m.project_id = sp.project_id
-                               AND m.conversation_key = e.conversation_key
-                               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                               AND m.role = 'user') AS turn_count,
-                           ARRAY(
-                               SELECT DISTINCT owner.value->>'user_id'
-                               FROM jsonb_each(j.organize_result->'task_owners') owner
-                               WHERE owner.value->>'user_id' IS NOT NULL
-                           ) AS speaker_ids,
-                           (SELECT m.agent_id FROM messages m
-                             WHERE m.project_id = sp.project_id
-                               AND m.conversation_key = e.conversation_key
-                               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                               AND m.agent_id IS NOT NULL ORDER BY m.message_seq LIMIT 1) AS agent_id,
-                           p.topic_ids AS previous_topic_ids, pj.topic_ids AS previous_receipt,
-                           pj.organize_result->'staged' AS previous_staged
-                    FROM {EPISODE_FROM}
-                      LEFT JOIN episodes p ON p.id = e.previous_episode_id
-                      LEFT JOIN add_jobs pj ON pj.episode_id = p.id
-                    WHERE j.space_id = %s AND {staged_jobs("j")}
-                    ORDER BY e.last_chat_time DESC, e.id LIMIT %s""",
-                (space_id, limit),
-            )
+            cursor.execute(sql.READ_STAGED, (space_id, limit))
             rows = cursor.fetchall()
         staged = []
         for row in rows:
@@ -502,27 +400,13 @@ class PostgresAddStore:
 def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[str, Any] | None:
     """One Episode view with its messages (annotated, message_seq order, each with its
     `attachments` and their parse state) and Turns; `lock` takes the add_jobs row FOR UPDATE."""
-    cursor.execute(
-        f"""SELECT {EPISODE_COLUMNS}, sp.instructions, sp.resource_bindings,
-                   sp.clear_time AS cleared_at, tp.topic_name
-            FROM {EPISODE_FROM}
-              LEFT JOIN LATERAL (
-                  SELECT topic_name FROM topics WHERE id = ANY(e.topic_ids)
-                  ORDER BY id LIMIT 1) tp ON true
-            WHERE e.id = %s {"FOR UPDATE OF j" if lock else ""}""",
-        (episode_id,),
-    )
+    cursor.execute(sql.load_episode(lock), (episode_id,))
     row = cursor.fetchone()
     if row is None:
         return None
     episode = episode_view(row)
     cursor.execute(
-        """SELECT project_id, conversation_key, message_id, message_seq, turn_seq, chunk_seq,
-                  role, agent_id, tool_name, tool_call_id, source_path, source_start,
-                  source_end, content, attachment, chat_time, accept_time, task_id
-           FROM messages
-           WHERE project_id = %s AND conversation_key = %s AND message_seq BETWEEN %s AND %s
-           ORDER BY message_seq, chunk_seq""",
+        sql.EPISODE_MESSAGES,
         (
             episode["project_id"],
             episode["conversation_key"],

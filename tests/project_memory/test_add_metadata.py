@@ -164,3 +164,15 @@ def test_attach_metadata_writes_into_the_plan_and_collects_warnings():
     fallback = attach_metadata(writer, plan)
     assert fallback["warnings"] == ["METADATA_FALLBACK:topic-1"]
     assert fallback["assignments"][0]["metadata"]["topic_summary"] == "导出失败重试 2 次"
+
+
+def test_metadata_prompt_separates_goal_and_status_without_assuming_record_order():
+    writer = Writer({"summary": "设置重试策略", "description": "本次要求撤销固定间隔。"})
+    _meta(writer, episodes=_episodes("撤销固定间隔，改用退避"))
+    (prompt,) = writer.prompts
+    assert "可跨版本沿用的工作目标" in prompt
+    assert "列表位置不能证明哪条生效" in prompt
+    assert "明确撤销" in prompt and "不代表已经部署" in prompt
+    assert "只压缩超限字段" in prompt
+    assert "80 字" not in prompt and "400 字" not in prompt
+    assert "不超过 10 字" in prompt and "不超过 35 字" in prompt

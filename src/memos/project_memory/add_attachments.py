@@ -23,7 +23,6 @@ inserted, copying the turn vector of the placeholder.
 
 from __future__ import annotations
 
-import json
 import os
 import threading
 import time
@@ -35,7 +34,9 @@ from typing import TYPE_CHECKING, Any
 from memos.context.context import ContextThreadPoolExecutor
 from memos.exceptions import MemOSError
 from memos.log import get_logger
+from memos.project_dbs import sql
 from memos.project_dbs.item import Message
+from memos.project_dbs.postgres import lock_add_key
 
 from .add_rows import attachment_text_rows
 from .add_store import json_value
@@ -59,11 +60,6 @@ CLAIM_SECONDS = 120  # an attempt older than this is taken over
 CONTEXT_CHARS = 2000  # surrounding text handed to the vision model
 _WAIT_STEP = 0.5
 _IMAGE_ERROR_BACKGROUND = "Image processing encountered an error."
-
-
-ROW_COLUMNS = """id, project_id, conversation_key, message_id, message_seq, turn_seq, chunk_seq,
-    role, agent_id, tool_name, tool_call_id, chunk_kind, prefix, source_path, source_start,
-    source_end, content, token_count, attachment, chat_time, accept_time, task_id"""
 
 
 def as_message(row: dict[str, Any]) -> Message:
@@ -206,11 +202,7 @@ class AttachmentParser:
         """Parse the claimable pending attachments of these messages; returns how many."""
         with self.store.transaction(readonly=True) as cursor:
             cursor.execute(
-                f"""SELECT {ROW_COLUMNS} FROM messages
-                    WHERE project_id = %s AND conversation_key = %s
-                      AND message_id = ANY(%s::text[]) AND attachment->>'status' = 'pending'
-                    ORDER BY message_seq, chunk_seq""",
-                (project_id, conversation_key, list(message_ids)),
+                sql.MESSAGE_ATTACHMENTS, (project_id, conversation_key, list(message_ids))
             )
             rows = cursor.fetchall()
         return sum(self._parse_row(as_message(row), retry=retry)[0] for row in rows)
@@ -222,16 +214,7 @@ class AttachmentParser:
         parsed = 0
         while True:
             with self.store.transaction(readonly=True) as cursor:
-                cursor.execute(
-                    f"""SELECT {", ".join(f"m.{name.strip()}" for name in ROW_COLUMNS.split(","))}
-                        FROM episodes e JOIN spaces s ON s.id = e.space_id
-                          JOIN messages m ON m.project_id = s.project_id
-                           AND m.conversation_key = e.conversation_key
-                           AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                        WHERE e.id = %s AND m.attachment->>'status' = 'pending'
-                        ORDER BY m.message_seq, m.chunk_seq""",
-                    (episode_id,),
-                )
+                cursor.execute(sql.EPISODE_ATTACHMENTS, (episode_id,))
                 rows = cursor.fetchall()
             in_flight = 0
             for row in rows:
@@ -245,25 +228,14 @@ class AttachmentParser:
     def pending_count(self, episode_id: str) -> int:
         """How many of an Episode's attachments are still pending (not done or failed)."""
         with self.store.transaction(readonly=True) as cursor:
-            cursor.execute(
-                """SELECT count(*) AS pending
-                   FROM episodes e JOIN spaces s ON s.id = e.space_id
-                     JOIN messages m ON m.project_id = s.project_id
-                      AND m.conversation_key = e.conversation_key
-                      AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
-                   WHERE e.id = %s AND m.attachment->>'status' = 'pending'""",
-                (episode_id,),
-            )
+            cursor.execute(sql.PENDING_ATTACHMENTS, (episode_id,))
             return int(cursor.fetchone()["pending"])
 
     def _surrounding(self, row: Message) -> str:
         """The message's own text (its /content rows), handed to the vision model."""
         with self.store.transaction(readonly=True) as cursor:
             cursor.execute(
-                """SELECT content FROM messages
-                   WHERE project_id = %s AND conversation_key = %s AND message_seq = %s
-                     AND source_path = '/content' ORDER BY chunk_seq""",
-                (row.project_id, row.conversation_key, row.message_seq),
+                sql.ATTACHMENT_CONTEXT, (row.project_id, row.conversation_key, row.message_seq)
             )
             return "\n".join(found["content"] for found in cursor.fetchall())[:CONTEXT_CHARS]
 
@@ -320,13 +292,7 @@ class AttachmentParser:
         stale = now - timedelta(seconds=self.claim_seconds)
         with self.store.transaction() as cursor:
             cursor.execute(
-                """UPDATE messages SET attachment = attachment || jsonb_build_object(
-                              'attempt', %(next)s, 'error', NULL, 'update_time', %(now)s::text)
-                   WHERE id = %(id)s AND attachment->>'status' = 'pending'
-                     AND COALESCE((attachment->>'attempt')::int, 0) = %(attempt)s
-                     AND (attachment->>'error' IS NOT NULL
-                          OR attachment->>'update_time' IS NULL
-                          OR (attachment->>'update_time')::timestamptz <= %(stale)s)""",
+                sql.CLAIM_ATTACHMENT,
                 {
                     "next": attempt + 1,
                     "now": now.isoformat(),
@@ -354,11 +320,7 @@ class AttachmentParser:
         values = {**fields, "update_time": self.clock().isoformat()}
         with self.store.transaction() as cursor:
             cursor.execute(
-                """UPDATE messages SET attachment = attachment || %(values)s::jsonb
-                   WHERE id = %(id)s AND attachment->>'status' = 'pending'
-                     AND (attachment->>'attempt')::int = %(attempt)s
-                   RETURNING """
-                + ROW_COLUMNS,
+                sql.FINISH_ATTACHMENT,
                 {"id": row_id, "values": json_value(values), "attempt": attempt},
             )
             row = cursor.fetchone()
@@ -387,14 +349,9 @@ class AttachmentParser:
             return
         first = rows[0]
         key = (first.project_id, first.conversation_key)
-        lock = json.dumps([self.store.schema_name, "conversation", key[1]])
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock,))
+        lock_add_key(cursor, self.store.schema_name, "conversation", key[1])
         cursor.execute(
-            """UPDATE messages SET chunk_kind = %s, prefix = %s, source_path = %s,
-                      source_start = %s, source_end = %s, content = %s, token_count = %s,
-                      attachment = %s, embed_status = %s, embed_attempt = 0,
-                      update_time = clock_timestamp()
-               WHERE id = %s""",
+            sql.REPLACE_PLACEHOLDER,
             (
                 first.chunk_kind,
                 first.prefix,
@@ -412,14 +369,7 @@ class AttachmentParser:
         if not inserted:
             return
         # The parse text is not part of the turn vector: copy the turn's existing vector.
-        cursor.execute(
-            """UPDATE messages m SET turn_embedding = p.turn_embedding,
-                      turn_embed_status = p.turn_embed_status,
-                      turn_embed_attempt = p.turn_embed_attempt
-               FROM messages p
-               WHERE p.id = %s AND m.id = ANY(%s::text[])""",
-            (first.id, [r.id for r in inserted]),
-        )
+        cursor.execute(sql.COPY_TURN_VECTOR, (first.id, [r.id for r in inserted]))
 
 
 def ensure_attachments(parser: AttachmentParser | None, episode_id: str) -> int:

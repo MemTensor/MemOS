@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.log import get_logger
+from memos.project_dbs import sql
 from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_boundary import (
     Switch,
@@ -264,13 +265,13 @@ class SegmentStep(AddStep):
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         # S1 ends the first range that no longer moves: write every Turn's skeleton.
         if (content := result.data.get("content")) is not None:
-            cur.execute("UPDATE episodes SET content = %s WHERE id = %s", (content, job.episode_id))
+            cur.execute(sql.SET_EPISODE_CONTENT, (content, job.episode_id))
         split = result.data.get("split")
         if not split:
             return
         self.db.split_episode(tx, split["current"], split["episodes"], split["jobs"])
         for new, segment_content in zip(split["episodes"], split["contents"][1:], strict=True):
-            cur.execute("UPDATE episodes SET content = %s WHERE id = %s", (segment_content, new.id))
+            cur.execute(sql.SET_EPISODE_CONTENT, (segment_content, new.id))
         for new, messages in zip(split["jobs"], split["turns"], strict=True):
             data = organize_result(new)
             opened = aware_time((data["task_owners"].get(new.task_ids[0]) or {}).get(
@@ -281,22 +282,7 @@ class SegmentStep(AddStep):
                          detail={"split_from": job.episode_id})  # fmt: skip
             # The Turns' input sizes weigh the usage of the Episode that now holds them.
             cur.execute(
-                """WITH moved AS (
-                       SELECT value, ordinality FROM add_jobs
-                       CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
-                       WHERE episode_id = %s AND value->>'event' = 'turn'
-                         AND value->'detail'->>'turn_id' = ANY(%s::text[])
-                   ), retained AS (
-                       UPDATE add_jobs SET stage_events = COALESCE((
-                           SELECT jsonb_agg(value ORDER BY ordinality)
-                           FROM jsonb_array_elements(stage_events) WITH ORDINALITY
-                           WHERE ordinality NOT IN (SELECT ordinality FROM moved)
-                       ), '[]'::jsonb) WHERE episode_id = %s
-                   )
-                   UPDATE add_jobs SET stage_events = stage_events || COALESCE((
-                       SELECT jsonb_agg(value ORDER BY ordinality) FROM moved
-                   ), '[]'::jsonb) WHERE episode_id = %s""",
-                (job.episode_id, messages, job.episode_id, new.episode_id),
+                sql.MOVE_TURN_EVENTS, (job.episode_id, messages, job.episode_id, new.episode_id)
             )
             record_event(cur, None, new.episode_id, "closed",
                          aware_time(close.get("at")) or datetime.now(new.accept_time.tzinfo),

@@ -13,31 +13,14 @@ import re
 
 from typing import Any
 
-from memos.project_dbs.message_rows import ROW_COLUMNS, join_field, rebuild_messages
+from memos.project_dbs import sql
+from memos.project_dbs.message_rows import join_field, rebuild_messages
 from memos.project_memory.add_evidence import source_ref, text_at
-
-
-GRANTS = """
-    SELECT s.project_id, e.conversation_key, e.space_id,
-           e.message_seq_start AS first_seq, e.message_seq_end AS last_seq
-    FROM episodes e JOIN spaces s ON s.id = e.space_id
-    WHERE (%(tenant)s::text IS NULL OR s.project_id=%(tenant)s)
-      AND (%(spaces)s::text[] IS NULL OR s.id=ANY(%(spaces)s))
-"""
-
-VISIBLE = """EXISTS (SELECT 1 FROM ({}) g WHERE g.project_id=m.project_id
-    AND g.conversation_key=m.conversation_key
-    AND m.message_seq BETWEEN g.first_seq AND g.last_seq)"""
-
-# A row's columns, in ROW_COLUMNS order.
-ROW_SELECT = ", ".join(f"m.{name}" for name in ROW_COLUMNS)
 
 
 def installed(cur: Any) -> bool:
     """The rows layout (messages.chunk_kind) plus the Episodes that grant reads."""
-    cur.execute("""SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('messages')
-                   AND attname='chunk_kind' AND NOT attisdropped
-                   AND to_regclass('episodes') IS NOT NULL""")
+    cur.execute(sql.EVIDENCE_INSTALLED)
     return cur.fetchone() is not None
 
 
@@ -50,10 +33,7 @@ def read_message(
     if not PATH.fullmatch(path):
         return None
     cur.execute(
-        f"""SELECT {ROW_SELECT} FROM messages m
-            WHERE m.message_id=%(message_id)s AND m.conversation_key=%(conversation)s
-              AND m.source_path=%(path)s AND {VISIBLE.format(GRANTS)}
-            ORDER BY m.message_seq DESC, m.chunk_seq""",
+        sql.READ_MESSAGE_FIELD,
         {**params, "conversation": conversation, "message_id": message_id, "path": path},
     )
     rows = list(cur)
@@ -77,13 +57,7 @@ def _turn_starts(cur: Any, messages: list[dict]) -> dict[tuple[str, int], str]:
     if not turns:
         return {}
     cur.execute(
-        """SELECT DISTINCT ON (m.conversation_key, m.turn_seq)
-                   m.conversation_key, m.turn_seq, m.message_id
-            FROM messages m
-            WHERE m.project_id = ANY(%(projects)s)
-              AND m.conversation_key = ANY(%(conversations)s)
-              AND m.turn_seq = ANY(%(turns)s)
-            ORDER BY m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq""",
+        sql.TURN_STARTS,
         {
             "projects": sorted({message["project_id"] for message in messages}),
             "conversations": sorted({key[0] for key in turns}),
@@ -114,20 +88,7 @@ def grep_messages(
     # Match a literal per message (any row), then scan each field whole, so a match crossing
     # two rows is found as well. POSIX literal mode also does not depend on the tokenizer.
     cur.execute(
-        f"""WITH matched AS (
-                SELECT DISTINCT m.project_id, m.conversation_key, m.message_seq
-                FROM messages m
-                WHERE (%(conversation)s::text IS NULL OR m.conversation_key=%(conversation)s)
-                  AND (%(role)s::text IS NULL OR m.role=%(role)s)
-                  AND (%(tool)s::text IS NULL OR m.tool_name=%(tool)s)
-                  AND (%(after_conversation)s::text IS NULL
-                       OR (m.conversation_key COLLATE "C",m.message_seq)
-                          >= (%(after_conversation)s,%(after_seq)s))
-                  AND m.content ~ %(regex)s
-                  AND {VISIBLE.format(GRANTS)})
-            SELECT {ROW_SELECT} FROM messages m
-            JOIN matched u USING (project_id, conversation_key, message_seq)
-            ORDER BY m.conversation_key COLLATE "C", m.message_seq, m.chunk_seq""",
+        sql.GREP_MESSAGES,
         {
             **params,
             "conversation": conversation,
