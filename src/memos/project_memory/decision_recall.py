@@ -8,10 +8,12 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
+from memos.project_dbs import sql
 
 from .add_index import _vectors
 from .add_layout import current_schema
-from .entry_recall import RRF_K, _anchors, _query_text, _same_topic, _weighted_keys
+from .entry_recall import _anchors, _query_text, _same_topic, _weighted_keys
+from .index import reciprocal_rank
 
 
 if TYPE_CHECKING:
@@ -25,12 +27,7 @@ _DECISIONS = ("entry_type = 'decision'", ())
 def status_guard(cur: Any, space: str, incoming: list[str]) -> dict:
     """Detect concurrent changes including new candidates without loading all bodies."""
     cur.execute(
-        """SELECT count(*) FILTER (WHERE status IN (0,2)) AS eligible,
-             md5(string_agg(json_build_array(id,status,parent_decision_id,version)::text,
-                            ',' ORDER BY id)) AS fingerprint,
-             array_agg(id ORDER BY id) FILTER (WHERE id=ANY(%s::text[])) AS replay
-           FROM project_entries WHERE space_id=%s AND entry_type='decision'
-             AND (status IN (0,2) OR id=ANY(%s::text[]))""",
+        sql.DECISION_STATUS_GUARD,
         (incoming, space, incoming),
     )
     return dict(cur.fetchone())
@@ -42,7 +39,7 @@ def prepare_vectors(store: Any, space: str, rows: dict, embedder: Callable | Non
         return
     with store.transaction(readonly=True) as cur:
         cur.execute(
-            "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])",
+            sql.EXISTING_ENTRY_IDS,
             (space, list(rows)),
         )
         seen = {r["id"] for r in cur.fetchall()}
@@ -66,20 +63,13 @@ def _channels(
     terms = list(dict.fromkeys(re.findall(r"\w+", _query_text(row).casefold())))[:64]
     if terms:
         cur.execute(
-            """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
-               SELECT COALESCE(parent_decision_id,id) AS root
-               FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
-               AND status IN (0,2) AND search_tsv @@ q.query
-               ORDER BY ts_rank(search_tsv,q.query) DESC,chat_time DESC,id LIMIT %s""",
+            sql.DECISION_TEXT_ROOTS,
             (config, " OR ".join(terms), space, limit),
         )
         channels["fts"] = [r["root"] for r in cur.fetchall()]
     if vector := row.get("embedding"):
         cur.execute(
-            """SELECT COALESCE(parent_decision_id,id) AS root
-               FROM project_entries WHERE space_id=%s AND entry_type='decision'
-               AND status IN (0,2) AND embedding IS NOT NULL
-               ORDER BY embedding <=> %s::vector, chat_time DESC,id LIMIT %s""",
+            sql.DECISION_VECTOR_ROOTS,
             (space, vector, limit),
         )
         channels["vector"] = [r["root"] for r in cur.fetchall()]
@@ -103,7 +93,7 @@ def _rankings(
             for channel, ids in _channels(cur, schema, config, space, rows[key], limit * 2).items():
                 hits[channel].update(ids)
                 for rank, root in enumerate(dict.fromkeys(ids), 1):
-                    scores[root] += 1 / (RRF_K + rank)
+                    scores[root] += reciprocal_rank(rank)
     return rankings, {name: len(ids) for name, ids in hits.items()}
 
 
@@ -112,10 +102,7 @@ def _families(cur: Any, space: str, roots: list[str]) -> dict[str, list[str]]:
     if not roots:
         return {}
     cur.execute(
-        """SELECT id, parent_decision_id FROM project_entries
-           WHERE space_id=%s AND entry_type='decision'
-           AND ((status=0 AND id=ANY(%s::text[])) OR
-                (status=2 AND parent_decision_id=ANY(%s::text[]))) ORDER BY id""",
+        sql.DECISION_FAMILIES,
         (space, roots, roots),
     )
     parents = []

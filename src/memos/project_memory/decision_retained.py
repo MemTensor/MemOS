@@ -8,6 +8,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_evidence import unwitnessed_tokens
@@ -290,8 +291,7 @@ def prepare_retained(cur: Any, space: str, batch: dict, prior: list[dict]) -> tu
     """Build active rows plus backward links on their archived parents, inside the Space lock."""
     groups = _verify_plan(space, batch, prior)
     cur.execute(
-        """SELECT id, topic_ids, user_ids, chat_time, extra FROM project_entries
-           WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s::text[])""",
+        sql.RETAINED_DECISION_PARENTS,
         (space, list(groups)),
     )
     parents = {r["id"]: r for r in cur.fetchall()}

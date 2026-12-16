@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
+from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_limits import LIMITS, count_units
@@ -232,17 +233,7 @@ def _read(
 ) -> list[dict]:
     # Include same-id archived rows only for idempotent replay, never in the prompt.
     cur.execute(
-        """SELECT id, status, parent_decision_id, content, chat_time, user_ids,
-                       version, extra->>'effective_time' AS effective_time,
-                       extra->'retained_history' AS retained_history,
-                       extra->'sources'->0->>'quote' AS quote,
-                       extra->'source'->>'quote' AS child_quote,
-                       extra->'sources'->0->>'author_name' AS author_name,
-                       extra->'sources'->0->>'author_role' AS author_role
-                FROM project_entries WHERE space_id=%s AND entry_type='decision'
-                AND ((%s AND status IN (0,2)) OR id=ANY(%s::text[]))
-                ORDER BY chat_time,id"""
-        + (" FOR UPDATE" if lock else ""),
+        sql.decision_statements(lock=lock),
         (space, selected is None, ids + (selected or [])),
     )
     return cur.fetchall()
@@ -429,7 +420,7 @@ def plan_status(
         prepare_vectors(store, space, rows, embedder)
     with store.transaction(readonly=True) as cur:
         if limit:
-            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cur.execute(sql.REPEATABLE_READ)
             guard = status_guard(cur, space, list(rows))
             args = (cur, store.text_search_config, space, rows, limit, guard)
             if use_judge:
@@ -561,9 +552,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
             # Formation re-files staged statements, including ones since superseded.
             if topics:
                 cur.execute(
-                    """UPDATE project_entries SET topic_ids=ARRAY(
-                        SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
-                        update_time=now() WHERE space_id=%s AND id=%s AND NOT topic_ids @> %s::text[]""",
+                    sql.BIND_DECISION_TOPICS,
                     (topics, space, key, topics),
                 )
             continue
@@ -585,9 +574,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
     for key, r in sorted(pending.items(), key=lambda kv: changes[kv[0]]["status"]):
         c = changes[key]
         cur.execute(
-            """INSERT INTO project_entries
-                (id,space_id,topic_ids,entry_type,status,parent_decision_id,content,chat_time,user_ids,extra,embedding)
-                VALUES (%s,%s,%s,'decision',%s,%s,%s,%s,%s,%s,%s::vector)""",
+            sql.INSERT_DECISION,
             (
                 key,
                 space,
@@ -607,17 +594,14 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         # Preserve archived history when replacing the parent. Each open conflict
         # has an explicit judgment, applied by its own update below.
         cur.execute(
-            """UPDATE project_entries SET parent_decision_id=%s,version=version+1,
-                  update_time=now() WHERE space_id=%s AND parent_decision_id=%s AND status=1""",
+            sql.REPARENT_DECISION_HISTORY,
             (c["target_id"], space, key),
         )
         metadata = _metadata(c)
         if key in links:
             metadata["partial_replacement"] = links[key]
         cur.execute(
-            """UPDATE project_entries SET status=%s,parent_decision_id=%s,
-                  extra=extra || %s::jsonb,version=version+1,update_time=now()
-                  WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,2)""",
+            sql.UPDATE_DECISION_STATUS,
             (c["status"], c["target_id"], json_value(metadata), space, key),
         )
         if cur.rowcount != 1:

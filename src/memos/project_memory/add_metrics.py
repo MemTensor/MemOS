@@ -18,6 +18,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from memos.llms.usage import COUNTERS, merge_usage
+from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, add_outcome
 
 
@@ -232,28 +233,7 @@ def task_metrics(
     The Task's Episodes are the add_jobs rows listing it; each Turn's Task and size come from
     its `turn` event. Episodes without Turn events split equally among their Tasks. A null
     project_id or user_id skips that filter (the public status endpoint only knows the Task)."""
-    filters = ["j.task_ids @> ARRAY[%s]::text[]"]
-    params: list[Any] = [task_id]
-    if project_id is not None:
-        filters.append("s.project_id = %s")
-        params.append(project_id)
-    if user_id is not None:
-        filters.append("j.organize_result->'task_owners'->%s->>'user_id' = %s")
-        params.extend([task_id, user_id])
-    cursor.execute(
-        f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
-                  j.update_time AS updated_at, e.create_time AS opened_at,
-                  j.organize_result->'close'->>'reason' AS close_reason,
-                  (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
-                  (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
-                      AS accepted_at,
-                  j.organize_result ? 'extract' AS extracted
-           FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-           JOIN spaces s ON s.id = j.space_id
-           WHERE {" AND ".join(filters)}
-           ORDER BY e.create_time, j.episode_id""",
-        (task_id, *params),
-    )
+    cursor.execute(*sql.task_episodes(project_id, task_id, user_id))
     episodes = cursor.fetchall()
     for episode in episodes:
         stage = episode["stage"]
@@ -269,16 +249,7 @@ def task_metrics(
             else "closed"
         )
     episode_ids = [episode["id"] for episode in episodes]
-    cursor.execute(
-        """SELECT j.episode_id, events.value->>'event' AS event,
-                  (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
-                  (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
-           FROM add_jobs j
-           CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
-           WHERE j.episode_id = ANY(%s::text[])
-           ORDER BY j.episode_id, at, events.ordinality""",
-        (episode_ids,),
-    )
+    cursor.execute(sql.TASK_EVENTS, (episode_ids,))
     events: dict[str, list[dict]] = defaultdict(list)
     sizes: dict[tuple[str, str], int] = {}
     members: list[dict[str, Any]] = []

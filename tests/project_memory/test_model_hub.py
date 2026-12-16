@@ -299,3 +299,15 @@ def test_no_jev_config_means_no_group_backends(monkeypatch):
     assert jev_configs() == {}
     hub = ModelHub(llm=_judge_llm(["a"]))
     assert hub.jev_backend is None and hub.jev_backends == {}
+
+
+@pytest.mark.parametrize("default", [True, False])
+def test_noul_fallback_is_chosen_by_the_caller(default):
+    from memos.project_memory.judge import answered_yes, noul
+
+    assert noul("check") == {"type": "noul", "question": "check"}
+    answers = {key: Answer("check", key) for key in (YES, NO, UNSURE)}
+    assert answered_yes(answers, YES, default=default)
+    assert not answered_yes(answers, NO, default=default)
+    assert answered_yes(answers, UNSURE, default=default) is default
+    assert answered_yes(answers, "missing", default=default) is default

@@ -1,0 +1,1916 @@
+"""PostgreSQL statements shared by project storage and memory processing.
+
+Use constants for fixed statements and builders for schema-qualified queries or
+optional clauses. Only internal identifiers and SQL fragments go into f-strings.
+Pass request values separately to the driver. Add uses a transaction-local
+search_path, while the storage API names its schema explicitly.
+"""
+
+import json
+import re
+
+from pathlib import Path
+from typing import Any
+
+from memos.project_dbs.exceptions import ProjectDBError
+from memos.project_dbs.item import AddJob, AddStage, EntryStatus, Message, TopicFilter
+from memos.project_dbs.message_rows import ROW_COLUMNS
+
+
+# ---------- Schema installation and transactions ----------
+
+
+SCHEMA = "project_memory"
+
+
+INIT_SQL = Path(__file__).with_name("sql") / "postgres_init.sql"
+# pg_advisory_lock key: only one instance runs the DDL when several start together.
+_INIT_LOCK_KEY = 0x50524F4A  # "PROJ"
+
+# Schema changes an existing install needs after `postgres_init.sql` moved on. Each entry runs
+# once, in order, and is recorded in `<schema>.schema_migrations`; a fresh install runs the
+# current DDL and records every version without running any of them.
+MIGRATIONS: tuple[tuple[str, str], ...] = (
+    (
+        # An entry or an Episode may belong to several Topics: the single topic column becomes
+        # an array. Dropping the old column also drops its foreign key, unique constraint and
+        # index; the replacements are added here.
+        "2026-12-08-topic-ids",
+        """
+ALTER TABLE project_memory.project_entries ADD COLUMN IF NOT EXISTS topic_ids TEXT[];
+UPDATE project_memory.project_entries SET topic_ids = ARRAY[topic_id]
+    WHERE topic_ids IS NULL AND topic_id IS NOT NULL;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'project_memory' AND table_name = 'project_entries'
+                 AND column_name = 'topic_id') THEN
+        ALTER TABLE project_memory.project_entries DROP COLUMN topic_id;
+    END IF;
+END $$;
+ALTER TABLE project_memory.project_entries ALTER COLUMN topic_ids SET NOT NULL;
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_topic_ids_check;
+ALTER TABLE project_memory.project_entries
+    ADD CONSTRAINT project_entries_topic_ids_check CHECK (cardinality(topic_ids) > 0);
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_space_id_fkey;
+ALTER TABLE project_memory.project_entries
+    ADD CONSTRAINT project_entries_space_id_fkey
+    FOREIGN KEY (space_id) REFERENCES project_memory.spaces (id) ON DELETE CASCADE;
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_parent_decision_id_fkey;
+ALTER TABLE project_memory.project_entries
+    ADD CONSTRAINT project_entries_parent_decision_id_fkey
+    FOREIGN KEY (parent_decision_id)
+    REFERENCES project_memory.project_entries (id) ON DELETE CASCADE;
+DROP INDEX IF EXISTS project_memory.idx_entries_topic;
+CREATE INDEX IF NOT EXISTS idx_entries_topic
+    ON project_memory.project_entries USING gin (topic_ids);
+DROP INDEX IF EXISTS project_memory.idx_entries_space_type;
+CREATE INDEX IF NOT EXISTS idx_entries_space_type
+    ON project_memory.project_entries (space_id, entry_type, status, chat_time);
+
+ALTER TABLE project_memory.episodes
+    ADD COLUMN IF NOT EXISTS topic_ids TEXT[] NOT NULL DEFAULT '{}';
+UPDATE project_memory.episodes SET topic_ids = ARRAY[topic_id]
+    WHERE topic_ids = '{}' AND topic_id IS NOT NULL;
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'project_memory' AND table_name = 'episodes'
+                 AND column_name = 'topic_id') THEN
+        ALTER TABLE project_memory.episodes DROP COLUMN topic_id;
+    END IF;
+END $$;
+DROP INDEX IF EXISTS project_memory.idx_episodes_topic;
+CREATE INDEX IF NOT EXISTS idx_episodes_topic
+    ON project_memory.episodes USING gin (topic_ids);
+""",
+    ),
+    (
+        # A staged Episode's conclusions and lessons are written before Formation files the
+        # Episode into a Topic: its entries carry no topic until then. The array stays NOT
+        # NULL, but empty means "not filed yet" instead of being rejected.
+        "topicless-entries",
+        """
+ALTER TABLE project_memory.project_entries
+    DROP CONSTRAINT IF EXISTS project_entries_topic_ids_check;
+ALTER TABLE project_memory.project_entries
+    ALTER COLUMN topic_ids SET DEFAULT '{}';
+""",
+    ),
+)
+
+
+def required_extensions(text_search_parser: str) -> list[str]:
+    """Extensions a privileged account must install before init: vector for the embedding
+    columns, btree_gist for the episodes EXCLUDE constraint, zhparser when configured."""
+    required = ["vector", "btree_gist"]
+    if text_search_parser == "zhparser":
+        required.append("zhparser")
+    return required
+
+
+def for_schema(template: str, schema: str) -> str:
+    """Render the default schema references in installation and migration SQL."""
+    if schema == SCHEMA:
+        return template
+    return re.sub(rf"\b{SCHEMA}\b", schema, template)
+
+
+def render_ddl(
+    embedding_dimension: int, text_search_parser: str = "zhparser", schema: str = SCHEMA
+) -> str:
+    """postgres_init.sql with its placeholders filled; `schema` replaces project_memory
+    (tests install into scratch schemas)."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", schema):
+        raise ValueError("Project memory schema names must be lowercase identifiers")
+    if text_search_parser == "zhparser":
+        create = (
+            f"CREATE TEXT SEARCH CONFIGURATION {schema}.zh (PARSER = zhparser); "
+            f"ALTER TEXT SEARCH CONFIGURATION {schema}.zh "
+            "ADD MAPPING FOR n, v, a, i, e, l WITH simple;"
+        )
+    else:
+        create = f"CREATE TEXT SEARCH CONFIGURATION {schema}.zh (COPY = simple);"
+    # Guarded so a pre-existing configuration does not break init.
+    text_search = (
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_ts_config c "
+        "JOIN pg_namespace n ON n.oid = c.cfgnamespace "
+        f"WHERE c.cfgname = 'zh' AND n.nspname = '{schema}') THEN {create} END IF; END $$;"
+    )
+    template = INIT_SQL.read_text(encoding="utf-8")
+    for placeholder in ("{embedding_dimension}", "{text_search_config}"):
+        if placeholder not in template:
+            raise ProjectDBError(f"Placeholder {placeholder} missing in {INIT_SQL.name}")
+    template = for_schema(template, schema)
+    return template.replace("{embedding_dimension}", str(int(embedding_dimension))).replace(
+        "{text_search_config}", text_search
+    )
+
+
+def search_path(schema: str) -> Any:
+    from psycopg2 import sql as pg
+
+    return pg.SQL("SET LOCAL search_path TO {}, public").format(pg.Identifier(schema))
+
+
+def create_schema(schema: str) -> Any:
+    from psycopg2 import sql as pg
+
+    return pg.SQL("CREATE SCHEMA {}").format(pg.Identifier(schema))
+
+
+REGCLASS = "SELECT to_regclass(%s)"
+
+
+def create_migration_table(schema: str) -> str:
+    return f"""CREATE TABLE IF NOT EXISTS {schema}.schema_migrations (
+        version      TEXT PRIMARY KEY,
+        applied_time TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )"""
+
+
+def migration_versions(schema: str) -> str:
+    return f"SELECT version FROM {schema}.schema_migrations"
+
+
+def record_migration(schema: str) -> str:
+    return f"INSERT INTO {schema}.schema_migrations (version) VALUES (%s)"
+
+
+def mark_migration_applied(schema: str) -> str:
+    return record_migration(schema) + " ON CONFLICT DO NOTHING"
+
+
+REPEATABLE_READ = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+
+
+SET_TIMEOUT = "SET LOCAL statement_timeout = %s"
+
+
+READ_TIMEOUT = "SELECT current_setting('statement_timeout')"
+
+
+DB_SAVEPOINT = "project_db_savepoint"
+
+
+def savepoint(savepoint: str) -> str:
+    return f"SAVEPOINT {savepoint}"
+
+
+def rollback_to(savepoint: str) -> str:
+    return f"ROLLBACK TO SAVEPOINT {savepoint}"
+
+
+def release(savepoint: str) -> str:
+    return f"RELEASE SAVEPOINT {savepoint}"
+
+
+INSTALLED_EXTENSIONS = "SELECT extname FROM pg_extension WHERE extname = ANY(%s)"
+
+
+LOCK_INIT = "SELECT pg_advisory_xact_lock(%s)"
+
+
+HAS_TEXT_CONFIG = """SELECT 1 FROM pg_ts_config c JOIN pg_namespace n ON n.oid = c.cfgnamespace
+WHERE c.cfgname = 'zh' AND n.nspname = %s"""
+
+
+HAS_SCHEMA = "SELECT 1 FROM pg_namespace WHERE nspname = %s"
+
+
+EMBEDDING_DIMENSION = """SELECT atttypmod FROM pg_attribute
+WHERE attrelid = to_regclass(%s) AND attname = 'embedding'"""
+
+
+READ_ONLY = "SET TRANSACTION READ ONLY"
+
+
+# ---------- Add events and Episode views ----------
+
+
+# organize_result reduced to its persistent keys; bind list(PERSISTENT_KEYS) as the parameter.
+KEEP_PERSISTENT = """(SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::jsonb)
+    FROM jsonb_each(COALESCE(organize_result, '{}'::jsonb)) kv WHERE kv.key = ANY(%s::text[]))"""
+
+EPISODE_COLUMNS = """e.id, e.space_id, e.conversation_key, e.message_seq_start, e.message_seq_end, e.content,
+       e.previous_episode_id, e.topic_ids, e.episode_summary, e.first_chat_time, e.last_chat_time,
+       e.create_time, sp.project_id, j.user_id, j.task_ids, j.stage,
+       j.attempt, j.accept_time, j.close_due_time, j.next_retry_time, j.drafts,
+       j.organize_result, j.topic_ids AS receipt_topic_ids, j.error, j.update_time"""
+# The tenant of an Episode is the project of its Space.
+EPISODE_FROM = (
+    "episodes e JOIN add_jobs j ON j.episode_id = e.id JOIN spaces sp ON sp.id = e.space_id"
+)
+
+
+def staged_jobs(alias: str = "") -> str:
+    """The SQL predicate of a job in the Default Topic, as item.add_outcome derives "staged":
+    finished, no Topic, drafts kept. `alias` qualifies the add_jobs columns."""
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"{prefix}stage = {int(AddStage.DONE)} AND {prefix}topic_ids = '{{}}' "
+        f"AND {prefix}drafts <> '[]'::JSONB"
+    )
+
+
+RECORD_EVENT = """UPDATE add_jobs j SET stage_events = j.stage_events || jsonb_build_object(
+        'event', %s::text, 'at', COALESCE(%s::timestamptz, clock_timestamp()),
+        'stage', %s::text, 'attempt', %s::int, 'detail', %s::jsonb)
+WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
+    SELECT 1 FROM spaces s WHERE s.id = j.space_id AND s.project_id = %s))"""
+
+
+def read_space(lock: bool) -> str:
+    return f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
+           (SELECT COUNT(*) FROM add_jobs j
+             WHERE j.space_id = s.id AND {staged_jobs("j")}
+               AND (s.last_formation_time IS NULL
+                    OR j.update_time > s.last_formation_time))
+           AS staged_since_last_formation,
+           clock_timestamp() AS commit_clock
+    FROM spaces s WHERE s.id = %s {"FOR UPDATE OF s" if lock else ""}"""
+
+
+STAGED_SPACE_IDS = f"SELECT DISTINCT space_id FROM add_jobs WHERE {staged_jobs()} ORDER BY space_id"
+
+
+STAGED_COUNT = f"SELECT COUNT(*) AS n FROM add_jobs WHERE space_id = %s AND {staged_jobs()}"
+
+
+UNFINISHED_EPISODES = f"""SELECT episode_id FROM add_jobs
+WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
+                               AND {int(AddStage.ORGANIZE_ENTRIES)}
+ORDER BY episode_id"""
+
+
+READ_STAGED = f"""SELECT {EPISODE_COLUMNS},
+       (SELECT COUNT(DISTINCT m.message_seq) FROM messages m
+         WHERE m.project_id = sp.project_id
+           AND m.conversation_key = e.conversation_key
+           AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+           AND m.role = 'user') AS turn_count,
+       ARRAY(
+           SELECT DISTINCT owner.value->>'user_id'
+           FROM jsonb_each(j.organize_result->'task_owners') owner
+           WHERE owner.value->>'user_id' IS NOT NULL
+       ) AS speaker_ids,
+       (SELECT m.agent_id FROM messages m
+         WHERE m.project_id = sp.project_id
+           AND m.conversation_key = e.conversation_key
+           AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+           AND m.agent_id IS NOT NULL ORDER BY m.message_seq LIMIT 1) AS agent_id,
+       p.topic_ids AS previous_topic_ids, pj.topic_ids AS previous_receipt,
+       pj.organize_result->'staged' AS previous_staged
+FROM {EPISODE_FROM}
+  LEFT JOIN episodes p ON p.id = e.previous_episode_id
+  LEFT JOIN add_jobs pj ON pj.episode_id = p.id
+WHERE j.space_id = %s AND {staged_jobs("j")}
+ORDER BY e.last_chat_time DESC, e.id LIMIT %s"""
+
+
+def load_episode(lock: bool) -> str:
+    return f"""SELECT {EPISODE_COLUMNS}, sp.instructions, sp.resource_bindings,
+           sp.clear_time AS cleared_at, tp.topic_name
+    FROM {EPISODE_FROM}
+      LEFT JOIN LATERAL (
+          SELECT topic_name FROM topics WHERE id = ANY(e.topic_ids)
+          ORDER BY id LIMIT 1) tp ON true
+    WHERE e.id = %s {"FOR UPDATE OF j" if lock else ""}"""
+
+
+EPISODE_MESSAGES = """SELECT project_id, conversation_key, message_id, message_seq, turn_seq, chunk_seq,
+       role, agent_id, tool_name, tool_call_id, source_path, source_start,
+       source_end, content, attachment, chat_time, accept_time, task_id
+FROM messages
+WHERE project_id = %s AND conversation_key = %s AND message_seq BETWEEN %s AND %s
+ORDER BY message_seq, chunk_seq"""
+
+
+# ---------- Clear Space and remove Topics ----------
+
+
+RESET_FORMATION = """UPDATE spaces SET clear_time = %s, last_formation_time = NULL,
+       formation_version = formation_version + 1
+WHERE id = %s"""
+
+
+FAIL_PENDING_JOBS = f"""WITH pending AS (
+    SELECT episode_id, stage FROM add_jobs
+    WHERE space_id = %s AND stage BETWEEN {int(AddStage.EPISODE_OPEN)} AND {int(AddStage.ORGANIZE_ENTRIES)}
+    FOR UPDATE
+)
+UPDATE add_jobs j SET stage = {int(AddStage.FAILED)}, failed_stage = pending.stage,
+       close_due_time = NULL,
+       next_retry_time = NULL, lease_token = NULL, lease_until = NULL,
+       update_time = %s,
+       error = %s::jsonb,
+       organize_result = CASE WHEN pending.stage = {int(AddStage.EPISODE_OPEN)}
+           THEN COALESCE(j.organize_result, '{{}}'::jsonb) || jsonb_build_object(
+               'close', jsonb_build_object('reason', 'space_cleared',
+                                           'at', %s::text))
+           ELSE j.organize_result END
+FROM pending WHERE j.episode_id = pending.episode_id
+RETURNING j.episode_id AS id, j.attempt, pending.stage AS previous_stage"""
+
+
+ARCHIVE_STAGED = f"""UPDATE add_jobs SET drafts = '[]'::JSONB, update_time = %s,
+       organize_result = jsonb_set(organize_result, '{{staged,status}}',
+                                   '"archived"'::jsonb)
+WHERE space_id = %s AND {staged_jobs()}"""
+
+
+REMOVE_SPACE_TOPICS = "DELETE FROM topics WHERE space_id = %s RETURNING id"
+
+
+LOCK_SPACE_FOR_CLEAR = "SELECT clock_timestamp() AS cleared_at FROM spaces WHERE id = %s FOR UPDATE"
+
+
+REMOVE_TOPICS = "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id, space_id"
+
+
+# ---------- Messages, conversation locks and Add acceptance ----------
+
+
+# The columns of a messages row a Message takes; its two vectors are written and read on their own.
+MESSAGE_FIELDS = tuple(
+    name for name in Message.model_fields if name not in ("embedding", "turn_embedding")
+)
+MESSAGE_COLS = ", ".join(f"m.{name}" for name in MESSAGE_FIELDS)
+
+
+LOCK_ADD_KEY = "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))"
+
+
+def _messages(schema: str) -> str:
+    return f"{schema}.messages" if schema else "messages"
+
+
+def last_chunk(schema: str) -> str:
+    return f"""SELECT COALESCE(MAX(chunk_seq), 0) AS last FROM {_messages(schema)}
+    WHERE project_id = %s AND conversation_key = %s"""
+
+
+def insert_message(schema: str) -> str:
+    columns = ", ".join(MESSAGE_FIELDS)
+    marks = ", ".join(["%s"] * len(MESSAGE_FIELDS))
+    return f"INSERT INTO {_messages(schema)} ({columns}) VALUES ({marks})"
+
+
+CURRENT_TIME = "SELECT clock_timestamp() AS current_time"
+
+
+LOCK_ACCEPTANCE_SPACES = """SELECT s.id, s.project_id, s.resource_bindings
+FROM spaces s WHERE s.id = ANY(%s::text[])
+ORDER BY s.id FOR SHARE OF s"""
+
+
+CONVERSATION_SEQUENCES = """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
+       COALESCE(MAX(turn_seq), 0) AS last_turn
+FROM messages WHERE project_id = %s AND conversation_key = %s"""
+
+
+LOCK_OPEN_EPISODE = f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
+       e.message_seq_start, e.message_seq_end
+FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+WHERE j.space_id = %s AND j.conversation_key = %s
+  AND j.stage = {int(AddStage.EPISODE_OPEN)} FOR UPDATE OF j"""
+
+
+EPISODE_VOLUME = """SELECT COUNT(DISTINCT field.turn_seq) AS turns,
+       COALESCE(SUM(field.length), 0) AS size
+FROM (SELECT m.turn_seq, m.message_seq, m.source_path,
+             MAX(m.source_end) AS length
+      FROM messages m
+      WHERE m.project_id = %s AND m.conversation_key = %s
+        AND m.message_seq BETWEEN %s AND %s
+      GROUP BY m.turn_seq, m.message_seq, m.source_path) field"""
+
+
+OPEN_EPISODE = f"""INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
+                      message_seq_end, previous_episode_id, first_chat_time,
+                      last_chat_time, create_time)
+VALUES (%s, %s, %s, %s, %s, (
+     SELECT e.id FROM episodes e
+       JOIN add_jobs j ON j.episode_id = e.id
+     WHERE e.space_id = %s AND e.conversation_key = %s
+       AND j.stage <> {int(AddStage.EPISODE_OPEN)}
+       AND e.message_seq_end < %s AND %s
+     ORDER BY e.message_seq_end DESC LIMIT 1
+), %s, %s, %s)"""
+
+
+OPEN_JOB = f"""INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+                      stage, accept_time, close_due_time, organize_result,
+                      update_time)
+VALUES (%s, %s, %s, %s, %s, {int(AddStage.EPISODE_OPEN)}, %s, %s, %s, %s)"""
+
+
+EXTEND_EPISODE = """UPDATE episodes SET message_seq_end = %s,
+       last_chat_time = GREATEST(last_chat_time, %s),
+       first_chat_time = LEAST(first_chat_time, %s)
+WHERE id = %s"""
+
+
+EXTEND_JOB = """UPDATE add_jobs SET
+   task_ids = CASE WHEN task_ids @> ARRAY[%(task)s]::text[] THEN task_ids
+                   ELSE task_ids || ARRAY[%(task)s]::text[] END,
+   organize_result = jsonb_set(jsonb_set(
+       organize_result, ARRAY['task_ranges', %(task)s],
+       jsonb_build_array(COALESCE(
+           (organize_result->'task_ranges'->%(task)s->>0)::bigint, %(start)s),
+           %(end)s::bigint)),
+       ARRAY['task_owners', %(task)s],
+       COALESCE(organize_result->'task_owners'->%(task)s, %(owner)s::jsonb)),
+   close_due_time = %(due)s, update_time = %(now)s
+WHERE episode_id = %(id)s"""
+
+
+CLOSE_JOB = f"""UPDATE add_jobs SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL,
+       organize_result = COALESCE(organize_result, '{{}}'::jsonb)
+           || jsonb_build_object('close',
+                  jsonb_build_object('reason', %s::text, 'at', %s::text)),
+       update_time = %s
+WHERE episode_id = %s AND stage = {int(AddStage.EPISODE_OPEN)}"""
+
+
+RECORD_CLOSURE = """UPDATE add_jobs SET organize_result =
+    COALESCE(organize_result, '{}'::jsonb) || jsonb_build_object('close',
+        jsonb_build_object('reason', COALESCE(%s::text,
+            CASE WHEN accept_time + %s * interval '1 second' <= %s
+                 THEN 'max_wait' ELSE 'idle' END),
+            'at', %s::text))
+WHERE episode_id = ANY(%s)
+RETURNING episode_id, organize_result->'close'->>'reason' AS reason"""
+
+
+SPACE_PROJECT = "SELECT project_id FROM spaces WHERE id = %s"
+
+
+# ---------- Attachment parsing ----------
+
+
+# Attachment parsing reads a Message without its vector processing state.
+_ATTACHMENT_FIELDS = tuple(
+    name
+    for name in MESSAGE_FIELDS
+    if name not in ("embed_status", "embed_attempt", "turn_embed_status", "turn_embed_attempt")
+)
+_ATTACHMENT_COLUMNS = ", ".join(_ATTACHMENT_FIELDS)
+
+
+MESSAGE_ATTACHMENTS = f"""SELECT {_ATTACHMENT_COLUMNS} FROM messages
+WHERE project_id = %s AND conversation_key = %s
+  AND message_id = ANY(%s::text[]) AND attachment->>'status' = 'pending'
+ORDER BY message_seq, chunk_seq"""
+
+
+_PENDING_IN_EPISODE = """FROM episodes e JOIN spaces s ON s.id = e.space_id
+  JOIN messages m ON m.project_id = s.project_id
+   AND m.conversation_key = e.conversation_key
+   AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+WHERE e.id = %s AND m.attachment->>'status' = 'pending'"""
+
+EPISODE_ATTACHMENTS = f"""SELECT {", ".join(f"m.{name}" for name in _ATTACHMENT_FIELDS)}
+{_PENDING_IN_EPISODE}
+ORDER BY m.message_seq, m.chunk_seq"""
+
+
+PENDING_ATTACHMENTS = f"""SELECT count(*) AS pending
+{_PENDING_IN_EPISODE}"""
+
+
+ATTACHMENT_CONTEXT = """SELECT content FROM messages
+WHERE project_id = %s AND conversation_key = %s AND message_seq = %s
+  AND source_path = '/content' ORDER BY chunk_seq"""
+
+
+CLAIM_ATTACHMENT = """UPDATE messages SET attachment = attachment || jsonb_build_object(
+           'attempt', %(next)s, 'error', NULL, 'update_time', %(now)s::text)
+WHERE id = %(id)s AND attachment->>'status' = 'pending'
+  AND COALESCE((attachment->>'attempt')::int, 0) = %(attempt)s
+  AND (attachment->>'error' IS NOT NULL
+       OR attachment->>'update_time' IS NULL
+       OR (attachment->>'update_time')::timestamptz <= %(stale)s)"""
+
+
+FINISH_ATTACHMENT = f"""UPDATE messages SET attachment = attachment || %(values)s::jsonb
+   WHERE id = %(id)s AND attachment->>'status' = 'pending'
+     AND (attachment->>'attempt')::int = %(attempt)s
+RETURNING {_ATTACHMENT_COLUMNS}"""
+
+
+REPLACE_PLACEHOLDER = """UPDATE messages SET chunk_kind = %s, prefix = %s, source_path = %s,
+       source_start = %s, source_end = %s, content = %s, token_count = %s,
+       attachment = %s, embed_status = %s, embed_attempt = 0,
+       update_time = clock_timestamp()
+WHERE id = %s"""
+
+
+COPY_TURN_VECTOR = """UPDATE messages m SET turn_embedding = p.turn_embedding,
+       turn_embed_status = p.turn_embed_status,
+       turn_embed_attempt = p.turn_embed_attempt
+FROM messages p
+WHERE p.id = %s AND m.id = ANY(%s::text[])"""
+
+
+# ---------- Topic and entry columns, filters and row lookups ----------
+
+
+_TOPIC_NAMES = (
+    "id",
+    "space_id",
+    "topic_name",
+    "topic_summary",
+    "topic_description",
+    "sources",
+    "first_chat_time",
+    "last_chat_time",
+    "create_time",
+    "update_time",
+    "version",
+    "anchors",
+)
+_ENTRY_NAMES = (
+    "id",
+    "topic_ids",
+    "space_id",
+    "entry_type",
+    "status",
+    "parent_decision_id",
+    "content",
+    "chat_time",
+    "user_ids",
+    "extra",
+    "version",
+    "create_time",
+    "update_time",
+)
+
+
+_TOPIC_COLS = ", ".join(f"t.{name}" for name in _TOPIC_NAMES)
+_ENTRY_COLS = ", ".join(f"e.{name}" for name in _ENTRY_NAMES)
+
+
+_RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
+
+# Topic order of get/memory: latest conversation first, stable for paging.
+TOPIC_ORDER = "t.last_chat_time DESC, t.id"
+# Entry order of get/memory (list_entries, and the list_topics preview pick): latest
+# chat_time first, stable for paging.
+RECENT_ORDER = "e.chat_time DESC, e.id"
+
+
+def filters_sql(
+    filters: list[TopicFilter] | None, params: list[Any], columns: dict[str, str]
+) -> str:
+    """' AND (OR of AND groups)' over the mapped columns; '' when unfiltered.
+    columns maps the filter fields create_time / update_time to SQL expressions."""
+
+    def predicate(group: TopicFilter) -> str:
+        conditions = []
+        for field, column in columns.items():
+            time_range = getattr(group, field)
+            if time_range is not None:
+                for op, sql_op in _RANGE_OPS:
+                    value = getattr(time_range, op)
+                    if value is not None:
+                        conditions.append(f"{column} {sql_op} %s")
+                        params.append(value)
+        conditions.extend(predicate(child) for child in group.all_of or [])
+        if group.any_of is not None:
+            alternatives = " OR ".join(predicate(child) for child in group.any_of)
+            conditions.append(f"({alternatives or 'FALSE'})")
+        return "(" + " AND ".join(conditions) + ")" if conditions else "TRUE"
+
+    return " AND (" + " OR ".join(map(predicate, filters)) + ")" if filters else ""
+
+
+TOPIC_TIME_COLUMNS = {"create_time": "t.create_time", "update_time": "t.update_time"}
+MESSAGE_TIME_COLUMNS = {"create_time": "m.create_time", "update_time": "m.update_time"}
+ENTRY_TIME_COLUMNS = {"create_time": "e.create_time", "update_time": "e.update_time"}
+
+
+def decision_children(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    WHERE e.parent_decision_id = ANY(%s)
+    ORDER BY e.chat_time, e.id """
+
+
+def entries_by_id(schema: str) -> str:
+    return f"SELECT {_ENTRY_COLS} FROM {schema}.project_entries e WHERE e.id = ANY(%s)"
+
+
+# ---------- Add Topic snapshots and candidate ranking ----------
+
+
+SPACE_TOPICS = "t.space_id = %s"
+SELECTED_TOPICS = SPACE_TOPICS + " AND t.id = ANY(%s::text[])"
+
+
+def add_topics(where: str) -> str:
+    return f"""SELECT {_TOPIC_COLS}, t.extra, t.embedding::text AS embedding, t.commit_time
+    FROM topics t JOIN spaces s ON s.id = t.space_id
+    WHERE {where} ORDER BY {TOPIC_ORDER}"""
+
+
+CURRENT_SCHEMA = "SELECT current_schema()"
+
+
+def add_entries(restrict_ids: bool) -> str:
+    entry_filter = "AND e.id = ANY(%s)" if restrict_ids else ""
+    return f"""SELECT {_ENTRY_COLS} FROM project_entries e
+    WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
+      AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
+    {entry_filter} ORDER BY e.chat_time, e.id COLLATE "C" """
+
+
+MARK_TOPICS = """UPDATE topics SET extra = extra || %s::jsonb
+                        || CASE WHEN %s THEN
+                               jsonb_build_object('committed_at', clock_timestamp())
+                           ELSE '{}'::jsonb END
+WHERE id = ANY(%s::text[])"""
+
+
+RANK_TOPICS_TEXT = """SELECT t.id FROM topics t
+WHERE t.space_id = %s
+  AND t.search_tsv @@ websearch_to_tsquery(%s::regconfig, %s)
+ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.id
+LIMIT %s"""
+
+
+RANK_TOPICS_VECTOR = """SELECT t.id FROM topics t
+WHERE t.space_id = %s AND t.embedding IS NOT NULL
+ORDER BY t.embedding <=> %s::vector, t.id LIMIT %s"""
+
+
+# ---------- Topic assignment and Formation ----------
+
+
+BOUND_ASSIGNMENTS = """SELECT e.id, ARRAY(SELECT t.id FROM topics t
+                   WHERE t.id = ANY(e.topic_ids) AND t.space_id = e.space_id) AS topic_ids
+FROM episodes e
+JOIN add_jobs j ON j.episode_id=e.id
+JOIN spaces s ON s.id=e.space_id
+WHERE e.space_id=%s AND e.id=ANY(%s)
+  AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)"""
+
+
+FORMATION_PLANS = """SELECT episode_id, organize_result->'formation_plan' AS plan FROM add_jobs
+WHERE space_id=%s AND organize_result ? 'formation_plan'
+ORDER BY episode_id FOR UPDATE"""
+
+
+RECONCILE_PLAN = """UPDATE add_jobs SET organize_result=(organize_result - 'formation_plan') || %s::jsonb
+WHERE episode_id=%s AND space_id=%s
+  AND organize_result->'formation_plan'->'attachment'->>'key'=%s"""
+
+
+FORMATION_SPACES = """SELECT DISTINCT space_id FROM add_jobs
+WHERE organize_result ? 'formation_plan' ORDER BY space_id"""
+
+
+HAS_FORMATION_PLAN = """SELECT id FROM spaces WHERE id=%s AND EXISTS(
+    SELECT 1 FROM add_jobs WHERE space_id=%s AND organize_result ? 'formation_plan')
+FOR UPDATE"""
+
+
+MERGE_ORGANIZE_RESULT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
+WHERE episode_id = %s"""
+
+
+# ---------- Entry commits and Episode receipts ----------
+
+
+SET_ENTRY_VECTORS = """UPDATE project_entries AS e SET embedding = v.value::vector
+FROM jsonb_each_text(%s::jsonb) v
+WHERE %s = ANY(e.topic_ids) AND e.id = v.key AND e.parent_decision_id IS NULL
+  AND e.status = 0"""
+
+
+SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
+WHERE id = %s"""
+
+
+RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector FROM project_entries
+WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL"""
+
+
+BOUND_TOPICS = """SELECT t.id FROM topics t WHERE t.space_id=%s AND t.id=ANY(%s)
+ORDER BY t.id FOR UPDATE OF t"""
+
+
+BIND_EPISODES = """UPDATE episodes SET topic_ids = ARRAY(SELECT DISTINCT unnest(topic_ids || %s::text[]))
+WHERE id = ANY(%s::text[])"""
+
+
+_UNFILED_ENTRIES = """WHERE e.space_id IN (SELECT space_id FROM episodes WHERE id = ANY(%(episodes)s::text[]))
+  AND cardinality(e.topic_ids) = 0
+  AND (
+    EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+          COALESCE(e.extra->'sources', '[]'::jsonb)) AS source
+      WHERE source->>'episode_id' = ANY(%(episodes)s::text[]))
+    OR e.extra->>'episode_id' = ANY(%(episodes)s::text[])
+  )"""
+
+FILE_DEFAULT_ENTRIES = f"""UPDATE project_entries e SET topic_ids = ARRAY[%(topic)s]::text[]
+{_UNFILED_ENTRIES}"""
+
+DROP_UNFILED_ENTRIES = f"""DELETE FROM project_entries e {_UNFILED_ENTRIES}
+  AND e.extra->>'decision_mode' IS DISTINCT FROM 'all'"""
+
+
+_DROP_DRAFTS = ", drafts = '[]'::JSONB"
+
+
+def set_staged(skip: bool) -> str:
+    drops_drafts = _DROP_DRAFTS if skip else ""
+    return f"""UPDATE add_jobs SET update_time = %s{drops_drafts},
+          topic_ids = CASE WHEN %s::text IS NULL THEN topic_ids ELSE ARRAY[%s::text] END,
+          organize_result = {KEEP_PERSISTENT}
+              || jsonb_build_object('staged', %s::jsonb)
+    WHERE episode_id = %s"""
+
+
+def finalize_episode(skip: bool) -> str:
+    drops_drafts = _DROP_DRAFTS if skip else ""
+    return f"""UPDATE add_jobs SET topic_ids = %s{drops_drafts},
+          next_retry_time = NULL, update_time = %s,
+          organize_result = {KEEP_PERSISTENT} || %s::jsonb
+    WHERE episode_id = %s"""
+
+
+RECEIPT_MOVED = f"""UPDATE add_jobs SET topic_ids = %s, update_time = %s
+WHERE episode_id = ANY(%s::text[])
+  AND stage = {int(AddStage.DONE)}"""
+
+
+ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version + 1, last_formation_time = %s
+WHERE id = %s"""
+
+
+FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan')
+       || %s::jsonb WHERE episode_id = %s"""
+
+
+# ---------- Add queue, segmentation and retries ----------
+
+
+ADD_STEP = "add_step"
+
+
+FAIL_STEP = """UPDATE add_jobs SET stage = %s, failed_stage = %s, error = %s
+WHERE episode_id = %s"""
+
+
+CLEAR_ENTRY_FAILURES = """UPDATE add_jobs SET organize_result = organize_result - 'entries_failed'
+WHERE episode_id = %s"""
+
+
+COMPLETE_ENTRY_RETRY = """UPDATE add_jobs
+SET organize_result = (organize_result - 'retry') || %s::jsonb
+WHERE episode_id = %s"""
+
+
+RETRY_ENTRIES = """UPDATE add_jobs
+SET stage = %s, attempt = 0, error = NULL, lease_token = NULL,
+    lease_until = NULL, next_retry_time = NULL,
+    organize_result = (organize_result - 'retry' - 'entries_failed')
+        || %s::jsonb
+WHERE episode_id = %s AND stage = %s"""
+
+
+SET_EPISODE_CONTENT = "UPDATE episodes SET content = %s WHERE id = %s"
+
+
+MOVE_TURN_EVENTS = """WITH moved AS (
+    SELECT value, ordinality FROM add_jobs
+    CROSS JOIN LATERAL jsonb_array_elements(stage_events) WITH ORDINALITY
+    WHERE episode_id = %s AND value->>'event' = 'turn'
+      AND value->'detail'->>'turn_id' = ANY(%s::text[])
+), retained AS (
+    UPDATE add_jobs SET stage_events = COALESCE((
+        SELECT jsonb_agg(value ORDER BY ordinality)
+        FROM jsonb_array_elements(stage_events) WITH ORDINALITY
+        WHERE ordinality NOT IN (SELECT ordinality FROM moved)
+    ), '[]'::jsonb) WHERE episode_id = %s
+)
+UPDATE add_jobs SET stage_events = stage_events || COALESCE((
+    SELECT jsonb_agg(value ORDER BY ordinality) FROM moved
+), '[]'::jsonb) WHERE episode_id = %s"""
+
+
+# ---------- Task status and metrics ----------
+
+
+def open_message_count(span_count: int) -> str:
+    values = ", ".join(["(%s, %s, %s, %s)"] * span_count)
+    return f"""SELECT count(*) AS total FROM (
+        SELECT DISTINCT m.conversation_key, m.message_seq
+        FROM messages m
+        JOIN spaces sp ON sp.project_id = m.project_id
+        JOIN (VALUES {values}) AS span(space_id, conversation_key, seq_start, seq_end)
+          ON sp.id = span.space_id
+         AND m.conversation_key = span.conversation_key
+         AND m.message_seq BETWEEN span.seq_start AND span.seq_end) d"""
+
+
+def task_episodes(
+    project_id: str | None, task_id: str, user_id: str | None
+) -> tuple[str, list[Any]]:
+    filters = ["j.task_ids @> ARRAY[%s]::text[]"]
+    params: list[Any] = [task_id]
+    if project_id is not None:
+        filters.append("s.project_id = %s")
+        params.append(project_id)
+    if user_id is not None:
+        filters.append("j.organize_result->'task_owners'->%s->>'user_id' = %s")
+        params.extend([task_id, user_id])
+    return (
+        f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
+           j.update_time AS updated_at, e.create_time AS opened_at,
+           j.organize_result->'close'->>'reason' AS close_reason,
+           (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
+           (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
+               AS accepted_at,
+           j.organize_result ? 'extract' AS extracted
+    FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+    JOIN spaces s ON s.id = j.space_id
+    WHERE {" AND ".join(filters)}
+    ORDER BY e.create_time, j.episode_id""",
+        [task_id, *params],
+    )
+
+
+TASK_EVENTS = """SELECT j.episode_id, events.value->>'event' AS event,
+       (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
+       (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
+FROM add_jobs j
+CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
+WHERE j.episode_id = ANY(%s::text[])
+ORDER BY j.episode_id, at, events.ordinality"""
+
+
+# ---------- Entry recall for merging ----------
+
+
+def vector_text(query_vec: list[float]) -> str:
+    """A query vector as JSON text, the way retrieval sends it."""
+    return json.dumps([float(x) for x in query_vec], allow_nan=False)
+
+
+def _merge_candidates(schema: str, scope: str) -> str:
+    return f"""FROM {schema}.project_entries
+    WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
+      AND {scope}"""
+
+
+def recall_text(schema: str, scope: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema, scope)} AND search_tsv @@ plainto_tsquery(%s, %s)
+    ORDER BY ts_rank_cd(search_tsv, plainto_tsquery(%s, %s)) DESC, chat_time DESC
+    LIMIT %s"""
+
+
+def recall_vector(schema: str, scope: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema, scope)} AND embedding IS NOT NULL
+    ORDER BY embedding <=> %s::vector LIMIT %s"""
+
+
+def recall_anchors(schema: str, scope: str) -> str:
+    return f"""SELECT id, COALESCE(extra->'anchor_keys', '[]'::jsonb) AS keys
+    {_merge_candidates(schema, scope)}
+      AND COALESCE(extra->'anchor_keys', '[]'::jsonb) ?| %s::text[]"""
+
+
+def recall_same_topic(schema: str, scope: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema, scope)} AND topic_ids && %s
+    ORDER BY chat_time DESC, id COLLATE "C" LIMIT %s"""
+
+
+def recalled_topics(schema: str) -> str:
+    return f"""SELECT id, topic_ids FROM {schema}.project_entries
+    WHERE id = ANY(%s::text[])"""
+
+
+def retry_experiences(schema: str) -> str:
+    return f"""SELECT id, topic_ids FROM {schema}.project_entries
+    WHERE space_id = %s AND entry_type = 'experience'
+      AND status = 0 AND id = ANY(%s::text[])"""
+
+
+# ---------- Space-wide decision recall and status updates ----------
+
+
+DECISION_STATUS_GUARD = """SELECT count(*) FILTER (WHERE status IN (0,2)) AS eligible,
+  md5(string_agg(json_build_array(id,status,parent_decision_id,version)::text,
+                 ',' ORDER BY id)) AS fingerprint,
+  array_agg(id ORDER BY id) FILTER (WHERE id=ANY(%s::text[])) AS replay
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+  AND (status IN (0,2) OR id=ANY(%s::text[]))"""
+
+EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
+
+DECISION_TEXT_ROOTS = """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
+SELECT COALESCE(parent_decision_id,id) AS root
+FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
+AND status IN (0,2) AND search_tsv @@ q.query
+ORDER BY ts_rank(search_tsv,q.query) DESC,chat_time DESC,id LIMIT %s"""
+
+DECISION_VECTOR_ROOTS = """SELECT COALESCE(parent_decision_id,id) AS root
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+AND status IN (0,2) AND embedding IS NOT NULL
+ORDER BY embedding <=> %s::vector, chat_time DESC,id LIMIT %s"""
+
+DECISION_FAMILIES = """SELECT id, parent_decision_id FROM project_entries
+WHERE space_id=%s AND entry_type='decision'
+AND ((status=0 AND id=ANY(%s::text[])) OR
+     (status=2 AND parent_decision_id=ANY(%s::text[]))) ORDER BY id"""
+
+
+def decision_statements(*, lock: bool) -> str:
+    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids,
+           version, extra->>'effective_time' AS effective_time,
+           extra->'retained_history' AS retained_history,
+           extra->'sources'->0->>'quote' AS quote,
+           extra->'source'->>'quote' AS child_quote,
+           extra->'sources'->0->>'author_name' AS author_name,
+           extra->'sources'->0->>'author_role' AS author_role
+    FROM project_entries WHERE space_id=%s AND entry_type='decision'
+    AND ((%s AND status IN (0,2)) OR id=ANY(%s::text[]))
+    ORDER BY chat_time,id"""
+    return statement + (" FOR UPDATE" if lock else "")
+
+
+BIND_DECISION_TOPICS = """UPDATE project_entries SET topic_ids=ARRAY(
+SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
+update_time=now() WHERE space_id=%s AND id=%s AND NOT topic_ids @> %s::text[]"""
+
+INSERT_DECISION = """INSERT INTO project_entries
+(id,space_id,topic_ids,entry_type,status,parent_decision_id,content,chat_time,user_ids,extra,embedding)
+VALUES (%s,%s,%s,'decision',%s,%s,%s,%s,%s,%s,%s::vector)"""
+
+REPARENT_DECISION_HISTORY = """UPDATE project_entries SET parent_decision_id=%s,version=version+1,
+update_time=now() WHERE space_id=%s AND parent_decision_id=%s AND status=1"""
+
+UPDATE_DECISION_STATUS = """UPDATE project_entries SET status=%s,parent_decision_id=%s,
+extra=extra || %s::jsonb,version=version+1,update_time=now()
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,2)"""
+
+RETAINED_DECISION_PARENTS = """SELECT id, topic_ids, user_ids, chat_time, extra FROM project_entries
+WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s::text[])"""
+
+
+# ---------- Message evidence and submitters ----------
+
+
+GRANTS = """
+    SELECT s.project_id, e.conversation_key, e.space_id,
+           e.message_seq_start AS first_seq, e.message_seq_end AS last_seq
+    FROM episodes e JOIN spaces s ON s.id = e.space_id
+    WHERE (%(tenant)s::text IS NULL OR s.project_id=%(tenant)s)
+      AND (%(spaces)s::text[] IS NULL OR s.id=ANY(%(spaces)s))
+"""
+
+VISIBLE = f"""EXISTS (SELECT 1 FROM ({GRANTS}) g WHERE g.project_id=m.project_id
+    AND g.conversation_key=m.conversation_key
+    AND m.message_seq BETWEEN g.first_seq AND g.last_seq)"""
+
+# A row's columns, in ROW_COLUMNS order.
+ROW_SELECT = ", ".join(f"m.{name}" for name in ROW_COLUMNS)
+
+
+EVIDENCE_INSTALLED = """SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('messages')
+AND attname='chunk_kind' AND NOT attisdropped
+AND to_regclass('episodes') IS NOT NULL"""
+
+
+READ_MESSAGE_FIELD = f"""SELECT {ROW_SELECT} FROM messages m
+WHERE m.message_id=%(message_id)s AND m.conversation_key=%(conversation)s
+  AND m.source_path=%(path)s AND {VISIBLE}
+ORDER BY m.message_seq DESC, m.chunk_seq"""
+
+
+TURN_STARTS = """SELECT DISTINCT ON (m.conversation_key, m.turn_seq)
+        m.conversation_key, m.turn_seq, m.message_id
+ FROM messages m
+ WHERE m.project_id = ANY(%(projects)s)
+   AND m.conversation_key = ANY(%(conversations)s)
+   AND m.turn_seq = ANY(%(turns)s)
+ ORDER BY m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
+
+
+GREP_MESSAGES = f"""WITH matched AS (
+    SELECT DISTINCT m.project_id, m.conversation_key, m.message_seq
+    FROM messages m
+    WHERE (%(conversation)s::text IS NULL OR m.conversation_key=%(conversation)s)
+      AND (%(role)s::text IS NULL OR m.role=%(role)s)
+      AND (%(tool)s::text IS NULL OR m.tool_name=%(tool)s)
+      AND (%(after_conversation)s::text IS NULL
+           OR (m.conversation_key COLLATE "C",m.message_seq)
+              >= (%(after_conversation)s,%(after_seq)s))
+      AND m.content ~ %(regex)s
+      AND {VISIBLE})
+SELECT {ROW_SELECT} FROM messages m
+JOIN matched u USING (project_id, conversation_key, message_seq)
+ORDER BY m.conversation_key COLLATE "C", m.message_seq, m.chunk_seq"""
+
+
+EVIDENCE_SUBMITTERS = """SELECT r.pos, m.message_seq, m.task_id, j.organize_result->'task_ranges' AS ranges,
+       j.organize_result->'task_owners' AS owners,
+       CASE WHEN cardinality(j.task_ids) = 1 THEN j.user_id END AS sole_submitter
+FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[]) WITH ORDINALITY
+     AS r(space_id, episode_id, conversation_id, message_id, pos)
+JOIN episodes e ON e.space_id = r.space_id
+    AND (r.episode_id IS NULL OR r.episode_id = e.id)
+    AND (r.conversation_id IS NULL OR r.conversation_id = e.conversation_key)
+JOIN add_jobs j ON j.episode_id = e.id
+JOIN spaces s ON s.id = e.space_id
+JOIN messages m ON m.project_id = s.project_id
+    AND m.conversation_key = e.conversation_key AND m.message_id = r.message_id
+    AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
+
+
+# ---------- Entry writes, decision children and lane savepoints ----------
+
+
+ENTRY_TEMPLATE = "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s)"
+
+
+def insert_entries(schema: str, *, skip_existing: bool) -> str:
+    statement = f"""INSERT INTO {schema}.project_entries (id, topic_ids, space_id, entry_type,
+        status, parent_decision_id, content, chat_time, user_ids, extra, embedding,
+        create_time, update_time) VALUES %s"""
+    return statement + " ON CONFLICT (id) DO NOTHING" if skip_existing else statement
+
+
+def child_statuses(schema: str) -> str:
+    return f"SELECT id, status FROM {schema}.project_entries WHERE parent_decision_id = %s"
+
+
+def delete_conflicts(schema: str) -> str:
+    return f"""DELETE FROM {schema}.project_entries
+    WHERE parent_decision_id = %s AND status = %s AND NOT (id = ANY(%s))"""
+
+
+def resolve_conflict(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries
+    SET status = %s, extra = extra || %s::jsonb, version = version + 1,
+        update_time = %s
+    WHERE id = %s AND status = %s"""
+
+
+def update_conflict(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s,
+        user_ids = %s, extra = %s::jsonb, embedding = %s::vector,
+        version = version + 1, update_time = %s
+    WHERE id = %s"""
+
+
+def overwrite_entry(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries SET content = %s, chat_time = %s, user_ids = %s,
+        extra = %s::jsonb, embedding = %s::vector, status = %s, version = version + 1,
+        update_time = %s
+    WHERE id = %s AND %s = ANY(topic_ids) AND status = ANY(%s) AND entry_type = %s
+      AND parent_decision_id IS NULL"""
+
+
+def lock_entries(schema: str) -> str:
+    return f"""SELECT id, topic_ids, version FROM {schema}.project_entries
+    WHERE id = ANY(%s) AND parent_decision_id IS NULL ORDER BY id FOR UPDATE"""
+
+
+def delete_entries(schema: str, *, by_type: bool = False) -> str:
+    return f"""DELETE FROM {schema}.project_entries
+    WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND status = %s""" + (
+        " AND entry_type = %s" if by_type else ""
+    )
+
+
+# ---------- Topic writes, removal and rank signals ----------
+
+
+def create_topic(schema: str) -> str:
+    return f"""INSERT INTO {schema}.topics (id, space_id, topic_name, topic_summary,
+        topic_description, sources, conversation_ids, embedding, anchors, anchor_keys,
+        first_chat_time, last_chat_time, create_time, update_time, commit_time)
+    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::text[], %s::vector, %s::jsonb,
+            %s::text[], %s, %s, %s, %s, %s)"""
+
+
+def update_topic(schema: str) -> str:
+    return f"""UPDATE {schema}.topics SET
+        topic_summary = COALESCE(%s, topic_summary),
+        topic_description = COALESCE(%s, topic_description),
+        embedding = CASE WHEN %s THEN %s::vector ELSE embedding END,
+        anchors = COALESCE(%s::jsonb, anchors),
+        anchor_keys = COALESCE(%s::text[], anchor_keys),
+        sources = %s::jsonb,
+        conversation_ids = %s::text[],
+        last_chat_time = COALESCE(%s, last_chat_time),
+        update_time = %s,
+        commit_time = %s,
+        version = version + 1
+    WHERE id = %s AND space_id = %s AND version = %s"""
+
+
+def merge_topic_header(schema: str) -> str:
+    return f"""UPDATE {schema}.topics SET
+        version = version + CASE
+            WHEN %s::text IS DISTINCT FROM topic_summary AND %s::text IS NOT NULL
+              OR %s::text IS DISTINCT FROM topic_description AND %s::text IS NOT NULL
+            THEN 1 ELSE 0 END,
+        topic_summary = COALESCE(%s, topic_summary),
+        topic_description = COALESCE(%s, topic_description),
+        embedding = CASE WHEN %s THEN %s::vector ELSE embedding END,
+        anchors = %s::jsonb,
+        anchor_keys = %s::text[],
+        sources = %s::jsonb,
+        conversation_ids = %s::text[],
+        last_chat_time = GREATEST(last_chat_time, COALESCE(%s, last_chat_time)),
+        update_time = %s,
+        commit_time = %s
+    WHERE id = %s AND space_id = %s"""
+
+
+def sync_child_topics(schema: str) -> str:
+    return f"""UPDATE {schema}.project_entries c SET topic_ids = p.topic_ids
+    FROM {schema}.project_entries p
+    WHERE c.parent_decision_id = p.id AND c.topic_ids && %s::text[]"""
+
+
+def delete_orphans(schema: str) -> str:
+    return f"""DELETE FROM {schema}.project_entries
+    WHERE cardinality(topic_ids) > 0 AND topic_ids <@ %s::text[]"""
+
+
+def unlink_topics(schema: str, table: str) -> str:
+    return f"""UPDATE {schema}.{table}
+    SET topic_ids = ARRAY(SELECT x FROM unnest(topic_ids) AS x WHERE x <> ALL(%s::text[]))
+    WHERE topic_ids && %s::text[]"""
+
+
+def space_clear_time(schema: str) -> str:
+    return f"SELECT clear_time FROM {schema}.spaces WHERE id = %s FOR KEY SHARE"
+
+
+def lock_topics(schema: str) -> str:
+    return f"""SELECT id, sources, anchors FROM {schema}.topics WHERE id = ANY(%s)
+    AND space_id = %s ORDER BY id FOR NO KEY UPDATE"""
+
+
+def rank_signals(schema: str) -> str:
+    return f"""
+    SELECT t.id, t.last_chat_time,
+        (SELECT count(*) FROM {schema}.project_entries e
+            WHERE t.id = ANY(e.topic_ids) AND e.status = 2),
+        (SELECT count(*) FROM {schema}.project_entries e
+            WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'decision' AND e.status = 0),
+        (SELECT count(*) FROM {schema}.project_entries e
+            WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'experience' AND e.status = 0
+              AND e.extra->>'exp_status' = 'verified'),
+        (SELECT count(DISTINCT m.u) FROM (
+            SELECT unnest(e.user_ids) AS u FROM {schema}.project_entries e
+                WHERE t.id = ANY(e.topic_ids) AND e.status = 0
+            UNION ALL
+            SELECT jsonb_array_elements_text(CASE jsonb_typeof(COALESCE(s->'user_ids', s->'user_id'))
+                    WHEN 'array' THEN COALESCE(s->'user_ids', s->'user_id')
+                    WHEN 'string' THEN jsonb_build_array(COALESCE(s->'user_ids', s->'user_id'))
+                    ELSE '[]'::jsonb END)
+                FROM jsonb_array_elements(t.sources) s) m
+            WHERE m.u <> ''),
+        cardinality(t.conversation_ids)
+    FROM {schema}.topics t WHERE t.id = ANY(%s)"""
+
+
+def set_topic_ranks(schema: str) -> str:
+    return f"""UPDATE {schema}.topics t
+    SET extra = t.extra || jsonb_build_object('rank_time', v.rank_time,
+                                              'rank', v.rank::jsonb)
+    FROM (VALUES %s) AS v(id, rank_time, rank) WHERE t.id = v.id"""
+
+
+# ---------- Spaces and access gates ----------
+
+
+_SPACE_BASE = (
+    "id",
+    "project_id",
+    "space_name",
+    "instructions",
+    "create_time",
+    "update_time",
+    "clear_time",
+)
+# Only get_space loads Add state.
+_SPACE_ADD = ("resource_bindings", "last_formation_time", "formation_version")
+SPACE_FIELDS = _SPACE_BASE + _SPACE_ADD
+_SPACE_COLS = ", ".join(_SPACE_BASE)
+_SPACE_ADD_COLS = ", ".join(_SPACE_ADD)
+
+
+def update_space(
+    schema: str, space_id: str, space_name: str | None, instructions: str | None
+) -> tuple[str, list[str | None]]:
+    sets = ["update_time = now()"]
+    params: list[str | None] = []
+    if space_name is not None:
+        sets.append("space_name = %s")
+        params.append(space_name)
+    if instructions is not None:
+        sets.append("instructions = %s")
+        params.append(instructions or None)
+    return f"UPDATE {schema}.spaces SET {', '.join(sets)} WHERE id = %s", [*params, space_id]
+
+
+def create_space(schema: str) -> str:
+    return f"""INSERT INTO {schema}.spaces (id, project_id, space_name, instructions)
+    VALUES (%s, %s, %s, %s) RETURNING {_SPACE_COLS}"""
+
+
+def spaces_by_id(schema: str) -> str:
+    return f"SELECT {_SPACE_COLS} FROM {schema}.spaces WHERE id = ANY(%s)"
+
+
+def delete_space(schema: str) -> str:
+    return f"DELETE FROM {schema}.spaces WHERE id = %s"
+
+
+def get_space(schema: str) -> str:
+    return f"SELECT {_SPACE_COLS}, {_SPACE_ADD_COLS} FROM {schema}.spaces WHERE id = %s"
+
+
+def clear_space(schema: str) -> str:
+    return f"""UPDATE {schema}.spaces SET clear_time = clock_timestamp(),
+        last_formation_time = NULL, formation_version = formation_version + 1
+    WHERE id = %s"""
+
+
+def space_topic_ids(schema: str) -> str:
+    return f"SELECT id FROM {schema}.topics WHERE space_id = %s"
+
+
+def delete_space_topics(schema: str) -> str:
+    return f"DELETE FROM {schema}.topics WHERE space_id = %s"
+
+
+def delete_space_episodes(schema: str) -> str:
+    return f"DELETE FROM {schema}.episodes WHERE space_id = %s"
+
+
+def lock_space(schema: str, *, exclusive: bool) -> str:
+    mode = "UPDATE" if exclusive else "KEY SHARE"
+    return f"SELECT 1 FROM {schema}.spaces WHERE id = %s FOR {mode}"
+
+
+def lock_space_jobs(schema: str) -> str:
+    return f"""SELECT j.episode_id FROM {schema}.episodes e
+    JOIN {schema}.add_jobs j ON j.episode_id = e.id
+    WHERE e.space_id = %s ORDER BY j.episode_id FOR UPDATE OF j"""
+
+
+# ---------- Topic and entry pages, detail and decision updates ----------
+
+
+def _page(columns: str, source: str, order: str, params: list[Any]) -> tuple[str, str, list[Any]]:
+    """The count and page must use the same scope and filters."""
+    return (
+        f"SELECT count(*) FROM {source}",
+        f"SELECT {columns} FROM {source} ORDER BY {order} LIMIT %s OFFSET %s",
+        params,
+    )
+
+
+def topic_page(
+    schema: str, space_id: str, filters: list[TopicFilter] | None, *, published_only: bool
+) -> tuple[str, str, list[Any]]:
+    params: list[Any] = [space_id]
+    where = SPACE_TOPICS + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+    if published_only:
+        # A proposed Topic is published only once S4 writes its entries.
+        where += " AND t.extra->>'committed_at' IS NOT NULL"
+    return _page(_TOPIC_COLS, f"{schema}.topics t WHERE {where}", TOPIC_ORDER, params)
+
+
+def entry_page(
+    schema: str, topic_id: str, entry_type: str, filters: list[TopicFilter] | None
+) -> tuple[str, str, list[Any]]:
+    params: list[Any] = [topic_id, entry_type, int(EntryStatus.ACTIVE)]
+    where = "%s = ANY(e.topic_ids) AND e.entry_type = %s AND e.status = %s"
+    where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
+    return _page(_ENTRY_COLS, f"{schema}.project_entries e WHERE {where}", RECENT_ORDER, params)
+
+
+def preview_entries(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM (
+        SELECT e.*, owned.topic_id AS owner_topic_id,
+               row_number() OVER (
+                   PARTITION BY owned.topic_id, e.entry_type
+                   ORDER BY {RECENT_ORDER}
+               ) AS rn
+        FROM {schema}.project_entries e
+        CROSS JOIN LATERAL unnest(e.topic_ids) AS owned(topic_id)
+        WHERE owned.topic_id = ANY(%s) AND e.status = %s) e
+    WHERE e.rn <= %s
+    ORDER BY e.owner_topic_id, e.entry_type, e.rn"""
+
+
+def topics_by_id(schema: str) -> str:
+    return f"""SELECT {_TOPIC_COLS} FROM {schema}.topics t
+    WHERE t.id = ANY(%s)"""
+
+
+def topic_entries(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    WHERE e.topic_ids && %s AND e.status = %s ORDER BY e.chat_time, e.id"""
+
+
+def get_entry(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
+                  FROM {schema}.project_entries c
+                  WHERE c.id = %s
+                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))"""
+
+
+def update_decision(schema: str) -> str:
+    return f"""WITH updated AS (
+        UPDATE {schema}.project_entries SET content = %s,
+            embedding = %s::vector, version = version + 1,
+            update_time = clock_timestamp()
+        WHERE id = %s AND entry_type = 'decision' AND status = %s
+          AND update_time = %s
+        RETURNING id, topic_ids),
+    conflicts AS (
+        DELETE FROM {schema}.project_entries c USING updated
+        WHERE c.parent_decision_id = updated.id AND c.status = %s)
+    SELECT topic_ids FROM updated"""
+
+
+def delete_topics(schema: str) -> str:
+    return f"DELETE FROM {schema}.topics WHERE id = ANY(%s)"
+
+
+# ---------- Full-text and vector search ----------
+
+
+_EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
+                   "previous_episode_id", "topic_ids", "episode_summary", "content",
+                   "first_chat_time", "last_chat_time", "create_time")  # fmt: skip
+_EPISODE_COLS = ", ".join(f"e.{name}" for name in _EPISODE_FIELDS)
+
+
+# Any query term matches: plainto_tsquery ANDs the terms, so turn & into |.
+# Parameters: the text search configuration, the query text.
+_ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::tsquery"
+
+
+_QUERY_TERMS = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
+
+
+def _ranking(alias: str, query: str | list[float]) -> tuple[str, str, str, str]:
+    """Measure, join, predicate and order for one ranked table."""
+    if isinstance(query, str):
+        return (
+            f"ts_rank_cd({alias}.search_tsv, q.value)",
+            _QUERY_TERMS,
+            f"{alias}.search_tsv @@ q.value",
+            "DESC",
+        )
+    return f"{alias}.embedding <=> %s::vector", "", f"{alias}.embedding IS NOT NULL", "ASC"
+
+
+def _search_params(schema: str, query: str | list[float], *projection: Any) -> list[Any]:
+    # The vector is bound in SELECT, text in the JOIN after any other projected values.
+    if isinstance(query, str):
+        return [*projection, f"{schema}.zh", query]
+    return [vector_text(query), *projection]
+
+
+def search_topics(
+    schema: str,
+    space_ids: list[str],
+    query: str | list[float],
+    filters: list[TopicFilter] | None,
+    top_k: int,
+    conversation_id: str | None,
+) -> tuple[str, list[Any]]:
+    measure, terms, match, order = _ranking("t", query)
+    params = _search_params(schema, query, conversation_id)
+    params.append(list(space_ids))
+    where = "t.space_id = ANY(%s)" + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+    statement = f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
+           %s = ANY(t.conversation_ids) AS in_conversation
+    FROM {schema}.topics t{terms}
+    WHERE {where} AND {match}
+    ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
+    LIMIT %s"""
+    return statement, [*params, top_k]
+
+
+def search_entries(
+    schema: str,
+    space_ids: list[str],
+    query: str | list[float],
+    filters: list[TopicFilter] | None,
+    top_k: int | None,
+    per_topic: int,
+    topic_ids: list[str] | None,
+    entry_types: list[str] | None,
+    conversation_id: str | None,
+) -> tuple[str, list[Any]]:
+    measure, terms, condition, order = _ranking("x", query)
+    params = _search_params(schema, query)
+    params.append(list(space_ids))
+    joins, where = "", "x.space_id = ANY(%s)"
+    if filters:
+        # A history or conflict hit is filtered on its parent decision.
+        joins = f" JOIN {schema}.project_entries e ON e.id = COALESCE(x.parent_decision_id, x.id)"
+        where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
+    if topic_ids is not None:
+        # An entry may belong to several Topics: any of the requested ones qualifies.
+        where += " AND x.topic_ids && %s"
+        params.append(list(topic_ids))
+    if entry_types is not None:
+        where += " AND x.entry_type = ANY(%s)"
+        params.append(list(entry_types))
+    # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
+    # in both and a Topic's per_topic budget counts it as its own. An entry not filed into
+    # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
+    matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
+            COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
+            {measure} AS measure
+        FROM {schema}.project_entries x
+        LEFT JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id) ON true{joins}{terms}
+        WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
+          AND {where} AND {condition}"""
+    best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
+        ORDER BY topic_id, id, measure {order}"""
+    # Same tie-break as the topic stage, also without a conversation: NULL = ANY(ids) is
+    # FALSE for a topic without conversations and NULL otherwise, so those topics come first.
+    current = f""" (SELECT %s = ANY(t.conversation_ids) FROM {schema}.topics t
+        WHERE t.id = ranked.topic_id) DESC NULLS LAST,"""
+    statement = f"""SELECT topic_id, id, measure FROM (
+            SELECT scored.*, row_number() OVER (
+                PARTITION BY topic_id ORDER BY measure {order}, id) AS position
+            FROM ({best}) scored) ranked
+        WHERE position <= %s
+        ORDER BY measure {order},{current} id, space_id LIMIT %s"""
+    return statement, [*params, per_topic, conversation_id, top_k]
+
+
+def visible_episodes(
+    space_ids: list[str] | None, conversation_key: str | None = None, *, message: bool = False
+) -> tuple[str, list[Any]]:
+    """Conditions on an Episode `e` joined with its space `s`."""
+    where = "TRUE"
+    params: list[Any] = []
+    if space_ids is not None:
+        where += " AND e.space_id = ANY(%s)"
+        params.append(list(space_ids))
+    if conversation_key is not None:
+        alias = "m" if message else "e"
+        where += f" AND {alias}.conversation_key = %s"
+        params.append(conversation_key)
+    return where, params
+
+
+def search_episodes(
+    schema: str,
+    space_ids: list[str] | None,
+    query: str | list[float],
+    top_k: int,
+    filters: list[TopicFilter] | None,
+) -> tuple[str, list[Any]]:
+    measure, terms, match, order = _ranking("e", query)
+    visible, params = visible_episodes(space_ids)
+    time_clause = filters_sql(
+        filters,
+        params,
+        {
+            "create_time": "e.create_time",
+            "update_time": "GREATEST(e.create_time, e.last_chat_time)",
+        },
+    )
+    statement = f"""SELECT {_EPISODE_COLS}, {measure} AS measure
+    FROM {schema}.episodes e
+    JOIN {schema}.spaces s ON s.id = e.space_id{terms}
+    WHERE e.episode_summary <> '' AND {match} AND {visible}{time_clause}
+    ORDER BY measure {order}, e.id, e.space_id LIMIT %s"""
+    return statement, [*_search_params(schema, query), *params, top_k]
+
+
+# ---------- Message and Turn search, visible through Episode ranges ----------
+
+
+# A row read through the first Episode visible in the given spaces.
+_HIT_COLS = f"{MESSAGE_COLS}, e.id AS episode_id, e.space_id, e.topic_ids"
+
+
+# A message or Turn is read through the first Episode visible in the given spaces, ordered
+# by space id and Episode id. clear_space deletes a space's Episodes, so no
+# Episode from before a clear is left to hide.
+def covering_episode(schema: str, space_ids: list[str] | None) -> tuple[str, list[Any]]:
+    """LATERAL join on `e`: the first visible Episode of the same project and conversation
+    whose message range covers row `m` (its message_seq)."""
+    visible, params = visible_episodes(space_ids)
+    return (
+        f"""JOIN LATERAL (
+            SELECT e.id, e.space_id, e.topic_ids
+            FROM {schema}.episodes e JOIN {schema}.spaces s ON s.id = e.space_id
+            WHERE s.project_id = m.project_id
+              AND e.conversation_key = m.conversation_key
+              AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+              AND {visible}
+            ORDER BY e.space_id, e.id LIMIT 1) e ON true""",
+        params,
+    )
+
+
+def _text_rows(schema: str, covering: str, time_clause: str) -> str:
+    return f"""SELECT {_HIT_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
+    FROM {schema}.messages m
+    {_QUERY_TERMS}
+    {covering}
+    WHERE m.search_tsv @@ q.value{time_clause}
+    ORDER BY measure DESC, m.conversation_key, m.chunk_seq
+    LIMIT %s"""
+
+
+def _vector_rows(schema: str, covering: str, time_clause: str) -> str:
+    return f"""SELECT {_HIT_COLS}, 1 - (m.embedding <=> %s::vector) AS measure
+    FROM {schema}.messages m {covering}
+    WHERE m.embedding IS NOT NULL{time_clause}
+    ORDER BY m.embedding <=> %s::vector, m.conversation_key, m.chunk_seq
+    LIMIT %s"""
+
+
+def _vector_turns(schema: str, covering: str, time_clause: str) -> str:
+    return f"""WITH hit AS (
+        SELECT DISTINCT ON (m.project_id, m.conversation_key, m.turn_seq)
+               {_HIT_COLS}, 1 - (m.turn_embedding <=> %s::vector) AS measure
+        FROM {schema}.messages m {covering}
+        WHERE m.turn_embedding IS NOT NULL{time_clause}
+        ORDER BY m.project_id, m.conversation_key, m.turn_seq,
+                 m.turn_embedding <=> %s::vector, m.message_seq, m.chunk_seq)
+    SELECT * FROM hit ORDER BY measure DESC, conversation_key, turn_seq
+    LIMIT %s"""
+
+
+def search_messages(schema: str, covering: str) -> str:
+    return f"""WITH hit AS (
+        SELECT m.project_id, m.conversation_key, m.message_seq, m.message_id,
+               e.space_id, e.id AS episode_id, e.topic_ids,
+               max(ts_rank_cd(m.search_tsv, q.value)) AS measure
+        FROM {schema}.messages m
+        {_QUERY_TERMS}
+        {covering}
+        WHERE m.search_tsv @@ q.value
+        GROUP BY 1, 2, 3, 4, 5, 6, 7
+        ORDER BY measure DESC, m.message_id, e.space_id, m.conversation_key
+        LIMIT %s)
+    SELECT {MESSAGE_COLS}, hit.space_id, hit.episode_id, hit.topic_ids, hit.measure
+    FROM hit JOIN {schema}.messages m
+      ON (m.project_id, m.conversation_key, m.message_seq) =
+         (hit.project_id, hit.conversation_key, hit.message_seq)
+    ORDER BY hit.measure DESC, hit.message_id, hit.space_id,
+             hit.conversation_key, m.chunk_seq"""
+
+
+def messages_by_ids(schema: str, visible: str) -> str:
+    return f"""SELECT {MESSAGE_COLS}, e.space_id, e.id, e.topic_ids, hit.n
+    FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY
+        AS hit(episode_id, message_id, n)
+    JOIN {schema}.episodes e ON e.id = hit.episode_id
+    JOIN {schema}.spaces s ON s.id = e.space_id
+    JOIN {schema}.messages m ON m.project_id = s.project_id
+        AND m.conversation_key = e.conversation_key
+        AND m.message_id = hit.message_id
+        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+    WHERE {visible}
+    ORDER BY hit.n, m.message_seq, m.chunk_seq"""
+
+
+def find_message(schema: str, visible: str) -> str:
+    return f"""WITH hit AS (
+        SELECT DISTINCT ON (e.space_id, m.conversation_key)
+               m.project_id, m.conversation_key, m.message_seq,
+               e.space_id, e.id AS episode_id, e.topic_ids
+        FROM {schema}.messages m
+        JOIN {schema}.episodes e
+            ON e.conversation_key = m.conversation_key
+            AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+        JOIN {schema}.spaces s
+            ON s.id = e.space_id AND s.project_id = m.project_id
+        WHERE m.message_id = %s AND {visible}
+        ORDER BY e.space_id, m.conversation_key, m.message_seq DESC
+        LIMIT 2)
+    SELECT {MESSAGE_COLS}, hit.space_id, hit.episode_id, hit.topic_ids
+    FROM hit JOIN {schema}.messages m
+      ON (m.project_id, m.conversation_key, m.message_seq) =
+         (hit.project_id, hit.conversation_key, hit.message_seq)
+    ORDER BY hit.space_id, hit.conversation_key, m.chunk_seq"""
+
+
+def conversation_messages(schema: str, visible: str) -> str:
+    covered = f"""SELECT 1 FROM {schema}.episodes e
+        JOIN {schema}.spaces s ON s.id = e.space_id
+        WHERE s.project_id = m.project_id AND e.conversation_key = m.conversation_key
+          AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end AND {visible}"""
+    return f"""WITH visible AS (
+        SELECT DISTINCT m.project_id, m.conversation_key, m.message_seq
+        FROM {schema}.messages m
+        WHERE m.conversation_key = %s AND EXISTS ({covered})),
+    page AS (
+        SELECT * FROM visible ORDER BY message_seq DESC LIMIT %s)
+    SELECT n.projects, {MESSAGE_COLS}
+    FROM (SELECT count(DISTINCT project_id) AS projects FROM visible) n
+    LEFT JOIN page ON true
+    LEFT JOIN {schema}.messages m
+      ON (m.project_id, m.conversation_key, m.message_seq) =
+         (page.project_id, page.conversation_key, page.message_seq)
+    ORDER BY m.message_seq, m.chunk_seq"""
+
+
+def find_episode(schema: str, visible: str) -> str:
+    return f"""SELECT {_EPISODE_COLS}
+    FROM {schema}.episodes e JOIN {schema}.spaces s ON s.id = e.space_id
+    WHERE e.id = %s AND e.episode_summary <> '' AND {visible}"""
+
+
+def message_hits(
+    schema: str,
+    space_ids: list[str] | None,
+    query: str | list[float],
+    top_k: int,
+    filters: list[TopicFilter] | None,
+    *,
+    turns: bool = False,
+) -> tuple[str, list[Any]]:
+    covering, params = covering_episode(schema, space_ids)
+    time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
+    if isinstance(query, str):
+        return _text_rows(schema, covering, time_clause), [f"{schema}.zh", query, *params, top_k]
+    statement = _vector_turns if turns else _vector_rows
+    vector = vector_text(query)
+    return statement(schema, covering, time_clause), [vector, *params, vector, top_k]
+
+
+# ---------- Episode and message storage, embedding updates ----------
+
+
+def get_episodes(schema: str) -> str:
+    return f"SELECT {_EPISODE_COLS} FROM {schema}.episodes e WHERE e.id = ANY(%s)"
+
+
+def episode_messages(schema: str) -> str:
+    return f"""SELECT {MESSAGE_COLS}
+    FROM {schema}.episodes e
+    JOIN {schema}.spaces s ON s.id = e.space_id
+    JOIN {schema}.messages m ON m.project_id = s.project_id
+        AND m.conversation_key = e.conversation_key
+        AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end
+    WHERE e.id = %s ORDER BY m.message_seq, m.chunk_seq"""
+
+
+def update_episode(schema: str) -> str:
+    return f"""UPDATE {schema}.episodes SET episode_summary = %s, embedding = %s::vector
+    WHERE id = %s"""
+
+
+def pending_message_vectors(schema: str) -> str:
+    return f"""SELECT {MESSAGE_COLS} FROM {schema}.messages m
+    WHERE m.embed_status IN ('pending', 'failed') AND m.embed_attempt < %s
+    ORDER BY m.update_time, m.id LIMIT %s"""
+
+
+def set_message_vector(schema: str) -> str:
+    return f"""UPDATE {schema}.messages
+    SET embedding = %s::vector, embed_status = %s,
+        embed_attempt = embed_attempt + 1, update_time = clock_timestamp()
+    WHERE id = %s AND embed_status IN ('pending', 'failed')"""
+
+
+def pending_turns(schema: str) -> str:
+    return f"""SELECT m.project_id, m.conversation_key, m.turn_seq
+    FROM {schema}.messages m
+    WHERE m.turn_embed_status IN ('pending', 'failed')
+      AND m.turn_embed_attempt < %s
+    GROUP BY m.project_id, m.conversation_key, m.turn_seq
+    ORDER BY min(m.update_time), m.project_id, m.conversation_key, m.turn_seq
+    LIMIT %s"""
+
+
+def set_turn_vector(schema: str) -> str:
+    return f"""UPDATE {schema}.messages
+    SET turn_embedding = %s::vector, turn_embed_status = %s,
+        turn_embed_attempt = turn_embed_attempt + 1,
+        update_time = clock_timestamp()
+    WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
+      AND turn_embed_status IN ('pending', 'failed')
+      AND turn_embed_attempt < %s"""
+
+
+def turn_messages(schema: str) -> str:
+    return f"""SELECT {MESSAGE_COLS} FROM {schema}.messages m
+    WHERE m.project_id = %s AND m.conversation_key = %s AND m.turn_seq = %s
+    ORDER BY m.message_seq, m.chunk_seq"""
+
+
+def delete_messages(schema: str) -> str:
+    return f"""DELETE FROM {schema}.messages
+    WHERE project_id = %s AND conversation_key = %s AND message_id = ANY(%s)
+    RETURNING message_seq"""
+
+
+# ---------- Add job claims, leases and retries ----------
+
+
+JOB_FIELDS = tuple(AddJob.model_fields)
+
+
+def task_jobs(schema: str) -> str:
+    return f"""SELECT {", ".join(JOB_FIELDS)} FROM {schema}.add_jobs
+    WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id"""
+
+
+def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
+    # The stage is a literal, not a parameter, so the plan uses the partial claim index.
+    # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
+    # only that it failed), so later Episodes of its conversation wait on it at the failed
+    # stage and above. An expired lease is claimed again without counting as a failure;
+    # SKIP LOCKED keeps claims apart. user_inflight_limit caps how many jobs one user
+    # holds at once, so a bulk import cannot occupy every thread.
+    gate = ""
+    if stage != AddStage.EXTRACT:
+        # The previous Episode is the one episodes.previous_episode_id names.
+        gate = f"""JOIN {schema}.episodes e ON e.id = j.episode_id
+            LEFT JOIN {schema}.add_jobs p ON p.episode_id = e.previous_episode_id
+            WHERE (p.episode_id IS NULL
+                   OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
+                   OR (p.stage = {int(AddStage.FAILED)}
+                       AND COALESCE(p.failed_stage, 0) > {int(stage)}))
+              AND"""
+    busy_cte = ""
+    busy_filter = ""
+    if limit_inflight:
+        busy_cte = f"""busy AS (
+                    SELECT user_id FROM {schema}.add_jobs
+                    WHERE lease_until > now()
+                    GROUP BY user_id HAVING count(*) >= %(inflight_limit)s
+                ),
+                """
+        busy_filter = "AND j.user_id NOT IN (SELECT user_id FROM busy)"
+    return f"""WITH {busy_cte}claimable AS (
+        SELECT j.episode_id FROM {schema}.add_jobs j
+        {gate or "WHERE"} j.stage = {int(stage)}
+          AND (j.lease_until IS NULL OR j.lease_until < now())
+          AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
+          {busy_filter}
+        ORDER BY j.accept_time, j.episode_id
+        LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
+    UPDATE {schema}.add_jobs j
+    SET lease_token = %(token)s, lease_until = now() + %(lease)s, update_time = now(),
+        stage_events = j.stage_events || jsonb_build_object(
+            'event', 'claimed', 'at', clock_timestamp(),
+            'stage', %(label)s::text, 'attempt', j.attempt,
+            'detail', jsonb_build_object('label', %(label)s::text,
+                                         'token', %(token)s::text))
+    FROM claimable WHERE j.episode_id = claimable.episode_id
+    RETURNING {", ".join(f"j.{name}" for name in JOB_FIELDS)}"""
+
+
+_HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
+    AND lease_until > now()"""
+
+
+def advance_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+    SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
+        organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
+        failed_stage = NULL, lease_token = NULL, lease_until = NULL,
+        next_retry_time = NULL, update_time = now()
+    {_HELD_JOB}"""
+
+
+def fail_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+    SET attempt = attempt + 1,
+        stage = CASE WHEN attempt + 1 >= %s THEN {int(AddStage.FAILED)}
+                     ELSE stage END,
+        failed_stage = CASE WHEN attempt + 1 >= %s THEN stage
+                            ELSE failed_stage END,
+        error = %s, lease_token = NULL, lease_until = NULL,
+        next_retry_time = NULL, update_time = now()
+    {_HELD_JOB}"""
+
+
+def retry_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+    SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,
+        stage = CASE WHEN %s AND attempt + 1 >= %s
+                     THEN {int(AddStage.FAILED)} ELSE stage END,
+        failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
+                            ELSE failed_stage END,
+        error = %s, drafts = %s, organize_result = %s,
+        lease_token = NULL, lease_until = NULL,
+        next_retry_time = now() + %s, update_time = now()
+    {_HELD_JOB}"""
+
+
+# ---------- Episode closure and splitting ----------
+
+
+def due_jobs(schema: str) -> str:
+    return f"""SELECT episode_id FROM {schema}.add_jobs
+    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND close_due_time <= now()
+    ORDER BY close_due_time, episode_id LIMIT %s"""
+
+
+def open_jobs(schema: str, space_id: str, conversation_key: str | None) -> tuple[str, list[Any]]:
+    where, params = "space_id = %s", [space_id]
+    if conversation_key is not None:
+        where += " AND conversation_key = %s"
+        params.append(conversation_key)
+    return (
+        f"""SELECT episode_id FROM {schema}.add_jobs
+    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND {where}
+    ORDER BY accept_time, episode_id""",
+        params,
+    )
+
+
+def close_jobs(schema: str, chosen: str) -> str:
+    return f"""WITH due AS ({chosen} FOR UPDATE SKIP LOCKED)
+    UPDATE {schema}.add_jobs j
+    SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL, update_time = now()
+    FROM due WHERE j.episode_id = due.episode_id RETURNING j.episode_id"""
+
+
+def lock_split_job(schema: str) -> str:
+    return f"SELECT 1 FROM {schema}.add_jobs WHERE episode_id = %s FOR UPDATE"
+
+
+def shrink_episode(schema: str) -> str:
+    return f"""UPDATE {schema}.episodes
+        SET message_seq_start = %s, message_seq_end = %s, first_chat_time = %s,
+            last_chat_time = %s
+        WHERE id = %s"""
+
+
+def insert_episodes(schema: str) -> str:
+    return f"""INSERT INTO {schema}.episodes (id, space_id, conversation_key,
+            message_seq_start, message_seq_end, previous_episode_id,
+            first_chat_time, last_chat_time) VALUES %s"""
+
+
+def insert_split_jobs(schema: str) -> str:
+    return f"""INSERT INTO {schema}.add_jobs (stage, user_id, task_ids,
+            drafts, organize_result, topic_ids, episode_id, space_id,
+            conversation_key, accept_time, stage_events)
+        VALUES %s"""
+
+
+def relink_episodes(schema: str) -> str:
+    return f"""UPDATE {schema}.episodes SET previous_episode_id = %s
+        WHERE previous_episode_id = %s AND NOT (id = ANY(%s))"""
