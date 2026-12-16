@@ -10,7 +10,7 @@ test('Grok compatibility callbacks cannot create a second host, authorize or rec
  for(const agent of ['claude-code','cursor-cli'])for(const event of ['SessionStart','UserPromptSubmit','PreToolUse','Stop']){
   const input={hook_event_name:event,session_id:'native',sessionId:'native',cwd:'/project',prompt:'test'};
   await processHook(agent,input,{env:{GROK_SESSION_ID:'native'},request});
-  await processHook(agent,{...input,transcript_path:'/home/user/.grok/agent-host/projects/project/agent-transcripts/native/native.jsonl'},{env:{},request});
+  await processHook(agent,{...input,transcript_path:'/fixtures/agent-home/.grok/agent-host/projects/project/agent-transcripts/native/native.jsonl'},{env:{},request});
  }
  assert.deepEqual(seen,[]);
 });
