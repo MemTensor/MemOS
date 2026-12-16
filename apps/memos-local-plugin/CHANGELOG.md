@@ -5,6 +5,10 @@ for the full per-commit history use `git log` or the GitHub releases page.
 
 ## Index
 
+- Unreleased — Support DSH `0.3.0-rc.1` and `0.3.0-rc.2`. Automatic recall
+  follows the current step's selected model after a switch and preserves
+  request-series boundaries when adding memory context.
+
 - Unreleased — Pin the packaged tsx runtime to the validated 4.21.0 so
   fresh DSH profile installs retain the reviewed esbuild 0.27.7 build policy.
   Verified a source-tarball installation and a real local-model memory

@@ -35,7 +35,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
     ok: true,
     json: async () => ({
-      name: decodeURIComponent(new URL(url).pathname.slice(1)).replace(/\/0\.2\.2-rc\.\d+$/, ""),
+      name: decodeURIComponent(new URL(url).pathname.split("/")[1]!),
       peerDependencies: hostCordis ? { "@deepseek-ai/cordis": hostCordis } : undefined,
     }),
   })));
@@ -59,6 +59,20 @@ describe("DSH compatibility fixture dependency selection", () => {
       await import("../../../scripts/check-dsh-compatibility.mjs");
       expect(writtenManifest?.devDependencies).toMatchObject({
         "@deepseek-ai/cordis": "4.1.0",
+        "@deepseek-ai/dsh-agent": version,
+        "@deepseek-ai/dsh-session-format-v3-to-v4": version,
+      });
+    },
+  );
+
+  it.each(["0.3.0-rc.1", "0.3.0-rc.2"])(
+    "pins %s to Cordis 4.2 and its own session codec",
+    async (version) => {
+      hostCordis = "~4.2.0";
+      process.argv[2] = version;
+      await import("../../../scripts/check-dsh-compatibility.mjs");
+      expect(writtenManifest?.devDependencies).toMatchObject({
+        "@deepseek-ai/cordis": "4.2.1",
         "@deepseek-ai/dsh-agent": version,
         "@deepseek-ai/dsh-session-format-v3-to-v4": version,
       });
