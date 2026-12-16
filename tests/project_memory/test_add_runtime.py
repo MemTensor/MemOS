@@ -283,7 +283,8 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
 
-    def interrupt(_hub, _plan):
+    def interrupt(_hub, _plan, *, store, embedder):
+        assert embedder is runtime.embedder
         raise ConnectionError("worker stopped after durable Topic assignment")
 
     with monkeypatch.context() as patch:

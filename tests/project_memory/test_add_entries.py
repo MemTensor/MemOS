@@ -111,7 +111,7 @@ def _lane_hub():
                 if text.startswith("Pool size")
                 else [{**draft, "kind": "timeline"},
                       {**draft, "kind": "experience",
-                       "card": {"task_intent": "pool", "problem": text, "principle": text}}]
+                       "card": {"task": "pool", "problem": text, "apply_steps": text}}]
             )  # fmt: skip
             return extract_reply(
                 scope, {"episode_summary": "connection pool sizing " + text, "drafts": drafts}
@@ -134,7 +134,7 @@ def _lane_hub():
             (row,) = inputs["decisions"]
             return {"results": [{"n": 1, "decision_id": row["id"], "action": "reaffirm"}]}
         if scope == "exp.merge":
-            return {"action": "add"}
+            return [{"action": "add", "target_id": None, "card": None, "reason": "new"}]
         if scope == "draft.repair":
             return {"draft": inputs["draft"]}
         if scope == "episode.metadata":
@@ -223,7 +223,7 @@ def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space
     assert sorted(t["content"] for t in topic["timeline"]) == sorted(
         [first, second, "member 新增结论「Pool size is 8 connections.」"]
     )
-    assert sorted(e["card"]["principle"] for e in topic["experiences"]) == sorted([first, second])
+    assert sorted(e["card"]["apply_steps"] for e in topic["experiences"]) == sorted([first, second])
     assert topic["version"] == before["version"]  # entries never move the Topic version
     assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged
 
@@ -292,3 +292,65 @@ def test_a_deleted_topic_ends_the_job_failed_at_once(add_store, project_db, spac
     status = acceptance.status("t1", "member")
     assert status["status"] == "failed"
     assert status["memory_views"]["project"]["error"]["reason"] == "SPACE_CLEARED"
+
+
+def test_shared_experience_insert_and_repeated_updates(add_store, space):
+    from memos.project_memory.add_attachment import refresh_topic_plan
+    from memos.project_memory.add_commit import _write_topics
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_experience_batches import Hub, action, plan_with
+
+    plan = plan_with()
+    plan.update(space_id=space, attachment={"created_topic_ids": []})
+    with add_store.transaction() as cur:
+        for a in plan["assignments"]:
+            cur.execute(
+                """INSERT INTO topics (id,space_id,topic_name,topic_summary,topic_description,first_chat_time,last_chat_time)
+              VALUES (%s,%s,'test','','',now(),now())""",
+                (a["topic"]["id"], space),
+            )
+    hub = Hub(lambda ids: [action(ids[0])])
+    for n in range(3):
+        for a in plan["assignments"]:
+            ep = a["episodes"][0]
+            ep["space_id"] = space
+            ep["drafts"][0].update(
+                draft_id=f"d{n}",
+                card={"task": "pool", "problem": "timeout", "apply_steps": "inspect"},
+                content="pool",
+            )
+        changes = prepare_merge(hub, refresh_topic_plan(add_store, plan))
+        with add_store.transaction() as cur:
+            _, _, failures = _write_topics(cur, changes, {}, "2026-12-10T00:00:00Z", f"commit-{n}")
+            assert not failures
+            cur.execute(
+                "SELECT topic_ids,version,extra FROM project_entries WHERE entry_type='experience'"
+            )
+            (row,) = cur.fetchall()
+            assert set(row["topic_ids"]) == {"A", "B"}
+            assert row["version"] == n + 1
+            assert len(row["extra"]["sources"]) == n + 1
+
+
+def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
+    from memos.project_memory.entry_recall import recall_entries
+
+    with add_store.transaction() as cur:
+        for prefix, topics in [("own", ["A", "C"]), ("other", ["C"]), ("staged", [])]:
+            for index in range(14):
+                cur.execute(
+                    """INSERT INTO project_entries
+                    (id, topic_ids, space_id, entry_type, content, chat_time)
+                    VALUES (%s,%s,%s,'experience','pool',now())""",
+                    (f"{prefix}-{index}", topics, space),
+                )
+        for group, prefix in [("assigned", "own"), ("other", "other")]:
+            rows = recall_entries(
+                cur,
+                schema=add_store.schema_name,
+                space_id=space,
+                draft={"kind": "experience", "content": "pool"},
+                topic_ids=["A", "B"],
+                experience_scope=group,
+            )
+            assert len(rows) == 12 and all(row["id"].startswith(prefix) for row in rows)

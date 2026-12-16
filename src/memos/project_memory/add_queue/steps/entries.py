@@ -60,12 +60,25 @@ def _failed_drafts(changeset: dict, failures: list[dict[str, Any]]) -> list[dict
     return list(out.values())
 
 
-def _mark_committed(plan: dict, failed_ids: set[str]) -> dict:
+def _mark_committed(
+    plan: dict,
+    failed_ids: set[str],
+    written: dict | None = None,
+    failed_entries: set[str] | None = None,
+) -> dict:
     """Mark every plan draft except the failed ones as committed (S2 only repairs those)."""
     for assignment in plan.get("assignments") or []:
         for episode in assignment.get("episodes") or []:
             for draft in episode.get("drafts") or []:
-                draft["committed"] = draft.get("draft_id") not in failed_ids
+                did = draft.get("draft_id")
+                draft["committed"] = did not in failed_ids
+                item = (written or {}).get(did, {})
+                if not draft["committed"] and item.get("kind") == "experience":
+                    entries = set(item["entries"])
+                    failed = entries.intersection(failed_entries or ())
+                    committed = set(draft.get("committed_entry_ids", ()))
+                    draft["committed_entry_ids"] = sorted(committed | (entries - failed))
+                    draft["retry_entry_ids"] = sorted(failed)
     return plan
 
 
@@ -90,7 +103,7 @@ class EntryStep(AddStep):
             plan = attach_metadata(self.ctx.hub, plan)
         plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
         changeset = index_changeset(
-            prepare_merge(self.ctx.hub, plan),
+            prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),
             self.ctx.embedder,
             self.ctx.dim,
             model_id=self.ctx.embedding_model_id,
@@ -127,7 +140,12 @@ class EntryStep(AddStep):
         # The committed entries stand; the failed drafts go back to S2 for a targeted repair
         # and S3 hands them to S4 again. advance_job already moved the job to DONE, so the
         # stage is moved back here (and the attempted round is kept in organize_result.retry).
-        plan = _mark_committed(data.get("topic_plan") or {}, {d["draft_id"] for d in drafts})
+        plan = _mark_committed(
+            data.get("topic_plan") or {},
+            {d["draft_id"] for d in drafts},
+            result.data["changeset"].get("draft_entries"),
+            {eid for failure in failures for eid in failure.get("entry_ids") or []},
+        )
         cur.execute(
             sql.RETRY_ENTRIES,
             (

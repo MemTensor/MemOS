@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from memos.log import get_logger
 from memos.project_memory.add_evidence import anchor_keys, collect_anchors, unwitnessed_tokens
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.config import enabled_entry_types
+from memos.project_memory.config import all_decisions, enabled_entry_types
 from memos.project_memory.judge import ModelError
 
 from . import decision, experience, gates, summary, timeline
@@ -174,6 +174,8 @@ def _kind(
             schema_error = True
             continue
         schema_error = False
+        if kind == decision.KIND and all_decisions():
+            raw = decision.expand_rules(raw)
         drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
         # nor is it fed back.
@@ -301,7 +303,7 @@ def _gate_timelines(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tup
 
 
 def _gate_experiences(
-    hub: ModelHub, drafts: list[dict], notes: list[dict]
+    hub: ModelHub, drafts: list[dict], notes: list[dict], sources: list[dict]
 ) -> tuple[list[dict], int]:
     """Drop experience cards with no reusable practice or no support in this Episode.
 
@@ -313,7 +315,7 @@ def _gate_experiences(
         return drafts, 0
     answers = judge(
         gates.EXPERIENCE_SCOPE,
-        gates.experience_state(experiences),
+        gates.experience_state(experiences, sources),
         gates.experience_questions(experiences),
     )
     kept = []
@@ -329,6 +331,10 @@ def _gate_experiences(
                 }
             )
             continue
+        if draft["kind"] == "experience" and draft["card"].get("why"):
+            answer = answers.get(f"why:{draft['draft_id']}")
+            if answer is None or not answer.is_yes:
+                draft["card"]["why"] = None
         kept.append(draft)
     return kept, len(drafts) - len(kept)
 
@@ -641,7 +647,7 @@ def extract_episode(
             dropped + len(drafts),
         )
     _witness_validations(drafts, messages, getattr(hub, "judge", None))
-    drafts, gated = _gate_experiences(hub, drafts, notes)
+    drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
     result.update(
         episode_summary=summary_text if drafts else "",

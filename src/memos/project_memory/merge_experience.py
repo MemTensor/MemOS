@@ -1,11 +1,10 @@
-"""Experience merge: one experience draft against the cards of its Topic and of recalled ones.
-
-`exp.merge` names the card this draft confirms, updates or refutes; the domain rule in
-`experience` applies it, and the exported card keeps its history.
-"""
+"""Merge each experience draft once across its assigned Topics and recalled cards."""
 
 from __future__ import annotations
 
+import contextvars
+
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -19,21 +18,26 @@ from .add_entry_fields import (
     experience_user_id,
     experience_version,
 )
+from .config import experience_prefilter_enabled
+from .entry_recall import DEFAULT_LIMIT
 from .judge import ModelError, noul
-from .merge_common import _submitters, citation_keys, rejected_keys
+from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .types import (
     CARD_FIELDS,
     EXP_ACTIONS,
     EXP_ADD,
     EXP_CANDIDATE,
+    EXP_CONFIRM,
     EXP_FAILED,
     EXP_REFUTE,
     EXP_UPDATE,
     EXP_VERIFIED,
+    MERGE_CARD_FIELDS,
     ROLE_MEMBER,
     Episode,
     ExperienceCard,
     Msg,
+    time_key,
 )
 
 
@@ -46,7 +50,7 @@ def _card_from(item: dict, episode: dict, topic_id: str) -> ExperienceCard:
     return ExperienceCard(
         id=item["id"],
         space_id=episode["space_id"],
-        topic_ids=[topic_id],
+        topic_ids=list(item.get("topic_ids") or [topic_id]),
         **{key: deepcopy(card[key]) for key in CARD_FIELDS if key in card},
         exp_status=experience_status(item),
         node_status="archived" if experience_retired(item) else "activated",
@@ -110,10 +114,18 @@ class _ExperienceSnapshot:
         }
 
 
-_SAME_PRACTICE = (
-    "`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是不是在讲同一项可复用的做法？"
-    "任务相同、做法不同（例如两种排查手段）答 no；做法相同，或只是补充证据、结果不同，答 yes。"
-)
+_SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是否存在潜在的经验更新关系？
+
+先比较 task 和 problem。问题明确不同答 no。任务相近且问题相同，即使适用条件不同也答 yes。
+其余情况满足以下任一条件答 yes：
+1. 描述相同的做法或解决方案。
+2. 新经验对旧经验的做法进行补充、细化、改进或纠正。
+3. 新经验补充了旧经验的验证结果、适用条件、限制或失败案例。
+4. 新经验提供了可能推翻旧经验的证据。
+
+不要仅凭所属 Topic、具体路径或措辞判断。
+
+本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
 
 _MERGE_KEEP = (
     "`proposal` 是把这张新经验卡并入 `existing` 后的结果。它是否保留了新旧两边的全部证据，"
@@ -133,7 +145,7 @@ def _card_view(card: ExperienceCard) -> dict:
 def _relevant_cards(
     hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
 ) -> list[ExperienceCard]:
-    """The cards about the same practice. Only an explicit no excludes one."""
+    """Keep potential updates, including corrections. Only an explicit no excludes a card."""
     judge = getattr(hub, "judge", None)
     if judge is None or not candidates:
         return candidates
@@ -164,51 +176,103 @@ def _merge_gate(
     return "keep" not in rejected_keys(judge, "exp.gate", state, {"keep": noul(_MERGE_KEEP)})
 
 
+_BATCH_SIZE = 10
+_MAX_WORKERS = 4
+
+
+def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> list[dict]:
+    """Reject a partial/invalid batch before any of its actions reach the evidence guard."""
+    if not isinstance(replies, list) or not replies:
+        raise ModelError("exp.merge returned no actions")
+    seen = set()
+    for reply in replies:
+        if not isinstance(reply, dict) or set(reply) != {"action", "target_id", "card", "reason"}:
+            raise ModelError("exp.merge returned an incomplete action")
+        action, target, merged = reply["action"], reply["target_id"], reply["card"]
+        if (
+            action not in EXP_ACTIONS
+            or not isinstance(reply["reason"], str)
+            or not reply["reason"].strip()
+        ):
+            raise ModelError("exp.merge returned an invalid action or reason")
+        if action == EXP_ADD and target is None:
+            if len(replies) != 1:
+                raise ModelError("ordinary add cannot accompany a match")
+        elif not isinstance(target, str) or not target or target in seen:
+            raise ModelError("exp.merge returned a duplicate or invalid target")
+        elif target not in ids:
+            if not retry or action == EXP_ADD:
+                raise ModelError("exp.merge returned an out-of-batch target")
+            # Never let the model address another batch. A still-missing target
+            # goes through guard()'s separate-add fallback after one retry.
+            reply["target_id"] = None
+        seen.add(target)
+        if action in (EXP_CONFIRM, EXP_ADD):
+            if merged is not None:
+                raise ModelError("add/confirm require a null card")
+            continue
+        if not isinstance(merged, dict) or set(merged) != set(MERGE_CARD_FIELDS):
+            raise ModelError("exp.merge returned an incomplete card")
+        if any(
+            not isinstance(merged[k], str) or not merged[k].strip()
+            for k in ("task", "problem", "apply_steps")
+        ):
+            raise ModelError("exp.merge omitted a required card field")
+        if any(
+            merged[k] is not None and not isinstance(merged[k], str)
+            for k in ("apply_conditions", "failed_attempt", "why", "validation")
+        ):
+            raise ModelError("exp.merge returned invalid card text")
+    return replies
+
+
+def _merge_batch(hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard]) -> list[dict]:
+    ids = {candidate.id for candidate in batch}
+    try:
+        return _validate_batch(experience.merge(hub, card, batch), ids)
+    except ModelError:
+        return _validate_batch(experience.merge(hub, card, batch), ids, retry=True)
+
+
 def _merge_replies(
     hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
 ) -> list[dict]:
-    """The model's merge answer, one per card this lesson touches.
-
-    The first call sees every relevant card. When it names one, each other card is asked
-    about on its own, so a lesson that confirms one practice and updates another is not
-    reduced to the first. A card the second call does not name is left alone.
-    """
     if not candidates:
         return [{"action": EXP_ADD}]
-    replies = [experience.merge(hub, card, candidates)]
-    named = replies[0].get("target_id")
-    if not any(candidate.id == named for candidate in candidates):
-        return replies
-    for candidate in candidates:
-        if candidate.id == named:
-            continue
-        reply = experience.merge(hub, card, [candidate])
-        if reply.get("target_id") == candidate.id:
-            replies.append(reply)
-    return replies
+    if len(candidates) <= _BATCH_SIZE:
+        return _merge_batch(hub, card, candidates)
+    with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
+        futures = [
+            pool.submit(
+                contextvars.copy_context().run,
+                _merge_batch,
+                hub,
+                card,
+                candidates[i : i + _BATCH_SIZE],
+            )
+            for i in range(0, len(candidates), _BATCH_SIZE)
+        ]
+        # Consume in candidate order, regardless of which worker finishes first.
+        return [reply for future in futures for reply in future.result()]
 
 
 def _prepare_experience(
     hub: ModelHub,
-    snapshot: dict,
     episode: dict,
     draft: dict,
-    *,
-    recalled: list[tuple[str, dict, dict]] | None = None,
-    touched: set[str] | None = None,
-    warnings: list[str] | None = None,
-) -> None:
-    """Merge one experience draft into its Topic; `touched` receives the ids of the cards
-    this draft added or revised, for the entry-level retry."""
-    topic_id = snapshot["id"]
+    topic_ids: list[str],
+    rows: dict[str, dict],
+    candidates: list[ExperienceCard],
+    anchors: list[dict],
+    warnings: list[str],
+) -> dict[str, dict]:
+    """Apply one draft to a detached set of cards. Return only the changed rows."""
     payload = draft.get("card") or {}
     raw = {
-        key: experience.redact(str(payload[key]))
-        for key in CARD_FIELDS
-        if key != "anchors" and payload.get(key)
+        key: experience.redact(str(payload[key])) for key in MERGE_CARD_FIELDS if payload.get(key)
     }
-    raw.setdefault("task_intent", episode.get("episode_summary") or draft["content"])
-    raw.setdefault("principle", experience.redact(draft["content"]))
+    raw.setdefault("task", episode.get("episode_summary") or draft["content"])
+    raw.setdefault("apply_steps", experience.redact(draft["content"]))
     signal = payload.get("signal")
     if signal not in ("test", "build", "review", "user") or not payload.get("validation"):
         signal = "none"
@@ -225,66 +289,40 @@ def _prepare_experience(
     if status not in (EXP_VERIFIED, EXP_FAILED) or signal == "none":
         status = EXP_CANDIDATE
     card = ExperienceCard(
-        id=stable_entry_id("experience", f"{topic_id}:{draft['draft_id']}"),
+        id=stable_entry_id("experience", draft["draft_id"]),
         signal=signal,
         exp_status=status,
         time=draft["chat_time"],
         **raw,
     )
-    cards = [_card_from(row, episode, topic_id) for row in snapshot["experiences"]]
-    # Cards recalled from other Topics: judged with this Topic's, revised in the Topic they
-    # live in.
-    homes = {row["id"]: snapshot for row in snapshot["experiences"]}
-    for home_id, home, row in recalled or []:
-        # A recalled row must be a card: a conclusion has no `card` and is never a candidate
-        # here. Recall is filtered by kind upstream; this keeps one stray row from failing
-        # the whole merge.
-        if not isinstance(row.get("card"), dict):
-            if warnings is not None:
-                warnings.append(f"RECALL_KIND_MISMATCH:{row.get('id')}")
-            continue
-        if row["id"] not in homes:
-            homes[row["id"]] = home
-            cards.append(_card_from(row, episode, home_id))
-    candidates = [item for item in cards if item.node_status == "activated"]
-    # Only cards about the same practice are worth merging; an explicit no drops one.
-    candidates = _relevant_cards(hub, card, candidates)
+    if experience_prefilter_enabled():
+        candidates = _relevant_cards(hub, card, candidates)
     replies = _merge_replies(hub, card, candidates)
+    by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
-    applied: set[str] = set()
-    added = False
+    # A plain add reports a miss in one batch. An evidence veto requires a separate
+    # card even if another batch matched. Keep all opposed targets for their sources.
+    separate = False
     for reply in replies:
-        action = reply.get("action")
-        if action not in EXP_ACTIONS:
-            raise ModelError("M05 returned an invalid Experience action")
-        target = next((item for item in candidates if item.id == reply.get("target_id")), None)
-        merged = reply.get("card") if isinstance(reply.get("card"), dict) else None
+        action = reply["action"]
+        target = by_id.get(reply.get("target_id"))
+        if action == EXP_ADD and target is None:
+            continue
+        merged = reply["card"]
         if merged:
             merged = {
-                key: experience.redact(val)
-                for key, val in merged.items()
-                if key in CARD_FIELDS and key != "anchors" and isinstance(val, str)
+                key: experience.redact(val) for key, val in merged.items() if isinstance(val, str)
             }
         action, guard_reason = experience.guard(action, card, target, merged)
         if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
-            # The merge would drop or invent evidence: keep the existing card and add this one.
-            if warnings is not None:
-                warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
-            if added:
-                continue
-            action, merged, target = EXP_ADD, None, None
-        if action in (EXP_ADD, "add_opposed"):
-            # One new card at most: it is this lesson itself, not a per-target copy.
-            if added:
-                continue
-            added = True
-        elif target is not None:
-            if target.id in applied:
-                continue
-            applied.add(target.id)
-        operations.append((action, target, merged, reply.get("reason") or guard_reason))
-    if not operations:
-        operations = [(EXP_ADD, None, None, "")]
+            warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
+            separate = True
+            continue
+        operations.append((action, target, merged, reply["reason"] or guard_reason))
+    # A prior successful match still suppresses ordinary adds on a partial retry.
+    missed = not operations and not draft.get("committed_entry_ids")
+    if missed or (separate and not any(op[0] == "add_opposed" for op in operations)):
+        operations.append((EXP_ADD, None, None, ""))
     reference = draft["source_refs"][0]
     author = draft["authors"][0]
     evidence = {
@@ -298,11 +336,11 @@ def _prepare_experience(
         # Based on the Agent's <experience_note> and not verified by a result: the evidence says
         # so. A test, build, review or member signal is stronger and stays the signal.
         evidence["signal"] = "agent_note"
-    scratch = _ExperienceSnapshot(cards, evidence)
+    scratch = _ExperienceSnapshot(candidates, evidence)
     legacy = Episode(
         id=episode["id"],
         space_id=episode["space_id"],
-        topic_ids=[topic_id],
+        topic_ids=topic_ids,
         conversation_id=episode.get("conversation_id") or "",
         messages=[
             Msg(
@@ -314,37 +352,138 @@ def _prepare_experience(
             ),
         ],
     )
+    added = card.id in draft.get("committed_entry_ids", ())
     for action, target, merged, reason in operations:
-        experience.apply(scratch, legacy, card, action, target, merged, reason)
+        if action in (EXP_ADD, "add_opposed"):
+            if added:
+                if target is not None:
+                    experience.record_opposition(scratch, legacy, card, target)
+                continue
+            added = True
+        # A pending addition must not downgrade the evidence of a different target.
+        experience.apply(scratch, legacy, deepcopy(card), action, target, merged, reason)
     # The new card, or every card this draft confirmed, updated or refuted, gains its citations.
     cited_ids = {
         card.id if action in (EXP_ADD, "add_opposed") else target.id
         for action, target, _merged, _reason in operations
         if action in (EXP_ADD, "add_opposed") or target is not None
     }
+    changed = {}
     for key, updated in scratch.cards.items():
         if key not in scratch.modified:
             continue
+        prior = rows.get(key, {})
         result = scratch.export(updated)
-        home = homes.get(key, snapshot)
-        rows = list(home["experiences"])
-        index = next((i for i, row in enumerate(rows) if row["id"] == key), None)
-        prior = rows[index] if index is not None else {}
+        result["topic_ids"] = list(prior.get("topic_ids", topic_ids))
+        if "row_version" in prior:
+            result["row_version"] = prior["row_version"]
         cited = draft.get("citations") or [] if key in cited_ids else []
         if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
             result["citations"] = citations
-        keys = set(prior.get("anchor_keys") or []) | set(citation_keys(citations, snapshot, home))
+            locations = list(dict.fromkeys(updated.anchors))
+            for anchor in cited_anchors(citations, *anchors):
+                location = anchor.get("path") or anchor.get("qualified_name") or anchor.get("route")
+                if location and location not in locations:
+                    locations.append(location)
+                if len(locations) >= experience.MAX_ANCHORS:
+                    break
+            result["card"]["anchors"] = locations[: experience.MAX_ANCHORS]
+        keys = set(prior.get("anchor_keys") or []) | set(citation_keys(citations, *anchors))
         if keys:
             result["anchor_keys"] = sorted(keys)
-        if home is not snapshot:
-            # A revised card of another Topic now also belongs to this Episode's Topic.
-            result["topic_ids"] = list(
-                dict.fromkeys([*(result.get("topic_ids") or [home["id"]]), topic_id])
-            )
-        if index is None:
-            rows.append(result)
+        changed[key] = result
+    return changed
+
+
+def prepare_experiences(
+    hub: ModelHub,
+    assignments: list[dict],
+    topics: dict[str, dict],
+    recalled: dict[str, dict],
+    *,
+    mode: str,
+    warnings: list[str],
+    revised: dict[str, set[str]],
+) -> dict[str, dict]:
+    """One canonical row per entry, one write owner, and one ordered pass over drafts."""
+    work = {}
+    scopes: dict[str, list[str]] = {}
+    hits: dict[str, dict[str, None]] = {}
+    for assignment in assignments:
+        tid = assignment["topic"]["id"]
+        for ep in assignment["episodes"]:
+            for draft in ep["drafts"]:
+                if draft["kind"] != "experience" or draft.get("committed"):
+                    continue
+                did = draft["draft_id"]
+                work[did] = (ep, draft)
+                scope = scopes.setdefault(did, [])
+                if tid not in scope:
+                    scope.append(tid)
+                hits.setdefault(did, {}).update(
+                    dict.fromkeys(assignment.get("recall", {}).get(did, ()))
+                )
+    if not work:
+        return {}
+    snapshots = {**topics, **recalled}
+    rows, owners, positions = {}, {}, {}
+    for tid, topic in snapshots.items():
+        for index, item in enumerate(topic.get("experiences", [])):
+            key = item["id"]
+            owners.setdefault(key, tid)
+            positions.setdefault(key, index)
+            row = rows.setdefault(key, {**item, "topic_ids": list(item.get("topic_ids") or [])})
+            members = row["topic_ids"]
+            if tid not in members:
+                members.append(tid)
+    written = {}
+    changed = {}
+    new_ids = []
+    for ep, draft in sorted(
+        work.values(),
+        key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
+    ):
+        did = draft["draft_id"]
+        scope = scopes[did]
+        # A retry must not replay an already committed action or lose an old target
+        # because its rank changed. New in-memory cards are visible to later drafts.
+        assigned = set(scope)
+        if "retry_entry_ids" in draft:
+            ids = draft["retry_entry_ids"]
+        elif mode == "recall":
+            # Earlier drafts have no DB rank yet. Count their newest shared rows
+            # against the assigned budget only; keep the independent external hits.
+            ranked = dict.fromkeys([*reversed(new_ids), *hits[did]])
+            own = [k for k in ranked if k in rows and assigned.intersection(rows[k]["topic_ids"])]
+            other = [
+                k for k in hits[did] if k in rows and assigned.isdisjoint(rows[k]["topic_ids"])
+            ]
+            ids = own[:DEFAULT_LIMIT] + other[:DEFAULT_LIMIT]
         else:
-            rows[index] = result
-        home["experiences"] = rows
-        if touched is not None:
-            touched.add(key)
+            own = [k for k, row in rows.items() if assigned.intersection(row["topic_ids"])]
+            ids = list(dict.fromkeys([*own, *hits[did]]))
+        candidates = [
+            _card_from(rows[k], ep, owners[k])
+            for k in ids
+            if k in rows and not experience_retired(rows[k])
+        ]
+        updates = _prepare_experience(
+            hub, ep, draft, scope, rows, candidates, [ep, *(snapshots[t] for t in scope)], warnings
+        )
+        for key, row in updates.items():
+            if key not in owners:
+                new_ids.append(key)
+            owner = owners.setdefault(key, scope[0])
+            if owner in recalled:
+                revised.setdefault(owner, set()).add(ep["id"])
+            rows[key] = changed[key] = row
+        written[did] = {"kind": "experience", "episode_id": ep["id"], "entries": sorted(updates)}
+    # Do not remove the unchanged copy from another Topic's diff: a removal is a DELETE.
+    for key, row in changed.items():
+        items = snapshots[owners[key]].setdefault("experiences", [])
+        index = positions.get(key)
+        if index is None:
+            items.append(row)
+        else:
+            items[index] = row
+    return written

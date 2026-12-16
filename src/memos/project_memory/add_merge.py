@@ -18,18 +18,20 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
-from .config import ENTRY_TYPE_NAMES, enabled_entry_types
+from .config import ENTRY_TYPE_NAMES, all_decisions, enabled_entry_types
+from .decision_status import plan_status
 from .judge import ModelError, fill
 from .merge_common import _extend, _identity
 from .merge_decision import _prepare_decision
-from .merge_experience import _prepare_experience
+from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
 from .types import as_list, time_key
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
+    from .add_store import PostgresAddStore
     from .judge import ModelHub
 
 
@@ -163,15 +165,8 @@ def _apply_drafts(
                 warnings=warnings,
             )
         elif draft["kind"] == "experience":
-            _prepare_experience(
-                hub,
-                topic,
-                episode,
-                draft,
-                recalled=(recall or {}).get(draft["draft_id"]) or [],
-                touched=touched,
-                warnings=warnings,
-            )
+            # Already handled once across all assignments, not once per Topic.
+            continue
         elif draft["kind"] == "timeline":
             prepare_timeline(topic, episode, draft, touched)
         written[draft["draft_id"]] = {"kind": draft["kind"], "entries": sorted(touched)}
@@ -235,11 +230,18 @@ def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple
     )
 
 
-def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | None = None) -> dict:
+def prepare_merge(
+    hub: ModelHub,
+    plan: dict,
+    *,
+    entry_types: Iterable[str] | None = None,
+    store: PostgresAddStore | None = None,
+    embedder: Callable[[list[str]], list[list[float]]] | None = None,
+) -> dict:
     """Reuse verified Drafts to prepare a detached ChangeSet; drafts of entry types that are
     not enabled (PROJECT_MEMORY_ENTRY_TYPES unless `entry_types` is given) are skipped.
 
-    New entries get stable ids (`stable_entry_id` of the Topic and the draft), so merging the
+    New entries get stable ids (experience ids depend on the draft alone), so merging the
     same drafts again proposes the same rows. Each Topic edit keeps the snapshot it was merged
     on (`basis`): an entry-lane commit diffs against it, not against what is stored by then.
     `lanes` says which entry types this change set commits and which are switched off."""
@@ -273,6 +275,19 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
+    if "decision" in enabled and all_decisions():
+        # A decision belongs to the Space, even before a Topic is assigned.
+        # Don't also feed it to legacy per-Topic merging or derive progress from it.
+        enabled = enabled - {"decision"}
+        if batch := plan_status(store, hub, out["space_id"], assignments, embedder=embedder):
+            out["decision_batch"] = batch
+            for key, row in batch["rows"].items():
+                out["draft_entries"][row["draft_id"]] = {
+                    "kind": "decision",
+                    "episode_id": row["episode_id"],
+                    "entries": [key],
+                }
+            out["kind"] = "modify"
     # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their
     # snapshots are complete, so the lane diff sees exactly the entries this change set edits.
     recalled_topics = {
@@ -281,10 +296,23 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
     recalled_basis = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
     homes, entries = _recall_index(recalled_topics)
     revised: dict[str, set[str]] = {}
+    proposals = {a["topic"]["id"]: deepcopy(a["topic"]) for a in assignments}
+    if "experience" in enabled:
+        out["draft_entries"].update(
+            prepare_experiences(
+                hub,
+                assignments,
+                proposals,
+                recalled_topics,
+                mode=plan.get("experience_mode", "all"),
+                warnings=out["warnings"],
+                revised=revised,
+            )
+        )
     for assignment in assignments:
         basis = assignment["topic"]
         is_unfiled = bool(assignment.get("topicless"))
-        proposed = deepcopy(basis)
+        proposed = proposals[basis["id"]]
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
         # The summary and description S3 generated for this Topic (attach_metadata).
@@ -298,6 +326,7 @@ def prepare_merge(hub: ModelHub, plan: dict, *, entry_types: Iterable[str] | Non
             else {
                 draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
                 for draft_id, ids in (assignment.get("recall") or {}).items()
+                if kinds.get(draft_id) == "decision"
             }
         )
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
@@ -434,7 +463,7 @@ def _metadata_text(topic: dict, limit: int, enabled: frozenset[str]) -> list[str
         reverse=True,
     )
     experiences = [
-        str((item.get("card") or {}).get("principle") or "")
+        str((item.get("card") or {}).get("apply_steps") or "")
         for item in _entries(topic, "experience", "experiences", enabled)
         if not experience_retired(item)
     ]

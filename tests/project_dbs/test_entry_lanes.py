@@ -26,7 +26,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id, write_change_set
 
 
 T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
-CARD = {"task_intent": "导出", "problem": "丢行", "principle": "先读代码"}
+CARD = {"task": "导出", "problem": "丢行", "apply_steps": "先读代码"}
 
 
 def at(minutes: float) -> datetime:
@@ -173,12 +173,12 @@ def test_experience_updates_check_the_entry_row_version(pg_db, topic):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
     changed = stored.model_copy(
-        update={"extra": ExperienceExtra(card={**CARD, "principle": "先读代码再改"})}
+        update={"extra": ExperienceExtra(card={**CARD, "apply_steps": "先读代码再改"})}
     )
     _lanes(pg_db, space, _update(topic_id, upsert_entries=[changed]))
     (current,) = _entries(pg_db, topic_id).experiences
-    assert (current.version, current.extra.card.principle) == (stored.version + 1, "先读代码再改")
-    stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "principle": "旧"})})
+    assert (current.version, current.extra.card.apply_steps) == (stored.version + 1, "先读代码再改")
+    stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "apply_steps": "旧"})})
     failures = []
     _lanes(pg_db, space, _update(topic_id, upsert_entries=[stale]), failures=failures)
     assert failures == [
@@ -189,7 +189,7 @@ def test_experience_updates_check_the_entry_row_version(pg_db, topic):
             "reason": "version_conflict",
         }
     ]
-    assert _entries(pg_db, topic_id).experiences[0].extra.card.principle == "先读代码再改"
+    assert _entries(pg_db, topic_id).experiences[0].extra.card.apply_steps == "先读代码再改"
 
 
 def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
@@ -221,24 +221,30 @@ def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
     assert [c.content for c in decisions["另一条"].conflicts] == ["x"]
 
 
-def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):
+@pytest.mark.parametrize("duplicate_id", [True, False])
+def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic, duplicate_id):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
-    # A stale version is a per-entry failure. A vector of the wrong dimension
-    # actually aborts the SQL statement and exercises the lane savepoint.
-    from psycopg2.errors import DataException
+    from psycopg2.errors import DataException, UniqueViolation
 
+    # Stale versions now return individual failures. Force a real SQL error in the
+    # experience lane to verify its savepoint still protects earlier lanes.
+    duplicate = stored.model_copy(update={"id": stable_entry_id("experience", "duplicate")})
     invalid = stored.model_copy(update={"embedding": [0.5]})
+    errors = [duplicate, duplicate] if duplicate_id else [invalid]
     conn = pg_db.pool.getconn()
     try:
         update = _update(
             topic_id,
             upsert_entries=[
                 Timeline(content="先写进展", chat_time=at(70), user_ids=[]),
-                invalid,
+                *errors,
             ],
         )
-        with pytest.raises(DataException, match="dimensions"):
+        with pytest.raises(
+            UniqueViolation if duplicate_id else DataException,
+            match=None if duplicate_id else "dimensions",
+        ):
             _lanes(pg_db, space, update, conn=conn)
         with conn.cursor() as cur:  # the transaction is still usable after the lane's rollback
             cur.execute(
@@ -247,6 +253,10 @@ def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):
                 (topic_id,),
             )
             assert cur.fetchone()[0] == 2  # the timeline lane before it was applied
+            cur.execute(
+                "SELECT count(*) FROM project_memory.project_entries WHERE id = %s", (duplicate.id,)
+            )
+            assert cur.fetchone()[0] == 0
             cur.execute("SELECT status FROM project_memory.project_entries WHERE %s = ANY(topic_ids) "
                         "AND status = %s", (topic_id, int(EntryStatus.CONFLICT)))  # fmt: skip
             assert len(cur.fetchall()) == 1

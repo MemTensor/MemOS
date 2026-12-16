@@ -7,8 +7,8 @@ checked the job's lease; stored ownership, the Space clear time and source witne
 Attached plans commit through the writer's entry lanes (design figure 15): no topics.version
 check - the Topic's sources, anchors and last chat time merge as unions and the later time -
 and each entry type is applied under its own savepoint, timeline only inserting under stable
-ids, experiences and decisions checked against the entry row's version. A row-version conflict
-raises VersionConflictError, the stage fails and the Worker retries it against the fresh rows;
+ids, experiences and decisions checked against the entry row's version. An entry conflict
+is reported per row so the Worker can retry the failed writes against fresh rows;
 the stable ids make the retry name the same rows. The receipt records the lanes
 (organize_result.lanes). Detached Formation persists its Entry receipt on its owner job for
 idempotent recovery.
@@ -49,6 +49,7 @@ from .add_store import (
     load_episode,
     read_space,
 )
+from .decision_status import apply_status
 from .types import time_key
 
 
@@ -263,6 +264,8 @@ def _write_topics(
                 # The header vector was written with the entries, under the same model.
                 marks["topic_embedding_model_id"] = model
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
+    if batch := changeset.get("decision_batch"):
+        apply_status(cursor, space, batch, ids, scoped)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -352,6 +355,15 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
     scoped_ids = {eid for eids in targets.values() for eid in eids}
     recalled = set(changes.get("recalled_topic_ids") or [])
     for tid, edit in edits.items():
+        # A shared insert is written by one Topic on behalf of the whole Episode.
+        prior = {row["id"] for row in (edit.get("basis") or {}).get("experiences", [])}
+        for row in edit["topic"].get("experiences", []):
+            if row["id"] in prior or not row.get("topic_ids"):
+                continue
+            eid = (row.get("sources") or [{}])[0].get("segment_id")
+            members = row["topic_ids"]
+            if tid not in members or any(eid not in targets.get(t, ()) for t in members):
+                raise EpisodeFenceError("Shared experience exceeds its Episode assignments")
         if tid in targets:
             continue
         if (
@@ -530,18 +542,36 @@ def _finalize_episode(
     return receipt
 
 
-def _receipt_moved(cursor: Any, changes: dict, ids: dict[str, str], now: Any, skip: str | None):
-    """Staged Episodes a Formation moved into Topics: once their entries are committed, their
-    jobs carry the Topic as receipt (topic_ids; the derived outcome is committed)."""
+def _receipt_moved(
+    cursor: Any,
+    changes: dict,
+    ids: dict[str, str],
+    now: Any,
+    skip: str | None,
+    failures: list[dict] | None = None,
+) -> None:
+    """Publish all assigned Topics together, keeping failed Episodes' stand-ins for retry."""
+    failed = {key for f in failures or () for key in f.get("entry_ids", ())}
+    pending = {
+        item.get("episode_id")
+        for item in changes.get("draft_entries", {}).values()
+        if failed.intersection(item["entries"])
+    }
+    recalled = set(changes.get("recalled_topic_ids", ()))
+    destinations: dict[str, list[str]] = {}
     for edit in changes["topics"]:
-        moved = [eid for eid in edit["episode_ids"] if eid != skip]
-        if moved:
-            cursor.execute(sql.RECEIPT_MOVED, ([ids[edit["topic"]["id"]]], now, moved))
-            # A staged Episode's unfiled entries were only searchable stand-ins: Formation
-            # merges its Drafts into the Topic now (conflicts, adoptions and dedup included),
-            # so the stand-ins are removed rather than retagged or duplicated.
-            _drop_unfiled_entries(cursor, moved)
-            _bind_episode_topics(cursor, moved, ids[edit["topic"]["id"]])
+        tid = edit["topic"]["id"]
+        if tid in recalled:
+            continue
+        for eid in edit["episode_ids"]:
+            if eid != skip and eid not in pending:
+                destinations.setdefault(eid, []).append(ids[tid])
+    for eid, topics in destinations.items():
+        cursor.execute(sql.RECEIPT_MOVED, (topics, now, [eid]))
+        # Formation has merged the drafts. Bind all destinations together, without
+        # retagging the retained Space-wide decisions as single-Topic entries.
+        _drop_unfiled_entries(cursor, [eid])
+        cursor.execute(sql.BIND_EPISODES, (topics, [eid]))
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
@@ -616,7 +646,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         _assert_witnesses(cursor, row)
     ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
     if attached:
-        _receipt_moved(cursor, changeset, ids, now, skip=current["id"])
+        _receipt_moved(cursor, changeset, ids, now, skip=current["id"], failures=failures)
     else:
         _write_staged_updates(cursor, changeset, scoped, ids, now, skip=current["id"])
         if formation:
@@ -666,6 +696,10 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
             ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
         if attachment:
+            # Detached Formation has no repair job. Its existing retry loop must re-read
+            # stale experience rows before any temporary cards or receipts are removed.
+            if any(f["entry_type"] == "experience" for f in failures):
+                raise VersionConflictError("Experience changed during Formation")
             _receipt_moved(cursor, changeset, ids, now, skip=None)
         else:
             _write_staged_updates(cursor, changeset, scoped, ids, now)

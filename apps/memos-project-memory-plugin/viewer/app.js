@@ -275,7 +275,7 @@ const memoryFieldLabels = {
   id: '记录 ID', content: '正文', time: '时间', chat_time: '消息时间', user_ids: '成员 ID', user_labels: '成员名称',
   reason: '变更原因', quote: '引用原文', conversation_id: '会话 ID', message_id: '消息 ID', task_intent: '任务意图',
   lifecycle: '生命周期', exp_status: '经验状态', confidence: '置信度', version: '版本', problem: '问题',
-  technical_context: '技术背景', failed_shape: '失败做法', principle: '经验原则', validation: '验证方式', anchors: '关联位置',
+  task: '任务意图', apply_conditions: '适用条件', failed_attempt: '失败尝试', apply_steps: '应用步骤', why: '原因或取舍', validation: '验证原话', anchors: '关联位置',
   segment_id: '片段 ID', role_id: '角色 ID', signal: '证据信号', action: '动作', quality_score: '质量评分',
   type: '类型', role: '角色', injected: '是否注入',
 };
@@ -341,8 +341,9 @@ function memoryEntryDetail(item, kind) {
     memorySection(article, t("冲突记录"), record.conflicts, decisionVersion);
   } else if (kind === 'experience') {
     memoryFields(article, record, [...common,'task_intent','lifecycle','exp_status','confidence','version']);
-    const cardKeys = ['task_intent','problem','technical_context','failed_shape','principle','validation','anchors'];
-    const card = record.card ?? Object.fromEntries(cardKeys.filter(key => key !== 'task_intent').map(key => [key, record[key]]));
+    const cardKeys = ['task','problem','apply_conditions','failed_attempt','why','apply_steps','validation','anchors'];
+    const fields = record.card ?? record;
+    const card = Object.fromEntries(cardKeys.filter(key => key !== 'task' || !record.task_intent).map(key => [key, fields[key]]));
     memorySection(article, t("经验卡片"), card, (part, fields) => memoryFields(part, fields, Object.keys(fields)));
     memoryEvidence(article, t("证据来源"), record.sources ?? record.source);
   } else {

@@ -93,7 +93,9 @@ def test_entry_status_and_child_row_checks(cur):
     violates(cur, "CheckViolation", insert, ("e3", "t1", "decision", 0, "d1"))  # active child
     violates(cur, "CheckViolation", insert, ("e4", "t1", "timeline", 2, None))  # conflict
     violates(cur, "CheckViolation", insert, ("e5", "t1", "note", 0, None))
-    violates(cur, "ForeignKeyViolation", insert, ("e6", "t2", "decision", 1, "missing"))
+    violates(
+        cur, "ForeignKeyViolation", insert, ("e6", "t2", "decision", 1, "missing")
+    )  # missing parent
     cur.execute(f"DELETE FROM {S}.project_entries WHERE id = 'd1'")
     cur.execute(f"SELECT id FROM {S}.project_entries ORDER BY id")
     assert [r[0] for r in cur.fetchall()] == ["x1"]  # children cascaded

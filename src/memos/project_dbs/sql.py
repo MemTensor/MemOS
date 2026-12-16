@@ -757,7 +757,8 @@ _UNFILED_ENTRIES = """WHERE e.space_id IN (SELECT space_id FROM episodes WHERE i
 FILE_DEFAULT_ENTRIES = f"""UPDATE project_entries e SET topic_ids = ARRAY[%(topic)s]::text[]
 {_UNFILED_ENTRIES}"""
 
-DROP_UNFILED_ENTRIES = f"DELETE FROM project_entries e {_UNFILED_ENTRIES}"
+DROP_UNFILED_ENTRIES = f"""DELETE FROM project_entries e {_UNFILED_ENTRIES}
+  AND e.extra->>'decision_mode' IS DISTINCT FROM 'all'"""
 
 
 _DROP_DRAFTS = ", drafts = '[]'::JSONB"
@@ -899,37 +900,105 @@ def vector_text(query_vec: list[float]) -> str:
     return json.dumps([float(x) for x in query_vec], allow_nan=False)
 
 
-def _merge_candidates(schema: str) -> str:
+def _merge_candidates(schema: str, scope: str) -> str:
     return f"""FROM {schema}.project_entries
     WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-      AND entry_type <> 'timeline'"""
+      AND {scope}"""
 
 
-def recall_text(schema: str) -> str:
-    return f"""SELECT id {_merge_candidates(schema)} AND search_tsv @@ plainto_tsquery(%s, %s)
+def recall_text(schema: str, scope: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema, scope)} AND search_tsv @@ plainto_tsquery(%s, %s)
     ORDER BY ts_rank_cd(search_tsv, plainto_tsquery(%s, %s)) DESC, chat_time DESC
     LIMIT %s"""
 
 
-def recall_vector(schema: str) -> str:
-    return f"""SELECT id {_merge_candidates(schema)} AND embedding IS NOT NULL
+def recall_vector(schema: str, scope: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema, scope)} AND embedding IS NOT NULL
     ORDER BY embedding <=> %s::vector LIMIT %s"""
 
 
-def recall_anchors(schema: str) -> str:
+def recall_anchors(schema: str, scope: str) -> str:
     return f"""SELECT id, COALESCE(extra->'anchor_keys', '[]'::jsonb) AS keys
-    {_merge_candidates(schema)}
+    {_merge_candidates(schema, scope)}
       AND COALESCE(extra->'anchor_keys', '[]'::jsonb) ?| %s::text[]"""
 
 
-def recall_same_topic(schema: str) -> str:
-    return f"""SELECT id {_merge_candidates(schema)} AND topic_ids && %s
+def recall_same_topic(schema: str, scope: str) -> str:
+    return f"""SELECT id {_merge_candidates(schema, scope)} AND topic_ids && %s
     ORDER BY chat_time DESC, id COLLATE "C" LIMIT %s"""
 
 
 def recalled_topics(schema: str) -> str:
     return f"""SELECT id, topic_ids FROM {schema}.project_entries
     WHERE id = ANY(%s::text[])"""
+
+
+def retry_experiences(schema: str) -> str:
+    return f"""SELECT id, topic_ids FROM {schema}.project_entries
+    WHERE space_id = %s AND entry_type = 'experience'
+      AND status = 0 AND id = ANY(%s::text[])"""
+
+
+# ---------- Space-wide decision recall and status updates ----------
+
+
+DECISION_STATUS_GUARD = """SELECT count(*) FILTER (WHERE status IN (0,2)) AS eligible,
+  md5(string_agg(json_build_array(id,status,parent_decision_id,version)::text,
+                 ',' ORDER BY id)) AS fingerprint,
+  array_agg(id ORDER BY id) FILTER (WHERE id=ANY(%s::text[])) AS replay
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+  AND (status IN (0,2) OR id=ANY(%s::text[]))"""
+
+EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
+
+DECISION_TEXT_ROOTS = """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
+SELECT COALESCE(parent_decision_id,id) AS root
+FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
+AND status IN (0,2) AND search_tsv @@ q.query
+ORDER BY ts_rank(search_tsv,q.query) DESC,chat_time DESC,id LIMIT %s"""
+
+DECISION_VECTOR_ROOTS = """SELECT COALESCE(parent_decision_id,id) AS root
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+AND status IN (0,2) AND embedding IS NOT NULL
+ORDER BY embedding <=> %s::vector, chat_time DESC,id LIMIT %s"""
+
+DECISION_FAMILIES = """SELECT id, parent_decision_id FROM project_entries
+WHERE space_id=%s AND entry_type='decision'
+AND ((status=0 AND id=ANY(%s::text[])) OR
+     (status=2 AND parent_decision_id=ANY(%s::text[]))) ORDER BY id"""
+
+
+def decision_statements(*, lock: bool) -> str:
+    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids,
+           version, extra->>'effective_time' AS effective_time,
+           extra->'retained_history' AS retained_history,
+           extra->'sources'->0->>'quote' AS quote,
+           extra->'source'->>'quote' AS child_quote,
+           extra->'sources'->0->>'author_name' AS author_name,
+           extra->'sources'->0->>'author_role' AS author_role
+    FROM project_entries WHERE space_id=%s AND entry_type='decision'
+    AND ((%s AND status IN (0,2)) OR id=ANY(%s::text[]))
+    ORDER BY chat_time,id"""
+    return statement + (" FOR UPDATE" if lock else "")
+
+
+BIND_DECISION_TOPICS = """UPDATE project_entries SET topic_ids=ARRAY(
+SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
+update_time=now() WHERE space_id=%s AND id=%s AND NOT topic_ids @> %s::text[]"""
+
+INSERT_DECISION = """INSERT INTO project_entries
+(id,space_id,topic_ids,entry_type,status,parent_decision_id,content,chat_time,user_ids,extra,embedding)
+VALUES (%s,%s,%s,'decision',%s,%s,%s,%s,%s,%s,%s::vector)"""
+
+REPARENT_DECISION_HISTORY = """UPDATE project_entries SET parent_decision_id=%s,version=version+1,
+update_time=now() WHERE space_id=%s AND parent_decision_id=%s AND status=1"""
+
+UPDATE_DECISION_STATUS = """UPDATE project_entries SET status=%s,parent_decision_id=%s,
+extra=extra || %s::jsonb,version=version+1,update_time=now()
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,2)"""
+
+RETAINED_DECISION_PARENTS = """SELECT id, topic_ids, user_ids, chat_time, extra FROM project_entries
+WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s::text[])"""
 
 
 # ---------- Message evidence and submitters ----------
