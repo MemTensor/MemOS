@@ -169,3 +169,69 @@ def test_evidence_deduplication_is_lossless():
     assert len(compact["sources"]) == 1
     for record, original in zip(compact["new_decisions"], new, strict=True):
         assert compact["sources"][record["source_ref"]] == original["source_message"]
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, select):
+    from copy import deepcopy
+
+    from memos.project_memory.add_store import json_value
+    from tests.project_memory.helpers import insert_message
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
+    store, _, _, tenant, space, _ = setup
+    plan = db.stage(store, space, "both", 1, OLD)
+    ep = plan.pop("staging_episode")
+    first = ep["drafts"][0]
+    second = deepcopy(first)
+    second.update(draft_id="later", quote=NEW, content=NEW, chat_time=db.event("x", 2)["chat_time"])
+    second["source_refs"][0].update(message_id="later", end=len(NEW))
+    ep["drafts"].append(second)
+    with store.transaction() as cur:
+        insert_message(cur, tenant, "both", "later", 2, "user", NEW)
+        cur.execute("UPDATE episodes SET message_seq_end=2 WHERE id='both'")
+        cur.execute(
+            "UPDATE add_jobs SET drafts=%s WHERE episode_id='both'", (json_value(ep["drafts"]),)
+        )
+    ep = store.load_episode("both")
+    plan["staging"] = None
+    topic = {
+        "id": "api",
+        "space_id": space,
+        "version": None,
+        "topic_name": "API",
+        "topic_summary": OLD,
+        "topic_description": "",
+    }
+    plan["assignments"] = [{"topic": topic, "episodes": [ep]}]
+    hub = Mock()
+    hub.judge.return_value = {
+        k: Answer("", v) for k, v in {"d0": "review", "d1": "review", "d0:d1": "link"}.items()
+    }
+    hub.write.return_value = _partial("d0", "d1")
+    changes = prepare_merge(hub, plan, store=store)
+    topic_ids = db.commit(store, changes)["topic_ids"]
+    db.commit(store, changes)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT * FROM project_entries WHERE entry_type='decision'")
+        rows = cur.fetchall()
+    assert len(rows) == 3 and all(row["topic_ids"] == topic_ids for row in rows)
+    saved = {r["content"]: r for r in rows}
+    assert {k: v["status"] for k, v in saved.items()} == {OLD: 1, NEW: 0, REST: 0}
+    assert saved[OLD]["parent_decision_id"] == saved[NEW]["id"]
+    assert saved[OLD]["extra"]["partial_replacement"]["retained_ids"] == [saved[REST]["id"]]
+    retained = saved[REST]["extra"]
+    assert retained["retained_from"] == saved[OLD]["id"]
+    assert retained["sources"][0]["quote"] == OLD
+    assert retained["change_quotes"][0]["source"]["quote"] == NEW
+    assert retained["retained_history"][0]["old_version"] == saved[OLD]["version"]
+
+
+@pytest.mark.parametrize("day", [1, 2])
+def test_split_needs_a_later_incoming_replacement(day):
+    hub = Mock()
+    hub.write.return_value = _partial("a", "b")
+    with pytest.raises(ModelError, match="later"):
+        status.judge_batch(hub, [], [_event("a", 2, OLD), _event("b", day, NEW)], retained={})

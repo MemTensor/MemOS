@@ -149,8 +149,8 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
         if (
             not _text(key)
             or key in seen
-            or key not in prior
-            or prior[key]["status"] != 0
+            or (key not in prior and key not in pending)
+            or (key in prior and prior[key]["status"] != 0)
             or changes.get(key, {}).get("status") != 1
             or not isinstance(targets, list)
             or not targets
@@ -164,13 +164,15 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
                 "dec.status partial replacement needs one archived parent and new targets"
             )
         seen.add(key)
-        source = prior[key]
+        source = prior[key] if key in prior else pending[key]
         effective = time_key(source.get("effective_time") or source["chat_time"])
         contents = {source["content"].strip()}
         for target in targets:
+            replaced_at = time_key(pending[target]["chat_time"])
             if (
                 changes.get(target, {}).get("status") != 0
-                or time_key(pending[target]["chat_time"]) < effective
+                or replaced_at < effective
+                or (key in pending and replaced_at == effective)
             ):
                 raise ModelError("dec.status partial replacement needs later active decisions")
             contents.add(pending[target]["content"].strip())
@@ -233,6 +235,12 @@ def _stable_id(space: str, version: int, row: dict) -> str:
     return stable_entry_id("decision", f"retained:{payload}")
 
 
+def _source_version(snapshot: dict, key: str) -> int:
+    # A draft archived on its first insert starts at the same version as any
+    # other new entry. It must stay out of the snapshot used for replay checks.
+    return snapshot[key][2] if key in snapshot else 1
+
+
 def materialize_retained(
     space: str, retained: dict, by_label: dict, snapshot: dict, rows: dict
 ) -> dict:
@@ -250,7 +258,7 @@ def materialize_retained(
                 key=lambda q: q["id"],
             ),
         }
-        key = _stable_id(space, snapshot[old][2], row)
+        key = _stable_id(space, _source_version(snapshot, old), row)
         if ref in by_label or key in snapshot or key in rows or key in saved:
             raise ModelError("dec.status duplicate retained decision")
         by_label[ref] = key
@@ -264,9 +272,9 @@ def _verify_plan(space: str, batch: dict, prior: list[dict]) -> dict:
     for key, row in batch["retained"].items():
         old = row["old_id"]
         if (
-            old not in batch["snapshot"]
+            (old not in batch["snapshot"] and old not in batch["rows"])
             or key != row["id"]
-            or key != _stable_id(space, batch["snapshot"][old][2], row)
+            or key != _stable_id(space, _source_version(batch["snapshot"], old), row)
         ):
             raise ModelError("dec.status changed retained decision")
         group = groups.setdefault(
@@ -287,14 +295,16 @@ def _verify_plan(space: str, batch: dict, prior: list[dict]) -> dict:
     return groups
 
 
-def prepare_retained(cur: Any, space: str, batch: dict, prior: list[dict]) -> tuple[dict, dict]:
+def prepare_retained(
+    cur: Any, space: str, batch: dict, prior: list[dict], incoming: dict
+) -> tuple[dict, dict]:
     """Build active rows plus backward links on their archived parents, inside the Space lock."""
     groups = _verify_plan(space, batch, prior)
-    cur.execute(
-        sql.RETAINED_DECISION_PARENTS,
-        (space, list(groups)),
-    )
-    parents = {r["id"]: r for r in cur.fetchall()}
+    # Incoming rows have passed their witness checks and have real Topic IDs.
+    parents = {key: incoming[key] for key in groups if key in incoming}
+    if existing := groups.keys() - parents.keys():
+        cur.execute(sql.RETAINED_DECISION_PARENTS, (space, sorted(existing)))
+        parents.update({r["id"]: r for r in cur.fetchall()})
     if parents.keys() != groups.keys():
         raise ModelError("dec.status missing retained source")
     links = {}
@@ -318,7 +328,7 @@ def prepare_retained(cur: Any, space: str, batch: dict, prior: list[dict]) -> tu
         effective = max((q["chat_time"] for q in evidence), key=time_key)
         derivation = {
             "old_id": old,
-            "old_version": batch["snapshot"][old][2],
+            "old_version": _source_version(batch["snapshot"], old),
             "old_quote": row["old_quote"],
             "change_quotes": evidence,
             "effective_time": effective,
