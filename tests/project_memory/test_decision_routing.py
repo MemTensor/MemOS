@@ -62,6 +62,7 @@ def test_reject_cross_group_updates_and_unlinked_pairs():
 
 def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
     hub = Mock()
+    hub.judge.return_value = {"a": Answer("a", "yes")}
     response = _partial("a", "x")
     response["updates"].append(db.change("conflict", 2, "R1"))
     hub.write.return_value = response
@@ -80,6 +81,7 @@ def test_batch_splitting_preserves_whole_groups_and_scopes_refs(monkeypatch):
     old = [_event(i, 1, OLD) for i in "ab"]
     new = [_event(i, 2, NEW) for i in "xyz"]
     hub = Mock()
+    hub.judge.return_value = {k: Answer(k, "yes") for k in "ab"}
     groups = [_group("a", "x"), _group("b", "y")]
     monkeypatch.setattr(status, "select_decisions", lambda *_: (["z"], groups))
     monkeypatch.setattr(status, "_REVIEW_CHARS", 1)
@@ -111,6 +113,8 @@ def test_real_store_select_skip_then_partial_and_replay(setup, monkeypatch):
     hub = Mock()
 
     def screen(scope, state, questions):
+        if scope == "dec.retained":
+            return {"d0": Answer("d0", "yes")}
         assert scope == "dec.select"
         (draft,) = state["incoming"]
         if not state["history"]:
@@ -152,6 +156,7 @@ def test_real_store_select_skip_then_partial_and_replay(setup, monkeypatch):
 
 def test_invalid_partial_plan_retries_once_without_committing_partial_state():
     hub = Mock()
+    hub.judge.return_value = {"a": Answer("a", "yes")}
     incomplete = {"updates": [db.change("a", 1, "x"), db.change("x", 0)]}
     hub.write.side_effect = [incomplete, _partial("a", "x")]
     parts = {}
@@ -207,9 +212,16 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
     }
     plan["assignments"] = [{"topic": topic, "episodes": [ep]}]
     hub = Mock()
-    hub.judge.return_value = {
-        k: Answer("", v) for k, v in {"d0": "review", "d1": "review", "d0:d1": "link"}.items()
-    }
+
+    def review(scope, state, questions):
+        if scope == "dec.retained":
+            return {"d0": Answer("d0", "yes")}
+        assert scope == "dec.select"
+        return {
+            k: Answer(k, v) for k, v in {"d0": "review", "d1": "review", "d0:d1": "link"}.items()
+        }
+
+    hub.judge.side_effect = review
     hub.write.return_value = _partial("d0", "d1")
     changes = prepare_merge(hub, plan, store=store)
     topic_ids = db.commit(store, changes)["topic_ids"]

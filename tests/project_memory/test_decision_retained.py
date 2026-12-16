@@ -9,7 +9,7 @@ from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import VersionConflictError
 from memos.project_memory.decision_retained import materialize_retained, validate_partials
 from memos.project_memory.decision_status import _statement, apply_status, judge_batch
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 
 
 def _case():
@@ -223,6 +223,7 @@ def test_new_value_in_retained_clause_uses_the_existing_correction_path():
     invalid = deepcopy(split)
     invalid["retained"][0]["content"] = "Non-payment APIs time out after 60 seconds."
     hub = Mock()
+    hub.judge.return_value = {"D1": Answer("D1", "yes")}
     hub.write.side_effect = [
         {"updates": changes, "partial_replacements": [item]} for item in (invalid, split)
     ]
@@ -480,3 +481,69 @@ def test_commit_rejects_changed_plan(field):
     with pytest.raises(VersionConflictError):
         apply_status(cur, "space", batch, {"T2": "topic2"}, scoped)
     assert not any("INSERT INTO" in c.args[0] for c in cur.execute.call_args_list)
+
+
+@pytest.mark.parametrize(
+    ("replacement", "wrong"),
+    [
+        ("Payment APIs have a 60 second timeout.", "Payment APIs retain the 30-second timeout."),
+        ("支付接口超时改为 60 秒。", "支付接口超时保持 30 秒。"),
+    ],
+)
+def test_retained_rule_cannot_repeat_the_changed_scope(replacement, wrong):
+    old, new, updates, split = _case()
+    new["content"] = replacement
+    split["retained"][0]["content"] = wrong
+    with pytest.raises(ModelError, match="scope"):
+        validate_partials([split], [old], [new], updates)
+
+
+@pytest.mark.parametrize("verdict", ["no", "unsure", None])
+def test_unconfirmed_scope_never_publishes_even_on_retry(verdict):
+    old, new, updates, split = _case()
+    split["retained"][0]["content"] = "Checkout endpoints must time out after 30 seconds."
+    hub = Mock()
+    hub.write.return_value = {
+        "updates": [dict(v, id=k) for k, v in updates.items()],
+        "partial_replacements": [split],
+    }
+    hub.judge.return_value = {"D1": Answer("D1", verdict)} if verdict else {}
+    parts = {}
+    with pytest.raises(ModelError, match="scope"):
+        judge_batch(hub, [old], [new], retained=parts)
+    assert not parts
+    assert hub.write.call_count == 2
+    assert "scope" in hub.write.call_args.args[2]["validation_error"]
+
+
+def test_scope_review_accepts_only_the_corrected_plan():
+    old, new, updates, split = _case()
+    invalid = deepcopy(split)
+    invalid["retained"][0]["content"] = "Internal APIs have a 30 second timeout."
+    hub = Mock()
+    hub.write.side_effect = [
+        {"updates": [dict(v, id=k) for k, v in updates.items()], "partial_replacements": [item]}
+        for item in (invalid, split)
+    ]
+    hub.judge.side_effect = [{"D1": Answer("D1", "no")}, {"D1": Answer("D1", "yes")}]
+    parts = {}
+    judge_batch(hub, [old], [new], retained=parts)
+    assert parts["R1"]["content"] == split["retained"][0]["content"]
+    scope, state, questions = hub.judge.call_args.args
+    assert scope == "dec.retained" and set(questions) == {"D1"}
+    assert state["D1"]["original"]["quote"] == old["quote"]
+    assert state["D1"]["replacements"][0]["quote"] == new["quote"]
+
+
+def test_retry_cannot_discard_an_unverified_remainder():
+    old, new, updates, split = _case()
+    hub = Mock()
+    hub.write.side_effect = [
+        {"updates": [dict(v, id=k) for k, v in updates.items()], "partial_replacements": groups}
+        for groups in ([split], [])
+    ]
+    hub.judge.return_value = {"D1": Answer("D1", "unsure")}
+    parts = {}
+    with pytest.raises(ModelError, match="scope"):
+        judge_batch(hub, [old], [new], retained=parts)
+    assert parts == {}

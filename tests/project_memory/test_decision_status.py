@@ -10,7 +10,7 @@ from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import VersionConflictError, prepare_merge
 from memos.project_memory.decision_status import judge_batch
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import Scope
 from tests.project_memory import test_committed_retrieval as db
@@ -711,6 +711,11 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
         }
 
     hub.write.side_effect = write
+
+    def review(scope, state, questions):
+        return {k: Answer(k, "yes") for k in questions} if scope == "dec.retained" else {}
+
+    hub.judge.side_effect = review
     runtime = queue._runtime(store, project_db, hub, formation_count=4)
     for i, text in enumerate([first, payment, search, "Set the connection pool size to 8."]):
         user = f"member-{i}"
