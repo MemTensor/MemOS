@@ -1256,3 +1256,22 @@ def test_one_lesson_confirms_every_card_it_supports():
     # Confirming without a verified signal appends the evidence but does not raise confidence.
     assert all(card["sources"] for card in cards.values())
     assert writer.calls.count("exp.merge") == 1
+
+
+def test_one_draft_rejected_by_two_merge_checks_is_added_once():
+    plan = plan_for({"kind": "decision", "content": "池大小设为 16，超时设为 60 秒"})
+    plan["assignments"][0]["topic"]["decisions"] = _two_rules()
+    writer = TwoTargetWriter()
+    writer.judge = lambda scope, state, questions: {
+        key: SimpleNamespace(value="no" if scope == "dec.gate" else "yes") for key in questions
+    }
+
+    change = prepare_merge(writer, plan)
+    topic = change["topics"][0]["topic"]
+    assert [row["content"] for row in topic["decisions"]] == [
+        "池大小设为 8",
+        "超时设为 30 秒",
+        "池大小设为 16，超时设为 60 秒",
+    ]
+    assert len(topic["timeline"]) == 1
+    assert len(change["draft_entries"]["draft"]["entries"]) == 2

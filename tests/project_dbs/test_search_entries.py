@@ -137,7 +137,8 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
         filters=RECENT,
         per_topic=2,
     )
-    got = [(h.entry.topic_ids[0], h.entry.content, round(h.score, 3)) for h in hits]
+    assert all(h.topic_id in h.entry.topic_ids for h in hits)
+    got = [(h.topic_id, h.entry.content, round(h.score, 3)) for h in hits]
     assert set(got[:2]) == {
         (world["a"], "use plan B", 1.0),  # its history row matched exactly
         (world["old"], "rollback old", 1.0),  # the entry is recent even though its topic is old
@@ -156,8 +157,7 @@ def test_embedding_hits_fold_children_into_their_decision(pg_db, world):
 def test_embedding_scope_filters(pg_db, world):
     space_id, topics = world["space"].id, world["topics"]
     found = {
-        h.entry.topic_ids[0]
-        for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics)
+        h.topic_id for h in pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=topics)
     }
     assert found == {world["a"], world["b"], world["ops"], world["old"]}  # retired skipped
     ops = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[world["ops"]])
@@ -233,7 +233,8 @@ def tied(pg_db):
 def test_topic_ids_stay_inside_the_scope_and_the_given_topics(pg_db, tied, world):
     space_id = tied["space"].id
     hits = pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[tied["topics"][1]])
-    assert {h.entry.topic_ids[0] for h in hits} == {tied["topics"][1]}
+    assert all(h.topic_id in h.entry.topic_ids for h in hits)
+    assert {h.topic_id for h in hits} == {tied["topics"][1]}
     # topics of another space are not recalled through topic_ids
     assert pg_db.search_entries_by_embedding(None, [space_id], Q, topic_ids=[world["a"]]) == []
     assert pg_db.search_entries_by_fulltext(None, [space_id], "rollback", topic_ids=[]) == []

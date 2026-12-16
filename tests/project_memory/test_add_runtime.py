@@ -283,7 +283,8 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
 
-    def interrupt(_hub, _plan):
+    def interrupt(_hub, _plan, *, store, embedder):
+        assert embedder is runtime.embedder
         raise ConnectionError("worker stopped after durable Topic assignment")
 
     with monkeypatch.context() as patch:
@@ -305,6 +306,82 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     assert add_runtime.pending_formation_plans(store, "test") == []
     assert [call.args[0] for call in hub.write.call_args_list].count("episode.formation") == 1
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch, inline):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    runtime = _runtime(store, project_db, _staging_hub(), formation_count=2 if inline else 10)
+    reader = RetrievalStore(project_db)
+    scope = Scope(None, ("test",))
+
+    def add(user, text):
+        task = runtime.accept(
+            SimpleNamespace(
+                user_id=user,
+                space_ids=["test"],
+                messages=[{"message_id": user, "role": "user", "content": text}],
+            )
+        )
+        _drain(runtime)
+        assert runtime.status(task["task_id"], user)["status"] == "completed"
+
+    def decisions():
+        hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
+        return [h.data for hit in hits for h in (hit, *hit.entries) if h.group == "decisions"]
+
+    add("alice", "We set the connection pool size to 8.")
+    (original,) = decisions()
+    assert original["topic_ids"] == []
+    key = original["id"]
+    created = project_db.get_entry(key).create_time
+    assert reader.get(scope, key)["content"] == original["content"]
+    if not inline:
+        # An in-flight Episode from before the writer recorded the draft's ID.
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE project_entries SET extra = extra - 'origin_draft_id' WHERE id = %s",
+                (key,),
+            )
+    add("bob", "Use a 30 second pool timeout.")
+    if not inline:
+        assert runtime.flush("test")["formation"]["ran"]
+    (topic,) = store.read_topics("test")
+    assert len(topic["decisions"]) == 2
+    assert {d["content"]: d["id"] for d in decisions()}[original["content"]] == key
+    assert project_db.get_entry(key).create_time == created
+    assert reader.get(scope, key)["topic_ids"] == [topic["id"]]
+    assert all(
+        event["derived_from"] in {d["id"] for d in topic["decisions"]}
+        for event in topic["timeline"]
+        if event.get("derived_from")
+    )
+
+
+def test_formation_combines_staged_decisions_without_losing_either_lookup(store, project_db):
+    hub = _staging_hub()
+    base = hub.write.side_effect
+
+    def join(scope, prompt, inputs):
+        if scope == "dec.update":
+            (target,) = inputs["decisions"]
+            return {"results": [{"n": 1, "decision_id": target["id"], "same_as": "current"}]}
+        return base(scope, prompt, inputs)
+
+    hub.write.side_effect = join
+    runtime = _settled_runtime(store, project_db, hub)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id FROM project_entries WHERE entry_type='decision' AND topic_ids='{}'")
+        keys = [r["id"] for r in cur.fetchall()]
+    assert len(keys) == 2
+    assert runtime.flush("test")["formation"]["ran"]
+    (topic,) = store.read_topics("test")
+    (decision,) = topic["decisions"]
+    assert decision["id"] in keys
+    assert set(decision["user_ids"]) == {"alice", "bob"}
+    assert {project_db.get_entry(key).id for key in keys} == {decision["id"]}
+    project_db.delete_topics([topic["id"]])
+    assert all(project_db.get_entry(key) is None for key in keys)
 
 
 def test_formation_reuses_topic_and_preserves_conflicting_decision(store, project_db):
@@ -357,6 +434,9 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
         if worker is seed:
             (topic_before,) = store.read_topics("test")
     (old,) = store.read_staged("test")
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id FROM project_entries WHERE entry_type='decision' AND topic_ids='{}'")
+        (staged,) = cur.fetchall()
     runtime.accept(
         SimpleNamespace(user_id="organizer", space_ids=["test"],
                         messages=[{"message_id": "organizer", "role": "user",
@@ -384,9 +464,33 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     (public_conflict,) = detail["conflicts"]
     assert public_conflict["sources"][0]["message_id"] == "member"
     assert public_conflict["sources"][0]["quote"] == conflict
+    assert RetrievalStore(project_db).get(Scope(None, None), staged["id"]) == detail
+    assert RetrievalStore(project_db).get(Scope(None, ("other",)), staged["id"]) is None
     moved = store.load_episode(old["id"])
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]
+
+    # The same speaker can reaffirm the existing conflict without changing the main row.
+    repeat = _runtime(store, project_db, hub, formation_count=10)
+    repeat.accept(
+        SimpleNamespace(
+            user_id="member",
+            space_ids=["test"],
+            messages=[{"message_id": "again", "role": "user", "content": conflict}],
+        )
+    )
+    _drain(repeat)
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT id FROM project_entries WHERE entry_type='decision' AND topic_ids='{}' AND content=%s",
+            (conflict,),
+        )
+        (repeated,) = cur.fetchall()
+    assert repeat.flush("test")["formation"]["ran"]
+    for key in (staged["id"], repeated["id"]):
+        current = project_db.get_entry(key)
+        assert current is not None and current.id == decision["id"]
+        assert len(current.conflicts) == 1
 
 
 def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, project_db):

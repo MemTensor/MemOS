@@ -1,10 +1,13 @@
 """decision 抽取：提示词与输出字段。
 
-只改这一类时只动这个文件：`RULE` 是判定什么算 decision 的规则，`FIELDS` 是它独有的字段。
+原版使用这里的 `RULE` 和 `FIELDS`。按空间维护状态时使用 `decision_prompts.EXTRACT`。
 抽好后的准入（个人偏好、提问/征询）在 `extract/gates.py`，由 Jev 统一判断。
 """
 
 from __future__ import annotations
+
+from memos.project_memory.config import all_decisions, decision_partial_enabled
+from memos.project_memory.decision_prompts import EXTRACT, EXTRACT_PARTIAL
 
 from .common import CITATION_RULE, frame
 
@@ -77,5 +80,39 @@ SCHEMA = """## 输出
 _PROMPT = frame(KIND, LABEL, [PREFERENCE_RULE, RULE, FIELDS, SCHEMA, CITATION_RULE])
 
 
+# Keep the stored category vocabulary compatible with the legacy reader.
+_CATEGORY = {"scope": "范围", "external": "对外约定", "internal": "共同约定"}
+
+
+def expand_rules(groups: list) -> list:
+    """Flatten per-message rules before independent source and value checks.
+
+    Old flat results can still be replayed. Nested data cannot change the kind or
+    move a quote to a different message. Malformed drafts go through normal validation.
+    """
+    drafts = []
+    for group in groups:
+        if not isinstance(group, dict) or group.get("kind") != KIND or "rules" not in group:
+            drafts.append(group)
+            continue
+        rules = group["rules"]
+        if not isinstance(rules, list) or not rules:
+            drafts.append({})
+            continue
+        for rule in rules:
+            if not isinstance(rule, dict):
+                drafts.append({})
+                continue
+            draft = {**rule, "message_id": group.get("message_id"), "kind": KIND}
+            category = draft.get("category")
+            if isinstance(category, str):
+                draft["category"] = _CATEGORY.get(category, category)
+            drafts.append(draft)
+    return drafts
+
+
 def prompt(limits: dict[str, str]) -> str:
-    return _PROMPT.replace("{decision_limit}", limits.get(f"{LIMIT}_limit", ""))
+    template = _PROMPT
+    if all_decisions():
+        template = EXTRACT_PARTIAL if decision_partial_enabled() else EXTRACT
+    return template.replace("{decision_limit}", limits.get(f"{LIMIT}_limit", ""))

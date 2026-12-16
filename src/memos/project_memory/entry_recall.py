@@ -15,17 +15,17 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Literal
 
+from memos.project_dbs import sql
 from memos.project_memory.add_evidence import anchor_keys as anchor_keys_of
+from memos.project_memory.index import fuse_rankings
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 
-RRF_K = 60
 DEFAULT_LIMIT = 12
 _ANCHOR_WEIGHT = {"anchor:": 3.0}
-_IDLE = 1.0  # a channel's weight for entries it ranks
 
 
 def _query_text(draft: dict) -> str:
@@ -70,11 +70,7 @@ def _fts(
     cur: Any, schema: str, space_id: str, text: str, limit: int, scope: tuple[str, tuple]
 ) -> list[str]:
     cur.execute(
-        f"""SELECT id FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND {scope[0]} AND search_tsv @@ plainto_tsquery(%s, %s)
-            ORDER BY ts_rank_cd(search_tsv, plainto_tsquery(%s, %s)) DESC, chat_time DESC
-            LIMIT %s""",
+        sql.recall_text(schema, scope[0]),
         (space_id, *scope[1], f"{schema}.zh", text, f"{schema}.zh", text, limit),
     )
     return [row["id"] for row in cur.fetchall()]
@@ -89,11 +85,8 @@ def _vector(
     scope: tuple[str, tuple],
 ) -> list[str]:
     cur.execute(
-        f"""SELECT id FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND {scope[0]} AND embedding IS NOT NULL
-            ORDER BY embedding <=> %s::vector LIMIT %s""",
-        (space_id, *scope[1], _vector_text(query_vector), limit),
+        sql.recall_vector(schema, scope[0]),
+        (space_id, *scope[1], sql.vector_text(query_vector), limit),
     )
     return [row["id"] for row in cur.fetchall()]
 
@@ -108,14 +101,7 @@ def _anchors(
 ) -> list[str]:
     if not keys:
         return []
-    cur.execute(
-        f"""SELECT id, COALESCE(extra->'anchor_keys', '[]'::jsonb) AS keys
-            FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND {scope[0]}
-              AND COALESCE(extra->'anchor_keys', '[]'::jsonb) ?| %s::text[]""",
-        (space_id, *scope[1], list(keys)),
-    )
+    cur.execute(sql.recall_anchors(schema, scope[0]), (space_id, *scope[1], list(keys)))
     rows = cur.fetchall()
     counts: dict[str, int] = defaultdict(int)
     for row in rows:
@@ -138,19 +124,9 @@ def _same_topic(
     if not topic_ids:
         return []
     cur.execute(
-        f"""SELECT id FROM {schema}.project_entries
-            WHERE space_id = %s AND status = 0 AND parent_decision_id IS NULL
-              AND {scope[0]} AND topic_ids && %s
-            ORDER BY chat_time DESC, id COLLATE "C" LIMIT %s""",
-        (space_id, *scope[1], list(topic_ids), limit),
+        sql.recall_same_topic(schema, scope[0]), (space_id, *scope[1], list(topic_ids), limit)
     )
     return [row["id"] for row in cur.fetchall()]
-
-
-def _vector_text(query_vec: list[float]) -> str:
-    import json
-
-    return json.dumps([float(x) for x in query_vec], allow_nan=False)
 
 
 def recall_entries(
@@ -184,18 +160,10 @@ def recall_entries(
         channels["topic"] = _same_topic(cur, schema, space_id, topic_ids, limit, scope)
     if query_vector is not None:
         channels["vector"] = _vector(cur, schema, space_id, query_vector, limit, scope)
-    scores: dict[str, float] = defaultdict(float)
-    for ids in channels.values():
-        for rank, entry_id in enumerate(ids, start=1):
-            scores[entry_id] += _IDLE / (RRF_K + rank)
-    picked = sorted(scores, key=lambda entry_id: (-scores[entry_id], entry_id))[:limit]
+    picked = [key for key, _ in fuse_rankings(channels.values(), limit=limit)]
     if not picked:
         return []
-    cur.execute(
-        f"""SELECT id, topic_ids FROM {schema}.project_entries
-            WHERE id = ANY(%s::text[])""",
-        (picked,),
-    )
+    cur.execute(sql.recalled_topics(schema), (picked,))
     found = {row["id"]: row for row in cur.fetchall()}
     return [
         {"id": entry_id, "topic_ids": list(found[entry_id]["topic_ids"])}

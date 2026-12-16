@@ -34,8 +34,9 @@ from __future__ import annotations
 import json
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.item import (
     ConflictCard,
@@ -52,10 +53,8 @@ from memos.project_dbs.item import (
     TopicCreate,
     TopicUpdate,
 )
-from memos.project_dbs.postgres_rows import _ENTRY_COLS, TOPIC_ORDER, entries_from_rows
-from memos.project_dbs.postgres_writer import (
-    tuple_cursor,
-)
+from memos.project_dbs.postgres_rows import TOPIC_FIELDS, entries_from_rows
+from memos.project_dbs.postgres_writer import tuple_cursor
 
 from .add_entry_fields import experience_retired, experience_status
 from .add_evidence import anchor_keys
@@ -63,7 +62,11 @@ from .experience import CONF_MAX, CONF_MIN
 from .types import as_list, time_key
 
 
-ENTRY_FIELDS = (("decision", "decisions"), ("experience", "experiences"), ("timeline", "timeline"))
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
+ENTRY_FIELDS = tuple(TOPIC_FIELDS.items())
 TOPIC_EXTRA_FIELDS = (
     "committed_at",
     "last_commit_key",
@@ -103,7 +106,7 @@ def vector_values(value: Any) -> list[float] | None:
 
 def current_schema(cursor: Any) -> str:
     """The Add schema on the transaction's search path."""
-    cursor.execute("SELECT current_schema()")
+    cursor.execute(sql.CURRENT_SCHEMA)
     row = cursor.fetchone()
     return next(iter(row.values())) if isinstance(row, dict) else row[0]
 
@@ -198,12 +201,12 @@ def entry_item(entry: Any) -> dict:
     return _timeline_item(entry)
 
 
-_TOPIC_SELECT = """SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
-       t.topic_description, t.sources, t.anchors, t.extra, t.embedding::text AS embedding,
-       t.version, t.first_chat_time, t.last_chat_time, t.create_time, t.update_time,
-       t.commit_time
-  FROM topics t
-  JOIN spaces s ON s.id = t.space_id"""
+def load_space_topics(
+    cursor: Any, space_id: str, topic_ids: Sequence[str] | None = None
+) -> list[dict[str, Any]]:
+    if topic_ids is None:
+        return load_topics(cursor, sql.SPACE_TOPICS, (space_id,))
+    return load_topics(cursor, sql.SELECTED_TOPICS, (space_id, list(topic_ids)))
 
 
 def load_topics(
@@ -214,7 +217,7 @@ def load_topics(
     Entries are the ACTIVE rows plus retired (ARCHIVED) experiences in chat-time order;
     decisions carry their history and conflicts. Retrieval can restrict entries to matched IDs.
     Topics use the shared get/memory order (latest modification first)."""
-    cursor.execute(f"{_TOPIC_SELECT} WHERE {where} ORDER BY {TOPIC_ORDER}", params)
+    cursor.execute(sql.add_topics(where), params)
     topics = cursor.fetchall()
     if not topics:
         return []
@@ -234,22 +237,17 @@ def load_topics(
         }
     if entry_ids == []:
         return list(by_id.values())
-    entry_filter = "AND e.id = ANY(%s)" if entry_ids is not None else ""
     with tuple_cursor(cursor) as cur:
         cur.execute(
-            f"""SELECT {_ENTRY_COLS} FROM project_entries e
-                WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
-                  AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
-                {entry_filter} ORDER BY e.chat_time, e.id COLLATE "C" """,
+            sql.add_entries(entry_ids is not None),
             (list(by_id), int(EntryStatus.ACTIVE), int(EntryStatus.ARCHIVED))
             + ((entry_ids,) if entry_ids is not None else ()),
         )
         entries = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=schema)
-    fields = dict(ENTRY_FIELDS)
     for entry in entries:
         for topic_id in entry.topic_ids:
             if topic_id in by_id:  # an entry of several Topics is read with each of them
-                by_id[topic_id][fields[entry.entry_type]].append(entry_item(entry))
+                by_id[topic_id][TOPIC_FIELDS[entry.entry_type]].append(entry_item(entry))
     return [by_id[row["id"]] for row in topics]
 
 
@@ -622,11 +620,7 @@ def mark_topics(
     from psycopg2.extras import Json
 
     cursor.execute(
-        """UPDATE topics SET extra = extra || %s::jsonb
-                                   || CASE WHEN %s THEN
-                                          jsonb_build_object('committed_at', clock_timestamp())
-                                      ELSE '{}'::jsonb END
-           WHERE id = ANY(%s::text[])""",
+        sql.MARK_TOPICS,
         (
             Json({key: value for key, value in marks.items() if value is not None}),
             committed,

@@ -15,16 +15,15 @@ from difflib import SequenceMatcher
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory import decision_prompts
 from memos.project_memory.add_evidence import OMISSION, field_texts, source_ref
+from memos.project_memory.config import all_decisions
+from memos.project_memory.judge import answered_yes, noul
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from memos.project_memory.judge import Answer
-
-
-Judge = "Callable[[str, dict, dict], dict[str, Answer]] | None"
 
 _QUOTE_SCOPE = "episode.quote.semantic"
 _CONTENT_SCOPE = "episode.content.witnessed"
@@ -37,6 +36,11 @@ _CONTENT_QUESTION = """结论里出现了见证材料没有直接写出的取值
 见证材料是否支持这些取值？同一取值的不同写法算支持，例如 500ms 与 500 ms、1.0 与 1、全角与半角标点。
 结论：{content}"""
 
+_TIMELINE_QUOTE_QUESTION = """消息与引文是否报告同一对象、同一阶段和相同范围的结果？只允许不改变事实的表述差异。计划与完成、提交与合并、局部与全部不等价。引文：{quote}"""
+
+_TIMELINE_CONTENT_QUESTION = """结论中需要核对的取值为 {missing}。见证材料是否支持这些值属于该对象的这次结果？只接受相同含义的写法差异。别的对象、历史值、计划值或不同验证范围不能作为依据。
+结论：{content}"""
+
 _VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{validation}
 请核对本条做法、适用条件和实际结果。只有对应的执行结果或明确确认才能作证。
 无关测试、未执行的建议、经验笔记里的自述均不算。失败结果不能证明修复有效。用户确认须有用户原话。"""
@@ -45,17 +49,6 @@ _VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{va
 def _scope(base: str, kind: str | None) -> str:
     """One scope per draft kind: `SCOPE_GROUP` routes decision / experience / timeline apart."""
     return f"{base}.{kind}" if kind else base
-
-
-def _noul(question: str) -> dict[str, Any]:
-    return {"type": "noul", "question": question}
-
-
-def _yes(answers: dict[str, Answer], key: str, default: bool) -> bool:
-    answer = answers.get(key)
-    if answer is None or answer.value == "unsure":
-        return default
-    return answer.is_yes
 
 
 def quote_meaning(
@@ -79,11 +72,17 @@ def quote_meaning(
     ]
     if not fields:
         return None
+    question = _TIMELINE_QUOTE_QUESTION if kind == "timeline" else _QUOTE_QUESTION
+    decision = kind == "decision" and all_decisions()
     questions = {
-        "same": _noul(_QUOTE_QUESTION.format(quote=quote[:400])),
+        "same": noul(
+            decision_prompts.SAME_QUOTE if decision else question.format(quote=quote[:400])
+        ),
         "field": {
             "type": "choice",
-            "question": "这句引文出自材料的哪个字段？",
+            "question": decision_prompts.QUOTE_FIELD
+            if decision
+            else "这句引文出自材料的哪个字段？",
             "criteria": {pointer: text[:200] for pointer, text in fields},
         },
     }
@@ -95,7 +94,7 @@ def quote_meaning(
         },
         questions,
     )
-    if not _yes(answers, "same", True):
+    if not answered_yes(answers, "same", default=True):
         return None
     chosen = answers.get("field")
     pointer = chosen.value if chosen is not None else ""
@@ -148,16 +147,19 @@ def content_witnessed(
     """
     if judge is None:
         return False
+    question = _TIMELINE_CONTENT_QUESTION if kind == "timeline" else _CONTENT_QUESTION
     answers = judge(
         _scope(_CONTENT_SCOPE, kind),
         {"content": content[:800], "witness": witness[:4000]},
         {
-            "faithful": _noul(
-                _CONTENT_QUESTION.format(missing="、".join(missing or []), content=content[:800])
+            "faithful": noul(
+                decision_prompts.SUPPORTED_VALUES.format(missing=", ".join(missing or []))
+                if kind == "decision" and all_decisions()
+                else question.format(missing="、".join(missing or []), content=content[:800])
             )
         },
     )
-    return _yes(answers, "faithful", False)
+    return answered_yes(answers, "faithful", default=False)
 
 
 def validation_witnessed(judge: Callable | None, validation: str, episode_text: str) -> bool:
@@ -167,9 +169,9 @@ def validation_witnessed(judge: Callable | None, validation: str, episode_text: 
     answers = judge(
         _VALIDATION_SCOPE,
         {"validation": validation, "episode": episode_text[:6000]},
-        {"witnessed": _noul(_VALIDATION_QUESTION.format(validation=validation))},
+        {"witnessed": noul(_VALIDATION_QUESTION.format(validation=validation))},
     )
-    return _yes(answers, "witnessed", False)
+    return answered_yes(answers, "witnessed", default=False)
 
 
 _WINDOW = 16
@@ -246,7 +248,7 @@ def validation_witnessed_many(
     if not validations or not sources:
         return dict.fromkeys(validations, False)
     questions = {
-        f"witnessed:{key}": _noul(
+        f"witnessed:{key}": noul(
             _VALIDATION_QUESTION.format(validation=card["validation"])
             + f" 只核对 draft_ids 包含 {key} 的材料。结果是否支持本条做法及其所述结果？"
             + f" 做法：{card.get('apply_steps') or ''}。条件：{card.get('apply_conditions') or ''}。"
@@ -256,4 +258,4 @@ def validation_witnessed_many(
     }
     context = _validation_context(validations, sources)
     answers = judge(_VALIDATION_SCOPE, {"episode": context}, questions)
-    return {key: _yes(answers, f"witnessed:{key}", False) for key in validations}
+    return {key: answered_yes(answers, f"witnessed:{key}", default=False) for key in validations}

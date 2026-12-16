@@ -621,6 +621,29 @@ def test_tenant_clear_and_partial_scope(client, service):
     assert get(client, "topic_db").json()["data"] == {}
 
 
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_unfiled_search_hits_have_detail_without_a_topic(client, service, monkeypatch, mode):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    with sql(service.store) as cur:
+        cur.execute("UPDATE project_entries SET topic_ids = '{}'")
+    project = search(client, "release", relativity=0).json()["data"]["project_mem"]
+    decision = next(hit for hit in project["decisions"] if hit["id"] == "decision-1")
+    assert decision["topic_ids"] == []
+    detail = get(client, decision["id"]).json()["data"]
+    assert detail["id"] == decision["id"]
+    assert detail["topic_ids"] == [] and detail["space_id"] == "A"
+    assert not detail.get("topic_name")
+    assert detail["history"][0]["content"] == "release later"
+    assert get(client, "old").json()["data"] == detail
+    response = client.get("/product/get_memory/decision-1", params={"filter": "{}"})
+    assert response.status_code == 200 and response.json()["data"] == detail
+    experience = get(client, "exp-1").json()["data"]
+    assert experience["topic_ids"] == [] and experience["card"]["apply_steps"] == "cache"
+    assert experience["version"] == 4
+    event = get(client, "event-1").json()["data"]
+    assert event["topic_ids"] == [] and event["content"] == "release complete"
+
+
 def test_read_and_list_contract(client, service):
     with sql(service.store) as cur:
         cur.execute(

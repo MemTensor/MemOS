@@ -300,3 +300,107 @@ def test_chunk_sizes_come_from_project_memory_limits():
     assert ChunkSettings.from_limits(tuned).dialog_tokens == 512
     with pytest.raises(ValueError):
         load_limits({"PROJECT_MEMORY_LIMIT_CHUNK_OVERLAP_PERCENT": "100"})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "progress ok\n" * 5120,
+        "\n" * 12000 + "中文日志" * 5000 + "\t" * 13000,
+        json.dumps({"path": "abc123缺少" * 7000}, ensure_ascii=False),
+        " x" * 10240 + "\n" * 9000,
+    ],
+    ids=["lines", "whitespace", "json", "tail"],
+)
+def test_tools_count_final_slices_and_keep_whitespace(text):
+    rows = message_rows(msg(1, "tool", text))
+    assert field(rows) == text
+    assert all(r.token_count <= 2048 for r in rows)
+    assert all(a.source_end == b.source_start for a, b in pairwise(rows))
+
+
+def test_tool_error_reaches_embedding_with_prefix():
+    from memos.project_memory.add_vectors import _row_text
+
+    error = "ERROR: connection refused"
+    for text in (
+        "progress ok\n" * 2900 + error + "\nprogress ok" * 2219,
+        "a" * 7950 + " " + error + " " + "a" * 20000,
+    ):
+        messages = [
+            msg(1, "assistant", tool_calls=call("bash", cmd="x" * 200)),
+            msg(2, "tool", text),
+        ]
+        rows = [r for r in rows_of_messages(messages) if r.role == "tool"]
+        assert field(rows) == text
+        assert any(error in _row_text(r) and r.embed_status == "pending" for r in rows)
+        assert all(_row_text(r).endswith(r.content) for r in rows)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "alpha\n\nbeta\n\n" * 900,
+        "a" * 9500 + " FINAL_APPROVAL",
+        "a" * 9000 + "中文变更" * 1200,
+        " " * 10000 + "approved" + "\n" * 14000,
+    ],
+    ids=["paragraph-cost", "vector-tail", "mixed-density", "padding"],
+)
+def test_dialogue_checks_final_budget_and_embedding(text):
+    from memos.project_memory.add_vectors import _row_text
+
+    rows = message_rows(msg(1, "user", text))
+    assert field(rows) == text
+    assert all(row.chunk_kind == "dialog" for row in rows)
+    assert all(_row_text(r) == r.prefix + "\n" + r.content for r in rows)
+    assert all(r.token_count <= 1024 for r in rows)
+    assert all(
+        a.source_start < b.source_start <= a.source_end < b.source_end for a, b in pairwise(rows)
+    )
+
+
+@pytest.mark.parametrize("fence", ["~~~python", "```py", "```Python"])
+def test_python_declarations_stay_intact_in_large_classes(fence, monkeypatch):
+    monkeypatch.delenv("PROJECT_MEMORY_PYTHON_CAST", raising=False)
+    methods = [
+        f"    @check({i})\r\n    async def calculate_{i}(self):\r\n        return '结果 {i}'"
+        for i in range(10)
+    ]
+    source = "class Example:\r\n" + "\r\n\r\n".join(methods)
+    body = f"Before\r\n{fence}\r\n{source}\r\n{fence[:3]}\r\nAfter"
+    settings = ChunkSettings(code_chars=90)
+    rows = run([msg(1, "assistant", body)], settings)
+    assert field(rows) == body
+    assert all(r.chunk_kind == "code" and len("".join(r.content.split())) <= 90 for r in rows)
+    assert all(any(method in r.content for r in rows) for method in methods)
+    monkeypatch.setenv("PROJECT_MEMORY_PYTHON_CAST", "0")
+    legacy = run([msg(1, "assistant", body)], settings)
+    assert field(legacy) == body
+    assert any(not any(method in r.content for r in legacy) for method in methods)
+
+
+def test_python_oversized_definition_keeps_nested_declarations_and_comments():
+    nested = [f"    def helper_{i}():\n        return {i} + 123" for i in range(9)]
+    body = "~~~python\ndef outer():\n" + "\n    # detail\n".join(nested) + "\n~~~"
+    rows = run([msg(1, "user", body)], ChunkSettings(code_chars=64))
+    assert field(rows) == body
+    assert all(any(fn in r.content for r in rows) for fn in nested)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "~~~python\ndef x(:\n",
+        "~~~js\nfunction x(){}",
+        "~~~python\nx=" + "-" * 5000 + "1",
+        "~~~python\ndef x():\n   pass\n" * 2,
+    ],
+)
+def test_invalid_or_unsupported_python_keeps_line_fallback(source, monkeypatch):
+    body = source + "\n# comment\n" * 10 + "~~~"
+    settings = ChunkSettings(code_chars=35)
+    rows = run([msg(1, "user", body)], settings)
+    assert field(rows) == body
+    monkeypatch.setenv("PROJECT_MEMORY_PYTHON_CAST", "0")
+    assert [r.content for r in rows] == [r.content for r in run([msg(1, "user", body)], settings)]

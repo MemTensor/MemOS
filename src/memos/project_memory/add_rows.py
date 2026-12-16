@@ -31,6 +31,7 @@ from .add_chunks import (
     _DIFF_FILE,
     _ERROR,
     _NEWLINE,
+    EMBED_CHARS,
     ChunkSettings,
     _attachment_name,
     _blocks,
@@ -40,6 +41,7 @@ from .add_chunks import (
     _has_code,
     _merge,
     _non_space,
+    _overlap_start,
     _Piece,
     _prose_windows,
     _sections,
@@ -49,6 +51,7 @@ from .add_chunks import (
     _trim,
     _units,
 )
+from .add_python import python_windows
 
 
 if TYPE_CHECKING:
@@ -94,11 +97,14 @@ def _code_windows(text: str, settings: ChunkSettings, parts: tuple[str, ...]) ->
     """A diff per file and section, other code per fenced block; small neighbours merged up
     to code_chars non-whitespace characters."""
     budget = settings.code_chars
+    diff = _DIFF_FILE.search(text)
     pieces = []
     for s, e, files in _code_pieces(text, 0, len(text)):
         size = _non_space(text[s:e])
         windows = [(s, e, size)]
         if size > budget:
+            windows = [] if diff else python_windows(text, s, e, budget)
+        if not windows:
             lines = [(ls, le, _non_space(text[ls:le])) for ls, le in _spans(text, s, e, _NEWLINE)]
             windows = _greedy(lines, budget)
         for ws, we, n in windows:
@@ -111,37 +117,106 @@ def _code_windows(text: str, settings: ChunkSettings, parts: tuple[str, ...]) ->
     return out
 
 
+def _fit_end(text: str, start: int, stop: int, budget: int, count: Count) -> int:
+    """Fit a raw slice, including separators. Bound every probe by the vector input size."""
+    if count(text[start:stop]) > budget:
+        low, high = start, stop
+        while high - low > 1:
+            mid = (low + high) // 2
+            if count(text[start:mid]) <= budget:
+                low = mid
+            else:
+                high = mid
+        # A single code point is indivisible even with a custom one-token limit.
+        stop = max(start + 1, low)
+    return stop
+
+
+def _tool_end(text: str, start: int, stop: int, budget: int, count: Count) -> int:
+    stop = _fit_end(text, start, stop, budget, count)
+    if stop == len(text):
+        return stop
+    # Tokenizers can merge across a separator. Recheck after backing up.
+    line = text.rfind("\n", start, stop) + 1
+    if line > start and count(text[start:line]) <= budget:
+        return line
+    return stop
+
+
 def _tool_windows(
-    text: str, settings: ChunkSettings, count: Count, parts: tuple[str, ...]
+    text: str, settings: ChunkSettings, count: Count, parts: tuple[str, ...], prefix: str
 ) -> list[_Window]:
     if _DIFF_FILE.search(text):
         return _code_windows(text, settings, parts)
+    if not text.strip():
+        return []
+    width = EMBED_CHARS - len(prefix) - 1
+    errors = iter(_ERROR.finditer(text))
+    error = next(errors, None)
+    windows = []
+    start = 0
+    while start < len(text):
+        end = _tool_end(text, start, min(start + width, len(text)), settings.tool_tokens, count)
+        embed = start == 0 or end == len(text)
+        while error and error.start() < end:
+            # Keep a marker and the start of its diagnostic together on very long lines.
+            if start < error.start() and end < len(text) and error.end() + 64 > end:
+                cut = error.start()
+                if "\n" not in text[cut:end] and count(text[start:cut]) <= settings.tool_tokens:
+                    end = cut
+                    break
+            embed = True
+            if error.end() > end:
+                break
+            error = next(errors, None)
+        windows.append((start, end, "tool", parts, "pending" if embed else "skipped"))
+        start = end
+    return windows
+
+
+def _dialog_windows(text: str, settings: ChunkSettings, count: Count, prefix: str) -> list[_Window]:
     start, end = _trim(text, 0, len(text))
     if start >= end:
         return []
-    if count(text[start:end]) <= settings.tool_tokens:
-        windows = [(start, end, 0)]
-    else:
-        lines = _units(text, _spans(text, start, end, _NEWLINE), settings.tool_tokens, count)
-        windows = _greedy(lines, settings.tool_tokens)
-    last = len(windows) - 1
-    return [
-        (s, e, "tool", parts,
-         "pending" if index in (0, last) or _ERROR.search(text, s, e) else "skipped")
-        for index, (s, e, _) in enumerate(windows)
-    ]  # fmt: skip
+    width = max(1, EMBED_CHARS - len(prefix) - 1)
+    if len(text) <= width and count(text) <= settings.split_tokens:
+        return [(0, len(text), "dialog", (), "pending")]
 
+    # Keep the usual paragraph boundaries when the actual slices fit. Separators,
+    # padding restored by _cover, and non-uniform token density can invalidate estimates.
+    budget = settings.dialog_tokens
+    windows = _cover(
+        [
+            (s, e, "dialog", (), "pending")
+            for s, e in _prose_windows(text, start, end, settings, count)
+        ],
+        len(text),
+    )
+    if all(e - s <= width and count(text[s:e]) <= budget for s, e, *_ in windows):
+        return windows
 
-def _dialog_windows(text: str, settings: ChunkSettings, count: Count) -> list[_Window]:
-    start, end = _trim(text, 0, len(text))
-    if start >= end:
-        return []
-    if count(text[start:end]) <= settings.split_tokens:
-        return [(start, end, "dialog", (), "pending")]
-    return [
-        (s, e, "dialog", (), "pending")
-        for s, e in _prose_windows(text, start, end, settings, count)
-    ]
+    # Repack the entire field to avoid a tiny extra row at each overflowing boundary.
+    windows = []
+    pos = previous_end = 0
+    need = budget * settings.overlap_percent / 100
+    while pos < len(text):
+        stop = _fit_end(text, pos, min(pos + width, len(text)), budget, count)
+        if stop <= previous_end:
+            pos = previous_end
+            continue
+        if stop < len(text):
+            lower = max(previous_end, pos + (stop - pos) // 2)
+            for sep in ("\n\n", "\n", " "):
+                match = text.rfind(sep, lower, stop)
+                if match >= 0 and count(text[pos : match + len(sep)]) <= budget:
+                    stop = match + len(sep)
+                    break
+        windows.append((pos, stop, "dialog", (), "pending"))
+        if stop == len(text):
+            break
+        previous_end = stop
+        pos = _overlap_start(text, pos, stop, need, count) if need else stop
+    return windows
 
 
 def _attachment_windows(
@@ -260,11 +335,15 @@ def message_rows(
         call_id = message.get("tool_call_id")
         call = (calls or {}).get(call_id) or own.get(call_id) or {}
         extra = {"tool_name": (call.get("function") or {}).get("name"), "tool_call_id": call_id}
-        windows = _tool_windows(text, settings, count, _tool_parts(dict(call)))
+        # Bound even a pathological tool name, reserving space for the diagnostic.
+        parts = tuple(part[:512] for part in _tool_parts(dict(call)))
+        prefix = " | ".join((rows.time, "tool", *parts))
+        windows = _tool_windows(text, settings, count, parts, prefix)
     elif _has_code(text):
         windows = _code_windows(text, settings, ())
     else:
-        windows = _dialog_windows(text, settings, count)
+        prefix = " | ".join(part for part in (rows.time, message["role"]) if part)
+        windows = _dialog_windows(text, settings, count, prefix)
     rows.add("/content", text, windows, **extra)
     for index, call in enumerate(message.get("tool_calls") or []):
         function = call.get("function") or {}
