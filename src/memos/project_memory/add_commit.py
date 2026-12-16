@@ -185,6 +185,120 @@ def _check_scope(edit: dict, space: str) -> None:
         raise EpisodeFenceError("ChangeSet Topic is outside the Episode Space")
 
 
+def _staged_draft(row: dict, episode: dict) -> str | None:
+    """Recover the originating draft for rows staged before origin_draft_id was stored."""
+    if key := row["extra"].get("origin_draft_id"):
+        return key
+    source = row["extra"]["sources"][0]
+    matches = [
+        d["draft_id"]
+        for d in episode["drafts"]
+        if d["kind"] == "decision"
+        and d["content"] == row["content"]
+        and d["quote"] == source.get("quote")
+        and d["source_refs"][0]["message_id"] == source.get("message_id")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _alias_unchanged_decision(cursor: Any, space_id: str, old_id: str, target_id: str) -> None:
+    """Keep the staged ID when a speaker reaffirmed a conflict they already supported."""
+    cursor.execute(
+        """UPDATE project_entries SET
+               extra = jsonb_set(extra, '{merged_decision_ids}',
+                   COALESCE(extra->'merged_decision_ids', '[]'::jsonb) || %s::jsonb),
+               version = version + 1, update_time = clock_timestamp()
+           WHERE id = %s AND space_id = %s AND entry_type = 'decision'
+             AND status = 0 AND cardinality(topic_ids) > 0""",
+        (json_value([old_id]), target_id, space_id),
+    )
+    if not cursor.rowcount:
+        raise VersionConflictError("The reaffirmed Decision is no longer available")
+
+
+def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: TopicChangeSet) -> None:
+    """Keep legacy Decision IDs across Formation without bypassing the merge.
+
+    New conclusions reuse the unfiled row. When the draft joined or revised a different
+    conclusion, that conclusion keeps its own ID and also answers to the staged ID.
+    """
+    moved = [
+        u["episode_id"]
+        for u in changes["staged_updates"]
+        if u["status"] == "moved" and u["episode_id"] in scoped
+    ]
+    if not moved or changes.get("decision_batch"):
+        return
+    decisions = {
+        entry.id: (update.topic_id, entry)
+        for update in batch.updates
+        for entry in update.upsert_entries
+        if entry.entry_type == "decision"
+    }
+    cursor.execute(
+        """SELECT id, content, extra, version, extra->'sources'->0->>'episode_id' AS episode_id
+           FROM project_entries
+           WHERE space_id = %s AND entry_type = 'decision' AND status = 0 AND topic_ids = '{}'
+             AND extra->>'decision_mode' IS DISTINCT FROM 'all'
+             AND extra->'sources'->0->>'episode_id' = ANY(%s)
+           ORDER BY id FOR UPDATE""",
+        (batch.space_id, moved),
+    )
+    renamed: dict[str, str] = {}
+    destinations: dict[str, str] = {}
+    for row in cursor.fetchall():
+        eid = row["episode_id"]
+        did = _staged_draft(row, scoped[eid])
+        written = changes["draft_entries"].get(did)
+        if not written or written.get("episode_id") != eid or written["kind"] != "decision":
+            continue
+        targets = [key for key in written["entries"] if key in decisions]
+        if not targets:
+            if len(written["entries"]) == 1:
+                _alias_unchanged_decision(cursor, batch.space_id, row["id"], written["entries"][0])
+            continue
+        # A draft can affect several decisions. Prefer the one created from that draft.
+        own = next(
+            (k for k in targets if getattr(decisions[k][1].extra, "origin_draft_id", None) == did),
+            None,
+        )
+        topic_id, entry = decisions[own or targets[0]]
+        if own is None:
+            aliases = getattr(entry.extra, "merged_decision_ids", [])
+            entry.extra.merged_decision_ids = list(dict.fromkeys([*aliases, row["id"]]))
+            continue
+        if row["version"] != entry.version or own in renamed:
+            raise VersionConflictError("A staged Decision changed before Formation")
+        entry.id = row["id"]
+        renamed[own] = entry.id
+        destinations[entry.id] = topic_id
+    if destinations:
+        _bind_staged_decisions(cursor, batch, destinations, renamed)
+
+
+def _bind_staged_decisions(
+    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str], renamed: dict[str, str]
+) -> None:
+    # The lane writer updates these locked rows in place, retaining creation times.
+    # S4 rebuilds the provisional history and conflicts from the original drafts.
+    cursor.execute(
+        """WITH filed AS (
+               UPDATE project_entries e SET topic_ids = ARRAY[d.topic_id]
+               FROM unnest(%s::text[], %s::text[]) AS d(id, topic_id)
+               WHERE e.id = d.id AND e.space_id = %s RETURNING e.id
+           )
+           DELETE FROM project_entries WHERE parent_decision_id IN (SELECT id FROM filed)""",
+        (list(destinations), list(destinations.values()), batch.space_id),
+    )
+    for update in batch.updates:
+        for entry in update.upsert_entries:
+            if (
+                entry.entry_type == "timeline"
+                and (key := getattr(entry.extra, "derived_from", None)) in renamed
+            ):
+                entry.extra.derived_from = renamed[key]
+
+
 def _write_topics(
     cursor: Any, changeset: dict, scoped: dict[str, dict], accept_time: Any, key: str
 ) -> tuple[dict[str, str], list[str], list[dict]]:
@@ -225,6 +339,8 @@ def _write_topics(
         updates=[_update(cursor, committed, edit, lanes=lanes) for edit in updates],
     )
     failures: list[dict] = []
+    if lanes:
+        _file_staged_decisions(cursor, changeset, scoped, change_set)
     try:
         results = write_change_set(
             cursor,
@@ -245,8 +361,7 @@ def _write_topics(
     ids.update({edit["topic"]["id"]: edit["topic"]["id"] for edit in updates})
     for edit in unfiled:
         # A staged Episode's entries: first-class rows with an empty topic_ids, written now so
-        # the conclusions and lessons are readable and recallable. When Formation files the
-        # Episode, these stand-ins are dropped and its Drafts merge into the real Topic.
+        # the conclusions and lessons are readable and recallable before Formation.
         create = build_create(edit["topic"], vectors=edit.get("item_embeddings"))
         write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
     for edit in edits:
@@ -762,9 +877,9 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
         if attachment:
             # Detached Formation has no repair job. Its existing retry loop must re-read
-            # stale experience rows before any temporary cards or receipts are removed.
-            if any(f["entry_type"] == "experience" for f in failures):
-                raise VersionConflictError("Experience changed during Formation")
+            # stale rows before any temporary cards or receipts are removed.
+            if failures:
+                raise VersionConflictError("An entry changed during Formation")
             _receipt_moved(cursor, changeset, ids, now, skip=None)
         else:
             _write_staged_updates(cursor, changeset, scoped, ids, now)

@@ -94,6 +94,7 @@ class RelationalProjectView:
         cursor.execute("DELETE FROM topics WHERE space_id = %s RETURNING id", (space_id,))
         removed = sorted(row["id"] for row in cursor.fetchall())
         forget_topics(cursor, removed, self.store.schema_name)
+        cursor.execute("DELETE FROM project_entries WHERE space_id = %s", (space_id,))
         reconcile_formation_plans(cursor, space_id)
         return removed
 

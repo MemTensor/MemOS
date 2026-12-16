@@ -716,6 +716,13 @@ class PostgresProjectDB(BaseProjectDB):
             topics = self._topics_by_id(cur, topic_ids, with_entries)
         return [topics[i] for i in dict.fromkeys(topic_ids) if i in topics]
 
+    def _entry_visible(self, alias: str) -> str:
+        # Earlier Space clears could leave rows with no Topic. Check storage time,
+        # since a later Add may legitimately replay a message from before the clear.
+        return f"""(cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
+            SELECT 1 FROM {self.schema}.spaces s WHERE s.id = {alias}.space_id
+              AND s.clear_time >= {alias}.create_time))"""
+
     def get_entry(self, entry_id: str) -> AnyEntry | None:
         with self._tx() as cur:
             # A child row id resolves to its decision in the same statement.
@@ -724,10 +731,23 @@ class PostgresProjectDB(BaseProjectDB):
                     WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
                                   FROM {self.schema}.project_entries c
                                   WHERE c.id = %s
-                                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))""",
+                                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))
+                      AND {self._entry_visible("e")}""",
                 (entry_id, int(EntryStatus.ACTIVE)),
             )
             rows = cur.fetchall()
+            if not rows and entry_id.startswith("decision_"):
+                # Formation can fold a previously public, unfiled Decision into another
+                # conclusion. Direct IDs and child rows always take precedence.
+                cur.execute(
+                    f"""SELECT {_ENTRY_COLS} FROM {self.schema}.project_entries e
+                        WHERE e.entry_type = 'decision' AND e.status = %s
+                          AND e.extra->'merged_decision_ids' ? %s
+                          AND {self._entry_visible("e")}
+                        ORDER BY e.id LIMIT 1""",
+                    (int(EntryStatus.ACTIVE), entry_id),
+                )
+                rows = cur.fetchall()
             if not rows:
                 return None
             (entry,) = entries_from_rows(cur, rows, with_children=True, schema=self.schema)
@@ -796,10 +816,10 @@ class PostgresProjectDB(BaseProjectDB):
                     WHERE id = %s""",
                 (space_id,),
             )
-            # No foreign key ties an entry to its Topics any more: take the space's Topics out
-            # of every entry and Episode array, and drop the entries left with none.
-            cur.execute(f"SELECT id FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
-            forget_topics(cur, [row[0] for row in cur.fetchall()], self.schema)
+            # A whole Space clear includes unfiled entries, which have no Topic to forget.
+            cur.execute(
+                f"DELETE FROM {self.schema}.project_entries WHERE space_id = %s", (space_id,)
+            )
             cur.execute(f"DELETE FROM {self.schema}.topics WHERE space_id = %s", (space_id,))
             # add_jobs, including its events, cascades with the Episodes; messages and Turns
             # belong to the project and may be shared with other spaces, so they stay.
@@ -839,6 +859,7 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> tuple[str, str, list[Any]]:
         """Apply the time window to the entry returned for the match."""
         joins, where, params = "", f"{alias}.space_id = ANY(%s)", [list(space_ids)]
+        where += " AND " + self._entry_visible(alias)
         if filters:
             # A history or conflict hit is returned as its parent decision.
             joins = (
