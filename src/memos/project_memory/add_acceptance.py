@@ -29,8 +29,9 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
+from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, Message, add_status
-from memos.project_dbs.postgres import insert_message_rows
+from memos.project_dbs.postgres import insert_message_rows, lock_add_key
 
 from .add_boundary import CloseRules
 from .add_chunks import ChunkSettings
@@ -183,8 +184,8 @@ class AddAcceptance:
         conversation_id = request_conversation(request)
         conversation_key = conversation_id or f"task:{task_id}"
         with self.store.transaction() as cursor:
-            self._lock(cursor, "task", task_id)
-            self._lock(cursor, "conversation", conversation_key)
+            lock_add_key(cursor, self.store.schema_name, "task", task_id)
+            lock_add_key(cursor, self.store.schema_name, "conversation", conversation_key)
             scopes = self._scopes(cursor, spaces)
             project_id = self._project(scopes, requested_project)
             now = self._now(cursor)
@@ -204,23 +205,14 @@ class AddAcceptance:
                 closed.extend(self._append_space(cursor, ctx, space, turns, batch_start))
             return AcceptedAdd(task_id, closed, project_id, conversation_key, tuple(rows))
 
-    def _lock(self, cursor: Any, key_type: str, key: str) -> None:
-        lock_id = json.dumps([self.store.schema_name, key_type, key])
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_id,))
-
     def _now(self, cursor: Any) -> datetime:
         if self.clock is not None:
             return self.clock()
-        cursor.execute("SELECT clock_timestamp() AS current_time")
+        cursor.execute(sql.CURRENT_TIME)
         return cursor.fetchone()["current_time"]
 
     def _scopes(self, cursor: Any, spaces: list[str]) -> list[dict[str, Any]]:
-        cursor.execute(
-            """SELECT s.id, s.project_id, s.resource_bindings
-               FROM spaces s WHERE s.id = ANY(%s::text[])
-               ORDER BY s.id FOR SHARE OF s""",
-            (spaces,),
-        )
+        cursor.execute(sql.LOCK_ACCEPTANCE_SPACES, (spaces,))
         scopes = cursor.fetchall()
         if len(scopes) != len(spaces):
             raise AddRequestError("SPACE_NOT_FOUND", "Project memory Space was not found", 404)
@@ -251,12 +243,7 @@ class AddAcceptance:
         Returns the batch's first message_seq as well: it, not the first row, is what tells
         whether the batch continues the open Episode.
         """
-        cursor.execute(
-            """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
-                      COALESCE(MAX(turn_seq), 0) AS last_turn
-               FROM messages WHERE project_id = %s AND conversation_key = %s""",
-            (ctx.project_id, ctx.conversation_key),
-        )
+        cursor.execute(sql.CONVERSATION_SEQUENCES, (ctx.project_id, ctx.conversation_key))
         found = cursor.fetchone()
         seq, turn_seq = found["last_seq"], found["last_turn"]
         settings = ChunkSettings.from_limits()
@@ -304,14 +291,7 @@ class AddAcceptance:
         """Append this request's turns to the Space's open Episode, closing it at every reason
         M02 gives here (`CloseRules`): idle, a batch that does not continue the range, turn
         count and volume. A request without a conversation id closes after its last Turn."""
-        cursor.execute(
-            f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
-                       e.message_seq_start, e.message_seq_end
-                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-                WHERE j.space_id = %s AND j.conversation_key = %s
-                  AND j.stage = {OPEN} FOR UPDATE OF j""",
-            (space["id"], ctx.conversation_key),
-        )
+        cursor.execute(sql.LOCK_OPEN_EPISODE, (space["id"], ctx.conversation_key))
         episode = cursor.fetchone()
         closed = []
         if episode:
@@ -353,14 +333,7 @@ class AddAcceptance:
     def _current_volume(cursor: Any, ctx: _Request, episode: dict[str, Any]) -> tuple[int, int]:
         """Turns (distinct turn_seq) and raw text of the open Episode's range."""
         cursor.execute(
-            """SELECT COUNT(DISTINCT field.turn_seq) AS turns,
-                      COALESCE(SUM(field.length), 0) AS size
-               FROM (SELECT m.turn_seq, m.message_seq, m.source_path,
-                            MAX(m.source_end) AS length
-                     FROM messages m
-                     WHERE m.project_id = %s AND m.conversation_key = %s
-                       AND m.message_seq BETWEEN %s AND %s
-                     GROUP BY m.turn_seq, m.message_seq, m.source_path) field""",
+            sql.EPISODE_VOLUME,
             (
                 ctx.project_id,
                 ctx.conversation_key,
@@ -383,17 +356,7 @@ class AddAcceptance:
         # reopen: the latest closed Episode of this Space and conversation (a clear deletes the
         # Episodes from before it); the S1 / S3 / S4 claim gates of the job follow it.
         cursor.execute(
-            f"""INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
-                                      message_seq_end, previous_episode_id, first_chat_time,
-                                      last_chat_time, create_time)
-                VALUES (%s, %s, %s, %s, %s, (
-                     SELECT e.id FROM episodes e
-                       JOIN add_jobs j ON j.episode_id = e.id
-                     WHERE e.space_id = %s AND e.conversation_key = %s
-                       AND j.stage <> {OPEN}
-                       AND e.message_seq_end < %s AND %s
-                     ORDER BY e.message_seq_end DESC LIMIT 1
-                ), %s, %s, %s)""",
+            sql.OPEN_EPISODE,
             (
                 episode_id,
                 space["id"],
@@ -417,10 +380,7 @@ class AddAcceptance:
         }
         close_due = self._close_due(ctx, ctx.now)
         cursor.execute(
-            f"""INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
-                                      stage, accept_time, close_due_time, organize_result,
-                                      update_time)
-                VALUES (%s, %s, %s, %s, %s, {OPEN}, %s, %s, %s, %s)""",
+            sql.OPEN_JOB,
             (
                 episode_id,
                 space["id"],
@@ -444,29 +404,12 @@ class AddAcceptance:
 
     def _extend(self, cursor: Any, ctx: _Request, episode: dict[str, Any], turn: _Turn) -> None:
         times = [message["chat_time"] for message in turn.messages]
-        cursor.execute(
-            """UPDATE episodes SET message_seq_end = %s,
-                      last_chat_time = GREATEST(last_chat_time, %s),
-                      first_chat_time = LEAST(first_chat_time, %s)
-               WHERE id = %s""",
-            (turn.end, max(times), min(times), episode["id"]),
-        )
+        cursor.execute(sql.EXTEND_EPISODE, (turn.end, max(times), min(times), episode["id"]))
         episode["message_seq_end"] = turn.end
         episode["close_due_time"] = self._close_due(ctx, episode["accept_time"])
         owner = {"user_id": ctx.user_id, "accepted_at": ctx.now.isoformat()}
         cursor.execute(
-            """UPDATE add_jobs SET
-                  task_ids = CASE WHEN task_ids @> ARRAY[%(task)s]::text[] THEN task_ids
-                                  ELSE task_ids || ARRAY[%(task)s]::text[] END,
-                  organize_result = jsonb_set(jsonb_set(
-                      organize_result, ARRAY['task_ranges', %(task)s],
-                      jsonb_build_array(COALESCE(
-                          (organize_result->'task_ranges'->%(task)s->>0)::bigint, %(start)s),
-                          %(end)s::bigint)),
-                      ARRAY['task_owners', %(task)s],
-                      COALESCE(organize_result->'task_owners'->%(task)s, %(owner)s::jsonb)),
-                  close_due_time = %(due)s, update_time = %(now)s
-               WHERE episode_id = %(id)s""",
+            sql.EXTEND_JOB,
             {
                 "task": ctx.task_id,
                 "start": turn.start,
@@ -501,15 +444,7 @@ class AddAcceptance:
 
     @staticmethod
     def _close(cursor: Any, episode_id: str, reason: str, now: datetime) -> str:
-        cursor.execute(
-            f"""UPDATE add_jobs SET stage = {SEGMENT}, close_due_time = NULL,
-                       organize_result = COALESCE(organize_result, '{{}}'::jsonb)
-                           || jsonb_build_object('close',
-                                  jsonb_build_object('reason', %s::text, 'at', %s::text)),
-                       update_time = %s
-                WHERE episode_id = %s AND stage = {OPEN}""",
-            (reason, now.isoformat(), now, episode_id),
-        )
+        cursor.execute(sql.CLOSE_JOB, (reason, now.isoformat(), now, episode_id))
         if cursor.rowcount == 1:
             _closed_event(cursor, episode_id, reason, now)
         return episode_id
@@ -541,14 +476,7 @@ class AddAcceptance:
             return
         now = self._now(cursor)
         cursor.execute(
-            """UPDATE add_jobs SET organize_result =
-                   COALESCE(organize_result, '{}'::jsonb) || jsonb_build_object('close',
-                       jsonb_build_object('reason', COALESCE(%s::text,
-                           CASE WHEN accept_time + %s * interval '1 second' <= %s
-                                THEN 'max_wait' ELSE 'idle' END),
-                           'at', %s::text))
-               WHERE episode_id = ANY(%s)
-               RETURNING episode_id, organize_result->'close'->>'reason' AS reason""",
+            sql.RECORD_CLOSURE,
             (reason, self.settings.wait_seconds, now, now.isoformat(), episode_ids),
         )
         for row in cursor.fetchall():
@@ -564,7 +492,7 @@ class AddAcceptance:
         if not jobs:
             return None
         with self.store.transaction(readonly=True) as cursor:
-            cursor.execute("SELECT project_id FROM spaces WHERE id = %s", (jobs[0].space_id,))
+            cursor.execute(sql.SPACE_PROJECT, (jobs[0].space_id,))
             space = cursor.fetchone()
             metrics = task_metrics(cursor, space and space["project_id"], task_id, user_id)
         status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)

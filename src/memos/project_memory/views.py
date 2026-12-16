@@ -7,10 +7,8 @@ from zoneinfo import ZoneInfo
 
 from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.item import TimeRange, TopicFilter
+from memos.project_dbs.postgres_rows import TOPIC_FIELDS as ENTRY_FIELDS
 from memos.project_memory.types import MERGE_CARD_FIELDS
-
-
-ENTRY_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
 
 
 def budget(seconds: float) -> float:

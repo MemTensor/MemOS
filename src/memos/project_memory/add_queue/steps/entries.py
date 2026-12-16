@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_attachment import refresh_topic_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
@@ -118,11 +119,7 @@ class EntryStep(AddStep):
         failures = receipt.get("entries_failed") or []
         if not failures:
             if organize_result(job).get("entries_failed") is not None:
-                cur.execute(
-                    """UPDATE add_jobs SET organize_result = organize_result - 'entries_failed'
-                       WHERE episode_id = %s""",
-                    (job.episode_id,),
-                )
+                cur.execute(sql.CLEAR_ENTRY_FAILURES, (job.episode_id,))
             return
         data = organize_result(job)
         retry = data.get("retry") or {}
@@ -136,9 +133,7 @@ class EntryStep(AddStep):
                 *(f"ENTRY_DROPPED:{item['kind']}:{item['reason']}" for item in drafts),
             ]
             cur.execute(
-                """UPDATE add_jobs
-                   SET organize_result = (organize_result - 'retry') || %s::jsonb
-                   WHERE episode_id = %s""",
+                sql.COMPLETE_ENTRY_RETRY,
                 (json_value({"warnings": list(dict.fromkeys(warnings))}), job.episode_id),
             )
             return
@@ -152,12 +147,7 @@ class EntryStep(AddStep):
             {eid for failure in failures for eid in failure.get("entry_ids") or []},
         )
         cur.execute(
-            """UPDATE add_jobs
-               SET stage = %s, attempt = 0, error = NULL, lease_token = NULL,
-                   lease_until = NULL, next_retry_time = NULL,
-                   organize_result = (organize_result - 'retry' - 'entries_failed')
-                       || %s::jsonb
-               WHERE episode_id = %s AND stage = %s""",
+            sql.RETRY_ENTRIES,
             (
                 int(AddStage.EXTRACT),
                 json_value(
