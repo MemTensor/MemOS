@@ -23,7 +23,7 @@ from memos.project_dbs.item import (
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import add_cursor, task_at
-from memos.project_memory.index import Vector, terms
+from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.topic_projection import topic_snapshot
 from memos.project_memory.types import as_list
 from memos.project_memory.views import (
@@ -148,7 +148,11 @@ def _rank_topics(lexical, semantic, session):
             if row["current"] and row["kind"] == "topic":
                 score = min(1, score + 0.1)
             strength, rrf, _ = scores.get(key, (0, 0, row))
-            scores[key] = max(strength, score), rrf + (0 if key in seen else 1 / (60 + rank)), row
+            scores[key] = (
+                max(strength, score),
+                rrf + (0 if key in seen else reciprocal_rank(rank)),
+                row,
+            )
             seen.add(key)
     return sorted(scores.values(), key=lambda item: (-item[0], -item[1], item[2]["id"]))
 

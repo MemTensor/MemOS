@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import re
 
-from collections import Counter
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -15,6 +14,7 @@ from memos.project_dbs import sql
 from .add_entry_fields import experience_retired
 from .add_layout import child_key
 from .add_limits import LIMITS, cut_at_sentence
+from .index import fuse_rankings
 from .judge import ModelError
 
 
@@ -91,12 +91,9 @@ def ranked_topics(
         if vector is not None:
             cursor.execute(sql.RANK_TOPICS_VECTOR, (space, vector, limit))
             semantic = cursor.fetchall()
-    scores: Counter[str] = Counter()
-    for ranking in (lexical, semantic):
-        for index, row in enumerate(ranking, start=1):
-            scores[row["id"]] += 1.0 / (60 + index)
-    ids = sorted(scores, key=lambda tid: (-scores[tid], tid))[:limit]
-    return [(scores[tid], {"id": tid}) for tid in ids], vector is None
+    rankings = ([row["id"] for row in lane] for lane in (lexical, semantic))
+    ranked = fuse_rankings(rankings, limit=limit)
+    return [(score, {"id": tid}) for tid, score in ranked], vector is None
 
 
 def index_changeset(
