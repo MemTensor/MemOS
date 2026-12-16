@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2] / "src" / "memos"
 STATEMENT = re.compile(
-    r"^\s*(?:SELECT\s|INSERT INTO\s|UPDATE\s+\S+\s+SET\s|DELETE FROM\s|WITH\s+\w+\s+AS\s*\("
+    r"^\s*(?:SELECT\s|INSERT INTO\s|UPDATE\s|DELETE FROM\s|WITH\s"
     r"|CREATE (?:SCHEMA|TABLE|TEXT SEARCH)\s|SET (?:LOCAL|TRANSACTION)\s|SAVEPOINT\s"
     r"|(?:RELEASE|ROLLBACK TO) SAVEPOINT\s)"
 )
@@ -19,7 +19,7 @@ def test_no_inline_statements():
         p
         for pkg in ("project_memory", "project_dbs")
         for p in (ROOT / pkg).rglob("*.py")
-        if p.name not in ("sql.py", "postgres.py")
+        if p != ROOT / "project_dbs/sql.py"
     ]
     leaks = []
     for path in paths:

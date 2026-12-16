@@ -216,7 +216,13 @@ def insert_message_rows(cur: Any, rows: list[Message], schema: str = "") -> list
 
 # A job fails for good at its third failure in one stage.
 MAX_JOB_ATTEMPTS = 3
-_JOB_FIELDS = tuple(AddJob.model_fields)
+
+
+def _update_held_job(cur: Any, job: AddJob, statement: str, params: tuple) -> None:
+    """All state changes require an unexpired lease on this exact job and stage."""
+    cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
+    if cur.rowcount == 0:
+        raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
 
 
 def _job_values(job: AddJob) -> tuple:
@@ -1070,16 +1076,12 @@ class PostgresProjectDB(BaseProjectDB):
 
     # ---------- Add jobs ----------
     def _job(self, row: tuple) -> AddJob:
-        return AddJob.model_validate(dict(zip(_JOB_FIELDS, row, strict=True)))
+        return AddJob.model_validate(dict(zip(sql.JOB_FIELDS, row, strict=True)))
 
     def get_task_jobs(self, task_id: str) -> list[AddJob]:
         # Who owns the Task is in organize_result (written by Add); the caller checks it.
         with self._tx() as cur:
-            cur.execute(
-                f"""SELECT {", ".join(_JOB_FIELDS)} FROM {self.schema}.add_jobs
-                    WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id""",
-                (task_id,),
-            )
+            cur.execute(sql.task_jobs(self.schema), (task_id,))
             return [self._job(row) for row in cur.fetchall()]
 
     def claim_job(
@@ -1094,32 +1096,6 @@ class PostgresProjectDB(BaseProjectDB):
             raise ValueError(f"Jobs are claimed in stages 1-4, not {stage}")
         if user_inflight_limit is not None and user_inflight_limit < 1:
             raise ValueError(f"user_inflight_limit must be positive, got {user_inflight_limit}")
-        # The stage is a literal, not a parameter, so the plan uses the partial claim index.
-        # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
-        # only that it failed), so later Episodes of its conversation wait on it at the failed
-        # stage and above. An expired lease is claimed again without counting as a failure;
-        # SKIP LOCKED keeps claims apart. user_inflight_limit caps how many jobs one user
-        # holds at once, so a bulk import cannot occupy every thread.
-        gate = ""
-        if stage != AddStage.EXTRACT:
-            # The previous Episode is the one episodes.previous_episode_id names.
-            gate = f"""JOIN {self.schema}.episodes e ON e.id = j.episode_id
-                LEFT JOIN {self.schema}.add_jobs p ON p.episode_id = e.previous_episode_id
-                WHERE (p.episode_id IS NULL
-                       OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
-                       OR (p.stage = {int(AddStage.FAILED)}
-                           AND COALESCE(p.failed_stage, 0) > {int(stage)}))
-                  AND"""
-        busy_cte = ""
-        busy_filter = ""
-        if user_inflight_limit is not None:
-            busy_cte = f"""busy AS (
-                        SELECT user_id FROM {self.schema}.add_jobs
-                        WHERE lease_until > now()
-                        GROUP BY user_id HAVING count(*) >= %(inflight_limit)s
-                    ),
-                    """
-            busy_filter = "AND j.user_id NOT IN (SELECT user_id FROM busy)"
         token = uuid.uuid4().hex  # an expired holder can never match a later claim
         label = stage.name.lower()
         params: dict[str, Any] = {"token": token, "lease": lease, "label": label}
@@ -1127,23 +1103,7 @@ class PostgresProjectDB(BaseProjectDB):
             params["inflight_limit"] = user_inflight_limit
         with self._tx() as cur:
             cur.execute(
-                f"""WITH {busy_cte}claimable AS (
-                        SELECT j.episode_id FROM {self.schema}.add_jobs j
-                        {gate or "WHERE"} j.stage = {int(stage)}
-                          AND (j.lease_until IS NULL OR j.lease_until < now())
-                          AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
-                          {busy_filter}
-                        ORDER BY j.accept_time, j.episode_id
-                        LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
-                    UPDATE {self.schema}.add_jobs j
-                    SET lease_token = %(token)s, lease_until = now() + %(lease)s, update_time = now(),
-                        stage_events = j.stage_events || jsonb_build_object(
-                            'event', 'claimed', 'at', clock_timestamp(),
-                            'stage', %(label)s::text, 'attempt', j.attempt,
-                            'detail', jsonb_build_object('label', %(label)s::text,
-                                                         'token', %(token)s::text))
-                    FROM claimable WHERE j.episode_id = claimable.episode_id
-                    RETURNING {", ".join(f"j.{name}" for name in _JOB_FIELDS)}""",
+                sql.claim_job(self.schema, stage, limit_inflight=user_inflight_limit is not None),
                 params,
             )
             row = cur.fetchone()
@@ -1161,18 +1121,12 @@ class PostgresProjectDB(BaseProjectDB):
             exclusive = job.stage in (AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES)
             self._lock_space(cur, job.space_id, exclusive=exclusive)
             # Check the lease before any business write and lock the job before its Episode.
-            cur.execute(
-                f"""UPDATE {self.schema}.add_jobs
-                    SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
-                        organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
-                        failed_stage = NULL, lease_token = NULL, lease_until = NULL,
-                        next_retry_time = NULL, update_time = now()
-                    WHERE episode_id = %s AND stage = %s AND lease_token = %s
-                      AND lease_until > now()""",
-                (int(target_stage), *values, job.episode_id, int(job.stage), job.lease_token),
+            _update_held_job(
+                cur,
+                job,
+                sql.advance_job(self.schema),
+                (int(target_stage), *values),
             )
-            if cur.rowcount == 0:
-                raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
 
     def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
         """Record a failure of the claimed stage; the third one fails the job (stage 6).
@@ -1185,28 +1139,16 @@ class PostgresProjectDB(BaseProjectDB):
             error: Error details to store.
         """
         with self._tx() as cur:
-            cur.execute(
-                f"""UPDATE {self.schema}.add_jobs
-                    SET attempt = attempt + 1,
-                        stage = CASE WHEN attempt + 1 >= %s THEN {int(AddStage.FAILED)}
-                                     ELSE stage END,
-                        failed_stage = CASE WHEN attempt + 1 >= %s THEN stage
-                                            ELSE failed_stage END,
-                        error = %s, lease_token = NULL, lease_until = NULL,
-                        next_retry_time = NULL, update_time = now()
-                    WHERE episode_id = %s AND stage = %s AND lease_token = %s
-                      AND lease_until > now()""",
+            _update_held_job(
+                cur,
+                job,
+                sql.fail_job(self.schema),
                 (
                     MAX_JOB_ATTEMPTS,
                     MAX_JOB_ATTEMPTS,
                     json_value(error),
-                    job.episode_id,
-                    int(job.stage),
-                    job.lease_token,
                 ),
             )
-            if cur.rowcount == 0:
-                raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
 
     def retry_job(
         self,
@@ -1218,18 +1160,10 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
         with self._tx() as cur:
-            cur.execute(
-                f"""UPDATE {self.schema}.add_jobs
-                    SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,
-                        stage = CASE WHEN %s AND attempt + 1 >= %s
-                                     THEN {int(AddStage.FAILED)} ELSE stage END,
-                        failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
-                                            ELSE failed_stage END,
-                        error = %s, drafts = %s, organize_result = %s,
-                        lease_token = NULL, lease_until = NULL,
-                        next_retry_time = now() + %s, update_time = now()
-                    WHERE episode_id = %s AND stage = %s AND lease_token = %s
-                      AND lease_until > now()""",
+            _update_held_job(
+                cur,
+                job,
+                sql.retry_job(self.schema),
                 (
                     count_attempt,
                     count_attempt,
@@ -1242,50 +1176,23 @@ class PostgresProjectDB(BaseProjectDB):
                     if job.organize_result
                     else None,
                     delay,
-                    job.episode_id,
-                    int(job.stage),
-                    job.lease_token,
                 ),
             )
-            if cur.rowcount == 0:
-                raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
 
     def _close_jobs(self, cur: Any, chosen: str, params: list[Any]) -> list[str]:
         # SKIP LOCKED: an Episode that acceptance is appending to is closed on a later call.
-        cur.execute(
-            f"""WITH due AS ({chosen} FOR UPDATE SKIP LOCKED)
-                UPDATE {self.schema}.add_jobs j
-                SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL, update_time = now()
-                FROM due WHERE j.episode_id = due.episode_id RETURNING j.episode_id""",
-            params,
-        )
+        cur.execute(sql.close_jobs(self.schema, chosen), params)
         return [row[0] for row in cur.fetchall()]
 
     def close_due_episodes(self, limit: int = 100, *, cur: Any | None = None) -> list[str]:
         with self._cursor(cur) as cur:
-            return self._close_jobs(
-                cur,
-                f"""SELECT episode_id FROM {self.schema}.add_jobs
-                    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND close_due_time <= now()
-                    ORDER BY close_due_time, episode_id LIMIT %s""",
-                [limit],
-            )
+            return self._close_jobs(cur, sql.due_jobs(self.schema), [limit])
 
     def close_open_episodes(
         self, space_id: str, conversation_key: str | None = None, *, cur: Any | None = None
     ) -> list[str]:
-        where, params = "space_id = %s", [space_id]
-        if conversation_key is not None:
-            where += " AND conversation_key = %s"
-            params.append(conversation_key)
         with self._cursor(cur) as cur:
-            return self._close_jobs(
-                cur,
-                f"""SELECT episode_id FROM {self.schema}.add_jobs
-                    WHERE stage = {int(AddStage.EPISODE_OPEN)} AND {where}
-                    ORDER BY accept_time, episode_id""",
-                params,
-            )
+            return self._close_jobs(cur, *sql.open_jobs(self.schema, space_id, conversation_key))
 
     def split_episode(
         self,
@@ -1305,19 +1212,13 @@ class PostgresProjectDB(BaseProjectDB):
         with self._cursor(cur) as cur:
             self._lock_add_conversation(cur, current_episode.conversation_key)
             self._lock_space(cur, current_episode.space_id)
-            cur.execute(
-                f"SELECT 1 FROM {self.schema}.add_jobs WHERE episode_id = %s FOR UPDATE",
-                (current_episode.id,),
-            )
+            cur.execute(sql.lock_split_job(self.schema), (current_episode.id,))
             try:
                 # 1. Shrink the current Episode (same id) to the first segment. This comes
                 # before the inserts: the new ranges overlap its old one, and the exclusion
                 # constraint would reject them.
                 cur.execute(
-                    f"""UPDATE {self.schema}.episodes
-                            SET message_seq_start = %s, message_seq_end = %s, first_chat_time = %s,
-                                last_chat_time = %s
-                            WHERE id = %s""",
+                    sql.shrink_episode(self.schema),
                     (
                         current_episode.message_seq_start,
                         current_episode.message_seq_end,
@@ -1332,9 +1233,7 @@ class PostgresProjectDB(BaseProjectDB):
                 # one pointing at the current Episode.
                 execute_values(
                     cur,
-                    f"""INSERT INTO {self.schema}.episodes (id, space_id, conversation_key,
-                                message_seq_start, message_seq_end, previous_episode_id,
-                                first_chat_time, last_chat_time) VALUES %s""",
+                    sql.insert_episodes(self.schema),
                     [
                         (
                             e.id,
@@ -1354,10 +1253,7 @@ class PostgresProjectDB(BaseProjectDB):
                 # The current job is not touched; the worker advances it with advance_job.
                 execute_values(
                     cur,
-                    f"""INSERT INTO {self.schema}.add_jobs (stage, user_id, task_ids,
-                                drafts, organize_result, topic_ids, episode_id, space_id,
-                                conversation_key, accept_time, stage_events)
-                            VALUES %s""",
+                    sql.insert_split_jobs(self.schema),
                     [
                         (
                             int(AddStage.EXTRACT),
@@ -1376,9 +1272,7 @@ class PostgresProjectDB(BaseProjectDB):
                 # (their jobs' claim gates read episodes.previous_episode_id). The new Episodes
                 # are excluded: the first one points at the current Episode on purpose.
                 cur.execute(
-                    f"""UPDATE {self.schema}.episodes SET previous_episode_id = %s
-                            WHERE previous_episode_id = %s AND NOT (id = ANY(%s))""",
-                    (new_ids[-1], current_episode.id, new_ids),
+                    sql.relink_episodes(self.schema), (new_ids[-1], current_episode.id, new_ids)
                 )
             except (ExclusionViolation, CheckViolation) as e:
                 # A range overlaps another Episode, or ends before it starts. The transaction
