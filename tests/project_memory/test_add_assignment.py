@@ -1213,3 +1213,35 @@ def test_an_unsure_formation_gate_still_forms():
 
     assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     assert plan["assignments"]
+
+
+def test_assignment_single_choice_defers_parallel_work_to_full_judgment():
+    from memos.project_memory.add_algorithm import _attach_rejected, _choose_topics
+
+    ep = episode("e", episode_summary="修改导出和校验")
+    candidates = [topic("a", "project", "导出"), topic("b", "project", "校验")]
+    seen = []
+
+    def decide(scope, state, questions):
+        (key,) = questions
+        seen.append(questions[key])
+        return {key: Answer(key, "stage")}
+
+    writer = _jev(
+        Writer([{"attachments": []}, {"assignments": [{"episode_id": "e", "attachments": []}]}]),
+        decide,
+    )
+    assert _choose_topics(writer, ep, candidates) == []
+    rejected = [{"episode_ids": ["e"], "reason": "not_new_work"}]
+    assert _attach_rejected(writer, rejected, [ep], {"e": candidates}) == []
+    assert seen[0] == seen[1]
+    assert "同时落实多项" in seen[0]["question"]
+    assert "完整归属判断" in seen[0]["criteria"]["stage"]
+    assert writer.prompts == [_ASSIGN, _ASSIGN_BATCH]
+    for prompt in writer.prompts:
+        assert "先别动甲，只做乙" in prompt and "明确撤销甲已有决定" in prompt
+        assert "same_work | other" not in prompt
+    assert (
+        '{"assignments": [{"episode_id": "<输入的 episode_id>", "attachments": []}]}'
+        in _ASSIGN_BATCH
+    )
