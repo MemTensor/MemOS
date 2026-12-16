@@ -77,14 +77,14 @@ def topic(pg_db):
     pg_db.delete_space(space.id)
 
 
-def _lanes(pg_db, space, *updates, conn=None):
+def _lanes(pg_db, space, *updates, conn=None, failures=None):
     own = conn is None
     conn = conn or pg_db.pool.getconn()
     try:
         with conn.cursor() as cur:
             change = TopicChangeSet(space_id=space.id, accept_time=datetime.now(timezone.utc),
                                     updates=list(updates))  # fmt: skip
-            results = write_change_set(cur, change, entry_lanes=True)
+            results = write_change_set(cur, change, entry_lanes=True, failures=failures)
         if own:
             conn.commit()
         return results
@@ -179,8 +179,16 @@ def test_experience_updates_check_the_entry_row_version(pg_db, topic):
     (current,) = _entries(pg_db, topic_id).experiences
     assert (current.version, current.extra.card.principle) == (stored.version + 1, "先读代码再改")
     stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "principle": "旧"})})
-    with pytest.raises(VersionConflictError, match="experience"):
-        _lanes(pg_db, space, _update(topic_id, upsert_entries=[stale]))
+    failures = []
+    _lanes(pg_db, space, _update(topic_id, upsert_entries=[stale]), failures=failures)
+    assert failures == [
+        {
+            "topic_id": topic_id,
+            "entry_type": "experience",
+            "entry_ids": [stored.id],
+            "reason": "version_conflict",
+        }
+    ]
     assert _entries(pg_db, topic_id).experiences[0].extra.card.principle == "先读代码再改"
 
 
@@ -216,26 +224,30 @@ def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
 def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
-    stale = stored.model_copy(update={"version": stored.version + 5})
+    # A stale version is a per-entry failure. A vector of the wrong dimension
+    # actually aborts the SQL statement and exercises the lane savepoint.
+    from psycopg2.errors import DataException
+
+    invalid = stored.model_copy(update={"embedding": [0.5]})
     conn = pg_db.pool.getconn()
     try:
         update = _update(
             topic_id,
             upsert_entries=[
                 Timeline(content="先写进展", chat_time=at(70), user_ids=[]),
-                stale,
+                invalid,
             ],
         )
-        with pytest.raises(VersionConflictError):
+        with pytest.raises(DataException, match="dimensions"):
             _lanes(pg_db, space, update, conn=conn)
         with conn.cursor() as cur:  # the transaction is still usable after the lane's rollback
             cur.execute(
                 """SELECT count(*) FROM project_memory.project_entries
-                   WHERE topic_id = %s AND entry_type = 'timeline'""",
+                   WHERE %s = ANY(topic_ids) AND entry_type = 'timeline'""",
                 (topic_id,),
             )
             assert cur.fetchone()[0] == 2  # the timeline lane before it was applied
-            cur.execute("SELECT status FROM project_memory.project_entries WHERE topic_id = %s "
+            cur.execute("SELECT status FROM project_memory.project_entries WHERE %s = ANY(topic_ids) "
                         "AND status = %s", (topic_id, int(EntryStatus.CONFLICT)))  # fmt: skip
             assert len(cur.fetchall()) == 1
         conn.rollback()  # the caller decides: an Add stage rolls back and retries
