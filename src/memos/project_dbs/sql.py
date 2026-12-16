@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from memos.project_dbs.exceptions import ProjectDBError
-from memos.project_dbs.item import AddStage, Message, TopicFilter
+from memos.project_dbs.item import AddStage, EntryStatus, Message, TopicFilter
 from memos.project_dbs.message_rows import ROW_COLUMNS
 
 
@@ -1153,3 +1153,164 @@ def set_topic_ranks(schema: str) -> str:
     SET extra = t.extra || jsonb_build_object('rank_time', v.rank_time,
                                               'rank', v.rank::jsonb)
     FROM (VALUES %s) AS v(id, rank_time, rank) WHERE t.id = v.id"""
+
+
+# ---------- Spaces and access gates ----------
+
+
+_SPACE_BASE = (
+    "id",
+    "project_id",
+    "space_name",
+    "instructions",
+    "create_time",
+    "update_time",
+    "clear_time",
+)
+# Only get_space loads Add state.
+_SPACE_ADD = ("resource_bindings", "last_formation_time", "formation_version")
+SPACE_FIELDS = _SPACE_BASE + _SPACE_ADD
+_SPACE_COLS = ", ".join(_SPACE_BASE)
+_SPACE_ADD_COLS = ", ".join(_SPACE_ADD)
+
+
+def update_space(
+    schema: str, space_id: str, space_name: str | None, instructions: str | None
+) -> tuple[str, list[str | None]]:
+    sets = ["update_time = now()"]
+    params: list[str | None] = []
+    if space_name is not None:
+        sets.append("space_name = %s")
+        params.append(space_name)
+    if instructions is not None:
+        sets.append("instructions = %s")
+        params.append(instructions or None)
+    return f"UPDATE {schema}.spaces SET {', '.join(sets)} WHERE id = %s", [*params, space_id]
+
+
+def create_space(schema: str) -> str:
+    return f"""INSERT INTO {schema}.spaces (id, project_id, space_name, instructions)
+    VALUES (%s, %s, %s, %s) RETURNING {_SPACE_COLS}"""
+
+
+def spaces_by_id(schema: str) -> str:
+    return f"SELECT {_SPACE_COLS} FROM {schema}.spaces WHERE id = ANY(%s)"
+
+
+def delete_space(schema: str) -> str:
+    return f"DELETE FROM {schema}.spaces WHERE id = %s"
+
+
+def get_space(schema: str) -> str:
+    return f"SELECT {_SPACE_COLS}, {_SPACE_ADD_COLS} FROM {schema}.spaces WHERE id = %s"
+
+
+def clear_space(schema: str) -> str:
+    return f"""UPDATE {schema}.spaces SET clear_time = clock_timestamp(),
+        last_formation_time = NULL, formation_version = formation_version + 1
+    WHERE id = %s"""
+
+
+def space_topic_ids(schema: str) -> str:
+    return f"SELECT id FROM {schema}.topics WHERE space_id = %s"
+
+
+def delete_space_topics(schema: str) -> str:
+    return f"DELETE FROM {schema}.topics WHERE space_id = %s"
+
+
+def delete_space_episodes(schema: str) -> str:
+    return f"DELETE FROM {schema}.episodes WHERE space_id = %s"
+
+
+def lock_space(schema: str, *, exclusive: bool) -> str:
+    mode = "UPDATE" if exclusive else "KEY SHARE"
+    return f"SELECT 1 FROM {schema}.spaces WHERE id = %s FOR {mode}"
+
+
+def lock_space_jobs(schema: str) -> str:
+    return f"""SELECT j.episode_id FROM {schema}.episodes e
+    JOIN {schema}.add_jobs j ON j.episode_id = e.id
+    WHERE e.space_id = %s ORDER BY j.episode_id FOR UPDATE OF j"""
+
+
+# ---------- Topic and entry pages, detail and decision updates ----------
+
+
+def _page(columns: str, source: str, order: str, params: list[Any]) -> tuple[str, str, list[Any]]:
+    """The count and page must use the same scope and filters."""
+    return (
+        f"SELECT count(*) FROM {source}",
+        f"SELECT {columns} FROM {source} ORDER BY {order} LIMIT %s OFFSET %s",
+        params,
+    )
+
+
+def topic_page(
+    schema: str, space_id: str, filters: list[TopicFilter] | None, *, published_only: bool
+) -> tuple[str, str, list[Any]]:
+    params: list[Any] = [space_id]
+    where = SPACE_TOPICS + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
+    if published_only:
+        # A proposed Topic is published only once S4 writes its entries.
+        where += " AND t.extra->>'committed_at' IS NOT NULL"
+    return _page(_TOPIC_COLS, f"{schema}.topics t WHERE {where}", TOPIC_ORDER, params)
+
+
+def entry_page(
+    schema: str, topic_id: str, entry_type: str, filters: list[TopicFilter] | None
+) -> tuple[str, str, list[Any]]:
+    params: list[Any] = [topic_id, entry_type, int(EntryStatus.ACTIVE)]
+    where = "%s = ANY(e.topic_ids) AND e.entry_type = %s AND e.status = %s"
+    where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
+    return _page(_ENTRY_COLS, f"{schema}.project_entries e WHERE {where}", RECENT_ORDER, params)
+
+
+def preview_entries(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM (
+        SELECT e.*, owned.topic_id AS owner_topic_id,
+               row_number() OVER (
+                   PARTITION BY owned.topic_id, e.entry_type
+                   ORDER BY {RECENT_ORDER}
+               ) AS rn
+        FROM {schema}.project_entries e
+        CROSS JOIN LATERAL unnest(e.topic_ids) AS owned(topic_id)
+        WHERE owned.topic_id = ANY(%s) AND e.status = %s) e
+    WHERE e.rn <= %s
+    ORDER BY e.owner_topic_id, e.entry_type, e.rn"""
+
+
+def topics_by_id(schema: str) -> str:
+    return f"""SELECT {_TOPIC_COLS} FROM {schema}.topics t
+    WHERE t.id = ANY(%s)"""
+
+
+def topic_entries(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    WHERE e.topic_ids && %s AND e.status = %s ORDER BY e.chat_time, e.id"""
+
+
+def get_entry(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
+                  FROM {schema}.project_entries c
+                  WHERE c.id = %s
+                    AND (c.status = %s OR c.parent_decision_id IS NOT NULL))"""
+
+
+def update_decision(schema: str) -> str:
+    return f"""WITH updated AS (
+        UPDATE {schema}.project_entries SET content = %s,
+            embedding = %s::vector, version = version + 1,
+            update_time = clock_timestamp()
+        WHERE id = %s AND entry_type = 'decision' AND status = %s
+          AND update_time = %s
+        RETURNING id, topic_ids),
+    conflicts AS (
+        DELETE FROM {schema}.project_entries c USING updated
+        WHERE c.parent_decision_id = updated.id AND c.status = %s)
+    SELECT topic_ids FROM updated"""
+
+
+def delete_topics(schema: str) -> str:
+    return f"DELETE FROM {schema}.topics WHERE id = ANY(%s)"

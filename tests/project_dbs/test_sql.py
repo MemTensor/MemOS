@@ -32,3 +32,16 @@ def test_no_inline_statements():
             ):
                 leaks.append(f"{path.relative_to(ROOT)}:{node.lineno}")
     assert not leaks, leaks
+
+
+def test_topic_page_binds_space_and_applies_publication_filter_to_count_and_rows():
+    from memos.project_dbs import sql
+
+    space = "space with 'quotes'"
+    count, rows, params = sql.topic_page("sandbox", space, None, published_only=True)
+    assert params == [space]
+    for statement in (count, rows):
+        assert "sandbox.topics" in statement
+        assert "committed_at" in statement
+        assert space not in statement
+    assert rows.count("%s") == count.count("%s") + 2  # limit and offset
