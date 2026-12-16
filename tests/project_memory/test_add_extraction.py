@@ -1364,7 +1364,8 @@ def test_a_question_is_not_kept_as_a_settled_statement():
     assert [note["reason"] for note in result["draft_notes"]] == ["not_a_decision_statement"]
 
 
-def test_a_conclusion_the_member_did_not_authorize_is_dropped():
+def test_legacy_rejects_a_conclusion_the_member_did_not_authorize(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     # The member asks for an unrelated cleanup; the conclusion only appears in the Agent reply.
     member = row(
         "ask", "user", "探针相关的删除吧，然后原来的两个目录移动到对的地方。", role_id="alice"
@@ -1515,13 +1516,22 @@ def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
     assert "`t1`" in question and "局部结果扩大到全局" in question
 
 
+@pytest.mark.parametrize("mode", ["legacy", "all"])
 @pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
-def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
+def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind, mode, monkeypatch):
+    from memos.project_memory import decision_prompts
     from memos.project_memory.extract import soft
 
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     questions = {}
 
     def judge(scope, state, specs):
+        if kind == "decision" and mode == "all":
+            # The English prompts carry the original text in the evidence payload.
+            if "same" in specs:
+                assert state["quote"] == "已提交"
+            if "faithful" in specs:
+                assert state["content"] == "发布 20%" and state["witness"] == "测试 20%"
         questions.update(specs)
         return {}
 
@@ -1529,6 +1539,10 @@ def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
     soft.content_witnessed(judge, "发布 20%", "测试 20%", ["20%"], kind)
     quote = questions["same"]["question"]
     content = questions["faithful"]["question"]
+    if kind == "decision" and mode == "all":
+        assert quote == decision_prompts.SAME_QUOTE
+        assert content == decision_prompts.SUPPORTED_VALUES.format(missing="20%")
+        return
     assert "已提交" in quote and "发布 20%" in content
     if kind == "timeline":
         assert "提交与合并" in quote and "不同验证范围" in content

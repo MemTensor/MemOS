@@ -166,6 +166,21 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                 raise DraftWitnessError(
                     "Adoption requires an earlier assistant proposal in the same Space and conversation"
                 )
+        for item in draft.get("evidence") or []:
+            if item.get("kind") != "member_context":
+                continue
+            ref = item["ref"]
+            row = rows.get(ref["message_id"])
+            if (
+                row is None
+                or row["witness_episode_id"] != episode["id"]
+                or row["role"] not in _MEMBER_ROLES
+                or (row.get("origin_task_id") or row.get("task_id")) != owner
+                or (row.get("role_id") or row.get("origin_user_id") or row.get("user_id"))
+                not in draft["authors"]
+                or not _quote_matches(row, ref, item["quote"])
+            ):
+                raise DraftWitnessError("Invalid member context for a Decision value")
         # Optional Agent citations authorize content values, so each one is re-checked against
         # the committed trajectory like the member's own quote.
         for citation in draft.get("agent_citations") or []:

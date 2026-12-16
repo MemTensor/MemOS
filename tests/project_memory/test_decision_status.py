@@ -353,7 +353,6 @@ def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(
             {
                 "temporary:one": "yes",
                 "temporary:team": "no",
-                "authorize:team": "yes",
                 "statement:team": "yes",
                 "preference:team": "no",
             },

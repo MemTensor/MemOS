@@ -303,6 +303,26 @@ def _statement(r: dict) -> dict:
     }
 
 
+def _decision_sources(ep: dict, draft: dict) -> list[dict]:
+    """Keep the primary source first, then the member messages supporting its values."""
+    primary = {"ref": draft["source_refs"][0], "quote": draft["quote"]}
+    supporting = [
+        item for item in draft.get("evidence", []) if item.get("kind") == "member_context"
+    ]
+    return [
+        {
+            "message_id": item["ref"]["message_id"],
+            "author_name": draft.get("author_name") or draft["authors"][0],
+            "author_role": draft.get("author_role"),
+            "episode_id": ep.get("id"),
+            "quote": item["quote"],
+            "conversation_id": ep.get("conversation_id"),
+            "user_ids": draft["authors"],
+        }
+        for item in [primary, *supporting]
+    ]
+
+
 def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False) -> dict[str, dict]:
     rows = {}
     for assignment in assignments:
@@ -340,17 +360,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                             "user_labels": {
                                 d["authors"][0]: d.get("author_name") or d["authors"][0]
                             },
-                            "sources": [
-                                {
-                                    "message_id": d["source_refs"][0]["message_id"],
-                                    "author_name": name,
-                                    "author_role": role,
-                                    "episode_id": ep["id"],
-                                    "quote": d["quote"],
-                                    "conversation_id": ep.get("conversation_id"),
-                                    "user_ids": d["authors"],
-                                }
-                            ],
+                            "sources": _decision_sources(ep, d),
                         },
                     },
                 )
@@ -581,6 +591,9 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
             and d.get("author_role") == r["author_role"]
             and r["extra"]["sources"][0].get("author_role") == r["author_role"]
             and r["extra"]["sources"][0].get("author_name") == r["author_name"]
+            and r["extra"]["sources"][0].get("quote") == d["quote"]
+            and r["extra"]["sources"][0].get("message_id") == d["source_refs"][0]["message_id"]
+            and r["extra"]["sources"][1:] == _decision_sources(ep, d)[1:]
             and (d.get("author_name") or d["authors"][0]) == r["author_name"]
             and d["quote"] == r["quote"]
             and d["authors"] == r["user_ids"]
