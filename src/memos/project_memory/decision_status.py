@@ -606,3 +606,14 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         )
         if cur.rowcount != 1:
             raise VersionConflictError("dec.status lost the expected prior decision")
+    # update_decision clears disputes using the parent's update_time as its fence.
+    # Invalidate older edits once per surviving parent, even for child-only changes.
+    parents = {change["target_id"] for change in changes.values() if change["status"] == CONFLICT}
+    parents.update(
+        row["parent_decision_id"]
+        for row in prior
+        if row["status"] == CONFLICT and row["id"] in changes
+    )
+    surviving = (parents & active.keys()) - changes.keys()
+    if surviving:
+        cur.execute(sql.TOUCH_DISPUTED_DECISIONS, (space, sorted(surviving)))
