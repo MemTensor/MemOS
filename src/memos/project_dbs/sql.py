@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from memos.project_dbs.exceptions import ProjectDBError
-from memos.project_dbs.item import AddStage, Message
+from memos.project_dbs.item import AddStage, Message, TopicFilter
 
 
 # ---------- Schema installation and transactions ----------
@@ -538,3 +538,242 @@ COPY_TURN_VECTOR = """UPDATE messages m SET turn_embedding = p.turn_embedding,
        turn_embed_attempt = p.turn_embed_attempt
 FROM messages p
 WHERE p.id = %s AND m.id = ANY(%s::text[])"""
+
+
+# ---------- Topic and entry columns, filters and row lookups ----------
+
+
+_TOPIC_NAMES = (
+    "id",
+    "space_id",
+    "topic_name",
+    "topic_summary",
+    "topic_description",
+    "sources",
+    "first_chat_time",
+    "last_chat_time",
+    "create_time",
+    "update_time",
+    "version",
+    "anchors",
+)
+_ENTRY_NAMES = (
+    "id",
+    "topic_ids",
+    "space_id",
+    "entry_type",
+    "status",
+    "parent_decision_id",
+    "content",
+    "chat_time",
+    "user_ids",
+    "extra",
+    "version",
+    "create_time",
+    "update_time",
+)
+
+
+_TOPIC_COLS = ", ".join(f"t.{name}" for name in _TOPIC_NAMES)
+_ENTRY_COLS = ", ".join(f"e.{name}" for name in _ENTRY_NAMES)
+
+
+_RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
+
+# Topic order of get/memory: latest conversation first, stable for paging.
+TOPIC_ORDER = "t.last_chat_time DESC, t.id"
+# Entry order of get/memory (list_entries, and the list_topics preview pick): latest
+# chat_time first, stable for paging.
+RECENT_ORDER = "e.chat_time DESC, e.id"
+
+
+def filters_sql(
+    filters: list[TopicFilter] | None, params: list[Any], columns: dict[str, str]
+) -> str:
+    """' AND (OR of AND groups)' over the mapped columns; '' when unfiltered.
+    columns maps the filter fields create_time / update_time to SQL expressions."""
+
+    def predicate(group: TopicFilter) -> str:
+        conditions = []
+        for field, column in columns.items():
+            time_range = getattr(group, field)
+            if time_range is not None:
+                for op, sql_op in _RANGE_OPS:
+                    value = getattr(time_range, op)
+                    if value is not None:
+                        conditions.append(f"{column} {sql_op} %s")
+                        params.append(value)
+        conditions.extend(predicate(child) for child in group.all_of or [])
+        if group.any_of is not None:
+            alternatives = " OR ".join(predicate(child) for child in group.any_of)
+            conditions.append(f"({alternatives or 'FALSE'})")
+        return "(" + " AND ".join(conditions) + ")" if conditions else "TRUE"
+
+    return " AND (" + " OR ".join(map(predicate, filters)) + ")" if filters else ""
+
+
+TOPIC_TIME_COLUMNS = {"create_time": "t.create_time", "update_time": "t.update_time"}
+MESSAGE_TIME_COLUMNS = {"create_time": "m.create_time", "update_time": "m.update_time"}
+ENTRY_TIME_COLUMNS = {"create_time": "e.create_time", "update_time": "e.update_time"}
+
+
+def decision_children(schema: str) -> str:
+    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    WHERE e.parent_decision_id = ANY(%s)
+    ORDER BY e.chat_time, e.id """
+
+
+def entries_by_id(schema: str) -> str:
+    return f"SELECT {_ENTRY_COLS} FROM {schema}.project_entries e WHERE e.id = ANY(%s)"
+
+
+# ---------- Add Topic snapshots and candidate ranking ----------
+
+
+SPACE_TOPICS = "t.space_id = %s"
+SELECTED_TOPICS = SPACE_TOPICS + " AND t.id = ANY(%s::text[])"
+
+
+def add_topics(where: str) -> str:
+    return f"""SELECT {_TOPIC_COLS}, t.extra, t.embedding::text AS embedding, t.commit_time
+    FROM topics t JOIN spaces s ON s.id = t.space_id
+    WHERE {where} ORDER BY {TOPIC_ORDER}"""
+
+
+CURRENT_SCHEMA = "SELECT current_schema()"
+
+
+def add_entries(restrict_ids: bool) -> str:
+    entry_filter = "AND e.id = ANY(%s)" if restrict_ids else ""
+    return f"""SELECT {_ENTRY_COLS} FROM project_entries e
+    WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
+      AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
+    {entry_filter} ORDER BY e.chat_time, e.id COLLATE "C" """
+
+
+MARK_TOPICS = """UPDATE topics SET extra = extra || %s::jsonb
+                        || CASE WHEN %s THEN
+                               jsonb_build_object('committed_at', clock_timestamp())
+                           ELSE '{}'::jsonb END
+WHERE id = ANY(%s::text[])"""
+
+
+RANK_TOPICS_TEXT = """SELECT t.id FROM topics t
+WHERE t.space_id = %s
+  AND t.search_tsv @@ websearch_to_tsquery(%s::regconfig, %s)
+ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.id
+LIMIT %s"""
+
+
+RANK_TOPICS_VECTOR = """SELECT t.id FROM topics t
+WHERE t.space_id = %s AND t.embedding IS NOT NULL
+ORDER BY t.embedding <=> %s::vector, t.id LIMIT %s"""
+
+
+# ---------- Topic assignment and Formation ----------
+
+
+BOUND_ASSIGNMENTS = """SELECT e.id, ARRAY(SELECT t.id FROM topics t
+                   WHERE t.id = ANY(e.topic_ids) AND t.space_id = e.space_id) AS topic_ids
+FROM episodes e
+JOIN add_jobs j ON j.episode_id=e.id
+JOIN spaces s ON s.id=e.space_id
+WHERE e.space_id=%s AND e.id=ANY(%s)
+  AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)"""
+
+
+FORMATION_PLANS = """SELECT episode_id, organize_result->'formation_plan' AS plan FROM add_jobs
+WHERE space_id=%s AND organize_result ? 'formation_plan'
+ORDER BY episode_id FOR UPDATE"""
+
+
+RECONCILE_PLAN = """UPDATE add_jobs SET organize_result=(organize_result - 'formation_plan') || %s::jsonb
+WHERE episode_id=%s AND space_id=%s
+  AND organize_result->'formation_plan'->'attachment'->>'key'=%s"""
+
+
+FORMATION_SPACES = """SELECT DISTINCT space_id FROM add_jobs
+WHERE organize_result ? 'formation_plan' ORDER BY space_id"""
+
+
+HAS_FORMATION_PLAN = """SELECT id FROM spaces WHERE id=%s AND EXISTS(
+    SELECT 1 FROM add_jobs WHERE space_id=%s AND organize_result ? 'formation_plan')
+FOR UPDATE"""
+
+
+MERGE_ORGANIZE_RESULT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
+WHERE episode_id = %s"""
+
+
+# ---------- Entry commits and Episode receipts ----------
+
+
+SET_ENTRY_VECTORS = """UPDATE project_entries AS e SET embedding = v.value::vector
+FROM jsonb_each_text(%s::jsonb) v
+WHERE %s = ANY(e.topic_ids) AND e.id = v.key AND e.parent_decision_id IS NULL
+  AND e.status = 0"""
+
+
+SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
+WHERE id = %s"""
+
+
+RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector FROM project_entries
+WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL"""
+
+
+BOUND_TOPICS = """SELECT t.id FROM topics t WHERE t.space_id=%s AND t.id=ANY(%s)
+ORDER BY t.id FOR UPDATE OF t"""
+
+
+BIND_EPISODES = """UPDATE episodes SET topic_ids = ARRAY(SELECT DISTINCT unnest(topic_ids || %s::text[]))
+WHERE id = ANY(%s::text[])"""
+
+
+_UNFILED_ENTRIES = """WHERE e.space_id IN (SELECT space_id FROM episodes WHERE id = ANY(%(episodes)s::text[]))
+  AND cardinality(e.topic_ids) = 0
+  AND (
+    EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+          COALESCE(e.extra->'sources', '[]'::jsonb)) AS source
+      WHERE source->>'episode_id' = ANY(%(episodes)s::text[]))
+    OR e.extra->>'episode_id' = ANY(%(episodes)s::text[])
+  )"""
+
+FILE_DEFAULT_ENTRIES = f"""UPDATE project_entries e SET topic_ids = ARRAY[%(topic)s]::text[]
+{_UNFILED_ENTRIES}"""
+
+DROP_UNFILED_ENTRIES = f"DELETE FROM project_entries e {_UNFILED_ENTRIES}"
+
+
+_DROP_DRAFTS = ", drafts = '[]'::JSONB"
+
+
+def set_staged(skip: bool) -> str:
+    drops_drafts = _DROP_DRAFTS if skip else ""
+    return f"""UPDATE add_jobs SET update_time = %s{drops_drafts},
+          topic_ids = CASE WHEN %s::text IS NULL THEN topic_ids ELSE ARRAY[%s::text] END,
+          organize_result = {KEEP_PERSISTENT}
+              || jsonb_build_object('staged', %s::jsonb)
+    WHERE episode_id = %s"""
+
+
+def finalize_episode(skip: bool) -> str:
+    drops_drafts = _DROP_DRAFTS if skip else ""
+    return f"""UPDATE add_jobs SET topic_ids = %s{drops_drafts},
+          next_retry_time = NULL, update_time = %s,
+          organize_result = {KEEP_PERSISTENT} || %s::jsonb
+    WHERE episode_id = %s"""
+
+
+RECEIPT_MOVED = f"""UPDATE add_jobs SET topic_ids = %s, update_time = %s
+WHERE episode_id = ANY(%s::text[])
+  AND stage = {int(AddStage.DONE)}"""
+
+
+ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version + 1, last_formation_time = %s
+WHERE id = %s"""
+
+
+FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan')
+       || %s::jsonb WHERE episode_id = %s"""

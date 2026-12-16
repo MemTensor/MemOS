@@ -47,11 +47,10 @@ from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.message_rows import rebuild_messages
 from memos.project_dbs.postgres import json_value as json_value
 from memos.project_dbs.sql import _INIT_LOCK_KEY as INIT_LOCK_KEY
-from memos.project_dbs.sql import KEEP_PERSISTENT as KEEP_PERSISTENT
 from memos.project_memory.types import as_list
 
 from .add_evidence import anchor_keys
-from .add_layout import aware_time, load_topics
+from .add_layout import aware_time, load_space_topics
 
 
 if TYPE_CHECKING:
@@ -350,15 +349,7 @@ class PostgresAddStore:
     ) -> list[dict[str, Any]]:
         """A Space's Topics."""
         with self.transaction(readonly=True) as cursor:
-            return load_topics(
-                cursor,
-                "t.space_id = %s AND (%s::text[] IS NULL OR t.id = ANY(%s::text[]))",
-                (
-                    space_id,
-                    None if topic_ids is None else list(topic_ids),
-                    None if topic_ids is None else list(topic_ids),
-                ),
-            )
+            return load_space_topics(cursor, space_id, topic_ids)
 
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:
