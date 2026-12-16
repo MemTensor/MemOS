@@ -120,6 +120,12 @@ status_tracker = TaskStatusTracker(redis_client=redis_client)
 graph_db = components["graph_db"]
 
 
+def _memory_mode(req: APIADDRequest | APISearchRequest) -> str:
+    if req.project_view_only_flag:
+        return "project"
+    return "mixed" if req.project_view_flag else "personal"
+
+
 # =============================================================================
 # Search API Endpoints
 # =============================================================================
@@ -133,6 +139,7 @@ graph_db = components["graph_db"]
 )
 async def search_memories(search_req: APISearchRequest, request: Request) -> SearchResponse | dict:
     """Search the requested memory views and return project hits grouped by category."""
+    request.state.memory_mode = _memory_mode(search_req)
     views = set(search_req.include_memory_view or [])
     if views & {"trajectory", "episode"}:
         raise HTTPException(400, "Project retrieval uses the project view")
@@ -149,12 +156,13 @@ async def search_memories(search_req: APISearchRequest, request: Request) -> Sea
 
 
 @router.post("/add", summary="Add memories", response_model=MemoryResponse)
-def add_memories(add_req: APIADDRequest):
+def add_memories(add_req: APIADDRequest, request: Request) -> MemoryResponse:
     """
     Add memories for a specific user.
 
     This endpoint uses the class-based AddHandler for better code organization.
     """
+    request.state.memory_mode = _memory_mode(add_req)
     return add_handler.handle_add_memories(add_req)
 
 
