@@ -195,6 +195,24 @@ import { Configuration } from '../../src/config/config.ts';
       };
   }
 
+  test('an uncertain history batch does not block the next session after restart', async t => {
+      const f=await fixture(t);
+      await f.bind();
+      f.service.cloud.call=async () => {
+          f.service.configure({paused:true});
+          throw Object.assign(new Error('limit'),{businessCode:40305});
+      };
+      await f.service.sync();
+      assert.equal(f.service.store.row('SELECT status FROM batch_deliveries')?.status,'blocked');
+      f.service.store.db.exec("UPDATE auto_history_jobs SET phase='failed',error='legacy failure'");
+      await f.reopen();
+      f.service.configure({paused:false});
+      await f.service.sync();
+      assert.equal(f.uploads.length,1);
+      assert.equal(f.service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done');
+      assert.equal(f.service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE status='blocked'")?.n,1);
+  });
+
   test('settling a known receipt needs no queue capacity but cannot clear an uncertain acceptance', async t => {
       const f=await fixture(t);await f.bind();f.pauseAfterNextUpload();await f.service.sync();
       const first=f.service.store.row('SELECT * FROM batch_deliveries')!;
@@ -260,7 +278,7 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       assert.equal(f.deliveries.pending().length, 0);
   });
 
-  test('restart blocks interrupted sends without replaying them or resetting their retention deadline', t => {
+  test('restart holds interrupted sends for review past the ordinary retry deadline', t => {
       const f = setup(t); f.record('interrupted'); f.deliveries.queueLive();
       const task = f.deliveries.pending()[0]!;
       f.deliveries.update(task, { status: 'sending', attempts: 1 });
@@ -277,7 +295,8 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       assert.equal(f.deliveries.pending().length, 0);
       assert.equal(f.store.rows('SELECT * FROM batch_deliveries').length, 1);
       t.mock.timers.tick(week - 5000); f.deliveries.expire();
-      assert.equal(f.store.row('SELECT status FROM batch_deliveries')!.status, 'expired');
+      assert.equal(f.store.row('SELECT status FROM batch_deliveries')!.status, 'blocked');
+      assert.equal(f.deliveries.nextRun(), undefined);
   });
 }
 

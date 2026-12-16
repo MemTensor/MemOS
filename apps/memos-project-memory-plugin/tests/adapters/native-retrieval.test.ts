@@ -124,6 +124,21 @@ import { createPlugin } from '../../src/adapters/cline-cli/extension/index.ts';
     assert.doesNotMatch(bridge.context('native'), /IDS/);
   });
 
+  test('a timer firing before the wall-clock deadline cannot publish a timeout before the bridge expires', async t => {
+    t.mock.timers.enable({apis:['setTimeout']});
+    let now=100, timedOut=false;
+    t.mock.method(Date,'now',()=>now);
+    const result=withDeadline(115,()=>new Promise<void>(()=>{})).catch(error=>{ timedOut=error.name==='TimeoutError'; });
+    now=114;
+    t.mock.timers.tick(15);
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    assert.equal(timedOut,false);
+    now=115;
+    t.mock.timers.tick(1);
+    await result;
+    assert.equal(timedOut,true);
+  });
+
   test('Bridge bounds a full operation and never publishes a late result after timeout', async () => {
     let release!: () => void;
     const waiting=new Promise<void>(resolve=>{release=resolve;});

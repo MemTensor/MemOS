@@ -46,6 +46,10 @@ test('Qwen Office follows every supported account Skill root and DSH retains its
 });
 test('each complete installation persists its own MCP owner and reports unavailable destinations',async t=>{
  const root=await mkdtemp('/tmp/memos-complete-install-');t.after(()=>rm(root,{recursive:true,force:true}));
+ const original=process.env.PATH;
+ t.after(()=>{process.env.PATH=original;});
+ await writeFile(join(root,'agent'),"#!/bin/sh\necho 2026.12.03-abcdef0\n",{mode:0o755});
+ process.env.PATH=root;
  for(const profile of profiles){
   const home=join(root,profile.id);
   const skillDirectory=profile.id==='qwenwork-cn'?join(home,'.qwenworkcn/identities','a'.repeat(64),'skills'):undefined;
@@ -72,7 +76,7 @@ test('OpenCode retains the active JSONC file and refuses foreign or modified own
  const record=JSON.parse(await readFile(join(home,'.memos-project-memory/adapters/opencode-v1.json'),'utf8'));
  const p=plan('opencode-v1');p.previous.mcpConfig={...record.mcpConfig,agentType:'kilo-cli'};
  await assert.rejects(prepareMcpInstallation(p,options(home)),/another Agent/);assert.equal(p.configs.length,0);
- const modified=installed.replace('"enabled": true','"enabled": false');await writeFile(path,modified);
+ const modified=installed.replace('"enabled": false','"enabled": true');await writeFile(path,modified);
  await assert.rejects(installAdapter('opencode-v1',{home,cwd:home}),/modified/);assert.equal(await readFile(path,'utf8'),modified);
  await assert.rejects(uninstallAdapter('opencode-v1',{home,cwd:home}),/modified/);assert.equal(await readFile(path,'utf8'),modified);
  await writeFile(path,installed);await uninstallAdapter('opencode-v1',{home,cwd:home});

@@ -58,7 +58,7 @@ export async function installPath(path: string): Promise<string> {
   }
 }
 export function recordedPaths(manifest: Record<string, unknown>): string[] {
-  return [...ownedFiles(manifest).map(file => file.path), ...[manifest.configPath, object(manifest.dshConfig).path, object(manifest.codexConfig).path, object(manifest.mcpConfig).path].filter((path): path is string => typeof path === 'string')];
+  return [...ownedFiles(manifest).map(file => file.path), ...[manifest.configPath, object(manifest.dshConfig).path, object(manifest.codexConfig).path, object(manifest.mcpConfig).path, object(manifest.workbuddyPlugin).path].filter((path): path is string => typeof path === 'string')];
 }
 
 /** Resolve every owner before uninstall changes configuration or removes files. */

@@ -80,3 +80,23 @@ test('QwenWork live capture deduplicates callbacks, separates submissions and ig
   assert.equal(service.store.rows('SELECT * FROM create_contexts WHERE current=1').length, 0);
   assert.equal(service.store.rows('SELECT * FROM turns WHERE completedAt IS NULL').length, 0);
 });
+
+test('QwenWork bundled engine admits the submitted prompt before persistence and ignores tool continuations', async t=>{
+ const home=await fixture(t),path=join(home,'session.jsonl'),created:any[]=[],events:any[]=[];
+ const request=Object.assign(async(event:any)=>{events.push(event);return {sessionId:'s',conversationId:'turn',context:'',overview:''};},{createContext:async(input:any)=>{created.push(input);return {createContext:'private'};}});
+ const hook={session_id:'s',cwd:home,hook_event_name:'UserPromptSubmit',prompt_id:'s########0',transcript_path:path};
+ await processHook('qwenwork-cn',{...hook,prompt:'question',submitted_prompt:'question'},{request});
+ await processHook('qwenwork-cn',{...hook,prompt:''},{request});
+ assert.equal(created.length,1);assert.equal(created[0].nativeTurnId,'s########0');assert.equal(events[0].userInput,'question');
+});
+
+test('QwenWork native shell binds only the exact engine session and prompt and rejects mixed origins',async()=>{
+ const {projectContext}=await import('../../src/cli/context.ts');
+ const env={QWEN_HOME:'/fixture/.qwenworkcn',QWEN_CODE_SESSION_ID:'s',QWEN_CODE_PROMPT_ID:'s########0'};
+ const calls:any[]=[];const request=async<T>(path:string,body:any)=>{calls.push({path,body});return {context:'token'} as T;};
+ assert.deepEqual(await projectContext(request,env),{context:'token'});
+ assert.deepEqual(calls[0].body,{agentType:'qwenwork-cn',nativeSessionId:'s',nativeTurnId:'s########0'});
+ for(const bad of [{QWEN_CODE_PROMPT_ID:'foreign########0'},{QWEN_CODE_AGENT_ID:'child'},{CODEX_THREAD_ID:'foreign'},{QWEN_HOME:'/fixture/.qwen'}])
+  assert.ok('error' in await projectContext(request,{...env,...bad}));
+ assert.equal(calls.length,1);
+});

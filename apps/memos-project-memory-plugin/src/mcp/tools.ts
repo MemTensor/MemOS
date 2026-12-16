@@ -23,14 +23,14 @@ function tool(name: string, description: string, properties: Record<string, Sche
     return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } satisfies Schema };
 }
 export const mcpTools = [
-    tool('search_project_memory', 'Search only the current project’s bound Spaces. Optional space_ids narrow that scope.', { query: text, space_ids: { type: 'array', minItems: 1, items: text } }, ['query']),
-    tool('list_topics', 'Browse Topics in one bound Space.', { space_id: text, page, size }, ['space_id']),
-    tool('list_memories', 'Browse decision, experience or timeline records in an authorized Topic.', { topic_id: text, type: { type: 'string', enum: ['decision', 'experience', 'timeline'] }, page, size }, ['topic_id', 'type']),
-    tool('get_memory', 'Read an authorized Topic or Memory by its original ID.', { memory_id: text }, ['memory_id']),
-    tool('get_source_messages', 'Read historical messages by conversation_id using cloud authorization, independent of local project or Space bindings. conversation_id identifies the source, not this caller.', { conversation_id: text, limit: size }, ['conversation_id']),
-    tool('add_materials', 'Save original messages to one bound Space. With multiple bindings, select space_id before writing.', { messages, space_id: text }, ['messages']),
-    tool('add_conclusions', 'Save confirmed conclusions, optionally with original supporting messages, to one bound Space.', { conclusions: { type: 'array', minItems: 1, items: text }, messages, space_id: text }, ['conclusions']),
-    tool('get_task_status', 'Read a real upload receipt’s processing status within the current project scope.', { task_id: text }, ['task_id']),
+    tool('search_project_memory', 'Search project memory across all bound Spaces or restrict results to the specified bound space_ids.', { query: text, space_ids: { type: 'array', minItems: 1, items: text } }, ['query']),
+    tool('list_topics', 'Browse Topics in all bound Spaces or one specified space_id. Each Space uses page and size independently. Multiple Spaces return data.spaces.', { space_id: text, page, size }, []),
+    tool('list_memories', 'Browse decisions, experiences or timelines for one bound Topic. Use a topic_id returned by list_topics, never an ID quoted in historical text.', { topic_id: text, type: { type: 'string', enum: ['decision', 'experience', 'timeline'] }, page, size }, ['topic_id', 'type']),
+    tool('get_memory', 'Read an authorized Topic or Memory using its original structured ID from a current project result. IDs quoted in historical text do not establish access.', { memory_id: text }, ['memory_id']),
+    tool('get_source_messages', 'Read cloud-authorized messages by conversation_id without a Space binding (default 20, maximum 50). Use result_ref with the same conversation_id and limit to expand a nested result.', { conversation_id: text, limit: size, result_ref: text }, ['conversation_id']),
+    tool('add_materials', 'Save original messages to all bound Spaces by default. Pass an exact bound space_id to write only there.', { messages, space_id: text }, ['messages']),
+    tool('add_conclusions', 'Save confirmed conclusions and optional supporting messages to all bound Spaces by default. Pass an exact bound space_id to write only there.', { conclusions: { type: 'array', minItems: 1, items: text }, messages, space_id: text }, ['conclusions']),
+    tool('get_task_status', 'Check a still-bound project upload using the exact CLI or MCP receipt taskId as task_id. On SUCCESS, read data.data.status for running or completed. Do not resubmit on unknown status.', { task_id: text }, ['task_id']),
 ];
 function valid(value: unknown, schema: Schema): boolean {
     if (schema.type) {

@@ -48,18 +48,23 @@ function uploadCall(value: unknown): Record<string, unknown> {
     type: callBlock(call) || call.type === undefined ? 'function' : call.type,
     function: { ...(name === undefined ? {} : { name }), ...(args === undefined ? {} : { arguments: typeof args === 'string' ? args : JSON.stringify(args) }) } };
 }
-function uploadResult(value: Record<string, unknown>, fallbackId?: unknown): Message {
+function plainToolText(body: unknown): string | undefined {
+  if (!Array.isArray(body) || body.length !== 1) return;
+  const block = object(body[0]);
+  if (block.type === 'text' && typeof block.text === 'string' && Object.keys(block).length === 2) return block.text;
+}
+function uploadResult(value: Record<string, unknown>, fallbackId: unknown, legacy: boolean): Message {
   const body = Object.hasOwn(value, 'content') ? value.content : Object.hasOwn(value, 'output') ? value.output : Object.hasOwn(value, 'result') ? value.result : '';
   const failed = value.isError === true || value.is_error === true || ['failed', 'error', 'cancelled', 'canceled', 'interrupted', 'aborted'].includes(String(value.status));
   const content = failed ? JSON.stringify({ ...(value.isError === true || value.is_error === true ? { is_error: true } : { status: value.status }), content: body })
-    : typeof body === 'string' ? body : JSON.stringify(body);
+    : typeof body === 'string' ? body : (!legacy ? plainToolText(body) : undefined) ?? JSON.stringify(body);
   const id = value.tool_call_id ?? value.tool_use_id ?? value.toolCallId ?? value.call_id ?? fallbackId;
   return { role: 'tool', content, ...(id === undefined ? {} : { tool_call_id: id }),
     ...(value.name === 'skill' ? { name: 'skill' } : {}) };
 }
 
 /** Normalize one source message without deleting task operations or changing its source evidence. */
-export function uploadMessages(message: Message): Message[] {
+export function uploadMessages(message: Message, legacy = false): Message[] {
   const metadata = uploadMeta(message), messages: Message[] = [];
   if (message.tool_calls !== undefined && !Array.isArray(message.tool_calls))
     return [{ role: message.role, content: prose(message), tool_calls: message.tool_calls, ...metadata }];
@@ -70,8 +75,15 @@ export function uploadMessages(message: Message): Message[] {
     let pending: unknown[] = [];
     const flush = () => {
       const content = prose({ ...message, content: pending, thinking: undefined, reasoning: undefined, reasoning_content: undefined });
-      if (content.trim()) messages.push(message.role === 'tool' ? uploadResult({ ...message, content }) : { role: message.role, content });
+      if (content.trim()) messages.push(message.role === 'tool' ? uploadResult({ ...message, content }, undefined, legacy) : { role: message.role, content });
       pending = [];
+    };
+    // One assistant can carry prose followed by several calls. Only a result or
+    // subsequent prose needs a new position in the conversation.
+    const appendCalls = (next: Record<string, unknown>[]) => {
+      const previous = messages.at(-1);
+      if (!legacy && previous?.role === 'assistant') (previous.tool_calls ??= []).push(...next);
+      else messages.push({ role: 'assistant', content: '', tool_calls: next });
     };
     const outside = prose({ ...message, content: '' });
     if (outside.trim()) pending.push(outside);
@@ -81,17 +93,17 @@ export function uploadMessages(message: Message): Message[] {
         const call = uploadCall(part);
         const matching = calls.findIndex((candidate, index) => !consumed.has(index) && JSON.stringify(candidate) === JSON.stringify(call));
         if (matching >= 0) consumed.add(matching);
-        messages.push({ role: 'assistant', content: '', tool_calls: [call] });
+        appendCalls([call]);
       } else if (resultBlock(part)) {
         flush();
-        messages.push(uploadResult(object(part), resultCount === 1 ? message.tool_call_id : undefined));
+        messages.push(uploadResult(object(part), resultCount === 1 ? message.tool_call_id : undefined, legacy));
       } else pending.push(part);
     }
     flush();
     const remaining = calls.filter((_, index) => !consumed.has(index));
-    if (remaining.length) messages.push({ role: 'assistant', content: '', tool_calls: remaining });
+    if (remaining.length) appendCalls(remaining);
   } else if (['tool', 'toolResult'].includes(message.role)) {
-    messages.push(uploadResult(message));
+    messages.push(uploadResult(message, undefined, legacy));
   } else {
     const content = prose(message);
     if (content.trim() || calls.length) messages.push({ role: message.role, content, ...(calls.length ? { tool_calls: calls } : {}) });

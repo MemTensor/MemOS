@@ -16,7 +16,7 @@ Do not supply project paths, Agent IDs, or context, or read the database/key. A 
 
 Top-level `scope` identifies the actual source.
 
-Account queries preserve raw cloud responses in `data`. Show real names, full IDs, pagination, and coverage. Account results do not annotate local bindings; an empty cloud list does not prove no local project bindings.
+Account queries preserve raw cloud responses in `data`. Show real names, full IDs, pagination, and coverage. Successful account queries cache nonempty names by cloud connection and Space ID. This refreshes matching local names without changing which Spaces are bound. An empty cloud list does not prove there are no project bindings.
 
 Project `data` has `root` and `spaces`, each with `spaceId` and cached `name`. `FOUND` means bindings exist; `EMPTY` means none for this directory. For an empty name, show that it is not cached alongside the full ID rather than guessing from an account name. Project queries do not contact the cloud.
 

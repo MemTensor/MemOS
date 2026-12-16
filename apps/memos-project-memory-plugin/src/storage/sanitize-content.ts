@@ -1,3 +1,4 @@
+import { encodeTraceRaw } from './trace-content.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { codexReaderVersion } from '../adapters/codex-cli/types.ts';
 import type { AgentEvent, Message } from '../adapters/types.ts';
@@ -52,8 +53,8 @@ export function sanitizeStoredContent(db: DatabaseSync): void {
             const codex = row.agentType === 'codex-cli' || row.canonicalSourceId != null;
             const oldMessage = parse(row.message), oldRaw = parse(row.raw);
             const { message, unresolved } = codex ? cleanMessage(oldMessage, oldRaw) : { message: stripImages(oldMessage), unresolved: false };
-            const raw = codex ? codexRecordRaw(oldRaw, message) : stripImages(oldRaw);
-            const encoded = JSON.stringify(message), encodedRaw = JSON.stringify(raw);
+            const raw = codex ? codexRecordRaw(oldRaw) : stripImages(oldRaw);
+            const encoded = JSON.stringify(message), encodedRaw = encodeTraceRaw(raw, message);
             if (codex) {
                 const key = scopeKey(row, String(row.message)), prior = replacements.get(key);
                 replacements.set(key, prior && JSON.stringify(prior.message) !== encoded

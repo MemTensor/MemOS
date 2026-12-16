@@ -1,3 +1,4 @@
+import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { InternalIds, internalId } from './internal-ids.ts';
 import type { Deliveries } from './deliveries.ts';
 import { shiftCalendarMonths, connectionIdentity, defaultUploadMaxTokens, type Configuration } from '../config/config.ts';
@@ -17,6 +18,7 @@ import { CodexStorage } from './codex-store.ts';
 import { MemoryScopes } from './memory-scopes.ts';
 import { CloudDiagnostics } from './diagnostics.ts';
 import { CreateContexts } from './create-contexts.ts';
+import { projectHistoryDownloads } from './history-downloads.ts';
 import { filterUploadTraces } from './upload-filter.ts';
 import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 import { isoTime, object } from '../adapters/_shared/transcript.ts';
@@ -42,7 +44,7 @@ export interface Binding {
     objectId: string;
     spaceIds: string[];
     baseUrl: string;
-    status: string;
+    status: 'unbound' | 'creating' | 'bound';
 }
 export interface Batch {
     connectionId: string;
@@ -107,6 +109,9 @@ export class Store {
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,root TEXT NOT NULL,createdAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,name TEXT NOT NULL,projectId TEXT REFERENCES projects(id),objectId TEXT NOT NULL,createdAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bindings(objectId TEXT PRIMARY KEY,spaceId TEXT,baseUrl TEXT NOT NULL,name TEXT NOT NULL,status TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS auto_space_attempts(scopeId TEXT NOT NULL,connectionId TEXT NOT NULL,nativeSessionId TEXT NOT NULL,
+    PRIMARY KEY(scopeId,connectionId,nativeSessionId)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS space_names(connectionId TEXT NOT NULL,spaceId TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(connectionId,spaceId)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS space_domains(baseUrl TEXT NOT NULL,spaceId TEXT NOT NULL,domains TEXT NOT NULL,PRIMARY KEY(baseUrl,spaceId));
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,cwd TEXT NOT NULL,taskId TEXT REFERENCES tasks(id),objectId TEXT NOT NULL,currentTurnId TEXT,overview TEXT,parentNativeSessionId TEXT,createdAt TEXT NOT NULL,UNIQUE(agentType,nativeSessionId));
 CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,sessionId TEXT REFERENCES sessions(id),nativeKey TEXT NOT NULL,createdAt TEXT NOT NULL,UNIQUE(sessionId,nativeKey));
@@ -114,8 +119,12 @@ CREATE TABLE IF NOT EXISTS traces(id INTEGER PRIMARY KEY AUTOINCREMENT,sessionId
 CREATE INDEX IF NOT EXISTS trace_source ON traces(sourceId);
 CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY,sessionId TEXT REFERENCES sessions(id),objectId TEXT NOT NULL,spaceId TEXT,messages TEXT NOT NULL,status TEXT NOT NULL,uploaded INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,error TEXT,taskId TEXT,processingStatus TEXT,createdAt TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recalls(id TEXT PRIMARY KEY,sessionId TEXT REFERENCES sessions(id),conversationId TEXT,kind TEXT NOT NULL,query TEXT,data TEXT,content TEXT,status TEXT NOT NULL,createdAt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS history_downloads(agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,digest TEXT NOT NULL,messageCount INTEGER NOT NULL,createdAt TEXT NOT NULL,
+    PRIMARY KEY(agentType,nativeSessionId,digest)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS history_downloads_created ON history_downloads(createdAt);
 CREATE TABLE IF NOT EXISTS mcp_tool_contexts(agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,toolCallId TEXT NOT NULL,context TEXT NOT NULL,PRIMARY KEY(agentType,nativeSessionId,toolCallId));
 CREATE TABLE IF NOT EXISTS mcp_submissions(id INTEGER PRIMARY KEY,scopeId TEXT NOT NULL,connectionId TEXT NOT NULL,spaceId TEXT NOT NULL,taskId TEXT,status TEXT NOT NULL,createdAt TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS project_submission_task ON mcp_submissions(taskId) WHERE taskId IS NOT NULL;
 CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,message TEXT NOT NULL,createdAt TEXT NOT NULL);`);
         if (!this.rows('PRAGMA table_info(sessions)').some(row => row.name === 'overviewDelivered'))
             this.db.exec('ALTER TABLE sessions ADD COLUMN overviewDelivered INTEGER NOT NULL DEFAULT 0');
@@ -280,6 +289,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         ceiling.setMonth(ceiling.getMonth() - liveRetentionMonths);
         this.db.exec('BEGIN IMMEDIATE');
         try {
+            this.db.prepare('DELETE FROM history_downloads WHERE createdAt<? AND trace_expiry(createdAt)<?').run(ceiling.toISOString(), instant.getTime());
             const expired = this.rows(`SELECT t.id,t.sourceId,coalesce(s.agentType,'codex-cli') AS agentType,
                 coalesce(m.originSessionId,s.nativeSessionId) AS nativeSessionId
                 FROM traces t LEFT JOIN sessions s ON s.id=t.sessionId LEFT JOIN codex_event_meta m ON m.traceId=t.id
@@ -460,10 +470,23 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         const rows = this.rows('SELECT * FROM bindings WHERE objectId=? ORDER BY rowid', objectId);
         if (!rows.length) return undefined;
         const spaceIds = rows.filter(row => row.spaceId !== null).map(row => String(row.spaceId));
-        return { objectId, spaceIds, connectionId: String(rows[0]!.connectionId), baseUrl: String(rows[0]!.baseUrl), status: spaceIds.length ? 'bound' : String(rows[0]!.status) };
+        return { objectId, spaceIds, connectionId: String(rows[0]!.connectionId), baseUrl: String(rows[0]!.baseUrl), status: spaceIds.length ? 'bound' : rows[0]!.status === 'creating' ? 'creating' : 'unbound' };
     }
     spaces(objectId: string): { spaceId: string; name: string }[] {
         return this.rows('SELECT spaceId,name FROM bindings WHERE objectId=? AND spaceId IS NOT NULL ORDER BY rowid', objectId).map(row => ({ spaceId: String(row.spaceId), name: String(row.name) }));
+    }
+    cacheSpaceNames(names: ReadonlyMap<string, string>) {
+        const connection = this.connectionId(), page = JSON.stringify(Object.fromEntries(names));
+        // Only refresh IDs present in this response. Do not rebind or change upload boundaries.
+        this.db.exec('SAVEPOINT cache_space_names');
+        try {
+            this.db.prepare(`INSERT INTO space_names(connectionId,spaceId,name)
+                SELECT ?,key,value FROM json_each(?) WHERE true
+                ON CONFLICT(connectionId,spaceId) DO UPDATE SET name=excluded.name WHERE name<>excluded.name`).run(connection, page);
+            this.db.prepare(`UPDATE bindings AS b SET name=n.value FROM json_each(?) AS n
+                WHERE b.connectionId=? AND b.spaceId=n.key AND b.name<>n.value`).run(page, connection);
+            this.db.exec('RELEASE cache_space_names');
+        } catch (error) { this.db.exec('ROLLBACK TO cache_space_names; RELEASE cache_space_names'); throw error; }
     }
     setSpaceName(objectId: string, spaceId: string, name: string) {
         this.db.prepare('UPDATE bindings SET name=? WHERE objectId=? AND spaceId=?').run(name, objectId, spaceId);
@@ -478,7 +501,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         const old = this.binding(objectId);
         if (old && (old.spaceIds.length || old.status !== 'unbound') && old.connectionId !== this.connectionId(baseUrl))
             throw new Error('A binding cannot switch cloud connections');
-        if (old?.status === 'uncertain' || old?.status === 'creating') throw new Error('Space creation is awaiting confirmation');
+        if (old?.status === 'creating') throw new Error('Space creation is in progress. Try again shortly.');
         if (old?.spaceIds.includes(spaceId)) {
             if (name) this.setSpaceName(objectId, spaceId, name);
             this.ensureProjectOverview(objectId, spaceId);
@@ -493,7 +516,10 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             this.lastBoundAt = Math.max(Date.now(), this.lastBoundAt + 1);
             const boundAt = new Date(this.lastBoundAt).toISOString();
             this.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId IS NULL').run(objectId);
-            this.db.prepare('INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,boundAt,connectionId) VALUES(?,?,?,?,?,?,?)').run(objectId, spaceId, baseUrl, name, 'bound', boundAt, this.connectionId(baseUrl));
+            const connection = this.connectionId(baseUrl);
+            if (!name) name = String(this.row('SELECT name FROM space_names WHERE connectionId=? AND spaceId=?', connection, spaceId)?.name ?? '');
+            this.db.prepare('INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,boundAt,connectionId) VALUES(?,?,?,?,?,?,?)').run(objectId, spaceId, baseUrl, name, 'bound', boundAt, connection);
+            this.db.prepare('DELETE FROM auto_space_attempts WHERE scopeId=?').run(objectId);
             this.memory.activate(objectId, boundAt);
             this.ensureProjectOverview(objectId, spaceId);
             if (nextTurnOnly) this.creation.markBinding(objectId, spaceId, baseUrl);
@@ -505,7 +531,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     unbind(objectId: string, spaceId: string): Binding {
         const binding = this.binding(objectId);
         if (!binding) throw new Error('Space binding not found');
-        if (binding.status === 'creating' || binding.status === 'uncertain') throw new Error('Space creation is awaiting confirmation');
+        if (binding.status === 'creating') throw new Error('Space creation is in progress. Try again shortly.');
         this.db.exec('SAVEPOINT unbind_space');
         try {
             const removed = this.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId=?').run(objectId, spaceId.trim());
@@ -524,12 +550,12 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             return this.binding(objectId)!;
         } catch (error) { this.db.exec('ROLLBACK TO unbind_space; RELEASE unbind_space'); throw error; }
     }
-    setCreating(objectId: string, baseUrl: string, status = 'creating') {
+    setCreating(objectId: string, baseUrl: string) {
         const binding = this.binding(objectId);
         if (binding?.spaceIds.length) throw new Error('A Space binding already exists');
         if (binding && binding.status !== 'unbound' && binding.connectionId !== this.connectionId(baseUrl)) throw new Error('A binding cannot switch cloud connections');
-        if (binding) this.db.prepare('UPDATE bindings SET status=?,baseUrl=?,connectionId=? WHERE objectId=? AND spaceId IS NULL').run(status, baseUrl, this.connectionId(baseUrl), objectId);
-        else this.db.prepare('INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,connectionId) VALUES(?,NULL,?,?,?,?)').run(objectId, baseUrl, '', status, this.connectionId(baseUrl));
+        if (binding) this.db.prepare("UPDATE bindings SET status='creating',baseUrl=?,connectionId=? WHERE objectId=? AND spaceId IS NULL").run(baseUrl, this.connectionId(baseUrl), objectId);
+        else this.db.prepare("INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,connectionId) VALUES(?,NULL,?,?,'creating',?)").run(objectId, baseUrl, '', this.connectionId(baseUrl));
     }
     hostContextDelivered(agentType: string, nativeSessionId: string): boolean {
         return this.row('SELECT * FROM create_hosts WHERE agentType=? AND nativeSessionId=?', agentType, nativeSessionId)?.overviewDelivered === 1;
@@ -590,17 +616,20 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                         const changed = this.db.prepare(`UPDATE traces SET message=?,raw=? WHERE sessionId=? AND sourceId=source_key(?) AND batchId IS NULL
                             AND conversationId=(SELECT id FROM turns WHERE sessionId=? AND nativeKey=turn_key(?) AND completedAt IS NULL)
                             AND NOT EXISTS(SELECT 1 FROM batch_traces WHERE traceId=traces.id)`)
-                            .run(JSON.stringify(message), JSON.stringify(record.raw), sessionId, record.sourceId, sessionId, record.nativeTurnId!);
+                            .run(JSON.stringify(message), encodeTraceRaw(record.raw, record.message), sessionId, record.sourceId, sessionId, record.nativeTurnId!);
                         if (!changed.changes) throw new Error('The Cursor tool call already has a delivery; its frozen record cannot be modified');
                     }
                     continue;
                 }
                 const turn = record.nativeTurnId ? this.startTurn(sessionId, record.nativeTurnId, false).id : session.currentTurnId;
-                const result = this.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,?)').run(sessionId, turn ? String(turn) : null, this.sourceKey(record.sourceId), JSON.stringify(record.raw), JSON.stringify(message), now(), scope?.agentType === session.agentType && scope.spaceIds.length ? 1 : 0);
+                const result = this.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,?)').run(sessionId, turn ? String(turn) : null, this.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(message), now(), scope?.agentType === session.agentType && scope.spaceIds.length ? 1 : 0);
                 added += Number(result.changes);
             }
             if (added || restored || records.some(record => isTraceControl(record) || Array.isArray(object(record.raw).bindCallIds))) this.refreshUnsentBatches(session.id);
             if (own) this.db.exec('COMMIT');
+            if (added && this.onUploadQueued && this.row(`SELECT 1 FROM traces t JOIN turns u ON u.id=t.conversationId
+                WHERE t.sessionId=? AND t.isLive=1 AND t.batchId IS NULL AND u.completedAt IS NOT NULL LIMIT 1`,sessionId))
+                this.onUploadQueued();
         }
         catch (error) {
             if (own) this.db.exec('ROLLBACK');
@@ -620,7 +649,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         for (const key of new Set(incoming.map(record => record.nativeTurnId))) {
             if (!key) continue;
             for (const row of this.rows('SELECT t.id,t.sourceId,t.raw,t.message,COALESCE(b.attempts,0) AS attempts,COALESCE(b.uploaded,0) AS uploaded FROM traces t JOIN turns u ON u.id=t.conversationId LEFT JOIN batches b ON b.id=t.batchId WHERE t.sessionId=? AND u.nativeKey=turn_key(?) ORDER BY t.id', sessionId, key)) {
-                prior.push({ sourceId: String(row.sourceId), nativeTurnId: key, raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) });
+                prior.push({ sourceId: String(row.sourceId), nativeTurnId: key, ...readTrace(row) });
                 stored.push(row);
             }
         }
@@ -633,23 +662,27 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             if (clean && Array.isArray(object(filtered[index]!.raw).bindCallIds)) clean.raw = { ...object(clean.raw), bindCallIds: object(filtered[index]!.raw).bindCallIds };
             // Keep old partial-exclusion evidence until native replay restores the body.
             if (clean && Array.isArray(object(filtered[index]!.raw).skillCallIds)) clean.raw = { ...object(clean.raw), skillCallIds: object(filtered[index]!.raw).skillCallIds };
-            if (row.attempts || row.uploaded || !clean?.message || JSON.stringify(clean.message) === row.message && JSON.stringify(clean.raw) === row.raw) continue;
+            if (row.attempts || row.uploaded || !clean?.message) continue;
+            const message = JSON.stringify(clean.message), raw = encodeTraceRaw(clean.raw, clean.message);
+            if (message === row.message && raw === row.raw) continue;
             if (indexedDeliveries && this.row('SELECT 1 FROM batch_traces bt JOIN batches b ON b.id=bt.batchId WHERE bt.traceId=? AND (b.attempts>0 OR b.uploaded=1) LIMIT 1', Number(row.id))) continue;
-            this.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(JSON.stringify(clean.raw), JSON.stringify(clean.message), Number(row.id));
+            this.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(raw, message, Number(row.id));
         }
         return filtered.slice(prior.length);
     }
     /** Project a copy for upload; captured messages and Viewer details stay complete. */
-    uploadTraces<T extends { message?: unknown }>(sessionId: string, records: T[]): T[] {
-        const agent = this.session(sessionId)?.agentType ?? '';
-        return filterUploadTraces(records, agent);
+    uploadTraces<T extends { message?: unknown; raw?: unknown }>(sessionId: string, records: T[]): T[] {
+        const session = this.session(sessionId);
+        const rows = filterUploadTraces(records.map(row => typeof row.raw === 'string'
+            ? { ...row, ...readTrace(row) } : row), session?.agentType);
+        return session ? projectHistoryDownloads(this.db, session, rows) : rows;
     }
     private recoverChatTime(traceId: number, stored: Record<string,unknown>, incoming: Message) {
         const {chat_time: time, ...body} = incoming;
         if (stored.chat_time != null || typeof time !== 'string' || !Number.isFinite(Date.parse(time))) return false;
         const {chat_time: _oldTime, ...oldBody} = stored;
         if (!isDeepStrictEqual(oldBody, body)) return false;
-        this.db.prepare("UPDATE traces SET message=json_set(message,'$.chat_time',?),raw=json_set(raw,'$.message.chat_time',?) WHERE id=?").run(time,time,traceId);
+        this.db.prepare("UPDATE traces SET message=json_set(message,'$.chat_time',?) WHERE id=?").run(time,traceId);
         return true;
     }
     /** Reconcile newly available source evidence on the local trace only. */
@@ -677,8 +710,9 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             || Array.isArray(message.content) && message.content.some(value => projectedCall(value) || projectedResult(value))
             || projectedResult(message);
         if (!legacy) return this.recoverChatTime(traceId,message,record.message);
-        if (JSON.stringify(record.message) === stored.message && JSON.stringify(record.raw) === stored.raw) return false;
-        this.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(JSON.stringify(record.raw), JSON.stringify(record.message), traceId);
+        const encoded = JSON.stringify(record.message), metadata = encodeTraceRaw(record.raw, record.message);
+        if (encoded === stored.message && metadata === stored.raw) return false;
+        this.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(metadata, encoded, traceId);
         return true;
     }
     /** Native WorkBuddy evidence may replace an unsent Hook fallback, never a sent body. */
@@ -722,7 +756,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
                 this.diagnostic(`WorkBuddy 同一来源出现不同正文，保留新增轨迹且不改写已有快照：${session.id} / ${record.sourceId}`);
             return false;
         }
-        this.db.prepare('UPDATE traces SET sourceId=source_key(?),raw=?,message=? WHERE id=?').run(this.sourceKey(record.sourceId), JSON.stringify(record.raw), JSON.stringify(message), Number(existing.id));
+        this.db.prepare('UPDATE traces SET sourceId=source_key(?),raw=?,message=? WHERE id=?').run(this.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(message), Number(existing.id));
         for (const batch of batches) if (['pending', 'blocked'].includes(String(batch.status))) this.refreshWorkBuddyBatch(batch);
         return true;
     }
@@ -813,6 +847,16 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     private decodeBatch(row: Row): Batch {
         return { ...row, spaceIds: 'spaceIds' in row ? row.spaceIds === null ? null : JSON.parse(String(row.spaceIds)) : row.spaceId ? [String(row.spaceId)] : null, messages: JSON.parse(String(row.messages)), uploaded: !!row.uploaded } as Batch;
     }
+    /** A trace without a batch link is durable work even if the service exits before fan-out. */
+    *lateCandidates() {
+        const ids = this.rows(`SELECT DISTINCT b.id FROM traces t JOIN batches b
+            ON b.conversationId=t.conversationId AND b.sessionId=t.sessionId
+            LEFT JOIN codex_rounds r ON r.conversationId=t.conversationId
+            WHERE t.isLive=1 AND t.batchId IS NULL AND (b.attempts>0 OR b.uploaded=1)
+              AND (r.captureStatus IS NULL OR r.captureStatus='complete')
+              AND EXISTS(SELECT 1 FROM batch_deliveries d WHERE d.batchId=b.id AND d.kind='live')`);
+        for (const {id} of ids) yield this.batch(String(id))!;
+    }
     *liveCandidates(status: 'pending' | 'deferred' | 'blocked') {
         // Keep the order stable across mutations without retaining all queue bodies in JS.
         const ids = this.rows(`SELECT id FROM batches WHERE status=? AND uploaded=0 AND attempts=0
@@ -824,6 +868,10 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     }
     batches(status?: string): Batch[] {
         return this.rows('SELECT * FROM batches' + (status ? ' WHERE status=?' : '') + ` ORDER BY ${this.batchOrder}`, ...(status ? [status] : [])).map(row => this.decodeBatch(row));
+    }
+    batch(id: string) {
+        const row = this.row('SELECT * FROM batches WHERE id=?',id);
+        return row ? this.decodeBatch(row) : undefined;
     }
     batchForTurn(conversationId: string): Batch | undefined {
         const row = this.row('SELECT * FROM batches WHERE conversationId=?', conversationId);
@@ -884,7 +932,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
         const selected = byTurn
             ? this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${task} AND ${groupKey} IN (SELECT ${groupKey} FROM traces WHERE sessionId=? AND ${task} GROUP BY ${groupKey} ORDER BY MIN(id) LIMIT ? OFFSET ?) ORDER BY id`, id, id, size, (page - 1) * size)
             : this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${task} ORDER BY id LIMIT ? OFFSET ?`, id, size, (page - 1) * size);
-        const traces = orderCursorTraces(selected.map((r): Row => ({ ...r, raw: JSON.parse(String(r.raw)), message: JSON.parse(String(r.message)) })));
+        const traces = orderCursorTraces(selected.map((r): Row => ({ ...r, ...readTrace(r) })));
         const grouped = new Map<string, { id: string; traces: Row[]; captureStatus?: string; uploadOutOfDate?: boolean }>();
         if (byTurn) for (const trace of traces) {
             const key = String(trace.conversationId ?? `trace:${trace.id}`);

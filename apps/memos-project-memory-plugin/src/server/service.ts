@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { realpathSync } from 'node:fs';
@@ -15,13 +16,15 @@ import { readSessionTitles } from '../adapters/session-titles.ts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Configuration, connectionError, connectionIdentity } from '../config/config.ts';
 import { Store, type Session } from '../storage/store.ts';
-import { CloudClient, type CloudContext } from '../cloud/client.ts';
+import { CloudClient, uploadLimitError, type CloudContext } from '../cloud/client.ts';
 import { PersonalCloud } from '../cloud/personal.ts';
+import { isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail } from '../cloud/errors.ts';
+import { bindingSnapshot } from './memory-access.ts';
 import { contextScope, personalMemory } from './personal.ts';
 import { topicContent, overviewText } from '../recall/format.ts';
 import type { AgentEvent, EventResult, RetrievalStatus } from '../adapters/types.ts';
 import { CodexCapture, type CodexCaptureOptions } from './codex-capture.ts';
-import { CodexShellCalls } from './codex-shell-calls.ts';
+import { ShellCalls, mcpCallSignature } from './shell-calls.ts';
 import { AutomaticHistory } from './automatic-history.ts';
 import { AutomaticSpace } from './automatic-space.ts';
 import { addMemory } from './add.ts';
@@ -35,15 +38,16 @@ import { profiles } from '../adapters/registry.ts';
 import { codexAuthorization } from '../adapters/codex-cli/authorization.ts';
 import type { CreationContext, CreationIdentity } from '../storage/create-contexts.ts';
 import { throwIfExpired, withDeadline, type RequestBudget } from '../adapters/_shared/deadline.ts';
-export type SearchStatus = RetrievalStatus;
+export type SearchStatus = RetrievalStatus | CloudStatus | 'NOT_BOUND';
 export interface SearchResult {
     ok: boolean;
     status: SearchStatus;
     data: { content: string } | null;
-    error: {
-        message: string;
-    } | null;
+    error: ErrorDetail | null;
 }
+const unknownSpaceCreation = 'Space creation is unconfirmed. Check your account for duplicates. You can retry or bind an existing Space.';
+const creatingSpace = 'Space creation is in progress. Try again shortly.';
+
 export interface CreateResult {
     ok: boolean;
     status: 'CREATED' | 'INVALID_INPUT' | 'CONTEXT_MISSING' | 'UNAVAILABLE' | 'CREATE_UNCERTAIN' | 'BINDING_FAILED';
@@ -59,7 +63,7 @@ export interface BindResult {
 export interface SpacesResult {
     ok: boolean;
     status: 'FOUND' | 'EMPTY' | 'INVALID_INPUT' | 'CONTEXT_MISSING' | 'UNAVAILABLE';
-    data: { agentType: string; root: string; spaces: { spaceId: string; name: string }[] } | null;
+    data: { agentType: string; root: string; spaces: { spaceId: string; name: string }[]; notice?: string } | null;
     error: { message: string } | null;
 }
 export interface UnbindResult {
@@ -101,7 +105,9 @@ export class PluginService {
     private viewerReader?: Worker;
     private sessionRead?: Promise<ReturnType<Store['orderedSessions']>>;
     readonly codex: CodexCapture;
-    readonly codexShell = new CodexShellCalls(input => this.bindContext(input));
+    readonly cursorMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
+    readonly grokMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
+    readonly shellCalls = new ShellCalls(input => this.bindContext(input));
     readonly claude: ClaudeCapture;
     readonly cursor: CursorCapture;
     readonly copilot: CopilotCapture;
@@ -120,7 +126,7 @@ export class PluginService {
     constructor(dataDir: string, options: CodexCaptureOptions & { home?: string } = {}) {
         this.home = options.home;
         this.config = new Configuration(dataDir, { home: options.home }); this.store = new Store(join(dataDir, 'memory.sqlite'), this.config, options.home); this.cloud = new CloudClient(this.config, failure => this.store.cloudDiagnostics.record(failure));
-        this.personal = new PersonalCloud(this.config);
+        this.personal = new PersonalCloud(this.config, failure => this.store.cloudDiagnostics.record(failure));
         this.claude = new ClaudeCapture(this.store);
         this.cursor = new CursorCapture(this.store, options.home);
         this.copilot = new CopilotCapture(this.store);
@@ -149,7 +155,9 @@ export class PluginService {
     stop(drained?: Promise<unknown>, graceful = false): Promise<void> {
         if (this.stopping) return this.stopping;
         this.closed = true;
-        this.codexShell.clear();
+        this.shellCalls.clear();
+        this.grokMcpCalls.clear();
+        this.cursorMcpCalls.clear();
         this.turnRetrievals.clear();
         clearTimeout(this.timer); clearInterval(this.captureTimer); clearInterval(this.fallbackTimer);
         const viewerReader = this.viewerReader;
@@ -353,9 +361,12 @@ export class PluginService {
             captureCapacity: this.store.captureCapacity(), cloudDiagnosticCount: this.store.row('SELECT count(*) n FROM cloud_diagnostics')!.n };
     }
     bindingState() {
+        const creating = new Set(this.store.rows("SELECT objectId FROM bindings WHERE spaceId IS NULL AND status='creating'").map(row => row.objectId));
         return this.store.memory.all().map(scope => {
             const configured = this.store.memory.configured(scope.agentType);
-            return { ...scope, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0
+            const bindingStatus = scope.spaceIds.length ? 'bound'
+                : creating.has(scope.id) || this.automaticSpace.isManualCreation(scope.agentType, scope.root) ? 'creating' : 'unbound';
+            return { ...scope, bindingStatus, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0
                 && scope.connectionId === connectionIdentity(this.config.value) };
         });
     }
@@ -465,14 +476,15 @@ export class PluginService {
         const baseUrl = this.config.value.baseUrl, connectionId = connectionIdentity(this.config.value), revision = this.config.revision;
         const known = this.store.memory.all().find(scope => scope.root === resolve(root) && scope.agentType === agentType);
         const binding = known && this.store.binding(known.id);
-        if (binding && binding.connectionId !== connectionId && (binding.spaceIds.length || ['creating', 'uncertain'].includes(binding.status)))
+        if (binding && binding.connectionId !== connectionId && binding.status !== 'unbound')
             throw new Error('A binding cannot switch cloud connections');
-        if (binding && ['creating', 'uncertain'].includes(binding.status))
-            throw new Error('Space creation is awaiting confirmation');
+        if (binding?.status === 'creating' || this.automaticSpace.isManualCreation(agentType, root))
+            throw Object.assign(new Error(creatingSpace), { uncertain: false });
         if (binding && binding.spaceIds.length >= 20 && (creating || !binding.spaceIds.includes(value.trim())))
             throw new Error('A project cannot bind more than 20 Spaces');
         let spaceId: string | undefined;
         let spaceName = '';
+        const finishCreation = creating ? this.automaticSpace.startManualCreation(agentType, root) : undefined;
         try {
             if (creating) {
                 const context = this.cloudContext(undefined, { agentType, projectName: input.name?.trim() || basename(root), ...(known ? { scopeId: known.id, projectId: known.projectId } : {}) });
@@ -492,6 +504,7 @@ export class PluginService {
             const target = spaceId;
             const project = this.automatic.bind(known?.id, target, () => this.store.bindProject(
                 discoveredName || input.name?.trim() || basename(root) || root, root, target, baseUrl, agentType, spaceName, !!contextToken));
+            if (!creating) spaceName = this.store.spaces(project.scopeId).find(space => space.spaceId === target)?.name ?? '';
             this.wake();
             if (agentType === 'doubao-work') await this.doubao.configure();
             if (creating) await this.refreshOverview(project.scopeId, spaceId);
@@ -500,29 +513,42 @@ export class PluginService {
         } catch (error) {
             if (creating && spaceId)
                 throw Object.assign(new Error(`Space was created but binding failed: ${this.error(error)}`), { spaceId });
-            if (creating)
-                throw new Error(`Space creation failed or is unconfirmed; check before creating again: ${this.error(error)}`);
+            if (creating) {
+                if (object(error).uncertain === false)
+                    throw Object.assign(new Error(`Space creation failed. Try again later or bind an existing Space. ${this.error(error)}`), { uncertain: false });
+                throw new Error(`${unknownSpaceCreation} ${this.error(error)}`);
+            }
             throw error;
+        } finally {
+            finishCreation?.();
         }
     }
     async createContext(request: CreationIdentity & RequestBudget) {
         const { deadlineAt, signal, ...identity } = request;
         let input: CreationIdentity = identity;
         throwIfExpired(deadlineAt);
-        if (this.closed) return { createContext: '' };
-        if (input.agentType === 'doubao-work') return { createContext: '' };
+        const empty = { createContext: '', mcpContext: '' };
+        if (this.closed || input.agentType === 'doubao-work') return empty;
         if (input.agentType === 'codex-cli') {
             const cwd = typeof input.nativeSessionId === 'string' && await this.codex.sessionDirectory(input.nativeSessionId);
-            if (!cwd || this.closed) return { createContext: '' };
+            if (!cwd || this.closed) return empty;
             const startedAt = !this.store.memory.resolve(input.agentType, cwd, false) && ['session-start', 'turn-start'].includes(input.event)
                 ? await this.codex.initializationStart(input.nativeSessionId, input.nativeTurnId) : undefined;
             input = { ...input, cwd, ...(startedAt ? { createdAt: startedAt } : {}) };
         }
-        if (this.closed) return { createContext: '' };
+        if (this.closed) return empty;
         const context = this.store.creation.observe(input);
+        // A late Stop must not revoke a newer turn. Follow the accepted lifecycle in storage.
+        if (['turn-start', 'turn-end', 'session-end'].includes(input.event))
+            for (const calls of [this.shellCalls, this.grokMcpCalls, this.cursorMcpCalls]) calls.reconcile(input.agentType, input.nativeSessionId, () => this.store.row(
+                'SELECT nativeTurnId FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1 AND endedAt IS NULL',
+                input.agentType, input.nativeSessionId)?.nativeTurnId);
         await this.initializeNativeSpace(input, { deadlineAt, signal });
         throwIfExpired(deadlineAt);
-        return context;
+        if (this.closed || !context.createContext || !(input.nativeTurnId ?? input.turnKey)
+            || !['turn-start','trace-available'].includes(input.event)) return empty;
+        const mcpContext = this.mcpToken(context.createContext);
+        return mcpContext ? { ...context, mcpContext } : empty;
     }
     private async initializeNativeSpace(identity: CreationIdentity, budget: RequestBudget = {}) {
         if (this.closed) return;
@@ -553,7 +579,7 @@ export class PluginService {
         }
         const running = this.creations.get(context.token);
         if (running) return running;
-        if (context.state !== 'ready') return fail('CREATE_UNCERTAIN', 'Creation outcome is unconfirmed this turn; check the cloud result; no automatic retry will occur');
+        if (context.state !== 'ready') return fail('CREATE_UNCERTAIN', unknownSpaceCreation);
         if (connectionError(this.config.value)) return fail('UNAVAILABLE', connectionError(this.config.value)!);
         if (!this.cloud.freeRequests) return fail('UNAVAILABLE', 'Cloud service is busy; retry later');
         this.store.db.prepare("UPDATE create_contexts SET state='creating',request=? WHERE token=? AND state='ready'").run(request, context.token);
@@ -566,7 +592,7 @@ export class PluginService {
                 if (project.overview !== null) this.store.markHostContextDelivered(context.agentType, context.nativeSessionId);
             } catch (error) {
                 const spaceId = error instanceof Error && 'spaceId' in error && typeof error.spaceId === 'string' ? error.spaceId : undefined;
-                result = fail(spaceId ? 'BINDING_FAILED' : 'CREATE_UNCERTAIN', this.error(error), spaceId);
+                result = fail(spaceId ? 'BINDING_FAILED' : object(error).uncertain === false ? 'UNAVAILABLE' : 'CREATE_UNCERTAIN', this.error(error), spaceId);
             }
             // Replays read the overview from the current bindings.
             const receipt = result.data ? { ...result, data: { ...result.data, overview: null } } : result;
@@ -576,7 +602,40 @@ export class PluginService {
         this.creations.set(context.token, work);
         try { return await work; } finally { this.creations.delete(context.token); }
     }
-    async bindContext(input: { agentType?: unknown; nativeSessionId?: unknown; nativeTurnId?: unknown; context?: unknown; answerId?: unknown }) {
+    // The row locator is not a credential. Authenticate it against the private turn token and installation key.
+    private mcpToken(token: string) {
+        const row = token && this.store.row('SELECT rowid AS id FROM create_contexts WHERE token=? AND current=1 AND endedAt IS NULL', token);
+        if (!row) return '';
+        const prefix = 'mcp.' + row.id + '.';
+        return prefix + createHmac('sha256', this.config.value.installationId).update(prefix + token).digest('hex');
+    }
+    private mcpOwner(context: unknown) {
+        if (typeof context !== 'string') return;
+        const match = /^mcp\.([1-9][0-9]{0,18})\.[0-9a-f]{64}$/.exec(context);
+        if (!match) return;
+        const row = this.store.row('SELECT token FROM create_contexts WHERE rowid=? AND current=1 AND endedAt IS NULL', match[1]!);
+        if (!row) return;
+        const token = String(row.token), expected = this.mcpToken(token);
+        if (expected.length === context.length && timingSafeEqual(Buffer.from(expected), Buffer.from(context))) return token;
+    }
+    async mcpContext(context: unknown) {
+        const token = this.mcpOwner(context);
+        return token ? this.projectContext(token) : undefined;
+    }
+    async bindMcpContext(input: Parameters<PluginService['bindContext']>[0]) {
+        if (!input || typeof input !== 'object' || Array.isArray(input)) return { context: '' };
+        const verified = await this.bindContext('context' in input ? { ...input, context: this.mcpOwner(input.context) } : input);
+        if (!verified.context && typeof input.context === 'string' && input.context)
+            return { context: '', code: this.contextFailure(input.context, 'mcp') };
+        return { context: this.mcpToken(verified.context) };
+    }
+    contextFailure(context: unknown, channel: 'cli' | 'mcp') {
+        if (typeof context !== 'string' || !context) return 'CONTEXT_MISSING';
+        if (channel === 'mcp' ? !context.startsWith('mcp.') || this.mcpOwner(context)
+            : context.startsWith('mcp.') || this.store.creation.get(context)) return 'CONTEXT_MISMATCH';
+        return 'CONTEXT_EXPIRED';
+    }
+    async bindContext(input: { agentType?: unknown; nativeSessionId?: unknown; nativeTurnId?: unknown; context?: unknown; answerId?: unknown }): Promise<{context: string; code?: string}> {
         const missing = { context: '' };
         if (!input || typeof input !== 'object' || Array.isArray(input)
             || Object.keys(input).some(key => !['agentType', 'nativeSessionId', 'nativeTurnId', 'context', 'answerId'].includes(key))) return missing;
@@ -587,7 +646,7 @@ export class PluginService {
             if (!identity || input.agentType !== undefined && input.agentType !== identity.agentType
                 || input.nativeSessionId !== undefined && input.nativeSessionId !== identity.nativeSessionId
                 || input.nativeTurnId !== undefined && input.nativeTurnId !== identity.nativeTurnId
-                || 'answerId' in input && (identity.agentType !== 'doubao-work' || input.answerId !== identity.nativeAnswerId)) return missing;
+                || 'answerId' in input && (identity.agentType !== 'doubao-work' || input.answerId !== identity.nativeAnswerId)) return { ...missing, code: this.contextFailure(input.context, 'cli') };
             return { context: identity.token };
         }
         if (typeof input.agentType !== 'string' || typeof input.nativeSessionId !== 'string') return missing;
@@ -657,7 +716,7 @@ export class PluginService {
         const { root, name } = this.dialogProject(context);
         const scope = this.store.memory.all().find(item => item.root === resolve(root) && item.agentType === context.agentType);
         const binding = scope && this.store.binding(scope.id);
-        if (binding && binding.connectionId !== connectionIdentity(this.config.value) && (binding.spaceIds.length || ['creating', 'uncertain'].includes(binding.status)))
+        if (binding && binding.connectionId !== connectionIdentity(this.config.value) && binding.status !== 'unbound')
             return fail('UNAVAILABLE', 'A binding cannot switch cloud connections');
         if (scope && binding?.spaceIds.includes(spaceId)) {
             const space = this.store.spaces(scope.id).find(item => item.spaceId === spaceId);
@@ -683,7 +742,8 @@ export class PluginService {
             return { ...result, scope: 'account' };
         }
         const result = await this.projectSpacesDialog({ context: hostContext });
-        return { ...result, scope: 'project', data: result.data ? { root: result.data.root, spaces: result.data.spaces } : null };
+        return { ...result, scope: 'project', data: result.data ? { root: result.data.root, spaces: result.data.spaces,
+            ...(result.data.notice ? { notice: result.data.notice } : {}) } : null };
     }
     async projectSpacesDialog(input: { context?: unknown }): Promise<SpacesResult> {
         const fail = (status: SpacesResult['status'], message: string): SpacesResult => ({ ok: false, status, data: null, error: { message } });
@@ -692,7 +752,10 @@ export class PluginService {
         const context = await this.projectContext(input.context);
         if (!context) return fail('CONTEXT_MISSING', 'Valid current-session identity is missing');
         const { agentType, root, spaces } = this.localProjectSpaces(context);
-        return { ok: true, status: spaces.length ? 'FOUND' : 'EMPTY', data: { agentType, root, spaces }, error: null };
+        const pending = this.store.row(`SELECT b.status FROM bindings b JOIN project_agents a ON a.id=b.objectId
+            JOIN projects p ON p.id=a.projectId WHERE p.root=? AND a.agentType=? AND b.spaceId IS NULL`, root, agentType);
+        const notice = pending?.status === 'creating' || this.automaticSpace.isManualCreation(agentType, root) ? creatingSpace : undefined;
+        return { ok: true, status: spaces.length ? 'FOUND' : 'EMPTY', data: { agentType, root, spaces, ...(notice ? { notice } : {}) }, error: null };
     }
     private localProjectSpaces(context: CreationContext) {
         const project = this.dialogProject(context);
@@ -757,9 +820,10 @@ export class PluginService {
         }
         if (!await this.activation(event)) return { sessionId: '', conversationId: null, context: '', overview: '' };
         if (event.event === 'session-start') return this.sessionStarted(event, deadlineAt);
-        this.store.requireCaptureSpace();
+        const nativePrime = event.agentType === 'prime-agent' && object(event.raw).primeNative === true;
+        if (!nativePrime) this.store.requireCaptureSpace();
         if (event.agentType === 'copilot-cli' && ['agentStop', 'sessionEnd'].includes(String(object(event.raw).hook_event_name))) this.copilot.enqueue(event);
-        if (event.agentType === 'prime-agent' && object(event.raw).primeNative === true || event.agentType === 'cursor-cli' || event.agentType === 'codex-cli' || event.agentType === 'claude-code' && object(event.raw).hook_event_name) {
+        if (nativePrime || event.agentType === 'cursor-cli' || event.agentType === 'codex-cli' || event.agentType === 'claude-code' && object(event.raw).hook_event_name) {
             const context = event.agentType === 'codex-cli'
                 ? await this.codex.context(event, deadlineAt)
                 : await (event.agentType === 'prime-agent' ? this.prime : event.agentType === 'cursor-cli' ? this.cursor : this.claude).context(event);
@@ -870,7 +934,7 @@ export class PluginService {
                         const search = await this.search({ sessionId, conversationId, query: current.query, deadlineAt });
                         current.result = deadlineAt !== undefined && Date.now() >= deadlineAt
                             ? { status: 'UNAVAILABLE', content: '' }
-                            : { status: search.status, content: search.ok ? search.data?.content ?? '' : '' };
+                            : { status: isCloudStatus(search.status) || search.status === 'NOT_BOUND' ? 'UNAVAILABLE' : search.status, content: search.ok ? search.data?.content ?? '' : '' };
                     } catch {
                         current.result = { status: 'UNAVAILABLE', content: '' };
                     }
@@ -1014,7 +1078,8 @@ export class PluginService {
             if (!identity) return fail('CONTEXT_MISSING', 'The current host identity has expired');
             if (!contextScope(this, identity)?.spaceIds.length) {
                 const result = await personalMemory(this, { command: 'search', input: { ...input.options, query }, context: input.context });
-                if (!result.ok) return fail(result.status === 'CONTEXT_MISSING' ? 'CONTEXT_MISSING' : 'UNAVAILABLE', result.error?.message ?? 'Personal memory is unavailable');
+                if (!result.ok) return { ok:false, data:null, error:result.error,
+                    status:result.status === 'CONTEXT_MISSING' || isCloudStatus(result.status) ? result.status : 'UNAVAILABLE' };
                 const content = String(object(result.data).content ?? '');
                 return { ok: true, status: content ? 'FOUND' : 'EMPTY', data: { content }, error: null };
             }
@@ -1027,28 +1092,20 @@ export class PluginService {
         const session = this.store.session(turn.sessionId)!;
         const scope = this.store.memory.forSession(session);
         if (!scope) return fail('UNAVAILABLE', 'Memory is not enabled for the current Agent and project');
-        const binding = this.store.binding(session.objectId);
-        const revision = this.retrievalConnectionRevision;
+        const assertBindings = bindingSnapshot(this, scope);
         try {
-            if (!binding?.spaceIds.length || binding.connectionId !== connectionIdentity(this.config.value))
-                throw new Error('No usable Space bindings or the connection changed');
             throwIfExpired(input.deadlineAt);
-            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: binding.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt });
+            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: scope.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt });
             throwIfExpired(input.deadlineAt);
-            if (input.context !== undefined && !await this.projectContext(input.context)) return fail('CONTEXT_MISSING', 'The current user turn changed');
-            if (this.retrievalConnectionRevision !== revision) return fail('UNAVAILABLE', 'Cloud connection configuration changed during retrieval');
-            const current = this.store.binding(session.objectId);
-            if (this.store.memory.forSession(session)?.enabledAt !== scope.enabledAt) return fail('UNAVAILABLE', 'Current Agent and project bindings changed');
-            if (current?.connectionId !== binding.connectionId || JSON.stringify(current.spaceIds) !== JSON.stringify(binding.spaceIds))
-                throw new Error('Space bindings changed during retrieval');
+            assertBindings();
             this.store.recall(session.id, turn.conversationId, 'search', query, content, 'returned');
             return { ok: true, status: content ? 'FOUND' : 'EMPTY', data: { content }, error: null };
         }
         catch (error) {
-            if (this.store.memory.forSession(session)?.enabledAt !== scope.enabledAt) return fail('UNAVAILABLE', 'Memory is not enabled for the current Agent and project');
             this.store.diagnostic(this.error(error));
             this.store.recall(session.id, turn.conversationId, 'search', query, '', 'failed');
-            return fail('UNAVAILABLE', 'Project memory is unavailable');
+            const result = operationFailure(error, this.error(error));
+            return { ...result, status:result.status === 'NOT_BOUND' || isCloudStatus(result.status) ? result.status : 'UNAVAILABLE' };
         }
     }
     sync(): Promise<void> {
@@ -1121,19 +1178,22 @@ export class PluginService {
             this.deliveries.update(delivery, { status: 'sending', attempts, userId });
             this.sendingTo = {scopeId:scope.id,spaceId:String(delivery.spaceId)};
             try {
-                const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message', {
-                    ...this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages))), user_id: userId,
-                }, this.deliveryContext(delivery));
+                const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message',
+                    this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages)), userId),
+                    this.deliveryContext(delivery));
                 if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });
                 this.deliveries.update(delivery, { status: 'accepted', taskId: data.task_id, processingStatus: null, nextRunAt: 0, error: null });
             } catch (error) {
                 const failure = error as { uncertain?: boolean; retryAfterMs?: number; httpStatus?: number; businessCode?: string | number };
+                const limitError = uploadLimitError(failure.businessCode);
                 if (!this.deliveries.isPending(delivery)) {
-                    if (failure.uncertain === false) this.deliveries.recordLateRejection(delivery);
+                    if (!limitError && failure.uncertain === false) this.deliveries.recordLateRejection(delivery);
                     continue;
                 }
-                if (failure.uncertain === false && String(failure.businessCode) === '40305'
-                    && this.deliveries.splitRejected(delivery, failure.retryAfterMs)) continue;
+                if (limitError) {
+                    this.deliveries.update(delivery, { status: 'blocked', nextRunAt: 0, error: limitError });
+                    continue;
+                }
                 const delay = retryDelay(attempts, failure.retryAfterMs);
                 this.deliveries.update(delivery, { status: failure.uncertain ? 'blocked' : 'pending', nextRunAt: Date.now() + delay, error: this.error(error) });
             } finally { this.sendingTo = undefined; }

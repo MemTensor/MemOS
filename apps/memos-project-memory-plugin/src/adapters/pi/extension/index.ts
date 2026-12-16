@@ -1,18 +1,28 @@
+import { isDeepStrictEqual } from 'node:util';
 import { sourceRow } from '../../_shared/transcript.ts';
 import { guidanceStart, memoryGuidance } from '../../_shared/memory-guidance.ts';
 import { randomUUID } from 'node:crypto';
 import { userInputText } from '../../_shared/user-input.ts';
+import { createNativeMcp, nativeMcpTools, type NativeMcp } from '../../_shared/native-mcp.ts';
 import { nativeContextEnvironment } from '../../_shared/native-memos-tool.ts';
 import { Bridge, message, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
 interface Context {cwd:string;sessionManager:{getSessionId():string;getEntries():Data[];getBranch?():Data[]}}
 interface Tool {name:string;execute(id:string,params:Data,signal:AbortSignal|undefined,onUpdate:unknown,ctx:Context):Promise<unknown>;[key:string]:unknown}
 type BashFactory=(cwd:string,options?:{spawnHook?:(spawn:{command:string;cwd:string;env:NodeJS.ProcessEnv})=>{command:string;cwd:string;env:NodeJS.ProcessEnv}})=>Tool;
 interface API {on(name:string,callback:(event:Data,ctx:Context)=>Promise<unknown>):void;registerTool?(tool:Tool):void}
+// Pi persists details alongside content. Keep metadata only when it adds information.
+function duplicateDetails(content:unknown,details:unknown):boolean {
+ if(!Array.isArray(content)||content.length!==1||content[0]?.type!=='text'||typeof content[0].text!=='string')return false;
+ try{return isDeepStrictEqual(JSON.parse(content[0].text),details);}
+ catch{return false;}
+}
 /** The optional factory is the host SDK seam, also used by dependency-free adapter tests. */
-export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):void|Promise<void> {
+export default function extension(pi:API, send?:Send, bashFactory?:BashFactory,injectedMcp?:NativeMcp):void|Promise<void> {
+ let mcp=injectedMcp??createNativeMcp('pi'),mcpClosed=false;
  const bridges=new Map<string,Bridge>(); const inputs=new Map<string,{key:string;text:string}>(); const seen=new Map<string,Set<string>>();
- const calls=new Map<string,Readonly<{sid:string;key:string;context:string}>>();
- const userTurns=new Map<string,Map<string,string>>(),contexts=new Map<string,{key:string;context:string}>();
+ const calls=new Map<string,Readonly<{sid:string;key:string;tool:string}>>();
+ const callOwners=new Map<string,string>();
+ const userTurns=new Map<string,Map<string,string>>(),contexts=new Map<string,{key:string}>();
  const callKey=(sid:string,id:string)=>JSON.stringify([sid,id]);
  const get=(ctx:Context)=>{const id=ctx.sessionManager.getSessionId();let b=bridges.get(id);if(!b){b=new Bridge('pi',ctx.cwd,send);bridges.set(id,b);}return b;};
  const replay=async(ctx:Context,key=get(ctx).turns.get(ctx.sessionManager.getSessionId()))=>{
@@ -33,16 +43,16 @@ export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):
      // Lifecycle time is delivery time: an earlier queued followUp can be
      // delivered after a later steer. Preserve its original clock in trace.
      await b.turn(sid,nextKey,[],userInputText(entry.message.content??''));
-     const context=b.creationContexts.get(sid)?.createContext;
-     if(context&&b.turns.get(sid)===nextKey)contexts.set(sid,{key:nextKey,context});
+     if(b.turns.get(sid)===nextKey)contexts.set(sid,{key:nextKey});
     }
     if(key)turns.set(entry.id,key);
    }
-   if(key&&await b.active(sid))await b.trace(sid,sourceRow(entry),`entry:${entry.id}`,message(entry.message??{}),key);
+   if(key)await b.trace(sid,sourceRow(entry),`entry:${entry.id}`,message(entry.message??{}),key);
    ids.add(entry.id);
   }
  };
  pi.on('session_start',async(_event,ctx)=>{
+  if(mcpClosed&&!injectedMcp){mcp=createNativeMcp('pi');mcpClosed=false;}
   // Existing transcript history is not evidence for a newly submitted turn.
   seen.set(ctx.sessionManager.getSessionId(),new Set(ctx.sessionManager.getEntries().map(entry=>entry.id).filter(Boolean)));
   await get(ctx).start(ctx.sessionManager.getSessionId());
@@ -57,8 +67,7 @@ export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):
   // Queued users are identified from the delivered branch in replay above.
   contexts.delete(sid);
   await b.turn(sid,input.key,[],input.text);
-  const context=b.creationContexts.get(sid)?.createContext;
-  if(context&&b.turns.get(sid)===input.key)contexts.set(sid,{key:input.key,context});
+  if(b.turns.get(sid)===input.key)contexts.set(sid,{key:input.key});
   if(!b.contexts.has(sid))return;
   const recall=b.historyContext(sid);
   const hasGuidance=ctx.sessionManager.getEntries().some(entry=>entry.message?.customType==='memos-project-memory'&&typeof entry.message.content==='string'&&entry.message.content.includes(guidanceStart));
@@ -69,7 +78,7 @@ export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):
  pi.on('context',async(event,ctx)=>{
   const sid=ctx.sessionManager.getSessionId(),b=get(ctx);
   const messages=(event.messages??[]).filter((item:Data)=>item.customType!=='memos-project-memory');
-  try{await replay(ctx);}catch{contexts.delete(sid);b.contexts.delete(sid);return {messages};}
+  try{await replay(ctx);}catch{return {messages};}
   if(!b.contexts.has(sid))return {messages};
   // This also runs for queued users. Replace only our carrier so the current
   // recall reaches the next request without growing the persisted history.
@@ -85,10 +94,12 @@ export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):
  pi.on('tool_call',async(event,ctx)=>{
   if(typeof event.toolCallId!=='string')return;
   const sid=ctx.sessionManager.getSessionId(),id=callKey(sid,event.toolCallId);
+  const guarded=nativeMcpTools.some(tool=>tool.nativeName===event.toolName);
   calls.delete(id);
   if(typeof event.parentToolCallId==='string'){
    const parent=calls.get(callKey(sid,event.parentToolCallId));
-   if(parent)calls.set(id,parent);
+   const previous=callOwners.get(id);
+   if(parent&&(!guarded||previous===undefined||previous===parent.key)){if(guarded)callOwners.set(id,parent.key);calls.set(id,Object.freeze({...parent,tool:event.toolName}));}else if(parent)callOwners.set(id,'');
    return;
   }
   try{await replay(ctx);}catch{return;}
@@ -100,7 +111,11 @@ export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):
   if(index<0)return;
   const user=entries.slice(0,index).findLast(entry=>entry.type==='message'&&entry.message?.role==='user');
   const key=user&&userTurns.get(sid)?.get(user.id),prepared=contexts.get(sid);
-  if(key&&prepared?.key===key)calls.set(id,Object.freeze({sid,key,context:prepared.context}));
+  if(key&&prepared?.key===key){
+   const previous=callOwners.get(id);
+   if(guarded&&previous!==undefined&&previous!==key){callOwners.set(id,'');return;}
+   if(guarded)callOwners.set(id,key);calls.set(id,Object.freeze({sid,key,tool:event.toolName}));
+  }
  });
  // message_end precedes persistence; agent_settled captures the final durable row.
  for(const name of ['message_end','tool_execution_start','tool_execution_end']) {
@@ -117,14 +132,27 @@ export default function extension(pi:API, send?:Send, bashFactory?:BashFactory):
  pi.on('session_shutdown',async(_event,ctx)=>{
   const sid=ctx.sessionManager.getSessionId();await get(ctx).dispatch(sid,'session-end');
   for(const [id,call] of calls)if(call.sid===sid)calls.delete(id);
+  for(const id of callOwners.keys())if(JSON.parse(id)[0]===sid)callOwners.delete(id);
   bridges.delete(sid);inputs.delete(sid);seen.delete(sid);userTurns.delete(sid);contexts.delete(sid);
+  if(!bridges.size){await mcp.close();mcpClosed=true;}
  });
  if(!pi.registerTool)return;
+ for(const definition of nativeMcpTools)pi.registerTool({
+  name:definition.nativeName,label:'MemOS '+definition.name,description:definition.description,parameters:definition.inputSchema,
+  async execute(toolCallId,params,signal,_onUpdate,ctx){
+   const snapshot=calls.get(callKey(ctx.sessionManager.getSessionId(),toolCallId));
+   const context=snapshot?.tool===definition.nativeName?get(ctx).currentCreation(snapshot.sid,snapshot.key)?.mcpContext:undefined;
+   if(!context)throw new Error('This execution lacks valid host context');
+   const result=await mcp.call(definition.name,params,context,signal);
+   const {content,structuredContent:details}=result;
+   return {content,...(details!==undefined&&!duplicateDetails(content,details)?{details}:{}),...(result.isError?{isError:true}:{})};
+  },
+ });
  const register=(factory:BashFactory)=>{
   const original=factory(process.cwd());
   pi.registerTool!({...original,async execute(toolCallId,params,signal,onUpdate,ctx){
    const sid=ctx.sessionManager.getSessionId(),id=callKey(sid,toolCallId),snapshot=calls.get(id);
-   const tool=factory(ctx.cwd,{spawnHook:spawn=>({...spawn,env:nativeContextEnvironment(spawn.env,snapshot?.context??'')})});
+   const tool=factory(ctx.cwd,{spawnHook:spawn=>({...spawn,env:nativeContextEnvironment(spawn.env,snapshot?.tool==='bash'?get(ctx).currentCreation(sid,snapshot.key)?.createContext??'':'')})});
    try{return await tool.execute(toolCallId,params,signal,onUpdate,ctx);}
    finally{calls.delete(id);}
   }});

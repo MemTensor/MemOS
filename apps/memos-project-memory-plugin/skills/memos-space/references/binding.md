@@ -44,7 +44,7 @@ Creation adds a binding for the current Agent and project while preserving exist
 | `ok:true`, `CREATED`, nonempty `data.spaceId` | Created and bound; show actual name, full ID, project |
 | `BINDING_FAILED`, valid `error.spaceId` | Created but not bound; retain ID, do not create again |
 | `BINDING_FAILED`, no reliable ID | Binding failed and creation is not confirmed; invent no ID |
-| `CREATE_UNCERTAIN`, timeout, disconnection | Unknown outcome; do not claim safe recreation |
+| `CREATE_UNCERTAIN`, timeout, disconnection | Report the risk of duplicates. The user can retry creation or bind an existing Space. If still unbound, the next new session can auto-create. |
 | Explicit input, context, or prerequisite failure | Report incomplete work; correct only actual missing values |
 | Invalid, contradictory output or success without ID | Outcome unconfirmed; do not report success |
 

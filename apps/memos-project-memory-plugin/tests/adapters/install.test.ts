@@ -4,7 +4,7 @@ import fs, { mkdtemp, readFile, readdir, rm, lstat, stat, symlink, writeFile, mk
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { installAdapter, uninstallAdapter, deployAdapters, adapterInstalled, listInstalledAgents } from '../../src/adapters/installer.ts';
+import { installAdapter, uninstallAdapter, deployAdapters, adapterInstalled, listInstalledAgents, listAgents } from '../../src/adapters/installer.ts';
 import { profiles, getProfile, defaultAdapterIds } from '../../src/adapters/registry.ts';
 import { hookEvents } from '../../src/adapters/_shared/hooks.ts';
 import { createHash } from 'node:crypto';
@@ -94,7 +94,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     const home = await mkdtemp(join(tmpdir(), 'pm-deploy-'));
     const bin = join(home, 'bin'), previousPath = process.env.PATH;
     await mkdir(bin);
-    for (const command of commands) await writeFile(join(bin, command), `#!/bin/sh\nprintf '%s\\n' '${command} ${command === 'dsh' ? '0.2.2-rc.4' : '0.149.0'}'\n`, { mode: 0o755 });
+    for (const command of commands) await writeFile(join(bin, command), `#!/bin/sh\nprintf '%s\\n' '${command} ${command === 'dsh' ? '0.2.2-rc.4' : command === 'agent' ? '2026.12.03-a123456' : '0.149.0'}'\n`, { mode: 0o755 });
     process.env.PATH = bin;
     t.after(async () => { process.env.PATH = previousPath; await rm(home, { recursive: true, force: true }); });
     return { home, cwd: home };
@@ -123,33 +123,34 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
 
   test('deployment removes non-default integrations and reconnects an uninstalled default host', async t => {
     const options = await fixture(t);
-    await installAdapter('claude-code', options);
-    const claude = await readManifest(options.home, 'claude-code');
-    const config = JSON.parse(await readFile(claude.configPath!, 'utf8'));
+    await installAdapter('qwen-code', options);
+    const nonDefault = await readManifest(options.home, 'qwen-code');
+    const config = JSON.parse(await readFile(nonDefault.configPath!, 'utf8'));
     config.userSetting = 'keep';
-    await writeFile(claude.configPath!, JSON.stringify(config));
-    await writeFile(join(options.home, '.claude/skills/other-skill.txt'), 'user-content');
+    await writeFile(nonDefault.configPath!, JSON.stringify(config));
+    await writeFile(join(options.home, '.qwen/skills/other-skill.txt'), 'user-content');
     await saveManifest(options.home, 'codex-cli', { installed: false });
     const results = await deployAdapters(options);
-    assert.equal(results.find(item => item.id === 'claude-code')?.status, 'uninstalled');
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'uninstalled');
     assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated', JSON.stringify(results));
     assert.equal(results.find(item => item.id === 'deepseek-harness')?.status, 'skipped');
-    await assert.rejects(readManifest(options.home, 'claude-code'), { code: 'ENOENT' });
-    assert.equal(JSON.parse(await readFile(claude.configPath!, 'utf8')).userSetting, 'keep');
-    assert.deepEqual(JSON.parse(await readFile(claude.configPath!, 'utf8')).hooks, {});
-    assert.equal(JSON.parse(await readFile(join(options.home, '.claude.json'), 'utf8')).mcpServers.memos, undefined);
-    for (const file of claude.skillFiles!) await assert.rejects(readFile(file.path), { code: 'ENOENT' });
-    assert.equal(await readFile(join(options.home, '.claude/skills/other-skill.txt'), 'utf8'), 'user-content');
+    await assert.rejects(readManifest(options.home, 'qwen-code'), { code: 'ENOENT' });
+    assert.equal(JSON.parse(await readFile(nonDefault.configPath!, 'utf8')).userSetting, 'keep');
+    assert.deepEqual(JSON.parse(await readFile(nonDefault.configPath!, 'utf8')).hooks, {});
+    assert.equal(JSON.parse(await readFile(join(options.home, '.qwen/settings.json'), 'utf8')).mcpServers?.memos, undefined);
+    for (const file of nonDefault.skillFiles!) await assert.rejects(readFile(file.path), { code: 'ENOENT' });
+    assert.equal(await readFile(join(options.home, '.qwen/skills/other-skill.txt'), 'utf8'), 'user-content');
     await assert.rejects(stat(join(options.home, '.cursor')), { code: 'ENOENT' });
     assert.ok(await readFile(join(options.home, '.codex/hooks.json')));
   });
 
   test('default deployment detects only the configured targets and installs complete Skills and MCP on the first run', async t => {
-    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness']);
+    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn', 'antigravity-cli']);
+    assert.equal(new Set(defaultAdapterIds).size, defaultAdapterIds.length);
     for (const commands of [[], ['codex'], ['dsh'], ['codex', 'dsh']]) await t.test(commands.join('+') || 'neither host', async t => {
       const options = await fixture(t, commands);
       const results = await deployAdapters(options);
-      assert.equal(results.length, 2);
+      assert.equal(results.length, defaultAdapterIds.length);
       for (const id of defaultAdapterIds) {
         const profile = getProfile(id), present = commands.includes(profile.command);
         assert.equal(results.find(item => item.id === id)?.status, present ? 'updated' : 'skipped');
@@ -165,28 +166,145 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     });
   });
 
+  test('Cursor migrates once at 3564be9, preserving user hooks and rejecting malformed JSON', async t => {
+    const options = await fixture(t, ['agent']), {home} = options;
+    const path = join(home,'.cursor/hooks.json');
+    await mkdir(dirname(path), {recursive:true});
+    await writeFile(path,'{broken');
+    await assert.rejects(installAdapter('cursor-cli',options));
+    assert.equal(await readFile(path,'utf8'),'{broken');
+    await writeFile(path,' \n');
+    await installAdapter('cursor-cli',options);
+    const config = JSON.parse(await readFile(path,'utf8'));
+    assert.equal(config.hooks.beforeMCPExecution.length, 1);
+    assert.match(config.hooks.beforeMCPExecution[0].command, /cursor-cli.*beforeMCPExecution/);
+    config.hooks.stop.push({command:'custom'});
+    await writeFile(path,JSON.stringify(config));
+    for(const version of ['2026.12.04-3564be9','2026.12.05-0123456','grok 2.0.21 [unified]']) {
+      await writeFile(join(home,'bin/agent'), '#!/bin/sh\necho "'+version+'"\n');
+      const results=await deployAdapters(options);
+      assert.ok(['updated','unchanged'].includes(results.find(x=>x.id==='grok-build')!.status), JSON.stringify(results));
+      await assert.rejects(readManifest(home,'cursor-cli'),{code:'ENOENT'});
+      await assert.rejects(installAdapter('cursor-cli',options),/Grok/);
+      assert.deepEqual(JSON.parse(await readFile(path,'utf8')).hooks.stop,[{command:'custom'}]);
+    }
+  });
+
+  test('Viewer reports the Cursor date boundary and prefers a separate legacy CLI alongside Grok', async t => {
+    const options = await fixture(t, ['agent', 'grok', 'cursor-agent']);
+    const bin = join(options.home, 'bin');
+    await writeFile(join(bin, 'grok'), '#!/bin/sh\necho "grok 2.0.21 [unified]"\n');
+    await writeFile(join(bin, 'agent'), '#!/bin/sh\necho "grok 2.0.21 [unified]"\n');
+    for (const [version, support] of [
+      ['2026.11.22-e9042b2', 'range-matched'], ['2026.12.03-fffffff', 'range-matched'],
+      ['2026.12.04-0000000', 'incompatible'], ['2026.12.04-3564be9', 'incompatible'],
+      ['2026.12.05-0123456', 'incompatible'],
+    ]) {
+      await writeFile(join(bin, 'cursor-agent'), '#!/bin/sh\necho "' + version + '"\n');
+      const list = await listAgents(options);
+      const cursor = list.find(agent => agent.id === 'cursor-cli');
+      assert.ok(cursor?.detected, version);
+      assert.equal(cursor.version, version);
+      assert.equal(cursor.versionBefore, '2026.12.04');
+      assert.equal(cursor.support, support);
+      assert.equal(list.find(agent => agent.id === 'grok-build')?.version, 'grok 2.0.21 [unified]');
+    }
+    await rm(join(bin, 'agent'));
+    await rm(join(bin, 'cursor-agent'));
+    assert.equal((await listAgents(options)).some(agent => agent.id === 'cursor-cli'), false);
+  });
+
+  test('unified aliases are probed once and never offered as a second installation',async t=>{
+    const options=await fixture(t,['agent']),bin=join(options.home,'bin');
+    const log=join(options.home,'probes');
+    await writeFile(join(bin,'agent'),'#!/bin/sh\necho probe >> "'+log+'"\necho "grok 2.0.21 [unified]"\n');
+    for(const alias of ['cursor-agent','grok'])await symlink('agent',join(bin,alias));
+    const list=await listAgents({home:options.home});
+    assert.equal(await readFile(log,'utf8'),'probe\n');
+    assert.equal(list.find(agent=>agent.id==='cursor-cli')?.support,'incompatible');
+    await assert.rejects(installAdapter('cursor-cli', options), /Grok/);
+    assert.equal(list.find(agent=>agent.id==='grok-build')?.detected,true);
+  });
+
+  test('an unsuccessful Grok migration retains legacy ownership',async t=>{
+    const options=await fixture(t,['agent']);
+    await installAdapter('cursor-cli',options);
+    await writeFile(join(options.home,'bin/agent'),'#!/bin/sh\necho "grok 2.0.21 [unified]"\n');
+    await mkdir(join(options.home,'.grok/hooks'),{recursive:true});
+    await writeFile(join(options.home,'.grok/hooks/memos-project-memory.json'),'{broken');
+    const results=await deployAdapters(options);
+    assert.equal(results.find(r=>r.id==='grok-build')?.status,'failed');
+    assert.ok(await readManifest(options.home,'cursor-cli'));
+  });
+
+  test('new defaults install their host integration, complete Skills and MCP without changing the list', async t => {
+    for (const id of ['claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'antigravity-cli']) await t.test(id, async t => {
+      const profile = getProfile(id), options = await fixture(t, [profile.command]);
+      if (id.startsWith('opencode-')) await writeFile(join(options.home, 'bin/opencode'), `#!/bin/sh\nprintf '%s\\n' '${id === 'opencode-v1' ? '1.19.5' : '2.0.26'}'\n`, { mode: 0o755 });
+      const results = await deployAdapters(options);
+      assert.equal(results.find(item => item.id === id)?.status, 'updated', JSON.stringify(results));
+      assert.ok(!results.some(item => item.status === 'failed'), JSON.stringify(results));
+      const record = await readManifest(options.home, id) as any;
+      assert.equal(record.mcp.status, 'configured');
+      for (const name of ['memos-memory', 'memos-space', 'memos-kb', 'memos-admin']) assert.equal(await readFile(join(options.home, profile.skillPath, name, 'SKILL.md'), 'utf8'), await readFile(join(root, 'skills', name, 'SKILL.md'), 'utf8'));
+      if (id.startsWith('opencode-')) {
+        const other = id === 'opencode-v1' ? 'opencode-v2' : 'opencode-v1';
+        assert.equal(results.find(item => item.id === other)?.status, 'skipped');
+        await assert.rejects(readManifest(options.home, other), { code: 'ENOENT' });
+        assert.equal(results.length, defaultAdapterIds.length);
+        assert.equal((await deployAdapters(options)).find(item => item.id === id)?.status, 'unchanged');
+      }
+    });
+  });
+
+  test('unsupported OpenCode major versions leave both integrations untouched', async t => {
+    const options = await fixture(t, ['opencode']);
+    await writeFile(join(options.home, 'bin/opencode'), "#!/bin/sh\nprintf '%s\\n' 'opencode 3.0.0'\n", { mode: 0o755 });
+    const results = await deployAdapters(options);
+    for (const id of ['opencode-v1', 'opencode-v2']) {
+      assert.equal(results.find(item => item.id === id)?.status, 'skipped');
+      await assert.rejects(readManifest(options.home, id), { code: 'ENOENT' });
+    }
+  });
+
+  test('desktop defaults retain explicit MCP and account-directory limitations', { skip: process.platform !== 'darwin' }, async t => {
+    const options = await fixture(t, ['codex']);
+    await writeFile(join(options.home, 'bin/plutil'), "#!/bin/sh\nprintf '%s\\n' '2.3.4'\n", { mode: 0o755 });
+    let results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'doubao-work')?.status, 'updated');
+    assert.equal((await readManifest(options.home, 'doubao-work') as any).mcp.status, 'failed');
+    assert.equal(results.find(item => item.id === 'qwenwork-cn')?.status, 'failed');
+    assert.match(results.find(item => item.id === 'qwenwork-cn')?.error ?? '', /current Qianwen Office account/);
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+    const skillDirectory = join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills');
+    await installAdapter('qwenwork-cn', { ...options, skillDirectory });
+    results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwenwork-cn')?.status, 'unchanged');
+    assert.equal((await readManifest(options.home, 'qwenwork-cn') as any).mcpConfig.path, join(skillDirectory, '../mcp.json'));
+  });
+
   test('extending the default list alone enables another detected registered host', async t => {
-    const options = await fixture(t, ['claude']);
-    defaultAdapterIds.push('claude-code');
+    const options = await fixture(t, ['qwen']);
+    defaultAdapterIds.push('qwen-code');
     t.after(() => { defaultAdapterIds.pop(); });
     const results = await deployAdapters(options);
-    assert.equal(results.find(item => item.id === 'claude-code')?.status, 'updated');
-    assert.equal((await readManifest(options.home, 'claude-code') as any).mcp.status, 'configured');
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'updated');
+    assert.equal((await readManifest(options.home, 'qwen-code') as any).mcp.status, 'configured');
   });
 
   test('a failed non-default uninstall is reported while independent default installations continue', async t => {
     const options = await fixture(t);
-    await installAdapter('claude-code', options);
-    const configPath = join(options.home, '.claude.json');
+    await installAdapter('qwen-code', options);
+    const configPath = join(options.home, '.qwen/settings.json');
     const config = JSON.parse(await readFile(configPath, 'utf8'));
     config.mcpServers.memos.command = 'edited-user-command';
     const edited = JSON.stringify(config);
     await writeFile(configPath, edited);
     const results = await deployAdapters(options);
-    assert.equal(results.find(item => item.id === 'claude-code')?.status, 'failed');
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'failed');
     assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
     assert.equal(await readFile(configPath, 'utf8'), edited);
-    assert.ok(await readManifest(options.home, 'claude-code'));
+    assert.ok(await readManifest(options.home, 'qwen-code'));
   });
 
   test('a failing host version command is reported rather than mistaken for an absent host', async t => {
@@ -201,11 +319,11 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     const options = await fixture(t);
     await installAdapter('codex-cli', options);
     const old = await makeOld(options.home, 'codex-cli');
-    await saveManifest(options.home, 'claude-code', { installed: true, skillFiles: old.manifest.skillFiles });
+    await saveManifest(options.home, 'qwen-code', { installed: true, skillFiles: old.manifest.skillFiles });
     const results = await deployAdapters(options);
-    assert.equal(results.find(item => item.id === 'claude-code')?.status, 'uninstalled');
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'uninstalled');
     assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
-    await assert.rejects(readManifest(options.home, 'claude-code'), { code: 'ENOENT' });
+    await assert.rejects(readManifest(options.home, 'qwen-code'), { code: 'ENOENT' });
     assert.equal(await readFile(old.path, 'utf8'), old.expected);
   });
 
@@ -213,17 +331,17 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     const options = await fixture(t, ['codex', 'dsh']);
     await installAdapter('codex-cli', options);
     const old = await makeOld(options.home, 'codex-cli');
-    const path = join(options.home, '.claude.json');
-    const manifest = { installed: true, skillFiles: old.manifest.skillFiles, mcpConfig: { agentType: 'claude-code', path, format: 'json', keys: ['mcpServers', 'memos'], entry: { command: 'original' } } };
-    await saveManifest(options.home, 'claude-code', manifest);
+    const path = join(options.home, 'non-default-mcp.json');
+    const manifest = { installed: true, skillFiles: old.manifest.skillFiles, mcpConfig: { agentType: 'qwen-code', path, format: 'json', keys: ['mcpServers', 'memos'], entry: { command: 'original' } } };
+    await saveManifest(options.home, 'qwen-code', manifest);
     await writeFile(path, JSON.stringify({ mcpServers: { memos: { command: 'modified' } } }));
     const before = await readFile(old.path, 'utf8');
     const results = await deployAdapters(options);
-    assert.equal(results.find(item => item.id === 'claude-code')?.status, 'failed');
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'failed');
     assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'failed');
     assert.equal(results.find(item => item.id === 'deepseek-harness')?.status, 'updated');
     assert.equal(await readFile(old.path, 'utf8'), before);
-    assert.deepEqual(await readManifest(options.home, 'claude-code'), manifest);
+    assert.deepEqual(await readManifest(options.home, 'qwen-code'), manifest);
   });
 
   test('a default installation rollback preserves its old files and another default host still installs', async t => {
@@ -261,12 +379,12 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
 
   test('automatic removal archives user-modified Skills and removes their active entry points', async t => {
     const options = await fixture(t, []);
-    await installAdapter('claude-code', options);
-    const manifest = await readManifest(options.home, 'claude-code');
+    await installAdapter('qwen-code', options);
+    const manifest = await readManifest(options.home, 'qwen-code');
     const path = manifest.skillFiles![0]!.path;
     await writeFile(path, 'User-modified Skill');
     const results = await deployAdapters(options);
-    const removed = results.find(item => item.id === 'claude-code');
+    const removed = results.find(item => item.id === 'qwen-code');
     assert.equal(removed?.status, 'uninstalled');
     const backup = join(dirname(path), `SKILL-${manifest.pluginVersion}-customized.md`);
     assert.ok(removed?.instructions?.some(message => message.includes(backup)));
@@ -309,7 +427,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
 
   test('retired Skill symlinks are removed without touching their external targets', async t => {
     const options = await fixture(t);
-    await installAdapter('claude-code', options);
+    await installAdapter('qwen-code', options);
     await installAdapter('codex-cli', options);
     const old = await makeOld(options.home, 'codex-cli');
     const target = join(options.home, 'user-original.txt');
@@ -320,7 +438,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     old.manifest.skillFiles!.push(...links.map(path => ({ path, hash: hash('old-owned') })));
     await saveManifest(options.home, 'codex-cli', old.manifest);
     const results = await deployAdapters(options);
-    assert.equal(results.find(item => item.id === 'claude-code')?.status, 'uninstalled');
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'uninstalled');
     assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
     assert.equal(await readFile(target, 'utf8'), 'old-owned');
     for (const link of links) {

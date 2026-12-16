@@ -1,4 +1,4 @@
-import { captureEvent, messageMetadata } from '../../_shared/transcript.ts';
+import { captureEvent } from '../../_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
 import type { AgentEvent } from '../../types.ts';
 import { userInputText } from '../../_shared/user-input.ts';
@@ -41,7 +41,7 @@ interface SessionState {
   prepared: boolean;
   overview?: {message:Data;committed:boolean};
   toolCalls: DshToolCalls;
-  toolStep?: { agent: Data; toolSet: object; turn: number; context: string };
+  toolStep?: { agent: Data; toolSet: object; turn: number; context: string; mcpContext: string };
 }
 
 const unavailable = 'Memory retrieval is unavailable for this turn.';
@@ -78,16 +78,13 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     return state.bridge;
   };
   const failed = (state: SessionState) => {
-    // Bridge serializes requests; discard its rejected tail so a later turn can recover.
-    state.bridge = undefined;
-    state.toolCalls.clear();
+    // Capture failures must not discard the admitted step or call ownership.
     state.text = unavailable;
     state.prepared = false;
     warn();
   };
-  const clear = (state: SessionState) => { state.text = ''; state.prepared = false; state.overview = undefined; state.turnKey = undefined; state.toolCalls.clear(); };
   const queue = (state: SessionState, operation: () => Promise<unknown>) => {
-    state.pending = state.pending.then(operation).then(result => { if (result && typeof result === 'object' && 'sessionId' in result && !result.sessionId) clear(state); }, () => { failed(state); });
+    state.pending = state.pending.then(operation).then(result => { if (result && typeof result === 'object' && 'sessionId' in result && !result.sessionId) state.text = ''; }, () => { failed(state); });
   };
   const acknowledge = async (state:SessionState) => {
     if(!state.overview?.committed)return;
@@ -103,12 +100,12 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       return state && sessions.get(agent.session?.id) === state && (state.prepared || state.text) ? withMemoryGuidance(state.text) : '';
     },
   });
-  const toolContext = (exec: Data): string => {
+  const toolContext = (exec: Data, field: 'context' | 'mcpContext' = 'context'): string => {
     const state = sessions.get(exec.agent?.session?.id);
     const step = state?.toolStep;
-    return active && step && step.agent === exec.agent && step.toolSet === exec.toolSet ? step.context : '';
+    return active && step && step.agent === exec.agent && step.toolSet === exec.toolSet ? step[field] : '';
   };
-  ctx.on('memos/mcp-context', toolContext);
+  ctx.on('memos/mcp-context', (exec: Data) => toolContext(exec, 'mcpContext'));
   const removeTool = ctx.tools.register({
     name: 'memos', description: memosToolDescription, parameters: memosToolSchema,
     output: {
@@ -181,7 +178,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     const toolSet = proposedTools.get(payload.agent);
     proposedTools.delete(payload.agent);
     const step = toolSet && Number.isSafeInteger(payload.turn)
-      ? { agent: payload.agent, toolSet, turn: payload.turn, context: '' } : undefined;
+      ? { agent: payload.agent, toolSet, turn: payload.turn, context: '', mcpContext: '' } : undefined;
     state.toolStep = step;
     const isCurrent = () => active && payload.agent.session?.id === session.id && sessions.get(session.id) === state && state.toolStep === step;
     agents.set(payload.agent, state);
@@ -189,35 +186,29 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     if (!isCurrent()) return next();
     const input = payload.messages.findLast((item: Data) => item.source?.kind === 'user');
     // A continuation inherits the preceding admission, never a later bridge entry.
-    let token = !input && previous && previous.agent === payload.agent && previous.turn === payload.turn ? previous.context : '';
+    const continuation = !input && previous?.agent === payload.agent && previous?.turn === payload.turn ? previous : undefined;
+    const bridge = bridgeFor(state);
     const admitTools = () => {
-      if (step && isCurrent()) step.context = token;
+      if (step && isCurrent()) {
+        const creation = bridge.currentCreation(session.id, input?.id);
+        step.context = creation?.createContext ?? continuation?.context ?? '';
+        step.mcpContext = creation?.mcpContext ?? continuation?.mcpContext ?? '';
+      }
       return next();
     };
     if (input?.id && state.turnKey !== input.id) state.toolCalls.clear();
-    try {
-      if (input?.id) {
-        const bridge = bridgeFor(state);
-        await bridge.prepareCreation(session.id, 'turn-start', input.id, messageMetadata(message(input) ?? {role:'user',content:''},input).chat_time);
-        if (!isCurrent()) return next();
-        token = bridge.creationContexts.get(session.id)?.createContext ?? '';
-      }
-      if (!await bridgeFor(state).active(session.id)) {
-        clear(state);
-        if (input?.id) state.turnKey = input.id;
-        return admitTools();
-      }
-    }
-    catch { failed(state); return next(); }
-    if (!isCurrent()) return next();
     if (input && (state.turnKey !== input.id || !state.prepared)) {
       state.text = unavailable;
       try {
         if (!input.id) throw new Error('DeepSeek user message identity missing');
         state.turnKey = input.id;
-        const result = await bridgeFor(state).turn(session.id, input.id, [{ sourceId: `message:${input.id}`, raw: captureEvent(input), message: message(input) }],userInputText(input.content??''));
+        const result = await bridge.turn(session.id, input.id, [{ sourceId: `message:${input.id}`, raw: captureEvent(input), message: message(input) }],userInputText(input.content??''));
         if (!isCurrent()) return next();
-        if (!result.sessionId && !result.conversationId && !result.context) { clear(state); return next(); }
+        if (!result.sessionId && !result.conversationId && !result.context) {
+          state.prepared = false;
+          state.text = result.retrieval?.status === 'UNAVAILABLE' ? unavailable : '';
+          return admitTools();
+        }
         if (typeof result.sessionId !== 'string' || !result.sessionId.trim()
           || typeof result.conversationId !== 'string' || !result.conversationId.trim()) {
           throw new Error('MemOS local session or user turn identity missing');
@@ -226,7 +217,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
         state.prepared = true;
       } catch {
         failed(state);
-        return next();
+        return admitTools();
       }
     } else if (state.prepared) {
       // Revalidate a reused result after configuration or Space binding changes;
@@ -234,7 +225,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       try {
         await bridgeFor(state).dispatch(session.id,'trace-available');
         if (isCurrent()) state.text = bridgeFor(state).context(session.id);
-      } catch { failed(state); return next(); }
+      } catch { failed(state); return admitTools(); }
     }
     return admitTools();
   });

@@ -69,6 +69,12 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
       case '/get/space': data = {space_id:input.space_id,space_name:input.space_id}; break;
       case '/get/memory': data = {topic_detail_list:[]}; break;
       case '/search/memory':
+        if (!input.space_ids) {
+          assert.equal(input.query,'unbound');
+          assert.equal(req.headers.authorization,undefined);
+          data = {memory_detail_list:[]};
+          break;
+        }
         searches.push(input);
         if (input.query === 'delayed') { arrived(); await delayed; }
         data = {project_detail_list:{topics:[{content:input.space_ids.join(',')}],decisions:[],experiences:[],timelines:[],episodes:[],messages:[]}}; break;
@@ -116,7 +122,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   assert.notEqual(concurrent.id,stored.id,'concurrent sessions keep distinct local identities despite sharing the cloud Space');
   assert.equal((await post(url,'/api/search',{sessionId:stored.id,conversationId:stored.currentTurnId,query:'raw session IDs'})).status,'CONTEXT_MISSING');
   assert.equal((await query('100','302','wrong session')).status,'CONTEXT_MISSING');
-  assert.equal((await query('103','304','unbound')).ok,false);
+  assert.equal((await query('103','304','unbound')).status,'EMPTY');
   assert.equal(searches.length,3);
 
   // Titles may arrive after registration, and retained logs can replay older updates.
@@ -135,7 +141,11 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   const next = Date.now();
   await appendFile(log,open('100','205','305',a,next,4));
   resume();
-  assert.equal((await oldResponse).status,'CONTEXT_MISSING');
+  // A read that was authorized before the next turn can finish only for its original caller.
+  const completed = await oldResponse;
+  assert.equal(completed.status,'FOUND');
+  assert.equal(completed.data.content,'项目记忆\n- [topics] alpha,alpha-copy');
+  assert.equal(service.store.row("SELECT conversationId FROM recalls WHERE sessionId=? AND query='delayed'", String(stored.id))?.conversationId, stored.currentTurnId);
   assert.equal((await query('100','301','old command')).status,'CONTEXT_MISSING');
   assert.equal((await query('100','305','new command')).status,'FOUND');
   assert.equal(searches.length,5);

@@ -1,3 +1,5 @@
+import { routingEnvironmentKeys } from './host-session.ts';
+export { routingEnvironmentKeys };
 import { run, type CliResult, type Request } from '../../cli/run.ts';
 import { isAbsolute } from 'node:path';
 import { outputOptions } from '../../cli/personal.ts';
@@ -6,13 +8,6 @@ export const memosToolDescription = 'Execute MemOS commands. Pass business argum
 export const memosToolSchema = {
  type:'object',properties:{args:{type:'array',items:{type:'string'}}},required:['args'],additionalProperties:false,
 };
-
-/** These are alternate current-host routes, never ordinary shell configuration. */
-export const routingEnvironmentKeys = [
- 'MCP_VM_CONVERSATION_ID','DOUBAO_OFFICE_ANSWER_MESSAGE_ID','CODEX_THREAD_ID','DSH_SESSION_ID',
- 'COPILOT_AGENT_SESSION_ID','RLM_SESSION_ID','MEMOS_PM_BIND_SESSION','MEMOS_PM_BIND_CONTEXT',
- 'MEMOS_PM_SESSION_ID','MEMOS_PM_CONVERSATION_ID','QWEN_CODE_CLI',
-] as const;
 
 export function nativeContextEnvironment(env:NodeJS.ProcessEnv,context:string):NodeJS.ProcessEnv {
  const result={...env};
@@ -57,7 +52,7 @@ export async function nativeMemos(args:unknown,context:string,request?:Request,i
  // current-route fields are private, including at the response's data boundary.
  const clean=(value:unknown):unknown=>{
   if(!value||typeof value!=='object'||Array.isArray(value))return value;
-  const {sessionId,conversationId,createContext,createIdentifiers,identifiers,context:route,...business}=value as Record<string,unknown>;
+  const {sessionId,conversationId,createContext,mcpContext,createIdentifiers,identifiers,context:route,...business}=value as Record<string,unknown>;
   return business;
  };
  return {...clean(result) as CliResult,...(result.data?{data:clean(result.data)}:{})} as CliResult;

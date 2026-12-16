@@ -1,5 +1,18 @@
 // Viewer-owned copy only. Project names, transcripts and raw responses stay literal.
 const english = {
+  "查看消息 ID 和原始时间": "Show message IDs and original timestamps",
+  "待核对批次": "Uploads awaiting review",
+  "请先核对目标 Space 中的会话。结果不确定时可暂不处理，插件会保留原快照并暂停该批次重传。": "Check the conversation in the destination Space first. If unsure, leave the batch on hold. Its snapshot will be kept and retries will stay paused.",
+  "共 {0} 个批次": "{0} batches",
+  "{0} 条消息，约 {1} tokens": "{0} messages, about {1} tokens",
+  "错误原因": "Reason",
+  "已核实该 Space 收到了整个批次？确认后将停止重传。": "Have you verified that this Space received the entire batch? Confirmation stops retries.",
+  "已核实该 Space 未收到该批次？将按当前容量重新拆批并排队，误判可能造成重复上传。": "Have you verified that this Space did not receive the batch? It will be repacked and queued. A mistaken decision may duplicate uploads.",
+  "已记录接收确认": "Receipt confirmed",
+  "已重新排队 {0} 个批次": "Queued {0} batches",
+  "确认已接收": "Confirm receipt",
+  "确认未接收，重新拆批": "Confirm missing and repack",
+  "暂不处理": "Leave on hold",
   "接入已生效": "Integration active",
   "MemOS Hook 已启用并受信任。": "MemOS hooks are enabled and trusted.",
   "待授权": "Authorization required",
@@ -137,7 +150,9 @@ const english = {
   "正在绑定…": "Binding…",
   "新建并绑定": "Create & Bind",
   "绑定 Space": "Bind Space",
-  "空间创建结果尚待确认，暂不可绑定。": "Space creation is unconfirmed. Binding is temporarily unavailable.",
+  "云端正在创建 Space，请稍后重试。": "Space creation is in progress. Try again shortly.",
+  "云端 Space 创建结果未确认。请核对账户以免重复，可重试创建或绑定已有 Space。": "Space creation is unconfirmed. Check your account for duplicates. You can retry or bind an existing Space.",
+  "云端 Space 创建失败，请稍后重试，也可绑定已有 Space。": "Space creation failed. Try again later or bind an existing Space.",
   "单个项目绑定空间不能超过20个": "A project can have at most 20 bound Spaces.",
   "Space 已创建并绑定，已保存到本地。": "Space created and bound. Binding saved locally.",
   "Space“{0}”已创建并绑定，项目路径：{1}。": "Space “{0}” created and bound. Project directory: {1}.",
@@ -206,6 +221,10 @@ const english = {
   "适配版本": "Supported Versions",
   "兼容核对": "Compatibility",
   "版本匹配": "Version matched",
+  "早于 {0}": "Before {0}",
+  "符合范围": "Within range",
+  "不兼容": "Incompatible",
+  "此版本请通过 Grok Build 接入。": "Use Grok Build to connect this version.",
   "未检测到宿主": "Host not detected",
   "待核实": "Unverified",
   "使用提示": "Usage Notes",
@@ -251,7 +270,6 @@ const english = {
   "等待上传": "Pending upload",
   "等待空间": "Waiting for Space",
   "创建空间中": "Creating Space",
-  "创建结果待确认": "Creation unconfirmed",
   "上传中": "Uploading",
   "云端处理中": "Processing in cloud",
   "已完成": "Completed",
@@ -432,7 +450,6 @@ const english = {
   "请选择 Agent、项目并输入有效的 Space 名称或 ID": "Select an Agent and project, then enter a valid Space name or ID.",
   "请选择 Domain；自定义领域名称须为 1–24 个字符": "Select a Domain. Custom Domain names must contain 1–24 characters.",
   "绑定所属云连接不可更改": "The cloud connection for this binding cannot be changed.",
-  "空间创建结果尚待确认": "Space creation is not yet confirmed.",
   "创建响应缺少有效的 Space ID，请核对云端结果后再创建": "The creation response has no valid Space ID. Check the cloud result before creating another Space.",
   "云连接已变更，请重新绑定": "The cloud connection has changed. Bind the Space again.",
   "绑定对象不存在": "The binding target does not exist.",
@@ -587,6 +604,11 @@ const errorTemplates = [
 export function errorText(message) {
   if (isLocalized(message) || typeof message !== 'string') return message;
   if (Object.hasOwn(english, message)) return t(message);
+  for (const source of ['云端正在创建 Space，请稍后重试。', '云端 Space 创建结果未确认。请核对账户以免重复，可重试创建或绑定已有 Space。', '云端 Space 创建失败，请稍后重试，也可绑定已有 Space。']) {
+    const prefix = english[source];
+    if (message === prefix) return t(source);
+    if (message.startsWith(prefix + ' ')) return joinText([t(source), message.slice(prefix.length + 1)], ' ');
+  }
   for (const source of errorTemplates) {
     const pattern = '^' + source.split(/\{\d+\}/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('([\\s\\S]*?)') + '$';
     const match = message.match(new RegExp(pattern));

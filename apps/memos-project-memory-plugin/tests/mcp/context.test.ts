@@ -39,8 +39,8 @@ test('Qwen ACP invocation metadata resolves exact sessions and turns and rejects
  const service=new PluginService(join(home,'data'),{home,codexRoots:[]});t.after(()=>service.stop());service.configure({apiKey:'fixture'});
  service.store.bindProject('project',home,'space',service.config.value.baseUrl,'qwen-code');
  const input={agentType:'qwen-code',nativeSessionId:'s',nativeTurnId:'one',cwd:home,event:'turn-start' as const};
- const token=(await service.createContext(input)).createContext;
- const request=async(_path:string,body:any)=>service.bindContext(body);
+ const token=(await service.createContext(input)).mcpContext;
+ const request=async(_path:string,body:any)=>service.bindMcpContext(body);
  const meta={'qwen-code/invocation':{version:1,sessionId:'s',promptId:'one'}};
  assert.equal(await resolveMcpContext(meta,'qwen-code',{},request),token);
  assert.equal(await resolveMcpContext(meta,'claude-code',{},request),'');
@@ -55,14 +55,14 @@ test('Claude MCP toolUseId resolves the pre-tool snapshot, while cross-session, 
  service.configure({apiKey:'fixture'});
  service.store.bindProject('project',home,'space',service.config.value.baseUrl,'claude-code');
  const identity={agentType:'claude-code',nativeSessionId:'s',nativeTurnId:'one',cwd:home,event:'turn-start' as const};
- const token=(await service.createContext(identity)).createContext;
+ const token=(await service.createContext(identity)).mcpContext;
  assert.deepEqual(await mcpToolContext(service,{agentType:'claude-code',nativeSessionId:'s',toolCallId:'call',context:token}),{context:token});
- const request=async(path:string,body:any)=>path==='/api/mcp-context'?mcpToolContext(service,body):service.bindContext(body);
+ const request=async(path:string,body:any)=>path==='/api/mcp-context'?mcpToolContext(service,body):service.bindMcpContext(body);
  const meta={'claudecode/toolUseId':'call'};
  assert.equal(await resolveMcpContext(meta,'claude-code',{CLAUDE_CODE_SESSION_ID:'s'},request),token);
  assert.equal(await resolveMcpContext(meta,'claude-code',{CLAUDE_CODE_SESSION_ID:'other'},request),'');
  assert.equal((await mcpToolContext(service,{agentType:'qwen-code',nativeSessionId:'s',toolCallId:'call',context:token})).context,'');
- const next=(await service.createContext({...identity,nativeTurnId:'two'})).createContext;
+ const next=(await service.createContext({...identity,nativeTurnId:'two'})).mcpContext;
  assert.equal(await resolveMcpContext(meta,'claude-code',{CLAUDE_CODE_SESSION_ID:'s'},request),'');
  assert.equal((await mcpToolContext(service,{agentType:'claude-code',nativeSessionId:'s',toolCallId:'call',context:next})).context,'');
 });

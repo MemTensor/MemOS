@@ -1,3 +1,4 @@
+import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { hasTaskContent } from '../adapters/_shared/message-content.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
@@ -184,11 +185,11 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                         let meta = this.store.row('SELECT traceId FROM codex_event_meta WHERE sourceId=source_key(?)', sourceId);
                         if (!meta) {
                             const isLive = scopeId && this.store.memory.allows(scopeId, record.message.chat_time);
-                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), JSON.stringify(normalized.raw), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
+                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), encodeTraceRaw(normalized.raw, normalized.message), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
                             meta = { traceId: Number(inserted.lastInsertRowid) };
                         } else if ((isTraceControl(record) || hasTaskContent(record.message))
                             && (!(isTraceControl(record) || Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) || !this.bindingAuditFrozen(Number(meta.traceId)))) {
-                            const raw = JSON.stringify(normalized.raw), message = JSON.stringify(normalized.message);
+                            const raw = encodeTraceRaw(normalized.raw, normalized.message), message = JSON.stringify(normalized.message);
                             this.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=? AND (raw<>? OR message<>?)').run(raw, message, Number(meta.traceId), raw, message);
                         }
                         this.store.db.prepare(`INSERT INTO codex_event_meta(sourceId,traceId,originSessionId,nativeTurnId,rootTurnId,sourceOrdinal,agentPath) VALUES(?,?,?,?,?,?,?) ON CONFLICT(sourceId) DO UPDATE SET originSessionId=excluded.originSessionId,nativeTurnId=excluded.nativeTurnId,rootTurnId=excluded.rootTurnId,sourceOrdinal=excluded.sourceOrdinal,agentPath=excluded.agentPath`).run(this.store.sourceKey(sourceId), Number(meta.traceId), record.originSessionId || snapshot.nativeSessionId, record.nativeTurnId ?? turn.nativeTurnId, turn.rootTurnId, record.sourceOrdinal, record.agentPath ?? snapshot.agentPath ?? null);
@@ -403,7 +404,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         return records.find(row => row.originSessionId === execution.nativeSessionId && row.nativeTurnId === execution.nativeTurnId && ((row.message as { tool_calls?: { id?: string }[] }).tool_calls ?? []).some(call => call.id === callId));
     }
     roundRecords(conversationId: string): TraceRow[] {
-        return this.store.rows(`SELECT t.*,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.rootTurnId,m.sourceOrdinal,m.agentPath FROM traces t JOIN codex_event_meta m ON m.traceId=t.id LEFT JOIN internal_id_values identity ON identity.kind='source' AND identity.key=m.sourceId WHERE t.conversationId=? AND EXISTS(SELECT 1 FROM codex_event_sources s WHERE s.sourceId=m.sourceId) ORDER BY json_extract(t.message,'$.chat_time') ASC NULLS LAST,m.originSessionId,m.sourceOrdinal,coalesce(identity.originalValue,m.sourceId)`, conversationId).map(row => ({ ...row, sourceId: row.canonicalSourceId, raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) }));
+        return this.store.rows(`SELECT t.*,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.rootTurnId,m.sourceOrdinal,m.agentPath FROM traces t JOIN codex_event_meta m ON m.traceId=t.id LEFT JOIN internal_id_values identity ON identity.kind='source' AND identity.key=m.sourceId WHERE t.conversationId=? AND EXISTS(SELECT 1 FROM codex_event_sources s WHERE s.sourceId=m.sourceId) ORDER BY json_extract(t.message,'$.chat_time') ASC NULLS LAST,m.originSessionId,m.sourceOrdinal,coalesce(identity.originalValue,m.sourceId)`, conversationId).map(row => ({ ...row, sourceId: row.canonicalSourceId, ...readTrace(row) }));
     }
     private dependencyEdges(records: TraceRow[], executions: Execution[]): [string, string][] {
         const edges: [string, string][] = [];

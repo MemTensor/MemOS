@@ -134,13 +134,30 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
         const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? {apiVersion:LOCAL_API_VERSION} : path === '/api/memories/filters' ? filterOptions : await handler(path);
         return {ok: true, json: async () => data};
       }};
-    runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery;', context);
+    runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery; globalThis.review = () => { overviewTab="diagnostics"; return loadReviews(); };', context);
     const click = (selector: string, label: string) => {
       const target = node(selector).querySelectorAll('button').find(item => item.textContent.includes(label));
       assert.ok(target, label); return target.click();
     };
-    return {start: context.start, queryAt: context.queryAt, node, requests, click, window: context.window};
+    return {start: context.start, review: context.review, queryAt: context.queryAt, node, requests, click, window: context.window};
   }
+  test('review actions stay local until the user confirms the exact batch', async () => {
+    const h = await harness(path => path === '/api/upload-reviews' ? {queued:2} : {
+      page:1,size:20,total:1,items:[{batchId:'batch-test',connectionId:'owner',agentType:'pi',spaceId:'target',sessionId:'conversation',
+        messageCount:1,tokens:1800,references:[{id:'source-id',role:'assistant'}],enqueuedAt:Date.now(),error:'40305'}]});
+    await h.review();
+    assert.match(h.node('#review-items').textContent,/conversation/);
+    assert.match(h.node('#review-items').textContent,/40305/);
+    assert.match(h.node('#review-items').textContent,/source-id/);
+    h.window.confirm = () => false;
+    await h.click('#review-items','暂不处理');
+    await h.click('#review-items','确认已接收');
+    assert.equal(h.requests.length,1);
+    h.window.confirm = (prompt:string) => prompt.includes('target / batch-test');
+    await h.click('#review-items','确认未接收');
+    assert.deepEqual(h.requests,['/api/upload-reviews?page=1','/api/upload-reviews','/api/upload-reviews?page=1']);
+  });
+
   test('Viewer accepts the current backend API version and loads page data', async () => {
     const h = await harness(() => topics);
     await h.start();
@@ -334,6 +351,38 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(h.app.selection().project,'p2');
     assert.equal(h.app.selection().session,'other');
     assert.equal(h.app.selection().page,1);
+  });
+
+  test('Cursor shows the exclusive build range and disables only incompatible installation and repair', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const cursor = { id: 'cursor-cli', name: 'Cursor CLI', detected: true, versions: [], versionBefore: '2026.12.04' };
+    const render = async (version: string, support: string, installed: boolean) => {
+      const loading = h.app.renderAgents();
+      h.requests.at(-1)!.finish([{ ...cursor, version, support, installed },
+        { id: 'grok-build', name: 'Grok Build', detected: true, installed: false, versions: ['2.0.21'], support: 'version-matched' }]);
+      await loading;
+      const [card, grok] = h.node('#agent-list').children;
+      assert.match(card!.text, /早于 2026\.12\.04/);
+      assert.equal(grok!.querySelector('button')!.disabled, false);
+      return card!;
+    };
+    const legacy = await render('2026.11.22-e9042b2', 'range-matched', false);
+    assert.match(legacy.text, /符合范围/);
+    assert.equal(legacy.querySelector('button')!.disabled, false);
+    const newer = await render('2026.12.04-3564be9', 'incompatible', false);
+    assert.match(newer.text, /不兼容.*Grok Build/);
+    const install = newer.querySelector('button')!;
+    assert.match(install.text, /安装 MemOS 接入/);
+    assert.equal(install.disabled, true);
+    const before = h.requests.length;
+    install.click();
+    assert.equal(h.requests.length, before);
+    const stale = await render('grok 2.0.21 [unified]', 'incompatible', true);
+    const [update, uninstall] = stale.querySelectorAll('button');
+    assert.equal(update!.disabled, true);
+    assert.match(uninstall!.text, /卸载/);
+    assert.equal(uninstall!.disabled, false);
   });
 
   test('Agent installation shows pending and failure at its own card, then changes state after a successful retry', async () => {

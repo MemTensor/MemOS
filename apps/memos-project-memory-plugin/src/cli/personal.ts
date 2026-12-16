@@ -1,6 +1,7 @@
-import { maxBodyBytes } from '../adapters/_shared/client.ts';
+import { routingEnvironmentKeys } from '../adapters/_shared/host-session.ts';
+import { PayloadTooLarge, maxBodyBytes } from '../adapters/_shared/client.ts';
 import { readAddArgs, readCorrectArgs } from './add-input.ts';
-import { projectContext } from './context.ts';
+import { contextFailure, projectContext } from './context.ts';
 import type { Request } from './run.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
 
@@ -12,7 +13,7 @@ const usages: Record<string, string> = {
     add: 'memos add <content> | memos add --input <JSON file or -> [--conversation-id <ID>]',
     list: 'memos list [--topic-id <Topic ID> --type decision|experience|timeline] [--page <page>] [--size <page size>]',
     show: 'memos show <Memory ID> [--detail brief|detail]',
-    messages: 'memos messages --conversation-id <ID> [--limit <count>]',
+    messages: 'memos messages --conversation-id <ID> [--limit <count>] [--result-ref <sha256:hash>]',
     status: 'memos status <Task ID>',
     extract: 'memos extract <text> | --message <text> | --messages <JSON array> (also accepts text from stdin)',
     feedback: 'memos feedback <feedback text>',
@@ -67,9 +68,7 @@ export function outputOptions(args: string[]): { args: string[]; format: 'json' 
 }
 
 export function hasHostIdentity(env: NodeJS.ProcessEnv): boolean {
-    return ['MCP_VM_CONVERSATION_ID', 'DOUBAO_OFFICE_ANSWER_MESSAGE_ID', 'CODEX_THREAD_ID', 'DSH_SESSION_ID',
-        'COPILOT_AGENT_SESSION_ID', 'RLM_SESSION_ID', 'MEMOS_PM_BIND_SESSION', 'MEMOS_PM_BIND_CONTEXT',
-        'MEMOS_PM_SESSION_ID', 'MEMOS_PM_CONVERSATION_ID', 'QWEN_CODE_CLI'].some(key => env[key] !== undefined);
+    return routingEnvironmentKeys.some(key => env[key] !== undefined);
 }
 
 function parse(args: string[], options: Record<string, Option> = {}) {
@@ -128,7 +127,7 @@ async function stdinText(): Promise<string> {
     for await (const chunk of process.stdin) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         size += buffer.length;
-        if (size > maxBodyBytes) throw new Error('Standard input exceeds 2 MiB');
+        if (size > maxBodyBytes) throw new PayloadTooLarge('Standard input');
         buffers.push(buffer);
     }
     return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(buffers));
@@ -184,7 +183,7 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
             input = { memory_id: parsed.positionals[0], ...parsed.input };
             if (input.detail !== undefined && !['brief', 'detail'].includes(String(input.detail))) throw new Error('--detail requires brief or detail');
         } else if (command === 'messages') {
-            const parsed = parse(rest, { ...conversation, '--limit': option('message_limit_number', 'number'), '--message-limit-number': option('message_limit_number', 'number') });
+            const parsed = parse(rest, { ...conversation, '--result-ref': option('result_ref'), '--limit': option('message_limit_number', 'number'), '--message-limit-number': option('message_limit_number', 'number') });
             exact(parsed.positionals, 0); input = parsed.input; requireText(input, 'conversation_id');
         } else if (command === 'status') {
             const parsed = parse(rest); exact(parsed.positionals, 1); input = { task_id: parsed.positionals[0] };
@@ -240,17 +239,17 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
             const parsed = parse(rest); const count = command === 'config show' ? 0 : command === 'config get' ? 1 : 2; exact(parsed.positionals, count);
             input = count === 0 ? {} : count === 1 ? { key: parsed.positionals[0] } : { key: parsed.positionals[0], value: parsed.positionals[1] }; admin = true;
         } else throw new Error('Unknown command; use memos --help for supported operations');
-    } catch (error) { return fail(error instanceof Error ? error.message : 'Invalid arguments'); }
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail(error instanceof Error ? error.message : 'Invalid arguments'); }
     try {
         let context: { context: string } | undefined;
         if (hasHostIdentity(env)) {
             const identity = await projectContext(request, env);
-            if ('error' in identity) return fail(identity.error, 'CONTEXT_MISSING');
+            if ('error' in identity) return contextFailure(identity);
             context = identity;
         }
         const body = { command, input, ...context };
-        if (Buffer.byteLength(JSON.stringify(body)) > maxBodyBytes) return fail('Local request body exceeds 2 MiB');
+        if (Buffer.byteLength(JSON.stringify(body)) > maxBodyBytes) throw new PayloadTooLarge();
         return await request<PersonalResult>(admin ? '/api/admin' : '/api/personal-memory',
             admin ? { command, input } : body, admin && context ? { 'x-memos-context': context.context } : undefined);
-    } catch { return fail('The local service did not confirm the result; check it before retrying', ['add', 'feedback', 'delete', 'kb create', 'kb remove', 'kb add-file', 'kb delete-file'].includes(command) ? 'UNCERTAIN' : 'UNAVAILABLE'); }
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('The local service did not confirm the result; check it before retrying', ['add', 'feedback', 'delete', 'kb create', 'kb remove', 'kb add-file', 'kb delete-file'].includes(command) ? 'UNCERTAIN' : 'UNAVAILABLE'); }
 }

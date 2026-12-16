@@ -9,7 +9,7 @@ import { HistoryService } from '../../src/server/history.ts';
 import { parseCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
 import { createServer, type Server } from 'node:http';
 import { createLocalServer } from '../../src/server/http.ts';
-import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
+import { countUploadText } from '../../src/cloud/upload-capacity.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
 // auto-history-batches
@@ -440,7 +440,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    await service.sync();assert.equal(uploads.length,1);
    service.configure({paused:false});
    await service.sync();
-   assert.equal(uploads.length,4);assert.ok(uploads.every(body=>uploadTokens(body.messages)<=800));
+   assert.equal(uploads.length,4);assert.ok(uploads.every(body=>countUploadText(JSON.stringify(body))<=800));
    assert.deepEqual(uploads.map(body=>String(body.messages[0]!.content).slice(0,3)),['old','大大大','大大大','new']);
    assert.deepEqual(imported,[['old'],['old'],['old'],['new','old']]);
    assert.ok(uploads.every(body=>body.space_ids[0]==='A'));

@@ -1,7 +1,22 @@
 node_modules/
 dist/
+.dist-build-*/
+coverage/
 *.tgz
+*.zip
+*.tar.gz
+*.log
+*.tsbuildinfo
 .data/
 .omx/
-/origin skill/
-/docs/
+.DS_Store
+.env
+.env.*
+!.env.example
+.npmrc
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key

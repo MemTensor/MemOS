@@ -39,7 +39,7 @@ test('routing identities stay structured and are never rendered in model context
     const f = await fixture(t);
     const { identity, token } = await f.open('same-session', 'turn-one');
     const creation = await f.service.createContext(identity);
-    assert.deepEqual(Object.keys(creation), ['createContext']);
+    assert.deepEqual(Object.keys(creation), ['createContext', 'mcpContext']);
     assert.equal(creation.createContext, token);
     const result = await f.service.event({ ...identity, userInput: 'this turn input' });
     assert.ok(result.sessionId && result.conversationId);
@@ -226,4 +226,31 @@ test('Codex shell searches redeem one exact call in its originating live rollout
     const now = Date.now();
     t.mock.method(Date, 'now', () => now + 60 * 60_000);
     assert.deepEqual(await post('context', {...call, callId:'new-call'}), {context:''});
+});
+
+test('Claude turn changes and session closure retire pending calls without revoking newer or parallel turns', async t => {
+    const f = await fixture(t);
+    configureAgent(f.home, 'claude-code');
+    t.mock.method(f.service['automaticSpace'], 'ensure', async () => {});
+    const agentType = 'claude-code', calls = f.service.shellCalls;
+    const event = (nativeSessionId: string, nativeTurnId: string, event: 'turn-start' | 'turn-end' | 'session-end') =>
+        f.service.createContext({agentType, nativeSessionId, nativeTurnId, cwd:f.cwd, event});
+    const item = (sessionId: string, turnId: string, callId: string) =>
+        ({agentType, sessionId, turnId, callId, args:['space','list']});
+    await event('A', 'one', 'turn-start');
+    await event('B', 'one', 'turn-start');
+    const parallel = item('B','one','same');
+    assert.ok((await calls.register(parallel)).registered);
+    for (let i = 0; i < 1023; i++) assert.ok((await calls.register(item('A','one',String(i)))).registered);
+    await event('A','two','turn-start');
+    const next = item('A','two','next');
+    assert.ok((await calls.register(next)).registered);
+    assert.equal((await calls.register(item('A','two','0'))).registered, false);
+    await event('A','one','turn-end');
+    assert.ok((await calls.redeem(next)).context);
+    const last = item('A','two','last');
+    await calls.register(last);
+    await event('A','two','session-end');
+    assert.equal((await calls.redeem(last)).context, '');
+    assert.ok((await calls.redeem(parallel)).context);
 });

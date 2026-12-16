@@ -3,12 +3,14 @@ import { sourceRow } from '../../_shared/transcript.ts';
 import type { Data, Send } from './bridge.ts';
 import { captureBridge, captureRecords } from './capture.ts';
 import { userInputText } from '../../_shared/user-input.ts';
+import { createNativeMcp, nativeMcpTools, openCodeArgs, type NativeMcp } from '../../_shared/native-mcp.ts';
 import { routingEnvironmentKeys } from '../../_shared/native-memos-tool.ts';
 interface Input { directory:string; client?: { session:{messages(input:Data):Promise<{data?:Data[]}>} } }
-interface ToolContext {sessionID:string;key:string;context:string}
-export async function createHooks(input: Input, send?: Send, agent='opencode-v1') {
+interface ToolContext {sessionID:string;key:string;context:string;tool:string;messageID:string}
+export async function createHooks(input: Input, send?: Send, agent='opencode-v1',options:{mcp?:NativeMcp;schema?:any}={}) {
+ const mcp=options.mcp??createNativeMcp(agent);
  const {bridge,parents}=captureBridge(agent,input.directory,send);
- const contexts=new Map<string,{key:string;context:string}>(),calls=new Map<string,Readonly<ToolContext>>();
+ const calls=new Map<string,Readonly<ToolContext>>();
  const callKey=(session:string,call:string)=>JSON.stringify([session,call]);
  async function replay(sessionID:string,key=bridge.turns.get(sessionID)) {
   if(!key||!await bridge.active(sessionID))return;
@@ -19,7 +21,19 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
    for(const row of captureRecords(sourceRow(info),record.parts??[],key))await bridge.trace(sessionID,row.raw,row.sourceId,row.message,key);
   }
  }
+ const tool=Object.fromEntries((agent==='opencode-v1'?nativeMcpTools:[]).map(definition=>[definition.nativeName,{
+  description:definition.description,
+  args:options.schema?openCodeArgs(options.schema,definition.inputSchema):definition.inputSchema.properties,
+  async execute(args:unknown,execution:{sessionID:string;messageID:string;callID?:string;abort?:AbortSignal}){
+   const snapshot=execution.callID?calls.get(callKey(execution.sessionID,execution.callID)):undefined;
+   if(!snapshot||snapshot.tool!==definition.nativeName||snapshot.messageID!==execution.messageID||bridge.currentCreation(execution.sessionID,snapshot.key)?.mcpContext!==snapshot.context)throw new Error('This execution lacks valid host context');
+   const result=await mcp.call(definition.name,args,snapshot.context,execution.abort);
+   return JSON.stringify(result.structuredContent??{content:result.content,isError:result.isError??false});
+  },
+ }]));
  return {
+  tool,
+  async dispose(){calls.clear();await mcp.close();},
   async 'tool.execute.before'(event:{sessionID:string;callID:string;tool:string},_output:{args:unknown}) {
    const id=callKey(event.sessionID,event.callID);calls.delete(id);
    const result=await input.client?.session.messages({path:{id:event.sessionID}});
@@ -27,9 +41,10 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
    const assistant=records.find(record=>record.info?.role==='assistant'
     &&record.parts?.some((part:Data)=>part.type==='tool'&&part.callID===event.callID));
    const key=assistant?.info.parentID;
-   if(typeof key!=='string'||!records.some(record=>record.info?.role==='user'&&record.info.id===key))return;
-   const prepared=contexts.get(event.sessionID);
-   if(prepared?.key===key&&prepared.context)calls.set(id,Object.freeze({sessionID:event.sessionID,key,context:prepared.context}));
+   if(typeof key!=='string'||typeof assistant?.info.id!=='string'||!records.some(record=>record.info?.role==='user'&&record.info.id===key))return;
+   const prepared=bridge.currentCreation(event.sessionID,key);
+   const context=Object.hasOwn(tool,event.tool)?prepared?.mcpContext:prepared?.createContext;
+   if(context)calls.set(id,Object.freeze({sessionID:event.sessionID,key,context,tool:event.tool,messageID:String(assistant.info.id)}));
   },
   // 1.19.6 supplies callID for native shell tools. PTYs and older hosts without
   // it receive no route; the latest session token cannot identify their turn.
@@ -38,16 +53,13 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
    output.env.MEMOS_PM_BIND_CONTEXT='';
    if(!event.sessionID||!event.callID)return;
    const snapshot=calls.get(callKey(event.sessionID,event.callID));
-   if(snapshot)output.env.MEMOS_PM_BIND_CONTEXT=snapshot.context;
+   if(snapshot&&bridge.currentCreation(event.sessionID,snapshot.key)?.createContext===snapshot.context)output.env.MEMOS_PM_BIND_CONTEXT=snapshot.context;
   },
   async 'chat.message'(event:{sessionID:string;messageID?:string},output:{message:Data;parts:Data[]}) {
    const id=output.message.id??event.messageID;
    if(typeof id!=='string') throw new Error('OpenCode user message ID missing');
    const records=captureRecords({...sourceRow(output.message),id},output.parts,id);
-   contexts.delete(event.sessionID);
    await bridge.turn(event.sessionID,id,records,userInputText(records[0]?.message?.content??''));
-   const context=bridge.creationContexts.get(event.sessionID)?.createContext;
-   if(context&&bridge.turns.get(event.sessionID)===id)contexts.set(event.sessionID,{key:id,context});
   },
   async 'experimental.chat.system.transform'(event:{sessionID?:string},output:{system:string[]}) {
    if(event.sessionID) {
@@ -67,13 +79,23 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
    if(!sid)return;
    if((event.type==='session.created'||event.type==='session.updated')&&typeof p.info?.parentID==='string')parents.set(sid,p.info.parentID);
    const key=bridge.turns.get(sid);
+   if(['message.updated','message.part.updated'].includes(event.type)){
+    const messageID=p.info?.id??p.part?.messageID;
+    const result=await input.client?.session.messages({path:{id:sid}});
+    const owner=result?.data?.find(record=>record.info?.id===messageID)?.info;
+    const user=owner?.role==='user'?owner.id:owner?.parentID;
+    if(typeof user==='string'&&user===key)await replay(sid,user);
+   }
    if(event.type==='session.created')await bridge.start(sid);
    if(event.type==='session.idle'||(event.type==='session.status'&&p.status?.type==='idle')){await replay(sid,key);if(key)await bridge.dispatch(sid,'turn-end',undefined,key);}
    if(event.type==='session.deleted'){
-    await bridge.dispatch(sid,'session-end');parents.delete(sid);contexts.delete(sid);
+    await bridge.dispatch(sid,'session-end');parents.delete(sid);
     for(const [id,call] of calls)if(call.sessionID===sid)calls.delete(id);
    }
   },
  };
 }
-export default async function plugin(input:Input) { return createHooks(input); }
+export default async function plugin(input:Input) {
+ const sdk='@opencode-ai/plugin';const {tool}=await import(sdk);
+ return createHooks(input,undefined,'opencode-v1',{schema:tool.schema});
+}

@@ -196,7 +196,7 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
       const generated = sourceMessageId({ nativeSessionId: 'native', sourceId: 'generated' });
       assert.equal(generated?.length, 42);
       assert.equal(sourceMessageId({ nativeSessionId: 'native', sourceId: 'generated' }), generated);
-      const fragments = splitUploadRows([{ message: local[1] }], 2).flat().map(row => row.message);
+      const fragments = splitUploadRows([{ message: local[1] }], { limit: 2, tokens: rows => rows.reduce((n, row) => n + String(row.content).length, 0) }).flat().map(row => row.message);
       assert.ok(fragments.length > 1);
       assert.ok(fragments.every(message => String(message.id).length <= 42));
       assert.equal(new Set(fragments.map(message => message.id)).size, fragments.length);

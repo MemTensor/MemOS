@@ -233,7 +233,7 @@ export function normalizeCodexContent(payload: Record<string, any>): {content: M
 }
 
 /** Keep source identity, not a second copy of pre-normalization content. */
-export function codexRecordRaw(raw: unknown, message: Message): Record<string, unknown> {
+export function codexRecordRaw(raw: unknown, message?: Message): Record<string, unknown> {
   const identity=(value:unknown):Record<string,unknown>=>{
     const source=object(value),out:Record<string,unknown>={};
     for(const key of ['type','id','uuid','call_id','turn_id','thread_id','session_id','parent_id','root_id','ordinal','root_turn_id','parent_turn_id','phase','channel','author','recipient']){
@@ -243,6 +243,14 @@ export function codexRecordRaw(raw: unknown, message: Message): Record<string, u
     return out;
   };
   const source=object(raw),out=identity(source),payload=object(source.payload);
+  // Stored traces already have a canonical message column. Only source metadata belongs in raw.
+  if (!message) {
+    if (source.payload) out.payload = { ...identity(payload), ...(payload.item ? { item: identity(payload.item) } : {}) };
+    for (const key of ['bindCallIds','skillCallIds','callIds']) {
+      if (Array.isArray(source[key])) out[key] = source[key].filter(id => typeof id === 'string');
+    }
+    return out;
+  }
   const cleanMessage:Record<string,unknown>={role:message.role,content:message.content};
   for(const key of ['id','tool_calls','tool_call_id','role_id','role_name'])if(message[key]!==undefined)cleanMessage[key]=message[key];
   if(source.payload){

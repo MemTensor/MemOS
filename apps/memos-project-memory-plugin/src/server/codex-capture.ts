@@ -1,3 +1,4 @@
+import { readTrace } from '../storage/trace-content.ts';
 import { Worker, isMainThread } from 'node:worker_threads';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { sanitizeCodexReceipt } from '../storage/sanitize-content.ts';
@@ -728,7 +729,7 @@ export class CodexCapture {
         const byTurn = new Map(turns.map(turn => [turn.nativeTurnId, turn]));
         for (const record of this.store.rows(`SELECT m.*,t.raw,t.message FROM codex_event_sources s JOIN codex_event_meta m ON m.sourceId=s.sourceId JOIN traces t ON t.id=m.traceId LEFT JOIN internal_id_values identity ON identity.kind='source' AND identity.key=m.sourceId WHERE s.sourcePath=? ORDER BY m.sourceOrdinal,coalesce(identity.originalValue,m.sourceId)`, path)) {
             const sourceId = JSON.parse(this.store.nativeSourceId(String(record.sourceId))) as [string, string];
-            byTurn.get(String(record.nativeTurnId))?.records.push({ sourceId: sourceId[1], raw: JSON.parse(String(record.raw)), message: JSON.parse(String(record.message)),
+            byTurn.get(String(record.nativeTurnId))?.records.push({ sourceId: sourceId[1], ...readTrace(record),
                 nativeTurnId: String(record.nativeTurnId), originSessionId: String(record.originSessionId), sourceOrdinal: Number(record.sourceOrdinal),
                 rootTurnId: String(record.rootTurnId), agentPath: record.agentPath == null ? undefined : String(record.agentPath) });
         }

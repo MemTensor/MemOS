@@ -24,7 +24,7 @@ test('shared stdio MCP resolves private Codex metadata and forwards only a named
   let bytes='';for await(const chunk of req)bytes+=chunk;
   if(req.url==='/api/health'){res.end(JSON.stringify({service:'memos-project-memory-plugin',apiVersion:LOCAL_API_VERSION}));return;}
   requests.push({path:req.url!,body:JSON.parse(bytes)});
-  res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/api/bind-context'?{context:'private-token'}:{ok:true,status:'FOUND',data:{content:'project answer'},error:null}));
+  res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url==='/api/mcp-bind-context'?{context:'private-token'}:{ok:true,status:'FOUND',data:{content:'project answer'},error:null}));
  });
  server.listen(0,'127.0.0.1');await once(server,'listening');const addr=server.address();assert.ok(addr&&typeof addr!=='string');
  const child=spawn(process.execPath,[fileURLToPath(new URL('../../src/mcp/server.ts',import.meta.url))],{env:{PATH:process.env.PATH,MEMOS_PM_URL:`http://127.0.0.1:${addr.port}`},stdio:['pipe','pipe','pipe']});
@@ -40,5 +40,5 @@ test('shared stdio MCP resolves private Codex metadata and forwards only a named
  const replies=out.trim().split('\n').map(line=>JSON.parse(line));assert.equal(replies.length,4);
  assert.match(replies[1].result.content[0].text,/project answer/);assert.equal(replies[2].result.isError,true);assert.deepEqual(replies[3].result,{});
  assert.doesNotMatch(out,/private-token|native-session|native-turn/);
- assert.deepEqual(requests,[{path:'/api/bind-context',body:{agentType:'codex-cli',nativeSessionId:'native-session',nativeTurnId:'native-turn'}},{path:'/api/mcp',body:{name:'search_project_memory',arguments:{query:'question'},context:'private-token'}}]);
+ assert.deepEqual(requests,[{path:'/api/mcp-bind-context',body:{agentType:'codex-cli',nativeSessionId:'native-session',nativeTurnId:'native-turn'}},{path:'/api/mcp',body:{name:'search_project_memory',arguments:{query:'question'},context:'private-token'}}]);
 });

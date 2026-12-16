@@ -1,13 +1,14 @@
+import { accountSpaceList } from '../cloud/personal.ts';
+import { invalidResponse, verifyPage } from './memory-access.ts';
 import { profiles } from '../adapters/registry.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import type { PluginService } from './service.ts';
 
 export async function memorySpaces(service: PluginService) {
-    const result = await service.personal.execute('space list', {});
+    const result = await service.listSpaces({ scope: 'account' });
     if (!result.ok) throw new Error(result.error?.message ?? 'Failed to read cloud Spaces');
-    const payload = object(result.data).data;
-    const list = Array.isArray(payload) ? payload : object(payload).list;
-    if (!Array.isArray(list)) throw new Error('MemOS list/space response lacks the Space list');
+    const list = accountSpaceList(result.data);
+    if (!list) throw new Error('MemOS list/space response lacks the Space list');
     return { list };
 }
 
@@ -50,7 +51,7 @@ function dateSelector(params: URLSearchParams) {
 export async function readPage(service: PluginService, selector: Record<string, unknown>, page: number, size: number): Promise<Record<string, unknown> & { total: number }> {
     const data = await service.cloud.call('get/memory', { ...selector, page, size });
     const total = data.total;
-    if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) throw new Error('MemOS get/memory returned an invalid total');
+    if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) invalidResponse('MemOS get/memory returned an invalid total');
     // Some project responses include only total and the list.
     return { ...data, total, current: data.current ?? page, size: data.size ?? size, pages: data.pages ?? Math.ceil(total / size) };
 }
@@ -98,18 +99,27 @@ async function accountTopics(service: PluginService, page: number, size: number,
     })) };
 }
 
-export async function topicPage(service: PluginService, spaceIds: string[], page: number, size: number, selector: Record<string, unknown> = {}) {
+export async function spaceTopicPage(service: PluginService, spaceId: string, page: number, size: number,
+    check: () => void, selector: Record<string, unknown> = {}) {
+    const data = await readPage(service, { space_id: spaceId, ...selector }, page, size);
+    check();
+    const topics = verifyPage(data.topic_detail_list, spaceId);
+    return { total: data.total, current: data.current, size: data.size, pages: data.pages,
+        topic_detail_list: topics.map(topic => ({ ...topic, space_id: spaceId })) };
+}
+
+export async function topicPage(service: PluginService, spaceIds: string[], page: number, size: number,
+    selector: Record<string, unknown> = {}, assertBindings?: () => void) {
     const revision = service.config.revision;
     const rows = [];
     const offset = (page - 1) * size;
     let total = 0;
     // Stable space order lets us skip non-overlapping pages. Sequential reads occupy at most one cloud slot.
     for (const spaceId of [...new Set(spaceIds)].sort()) {
-        const fetchPage = async (number: number) => {
-            const data = await readPage(service, { space_id: spaceId, ...selector }, number, size);
+        const fetchPage = (number: number) => spaceTopicPage(service, spaceId, number, size, () => {
+            assertBindings?.();
             if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
-            return { total: data.total, topics: data.topic_detail_list as Record<string, unknown>[] };
-        };
+        }, selector);
         const first = await fetchPage(1);
         const from = Math.max(0, offset - total), to = Math.min(first.total, offset + size - total);
         total += first.total;
@@ -117,11 +127,9 @@ export async function topicPage(service: PluginService, spaceIds: string[], page
         for (let number = Math.floor(from / size) + 1; number <= Math.ceil(to / size); number++) {
             const data = number === 1 ? first : await fetchPage(number);
             const base = (number - 1) * size;
-            if (data.total !== first.total || data.topics.length !== Math.min(size, first.total - base))
+            if (data.total !== first.total || data.topic_detail_list.length !== Math.min(size, first.total - base))
                 throw new Error('The cloud Topic list changed; refresh before retrying');
-            for (const topic of data.topics.slice(Math.max(0, from - base), to - base)) {
-                rows.push({ ...topic, space_id: spaceId });
-            }
+            rows.push(...data.topic_detail_list.slice(Math.max(0, from - base), to - base));
         }
     }
     return { topic_detail_list: rows, total, current: page, size, pages: Math.ceil(total / size) };

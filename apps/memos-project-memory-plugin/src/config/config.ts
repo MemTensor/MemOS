@@ -20,7 +20,7 @@ export interface Config {
 const defaultDomain = 'https://memos.example.invalid/api';
 const defaultPrefix = '/openmem/v1';
 const defaultBaseUrl = defaultDomain + defaultPrefix;
-export const defaultUploadMaxTokens = 19000;
+export const defaultUploadMaxTokens = 17500;
 // Up to 92 days can fit into three calendar months. Binding time determines the exact cap.
 const historyLimits = { days: 92, months: 3, turns: 50_000 } as const;
 
@@ -85,7 +85,7 @@ export class Configuration {
         this.path = join(directory, 'config.json');
         const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown; historyUploadConfirmCount?: unknown } = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
         const hadSplitAddress = Object.hasOwn(saved, 'personalBaseUrl');
-        if (hadSplitAddress || ['https://legacy-project.example.invalid/product', 'https://legacy-personal.example.invalid/api/openmem/v1'].includes(saved.baseUrl?.replace(/\/+$/, ''))) {
+        if (hadSplitAddress) {
             saved.baseUrl = defaultBaseUrl;
         }
         delete saved.personalBaseUrl;

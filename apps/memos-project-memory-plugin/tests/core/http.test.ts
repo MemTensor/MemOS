@@ -48,7 +48,7 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
    assert.equal(response.status, 426);
    assert.equal(service.store.rows('SELECT * FROM projects').length, count);
    const health = await (await fetch(base + '/api/health')).json() as any;
-   assert.deepEqual(health.supportedApiVersions, [LOCAL_API_VERSION]);
+   assert.deepEqual(health.supportedApiVersions, [LOCAL_API_VERSION, 18]);
   });
 
   test('saving a cloud URL persists it and switches subsequent cloud requests including the path prefix', async t => {
@@ -158,10 +158,10 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       return { service, server, base, post };
   }
 
-  test('2 MiB is inclusive; declared and chunked oversized bodies never reach the handler', async t => {
+  test('10 MiB is inclusive; declared and chunked oversized bodies never reach the handler', async t => {
       const { service, base, post } = await fixture(t);
       const calls = t.mock.method(service, 'event', () => ({}));
-      const max = 2 * 1024 * 1024;
+      const max = 10 * 1024 * 1024;
       const exact = JSON.stringify({ text: 'x'.repeat(max - 11) });
       assert.equal(Buffer.byteLength(exact), max);
       assert.equal((await post('/api/events', exact)).status, 200);
