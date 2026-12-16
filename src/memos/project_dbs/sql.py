@@ -982,9 +982,23 @@ def decision_statements(*, lock: bool) -> str:
     return statement + (" FOR UPDATE" if lock else "")
 
 
-BIND_DECISION_TOPICS = """UPDATE project_entries SET topic_ids=ARRAY(
-SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
-update_time=now() WHERE space_id=%s AND id=%s AND NOT topic_ids @> %s::text[]"""
+# Formation replays original drafts only. Follow retained IDs across successive
+# splits, including archived intermediates, without following replacement rules.
+BIND_DECISION_TOPICS = """WITH RECURSIVE lineage(id, space_id, extra) AS (
+    SELECT id, space_id, extra FROM project_entries
+    WHERE space_id=%s AND entry_type='decision' AND id=%s
+    UNION
+    SELECT child.id, child.space_id, child.extra
+    FROM lineage parent
+    CROSS JOIN LATERAL jsonb_array_elements_text(
+        parent.extra->'partial_replacement'->'retained_ids') AS link(id)
+    JOIN project_entries child ON child.id=link.id AND child.space_id=parent.space_id
+        AND child.entry_type='decision' AND child.extra->>'retained_from'=parent.id
+)
+UPDATE project_entries SET topic_ids=ARRAY(
+    SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
+    update_time=clock_timestamp()
+WHERE id IN (SELECT id FROM lineage) AND NOT topic_ids @> %s::text[]"""
 
 TOUCH_DISPUTED_DECISIONS = """UPDATE project_entries SET version=version+1,
 update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')

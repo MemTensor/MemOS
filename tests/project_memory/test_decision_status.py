@@ -665,3 +665,68 @@ def test_new_objection_invalidates_stale_parent_edit(setup):
     assert current.update_time > before.update_time
     db.update_decision(key, current.update_time, "Use a 45 second timeout.")
     assert not db.get_entry(key).conflicts
+
+
+def test_formation_files_retained_descendants_and_preserves_detail(setup, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.project_memory import test_add_runtime as queue
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
+    store, _, retrieval, tenant, space, project_db = setup
+    hub = queue._staging_hub()
+    base = hub.write.side_effect
+    first = "All APIs have a 30 second timeout."
+    payment = "Payment APIs have a 60 second timeout."
+    search = "Search APIs have a 15 second timeout."
+    rest = "Non-payment APIs have a 30 second timeout."
+    final = "APIs except payment and search have a 30 second timeout."
+    splits = {payment: (first, rest), search: (rest, final)}
+
+    def write(scope, prompt, inputs):
+        if scope != "dec.status":
+            return base(scope, prompt, inputs)
+        (new,) = inputs["new_decisions"]
+        key = new["id"]
+        if new["content"] not in splits:
+            return {"updates": [change(key, 0)], "partial_replacements": []}
+        parent, remaining = splits[new["content"]]
+        prior = next(r["id"] for r in inputs["existing_decisions"] if r["content"] == parent)
+        return {
+            "updates": [change(key, 0), change(prior, 1, key)],
+            "partial_replacements": [
+                {
+                    "old_id": prior,
+                    "replaced_by": [key],
+                    "retained": [
+                        {
+                            "ref": "R1",
+                            "content": remaining,
+                            "old_quote": first,
+                            "change_quotes": [{"id": key, "quote": new["quote"]}],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    hub.write.side_effect = write
+    runtime = queue._runtime(store, project_db, hub, formation_count=4)
+    for i, text in enumerate([first, payment, search, "Set the connection pool size to 8."]):
+        user = f"member-{i}"
+        task = runtime.accept(
+            SimpleNamespace(
+                user_id=user,
+                space_ids=[space],
+                messages=[{"message_id": user, "role": "user", "content": text}],
+            )
+        )["task_id"]
+        queue._drain(runtime)
+        assert runtime.status(task, user)["status"] == "completed"
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id,content,topic_ids FROM project_entries WHERE entry_type='decision'")
+        rows = {r["content"]: r for r in cur.fetchall()}
+    assert len(rows[first]["topic_ids"]) == 1
+    assert rows[final]["topic_ids"] == rows[rest]["topic_ids"] == rows[first]["topic_ids"]
+    detail = retrieval.get(Scope(tenant, (space,)), rows[final]["id"])
+    assert detail["content"] == final

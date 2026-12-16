@@ -553,7 +553,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
             if topics:
                 cur.execute(
                     sql.BIND_DECISION_TOPICS,
-                    (topics, space, key, topics),
+                    (space, key, topics, topics),
                 )
             continue
         pending[key] = {**r, "topic_ids": topics}
