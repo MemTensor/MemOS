@@ -986,6 +986,10 @@ BIND_DECISION_TOPICS = """UPDATE project_entries SET topic_ids=ARRAY(
 SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
 update_time=now() WHERE space_id=%s AND id=%s AND NOT topic_ids @> %s::text[]"""
 
+TOUCH_DISPUTED_DECISIONS = """UPDATE project_entries SET version=version+1,
+update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
+WHERE space_id=%s AND entry_type='decision' AND status=0 AND id=ANY(%s::text[])"""
+
 INSERT_DECISION = """INSERT INTO project_entries
 (id,space_id,topic_ids,entry_type,status,parent_decision_id,content,chat_time,user_ids,extra,embedding)
 VALUES (%s,%s,%s,'decision',%s,%s,%s,%s,%s,%s,%s::vector)"""

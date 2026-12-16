@@ -642,3 +642,26 @@ def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, sem
     assert [len(h.entries) for h in hits if h.group == "topics"] == [6]
     assert search.call_count == 2
     assert search.call_args.kwargs["entry_types"] == ["decision"]
+
+
+def test_new_objection_invalidates_stale_parent_edit(setup):
+    from memos.project_dbs.exceptions import UpdateConflictError
+
+    store, _, _, _, space, db = setup
+    plan = stage(store, space, "rule", 1, "Use a 30 second timeout.")
+    changes = prepare(store, plan, active)
+    commit(store, changes)
+    key = next(iter(changes["decision_batch"]["rows"]))
+    before = db.get_entry(key)
+    objection = stage(store, space, "objection", 2, "I object to the 30 second timeout.")
+    changes = prepare(store, objection, lambda old, n: [change(n, 2, old[0]["id"])])
+    commit(store, changes)
+    commit(store, changes)
+    with pytest.raises(UpdateConflictError):
+        db.update_decision(key, before.update_time, "Use a 45 second timeout.")
+    current = db.get_entry(key)
+    assert len(current.conflicts) == 1
+    assert current.version == before.version + 1
+    assert current.update_time > before.update_time
+    db.update_decision(key, current.update_time, "Use a 45 second timeout.")
+    assert not db.get_entry(key).conflicts
