@@ -206,3 +206,75 @@ def test_merge_unions_episode_anchors_into_the_topic_by_key():
         "path:src/pool.py",
     }
     assert change["kind"] == "append"  # anchors and a timeline record modify no entry
+
+
+def test_inline_line_hint_preserves_mention_identity_and_source() -> None:
+    body = "See src/cache.py:42:9: error and src/cache.py:73."
+    anchors = collect_anchors([_row("log", "tool", body)])
+    assert [a["line_hint"] for a in anchors] == [42, 73]
+    for a in anchors:
+        assert a["key"] == "path:src/cache.py"
+        assert a["change_kind"] == "mention" and a["strength"] == "weak"
+        assert a["validation"] == "unchecked" and a["trust"] == "inferred"
+        ref = a["source_refs"][0]
+        assert body[ref["start"] : ref["end"]] == a["quote"] == "src/cache.py"
+
+
+def test_inline_line_hint_requires_an_explicit_positive_bounded_integer() -> None:
+    for suffix in ["", ":0", ":-2", ":1.5", ":1a", ": 12", ":1234567890", ":" + "9" * 5000]:
+        anchors = collect_anchors([_row("m", "user", "cache.py" + suffix)])
+        assert len(anchors) == 1 and anchors[0]["line_hint"] is None
+    assert not collect_anchors([_row("m", "user", "https://test.invalid/src/cache.py:42")])
+
+
+def test_short_symbols_only_attach_to_one_explicit_file_location():
+    from memos.project_memory.add_evidence import anchor_keys, strong_anchor_keys
+
+    body = (
+        "a/x.py:42 `reset()` and `flush()`\n"
+        "b/x.py:7 `reset()`\n"
+        "`lonely()`\n"
+        "x.py:1 y.py:2 `ambiguous()`\n"
+        "no_line.py `guess()`\n"
+        "keep `Class.reset()`"
+    )
+    anchors = collect_anchors([_row("ask", "user", body)])
+    keys = anchor_keys(anchors)
+    assert {k for k in keys if k.startswith("symbol:")} == {
+        "symbol:a/x.py#reset",
+        "symbol:a/x.py#flush",
+        "symbol:b/x.py#reset",
+        "symbol:Class.reset",
+    }
+    assert not strong_anchor_keys(anchors)
+    for a in anchors:
+        if a["qualified_name"]:
+            ref = a["source_refs"][0]
+            assert body[ref["start"] : ref["end"]] == a["qualified_name"]
+            assert a["change_kind"] == "mention"
+
+
+def test_a_file_binding_does_not_verify_its_function():
+    from memos.project_memory.add_evidence import strong_anchor_keys
+
+    items = collect_anchors(
+        [_row("ask", "user", "a.py:2 `open_file()`")],
+        [{"binding_id": "repo", "paths": {"a.py": "file-id"}}],
+    )
+    symbol = next(a for a in items if a["qualified_name"])
+    assert symbol["key"] == "symbol:repo:a.py#open_file"
+    assert symbol["trust"] == "inferred" and not strong_anchor_keys([symbol])
+
+
+def test_file_locations_are_not_limited_to_a_fixed_list_of_languages():
+    body = (
+        "docs/api.rst:123 src/ext.pyx:40:2 i18n/en.po:12 "
+        "https://example.org/docs/x.rst:42 v1.2.3:999 x/y.rst:0 "
+        "a/b.rst:12.5 a/b.rst:12ms arbitrary.host:443"
+    )
+    observations = collect_anchors([_row("ask", "user", body)])
+    assert [(a["path"], a["line_hint"]) for a in observations] == [
+        ("docs/api.rst", 123),
+        ("src/ext.pyx", 40),
+        ("i18n/en.po", 12),
+    ]
