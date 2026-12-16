@@ -160,11 +160,7 @@ def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
 
 
 # A progress entry is a change someone made, not a fact the Agent read.
-TIMELINE_QUESTION = (
-    "`drafts` 里 id 为 `{draft_id}` 的 timeline，是否是成员发言或本段 Agent 的实际修改造成的"
-    "可核对状态变化（文件、代码、配置或任务状态确实变了），而不是 Agent 阅读已有代码后说出的"
-    "行为描述、例行中间状态（跑一条命令、看一个文件、列目录）或工具输出本身的复述？"
-)
+TIMELINE_QUESTION = """只看 `drafts` 中 id 为 `{draft_id}` 的 content 和 quote。引文是否支持所述对象已经发生可核对的交付或任务状态变化？初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。只有要求、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。材料太短而无法区分时答 unsure。"""
 
 
 def timeline_state(drafts: list[dict]) -> dict[str, Any]:
