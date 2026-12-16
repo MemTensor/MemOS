@@ -73,6 +73,7 @@ class RelationalProjectView:
         cursor.execute(sql.REMOVE_SPACE_TOPICS, (space_id,))
         removed = sorted(row["id"] for row in cursor.fetchall())
         forget_topics(cursor, removed, self.store.schema_name)
+        cursor.execute(sql.delete_space_entries(self.store.schema_name), (space_id,))
         reconcile_formation_plans(cursor, space_id)
         return removed
 

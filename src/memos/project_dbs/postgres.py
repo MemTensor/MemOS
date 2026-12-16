@@ -523,6 +523,14 @@ class PostgresProjectDB(BaseProjectDB):
             # A child row id resolves to its decision in the same statement.
             cur.execute(sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
+            if not rows and entry_id.startswith("decision_"):
+                # Formation can fold a previously public, unfiled Decision into another
+                # conclusion. Direct IDs and child rows always take precedence.
+                cur.execute(
+                    sql.get_merged_decision(self.schema),
+                    (int(EntryStatus.ACTIVE), entry_id),
+                )
+                rows = cur.fetchall()
             if not rows:
                 return None
             (entry,) = entries_from_rows(cur, rows, with_children=True, schema=self.schema)
@@ -576,10 +584,8 @@ class PostgresProjectDB(BaseProjectDB):
             # waiting for in-flight write-backs, so tasks accepted before it are rejected.
             # A new Formation round starts from scratch.
             cur.execute(sql.clear_space(self.schema), (space_id,))
-            # No foreign key ties an entry to its Topics any more: take the space's Topics out
-            # of every entry and Episode array, and drop the entries left with none.
-            cur.execute(sql.space_topic_ids(self.schema), (space_id,))
-            forget_topics(cur, [row[0] for row in cur.fetchall()], self.schema)
+            # A whole Space clear includes unfiled entries, which have no Topic to forget.
+            cur.execute(sql.delete_space_entries(self.schema), (space_id,))
             cur.execute(sql.delete_space_topics(self.schema), (space_id,))
             # add_jobs, including its events, cascades with the Episodes; messages and Turns
             # belong to the project and may be shared with other spaces, so they stay.
