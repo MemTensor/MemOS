@@ -10,6 +10,7 @@ from openai._types import NOT_GIVEN
 from openai.types.chat.chat_completion_message_tool_call import ChatCompletionMessageToolCall
 
 from memos.configs.llm import AzureLLMConfig, OpenAILLMConfig
+from memos.context.context import get_model_log_fields
 from memos.exceptions import ConfigurationError, LLMRateLimitError
 from memos.llms import rate_limit
 from memos.llms.base import BaseLLM
@@ -92,6 +93,7 @@ class OpenAILLM(BaseLLM):
         log_prefix="OpenAI LLM",
         log_extra_args=lambda self, messages, **kwargs: {
             "model_name_or_path": kwargs.get("model_name_or_path", self.config.model_name_or_path),
+            **get_model_log_fields(),
             "messages": messages,
         },
     )

@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 import requests
 
+from memos.context.context import model_log_context
 from memos.llms.usage import CHAT, expect_usage
 
 from .config import all_decisions, decision_partial_enabled, decision_selection_enabled, jev_configs
@@ -239,7 +240,10 @@ class LLMBackend:
         for _ in range(attempts):
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
-                with expect_usage(CHAT, model if isinstance(model, str) else None):
+                with (
+                    model_log_context(scope=scope),
+                    expect_usage(CHAT, model if isinstance(model, str) else None),
+                ):
                     raw = self.llm.generate(messages)
                 if strict:
                     return _decision_json(raw)

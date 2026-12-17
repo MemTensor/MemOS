@@ -240,22 +240,21 @@ class AddStep(BaseStep):
         end = AddStage.FAILED if failed else AddStage.DONE
         outcome = add_outcome(end, job.topic_ids, job.drafts) if done else AddOutcome.PENDING
         reason = (result.error or {}).get("reason")
-        logger.info(
-            "Project Add stage episode=%s stage=%s attempt=%s run_ms=%d next=%s outcome=%s "
-            "calls=%d total_tokens=%d",
-            job.episode_id,
-            stage_name(job.stage),
-            job.attempt,
-            result.run_ms,
-            stage_name(end if done else result.target),
-            outcome.value,
-            sum(row["calls"] for row in result.usage),
-            sum(row["total_tokens"] for row in result.usage),
-        )
+        next_stage = stage_name(end if done else result.target)
+        result.log_fields = {
+            "attempt": job.attempt,
+            "run_ms": result.run_ms,
+            "next_stage": next_stage,
+            "outcome": outcome.value,
+            "calls": sum(row["calls"] for row in result.usage),
+            "total_tokens": sum(row["total_tokens"] for row in result.usage),
+        }
+        if failed and reason:
+            result.log_fields["reason"] = reason
         self._events(
             cur,
             job,
-            next_stage=stage_name(end if done else result.target),
+            next_stage=next_stage,
             outcome=outcome.value if done else None,
             run_ms=result.run_ms,
             usage=result.usage,
