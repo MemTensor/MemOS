@@ -527,15 +527,17 @@ class Decision:
 # ── 经验 ───────────────────────────────────────────────────────────────────
 
 
-CARD_FIELDS = (
-    "task_intent",
+MERGE_CARD_FIELDS = (
+    "task",
     "problem",
-    "technical_context",
-    "failed_shape",
-    "principle",
+    "apply_conditions",
+    "failed_attempt",
+    "apply_steps",
+    "why",
     "validation",
-    "anchors",
 )
+EXTRACT_CARD_FIELDS = (*MERGE_CARD_FIELDS, "signal", "status")
+CARD_FIELDS = (*MERGE_CARD_FIELDS, "anchors")
 
 
 @dataclass
@@ -544,11 +546,12 @@ class ExperienceCard:
 
     id: str = field(default_factory=new_uuid)
     space_id: str = ""
-    task_intent: str = ""
+    task: str = ""
     problem: str = ""
-    technical_context: str | None = None
-    failed_shape: str | None = None
-    principle: str = ""
+    apply_conditions: str | None = None
+    failed_attempt: str | None = None
+    apply_steps: str = ""
+    why: str | None = None
     validation: str | None = None
     anchors: list[str] = field(default_factory=list)
     exp_status: str = EXP_CANDIDATE  # verified | candidate | failed_attempt
@@ -571,11 +574,11 @@ class ExperienceCard:
 
     @property
     def memory_text(self) -> str:
-        return "｜".join(x for x in (self.task_intent, self.problem, self.principle) if x)
+        return "｜".join(x for x in (self.task, self.problem, self.apply_steps) if x)
 
     @property
     def index_text(self) -> str:
-        return f"{self.task_intent}\n{self.problem}"
+        return f"{self.task}\n{self.problem}"
 
     @property
     def visibility(self) -> str:
@@ -589,17 +592,18 @@ class ExperienceCard:
             "user_id": self.user_id,
             "session_id": self.session_id,
             "visibility": self.visibility,
-            "key": self.task_intent,
+            "key": self.task,
             "confidence": round(self.confidence, 4),
             "version": self.version,
             "topic_ids": list(self.topic_ids),
             "anchors": list(self.anchors),
             "info": {
-                "task_intent": self.task_intent,
+                "task": self.task,
                 "problem": self.problem,
-                "technical_context": self.technical_context,
-                "failed_shape": self.failed_shape,
-                "principle": self.principle,
+                "apply_conditions": self.apply_conditions,
+                "failed_attempt": self.failed_attempt,
+                "apply_steps": self.apply_steps,
+                "why": self.why,
                 "validation": self.validation,
                 "exp_status": self.exp_status,
                 "signal": self.signal,
@@ -620,11 +624,12 @@ class ExperienceCard:
         return cls(
             id=node_id,
             space_id=p.get("user_name", ""),
-            task_intent=info.get("task_intent") or p.get("key", ""),
+            task=info.get("task") or p.get("key", ""),
             problem=info.get("problem", ""),
-            technical_context=info.get("technical_context"),
-            failed_shape=info.get("failed_shape"),
-            principle=info.get("principle", ""),
+            apply_conditions=info.get("apply_conditions"),
+            failed_attempt=info.get("failed_attempt"),
+            apply_steps=info.get("apply_steps", ""),
+            why=info.get("why"),
             validation=info.get("validation"),
             anchors=list(p.get("anchors") or []),
             exp_status=info.get("exp_status", EXP_CANDIDATE),
@@ -646,9 +651,11 @@ class ExperienceCard:
         )
 
     def has_evidence(self) -> bool:
-        """ev(k)：verified，或带作证来源的 failed_attempt（经验方案 §5.2）。"""
-        return self.exp_status == EXP_VERIFIED or (
-            self.exp_status == EXP_FAILED and self.signal not in ("", "none", None)
+        """成功与失败均须有相应的作证来源和验证引文。"""
+        return (
+            self.exp_status in (EXP_VERIFIED, EXP_FAILED)
+            and self.signal in ("test", "build", "review", "user")
+            and bool((self.validation or "").strip())
         )
 
 

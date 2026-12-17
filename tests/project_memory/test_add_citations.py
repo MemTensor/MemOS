@@ -110,7 +110,9 @@ def test_an_experience_cites_too_and_no_citations_is_an_empty_list():
 class MergeWriter:
     def __init__(self, decision_action=None, experience=None):
         self.decision_action = decision_action
-        self.experience = experience or {"action": "add"}
+        self.experience = experience or [
+            {"action": "add", "target_id": None, "card": None, "reason": "new"}
+        ]
 
     def write(self, scope, *args):
         if scope == "dec.update":
@@ -176,7 +178,7 @@ def test_reaffirming_unions_and_revising_replaces_the_citations():
 def test_experiences_keep_and_union_their_citations():
     from memos.project_memory.add_merge import prepare_merge
 
-    card = {"task_intent": "pool", "problem": "timeouts", "principle": "use 8"}
+    card = {"task": "pool", "problem": "timeouts", "apply_steps": "use 8"}
     draft = {"kind": "experience", "content": "use 8", "card": card, "citations": ["o-new"]}
     (added,) = prepare_merge(None, _plan([draft]))["topics"][0]["topic"]["experiences"]
     assert added["citations"] == ["o-new"]
@@ -184,7 +186,9 @@ def test_experiences_keep_and_union_their_citations():
     stored = {"id": "e1", "card": card, "exp_status": "candidate", "confidence": 0.5,
               "time": "2026-11-19T00:00:00Z", "user_ids": ["user"], "sources": [],
               "history": [], "citations": ["o-old"]}  # fmt: skip
-    confirm = MergeWriter(experience={"action": "confirm", "target_id": "e1", "card": None})
+    confirm = MergeWriter(
+        experience=[{"action": "confirm", "target_id": "e1", "card": None, "reason": "evidence"}]
+    )
     plan = _plan([draft], _topic(experiences=[stored]))
     (confirmed,) = prepare_merge(confirm, plan)["topics"][0]["topic"]["experiences"]
     assert confirmed["citations"] == ["o-old", "o-new"]
@@ -204,7 +208,7 @@ def test_entries_store_the_anchor_keys_behind_their_citations():
     (decision,) = prepare_merge(None, plan)["topics"][0]["topic"]["decisions"]
     assert decision["anchor_keys"] == ["anchor:pools:pool"]
 
-    card = {"task_intent": "pool", "problem": "timeouts", "principle": "use 8"}
+    card = {"task": "pool", "problem": "timeouts", "apply_steps": "use 8"}
     draft = {"kind": "experience", "content": "use 8", "card": card, "citations": ["o2"]}
     plan = _plan([draft], _topic(anchors=anchors))
     (added,) = prepare_merge(None, plan)["topics"][0]["topic"]["experiences"]
@@ -219,10 +223,46 @@ def test_committed_entries_store_citations_in_extra():
     assert decision.extra.citations == ["o-old"]
     experience = entry_model(
         "experience",
-        {"id": "e1", "card": {"task_intent": "a", "problem": "b", "principle": "c"},
+        {"id": "e1", "card": {"task": "a", "problem": "b", "apply_steps": "c"},
          "time": "2026-11-19T00:00:00Z", "citations": ["o1"]},
         at,
     )  # fmt: skip
     assert experience.extra.citations == ["o1"]
     assert entry_item(decision)["citations"] == ["o-old"]
     assert entry_item(experience)["citations"] == ["o1"]
+
+
+def test_experience_display_anchors_use_cited_paths_and_keep_all_search_keys():
+    from memos.project_memory.add_merge import prepare_merge
+
+    anchors = [
+        {"observation_id": f"o{i}", "path": f"src/{i}.py", "key": f"path:b:src/{i}.py"}
+        for i in range(7)
+    ]
+    card = {"task": "pool", "problem": "timeouts", "apply_steps": "use 8"}
+    draft = {
+        "kind": "experience",
+        "content": "use 8",
+        "card": card,
+        "citations": [f"o{i}" for i in range(1, 7)],
+    }
+    stored = {
+        "id": "e1",
+        "card": {**card, "anchors": ["src/2.py", "original.py"]},
+        "confidence": 0.5,
+        "time": "2026-11-19T00:00:00Z",
+        "user_ids": ["user"],
+    }
+    plan = _plan([draft], _topic(anchors=anchors, experiences=[stored]))
+    hub = MergeWriter(
+        experience=[{"action": "confirm", "target_id": "e1", "card": None, "reason": "ok"}]
+    )
+    (saved,) = prepare_merge(hub, plan)["topics"][0]["topic"]["experiences"]
+    assert saved["card"]["anchors"] == [
+        "src/2.py",
+        "original.py",
+        "src/1.py",
+        "src/3.py",
+        "src/4.py",
+    ]
+    assert saved["anchor_keys"] == [a["key"] for a in anchors[1:]]

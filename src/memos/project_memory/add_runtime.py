@@ -349,7 +349,7 @@ class EpisodeAddRuntime:
             if plan.get("attachment"):
                 plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
             changeset = index_changeset(
-                prepare_merge(self.hub, plan),
+                prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
                 self.embedder,
                 self.store.dim,
                 model_id=self.embedding_model_id,

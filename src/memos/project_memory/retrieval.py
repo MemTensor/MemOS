@@ -9,8 +9,10 @@ from threading import BoundedSemaphore
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
-from memos.project_memory.index import Vector, terms
+from memos.project_memory.config import all_decisions
+from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.store import Hit, Scope
+from memos.project_memory.types import time_key
 from memos.project_memory.views import budget
 
 
@@ -36,7 +38,7 @@ def mix(lanes: list[list[Hit]], limit: int) -> tuple[list[Hit], bool]:
         seen = set()
         for rank, hit in enumerate(lane, 1):
             if hit.key not in seen:
-                scores[hit.key] = scores.get(hit.key, 0.0) + 1 / (60 + rank)
+                scores[hit.key] = scores.get(hit.key, 0.0) + reciprocal_rank(rank)
                 hits.setdefault(hit.key, hit)
                 seen.add(hit.key)
     if not hits:
@@ -70,6 +72,37 @@ def mix(lanes: list[list[Hit]], limit: int) -> tuple[list[Hit], bool]:
                 overlap = len(features[key] & features[best]) / len(union)
                 similarity[key] = max(similarity[key], overlap)
     return selected, bool(remaining)
+
+
+def chronological_decisions(hits: list[dict]) -> list[dict]:
+    """Rank families first, then present their actual statements once in event order.
+
+    The shared HTTP response model retains content, but strips extra fields.
+    Include the label in the projection only. Stored text and embeddings stay unchanged.
+    """
+    rows = {}
+    for hit in hits:
+        root = {k: v for k, v in hit.items() if k not in ("history", "conflicts")}
+        for status, cards in (
+            (0, [root]),
+            (1, hit.get("history", [])),
+            (2, hit.get("conflicts", [])),
+        ):
+            for card in cards:
+                key = card["id"]
+                if key in rows:
+                    continue
+                when = card["chat_time"]
+                who = card.get("speaker") or ", ".join(card["user_ids"])
+                label = ("active", "archived", "conflict")[status]
+                rows[key] = {
+                    **root,
+                    **card,
+                    "status": status,
+                    "content": f"[{when} | {who} | {label}] {card['content']}",
+                    "relativity": root["relativity"] * (0.5 if status == 1 else 1.0),
+                }
+    return sorted(rows.values(), key=lambda r: (time_key(r["chat_time"]), r["id"]))
 
 
 class ProjectRetrieval:
@@ -229,4 +262,6 @@ class ProjectRetrieval:
                 bucket["total_nodes"] = len(bucket["memories"])
         for rows in project.values():
             rows.sort(key=lambda row: -row["relativity"])
+        if all_decisions() and project["decisions"]:
+            project["decisions"] = chronological_decisions(project["decisions"])
         return data

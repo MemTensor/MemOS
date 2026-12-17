@@ -100,7 +100,7 @@ def _experience(**extra):
         "content": "池大小 8 才不超时",
         "message_id": "reply",
         "quote": NOTE,
-        "card": {"task_intent": "调连接池", "problem": "超时", "principle": "池大小 8"},
+        "card": {"task": "调连接池", "problem": "超时", "apply_steps": "池大小 8"},
         **extra,
     }
 
