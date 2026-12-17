@@ -298,3 +298,14 @@ def test_only_refresh_stale_or_legacy_overviews_and_keep_the_old_plan_immutable(
     del refreshed["assignments"][1]["metadata_basis"]
     attach_metadata(writer, refreshed)
     assert len(writer.inputs) == 4
+
+
+def test_review_is_not_approval_and_assessment_is_not_implementation():
+    writer = Writer({"summary": "评估离线翻译的可行性", "description": "评估报告已评审。"})
+    result, warning = _meta(
+        writer, topic={"topic_name": "离线翻译"}, episodes=_episodes("只做可行性评估，报告已评审")
+    )
+    assert warning is None
+    assert result["topic_description"] == "评估报告已评审。"
+    assert "保留限定交付范围的词" in writer.prompts[0]
+    assert "“已评审”仅表示做过评审，不能写成“已通过”" in writer.prompts[0]
