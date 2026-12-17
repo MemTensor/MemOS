@@ -967,6 +967,26 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     assert result["carry"] == {"unresolved": ["是否采用 x"]}
 
 
+def test_four_messages_split_between_turns_before_trimming_and_resume_with_carry():
+    messages = [
+        row(str(i), role, "正文" * 90, turn_id=f"t{i // 2}", message_seq=i)
+        for i, role in enumerate(["user", "assistant"] * 2)
+    ]
+    writer = Writer({"episode_summary": "正文", "carry": {"unresolved": ["正文"]}, "drafts": []})
+    states = []
+    result = extract_episode(
+        writer, {"id": "e"}, messages, input_budget=300, on_window=states.append
+    )
+    summaries = writer.inputs("episode.summary")
+    assert [[r["id"] for r in s["episode"]] for s in summaries] == [["0", "1"], ["2", "3"]]
+    assert not result["input_truncations"]
+    checkpoint = next(s for s in states if s["windows_done"] == 1)
+    resumed = Writer({"episode_summary": "正文", "drafts": []})
+    extract_episode(resumed, {"id": "e"}, messages, input_budget=300, checkpoint=checkpoint)
+    assert resumed.inputs("episode.summary") == [summaries[1]]
+    assert summaries[1]["window"]["carry"] == {"unresolved": ["正文"]}
+
+
 def test_an_episode_without_messages_has_no_window():
     from unittest.mock import Mock
 
