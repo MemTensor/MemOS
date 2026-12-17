@@ -393,23 +393,20 @@ def _draft(
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
     if kind == "decision":
-        # The member's own citation is the authorization; optional Agent citations are the only
-        # other place the values may come from. Same-Turn replies that were not cited do not
-        # witness a decision value.
+        # Only explicit citations count as evidence for Decision identifiers and paths.
         witness = [raw["quote"], *contextual_text, *(quote for _, quote in agent_citations)]
     else:
         # Later Agent replies of the same Turn support a value the member said in other words
         # ("东八区" → "UTC+8", an example file name); they never authorize the draft.
         supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
         witness = [raw["quote"], *contextual_text, *supporting]
-    if missing := unwitnessed_tokens(content, "\n".join(witness)):
-        # Numbers and names the rule could not find may still be the same value written
-        # differently; only the model can say so. Without that support the source's own words
-        # are stored, so the member's conclusion survives without the unsupported value.
-        joined = "\n".join(witness)
-        if not soft.content_witnessed(judge, content, joined, sorted(missing), kind):
-            _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
-            content = raw["quote"].strip()
+    # A Decision can carry forward a number from an earlier message outside the final quote.
+    joined = "\n".join(witness)
+    check_numbers = not (kind == "decision" and all_decisions())
+    missing = sorted(unwitnessed_tokens(content, joined, check_numbers=check_numbers))
+    if missing and not soft.content_witnessed(judge, content, joined, missing, kind):
+        _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
+        content = raw["quote"].strip()
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
     if not author:
