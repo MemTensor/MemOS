@@ -9,7 +9,8 @@ import re
 
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .prompts import EXP_MERGE
+from ._experience_language import card_language
+from .prompts import EXP_MERGE, EXP_MERGE_EN
 from .types import (
     EXP_ADD,
     EXP_CANDIDATE,
@@ -76,13 +77,15 @@ def merge_payload(card: ExperienceCard, cands: list[ExperienceCard]) -> tuple[di
     return new, olds
 
 
-def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> list[dict[str, Any]]:
+def merge(
+    hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard], *, lang: str | None = None
+) -> list[dict[str, Any]]:
     import json
 
     new, olds = merge_payload(card, cands)
     return hub.write(
         "exp.merge",
-        EXP_MERGE,
+        EXP_MERGE_EN if (lang or card_language(card)) == "en" else EXP_MERGE,
         None,
         {
             "{{new_card}}": json.dumps(new, ensure_ascii=False, indent=1),
