@@ -283,27 +283,45 @@ class _InputText:
         return size - (_json_size(result) - 2)
 
 
-def _field_groups(prior: list[dict], current: list[dict]) -> list[list[_InputText]]:
-    def bodies(rows: list[dict], roles: set[str]) -> list[_InputText]:
-        return [_InputText(row["id"], row, "content") for row in rows if row["role"] in roles]
-
-    def attached(rows: list[dict]) -> list[_InputText]:
+def _group_fields(rows: list[dict], roles: set[str] | None) -> list[_InputText]:
+    if roles is None:
         return [
             _InputText(row["id"], item, "text")
             for row in rows
             for item in row.get("attachments", [])
         ]
+    return [_InputText(row["id"], row, "content") for row in rows if row["role"] in roles]
 
-    return [
-        bodies(prior, {"tool"}),
-        attached(prior),
-        bodies(current, {"tool"}),
-        attached(current),
-        bodies(prior, _ROLE_AGENT),
-        bodies(current, _ROLE_AGENT),
-        bodies(prior, _ROLE_MEMBER),
-        bodies(current, _ROLE_MEMBER),
-    ]
+
+def _drop_group(
+    rows: list[dict], roles: set[str] | None, excess: int, changed: dict[str, None]
+) -> int:
+    """Drop rows or individual attachments in source order, counting JSON separators."""
+    kept = []
+    remaining = len(rows)
+    for row in rows:
+        if excess > 0 and roles is not None and row["role"] in roles:
+            remaining -= 1
+            excess -= _json_size(row) + int(remaining > 0)
+            changed[row["id"]] = None
+            continue
+        kept.append(row)
+        if excess <= 0 or roles is not None or not row.get("attachments"):
+            continue
+        items = row["attachments"]
+        changed[row["id"]] = None
+        for index, item in enumerate(items):
+            if index == len(items) - 1:
+                # Removing the last item also removes the key, brackets and comma.
+                excess -= _json_size({"attachments": [item]}) - 1
+                del row["attachments"]
+            else:
+                excess -= _json_size(item) + 1
+                if excess <= 0:
+                    del items[: index + 1]
+                    break
+    rows[:] = kept
+    return excess
 
 
 def _group_ceiling(group: list[_InputText], excess: int) -> int:
@@ -329,7 +347,7 @@ def _group_ceiling(group: list[_InputText], excess: int) -> int:
 
 
 def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
-    """Clip model input copies, leaving the source messages available for verification."""
+    """Clip input copies. Keep member rows even if their text floors and metadata exceed the budget."""
     limit = max(256, budget * 2)
     excess = _json_size([prior, current]) - limit
     if excess <= 0:
@@ -349,7 +367,18 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
 
     # Reserve half the window for agent/tool evidence, attachments and JSON overhead.
     # Once overloaded, trim all the way to the shared allowance, subject to the floor.
-    groups = _field_groups(prior, current)
+    # None selects attachment text. Deletion follows the same order, stopping
+    # before either member group even when their retained text exceeds the budget.
+    removable = (
+        (prior, {"tool"}),
+        (prior, None),
+        (current, {"tool"}),
+        (current, None),
+        (prior, _ROLE_AGENT),
+        (current, _ROLE_AGENT),
+    )
+    order = (*removable, (prior, _ROLE_MEMBER), (current, _ROLE_MEMBER))
+    groups = [_group_fields(rows, roles) for rows, roles in order]
     members = [
         field for group in groups for field in group if field.holder.get("role") in _ROLE_MEMBER
     ]
@@ -364,36 +393,10 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
         if excess <= 0:
             return list(changed)
 
-    # The text floors and metadata alone can exceed a tiny budget. Drop prior
-    # context first, then optional fields, before sacrificing a current message.
-    while prior and excess > 0:
-        row = prior.pop(0)
-        excess -= _json_size(row) + int(bool(prior))
-        changed[row["id"]] = None
-    for key in ("paths", "tools", "speaker", "attachments"):
-        for row in current:
-            if excess <= 0:
-                return list(changed)
-            if key in row:
-                excess -= _json_size({key: row.pop(key)}) - 1
-                changed[row["id"]] = None
-
-    # Preserve the member's request over tool output, and chronological order
-    # among survivors. Keep at least one current message with its original ID.
-    for roles in ({"tool"}, _ROLE_AGENT, _ROLE_MEMBER):
-        for row in list(current):
-            if excess <= 0 or len(current) <= 1:
-                break
-            if row["role"] in roles:
-                current.remove(row)
-                excess -= _json_size(row) + 1
-                changed[row["id"]] = None
-    if current and excess > 0:
-        current[0]["content"] = ""
-        changed[current[0]["id"]] = None
-        # Caller-supplied IDs have no length limit. Never truncate an evidence ID.
-        if _json_size([prior, current]) > limit:
-            current.pop()
+    for rows, roles in removable:
+        if excess <= 0:
+            break
+        excess = _drop_group(rows, roles, excess, changed)
     return list(changed)
 
 
