@@ -13,6 +13,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_evidence import unwitnessed_tokens
 from .add_limits import LIMITS, count_units
+from .decision_evidence import QUANTITY, quantities, supporting_quotes
 from .judge import ModelError
 from .types import time_key
 
@@ -26,48 +27,10 @@ _CONTINUITY = re.compile(
 )
 
 
-# Recognize spelling variants without converting between units. A value from
-# the newly changed scope must never serve as evidence for the old obligation.
-_UNITS = {
-    alias: names.split()[0]
-    for names in (
-        "ms msec millisecond milliseconds 毫秒",
-        "s sec secs second seconds 秒",
-        "min mins minute minutes 分钟",
-        "h hr hrs hour hours 小时",
-        "d day days 天 日",
-        "week weeks 周",
-        "month months 个月",
-        "year years 年",
-        "times time 次",
-        "% percent ％",
-        "bytes byte 字节",
-        "kb",
-        "mb",
-        "gb",
-        "tb",
-        "kib",
-        "mib",
-        "gib",
-        "tib",
-    )
-    for alias in names.split()
-}
-_QUANTITY = re.compile(
-    r"(?<![a-zA-Z0-9_./])([+-]?\d+(?:\.\d+)?)"
-    rf"(?:[\s-]*({'|'.join(_UNITS)})(?![a-zA-Z]))?",
-    re.IGNORECASE,
-)
-
-
-def _quantities(text: str) -> set[tuple[Decimal, str]]:
-    return {(Decimal(n), _UNITS.get(unit.lower(), "")) for n, unit in _QUANTITY.findall(text)}
-
-
 def _scope_ids(text: str) -> set[str]:
     return {
         match[1]
-        for match in _QUANTITY.finditer(text)
+        for match in QUANTITY.finditer(text)
         if match[1].isdecimal()
         and not match[2]
         and not re.match(r"[a-zA-Z_/]", text[match.end() :])
@@ -88,8 +51,8 @@ def _previous_scope_ids(source: dict) -> set[str]:
 def _check_retained_value(content: str, quote: str, changes: list[dict], source: dict) -> None:
     # A retained clause must stand alone. Check only its own old quote, since
     # the full old Decision can contain unrelated values in other clauses.
-    old = _quantities(quote)
-    retained = _quantities(content)
+    old = quantities(quote)
+    retained = quantities(content)
     if old and old.isdisjoint(retained) and (retained or _CONTINUITY.search(content)):
         raise ModelError(
             "dec.status retained content must be self-contained. State the unaffected "
@@ -99,7 +62,7 @@ def _check_retained_value(content: str, quote: str, changes: list[dict], source:
     # supply a replacement quantity, or turn an identifier into a measurement.
     additional = retained - old
     if additional:
-        scope_numbers = {n for q in changes for n, unit in _quantities(q["quote"]) if not unit}
+        scope_numbers = {n for q in changes for n, unit in quantities(q["quote"]) if not unit}
         scope_numbers.update(Decimal(n) for n in _previous_scope_ids(source) & _scope_ids(content))
         if any(unit or n not in scope_numbers for n, unit in additional):
             raise ModelError(
@@ -115,9 +78,9 @@ def _measured_clause(text: str) -> str | None:
     The independent scope review handles paraphrases and non-numeric rules.
     """
     # Multiple quantities may themselves distinguish the applicable ranges.
-    if sum(bool(m[2]) for m in _QUANTITY.finditer(text)) != 1:
+    if sum(bool(m[2]) for m in QUANTITY.finditer(text)) != 1:
         return None
-    clause = _QUANTITY.sub(lambda m: "#" if m[2] else m[0], text.casefold())
+    clause = QUANTITY.sub(lambda m: "#" if m[2] else m[0], text.casefold())
     clause = re.sub(r"\b(?:has|have|uses?|retains?|keeps?)\s+(?:(?:a|an|the)\s+)?(?=#)", "", clause)
     clause = re.sub(r"(?:改为|调整为|保持|维持)\s*(?=#)", "", clause)
     return " ".join(clause.strip(" .。").split())
@@ -127,8 +90,11 @@ def _text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\x00" not in value
 
 
-def _witnesses(row: dict, quote: Any) -> bool:
-    return _text(quote) and quote in (row.get("quote") or row.get("child_quote") or "")
+def _witnesses(row: dict, quote: Any, *, allow_support: bool = False) -> bool:
+    return _text(quote) and (
+        quote in (row.get("quote") or row.get("child_quote") or "")
+        or (allow_support and any(quote in source["quote"] for source in supporting_quotes(row)))
+    )
 
 
 def _check_quotes(quotes: Any, new: dict, replacements: list[str]) -> None:
@@ -211,7 +177,7 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
                 or not _text(content)
                 or content.strip() in contents
                 or count_units(content) > LIMITS.decision
-                or not _witnesses(source, quote)
+                or not _witnesses(source, quote, allow_support=True)
             ):
                 raise ModelError("dec.status unsupported or duplicate retained statement")
             _check_quotes(row["change_quotes"], pending, targets)
@@ -286,7 +252,7 @@ def materialize_retained(
     return saved
 
 
-def _verify_plan(space: str, batch: dict, prior: list[dict]) -> dict:
+def _verify_plan(space: str, batch: dict, prior: list[dict]) -> None:
     """Check both sides again against the locked prior and the validated Episode drafts."""
     groups = {}
     for key, row in batch["retained"].items():
@@ -312,21 +278,26 @@ def _verify_plan(space: str, batch: dict, prior: list[dict]) -> dict:
         )
     new = [r for k, r in batch["rows"].items() if k not in batch["snapshot"]]
     validate_partials(list(groups.values()), prior, new, batch["updates"])
-    return groups
 
 
 def prepare_retained(
     cur: Any, space: str, batch: dict, prior: list[dict], incoming: dict
 ) -> tuple[dict, dict]:
     """Build active rows plus backward links on their archived parents, inside the Space lock."""
-    groups = _verify_plan(space, batch, prior)
+    groups = {r["old_id"] for r in batch["retained"].values()}
     # Incoming rows have passed their witness checks and have real Topic IDs.
     parents = {key: incoming[key] for key in groups if key in incoming}
-    if existing := groups.keys() - parents.keys():
+    if existing := groups - parents.keys():
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, sorted(existing)))
         parents.update({r["id"]: r for r in cur.fetchall()})
-    if parents.keys() != groups.keys():
+    if parents.keys() != groups:
         raise ModelError("dec.status missing retained source")
+    # The locked parent supplies the same supporting quotes used at planning time.
+    _verify_plan(
+        space,
+        batch,
+        [{**r, "extra": parents[r["id"]]["extra"]} if r["id"] in parents else r for r in prior],
+    )
     links = {}
     pending = {}
     for key, row in batch["retained"].items():

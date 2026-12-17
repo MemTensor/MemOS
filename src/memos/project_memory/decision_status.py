@@ -15,6 +15,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
+from .decision_evidence import supporting_quotes
 from .decision_prompts import RETAINED_SCOPE, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
@@ -285,7 +286,17 @@ def _read(
         sql.decision_statements(lock=lock),
         (space, selected is None, ids + (selected or [])),
     )
-    return cur.fetchall()
+    rows = cur.fetchall()
+    # The status query projects only the primary quote. Fetch original sources in
+    # one batch for historical candidates. Commit reloads only retained parents.
+    if not lock:
+        incoming = set(ids)
+        history = {r["id"]: r for r in rows if r["id"] not in incoming and r["status"] != ARCHIVED}
+        if history:
+            cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
+            for parent in cur.fetchall():
+                history[parent["id"]]["extra"] = {"sources": parent["extra"].get("sources")}
+    return rows
 
 
 def _snapshot(rows: list[dict]) -> dict:
@@ -296,7 +307,9 @@ def _statement(r: dict) -> dict:
     exclusions = [
         q["quote"] for change in r.get("retained_history") or [] for q in change["change_quotes"]
     ]
+    support = supporting_quotes(r)
     return {
+        **({"supporting_sources": support} if support else {}),
         **({"previous_changes": exclusions} if exclusions else {}),
         "id": r["id"],
         "content": r["content"],
@@ -310,6 +323,21 @@ def _statement(r: dict) -> dict:
         "status": r.get("status"),
         "parent_decision_id": r.get("parent_decision_id"),
     }
+
+
+def _decision_sources(draft: dict, episode: dict) -> list[dict]:
+    # Readers use sources[0] for the speaker and for backward compatibility.
+    primary = {
+        "type": "primary",
+        "message_id": draft["source_refs"][0]["message_id"],
+        "author_name": draft.get("author_name") or draft["authors"][0],
+        "author_role": draft.get("author_role"),
+        "episode_id": episode["id"],
+        "quote": draft["quote"],
+        "conversation_id": episode.get("conversation_id"),
+        "user_ids": draft["authors"],
+    }
+    return [primary, *draft.get("supporting_sources", [])]
 
 
 def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False) -> dict[str, dict]:
@@ -349,17 +377,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                             "user_labels": {
                                 d["authors"][0]: d.get("author_name") or d["authors"][0]
                             },
-                            "sources": [
-                                {
-                                    "message_id": d["source_refs"][0]["message_id"],
-                                    "author_name": name,
-                                    "author_role": role,
-                                    "episode_id": ep["id"],
-                                    "quote": d["quote"],
-                                    "conversation_id": ep.get("conversation_id"),
-                                    "user_ids": d["authors"],
-                                }
-                            ],
+                            "sources": _decision_sources(d, ep),
                         },
                     },
                 )
@@ -408,8 +426,8 @@ def plan_status(
     if limit:
         prepare_vectors(store, space, rows, embedder)
     with store.transaction(readonly=True) as cur:
+        cur.execute(sql.REPEATABLE_READ)
         if limit:
-            cur.execute(sql.REPEATABLE_READ)
             guard = status_guard(cur, space, list(rows))
             args = (cur, store.text_search_config, space, rows, limit, guard)
             if use_judge:
@@ -526,8 +544,13 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
             and _scoped(d["content"], quote) == r["content"]
             and (d.get("message_text") or d["quote"]) == r["source_message"]
             and d.get("author_role") == r["author_role"]
+            and r["extra"].get("sources")
             and r["extra"]["sources"][0].get("author_role") == r["author_role"]
             and r["extra"]["sources"][0].get("author_name") == r["author_name"]
+            and r["extra"]["sources"][0].get("type", "primary") == "primary"
+            and r["extra"]["sources"][0].get("message_id") == d["source_refs"][0]["message_id"]
+            and r["extra"]["sources"][0].get("quote") == d["quote"]
+            and r["extra"]["sources"][1:] == d.get("supporting_sources", [])
             and (d.get("author_name") or d["authors"][0]) == r["author_name"]
             and d["quote"] == r["quote"]
             and d["authors"] == r["user_ids"]

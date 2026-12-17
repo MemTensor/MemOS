@@ -50,6 +50,7 @@ from .add_store import (
     load_episode,
     read_space,
 )
+from .decision_evidence import member_support
 from .decision_status import apply_status
 from .types import time_key
 
@@ -121,12 +122,21 @@ def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict
 
 
 def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
-    """The Episode's messages (and its predecessor's for adopted drafts) with their owner."""
+    """Load messages and their owners for both primary and supporting quotes."""
     episodes = [episode]
     previous = episode.get("previous_episode_id")
-    adopted = any(d.get("origin") == "adopted" for d in episode["drafts"])
-    if previous and adopted and (prior := load_episode(cursor, previous)):
-        episodes.append(prior)
+    needs_prior = any(
+        d.get("origin") == "adopted"
+        or any(s["episode_id"] == previous for s in d.get("supporting_sources", []))
+        for d in episode["drafts"]
+    )
+    if previous and needs_prior and (prior := load_episode(cursor, previous)):
+        if (
+            prior["space_id"] != episode["space_id"]
+            or prior["conversation_key"] != episode["conversation_key"]
+        ):
+            raise DraftWitnessError("Decision context belongs to another Space or conversation")
+        episodes.insert(0, prior)
     rows = {}
     for item in episodes:
         for message in item["messages"]:
@@ -158,6 +168,22 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                     raise DraftWitnessError(
                         "Decision authorization must be a member's original statement"
                     )
+                for source in draft.get("supporting_sources", []):
+                    context = source.get("ref") or {}
+                    earlier = rows.get(context.get("message_id"))
+                    if (
+                        not earlier
+                        or context not in draft.get("context_refs", [])
+                        or source
+                        != member_support(
+                            earlier,
+                            row,
+                            context,
+                            earlier["witness_episode_id"],
+                            episode.get("conversation_id"),
+                        )
+                    ):
+                        raise DraftWitnessError("Decision support differs from its member message")
             if draft.get("origin") == "adopted" and (
                 row["role"] not in _MEMBER_ROLES
                 or ref not in (draft.get("authorizing_evidence_refs") or [])

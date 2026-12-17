@@ -1382,7 +1382,13 @@ def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value
     group = {
         "kind": "decision",
         "message_id": "m2",
-        "rules": [{"content": content, "quote": final["content"]}],
+        "rules": [
+            {
+                "content": content,
+                "quote": final["content"],
+                "context": [{"message_id": "m1", "quote": first["content"]}],
+            }
+        ],
     }
 
     def decide(scope, state, questions):
@@ -1396,14 +1402,17 @@ def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value
     assert draft["content"] == content
     assert draft["quote"] == final["content"]
     assert all(scope != "episode.content.witnessed.decision" for scope, *_ in judge.asked)
-    (gate,) = [q for scope, _, q in judge.asked if scope == "episode.gate.decision"]
+    ((state, gate),) = [
+        (state, q) for scope, state, q in judge.asked if scope == "episode.gate.decision"
+    ]
+    assert state["drafts"][0]["supporting_sources"][0]["quote"] == first["content"]
     assert {key.split(":")[0] for key in gate} == {"statement", "temporary", "preference"}
 
 
 @pytest.mark.parametrize("identifier", ["PG17", "src/cache.py"])
 def test_space_decision_still_checks_identifiers(monkeypatch, identifier):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
-    quote = "Set the timeout."
+    quote = "Set the timeout to 30 seconds."
     item = {
         "kind": "decision",
         "message_id": "m",

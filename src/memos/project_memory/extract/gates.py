@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.project_memory.add_evidence import text_at
 from memos.project_memory.config import all_decisions
+from memos.project_memory.decision_evidence import supporting_quotes
 from memos.project_memory.decision_prompts import GATE_QUESTIONS
 from memos.project_memory.judge import answered_yes, noul
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
@@ -101,6 +102,11 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
                 **(
                     {
                         "source_message": draft.get("message_text") or draft.get("quote"),
+                        **(
+                            {"supporting_sources": supporting_quotes(draft)}
+                            if draft.get("supporting_sources")
+                            else {}
+                        ),
                         "author_name": draft.get("author_name"),
                         "author_role": draft.get("author_role"),
                     }

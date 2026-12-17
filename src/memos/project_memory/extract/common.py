@@ -28,21 +28,14 @@ from memos.project_memory.add_evidence import (
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions
+from memos.project_memory.decision_evidence import (
+    member_support,
+    speaker_role,
+    unsupported_quantities,
+)
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
-
-
-def _speaker_role(member: dict, name: str) -> str | None:
-    """A role declared in a speaker header is context, never proof of authority."""
-    if role := member.get("author_role"):
-        return role if isinstance(role, str) else None
-    # Require the actual member name at the start, not a third party in quoted prose.
-    header = re.match(
-        rf"^(?:\[[^\]\n]{{1,64}}\]\s*)?{re.escape(name)}\s*\(([^()\r\n]{{1,64}})\)",
-        member.get("content") or "",
-    )
-    return header.group(1).strip() if header else None
 
 
 _GREETING = re.compile(
@@ -266,9 +259,11 @@ def _origin_task(row: dict) -> str:
 
 
 def _context_refs(raw: Any, allowed: dict[str, dict]) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
     return [
         ref
-        for item in raw or []
+        for item in raw
         if isinstance(item, dict)
         and isinstance(item.get("message_id"), str)
         and (row := allowed.get(item["message_id"])) is not None
@@ -369,13 +364,26 @@ def _draft(
     origin = raw.get("origin")
     if kind == "decision" and (not member_statement or origin == "delegated"):
         return drop("decision_not_from_member")
+    # Use the original slice even when the model normalized its quote.
+    text = text_at(row, field) or ""
+    source_quote = text[ref["start"] : ref["end"]]
+    space_decision = kind == "decision" and all_decisions()
     contexts = _context_refs(raw.get("context"), previous)
+    member_sources = []
     contextual_text = []
     proposals = []
     for context in contexts:
         earlier = previous[context["message_id"]]
         stored = text_at(earlier, context["source_path"]) or ""
         quote = stored[context["start"] : context["end"]]
+        if space_decision and earlier["role"] in _ROLE_MEMBER:
+            same_episode = context["message_id"] in (episode_messages or {})
+            episode_id = episode["id"] if same_episode else episode.get("previous_episode_id")
+            source = member_support(
+                earlier, row, context, episode_id, episode.get("conversation_id")
+            )
+            if source and source not in member_sources:
+                member_sources.append(source)
         contextual_text.append(quote)
         if earlier["role"] in _ROLE_AGENT and time_key(earlier["chat_time"]) <= time_key(
             row["chat_time"]
@@ -392,7 +400,12 @@ def _draft(
         return drop("agent_citation_not_found")
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
-    if kind == "decision":
+    if space_decision:
+        witness = [source_quote, *(s["quote"] for s in member_sources)]
+        if origin == "adopted":
+            witness.extend(p["quote"] for p in proposals)
+        witness.extend(quote for _, quote in agent_citations)
+    elif kind == "decision":
         # Only explicit citations count as evidence for Decision identifiers and paths.
         witness = [raw["quote"], *contextual_text, *(quote for _, quote in agent_citations)]
     else:
@@ -400,13 +413,17 @@ def _draft(
         # ("东八区" → "UTC+8", an example file name); they never authorize the draft.
         supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
         witness = [raw["quote"], *contextual_text, *supporting]
-    # A Decision can carry forward a number from an earlier message outside the final quote.
     joined = "\n".join(witness)
-    check_numbers = not (kind == "decision" and all_decisions())
-    missing = sorted(unwitnessed_tokens(content, joined, check_numbers=check_numbers))
-    if missing and not soft.content_witnessed(judge, content, joined, missing, kind):
+    # Numbers must occur in a cited span. Only codes and paths can need a semantic check.
+    unsupported = unsupported_quantities(content, witness) if space_decision else []
+    missing = sorted(unwitnessed_tokens(content, joined, check_numbers=not space_decision))
+    if unsupported or (
+        missing and not soft.content_witnessed(judge, content, joined, missing, kind)
+    ):
+        missing.extend(unsupported)
         _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
-        content = raw["quote"].strip()
+        content = source_quote if space_decision else raw["quote"].strip()
+        member_sources = []
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
     if not author:
@@ -422,15 +439,12 @@ def _draft(
         "agent_id": member.get("agent_id"),
         "conversation_id": episode.get("conversation_id"),
     }
-    text = text_at(row, field) or ""
     values = [x for x in raw.get("key_values") or [] if isinstance(x, str) and x and x in text]
     clues = [
         x for x in raw.get("current_state_clues") or [] if isinstance(x, str) and x and x in text
     ]
     content = cut_at_sentence(content, LIMITS.entry(kind))[0]
     content = relative_paths(content)
-    # A reference may match normalized whitespace, but commit checks the original slice.
-    source_quote = text[ref["start"] : ref["end"]]
     evidence = [{"ref": ref, "quote": source_quote}]
     if origin == "adopted":
         evidence.extend(proposals)
@@ -485,8 +499,10 @@ def _draft(
         elif judge is None and not any(why in excerpt for excerpt in (text, *contextual_text)):
             # Without a judge, keep only an explanation found verbatim in a verified source.
             draft["card"]["why"] = None
-    if kind == "decision" and all_decisions():
-        draft["author_role"] = _speaker_role(member, draft["author_name"])
+    if space_decision:
+        draft["author_role"] = speaker_role(member, draft["author_name"])
+        if member_sources:
+            draft["supporting_sources"] = member_sources
     if kind in _CITING:
         # Citations point only at anchors this Episode observed; others are noted and dropped.
         draft["citations"], unknown = _citations(raw.get("citations"), resolvable or {})
