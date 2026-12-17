@@ -43,7 +43,7 @@ from .add_evidence import message_witnesses, text_at
 from .add_layout import aware_time, current_schema, load_space_topics, mark_topics, vector_values
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
-from .add_merge import VersionConflictError
+from .add_merge import VersionConflictError, metadata_basis
 from .add_store import (
     PERSISTENT_KEYS,
     json_value,
@@ -433,6 +433,10 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise VersionConflictError("The target Topic no longer exists")
     if not lanes and base["version"] != edit["expected_version"]:
         raise VersionConflictError("A target Topic changed while preparing this Episode")
+    # Both Add paths hold the Space lock. A changed overview must be regenerated
+    # outside the transaction; unrelated entry writes do not invalidate this proposal.
+    if "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
+        raise VersionConflictError("Topic overview changed before commit")
     vectors = edit.get("item_embeddings")
     if lanes and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
         # Unknown model vectors cannot be published under the previous model name.

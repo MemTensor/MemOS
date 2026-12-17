@@ -286,7 +286,12 @@ def test_summary_input_uses_only_enabled_types(disabled):
     writer = MetadataWriter()
     topic_metadata(writer, topic, episodes, entry_types=ALL - {disabled})
     (inputs,) = writer.inputs
-    facts = "\n".join([*inputs["current_facts"], *inputs["new_facts"]])
+    facts = "\n".join(
+        [
+            *inputs["episode_summaries"],
+            *(text for group in inputs["evidence"].values() for text in group),
+        ]
+    )
     words = {"decision": ("决策甲", "草稿决策"), "experience": ("经验乙", "草稿经验"),
              "timeline": ("进展丙", "草稿进展")}  # fmt: skip
     for kind, (current, drafted) in words.items():
