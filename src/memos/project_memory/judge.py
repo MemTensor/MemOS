@@ -235,7 +235,7 @@ class LLMBackend:
         strict = scope == "dec.select" or (
             scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
         )
-        # dec.select also validates the whole graph and retries there, once.
+        # dec.select validates the historical matches and handles its own retry.
         attempts = 1 if scope == "dec.select" else self.retries + 1
         for _ in range(attempts):
             try:

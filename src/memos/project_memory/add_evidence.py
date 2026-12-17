@@ -116,18 +116,19 @@ def key_tokens(text: str) -> set[str]:
     return {_canonical(token) for token in _KEY_TOKEN.findall(text)}
 
 
-def unwitnessed_tokens(text: str, witness: str) -> set[str]:
+def unwitnessed_tokens(text: str, witness: str, *, check_numbers: bool = True) -> set[str]:
     """Return key tokens of ``text`` that the witness does not support.
 
     Path-like tokens absorb sentence punctuation (``truthy/falsy.``) and the source may glue a
     prefix onto them (``non-skipped/non-todo``), so they only need to occur in the witness text.
-    Numbers and codes keep exact token matching, so ``1`` is never witnessed by ``10``.
+    Numeric checks can be disabled independently of codes such as ``PG17`` and paths.
     """
     supported = key_tokens(witness)
     return {
         token
         for token in key_tokens(text)
-        if token not in supported
+        if (check_numbers or not _UNIT.fullmatch(token))
+        and token not in supported
         and not ("/" in token and _occurs_whole(token.replace(" ", ""), witness))
     }
 

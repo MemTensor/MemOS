@@ -21,7 +21,11 @@ setup = db.setup
 
 @pytest.fixture(autouse=True)
 def enable(monkeypatch):
+    # These tests exercise the full-history contract unless a case opts into filtering.
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
 
 
 def event(i, day, status=0):
@@ -110,10 +114,12 @@ def commit(store, changes):
         return commit_changeset(cur, eid, changes, key=eid + ":1")
 
 
-def prepare(store, plan, answer):
+def prepare(store, plan, answer, *, screen=None):
     hub = Mock()
+    hub.judge.side_effect = screen
     hub.write.side_effect = lambda scope, prompt, x: {
-        "updates": answer(x["existing_decisions"], x["new_decisions"][0]["id"])
+        "updates": answer(x["existing_decisions"], x["new_decisions"][0]["id"]),
+        "partial_replacements": [],
     }
     changes = prepare_merge(hub, plan, store=store)
     hub.write.assert_called_once()
@@ -124,8 +130,23 @@ def active(old, new):
     return [change(new, 0)]
 
 
-def test_staged_conflict_resolution_and_retrieval(setup):
+@pytest.mark.parametrize("select", [False, True])
+def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
     store, _, retrieval, tenant, space, _ = setup
+    screens = []
+
+    def screen(scope, state, questions):
+        assert scope == "dec.select"
+        (draft,) = state["incoming"]
+        (root,) = draft["candidates"]
+        key = draft["id"]
+        pair = f"{key}:{root}"
+        assert set(questions) == {key, pair}
+        screens.append(len(state["objections"]))
+        code = "resolve" if state["objections"] else "conflict"
+        return {key: Answer(key, "matched"), pair: Answer(pair, f"{code}:{root}.c1")}
 
     def conflict(old, new):
         assert [x["status"] for x in old] == [0]
@@ -137,9 +158,10 @@ def test_staged_conflict_resolution_and_retrieval(setup):
 
     for day, answer in enumerate([active, conflict, resolve], 1):
         plan = stage(store, space, str(day), day, f"pool size {day}")
-        changes = prepare(store, plan, answer)
+        changes = prepare(store, plan, answer, screen=screen)
         commit(store, changes)
         commit(store, changes)
+    assert screens == ([0, 1] if select else [])
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT * FROM project_entries WHERE space_id=%s ORDER BY chat_time", (space,))
         rows = cur.fetchall()
@@ -353,7 +375,6 @@ def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(
             {
                 "temporary:one": "yes",
                 "temporary:team": "no",
-                "authorize:team": "yes",
                 "statement:team": "yes",
                 "preference:team": "no",
             },
