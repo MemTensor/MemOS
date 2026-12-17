@@ -52,7 +52,7 @@ Wait for the same running call. After partial success, report without automatic 
 
 ## Bind existing Space
 
-Use the full user-provided ID or clearly referenced trusted creation receipt. Otherwise query `memos space list --scope account`, show names/full IDs, and ask. Account inventory is not project binding state. The server validates current turn, Agent, and project before writing SQLite. Binding by ID can work offline; cloud access is checked when project memory is used.
+Use the full user-provided ID or clearly referenced trusted creation receipt. Otherwise query `memos space list --scope account`, show names/full IDs, and ask. Account inventory is not project binding state. The server validates current turn, Agent, and project before writing SQLite. Binding by ID requires access confirmed for this cloud connection within the past five minutes. If access cannot be verified, report the failure. A cached name alone cannot authorize a binding.
 
 ```sh
 memos space bind --space-id '<full Space ID>'

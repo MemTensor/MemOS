@@ -11,7 +11,7 @@ import { createLocalServer } from '../../src/server/http.ts';
 import { doubaoSessionsPath } from '../../src/adapters/doubao-work/capture.ts';
 import { DoubaoHost } from '../../src/adapters/doubao-work/host.ts';
 import { ack, metadata, lifecycle, logName, line } from '../helpers/doubao-log.ts';
-import { PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 
 const cliEntry = fileURLToPath(new URL('../../src/cli/index.ts', import.meta.url));
 async function invoke(url: string, dataDir: string, sid: string, aid: string, args: string[], extra: NodeJS.ProcessEnv = {}) {
@@ -92,7 +92,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
     service.close(); await closeServer(mock);
     await rm(home,{recursive:true,force:true});
   });
-  service.configure({baseUrl:mockUrl,authMode:'none'});
+  service.configure({baseUrl:mockUrl,authMode:'none'}); accountSpaces(service, 'alpha','alpha-copy','beta');
   const installed = await fetch(url + '/api/adapters/doubao-work/install', {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
   assert.equal(installed.status,200);
   const {files} = await installed.json() as {files:string[]};

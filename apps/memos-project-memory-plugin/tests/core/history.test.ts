@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { Store, PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, Store, PluginService } from '../helpers/configured-service.ts';
 import { Deliveries, type HistoryRecord } from '../../src/storage/deliveries.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -269,7 +269,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       service.configure({ apiKey:'fixture', uploadMaxTokens:850 });
       const sent: {session:string; messages:any[]; space:string}[] = [];
       let failOnce = false;
-      function mockCloud() {
+      function mockCloud() { accountSpaces(service, 'one','fixture');
           service.cloud.call = async (endpoint, input: any) => {
               switch (endpoint) {
               case 'get/memory': return {topic_detail_list:[]} as any;
@@ -411,7 +411,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    }
    const data=join(dir,'data');let service=new PluginService(data,{home:dir,codexRoots:[sources]});
    t.after(async()=>{await service.stop();await rm(dir,{recursive:true,force:true});});
-   service.configure({apiKey:'fixture-key',uploadMaxTokens:800});
+   service.configure({apiKey:'fixture-key',uploadMaxTokens:800}); accountSpaces(service, 'A','B');
    const project=await service.bindProject({root,spaceId:'A',agentType:'codex-cli'});
    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'scan');
    assert.equal(service.store.rows('SELECT id FROM traces').length,0);
@@ -435,7 +435,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    assert.equal(accepted.length,1);
    service.store.bind(project.scopeId,'B',service.config.value.baseUrl);
    const manifest = service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position');
-   await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send;
+   await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
    assert.deepEqual(service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position'),manifest);
    await service.sync();assert.equal(uploads.length,1);
    service.configure({paused:false});
@@ -463,7 +463,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    await service.sync();assert.equal(uploads.length,8);
    assert.ok(uploads.slice(4).every(body=>body.space_ids[0]==='B'));
    const frozen=service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");
-   await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send;
+   await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
    await service.sync();
    assert.equal(uploads.length,8);assert.deepEqual(service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id"),frozen);
   });

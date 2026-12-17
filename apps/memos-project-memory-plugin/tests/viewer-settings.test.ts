@@ -246,7 +246,18 @@ test('the automatic history settings heading switches between Chinese and Englis
   }
   const body = (request: Request) => JSON.parse(request.options.body);
 
-  test('Viewer blocks only active creation and re-enables both actions when unbound', async () => {
+  test('Viewer explains a binding under another connection without exposing its Space IDs', async () => {
+    const h = await harness();
+    h.app.select('other-connection');
+    h.app.setProjectSpaceMode('create');
+    assert.equal(h.form.elements.submit.disabled,true);
+    assert.match(h.node('#project-space-help').textContent,/其他云连接/);
+    h.app.setProjectSpaceMode('bind');
+    await h.submit();
+    assert.equal(h.requests.length,0);
+  });
+
+  test('Viewer blocks active creation and re-enables both actions when unbound', async () => {
     const h = await harness();
     h.form.elements.spaceId.value = 'existing';
     h.app.select('creating');

@@ -433,6 +433,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     *sessionHistoryBatches(scopeId: string, spaceId: string, nativeSessionId: string, catalog: Iterable<HistoryRecord>, automatic = false) {
         const scope = this.store.memory.get(scopeId);
         if (!scope?.spaceIds.includes(spaceId) || !this.store.matchesConnection(scope.connectionId)) return;
+        if (this.store.revokedSession(scope.agentType, nativeSessionId)) return;
         const owner = this.store.row('SELECT id FROM sessions WHERE objectId=? AND nativeSessionId=?', scopeId, nativeSessionId);
         if (!owner) {
             for (const record of catalog) {
@@ -667,6 +668,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         const due = this.store.row(`SELECT MIN(d.nextRunAt) AS time FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.connectionId AND binding.spaceId=d.spaceId
 WHERE d.status IN (${statuses.map(() => '?').join(',')}) AND b.connectionId=d.connectionId AND (? IS NULL OR d.connectionId=?)
+AND NOT space_suspended(d.spaceId)
 AND (d.status<>'accepted' OR NULLIF(TRIM(d.taskId),'') IS NOT NULL)
 AND (d.status='accepted' OR d.enqueuedAt>?)`, ...statuses, config ? this.store.connectionId() : null, config ? this.store.connectionId() : null, Date.now() - retentionMs)?.time;
         if (due !== null && due !== undefined) next = Math.min(next ?? Infinity, Number(due));
@@ -678,6 +680,7 @@ AND (d.status='accepted' OR d.enqueuedAt>?)`, ...statuses, config ? this.store.c
         return this.store.rows(`SELECT d.*,b.sessionId,b.objectId,b.messages FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.connectionId AND binding.spaceId=d.spaceId
 WHERE d.status=? AND d.nextRunAt<=? AND b.connectionId=d.connectionId AND (? IS NULL OR d.connectionId=?)
+AND NOT space_suspended(d.spaceId)
 AND (d.status<>'accepted' OR NULLIF(TRIM(d.taskId),'') IS NOT NULL)
 AND (d.status='accepted' OR d.enqueuedAt>?) ORDER BY CASE WHEN d.status='pending' AND d.kind='live' THEN 0 ELSE 1 END,d.nextRunAt,d.enqueuedAt,b.rowid LIMIT ?`, status, Date.now(), config ? this.store.connectionId() : null, config ? this.store.connectionId() : null, Date.now() - retentionMs, limit) as Row[];
     }
@@ -686,7 +689,7 @@ AND (d.status='accepted' OR d.enqueuedAt>?) ORDER BY CASE WHEN d.status='pending
     ready(delivery: Row): Row | undefined {
         const current = this.store.row(`SELECT d.*,b.sessionId,b.objectId,b.messages FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, delivery.batchId, delivery.connectionId, delivery.spaceId) as Row | undefined;
-        if (!current) return undefined;
+        if (!current || this.store.suspendedSpaces.has(String(current.spaceId))) return undefined;
         if (Number(current.attempts) > 0 && Number(current.acceptanceUnknown) > 0) {
             this.update(current, { status: 'blocked', error: '此前上传结果待核对；已停止自动重试并保留原快照' });
             return undefined;

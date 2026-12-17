@@ -105,7 +105,8 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         return scope?.spaceIds.length && this.configured(agentType) && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
     }
 
-    forSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd'> & Partial<Pick<Session, 'parentNativeSessionId'>>): MemoryScope | undefined {
+    forSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd'> & Partial<Pick<Session, 'parentNativeSessionId' | 'nativeSessionId'>>): MemoryScope | undefined {
+        if (session.nativeSessionId && this.store.revokedSession(session.agentType, session.nativeSessionId)) return;
         const scope = this.get(session.objectId);
         return scope?.agentType === session.agentType && (resolve(session.cwd) === scope.root || !!session.parentNativeSessionId)
             && this.configured(session.agentType) && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;

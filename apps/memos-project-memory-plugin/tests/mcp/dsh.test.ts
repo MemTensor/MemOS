@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 import { apply as applyIdentity } from '../../src/adapters/deepseek-harness/extension/index.ts';
 import { apply as applyMcp } from '../../src/adapters/deepseek-harness/mcp.ts';
@@ -12,6 +12,7 @@ import { StdioMcpClient } from '../../src/mcp/client.ts';
 test('DSH carries its admitted call identity over standard MCP and isolates sessions, Agents and stale steps',async t=>{
  const home=await realpath(await mkdtemp('/tmp/memos-dsh-standard-'));t.after(()=>rm(home,{recursive:true,force:true}));
  const service=new PluginService(join(home,'data'),{home,codexRoots:[]});service.configure({apiKey:'fixture'});
+ accountSpaces(service, 'A', 'B');
  t.after(()=>service.stop());
  const calls:any[]=[];
  service.cloud.call=async<T>()=>({content:'',topic_detail_list:[]} as T);

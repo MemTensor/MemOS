@@ -12,7 +12,7 @@ import { installAdapter } from '../../src/adapters/installer.ts';
 import { DoubaoHost } from '../../src/adapters/doubao-work/host.ts';
 import { ack, metadata, lifecycle, logName } from '../helpers/doubao-log.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { PluginService as ConfiguredPluginService, configureAgent } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService as ConfiguredPluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createServer, type Server } from 'node:http';
 
 // automatic-space
@@ -27,7 +27,7 @@ import { createServer, type Server } from 'node:http';
     const uploads: { session: string; messages: any[]; spaces: string[] }[] = [];
     let create = async () => ({ space_id: 'automatic-space' });
     function configure() {
-      service.configure({ apiKey: 'fixture-key', historyLookback: { count: 1, unit: 'days' }, historyTurnLimit: 2 });
+      service.configure({ apiKey: 'fixture-key', historyLookback: { count: 1, unit: 'days' }, historyTurnLimit: 2 }); accountSpaces(service, 'existing', 'other-space', 'automatic-space');
       service.cloud.call = async (endpoint, input: any) => {
         if (endpoint === 'create/space') { creations++; assert.deepEqual(input, { space_name: 'project' }); return await create() as any; }
         if (endpoint === 'get/memory') return { topic_detail_list: [] } as any;
@@ -355,7 +355,7 @@ import { createServer, type Server } from 'node:http';
       const creating = path.endsWith('/create/space');
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ code: 0,
-        data: creating ? { space_id: 'created-space' } : { topic_detail_list: [] } }));
+        data: path.endsWith('/list/space') ? [{ space_id: 'existing' }] : creating ? { space_id: 'created-space' } : { topic_detail_list: [] } }));
     });
     const cloudUrl = await listen(cloud);
     const service = new ConfiguredPluginService(directory, { home: directory, codexRoots: [] });

@@ -111,7 +111,7 @@ server 将域名与路径前缀拼接为 `https://memos.example.invalid/api/open
 
 `config get/set` 支持共用的 `platform.base_url`、`platform.api_key` 和 `defaults.*` 键；`defaults.user_id` 固定为 `memos-cli`。读取和设置凭据均不回显完整 Key。首次升级可导入 `~/.memos/config.yaml` 中原 CLI 的凭据与身份默认值，不再导入旧云地址；复杂 YAML 会明确报错。`init --agent codex` 先经 server 探活，再安装已有宿主接入；`uninstall` 复用原卸载能力。
 
-普通终端可直接使用个人命令。已接入的 Agent 启动新会话或继续旧会话时，插件先核对当前项目绑定；未绑定则自动创建 Space 并绑定，已有绑定则复用。该流程不依赖 Agent 选择 Skill 或执行命令。有可信宿主上下文且已绑定项目时，`search` 同时检索个人记忆和全部已绑定 Space 的项目记忆；无绑定或独立终端只检索个人记忆。`add/correct` 仍按实际绑定选择写入范围。项目故障或身份过期直接报错，不转为个人检索。已绑定项目的 `list` 查询当前 Agent＋项目绑定的全部 Space，按 Space ID 排序合并分页，每条主题保留 `space_id`；不扫描账号其他空间。使用 `memos list --topic-id <Topic ID> --type decision|experience|timeline` 浏览指定主题的条目，两个参数必须一起提供，主题须属于当前绑定范围。未绑定或独立终端的普通 `list` 保留个人记忆分页。每次请求开始时校验身份并取得绑定快照；执行中身份失效或绑定移除不打断该次列表查询，新请求按最新状态校验。
+普通终端可直接使用个人命令。已接入的 Agent 启动新会话或继续旧会话时，插件先核对当前项目绑定；普通未绑定项目自动创建并绑定 Space，已有绑定则复用。最后一个 Space 被撤权时，已有会话停止采集和记忆读写，后续新会话才可自动初始化。该流程不依赖 Agent 选择 Skill 或执行命令。有可信宿主上下文且已绑定项目时，`search` 同时检索个人记忆和全部已绑定 Space 的项目记忆；普通未绑定项目或独立终端只检索个人记忆。`add/correct` 仍按实际绑定选择写入范围。项目故障或身份过期直接报错，不转为个人检索。已绑定项目的 `list` 查询当前 Agent＋项目绑定的全部 Space，按 Space ID 排序合并分页，每条主题保留 `space_id`；不扫描账号其他空间。使用 `memos list --topic-id <Topic ID> --type decision|experience|timeline` 浏览指定主题的条目，两个参数必须一起提供，主题须属于当前绑定范围。普通未绑定项目和独立终端的 `list` 保留个人记忆分页。项目查询使用请求开始时的绑定快照。相关绑定或云连接发生变化时，插件丢弃过期结果。
 
 ## 历史补采读取
 
@@ -281,7 +281,7 @@ memos space bind --space-id '用户提供的 Space ID'
 
 宿主自动提供当前项目和用户轮身份，无需模型填写上下文、Agent、项目目录或会话标识。原生工具可直接传入业务参数，例如 `{"args":["space","create"]}` 或 `{"args":["search","问题"]}`。支持 CLI 的宿主可执行对应命令。身份缺失、过期或来自旧轮时拒绝操作。
 
-绑定追加已有 Space，不调用创建接口；重复绑定返回 `ALREADY_BOUND`，不重置上传起点。本地校验宿主身份、项目归属、连接与 20 个空间上限。新增空间接收绑定后开始的完整实时轮次，Server 同时为该空间按设置补传绑定前的历史；已有空间的正常业务继续。
+绑定追加已有 Space，不调用创建接口；重复绑定返回 `ALREADY_BOUND`，不重置上传起点。插件校验宿主身份、项目归属、当前连接的 Space 访问权限与 20 个空间上限。新增空间接收绑定后开始的完整实时轮次，Server 同时为该空间按设置补传绑定前的历史；已有空间的正常业务继续。
 
 独立绑定工具调用及其对应结果不进入会话展示或上传，同轮其他业务内容保留。更新后按宿主要求重启或重新加载 Skill。详见 [绑定 CLI 契约](skills/memos-space/SKILL.md)。
 
@@ -295,7 +295,17 @@ memos space list --scope project
 
 server 从宿主自动关联解析项目目录，仅查询 SQLite，汇总该目录下各 Agent 的绑定并按 Space ID 去重。业务请求仅包含 `scope`，不接受目录、Agent 或 context 参数。原生身份或已有宿主环境自动用于请求路由，工具临时 cwd 不改变项目。返回顶层 `scope=project`，`data` 包含 `root`、`spaces`；有绑定返回 `FOUND`，无绑定返回 `EMPTY`，身份失效返回 `CONTEXT_MISSING`。名称未缓存时展示完整 ID。
 
-查看当前 Key 下全部云端空间、为新增绑定选择目标时，使用 `memos space list --scope account`，省略 `--scope` 也默认 account。server 请求 `/list/space` 并保留原始云响应，顶层标明 `scope=account`。账号查询成功后，插件按云连接和 Space ID 缓存本次返回的非空名称，同步更新已有绑定的名称。按 ID 绑定时可离线复用缓存。项目查询不会额外访问云端。两种查询失败均不切换数据源。详见 [空间查询](skills/memos-space/references/discovery.md)。
+查看当前 Key 下全部云端空间、为新增绑定选择目标时，使用 `memos space list --scope account`，省略 `--scope` 也默认 account。server 请求 `/list/space` 并保留原始云响应，顶层标明 `scope=account`。账号查询成功后，插件按云连接和 Space ID 缓存本次返回的非空名称，同步更新已有绑定的名称。按 ID 绑定需要当前连接的有效授权，只有名称缓存时需要联网校验。项目查询不会额外访问云端。两种查询失败均不切换数据源。详见 [空间查询](skills/memos-space/references/discovery.md)。
+
+### Space 访问权限和撤权
+
+本地 Server 启动、API Key 或云服务地址变更时，插件主动查询当前连接的账号空间列表。Agent 新会话启动和手动绑定已有 Space 时，可以复用 5 分钟内的校验结果。创建成功的回执只确认新 Space 的权限。Viewer 的项目和记忆页手动刷新，以及 `memos space list --scope account`，会主动重新校验。并发校验共享同一请求。到期后等待下一个触发时机，不定时轮询云端。
+
+插件将成功且完整的 `/list/space` 响应视为当前连接可访问的全部 Space。若原有 Space 从完整列表消失，或列表明确返回 `access_status=denied`，插件在同一事务内记录撤权、解除该连接下各项目及 Agent 对它的绑定、清除对应概览，并取消未完成的投递和历史补传。已有云端内容和其他 Space 的绑定保留。已发出的请求无法撤回。接口报错、认证失败、分页未完成、列表不完整时保留原绑定，不延长校验有效期。
+
+业务请求等待正在进行的校验，不单独发起权限请求。校验失败且无有效授权时，暂停受影响的读写和投递，队列不消耗重试次数。若本地事务回滚，已确认失去权限的目标同样暂停。下次成功校验后按最新权限恢复或解绑。Viewer 翻页复用已同步的空间清单，记忆内容仍实时查询云端。
+
+最后一个 Space 撤权后，旧会话停止记忆读写，不会改投个人记忆或新绑定的空间。切换连接和重启服务均保留此限制。用户仍可手动管理绑定。后续新会话按自动初始化规则创建替代空间时，只从新会话开始采集，不补传原项目历史。云端恢复访问后，原 Space 需要手动重新绑定。Viewer 继续通过云接口读取记忆，在收到权限变更时清空旧列表并关闭详情。
 
 ## 对话解除空间关联
 

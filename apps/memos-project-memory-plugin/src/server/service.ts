@@ -26,6 +26,7 @@ import type { AgentEvent, EventResult, RetrievalStatus } from '../adapters/types
 import { CodexCapture, type CodexCaptureOptions } from './codex-capture.ts';
 import { ShellCalls, mcpCallSignature } from './shell-calls.ts';
 import { AutomaticHistory } from './automatic-history.ts';
+import { SpaceAccess } from './space-access.ts';
 import { AutomaticSpace } from './automatic-space.ts';
 import { addMemory } from './add.ts';
 export type { AddResult } from './add.ts';
@@ -115,6 +116,7 @@ export class PluginService {
     readonly doubao: DoubaoRuntime;
     readonly history: HistoryService;
     readonly deliveries: Deliveries;
+    readonly spaceAccess: SpaceAccess;
     private readonly automatic: AutomaticHistory;
     private readonly automaticSpace: AutomaticSpace;
     private preparing: Promise<void> | null = null;
@@ -135,7 +137,17 @@ export class PluginService {
         this.codex = new CodexCapture(this.store, options); this.history = new HistoryService(this.store, options); this.deliveries = new Deliveries(this.store);
         migrateUserId(this.store, this.config);
         this.automatic = new AutomaticHistory(this.store, this.history, this.deliveries, options);
-        this.automaticSpace = new AutomaticSpace(this.store, this.cloud, this.automatic, options.home);
+        this.spaceAccess = new SpaceAccess(this.store, () => this.personal.execute('space list', {}), scopes => {
+            for (const [sessionId] of this.turnRetrievals) {
+                const session = this.store.session(sessionId);
+                if (!session || scopes.has(session.objectId)) this.turnRetrievals.delete(sessionId);
+            }
+            this.automatic.bindingChanged();
+            this.wake();
+            if ([...scopes].some(id => this.store.memory.get(id)?.agentType === 'doubao-work'))
+                void this.doubao.configure().catch(error => this.diagnostic(error));
+        });
+        this.automaticSpace = new AutomaticSpace(this.store, this.cloud, this.automatic, this.spaceAccess, options.home);
         this.store.onUploadQueued = () => { this.liveQueued = true; this.wake(); };
         void this.doubao.configure();
     }
@@ -155,6 +167,8 @@ export class PluginService {
     stop(drained?: Promise<unknown>, graceful = false): Promise<void> {
         if (this.stopping) return this.stopping;
         this.closed = true;
+        const checking = this.spaceAccess.inFlight;
+        this.spaceAccess.close();
         this.shellCalls.clear();
         this.grokMcpCalls.clear();
         this.cursorMcpCalls.clear();
@@ -168,7 +182,7 @@ export class PluginService {
             this.automatic.close(); this.doubao.close(); this.history.close(); this.claude.close(); this.cursor.close(); this.copilot.close(); this.prime.close(); this.codex.close();
         };
         if (!graceful) release();
-        const work = [drained, viewerStopped, this.sessionRead, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close()].filter(Boolean);
+        const work = [drained, checking, viewerStopped, this.sessionRead, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close()].filter(Boolean);
         if (!work.length && !viewerReader) { release(); this.store.close(); return this.stopping = Promise.resolve(); }
         return this.stopping = Promise.allSettled(work).then(async () => {
             if (graceful) await viewerReader?.terminate();
@@ -179,6 +193,7 @@ export class PluginService {
         if (this.background || this.closed) return;
         this.refreshAgentConfiguration();
         this.background = true;
+        if (!connectionError(this.config.value)) void this.spaceAccess.refresh();
         // Native transcripts can finish after their hook returns.
         this.captureTimer = setInterval(() => { void this.capture().catch(error => this.diagnostic(error)); }, 1000);
         const maintain = () => {
@@ -266,6 +281,8 @@ export class PluginService {
         const previous = connectionIdentity(this.config.value);
         const result = this.config.update(value);
         if (connectionIdentity(this.config.value) !== previous) {
+            this.spaceAccess.reset();
+            if (this.background && !connectionError(this.config.value)) void this.spaceAccess.refresh();
             this.retrievalConnectionRevision++;
             this.turnRetrievals.clear();
             const time = new Date().toISOString();
@@ -283,6 +300,7 @@ export class PluginService {
     }
     async activation(input: { agentType: string; cwd: string; nativeSessionId?: string; parentNativeSessionId?: string }) {
         if (!input.agentType || !isAbsolute(input.cwd)) return false;
+        if (input.nativeSessionId && this.store.revokedSession(input.agentType, input.nativeSessionId)) return false;
         if (input.agentType === 'codex-cli') return this.codex.activation(input);
         const known = input.nativeSessionId && this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId);
         if (known) return !!this.store.memory.forSession(this.store.session(String(known.id))!);
@@ -362,7 +380,7 @@ export class PluginService {
     }
     bindingState() {
         const creating = new Set(this.store.rows("SELECT objectId FROM bindings WHERE spaceId IS NULL AND status='creating'").map(row => row.objectId));
-        return this.store.memory.all().map(scope => {
+        return this.store.memory.all().filter(scope => !scope.spaceIds.length || this.store.matchesConnection(scope.connectionId)).map(scope => {
             const configured = this.store.memory.configured(scope.agentType);
             const bindingStatus = scope.spaceIds.length ? 'bound'
                 : creating.has(scope.id) || this.automaticSpace.isManualCreation(scope.agentType, scope.root) ? 'creating' : 'unbound';
@@ -456,7 +474,8 @@ export class PluginService {
             const project = registered.find(project => root === project.root);
             const scope = project && scopes.get(String(project.id));
             const binding = scope ? this.store.binding(scope.id) : undefined;
-            projects.set(root, { name: project && agentType !== 'doubao-work' ? String(project.name) : candidate.name, root, ...(project ? { id: String(project.id) } : {}), ...(binding ? { spaceIds: binding.spaceIds, bindingStatus: binding.status } : {}) });
+            const foreign = binding?.spaceIds.length && !this.store.matchesConnection(binding.connectionId);
+            projects.set(root, { name: project && agentType !== 'doubao-work' ? String(project.name) : candidate.name, root, ...(project ? { id: String(project.id) } : {}), ...(foreign ? { bindingStatus: 'other-connection' } : binding ? { spaceIds: binding.spaceIds, bindingStatus: binding.status } : {}) });
         }
         return [...projects.values()].sort((a, b) => a.root.localeCompare(b.root));
     }
@@ -493,8 +512,10 @@ export class PluginService {
                 if (!spaceId) throw new Error('Creation response lacks a valid Space ID; check the cloud outcome before creating again');
                 if (this.config.revision !== revision) throw new Error('The cloud connection changed; rebind the project');
                 spaceName = space.space_name || value.trim();
+                this.spaceAccess.created(spaceId, spaceName);
             } else {
                 spaceId = value.trim();
+                await this.spaceAccess.require(spaceId);
             }
             if (contextToken && !await this.projectContext(contextToken))
                 throw new Error('The current user turn ended or project identity changed');
@@ -508,7 +529,9 @@ export class PluginService {
             this.wake();
             if (agentType === 'doubao-work') await this.doubao.configure();
             if (creating) await this.refreshOverview(project.scopeId, spaceId);
-            const overview = contextToken && !await this.projectContext(contextToken) ? null : this.cachedOverview(project.scopeId);
+            const host = contextToken ? await this.projectContext(contextToken) : undefined;
+            const overview = contextToken && (!host || this.store.revokedSession(host.agentType, host.nativeSessionId))
+                ? null : this.cachedOverview(project.scopeId);
             return { ...project, spaceId, spaceName, overview };
         } catch (error) {
             if (creating && spaceId)
@@ -550,8 +573,17 @@ export class PluginService {
         const mcpContext = this.mcpToken(context.createContext);
         return mcpContext ? { ...context, mcpContext } : empty;
     }
+    private readonly observedSessions = new Set<string>();
     private async initializeNativeSpace(identity: CreationIdentity, budget: RequestBudget = {}) {
         if (this.closed) return;
+        const key = JSON.stringify([identity.agentType, identity.nativeSessionId]);
+        if (identity.event === 'session-end') this.observedSessions.delete(key);
+        if (identity.event === 'session-start' || (identity.event === 'turn-start' && !this.observedSessions.has(key))) {
+            this.observedSessions.add(key);
+            // Some native hosts only report their first turn. The Server's
+            // initial check already covers sessions restored after a restart.
+            if (this.background || identity.event === 'session-start') void this.spaceAccess.check();
+        }
         await this.automaticSpace.ensure(identity, budget);
         this.wake();
     }
@@ -575,7 +607,8 @@ export class PluginService {
             if (!result.data) return result;
             const scope = this.store.memory.get(result.data.scopeId);
             const bound = scope?.connectionId === connectionIdentity(this.config.value) && scope.spaceIds.includes(result.data.spaceId);
-            return { ...result, data: { ...result.data, overview: bound ? this.cachedOverview(result.data.scopeId) : null } };
+            return { ...result, data: { ...result.data, overview: bound && !this.store.revokedSession(context.agentType, context.nativeSessionId)
+                ? this.cachedOverview(result.data.scopeId) : null } };
         }
         const running = this.creations.get(context.token);
         if (running) return running;
@@ -719,8 +752,12 @@ export class PluginService {
         if (binding && binding.connectionId !== connectionIdentity(this.config.value) && binding.status !== 'unbound')
             return fail('UNAVAILABLE', 'A binding cannot switch cloud connections');
         if (scope && binding?.spaceIds.includes(spaceId)) {
+            try { await this.spaceAccess.require(spaceId); }
+            catch (error) { return fail('UNAVAILABLE', this.error(error)); }
+            if (!await this.projectContext(input.context) || !this.store.binding(scope.id)?.spaceIds.includes(spaceId))
+                return fail('CONTEXT_MISSING', 'Project binding or session changed');
             const space = this.store.spaces(scope.id).find(item => item.spaceId === spaceId);
-            const overview = this.cachedOverview(scope.id);
+            const overview = this.store.revokedSession(context.agentType, context.nativeSessionId) ? null : this.cachedOverview(scope.id);
             if (overview !== null) this.store.markHostContextDelivered(context.agentType, context.nativeSessionId);
             return { ok: true, status: 'ALREADY_BOUND', data: { spaceId, spaceName: space?.name ?? '', root,
                 agentType: context.agentType, projectId: scope.projectId, scopeId: scope.id, uploadStartsNextTurn: true, overview }, error: null };
@@ -765,7 +802,8 @@ export class PluginService {
         }
         const bindings = this.store.rows(`SELECT a.id AS scopeId,b.spaceId,b.name,b.status FROM bindings b
             JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
-            WHERE p.root=? AND b.spaceId IS NOT NULL ORDER BY b.rowid`, root);
+            WHERE p.root=? AND b.spaceId IS NOT NULL AND (? IS NULL OR b.connectionId=?) ORDER BY b.rowid`,
+            root, connectionError(this.config.value) ? null : this.store.connectionId(), this.store.connectionId());
         const unique = new Map<string, { spaceId: string; name: string }>();
         for (const binding of bindings) {
             const spaceId = String(binding.spaceId), name = String(binding.name);
@@ -806,7 +844,9 @@ export class PluginService {
         }
     }
     projectSpaces(objectId: string) {
-        if (!this.store.memory.get(objectId)) throw new Error('Binding target not found');
+        const scope = this.store.memory.get(objectId);
+        if (!scope) throw new Error('Binding target not found');
+        if (!this.store.matchesConnection(scope.connectionId)) return [];
         return this.store.spaces(objectId);
     }
     async event(event: AgentEvent): Promise<EventResult> {
@@ -885,7 +925,7 @@ export class PluginService {
         const session = this.store.session(sessionId)!;
         if (session.currentTurnId !== conversationId) return;
         const scope = this.store.memory.forSession(session);
-        if (!scope) return;
+        if (!scope || scope.spaceIds.some(id => this.spaceAccess.blocked(id))) return;
         const bindings = this.store.rows('SELECT connectionId,spaceId,boundAt FROM bindings WHERE objectId=? ORDER BY rowid', session.objectId);
         return JSON.stringify([this.retrievalConnectionRevision, connectionIdentity(this.config.value), scope.id, scope.enabledAt, bindings]);
     }
@@ -959,11 +999,14 @@ export class PluginService {
     }
     private cachedOverview(scopeId: string): string | null {
         if (this.closed) return null;
+        if (this.spaceAccess.inFlight || this.store.binding(scopeId)?.spaceIds.some(id =>
+            this.spaceAccess.blocked(id) || (this.background && !this.spaceAccess.allowed(id)))) return null;
         const content = this.store.projectOverviewContent(scopeId);
         return content === null ? null : overviewText(content);
     }
     private async refreshOverview(scopeId: string, spaceId: string, budget: RequestBudget = {}): Promise<void> {
-        if (this.closed) return;
+        if (this.spaceAccess.inFlight && !await this.spaceAccess.settle()) return;
+        if (this.closed || this.spaceAccess.blocked(spaceId)) return;
         const scope = this.store.memory.get(scopeId);
         if (!scope || !this.store.matchesConnection(scope.connectionId)) return;
         const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?', scopeId, scope.connectionId, spaceId);
@@ -982,7 +1025,7 @@ export class PluginService {
             this.store.diagnostic('概览刷新繁忙；使用本地缓存');
             return;
         }
-        const revision = this.config.revision;
+        const revision = this.config.revision, permission = this.spaceAccess.revision;
         const work = withDeadline(budget.deadlineAt, async () => {
             if (this.cloud.freeRequests <= 1) {
                 // The same startup budget covers waiting for an interactive cloud slot.
@@ -992,12 +1035,16 @@ export class PluginService {
                 const current = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?', scopeId, scope.connectionId, spaceId);
                 if (current?.boundAt !== binding.boundAt) return;
             }
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+            if (this.closed || this.config.revision !== revision || this.spaceAccess.invalidated(permission, [spaceId])) return;
             throwIfExpired(budget.deadlineAt);
             budget.signal?.throwIfAborted();
             const data = await this.cloud.call<{ topic_detail_list: Record<string, unknown>[] }>('get/memory', { space_id: spaceId, page: 1, size: 10 }, this.cloudContext(undefined, { scopeId, spaceId }), budget);
             throwIfExpired(budget.deadlineAt);
             budget.signal?.throwIfAborted();
-            if (this.closed || this.config.revision !== revision) return;
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+            if (this.closed || this.config.revision !== revision || this.spaceAccess.invalidated(permission, [spaceId])) return;
+            throwIfExpired(budget.deadlineAt);
             if (!Array.isArray(data.topic_detail_list)) throw new Error('云端概览缺少主题列表');
             this.store.saveProjectOverview(scopeId, scope.connectionId, spaceId, String(binding.boundAt), topicContent(data.topic_detail_list));
         }).catch(error => {
@@ -1009,6 +1056,10 @@ export class PluginService {
     }
     private async sessionStarted(event: AgentEvent, deadlineAt?: number): Promise<EventResult> {
         const empty: EventResult = { sessionId: '', conversationId: null, context: '', overview: '' };
+        const budget = { deadlineAt: Math.min(deadlineAt ?? Infinity, Date.now() + 2000) };
+        try {
+            if (!await withDeadline(budget.deadlineAt, () => this.spaceAccess.check()) || this.closed) return empty;
+        } catch { return empty; }
         const known = this.store.row('SELECT id,cwd,objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
         const parent = event.parentNativeSessionId && this.store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.parentNativeSessionId);
         const cwd = known ? String(known.cwd) : event.agentType === 'codex-cli' ? await this.codex.sessionDirectory(event.nativeSessionId) : event.cwd;
@@ -1019,7 +1070,6 @@ export class PluginService {
         if (profile && cwd) this.store.creation.observe({ agentType: event.agentType, nativeSessionId: event.nativeSessionId, cwd, event: 'session-start', parentNativeSessionId: event.parentNativeSessionId });
         this.store.db.prepare('UPDATE create_hosts SET overviewDelivered=0 WHERE agentType=? AND nativeSessionId=?').run(event.agentType, event.nativeSessionId);
         this.store.db.prepare('UPDATE sessions SET overviewDelivered=0 WHERE agentType=? AND nativeSessionId=?').run(event.agentType, event.nativeSessionId);
-        const budget = { deadlineAt: Math.min(deadlineAt ?? Infinity, Date.now() + 2000) };
         await Promise.all(scope.spaceIds.map(spaceId => this.refreshOverview(scope.id, spaceId, budget)));
         if (this.closed || !this.store.matchesConnection(scope.connectionId) || this.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt) return empty;
         const session = known ? this.store.session(String(known.id)) : undefined;
@@ -1037,12 +1087,18 @@ export class PluginService {
         const scope = this.store.memory.get(objectId);
         if (!scope) throw new Error('Select an Agent and project binding');
         spaceId = spaceId.trim();
+        const revision = this.config.revision;
+        await this.spaceAccess.require(spaceId);
+        if (this.config.revision !== revision) throw new Error('The cloud connection changed; rebind the project');
         const result = this.automatic.bind(objectId, spaceId, () => this.store.bind(objectId, spaceId, this.config.value.baseUrl));
         this.wake();
         if (scope.agentType === 'doubao-work') await this.doubao.configure();
         return { ...result, overview: this.cachedOverview(objectId) };
     }
     unbind(scopeId: string, spaceId: string) {
+        const binding = this.store.binding(scopeId);
+        if (binding && !connectionError(this.config.value) && !this.store.matchesConnection(binding.connectionId))
+            throw new Error('Switch back to the original cloud connection to manage this binding');
         const result = this.store.unbind(scopeId, spaceId);
         this.automatic.bindingChanged();
         this.wake();
@@ -1073,6 +1129,8 @@ export class PluginService {
         const { query } = input;
         if (typeof query !== 'string' || !query.trim())
             return fail('INVALID_QUERY', 'Query must not be empty');
+        if (this.spaceAccess.inFlight && !await this.spaceAccess.settle())
+            return fail('UNAVAILABLE', 'Cloud connection changed during the request');
         if (input.context !== undefined && input.sessionId === undefined && input.conversationId === undefined) {
             const identity = await this.projectContext(input.context);
             if (!identity) return fail('CONTEXT_MISSING', 'The current host identity has expired');
@@ -1095,7 +1153,10 @@ export class PluginService {
         const assertBindings = bindingSnapshot(this, scope);
         try {
             throwIfExpired(input.deadlineAt);
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+            assertBindings();
             const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: scope.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt });
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
             throwIfExpired(input.deadlineAt);
             assertBindings();
             this.store.recall(session.id, turn.conversationId, 'search', query, content, 'returned');
@@ -1135,7 +1196,7 @@ export class PluginService {
         }
     }
     private historyReady() {
-        return !this.closed && !this.preparing && !this.config.value.paused && !connectionError(this.config.value)
+        return !this.closed && !this.preparing && !this.spaceAccess.inFlight && !this.config.value.paused && !connectionError(this.config.value)
             && !!this.automatic.next(this.sendingTo);
     }
     private prepareHistory(): Promise<void> {
@@ -1158,6 +1219,7 @@ export class PluginService {
         if (this.config.value.paused || connectionError(this.config.value)) return;
         this.liveQueued = true;
         for (let sent = 0; sent < 20; sent++) {
+            if (this.spaceAccess.inFlight && !await this.spaceAccess.settle()) return;
             if (this.closed || this.config.value.paused || connectionError(this.config.value)) return;
             if (this.liveQueued) {
                 this.liveQueued = false;

@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync, mkdirSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService, configureAgent } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 // dialog-bind
@@ -14,7 +14,7 @@ import { createLocalServer } from '../../src/server/http.ts';
     const directory = mkdtempSync(join(tmpdir(), 'pm-dialog-bind-'));
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
     t.mock.method(service['automaticSpace'], 'ensure', async () => {});
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ apiKey: 'fixture-key' }); accountSpaces(service, 'existing','extra');
     const calls: string[] = [];
     service.cloud.call = async endpoint => {
       calls.push(endpoint);
@@ -145,7 +145,7 @@ import { createLocalServer } from '../../src/server/http.ts';
       return { service, source, context, bind, request, calls, url: `http://127.0.0.1:${address.port}`, home, cloudCalls: () => cloudCalls };
   }
 
-  test('account discovery supplies the name for offline Cursor binding and local project listing', async t => {
+  test('account discovery supplies verified access and the name for Cursor binding and local project listing', async t => {
       const f = await fixture(t, 'cursor-cli');
       const headers = { 'x-memos-context': f.context };
       const spaceId = 'space-from-account';
@@ -174,7 +174,7 @@ import { createLocalServer } from '../../src/server/http.ts';
       const before = () => f.service.store.rows("SELECT objectId,spaceId,boundAt,status FROM bindings WHERE spaceId='shared' ORDER BY objectId");
       const original = before();
       const names = () => f.service.store.rows("SELECT DISTINCT name FROM bindings WHERE spaceId='shared'").map(row => row.name);
-      const list = [{ space_id: 'shared', space_name: 'testpm' }];
+      const list = [{ space_id: 'shared', space_name: 'testpm' }, { space_id: 'other-agent', space_name: 'Other' }];
       f.service.personal.execute = async () => ({ ok: true, status: 'SUCCESS', data: { code: 0, data: list }, error: null });
       const response = await fetch(f.url + '/api/memories/spaces');
       assert.deepEqual(await response.json(), { list });

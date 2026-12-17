@@ -85,6 +85,8 @@ export class Store {
     config?: Configuration;
     readonly home?: string;
     private lastBoundAt = 0;
+    // Transient holds do not rewrite the binding snapshot or consume upload attempts.
+    readonly suspendedSpaces = new Set<string>();
     get uploadMaxTokens() { return this.config?.value.uploadMaxTokens ?? defaultUploadMaxTokens; }
     captureCapacity() { return captureCapacity(this.db.location()); }
     requireCaptureSpace() {
@@ -104,6 +106,7 @@ export class Store {
             return;
         }
         this.db = new DatabaseSync(path);
+        this.db.function('space_suspended', id => Number(this.suspendedSpaces.has(String(id))));
         this.ids = new InternalIds(this.db, true);
         this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,root TEXT NOT NULL,createdAt TEXT NOT NULL);
@@ -149,6 +152,19 @@ CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,mess
         this.cloudDiagnostics = new CloudDiagnostics(this.db, path);
         this.creation = new CreateContexts(this, path);
         this.migrateConnections(path);
+        const metadata = this.rows('PRAGMA table_info(space_names)');
+        for (const [column, type] of Object.entries({accessStatus:"TEXT NOT NULL DEFAULT 'unknown'", checkedAt:'INTEGER', deniedAt:'INTEGER', lastErrorCode:'TEXT'}))
+            if (!metadata.some(item => item.name === column)) this.db.exec(`ALTER TABLE space_names ADD COLUMN ${column} ${type}`);
+        if (!this.rows('PRAGMA table_info(project_agents)').some(item => item.name === 'revokedConnection'))
+            this.db.exec('ALTER TABLE project_agents ADD COLUMN revokedConnection TEXT');
+        if (!this.rows('PRAGMA table_info(create_hosts)').some(item => item.name === 'accessRevoked')) {
+            this.db.exec(`ALTER TABLE create_hosts ADD COLUMN accessRevoked INTEGER NOT NULL DEFAULT 0;
+                UPDATE create_hosts SET accessRevoked=1 WHERE EXISTS (
+                    SELECT 1 FROM project_agents a JOIN projects p ON p.id=a.projectId
+                    JOIN auto_space_attempts t ON t.scopeId=a.id AND t.connectionId=a.revokedConnection
+                    WHERE a.agentType=create_hosts.agentType AND p.root=create_hosts.cwd
+                        AND t.nativeSessionId=create_hosts.nativeSessionId)`);
+        }
         if (!this.row("SELECT 1 FROM sqlite_master WHERE name='project_overviews'")) {
             if (path !== ':memory:' && this.row('SELECT 1 FROM bindings LIMIT 1')) {
                 const backup = `${path}.before-project-overviews-${Date.now()}.sqlite`;
@@ -498,6 +514,9 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         if (!this.memory.get(objectId) && !this.row('SELECT id FROM projects WHERE id=? UNION ALL SELECT id FROM tasks WHERE id=?', objectId, objectId))
             throw new Error('Binding target not found');
         spaceId = spaceId.trim();
+        if (this.suspendedSpaces.has(spaceId)) throw new Error('Space authorization is pending');
+        if (this.row("SELECT 1 FROM space_names WHERE connectionId=? AND spaceId=? AND accessStatus='denied'", this.connectionId(baseUrl), spaceId))
+            throw new Error('Space access has been revoked');
         const old = this.binding(objectId);
         if (old && (old.spaceIds.length || old.status !== 'unbound') && old.connectionId !== this.connectionId(baseUrl))
             throw new Error('A binding cannot switch cloud connections');
@@ -520,6 +539,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             if (!name) name = String(this.row('SELECT name FROM space_names WHERE connectionId=? AND spaceId=?', connection, spaceId)?.name ?? '');
             this.db.prepare('INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,boundAt,connectionId) VALUES(?,?,?,?,?,?,?)').run(objectId, spaceId, baseUrl, name, 'bound', boundAt, connection);
             this.db.prepare('DELETE FROM auto_space_attempts WHERE scopeId=?').run(objectId);
+            this.db.prepare('UPDATE project_agents SET revokedConnection=NULL WHERE id=?').run(objectId);
             this.memory.activate(objectId, boundAt);
             this.ensureProjectOverview(objectId, spaceId);
             if (nextTurnOnly) this.creation.markBinding(objectId, spaceId, baseUrl);
@@ -549,6 +569,24 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             this.db.exec('RELEASE unbind_space');
             return this.binding(objectId)!;
         } catch (error) { this.db.exec('ROLLBACK TO unbind_space; RELEASE unbind_space'); throw error; }
+    }
+    revokeSessions(scopeId: string, connection: string) {
+        this.db.prepare('UPDATE project_agents SET revokedConnection=? WHERE id=?').run(connection, scopeId);
+        // Some capture-only hosts have a session but no tool context yet.
+        this.db.prepare(`INSERT OR IGNORE INTO create_hosts(agentType,nativeSessionId,cwd,parentNativeSessionId)
+            SELECT agentType,nativeSessionId,cwd,parentNativeSessionId FROM sessions WHERE objectId=?`).run(scopeId);
+        this.db.prepare(`UPDATE create_hosts SET accessRevoked=1 WHERE (agentType,cwd) IN (
+            SELECT a.agentType,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=?)
+            OR (agentType,nativeSessionId) IN (SELECT agentType,nativeSessionId FROM sessions WHERE objectId=?)`)
+            .run(scopeId, scopeId);
+    }
+    revokedSession(agentType: string, nativeSessionId: string) {
+        return !!this.row('SELECT 1 FROM create_hosts WHERE agentType=? AND nativeSessionId=? AND accessRevoked=1',
+            agentType, nativeSessionId);
+    }
+    revokedProject(agentType: string, cwd: string) {
+        return !!this.row(`SELECT 1 FROM project_agents a JOIN projects p ON p.id=a.projectId
+            WHERE a.agentType=? AND p.root=? AND a.revokedConnection IS NOT NULL`, agentType, resolve(cwd));
     }
     setCreating(objectId: string, baseUrl: string) {
         const binding = this.binding(objectId);
@@ -587,7 +625,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         if (!session)
             throw new Error('Session not found');
         const scope = this.memory.get(session.objectId);
-        if (scope && !scope.spaceIds.length) return 0;
+        if (scope && (!scope.spaceIds.length || this.revokedSession(session.agentType, session.nativeSessionId))) return 0;
         if (records.length) this.requireCaptureSpace();
         let added = 0, restored = false;
         const own = !this.db.isTransaction;

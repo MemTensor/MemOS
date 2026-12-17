@@ -5,7 +5,7 @@ import { operationFailure } from '../cloud/errors.ts';
 export { contextScope } from './memory-access.ts';
 import { taskStatus } from './task-status.ts';
 import { listMemory } from './list.ts';
-import { accountSpaceList, defaultMessageLimit, isPersonalMutation, type PersonalResult } from '../cloud/personal.ts';
+import { defaultMessageLimit, isPersonalMutation, type PersonalResult } from '../cloud/personal.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { profiles } from '../adapters/registry.ts';
 import type { CreationContext } from '../storage/create-contexts.ts';
@@ -18,15 +18,26 @@ export function personalFailure(status: string, message: string): PersonalResult
 
 export async function readSourceMessages(service: PluginService, input: Record<string, unknown>,
     identity?: CreationContext, mcp = false): Promise<PersonalResult> {
-    const revision = service.config.revision;
+    if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+        return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
+    if (identity && (service.store.revokedSession(identity.agentType, identity.nativeSessionId) ||
+        service.store.revokedProject(identity.agentType, identity.cwd)))
+        return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
+    const revision = service.config.revision, access = service.spaceAccess.revision;
+    const targets = identity && contextScope(service, identity)?.spaceIds;
+    if (targets?.some(id => service.spaceAccess.blocked(id)))
+        return personalFailure('UNAVAILABLE', 'Space access could not be verified');
     const result = await service.personal.execute('messages', input);
-    if (service.config.revision !== revision)
+    if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
+    if (service.config.revision !== revision || service.spaceAccess.invalidated(access, targets ?? []))
         return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
     if (!result.ok) return result;
     const envelope = object(result.data);
     const data = object(envelope.data ?? envelope);
     const rows = data.message_detail_list ?? data.messages ?? data.message_list;
     if (!Array.isArray(rows)) return personalFailure('INVALID_RESPONSE', 'Cloud response lacks source messages');
+    if (service.spaceAccess.containsDeniedSpace(data, rows))
+        return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
     const response = mcp ? { ok: true, status: 'OK', error: null,
         data: { conversation_id: input.conversation_id, messages: rows.slice(0, Number(input.message_limit_number ?? defaultMessageLimit)) } } : result;
     if (identity) rememberHistoryDownload(service.store.db, identity, response);
@@ -40,8 +51,13 @@ export async function personalMemory(service: PluginService, body: Record<string
     const input = { ...object(body.input) };
     let identity: CreationContext | undefined;
     if ('context' in body) {
+        if (body.command !== 'space list' && service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+            return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
         identity = await service.projectContext(body.context);
         if (!identity) return personalFailure('CONTEXT_MISSING', 'The current host identity has expired');
+        if (body.command !== 'space list' && (service.store.revokedSession(identity.agentType, identity.nativeSessionId)
+            || (['search','add','list'].includes(body.command) && service.store.revokedProject(identity.agentType, identity.cwd))))
+            return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
         if (['search', 'add'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
             return personalFailure('INVALID_INPUT', 'Use the project search or add route for a bound session');
     }
@@ -72,7 +88,8 @@ export async function personalMemory(service: PluginService, body: Record<string
         if (['add', 'feedback', 'chat'].includes(body.command) && defaults.app_id) input.app_id ??= defaults.app_id;
     }
     const revision = service.config.revision;
-    const result = await service.personal.execute(body.command, input);
+    const result = body.command === 'space list' && !Object.keys(input).length
+        ? await service.spaceAccess.refresh(identity ? async () => !!await service.projectContext(body.context) : undefined) : await service.personal.execute(body.command, input);
     if (identity && !await service.projectContext(body.context)) {
         const failure = personalFailure(isPersonalMutation(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
         if (['add', 'feedback'].includes(body.command)) failure.data = result.data;
@@ -81,16 +98,6 @@ export async function personalMemory(service: PluginService, body: Record<string
     if (body.command === 'space list' && result.ok) {
         if (revision !== service.config.revision)
             return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
-        const names = new Map<string, string>();
-        for (const item of accountSpaceList(result.data) ?? []) {
-            const { space_id, space_name } = object(item);
-            if (typeof space_id === 'string' && space_id.trim() && typeof space_name === 'string' && space_name.trim())
-                names.set(space_id.trim(), space_name);
-        }
-        if (names.size) {
-            try { service.store.cacheSpaceNames(names); }
-            catch (error) { service.store.diagnostic('Space name refresh failed: ' + service.error(error)); }
-        }
     }
     if (body.command === 'show' && identity && result.ok) {
         const envelope = object(result.data);
