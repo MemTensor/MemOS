@@ -1,5 +1,7 @@
 import json
 
+from copy import deepcopy
+
 import pytest
 
 from memos.project_memory.add_limits import LIMITS
@@ -140,32 +142,92 @@ def test_json_escapes_count_toward_the_member_limit_and_clipping_preserves_edges
     assert rows[0]["content"].startswith("头") and rows[0]["content"].endswith("尾")
 
 
-def test_hard_fallback_keeps_member_and_deduplicates_truncated_ids():
-    rows = [
-        {"id": "m", "role": "user", "content": "constraint", "speaker": "x" * 300},
+@pytest.mark.parametrize("steps", range(1, 7))
+def test_deletion_follows_clipping_order_and_stops_as_soon_as_input_fits(steps):
+    def context(prefix, member, agent):
+        return [
+            {
+                "id": prefix + "m",
+                "role": member,
+                "speaker": "Lin",
+                "content": "x" * 110,
+                "attachments": [{"text": "x" * 80}],
+            },
+            {"id": prefix + "a", "role": agent, "content": "ok", "tools": ["read"], "paths": ["a"]},
+            {"id": prefix + "t", "role": "tool", "content": "log"},
+        ]
+
+    prior = context("p", "member", "agent")
+    current = context("c", "user", "assistant")
+    expected = deepcopy([prior, current])
+    previous, window = expected
+    previous.pop()  # prior tool
+    if steps >= 2:
+        previous[0].pop("attachments")
+    if steps >= 3:
+        window.pop()  # current tool
+    if steps >= 4:
+        window[0].pop("attachments")
+    if steps >= 5:
+        previous.pop()  # prior agent
+    if steps >= 6:
+        window.pop()  # current agent
+    budget = (_size(expected) + 1) // 2
+    changed = _bounded_input(prior, current, budget)
+    assert changed == ["pt", "pm", "ct", "cm", "pa", "ca"][:steps]
+    assert [prior, current] == expected
+
+
+def test_deletion_stops_with_members_even_over_budget_and_deduplicates_ids():
+    prior = [{"id": "p", "role": "member", "content": "p" * 150}]
+    member = {"id": "m", "role": "user", "content": "constraint", "speaker": "x" * 300}
+    current = [
+        dict(member),
         {"id": "t", "role": "tool", "content": "t" * 500},
         {"id": "a", "role": "assistant", "content": "a" * 500},
     ]
-    changed = _bounded_input([], rows, 128)
-    assert rows[0]["id"] == "m" and rows[0]["content"] == "constraint"
-    assert len(changed) == len(set(changed))
-    assert _size([[], rows]) <= 256
+    expected_prior = deepcopy(prior)
+    assert _bounded_input(prior, current, 128) == ["t", "a"]
+    assert prior == expected_prior and current == [member]
+    assert _size([prior, current]) > 256
+    assert _bounded_input(prior, current, 128) == []
+
+
+def test_only_remove_as_many_attachments_as_needed():
+    row = {
+        "id": "m",
+        "role": "user",
+        "content": "x" * 100,
+        "attachments": [{"text": "a" * 100}, {"text": "b" * 100}],
+    }
+    assert _bounded_input([], [row], 150) == ["m"]
+    assert row["attachments"] == [{"text": "b" * 100}]
+
+
+def test_deletion_preserves_member_excerpts_and_speaker_across_episodes():
+    prior = [{"id": "p", "role": "user", "speaker": "Lin", "content": "p" * 400}]
+    current = [{"id": "c", "role": "member", "speaker": "Dan", "content": "c" * 400}]
+    assert _bounded_input(prior, current, 128) == ["p", "c"]
+    assert [(r["id"], r["speaker"]) for r in prior + current] == [("p", "Lin"), ("c", "Dan")]
+    for row in prior + current:
+        assert len(row["content"]) == LIMITS.topic_summary
+        assert row["content"].count("…[省略]…") == 1
 
 
 def test_unmodified_escaped_field_at_raw_floor_is_not_reported_as_clipped():
     rows = [
         {"id": "a", "role": "assistant", "content": "\x01" * 95},
     ]
-    prior = [{"id": "b", "role": "user", "content": "y" * 150}]
+    prior = [{"id": "b", "role": "tool", "content": "y" * 150}]
     assert _bounded_input(prior, rows, 355) == ["b"]
     assert rows[0]["content"] == "\x01" * 95
 
 
-def test_unrepresentable_id_is_omitted_instead_of_breaking_budget_or_rewriting_id():
-    rows = [{"id": "i" * 300, "role": "user", "content": "x"}]
-    assert _bounded_input([], rows, 128) == ["i" * 300]
-    assert _size([[], rows]) <= 256
-    assert not rows
+def test_oversized_member_id_does_not_cost_the_request():
+    member = {"id": "i" * 300, "role": "user", "content": "keep"}
+    rows = [dict(member)]
+    assert _bounded_input([], rows, 128) == []
+    assert rows == [member]
 
 
 def test_topic_summary_setting_controls_every_minimum_including_odd_lengths(monkeypatch):
