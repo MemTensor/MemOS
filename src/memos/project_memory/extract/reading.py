@@ -62,6 +62,11 @@ _RULE = re.compile(
     r"\b(?:adopt|instead|must|except|option|default|unchanged|agreed)\b",
     re.I,
 )
+_RESULT = re.compile(
+    r"已(?:经|完成|提交|上线|合并|发布|修复|恢复|暂停|撤回|交付|部署|通过)|阻塞|失败|尚未|未通过|"
+    r"\b(?:completed|submitted|merged|deployed|published|failed|blocked|paused|resumed|reverted|fixed)\b",
+    re.I,
+)
 _REFERENCE = re.compile(r"附件|下面|以下|如下|配置为|\b(?:attached|below|following)\b", re.I)
 _ARTIFACT = re.compile(
     r'^\s*(?:[|{}\[]|"[^"]+"\s*:|diff --git|@@|[+-]{1,3}\s|'
@@ -95,7 +100,9 @@ def _parts(text: str, signal: re.Pattern) -> list[tuple[int, str]]:
     ]
 
 
-def _excerpt(text: str, target: int, floor: int, signal: re.Pattern) -> str:
+def _excerpt(
+    text: str, target: int, floor: int, signal: re.Pattern, *, artifacts_only: bool = False
+) -> str:
     """Spend the cut on artifacts, then ordinary paragraphs, before evidence."""
     parts = _parts(text, signal)
     sizes = [_json_size(part) - 2 for _, part in parts]
@@ -105,6 +112,8 @@ def _excerpt(text: str, target: int, floor: int, signal: re.Pattern) -> str:
         if excess <= 0 or remaining <= 0:
             break
         rank, body = parts[index]
+        if artifacts_only and rank:
+            break
         minimum = max(len(_OMITTED) + 2, len(body) - remaining)
         if minimum >= len(body):
             continue
@@ -114,25 +123,46 @@ def _excerpt(text: str, target: int, floor: int, signal: re.Pattern) -> str:
         remaining -= len(body) - len(shortened)
     result = "".join(value for _, value in parts)
     # Many tiny alternating blocks can cost more in omission markers than they save.
-    return _member_excerpt(text, target, floor) if excess > 0 and remaining > 0 else result
+    return (
+        _member_excerpt(text, target, floor)
+        if not artifacts_only and excess > 0 and remaining > 0
+        else result
+    )
 
 
-def _clip(rows: list[dict], limit: int) -> list[str]:
+def _clip(rows: list[dict], limit: int, kind: str) -> list[str]:
     excess = _json_size([[], rows]) - limit
     if excess <= 0:
         return []
     groups: dict[int, list[_InputText]] = {}
+    signal = _RULE if kind == "decision" else _RESULT
+    seen = set()
     for row in rows:
         text = row["content"]
         member = row["role"] in _ROLE_MEMBER
-        priority = 3 if member else 1
-        if _RULE.search(text):
-            priority = 4
+        priority = (3 if kind == "decision" else 2) if member else 1
+        if signal.search(text):
+            priority = 3 if kind == "timeline" and text in seen else 4
+        seen.add(text)
         groups.setdefault(priority, []).append(_InputText(row["id"], row, "content"))
         for item in row.get("attachments", []):
             rank = 4 if _REFERENCE.search(text) else 0
             groups.setdefault(rank, []).append(_InputText(row["id"], item, "text"))
     changed = {}
+    # Discard large logs even inside a result report before shortening other evidence.
+    for field in sorted(chain.from_iterable(groups.values()), key=lambda f: -f.size()):
+        size = field.size()
+        body = field.holder[field.key]
+        if len(body) <= field.minimum:
+            continue
+        result = _excerpt(body, size - excess, field.minimum, signal, artifacts_only=True)
+        if result != body:
+            field.original = body
+            field.holder[field.key] = result
+            changed[field.message_id] = None
+            excess -= size - field.size()
+            if excess <= 0:
+                return list(changed)
     for priority in sorted(groups):
         group = groups[priority]
         ceiling = _group_ceiling(group, excess)
@@ -141,7 +171,9 @@ def _clip(rows: list[dict], limit: int) -> list[str]:
             body = field.holder[field.key]
             if size <= ceiling or len(body) <= field.minimum:
                 continue
-            field.holder[field.key] = _excerpt(body, ceiling, field.minimum, _RULE)
+            field.holder[field.key] = _excerpt(
+                field.original or body, ceiling, field.minimum, signal
+            )
             changed[field.message_id] = None
             excess -= size - field.size()
             if excess <= 0:
@@ -169,15 +201,16 @@ def _context(history: list[dict], remaining: int) -> list[dict]:
 
 
 def plan(kind: str, messages: list[dict], previous: list[dict], budget: int) -> list[ReadingWindow]:
-    """Pack whole turns from the latest decision back to its supporting context."""
-    if kind != "decision":
+    """Pack backward for adoptions, forward for progress. Render both in source order."""
+    if kind not in ("decision", "timeline"):
         raise ValueError(kind)
     limit = max(256, 2 * budget)
     empty = _json_size([[], []])
     groups = []
     group = []
     size = empty
-    for turn in reversed(reading_turns(messages)):
+    direction = -1 if kind == "decision" else 1
+    for turn in reading_turns(messages)[::direction]:
         unit = _json_size(turn) - 2
         if group and size + 1 + unit > limit:
             groups.append(group)
@@ -189,9 +222,9 @@ def plan(kind: str, messages: list[dict], previous: list[dict], budget: int) -> 
         groups.append(group)
     history = list(chain.from_iterable(reading_turns(previous)))
     windows = []
-    for group in reversed(groups):
-        rows = list(chain.from_iterable(reversed(group)))
-        clipped = _clip(rows, limit)
+    for group in groups[::direction]:
+        rows = list(chain.from_iterable(group[::direction]))
+        clipped = _clip(rows, limit, kind)
         prior = _context(history, limit - _json_size([[], rows]))
         windows.append(ReadingWindow(rows, prior, clipped))
         history = rows

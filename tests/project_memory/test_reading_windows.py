@@ -81,3 +81,44 @@ def test_decision_protects_referenced_json_and_conditions_inside_a_long_message(
     assert rule in window.rows[0]["content"]
     assert window.clipped == ["u"]
     assert reading._json_size([window.prior, window.rows]) <= 600
+
+
+def test_timeline_packs_forward_and_keeps_intermediate_milestones():
+    reports = ["PR 已提交。", "CI 失败，合并被阻塞。", "修复后 PR 已合并。"]
+    messages = [
+        msg(str(i), "assistant", report.ljust(165, "。"), i) for i, report in enumerate(reports, 1)
+    ]
+    windows = reading.plan("timeline", messages, [], 240)
+    assert ids(windows) == [["1", "2"], ["3"]]
+    assert [r["content"] for w in windows for r in w.rows] == [m["content"] for m in messages]
+
+
+def test_timeline_does_not_lose_status_to_tools_or_user_background():
+    result = "订单接口仅在预发上线，生产尚未发布。"
+    body = "甲" * 9800 + result + "乙" * 9800
+    messages = [
+        msg("u", "user", "检查发布状态。"),
+        *(msg(f"t{i}", "tool", "x" * 1000) for i in range(40)),
+        msg("a", "assistant", body),
+    ]
+    (window,) = reading.plan("timeline", messages, [], 12000)
+    assert window.rows[-1]["content"] == body
+    messages[0]["content"] = "background " * 3000
+    (window,) = reading.plan("timeline", messages, [], 12000)
+    assert window.rows[-1]["content"] == body
+    assert window.clipped == ["u"]
+
+
+def test_timeline_prefers_member_results_to_repeated_agent_reports_and_diff():
+    report = "PR merged in staging only. Production is still blocked."
+    messages = [
+        msg("u", "user", report + "\n" + "notes " * 50),
+        msg("r1", "assistant", "PR 已提交。" + "a" * 200),
+        msg("r2", "assistant", "PR 已提交。" + "a" * 200),
+        msg("r3", "assistant", "diff --git a/x b/x\n" + "+ line\n" * 1000 + "服务已恢复。"),
+    ]
+    (window,) = reading.plan("timeline", messages, [], 550)
+    assert "服务已恢复。" in window.rows[-1]["content"]
+    assert window.rows[0]["content"] == messages[0]["content"]
+    assert "r2" in window.clipped
+    assert reading._json_size([window.prior, window.rows]) <= 1100
