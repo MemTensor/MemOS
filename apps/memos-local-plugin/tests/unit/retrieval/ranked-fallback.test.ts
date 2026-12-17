@@ -37,6 +37,15 @@ function deps(completeJson: () => Promise<unknown>): FilterDeps {
   };
 }
 
+function renderedMemory(kept: ReturnType<typeof ranked>) {
+  return toPacket({
+    ranked: kept, reason: "turn_start", now: now as TraceCandidate["ts"],
+    tierLatencyMs: { tier1: 0, tier2: 0, tier3: 0 },
+    sessionId: "new" as TraceCandidate["sessionId"],
+    episodeId: "fresh" as TraceCandidate["episodeId"],
+  }).packet.rendered;
+}
+
 describe("rank → LLM fallback → injection", () => {
   it.each([0, 2400])("injects only the matching fact with a %i ms filter response", async (ms) => {
     vi.useFakeTimers();
@@ -56,18 +65,62 @@ describe("rank → LLM fallback → injection", () => {
       expect(result.outcome).toBe(ms ? "llm_failed_safe_cutoff" : "llm_filtered");
       expect(result.kept).toEqual([candidates[1]]);
       expect(result.dropped).toEqual([candidates[0], candidates[2]]);
-      const { packet } = toPacket({
-        ranked: result.kept, reason: "turn_start", now: now as TraceCandidate["ts"],
-        tierLatencyMs: { tier1: 0, tier2: 0, tier3: 0 },
-        sessionId: "new" as TraceCandidate["sessionId"],
-        episodeId: "fresh" as TraceCandidate["episodeId"],
-      });
-      expect(packet.rendered).toContain("TEST-426");
-      expect(packet.rendered).toContain("松木厅");
-      expect(packet.rendered).not.toContain("云杉档案馆");
+      const rendered = renderedMemory(result.kept);
+      expect(rendered).toContain("TEST-426");
+      expect(rendered).toContain("松木厅");
+      expect(rendered).not.toContain("云杉档案馆");
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([" ", "，", ""])(
+    "keeps a user-supplied value before a request separated by %j after a failed turn",
+    async (separator) => {
+      const userText = `北岸灯塔项目编号是 TEST-426${separator}能帮我记住吗？`;
+      const candidates = ranked({ ...trace("project", userText, 0.9), summary: userText });
+      vi.useFakeTimers();
+      try {
+        // Lightweight recall filters even a single candidate after an HTTP error.
+        const pending = llmFilterCandidates(
+          { query: "北岸灯塔项目的编号是多少？", ranked: candidates },
+          {
+            ...deps(() => new Promise(resolve => setTimeout(() => resolve({ value: { selected: [1] } }), 2400))),
+            config: { ...config, llmFilterMinCandidates: 1 },
+          },
+        );
+        await vi.advanceTimersByTimeAsync(2000);
+        const result = await pending;
+        expect(result.outcome).toBe("llm_failed_safe_cutoff");
+        expect(result.kept).toEqual(candidates);
+        expect(result.dropped).toEqual([]);
+        const rendered = renderedMemory(result.kept);
+        expect(rendered).toContain("TEST-426");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    ["The project code is SKY-318 can you remember it?", true],
+    ["交接地点是松木厅能帮我记一下吗？", true],
+    ["北岸灯塔项目编号是多少？", false],
+    ["项目编号是多少 能帮我记住吗？", false],
+    ["能帮我记住吗？", false],
+    ["Can you remember the project code?", false],
+    ["TEST-426 的交接地点是哪里？", false],
+    ["What is the code for project SKY-318?", false],
+  ] as const)("distinguishes supplied facts from unanswered requests in %s", async (userText, keep) => {
+    const candidates = ranked({ ...trace("memory", userText, 0.9), summary: userText });
+    const result = await llmFilterCandidates(
+      { query: "What did we agree?", ranked: candidates },
+      {
+        ...deps(async () => { throw new Error("offline"); }),
+        config: { ...config, llmFilterMinCandidates: 1 },
+      },
+    );
+    expect(result.kept).toHaveLength(keep ? 1 : 0);
   });
 
   it("compares equally relevant but diverse facts before MMR and caps in ranked order", async () => {

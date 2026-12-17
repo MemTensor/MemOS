@@ -42,6 +42,22 @@ is heuristic. This replay does not measure live provider latency or accuracy.
 Run `npx vitest run tests/unit/retrieval/ranked-fallback.test.ts` from the
 local plugin directory for the deterministic ranking and injection cases.
 
+### Single-candidate timeout after a failed turn
+
+Each rc.3 Desktop run started with an empty SQLite database. The first
+message gave a project code followed by a request to remember it, separated
+by a space or a Chinese comma. The loopback provider returned HTTP 400 on
+the main request. SQLite held the user text, an identical summary, an empty
+assistant response and a 1,536-byte MiniLM vector.
+
+A new session asked for the code without repeating it. Only the recall
+filter response was delayed by 2.4 s. Both variants produced one candidate.
+At `bb3b9e9` the space variant lost it during fallback. After the fix, both
+variants retained one trace and the code appeared in both the MemOS event
+and the outgoing model request. With automatic recall and capture disabled,
+a separate `memos_search` call also returned the code under the same delay
+in each database.
+
 ## DSH 0.2.2-rc.1 through rc.5 validation — 2026-11-19
 
 This update incorporates PR #2614 in PR #2632 and was tested on macOS arm64,

@@ -148,7 +148,10 @@ query but aren't actually useful.
   diversity penalty, so its final score cannot serve as a threshold for
   later selections.
 - **Unanswered questions** — During fallback, omit question-only turns
-  without an answer unless the query asks about previous questions. When
+  without an answer unless the query asks about previous questions. A user
+  can supply a fact and ask to save it in the same turn, even without
+  punctuation between the value and the request. Such facts remain eligible
+  when the assistant did not reply and the summary repeats the input. When
   another trace clearly matches the current topic, also omit traces that
   match only the old question's distinctive terms. This conservative text
   heuristic can return an empty set. A valid model selection, including an

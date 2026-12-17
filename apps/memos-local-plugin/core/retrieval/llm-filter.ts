@@ -265,6 +265,19 @@ function passthrough(
   return { kept: [...ranked], dropped: [], outcome, sufficient: null };
 }
 
+// A request to store a fact can follow the value without a sentence
+// boundary. Look at the supplied text before the request, not the identifier
+// shape: a lookup question can mention the same identifier.
+function hasFactBeforeMemoryRequest(text: string): boolean {
+  const request = text.search(
+    /(?:能不能|能否|能|可以|可否|请|麻烦)(?:帮我|替我|给我)?(?:记住|记下|记一下|记录|保存)|\b(?:can|could|will|would) you (?:please )?(?:remember|save|record|note)\b/iu,
+  );
+  if (request <= 0) return false;
+  const prefix = text.slice(0, request).trim();
+  return prefix.length > 1 &&
+    !/[?？]|多少|什么|哪[个里儿]|几[号点]|是谁|\b(?:what|which|where|when|who|how)\b/iu.test(prefix);
+}
+
 /** An empty assistant turn can still contain a fact supplied by the user. */
 function unansweredQuestion({ candidate }: RankedCandidate): boolean {
   if (candidate.refKind !== "trace" || candidate.agentText?.trim() || candidate.reflection?.trim()) {
@@ -278,6 +291,7 @@ function unansweredQuestion({ candidate }: RankedCandidate): boolean {
   // answer instructions after the last question mark.
   const end = Math.max(text.lastIndexOf("?"), text.lastIndexOf("？"));
   if (end < 0 || /[。！!；;，,\n]|\.\s/u.test(text.slice(0, end))) return false;
+  if (hasFactBeforeMemoryRequest(text.slice(0, end))) return false;
   const tail = text.slice(end + 1).trim();
   return !tail || /^(?:请|只|仅|不用|不要|如果|please\b|only\b|answer\b|use\b)/iu.test(tail);
 }
