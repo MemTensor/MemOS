@@ -2,7 +2,7 @@
 
 Anchors follow GitHub Copilot Memory's citations: each records where a code location was
 observed (source_refs), how strongly (a tool edit or write is strong, a prose mention weak) and
-what would relocate it later - the line from the tool arguments (`line_hint`), the hash of the
+what would relocate it later - the line from text or tool arguments (`line_hint`), the hash of the
 edited or read snippet (`snippet_sha256`) and the branch or commit seen in the conversation
 (`observed_ref`). Add runs at ingestion and cannot read the repository, so every anchor is
 written `validation: "unchecked"` with zero confirm / contradict counts; a reader or a later
@@ -24,10 +24,19 @@ _FILE = re.compile(
     r"(?<![\w/@])(?:[.\w@-]+/)*[.\w@-]+\.(?:py|tsx?|jsx?|mjs|cjs|go|rs|java|kt|sh|sql|"
     r"md|ya?ml|json|toml|ini|txt|csv|pdf|docx|xlsx|html|css|cpp|c|h)\b"
 )
+_INLINE_LINE = re.compile(r":([1-9][0-9]{0,8})(?!\w|\.[0-9])")
+# A directory and an explicit line disambiguate less common file extensions.
+_BODY_FILE = re.compile(
+    r"(?<![\w/@])(?:[.\w@-]+/)+[.\w@-]+\.[A-Za-z0-9]+(?="
+    + _INLINE_LINE.pattern
+    + r")|"
+    + _FILE.pattern
+)
 _API = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[\w/{}.-]+)")
 _TOOL_PATH = re.compile(
     r'"(?:path|file|file_path|filepath|target_file|notebook_path)"\s*:\s*"([^"\\]+)"'
 )
+_SHORT_SYMBOL = re.compile(r"`([A-Za-z_]\w*)\(\)`")
 _QUALIFIED_SYMBOL = re.compile(r"`([A-Za-z_]\w*(?:[.:][A-Za-z_]\w*)+)\(\)`")
 
 # A path is only an anchor when it names a file the repository can resolve: a known code
@@ -192,6 +201,36 @@ def text_at(message: dict[str, Any], pointer: str) -> str | None:
     return field if isinstance(field, str) else None
 
 
+OMISSION = "…[省略]…"
+
+
+def omitted_spans(text: str, quote: str) -> list[tuple[int, int]]:
+    """Return at most two matches. Two are enough to reject an ambiguous reference.
+
+    Scan the two escaped literals separately to detect overlapping alternatives
+    without backtracking over a long tool response. Only the marker spans a gap.
+    """
+    if quote.count(OMISSION) != 1:
+        return []
+    left, right = (piece.strip() for piece in quote.split(OMISSION))
+    if not left or not right:
+        return []
+    prefix, suffix = re.compile(re.escape(left)), re.compile(re.escape(right))
+    first = prefix.search(text)
+    if not first:
+        return []
+    last = suffix.search(text, first.end() + 1)
+    if not last:
+        return []
+    spans = [(first.start(), last.end())]
+    other_end = suffix.search(text, last.start() + 1)
+    if other_end:
+        spans.append((first.start(), other_end.end()))
+    elif other_start := prefix.search(text, first.start() + 1, last.start() - 1):
+        spans.append((other_start.start(), last.end()))
+    return spans
+
+
 def quote_ref(message: dict[str, Any], quote: Any, pointer: str = "/content") -> dict | None:
     text = text_at(message, pointer)
     if not isinstance(quote, str) or not quote.strip() or text is None:
@@ -302,9 +341,20 @@ def field_texts(message: dict[str, Any], hint: str | None = None) -> list[tuple[
 
 
 def resolve_quote(
-    message: dict[str, Any], quote: Any, hint: Any | None = None
+    message: dict[str, Any], quote: Any, hint: Any | None = None, *, clipped: bool = False
 ) -> tuple[str, dict] | None:
     """The field a quote really lives in, with its ref, or None when no field contains it."""
+    if clipped and isinstance(quote, str) and OMISSION in quote:
+        pointer = hint or "/content"
+        text = text_at(message, pointer)
+        if text is None:
+            return None
+        if quote in text:
+            return pointer, quote_ref(message, quote, pointer)
+        spans = omitted_spans(text, quote)
+        if len(spans) != 1:
+            return None
+        return pointer, source_ref(str(message["message_id"]), pointer, *spans[0])
     for pointer, _text in field_texts(message, hint if isinstance(hint, str) else None):
         if (ref := quote_ref(message, quote, pointer)) is not None:
             return pointer, ref
@@ -466,13 +516,33 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
         found = len(observations)
         body = row.get("content") or ""
         urls = _spans(_URL, body)
-        for match in _FILE.finditer(body):
+        for match in _BODY_FILE.finditer(body):
             path = anchor_path(body, match.start(), match[0], urls=urls)
             if path is None:
                 continue
             observation = _observation(row, "/content", match, 0, "file", "mention")
             observation["path"] = path
+            # A written location is only a hint. Keep the exact path span and trust unchanged.
+            if line := _INLINE_LINE.match(body, match.end()):
+                observation["line_hint"] = int(line[1])
             observations.append(observation)
+        # A top-level function has no class qualifier. Only a single file location
+        # on its own line can scope it. Never give the symbol the file’s verification.
+        if found < len(observations) and "`" in body:
+            files = iter(observations[found:])
+            location = next(files, None)
+            for line in re.finditer(r"[^\r\n]+", body):
+                on_line = []
+                while location and location["source_refs"][0]["start"] < line.end():
+                    on_line.append(location)
+                    location = next(files, None)
+                if len(on_line) == 1 and on_line[0]["line_hint"]:
+                    for short in _SHORT_SYMBOL.finditer(body, line.start(), line.end()):
+                        symbol = _observation(row, "/content", short, 1, "symbol", "mention")
+                        symbol["path"] = on_line[0]["path"]
+                        observations.append(symbol)
+                if location is None:
+                    break
         for match in _API.finditer(body):
             observations.append(_observation(row, "/content", match, 2, "api", "mention"))
         for match in _QUALIFIED_SYMBOL.finditer(body):
@@ -525,7 +595,9 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
             for binding in bindings or []
             if binding.get("binding_id") and path and (binding.get("paths") or {}).get(path)
         ]
-        if len(matches) == 1:
+        if len(matches) == 1 and observation["qualified_name"]:
+            observation["binding_id"] = matches[0][0]
+        elif len(matches) == 1:
             observation["binding_id"], observation["anchor_id"] = matches[0]
             observation.update(status="resolved", trust="verified")
         elif matches:
@@ -539,10 +611,11 @@ def anchor_keys(anchors: list[dict]) -> list[str]:
     keys = set()
     for anchor in anchors:
         binding = f"{anchor['binding_id']}:" if anchor.get("binding_id") else ""
-        if anchor.get("path"):
-            keys.add(f"path:{binding}{anchor['path']}")
         if anchor.get("qualified_name"):
-            keys.add(f"symbol:{binding}{anchor['qualified_name']}")
+            prefix = f"{anchor['path']}#" if anchor.get("path") else ""
+            keys.add(f"symbol:{binding}{prefix}{anchor['qualified_name']}")
+        elif anchor.get("path"):
+            keys.add(f"path:{binding}{anchor['path']}")
         if anchor.get("route"):
             keys.add(f"api:{anchor['http_method']}:{anchor['route']}")
         if anchor.get("status") == "resolved" and anchor.get("trust") == "verified":

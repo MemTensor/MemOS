@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .prompts import EXP_MERGE
 from .types import (
-    CARD_FIELDS,
     EXP_ADD,
     EXP_CANDIDATE,
     EXP_CONFIRM,
     EXP_REFUTE,
     EXP_UPDATE,
     EXP_VERIFIED,
+    MERGE_CARD_FIELDS,
     Episode,
     ExperienceCard,
     later,
@@ -76,7 +76,7 @@ def merge_payload(card: ExperienceCard, cands: list[ExperienceCard]) -> tuple[di
     return new, olds
 
 
-def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> dict[str, Any]:
+def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> list[dict[str, Any]]:
     import json
 
     new, olds = merge_payload(card, cands)
@@ -91,12 +91,12 @@ def merge(hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard]) -> d
     )
 
 
-def steps(principle: str | None) -> list[str]:
-    if not principle:
+def steps(apply_steps: str | None) -> list[str]:
+    if not apply_steps:
         return []
-    parts = re.split(r"(?:^|\s|；|;)\d+[.、．]\s*", principle)
+    parts = re.split(r"(?:^|\s|；|;)\d+[.、．]\s*", apply_steps)
     parts = [p.strip(" ；;。") for p in parts if p and p.strip(" ；;。")]
-    return parts or [principle.strip()]
+    return parts or [apply_steps.strip()]
 
 
 def guard(
@@ -106,25 +106,35 @@ def guard(
     if action in (EXP_UPDATE, EXP_REFUTE, EXP_CONFIRM) and target is None:
         return EXP_ADD, "target_id 不在候选里，按新增"
     if action == EXP_ADD and target is not None:
+        # Only the model's explicit add + target_id denotes a possible contradiction.
+        if target.exp_status != EXP_VERIFIED or card.has_evidence():
+            return EXP_ADD, "不符合相反关系的证据条件，另存候选"
         return "add_opposed", "没有证据的相反说法：新卡单独存为待验证"
     if action == EXP_REFUTE and not card.has_evidence():
-        return "add_opposed", "refute 但新卡片没有证据"
+        return EXP_ADD, "refute 但新卡片没有证据"
     if action in (EXP_UPDATE, EXP_REFUTE) and merged is not None:
-        n = len(steps(merged.get("principle")))
+        n = len(steps(merged.get("apply_steps")))
         if n > MAX_STEPS:
-            # T2 §5.2 的合并约束：principle ≤8 步（原为 5）。模型给的合并结果超了就是不合规的输出，
+            # T2 §5.2 的合并约束：apply_steps ≤8 步（原为 5）。模型给的合并结果超了就是不合规的输出，
             # 不写进已有卡片（否则卡片会越并越长，后续每次 update 都像在删步骤）。
-            return "add_opposed", f"合并结果 {n} 步，超过 {MAX_STEPS} 步的约束：按新增（待验证）"
+            return EXP_ADD, f"合并结果 {n} 步，超过 {MAX_STEPS} 步的约束：按新增（待验证）"
     if (
         action == EXP_UPDATE
         and target is not None
         and merged is not None
         and target.exp_status == EXP_VERIFIED
-        and card.exp_status != EXP_VERIFIED
-        and steps(merged.get("principle")) != steps(target.principle)
+        and (card.exp_status != EXP_VERIFIED or not card.has_evidence())
     ):
-        # T2 §5.2「已有卡片是 verified、新卡片不是 verified：不要改动 principle」
-        return "add_opposed", "未验证的新卡想改已验证卡片的做法：新卡单独存为待验证"
+        # A weaker update may only add exceptions and failed attempts.
+        for field in ("task", "problem", "apply_steps", "why", "validation"):
+            value = merged.get(field)
+            if value is None:
+                continue
+            prior = getattr(target, field)
+            if field == "apply_steps":
+                value, prior = steps(value), steps(prior)
+            if value != prior:
+                return EXP_ADD, "未验证的新卡试图改写已验证结论，单独存为待验证"
     return action, ""
 
 
@@ -176,6 +186,45 @@ def _archive_version(
     )
 
 
+def record_opposition(
+    store: ExperienceStore, ep: Episode, card: ExperienceCard, target: ExperienceCard
+) -> None:
+    """Link each opposed target to the one pending card for this draft."""
+    target.sources.append(
+        {
+            **_evidence(EXP_ADD, card, ep),
+            "note": "有成员提出相反说法（未验证）",
+            "opposed_by": card.id,
+        }
+    )
+    store.put_experience(target, expected_rev=target.rev)
+
+
+def _sync_evidence(
+    target: ExperienceCard, incoming: ExperienceCard, action: str, proposed: str | None
+) -> None:
+    """Keep the status, source and quoted result together, never mix two witnesses."""
+    if action == EXP_REFUTE:
+        # A failed run can invalidate the old solution without proving a replacement.
+        if not incoming.has_evidence():
+            target.exp_status, target.signal, target.validation = EXP_CANDIDATE, "none", None
+            return
+    elif incoming.exp_status != EXP_VERIFIED or not incoming.has_evidence():
+        # A failure added to a boundary cannot confirm or invalidate the original solution.
+        if target.exp_status != EXP_CANDIDATE and not target.has_evidence():
+            target.exp_status, target.signal, target.validation = EXP_CANDIDATE, "none", None
+        return
+    elif (
+        target.exp_status == EXP_VERIFIED
+        and target.has_evidence()
+        and (action == EXP_CONFIRM or proposed != incoming.validation)
+    ):
+        return
+    target.exp_status = incoming.exp_status
+    target.signal = incoming.signal
+    target.validation = incoming.validation
+
+
 def apply(
     store: ExperienceStore,
     ep: Episode,
@@ -196,31 +245,23 @@ def apply(
     for topic_id in ep.topic_ids:
         if topic_id not in card.topic_ids:
             card.topic_ids.append(topic_id)
-    signaled = card.signal not in ("", "none", None)
+    signaled = card.has_evidence()
 
     if action in (EXP_ADD, "add_opposed"):
         card.confidence = CONF_NEW
-        if action == "add_opposed":
-            card.exp_status = EXP_CANDIDATE if card.exp_status == EXP_VERIFIED else card.exp_status
+        if action == "add_opposed" or not signaled:
+            card.exp_status = EXP_CANDIDATE
         card.last_supported_at = card.time if signaled else ""
         card.sources = [_evidence(EXP_ADD, card, ep)]
         out = {
             "op": action,
             "id": card.id,
-            "task_intent": card.task_intent,
+            "task_intent": card.task,
             "confidence": card.confidence,
             "reason": reason,
         }
         if action == "add_opposed" and target is not None:
-            # 先条件写被反对的那张卡：撞了就整体重判，不会留下一张多出来的新卡
-            target.sources.append(
-                {
-                    **_evidence(EXP_ADD, card, ep),
-                    "note": "有成员提出相反说法（未验证）",
-                    "opposed_by": card.id,
-                }
-            )
-            store.put_experience(target, expected_rev=target.rev)
+            record_opposition(store, ep, card, target)
             out["opposes"] = target.id
         store.put_experience(card)
         return out
@@ -241,18 +282,13 @@ def apply(
             k.confidence = _clip(k.confidence + 0.05)
     elif action in (EXP_UPDATE, EXP_REFUTE):
         _archive_version(store, k, reason, ev["message_id"])
-        for f in CARD_FIELDS:
-            if merged and f in merged and merged[f] is not None:
+        for f in MERGE_CARD_FIELDS:
+            if f != "validation" and merged and f in merged and merged[f] is not None:
                 setattr(k, f, merged[f])
-        allowed = set(card.anchors) | set(target.anchors)
-        k.anchors = [a for a in k.anchors if a in allowed][:MAX_ANCHORS]
         k.version += 1
         k.confidence = _clip(k.confidence + (0.10 if action == EXP_UPDATE else -0.20))
-        if action == EXP_REFUTE and card.validation:
-            k.validation = card.validation
 
-    if k.exp_status == EXP_CANDIDATE and action in (EXP_CONFIRM, EXP_UPDATE) and signaled:
-        k.exp_status = EXP_VERIFIED
+    _sync_evidence(k, card, action, (merged or {}).get("validation"))
     if action in (EXP_UPDATE, EXP_REFUTE) or (action == EXP_CONFIRM and signaled):
         k.last_supported_at = card.time
     if k.confidence < CONF_MIN:
@@ -265,7 +301,7 @@ def apply(
     return {
         "op": action,
         "id": k.id,
-        "task_intent": k.task_intent,
+        "task_intent": k.task,
         "confidence": k.confidence,
         "delta": round(k.confidence - before, 4),
         "version": k.version,

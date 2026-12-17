@@ -7,9 +7,8 @@ from zoneinfo import ZoneInfo
 
 from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.item import TimeRange, TopicFilter
-
-
-ENTRY_FIELDS = {"decision": "decisions", "experience": "experiences", "timeline": "timeline"}
+from memos.project_dbs.postgres_rows import TOPIC_FIELDS as ENTRY_FIELDS
+from memos.project_memory.types import MERGE_CARD_FIELDS
 
 
 def budget(seconds: float) -> float:
@@ -166,17 +165,7 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
             data["lifecycle"] = "stale" if stale else "active"
         if full:
             card = data["card"]
-            data["card"] = {
-                field: card.get(field)
-                for field in (
-                    "task_intent",
-                    "problem",
-                    "technical_context",
-                    "failed_shape",
-                    "principle",
-                    "validation",
-                )
-            }
+            data["card"] = {field: card.get(field) for field in MERGE_CARD_FIELDS}
             data["card"]["anchors"] = card.get("anchors") or []
             data["sources"] = experience_sources(data.get("sources", []))
         else:

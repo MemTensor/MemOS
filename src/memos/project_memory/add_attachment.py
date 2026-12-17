@@ -9,6 +9,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.item import TopicChangeSet
 from memos.project_dbs.postgres_writer import write_change_set
 
@@ -22,9 +23,10 @@ from .add_commit import (
     _write_staged_updates,
 )
 from .add_extraction import jsonable
-from .add_layout import current_schema, load_topics, mark_topics, topic_create
+from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
+from .config import all_decisions, experience_topic_mode
 from .entry_recall import recall_entries
 
 
@@ -34,16 +36,7 @@ def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
     episode_ids = [ep["id"] for group in assignments for ep in group["episodes"]]
     # Only Topics that still exist count: another storage client may have deleted a Topic
     # without trimming the Episode's array, and an assignment aimed at it is already gone.
-    cur.execute(
-        """SELECT e.id, ARRAY(SELECT t.id FROM topics t
-                              WHERE t.id = ANY(e.topic_ids) AND t.space_id = e.space_id) AS topic_ids
-           FROM episodes e
-           JOIN add_jobs j ON j.episode_id=e.id
-           JOIN spaces s ON s.id=e.space_id
-           WHERE e.space_id=%s AND e.id=ANY(%s)
-             AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)""",
-        (plan["space_id"], episode_ids),
-    )
+    cur.execute(sql.BOUND_ASSIGNMENTS, (plan["space_id"], episode_ids))
     bound = {row["id"]: list(row["topic_ids"] or []) for row in cur.fetchall()}
     surviving = []
     for assignment in assignments:
@@ -56,12 +49,7 @@ def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
 
 def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
     """Retire invalid work under the caller's Space lock, preserving other jobs and receipts."""
-    cur.execute(
-        """SELECT episode_id, organize_result->'formation_plan' AS plan FROM add_jobs
-           WHERE space_id=%s AND organize_result ? 'formation_plan'
-           ORDER BY episode_id FOR UPDATE""",
-        (space_id,),
-    )
+    cur.execute(sql.FORMATION_PLANS, (space_id,))
     pending = []
     for row in cur.fetchall():
         plan = row["plan"]
@@ -80,9 +68,7 @@ def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
                 tid for tid in batch["created_topic_ids"] if tid in targets
             ]
             cur.execute(
-                """UPDATE add_jobs SET organize_result=(organize_result - 'formation_plan') || %s::jsonb
-                   WHERE episode_id=%s AND space_id=%s
-                     AND organize_result->'formation_plan'->'attachment'->>'key'=%s""",
+                sql.RECONCILE_PLAN,
                 (
                     json_value({"formation_plan": plan} if kept else {}),
                     row["episode_id"],
@@ -99,22 +85,16 @@ def pending_formation_plans(store: PostgresAddStore, space_id: str | None = None
     """Discover detached work, including invalidated targets deleted by other storage clients."""
     if space_id is None:
         with store.transaction(readonly=True) as cur:
-            cur.execute("""SELECT DISTINCT space_id FROM add_jobs
-                           WHERE organize_result ? 'formation_plan' ORDER BY space_id""")
+            cur.execute(sql.FORMATION_SPACES)
             spaces = [row["space_id"] for row in cur.fetchall()]
         return [plan for space in spaces for plan in pending_formation_plans(store, space)]
     with store.transaction() as cur:
-        cur.execute(
-            """SELECT id FROM spaces WHERE id=%s AND EXISTS(
-                   SELECT 1 FROM add_jobs WHERE space_id=%s AND organize_result ? 'formation_plan')
-               FOR UPDATE""",
-            (space_id, space_id),
-        )
+        cur.execute(sql.HAS_FORMATION_PLAN, (space_id, space_id))
         return reconcile_formation_plans(cur, space_id) if cur.fetchone() else []
 
 
 def _snapshots(cur: Any, space: str, ids: list[str]) -> dict:
-    rows = load_topics(cur, "t.space_id = %s AND t.id = ANY(%s::text[])", (space, ids))
+    rows = load_space_topics(cur, space, ids)
     return {row["id"]: jsonable({k: v for k, v in row.items() if k != "embedding"}) for row in rows}
 
 
@@ -143,7 +123,8 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
     return out
 
 
-_RECALL_KINDS = frozenset({"decision", "experience"})
+def _needs_recall(kind: str | None) -> bool:
+    return kind == "experience" or (kind == "decision" and not all_decisions())
 
 
 def _recall_queries(plan: dict) -> dict[str, str]:
@@ -152,7 +133,9 @@ def _recall_queries(plan: dict) -> dict[str, str]:
     for assignment in plan["assignments"]:
         for episode in assignment["episodes"]:
             for draft in episode.get("drafts") or []:
-                if draft.get("kind") in _RECALL_KINDS:
+                if draft.get("committed") or draft.get("retry_entry_ids"):
+                    continue
+                if _needs_recall(draft.get("kind")):
                     text = " ".join(
                         part for part in (draft.get("content"), draft.get("quote")) if part
                     )
@@ -168,24 +151,67 @@ def _attach_recall(
     schema = current_schema(cur)
     space = plan["space_id"]
     homes = set()
+    assigned: dict[str, list[str]] = {}
     for assignment in plan["assignments"]:
+        for episode in assignment["episodes"]:
+            for draft in episode.get("drafts") or []:
+                if draft["kind"] == "experience" and not draft.get("committed"):
+                    assigned.setdefault(draft["draft_id"], []).append(assignment["topic"]["id"])
+    if assigned:
+        plan["experience_mode"] = experience_topic_mode()
+    processed = set()
+    for assignment in plan["assignments"]:
+        assignment.pop("recall", None)
         topic_id = assignment["topic"]["id"]
         recalled: dict[str, list[str]] = {}
         for episode in assignment["episodes"]:
             # An Episode may be filed under several Topics; its entries live under all of them.
             scope = list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
             for draft in episode.get("drafts") or []:
-                if draft.get("kind") not in _RECALL_KINDS:
+                if not _needs_recall(draft.get("kind")):
                     continue
-                rows = recall_entries(
-                    cur,
-                    schema=schema,
-                    space_id=space,
-                    draft=draft,
-                    topic_ids=scope,
-                    episode=episode,
-                    query_vector=vectors.get(draft["draft_id"]),
-                )
+                did = draft["draft_id"]
+                if draft.get("committed") or did in processed:
+                    continue
+                if draft["kind"] == "experience":
+                    processed.add(did)
+                    if retry_ids := draft.get("retry_entry_ids"):
+                        # A changed rank must not orphan a failed cross-Topic update.
+                        cur.execute(
+                            sql.retry_experiences(schema),
+                            (space, retry_ids),
+                        )
+                        rows = cur.fetchall()
+                    else:
+                        groups = (
+                            ["assigned", "other"]
+                            if plan["experience_mode"] == "recall"
+                            else ["other"]
+                        )
+                        rows = [
+                            row
+                            for group in groups
+                            for row in recall_entries(
+                                cur,
+                                schema=schema,
+                                space_id=space,
+                                draft=draft,
+                                topic_ids=assigned[did],
+                                episode=episode,
+                                query_vector=vectors.get(did),
+                                experience_scope=group,
+                            )
+                        ]
+                else:
+                    rows = recall_entries(
+                        cur,
+                        schema=schema,
+                        space_id=space,
+                        draft=draft,
+                        topic_ids=scope,
+                        episode=episode,
+                        query_vector=vectors.get(did),
+                    )
                 recalled[draft["draft_id"]] = [row["id"] for row in rows]
                 homes.update(topic for row in rows for topic in row["topic_ids"])
         if recalled:
@@ -265,11 +291,7 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str], carrier_id: str |
         # the carrier's S4 commits the entries (then their receipts are written too).
         owned = [eid for eid in eids if carrier_id is None or eid == carrier_id]
         if owned:
-            cur.execute(
-                """UPDATE episodes SET topic_ids = ARRAY(SELECT DISTINCT unnest(topic_ids || %s::text[]))
-                   WHERE id = ANY(%s)""",
-                ([tid], owned),
-            )
+            cur.execute(sql.BIND_EPISODES, ([tid], owned))
     snapshots = _snapshots(cur, space, list(ids.values()))
     for assignment in plan["assignments"]:
         assignment["topic"] = snapshots[ids[assignment["topic"]["id"]]]
@@ -362,11 +384,7 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         )
         _advance_formation(cur, space, now)
     field = "topic_plan" if carrier_id else "formation_plan"
-    cur.execute(
-        """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
-           WHERE episode_id = %s""",
-        (json_value({field: out}), owner),
-    )
+    cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({field: out}), owner))
     return out
 
 

@@ -9,11 +9,23 @@ from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.postgres_writer import merge_anchors
 
 from .add_evidence import anchor_keys
+from .judge import NO, ModelError
 from .types import as_list, time_key
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from .types import DecisionDraft
+
+
+def rejected_keys(judge: Callable, scope: str, state: dict, questions: dict) -> set[str]:
+    """Only an explicit no excludes a merge candidate or blocks a proposal."""
+    try:
+        answers = judge(scope, state, questions) or {}
+    except ModelError:
+        return set()
+    return {key for key in questions if getattr(answers.get(key), "value", None) == NO}
 
 
 def _iso_utc(value: Any) -> str:
@@ -63,8 +75,8 @@ def draft_source(draft: DecisionDraft, episode: dict) -> dict:
     }
 
 
-def citation_keys(citations: Any, *topics: dict) -> list[str]:
-    """The anchor keys behind cited observations, stored as an entry's `extra.anchor_keys`.
+def cited_anchors(citations: Any, *topics: dict) -> Iterator[dict]:
+    """Resolve cited observations to their original anchors.
 
     Citations are observation ids, which only resolve inside the Episode that observed them;
     the keys are what an entry of another Episode can intersect during cross-Topic recall.
@@ -72,8 +84,7 @@ def citation_keys(citations: Any, *topics: dict) -> list[str]:
     Topic and, for a recalled entry, the Topic it lives in)."""
     wanted = {str(item) for item in citations or [] if item}
     if not wanted:
-        return []
-    keys: set[str] = set()
+        return
     for topic in topics:
         for anchor in topic.get("anchors") or []:
             if not isinstance(anchor, dict):
@@ -83,11 +94,17 @@ def citation_keys(citations: Any, *topics: dict) -> list[str]:
                 for item in (anchor.get("observation_id"), *(anchor.get("observation_ids") or []))
                 if item
             }
-            if not ids & wanted:
-                continue
-            key = anchor.get("key") or next(iter(anchor_keys([anchor])), None)
-            if key:
-                keys.add(str(key))
+            if ids & wanted:
+                yield anchor
+
+
+def citation_keys(citations: Any, *topics: dict) -> list[str]:
+    """Search keys are independent of the limit on displayed code locations."""
+    keys: set[str] = set()
+    for anchor in cited_anchors(citations, *topics):
+        key = anchor.get("key") or next(iter(anchor_keys([anchor])), None)
+        if key:
+            keys.add(str(key))
     return sorted(keys)
 
 

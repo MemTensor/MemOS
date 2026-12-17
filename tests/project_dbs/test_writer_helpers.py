@@ -56,7 +56,7 @@ def test_anchor_keys_use_key_or_canonical_json():
 
 
 def test_experience_content_joins_card_parts_and_caps_length():
-    card = ExperienceCard(task_intent="导出", problem="", principle="先读代码")
+    card = ExperienceCard(task="导出", problem="", apply_steps="先读代码")
     assert experience_content(card) == "导出｜先读代码"
-    long = ExperienceCard(task_intent="导" * 300, problem="出" * 300, principle="z")
+    long = ExperienceCard(task="导" * 300, problem="出" * 300, apply_steps="z")
     assert count_units(experience_content(long)) <= LIMITS.experience

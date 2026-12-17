@@ -10,19 +10,20 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from difflib import SequenceMatcher
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
-from memos.project_memory.add_evidence import field_texts, source_ref
+from memos.project_memory import decision_prompts
+from memos.project_memory.add_evidence import OMISSION, field_texts, source_ref
+from memos.project_memory.config import all_decisions
+from memos.project_memory.judge import answered_yes, noul
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from memos.project_memory.judge import Answer
-
-
-Judge = "Callable[[str, dict, dict], dict[str, Answer]] | None"
 
 _QUOTE_SCOPE = "episode.quote.semantic"
 _CONTENT_SCOPE = "episode.content.witnessed"
@@ -35,25 +36,19 @@ _CONTENT_QUESTION = """结论里出现了见证材料没有直接写出的取值
 见证材料是否支持这些取值？同一取值的不同写法算支持，例如 500ms 与 500 ms、1.0 与 1、全角与半角标点。
 结论：{content}"""
 
+_TIMELINE_QUOTE_QUESTION = """消息与引文是否报告同一对象、同一阶段和相同范围的结果？只允许不改变事实的表述差异。计划与完成、提交与合并、局部与全部不等价。引文：{quote}"""
+
+_TIMELINE_CONTENT_QUESTION = """结论中需要核对的取值为 {missing}。见证材料是否支持这些值属于该对象的这次结果？只接受相同含义的写法差异。别的对象、历史值、计划值或不同验证范围不能作为依据。
+结论：{content}"""
+
 _VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{validation}
-本段 Episode 的 Agent 回复或工具输出里是否有这个验证结果？只在经验笔记里提到、没有实际执行结果
-记录的不算。"""
+请核对本条做法、适用条件和实际结果。只有对应的执行结果或明确确认才能作证。
+无关测试、未执行的建议、经验笔记里的自述均不算。失败结果不能证明修复有效。用户确认须有用户原话。"""
 
 
 def _scope(base: str, kind: str | None) -> str:
     """One scope per draft kind: `SCOPE_GROUP` routes decision / experience / timeline apart."""
     return f"{base}.{kind}" if kind else base
-
-
-def _noul(question: str) -> dict[str, Any]:
-    return {"type": "noul", "question": question}
-
-
-def _yes(answers: dict[str, Answer], key: str, default: bool) -> bool:
-    answer = answers.get(key)
-    if answer is None or answer.value == "unsure":
-        return default
-    return answer.is_yes
 
 
 def quote_meaning(
@@ -77,11 +72,17 @@ def quote_meaning(
     ]
     if not fields:
         return None
+    question = _TIMELINE_QUOTE_QUESTION if kind == "timeline" else _QUOTE_QUESTION
+    decision = kind == "decision" and all_decisions()
     questions = {
-        "same": _noul(_QUOTE_QUESTION.format(quote=quote[:400])),
+        "same": noul(
+            decision_prompts.SAME_QUOTE if decision else question.format(quote=quote[:400])
+        ),
         "field": {
             "type": "choice",
-            "question": "这句引文出自材料的哪个字段？",
+            "question": decision_prompts.QUOTE_FIELD
+            if decision
+            else "这句引文出自材料的哪个字段？",
             "criteria": {pointer: text[:200] for pointer, text in fields},
         },
     }
@@ -93,7 +94,7 @@ def quote_meaning(
         },
         questions,
     )
-    if not _yes(answers, "same", True):
+    if not answered_yes(answers, "same", default=True):
         return None
     chosen = answers.get("field")
     pointer = chosen.value if chosen is not None else ""
@@ -146,16 +147,19 @@ def content_witnessed(
     """
     if judge is None:
         return False
+    question = _TIMELINE_CONTENT_QUESTION if kind == "timeline" else _CONTENT_QUESTION
     answers = judge(
         _scope(_CONTENT_SCOPE, kind),
         {"content": content[:800], "witness": witness[:4000]},
         {
-            "faithful": _noul(
-                _CONTENT_QUESTION.format(missing="、".join(missing or []), content=content[:800])
+            "faithful": noul(
+                decision_prompts.SUPPORTED_VALUES.format(missing=", ".join(missing or []))
+                if kind == "decision" and all_decisions()
+                else question.format(missing="、".join(missing or []), content=content[:800])
             )
         },
     )
-    return _yes(answers, "faithful", False)
+    return answered_yes(answers, "faithful", default=False)
 
 
 def validation_witnessed(judge: Callable | None, validation: str, episode_text: str) -> bool:
@@ -165,20 +169,93 @@ def validation_witnessed(judge: Callable | None, validation: str, episode_text: 
     answers = judge(
         _VALIDATION_SCOPE,
         {"validation": validation, "episode": episode_text[:6000]},
-        {"witnessed": _noul(_VALIDATION_QUESTION.format(validation=validation))},
+        {"witnessed": noul(_VALIDATION_QUESTION.format(validation=validation))},
     )
-    return _yes(answers, "witnessed", False)
+    return answered_yes(answers, "witnessed", default=False)
+
+
+_WINDOW = 16
+_CONTEXT_CHARS = 6000
+
+
+def _validation_context(
+    validations: dict[str, dict], sources: list[tuple[str, str, str]]
+) -> list[dict]:
+    """Locate each claim by unique fragments, then share the context budget across the batch."""
+    # A newline separates fields and cannot occur inside a whitespace-normalized fragment.
+    lines = [" ".join(text.split()) for _, _, text in sources]
+    corpus = "\n".join(lines)
+    starts = []
+    offset = 0
+    for line in lines:
+        starts.append(offset)
+        offset += len(line) + 1
+
+    ranges = []
+    allowance = _CONTEXT_CHARS // len(validations)
+    for key, card in validations.items():
+        claim = " ".join(card["validation"].split())
+        fragments = {
+            part[i : i + _WINDOW]
+            for part in (piece.strip() for piece in claim.split(OMISSION))
+            if part
+            for i in range(max(1, len(part) - _WINDOW + 1))
+        }
+        hits: dict[str, list[int]] = {}
+        for fragment in fragments:
+            pos = corpus.find(fragment)
+            if pos < 0 or corpus.find(fragment, pos + 1) >= 0:
+                continue
+            mid = sources[bisect_right(starts, pos) - 1][0]
+            hits.setdefault(mid, []).append(pos)
+        best = max(map(len, hits.values()), default=0)
+        winners = [sorted(points) for points in hits.values() if len(points) == best]
+        for points in winners or [[0]]:
+            # A single tool response may have the command and result far apart.
+            centers = [points[0]]
+            for prev, pos in pairwise(points):
+                if pos - prev > _WINDOW:
+                    centers.append(pos)
+            size = allowance // max(1, len(winners)) // len(centers)
+            for center in centers:
+                start = max(0, min(center - size // 2, len(corpus) - size))
+                ranges.append((start, start + size, key))
+
+    # Keep the draft association even when two windows share the same excerpt.
+    excerpts = []
+    end = -1
+    for left, right, key in sorted(ranges):
+        if left > end:
+            excerpts.append({"draft_ids": [key], "text": corpus[left:right], "offset": left})
+        else:
+            last = excerpts[-1]
+            if key not in last["draft_ids"]:
+                last["draft_ids"].append(key)
+            last["text"] += corpus[end:right]
+        end = max(end, right)
+    for excerpt in excerpts:
+        start = min(len(corpus), excerpt.pop("offset"))
+        first = bisect_right(starts, start) - 1
+        count = excerpt["text"].count("\n") + 1
+        excerpt["line_roles"] = [role for _, role, _ in sources[first : first + count]]
+    return excerpts
 
 
 def validation_witnessed_many(
-    judge: Callable | None, validations: dict[str, str], episode_text: str
+    judge: Callable, validations: dict[str, dict], sources: list[tuple[str, str, str]]
 ) -> dict[str, bool]:
-    """Answer several validation questions in one judge call, keyed by their draft id."""
-    if judge is None or not validations:
+    """Ask once for unmatched results only, with the relevant operations and outcomes."""
+    if not validations or not sources:
         return dict.fromkeys(validations, False)
     questions = {
-        f"witnessed:{key}": _noul(_VALIDATION_QUESTION.format(validation=text))
-        for key, text in validations.items()
+        f"witnessed:{key}": noul(
+            _VALIDATION_QUESTION.format(validation=card["validation"])
+            + f" 只核对 draft_ids 包含 {key} 的材料。结果是否支持本条做法及其所述结果？"
+            + f" 做法：{card.get('apply_steps') or ''}。条件：{card.get('apply_conditions') or ''}。"
+            + f" 声明状态：{card.get('status') or ''}。来源：{card.get('signal') or ''}。"
+        )
+        for key, card in validations.items()
     }
-    answers = judge(_VALIDATION_SCOPE, {"episode": episode_text[:6000]}, questions)
-    return {key: _yes(answers, f"witnessed:{key}", False) for key in validations}
+    context = _validation_context(validations, sources)
+    answers = judge(_VALIDATION_SCOPE, {"episode": context}, questions)
+    return {key: answered_yes(answers, f"witnessed:{key}", default=False) for key in validations}

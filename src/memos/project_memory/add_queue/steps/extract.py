@@ -158,7 +158,7 @@ class ExtractStep(AddStep):
             for episode in assignment.get("episodes") or []:
                 for draft in episode.get("drafts") or []:
                     draft_id = draft.get("draft_id")
-                    if draft_id in reasons:
+                    if draft_id in reasons and draft_id not in repaired:
                         repaired[draft_id] = repair_draft(self.ctx.hub, draft, reasons[draft_id])
         for assignment in plan.get("assignments") or []:
             for episode in assignment.get("episodes") or []:

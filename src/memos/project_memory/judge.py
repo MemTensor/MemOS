@@ -30,7 +30,8 @@ import requests
 
 from memos.llms.usage import CHAT, expect_usage
 
-from .config import jev_configs
+from .config import all_decisions, decision_partial_enabled, decision_selection_enabled, jev_configs
+from .decision_prompts import CHECK, CHECK_SCOPES
 from .prompts import JUDGE_LLM
 
 
@@ -60,6 +61,8 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.assign": "topic",
     "episode.assign.batch": "topic",
     "episode.formation.gate": "topic",
+    "dec.select": "merge.decision",
+    "dec.retained": "merge.decision",
     "dec.explicit_change": "merge.decision",
     "dec.same_object": "merge.decision",
     "dec.relevant": "merge.decision",
@@ -90,6 +93,17 @@ class Answer:
         return self.value == YES
 
 
+def noul(question: str) -> dict[str, str]:
+    """Build a yes/no/unsure question for the configured judge."""
+    return {"type": "noul", "question": question}
+
+
+def answered_yes(answers: Mapping[str, Answer], key: str, *, default: bool) -> bool:
+    """Use the caller's fallback only for missing or uncertain answers."""
+    answer = answers.get(key)
+    return default if answer is None or answer.value == UNSURE else answer.is_yes
+
+
 class ModelError(RuntimeError):
     """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
 
@@ -101,13 +115,35 @@ class Backend(Protocol):
 
     def generate(
         self, scope: str, prompt: str, inputs: Any, placeholders: dict[str, str] | None = None
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any] | list[dict[str, Any]]: ...
 
 
 # ── 解析 ───────────────────────────────────────────────────────────────────
 
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ModelError("Duplicate Decision JSON field")
+    return fields
+
+
+def _invalid_number(value: str) -> None:
+    raise ModelError("Non-finite Decision JSON number")
+
+
+def _decision_json(text: str) -> dict[str, Any]:
+    """Never rescue a nested answer from a truncated or ambiguous write plan."""
+    body = text.strip()
+    if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body, re.DOTALL):
+        body = fenced.group(1)
+    result = json.loads(body, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+    if not isinstance(result, dict):
+        raise ModelError("Expected one complete Decision JSON object")
+    return result
 
 
 def parse_json(text: str) -> dict[str, Any]:
@@ -141,7 +177,10 @@ def parse_json(text: str) -> dict[str, Any]:
 
 
 def split_prompt(prompt: str) -> tuple[str, str]:
-    """「[系统] … [用户] …」两段式提示词拆成 system / user 两条消息；没有标记就整段作 user。"""
+    """Split [system]/[user] or [系统]/[用户] templates. Unmarked text is a user message."""
+    if prompt.startswith("[system]\n") and "\n[user]\n" in prompt:
+        system, user = prompt.removeprefix("[system]\n").split("\n[user]\n", 1)
+        return system.strip(), user.strip()
     if "[用户]" in prompt:
         sys_part, user_part = prompt.split("[用户]", 1)
         return sys_part.replace("[系统]", "", 1).strip(), user_part.strip()
@@ -185,18 +224,30 @@ class LLMBackend:
         self.llm = llm
         self.retries = retries
 
-    def _call(self, scope: str, system: str, user: str) -> dict[str, Any]:
+    def _call(self, scope: str, system: str, user: str) -> dict[str, Any] | list[dict[str, Any]]:
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
         last: Exception | None = None
         model = getattr(getattr(self.llm, "config", None), "model_name_or_path", None)
-        for _ in range(self.retries + 1):
+        strict = scope == "dec.select" or (
+            scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
+        )
+        # dec.select also validates the whole graph and retries there, once.
+        attempts = 1 if scope == "dec.select" else self.retries + 1
+        for _ in range(attempts):
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
                 with expect_usage(CHAT, model if isinstance(model, str) else None):
                     raw = self.llm.generate(messages)
+                if strict:
+                    return _decision_json(raw)
+                if scope == "exp.merge":
+                    result = json.loads(_FENCE.sub("", raw.strip()))
+                    if not isinstance(result, list) or not result:
+                        raise ModelError("exp.merge requires a non-empty array")
+                    return result
                 return parse_json(raw)
             except Exception as e:
                 last = e
@@ -206,16 +257,28 @@ class LLMBackend:
     def answer(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
     ) -> dict[str, Answer]:
-        system, user = split_prompt(
-            fill(
-                JUDGE_LLM, {"{state}": to_json_text(state), "{questions}": to_json_text(questions)}
+        if scope == "dec.select":
+            from .decision_select import expand_selection, selection_prompt
+
+            system, user = selection_prompt(state)
+            return to_answers(
+                expand_selection(self._call(scope, system, user), questions), questions
             )
-        )
+        if scope in CHECK_SCOPES and all_decisions():
+            system = CHECK
+            user = to_json_text({"evidence": state, "questions": questions})
+        else:
+            system, user = split_prompt(
+                fill(
+                    JUDGE_LLM,
+                    {"{state}": to_json_text(state), "{questions}": to_json_text(questions)},
+                )
+            )
         return to_answers(self._call(scope, system, user), questions)
 
     def generate(
         self, scope: str, prompt: str, inputs: Any, placeholders: dict[str, str] | None = None
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | list[dict[str, Any]]:
         ph = dict(placeholders or {})
         if inputs is not None:
             ph.setdefault("{inputs}", to_json_text(inputs))
@@ -257,11 +320,25 @@ class JevBackend:
         try:
             response = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
             response.raise_for_status()
-            payload = response.json()
+            if scope == "dec.select":
+                payload = response.json(
+                    object_pairs_hook=_unique_fields, parse_constant=_invalid_number
+                )
+            else:
+                payload = response.json()
         except Exception as exc:  # network, status, non-JSON body
             raise ModelError(f"Jev 判定失败（{scope}）：{exc}") from exc
         if not isinstance(payload, dict):
             raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
+        if scope == "dec.select":
+            answers = payload.get("answers", payload)
+            if not isinstance(answers, dict):
+                raise ModelError("dec.select expects an answer map")
+            for key in questions:
+                answer = answers.get(key)
+                choice = answer.get("choice") if isinstance(answer, dict) else answer
+                if choice is not None and not isinstance(choice, str):
+                    raise ModelError("dec.select expects a string choice")
         return to_answers(payload, questions)
 
     def generate(self, scope, prompt, inputs, placeholders=None):
@@ -479,7 +556,7 @@ class ModelHub:
         prompt: str,
         inputs: Any | None = None,
         placeholders: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | list[dict[str, Any]]:
         return self._require(self.llm_backend).generate(scope, prompt, inputs, placeholders)
 
 

@@ -22,15 +22,69 @@ from memos.project_dbs.item import (
     TopicCreate,
     TopicUpdate,
 )
-from memos.project_dbs.postgres_writer import stable_entry_id, write_change_set
+from memos.project_dbs.postgres_writer import (
+    stable_entry_id,
+    write_change_set,
+    write_unfiled_entries,
+)
 
 
 T0 = datetime(2026, 11, 1, tzinfo=timezone.utc)
-CARD = {"task_intent": "导出", "problem": "丢行", "principle": "先读代码"}
+CARD = {"task": "导出", "problem": "丢行", "apply_steps": "先读代码"}
 
 
 def at(minutes: float) -> datetime:
     return T0 + timedelta(minutes=minutes)
+
+
+def test_unfiled_writer_returns_only_top_level_ids_in_order(pg_db):
+    space = pg_db.create_space("unfiled", "ids")
+    entries = [
+        Decision(
+            content="First",
+            chat_time=at(1),
+            user_ids=["alice"],
+            conflicts=[ConflictCard(content="Other", chat_time=at(2), user_ids=["bob"])],
+        ),
+        Timeline(content="Second", chat_time=at(3), user_ids=[]),
+    ]
+    with pg_db._tx() as cur:
+        ids = write_unfiled_entries(cur, space.id, entries)
+    assert [pg_db.get_entry(key).content for key in ids] == ["First", "Second"]
+    assert pg_db.get_entry(ids[0]).conflicts[0].id not in ids
+
+
+def test_clear_space_deletes_unfiled_entries_only_in_that_space(pg_db):
+    space = pg_db.create_space("unfiled", "clear")
+    other = pg_db.create_space("unfiled", "keep")
+    with pg_db._tx() as cur:
+        for sid in (space.id, other.id):
+            write_unfiled_entries(
+                cur, sid, [Decision(content="Pool", chat_time=at(1), user_ids=[])]
+            )
+    pg_db.clear_space(space.id)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT space_id FROM project_memory.project_entries WHERE space_id=ANY(%s)",
+            ([space.id, other.id],),
+        )
+        assert cur.fetchall() == [(other.id,)]
+
+
+def test_unfiled_rows_left_by_an_older_clear_are_not_visible(pg_db):
+    space = pg_db.create_space("unfiled", "old-clear")
+    decision = Decision(content="Pool", chat_time=at(1), user_ids=[])
+    with pg_db._tx() as cur:
+        (old,) = write_unfiled_entries(cur, space.id, [decision])
+        cur.execute(
+            "UPDATE project_memory.spaces SET clear_time=clock_timestamp() WHERE id=%s",
+            (space.id,),
+        )
+        (new,) = write_unfiled_entries(cur, space.id, [decision])
+    assert pg_db.get_entry(old) is None
+    assert pg_db.get_entry(new).content == "Pool"
+    hits = pg_db.search_entries_by_fulltext(None, [space.id], "Pool")
+    assert [hit.entry.id for hit in hits] == [new]
 
 
 def _anchor(key, observation, **extra):
@@ -77,14 +131,14 @@ def topic(pg_db):
     pg_db.delete_space(space.id)
 
 
-def _lanes(pg_db, space, *updates, conn=None):
+def _lanes(pg_db, space, *updates, conn=None, failures=None):
     own = conn is None
     conn = conn or pg_db.pool.getconn()
     try:
         with conn.cursor() as cur:
             change = TopicChangeSet(space_id=space.id, accept_time=datetime.now(timezone.utc),
                                     updates=list(updates))  # fmt: skip
-            results = write_change_set(cur, change, entry_lanes=True)
+            results = write_change_set(cur, change, entry_lanes=True, failures=failures)
         if own:
             conn.commit()
         return results
@@ -173,15 +227,23 @@ def test_experience_updates_check_the_entry_row_version(pg_db, topic):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
     changed = stored.model_copy(
-        update={"extra": ExperienceExtra(card={**CARD, "principle": "先读代码再改"})}
+        update={"extra": ExperienceExtra(card={**CARD, "apply_steps": "先读代码再改"})}
     )
     _lanes(pg_db, space, _update(topic_id, upsert_entries=[changed]))
     (current,) = _entries(pg_db, topic_id).experiences
-    assert (current.version, current.extra.card.principle) == (stored.version + 1, "先读代码再改")
-    stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "principle": "旧"})})
-    with pytest.raises(VersionConflictError, match="experience"):
-        _lanes(pg_db, space, _update(topic_id, upsert_entries=[stale]))
-    assert _entries(pg_db, topic_id).experiences[0].extra.card.principle == "先读代码再改"
+    assert (current.version, current.extra.card.apply_steps) == (stored.version + 1, "先读代码再改")
+    stale = stored.model_copy(update={"extra": ExperienceExtra(card={**CARD, "apply_steps": "旧"})})
+    failures = []
+    _lanes(pg_db, space, _update(topic_id, upsert_entries=[stale]), failures=failures)
+    assert failures == [
+        {
+            "topic_id": topic_id,
+            "entry_type": "experience",
+            "entry_ids": [stored.id],
+            "reason": "version_conflict",
+        }
+    ]
+    assert _entries(pg_db, topic_id).experiences[0].extra.card.apply_steps == "先读代码再改"
 
 
 def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
@@ -213,29 +275,43 @@ def test_decisions_append_history_and_replace_conflicts(pg_db, topic):
     assert [c.content for c in decisions["另一条"].conflicts] == ["x"]
 
 
-def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic):
+@pytest.mark.parametrize("duplicate_id", [True, False])
+def test_a_failed_lane_rolls_back_to_its_savepoint(pg_db, topic, duplicate_id):
     space, topic_id = topic
     (stored,) = _entries(pg_db, topic_id).experiences
-    stale = stored.model_copy(update={"version": stored.version + 5})
+    from psycopg2.errors import DataException, UniqueViolation
+
+    # Stale versions now return individual failures. Force a real SQL error in the
+    # experience lane to verify its savepoint still protects earlier lanes.
+    duplicate = stored.model_copy(update={"id": stable_entry_id("experience", "duplicate")})
+    invalid = stored.model_copy(update={"embedding": [0.5]})
+    errors = [duplicate, duplicate] if duplicate_id else [invalid]
     conn = pg_db.pool.getconn()
     try:
         update = _update(
             topic_id,
             upsert_entries=[
                 Timeline(content="先写进展", chat_time=at(70), user_ids=[]),
-                stale,
+                *errors,
             ],
         )
-        with pytest.raises(VersionConflictError):
+        with pytest.raises(
+            UniqueViolation if duplicate_id else DataException,
+            match=None if duplicate_id else "dimensions",
+        ):
             _lanes(pg_db, space, update, conn=conn)
         with conn.cursor() as cur:  # the transaction is still usable after the lane's rollback
             cur.execute(
                 """SELECT count(*) FROM project_memory.project_entries
-                   WHERE topic_id = %s AND entry_type = 'timeline'""",
+                   WHERE %s = ANY(topic_ids) AND entry_type = 'timeline'""",
                 (topic_id,),
             )
             assert cur.fetchone()[0] == 2  # the timeline lane before it was applied
-            cur.execute("SELECT status FROM project_memory.project_entries WHERE topic_id = %s "
+            cur.execute(
+                "SELECT count(*) FROM project_memory.project_entries WHERE id = %s", (duplicate.id,)
+            )
+            assert cur.fetchone()[0] == 0
+            cur.execute("SELECT status FROM project_memory.project_entries WHERE %s = ANY(topic_ids) "
                         "AND status = %s", (topic_id, int(EntryStatus.CONFLICT)))  # fmt: skip
             assert len(cur.fetchall()) == 1
         conn.rollback()  # the caller decides: an Add stage rolls back and retries
