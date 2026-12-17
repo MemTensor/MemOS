@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from memos.project_dbs.postgres_writer import stable_entry_id
 
-from .merge_common import _extend, _timeline_sources, normalized_text
+from .add_evidence import statement_key
+from .merge_common import _extend, _timeline_sources
 
 
 def _timeline_refs(row: dict) -> tuple:
@@ -22,10 +23,6 @@ def _timeline_refs(row: dict) -> tuple:
     )
 
 
-def _statement(row: dict) -> str:
-    return normalized_text(row.get("content")).rstrip("。.!！")
-
-
 def prepare_timeline(
     topic: dict,
     episode: dict,
@@ -36,8 +33,8 @@ def prepare_timeline(
 ) -> bool:
     """Only a Timeline draft can append progress. Never suppress an independent
     delivery just because its text contains a rule or shares a Decision's source."""
-    text = _statement(draft)
-    if not text or any(_statement(row) == text for row in decisions):
+    text = statement_key(draft)
+    if not text or any(statement_key(row) == text for row in decisions):
         return False
     refs = _timeline_refs(draft)
     for row in topic.get("timeline") or []:
@@ -45,7 +42,7 @@ def prepare_timeline(
             continue
         if refs and _timeline_refs(row) == refs:
             return False
-        if row.get("episode_id") == episode["id"] and _statement(row) == text:
+        if row.get("episode_id") == episode["id"] and statement_key(row) == text:
             return False
     item = {
         "id": stable_entry_id("timeline", f"{topic['id']}:{draft['draft_id']}"),

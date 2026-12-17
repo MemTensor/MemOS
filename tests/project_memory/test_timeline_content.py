@@ -128,3 +128,65 @@ def test_unsure_is_not_proof_of_a_state_change():
     writer = Writer(_output(quote, quote))
     writer.judge = lambda scope, state, questions: {k: Answer(k, "unsure") for k in questions}
     assert not _extract(writer, "检查导出。", quote)["drafts"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_duplicate_reports_do_not_feed_formation_or_metadata(monkeypatch, mode):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    request_text = "导出采用 CSV。"
+    messages = [
+        row("choice", "user", request_text),
+        row("result", "assistant", "导出采用 CSV。导出服务已上线。"),
+        row("repeat", "assistant", "导出服务已上线。"),
+    ]
+    writer = Writer(
+        {
+            "episode_summary": "导出服务已上线。",
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "message_id": "choice",
+                    "quote": request_text,
+                    "content": request_text,
+                },
+                {
+                    "kind": "timeline",
+                    "message_id": "result",
+                    "quote": request_text,
+                    "content": "导出采用CSV",
+                },
+                {
+                    "kind": "timeline",
+                    "message_id": "result",
+                    "quote": "导出服务已上线。",
+                    "content": "导出服务已上线。",
+                },
+                {
+                    "kind": "timeline",
+                    "message_id": "repeat",
+                    "quote": "导出服务已上线。",
+                    "content": "导出服务已上线",
+                },
+            ],
+        }
+    )
+    result = extract_episode(writer, {"id": "ep"}, messages)
+    assert [(d["kind"], d["content"]) for d in result["drafts"]] == [
+        ("decision", request_text),
+        ("timeline", "导出服务已上线。"),
+    ]
+    assert result["dropped_drafts"] == 2
+
+
+def test_same_subject_can_reach_multiple_stages():
+    quote = "导出服务已提交评审，导出服务已通过评审。"
+    writer = Writer(
+        {
+            "episode_summary": "导出服务已通过评审。",
+            "drafts": [
+                {"kind": "timeline", "message_id": "result", "quote": text, "content": text}
+                for text in ["导出服务已提交评审", "导出服务已通过评审"]
+            ],
+        }
+    )
+    assert len(_extract(writer, "请跟进评审。", quote)["drafts"]) == 2

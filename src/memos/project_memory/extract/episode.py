@@ -15,7 +15,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
-from memos.project_memory.add_evidence import anchor_keys, collect_anchors, unwitnessed_tokens
+from memos.project_memory.add_evidence import (
+    anchor_keys,
+    collect_anchors,
+    statement_key,
+    unwitnessed_tokens,
+)
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions, enabled_entry_types
 from memos.project_memory.judge import ModelError
@@ -276,6 +281,28 @@ def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tup
             continue
         kept.append(draft)
     return kept, len(drafts) - len(kept)
+
+
+def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
+    """De-duplicate the complete Episode before repeated reports can qualify a new Topic."""
+    seen = {statement_key(d) for d in drafts if d["kind"] == "decision"}
+    kept = []
+    for draft in drafts:
+        if draft["kind"] == "timeline":
+            key = statement_key(draft)
+            if key in seen:
+                notes.append(
+                    {
+                        "kind": "timeline",
+                        "reason": "duplicate_statement",
+                        "message_id": draft["source_refs"][0]["message_id"],
+                        "content": draft["content"],
+                    }
+                )
+                continue
+            seen.add(key)
+        kept.append(draft)
+    return kept
 
 
 def _gate_timelines(
@@ -666,6 +693,9 @@ def extract_episode(
     _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=set(truncations))
     drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
+    distinct = _distinct_progress(drafts, notes)
+    dropped += len(drafts) - len(distinct)
+    drafts = distinct
     result.update(
         episode_summary=summary_text if drafts else "",
         drafts=drafts,
