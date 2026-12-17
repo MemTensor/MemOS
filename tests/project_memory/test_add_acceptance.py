@@ -637,3 +637,41 @@ def test_attachments_are_stored_and_loaded_with_the_episode(add_store):
         ("image", "pending"),
         ("file", "done"),
     ]
+
+
+def test_memory_tool_result_can_arrive_in_a_later_add_in_the_same_conversation(add_store):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    start = _request("start", "u1")
+    start.messages.append(
+        {
+            "role": "assistant",
+            "message_id": "a1",
+            "tool_calls": [
+                {
+                    "id": "mem",
+                    "type": "function",
+                    "function": {"name": "memos_search", "arguments": '{"query":"tests"}'},
+                },
+                {
+                    "id": "cmd",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": '{"cmd":"pytest"}'},
+                },
+            ],
+        }
+    )
+    accept.accept(start)
+    second = _request("next", "u2")
+    second.messages = [
+        {"role": "tool", "message_id": "retrieved", "tool_call_id": "mem", "content": "old result"},
+        {"role": "tool", "message_id": "kept", "tool_call_id": "cmd", "content": "tests passed"},
+    ]
+    assert [m.message_id for m in accept.accept(second).rows] == ["kept"]
+    other = _request("other", "u3", conversation_id="different")
+    other.messages = second.messages
+    assert [m.message_id for m in accept.accept(other).rows] == ["retrieved", "kept"]
+    agent = _request("agent", "u4")
+    agent.info = {"related_id": "another-agent"}
+    agent.messages = second.messages
+    assert [m.message_id for m in accept.accept(agent).rows] == ["retrieved", "kept"]
