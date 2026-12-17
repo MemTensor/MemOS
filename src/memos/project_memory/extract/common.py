@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import groupby
 from typing import Any
@@ -31,6 +32,7 @@ from memos.project_memory.config import all_decisions
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
+from .excerpts import at_boundaries, member_block
 
 
 def _speaker_role(member: dict, name: str) -> str | None:
@@ -85,8 +87,9 @@ def _shorten(text: str, limit: int) -> str:
         return text
     if limit <= len(_OMITTED):
         return ""
-    keep = (limit - len(_OMITTED)) // 2
-    return text[:keep] + _OMITTED + text[-keep:]
+    keep = limit - len(_OMITTED)
+    head = keep // 2
+    return text[:head] + _OMITTED + text[-(keep - head) :]
 
 
 def experience_notes(messages: list[dict]) -> list[dict]:
@@ -209,56 +212,192 @@ def _attachment_inputs(row: dict) -> list[dict]:
     return items
 
 
-def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
-    # Character budget accounts for JSON overhead and is conservative for CJK.
-    limit = max(256, budget * 2)
-    removed: list[str] = []
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
-    def size() -> int:
-        return len(json.dumps([prior, current], ensure_ascii=False, separators=(",", ":")))
 
-    if size() <= limit:
-        return removed
+def _fit_middle(text: str, target: int, minimum: int) -> str:
+    """Find the longest head and tail that fit, including JSON escapes."""
+    low, high = minimum, min(len(text) - 1, max(target, minimum))
+    result = _shorten(text, high)
+    if _json_size(result) - 2 <= target:
+        return result
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _json_size(_shorten(text, mid)) - 2 <= target:
+            low = mid
+        else:
+            high = mid - 1
+    return _shorten(text, low)
 
-    def attached(rows: list[dict]) -> list[tuple[dict, dict, str]]:
-        return [(row, item, "text") for row in rows for item in row.get("attachments", [])]
 
-    def bodies(rows: list[dict]) -> list[tuple[dict, dict, str]]:
-        return [(row, row, "content") for row in rows]
-
-    # Shortened first: the previous Episode, tool results, attachment text, then the Agent's
-    # and last the member's own words.
-    by_priority = (
-        bodies(prior)
-        + attached(prior)
-        + bodies([row for row in current if row["role"] == "tool"])
-        + attached(current)
-        + bodies([row for row in current if row["role"] in _ROLE_AGENT])
-        + bodies([row for row in current if row["role"] in _ROLE_MEMBER])
+def _member_excerpt(text: str, target: int, minimum: int) -> str:
+    # One gap keeps the evidence unambiguous. If no single structured block can
+    # absorb the cut, find paragraph or sentence boundaries around the middle.
+    size = _json_size(text) - 2
+    min_block = len(_OMITTED) + 2
+    start, end = member_block(text, size - target + min_block, min_block)
+    block = text[start:end]
+    outside = size - (_json_size(block) - 2)
+    floor = max(min_block, minimum - (len(text) - len(block)))
+    result = _fit_middle(block, target - outside, floor)
+    if _json_size(result) - 2 + outside > target:
+        return _fit_middle(text, target, minimum)
+    keep = len(result) - len(_OMITTED)
+    left, right = at_boundaries(
+        block[: keep // 2], block[-(keep - keep // 2) :], len(result) - floor
     )
-    for row, holder, key in by_priority:
-        excess = size() - limit
+    return text[:start] + left + _OMITTED + right + text[end:]
+
+
+@dataclass
+class _InputText:
+    message_id: str
+    holder: dict
+    key: str
+    original: str | None = None
+
+    @property
+    def minimum(self) -> int:
+        # Reuse the Topic summary setting as a character floor (including the
+        # omission marker). Even a very small override must leave both ends.
+        return max(LIMITS.topic_summary, len(_OMITTED) + 2)
+
+    def size(self) -> int:
+        return _json_size(self.holder[self.key]) - 2  # exclude the surrounding quotes
+
+    def clip(self, target: int) -> int:
+        """Return the actual saving in compact JSON characters, including escapes."""
+        text = self.holder[self.key]
+        size = self.size()
+        if size <= target or len(text) <= self.minimum:
+            return 0
+        if self.holder.get("role") in _ROLE_MEMBER:
+            # The priority pass may trim a member again after the half-window cap.
+            # Always recut the original so the excerpt has only one omission.
+            self.original = self.original or text
+            result = _member_excerpt(self.original, target, self.minimum)
+        else:
+            result = _fit_middle(text, target, self.minimum)
+        self.holder[self.key] = result
+        return size - (_json_size(result) - 2)
+
+
+def _group_fields(rows: list[dict], roles: set[str] | None) -> list[_InputText]:
+    if roles is None:
+        return [
+            _InputText(row["id"], item, "text")
+            for row in rows
+            for item in row.get("attachments", [])
+        ]
+    return [_InputText(row["id"], row, "content") for row in rows if row["role"] in roles]
+
+
+def _drop_group(
+    rows: list[dict], roles: set[str] | None, excess: int, changed: dict[str, None]
+) -> int:
+    """Drop rows or individual attachments in source order, counting JSON separators."""
+    kept = []
+    remaining = len(rows)
+    for row in rows:
+        if excess > 0 and roles is not None and row["role"] in roles:
+            remaining -= 1
+            excess -= _json_size(row) + int(remaining > 0)
+            changed[row["id"]] = None
+            continue
+        kept.append(row)
+        if excess <= 0 or roles is not None or not row.get("attachments"):
+            continue
+        items = row["attachments"]
+        changed[row["id"]] = None
+        for index, item in enumerate(items):
+            if index == len(items) - 1:
+                # Removing the last item also removes the key, brackets and comma.
+                excess -= _json_size({"attachments": [item]}) - 1
+                del row["attachments"]
+            else:
+                excess -= _json_size(item) + 1
+                if excess <= 0:
+                    del items[: index + 1]
+                    break
+    rows[:] = kept
+    return excess
+
+
+def _group_ceiling(group: list[_InputText], excess: int) -> int:
+    """Lower the longest fields together until the group has paid its share.
+    Shorter fields below the common ceiling keep their full text, regardless of order.
+    """
+    bounds = []
+    for field in group:
+        text = field.holder[field.key]
+        if len(text) > field.minimum:
+            bounds.append(
+                (field.size(), _json_size(_shorten(field.original or text, field.minimum)) - 2)
+            )
+    low, high = 0, max((size for size, _ in bounds), default=0)
+    while low < high:
+        mid = (low + high + 1) // 2
+        saving = sum(max(0, size - max(mid, floor)) for size, floor in bounds)
+        if saving >= excess:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
+def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
+    """Clip input copies. Keep member rows even if their text floors and metadata exceed the budget."""
+    limit = max(256, budget * 2)
+    excess = _json_size([prior, current]) - limit
+    if excess <= 0:
+        return []
+    changed: dict[str, None] = {}
+
+    def trim(group: list[_InputText], needed: int) -> int:
+        ceiling = _group_ceiling(group, needed)
+        total = 0
+        for field in group:
+            if saved := field.clip(ceiling):
+                total += saved
+                changed[field.message_id] = None
+                if total >= needed:
+                    break
+        return total
+
+    # Reserve half the window for agent/tool evidence, attachments and JSON overhead.
+    # Once overloaded, trim all the way to the shared allowance, subject to the floor.
+    # None selects attachment text. Deletion follows the same order, stopping
+    # before either member group even when their retained text exceeds the budget.
+    removable = (
+        (prior, {"tool"}),
+        (prior, None),
+        (current, {"tool"}),
+        (current, None),
+        (prior, _ROLE_AGENT),
+        (current, _ROLE_AGENT),
+    )
+    order = (*removable, (prior, _ROLE_MEMBER), (current, _ROLE_MEMBER))
+    groups = [_group_fields(rows, roles) for rows, roles in order]
+    members = [
+        field for group in groups for field in group if field.holder.get("role") in _ROLE_MEMBER
+    ]
+    over = sum(field.size() for field in members) - limit // 2
+    if over > 0:
+        excess -= trim(members, over)
+        if excess <= 0:
+            return list(changed)
+
+    for group in groups:
+        excess -= trim(group, excess)
+        if excess <= 0:
+            return list(changed)
+
+    for rows, roles in removable:
         if excess <= 0:
             break
-        body = holder[key]
-        keep = 48 if holder is row and row["role"] in _ROLE_MEMBER else 96
-        truncated = _shorten(body, max(keep, len(body) - excess))
-        if truncated != body:
-            holder[key] = truncated
-            if row["id"] not in removed:
-                removed.append(row["id"])
-    while size() > limit and (prior or len(current) > 1):
-        removed.append((prior if prior else current).pop(0)["id"])
-    if current and size() > limit:
-        row = current[0]
-        row.pop("paths", None)
-        row.pop("tools", None)
-        row.pop("attachments", None)
-        if size() > limit:
-            row["content"] = ""
-        if row["id"] not in removed:
-            removed.append(row["id"])
-    return removed
+        excess = _drop_group(rows, roles, excess, changed)
+    return list(changed)
 
 
 def _origin_task(row: dict) -> str:
@@ -703,11 +842,8 @@ def _turn_order(message: dict) -> float:
 
 
 def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[dict]]:
-    """Cut the Episode at Turn boundaries, in stored message_seq order. A segment of at most
-    four messages stays one window even over budget (it is compressed instead); oversized
-    Turns are likewise trimmed as one input."""
-    if len(messages) <= 4:
-        return [rows]
+    """Pack complete Turns in order. Only a single oversized Turn needs compression on
+    its own. The optional prior context shares the first window's budget at clipping time."""
     turns = [
         list(group)
         for _, group in groupby(
@@ -719,20 +855,18 @@ def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[d
     limit = max(256, budget * 2)
     windows: list[list[dict]] = []
     window: list[dict] = []
-    size = 0
-    for index, turn in enumerate(turns):
+    # Measure the same [prior, current] envelope as _bounded_input. The inner list's
+    # brackets are already counted, but adjacent Turns need a separating comma.
+    empty = _json_size([[], []])
+    size = empty
+    for turn in turns:
         inputs = [row for _, row in turn]
-        unit = len(json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))) - 2
-        if window and size + unit > limit:
+        unit = _json_size(inputs) - 2
+        if window and size + 1 + unit > limit:
             windows.append(window)
-            # What is left after the cut stays one window when it is at most four messages:
-            # splitting it further costs more than compressing it.
-            rest = turns[index:]
-            if sum(len(part) for part in rest) <= 4:
-                return [*windows, [row for part in rest for _, row in part]]
-            window, size = [], 0
+            window, size = [], empty
+        size += unit + int(bool(window))
         window.extend(inputs)
-        size += unit
     if window:
         windows.append(window)
     return windows
