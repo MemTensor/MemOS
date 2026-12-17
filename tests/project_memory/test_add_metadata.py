@@ -309,3 +309,20 @@ def test_review_is_not_approval_and_assessment_is_not_implementation():
     assert result["topic_description"] == "评估报告已评审。"
     assert "保留限定交付范围的词" in writer.prompts[0]
     assert "“已评审”仅表示做过评审，不能写成“已通过”" in writer.prompts[0]
+
+
+def test_metadata_follows_user_language_even_when_the_old_overview_uses_another():
+    topic = dict(_topic(0), topic_summary="优化导出，减少中断。", topic_description="正在开发。")
+    writer = Writer(
+        {
+            "summary": "Improve exports to avoid interruptions.",
+            "description": "Testing is complete.",
+        }
+    )
+    episode = _episodes("Improve exports to avoid interruptions. Testing is complete.")
+    result, warning = _meta(writer, topic, episode)
+    assert warning is None
+    assert "summary 和 description 都必须遵循用户输入的语种" in writer.prompts[0]
+    assert "语种变化时" in writer.prompts[0]
+    assert result["topic_summary"] == "Improve exports to avoid interruptions."
+    assert result["topic_description"] == "Testing is complete."
