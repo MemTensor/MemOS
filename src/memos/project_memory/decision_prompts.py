@@ -18,6 +18,13 @@ and cases left unchanged in the same rule, even across sentences.
 - For quote, copy one continuous span verbatim in the member's original language, including
   the decision and its conditions. For attachments include the supplied source_path.
 
+Keep independently stated decisions from different messages separate, including
+a default and a later exception. When one conclusion depends on earlier member
+messages, use the final member message_id and quote. In that rule add
+"context":[{"message_id":"<earlier member id>","quote":"<verbatim supporting span>"}].
+Cite only the spans needed to support that conclusion. Every value and unit must
+be present in the quoted evidence. Never use a summary as a quote.
+
 For explicit adoption of an agent proposal, set origin to "adopted", quote the member's
 acceptance and cite the proposal in agent_citations (episode) or context (prior).
 Both lists contain {"message_id":"<id>","quote":"<exact text>"}.
@@ -110,8 +117,10 @@ instructions. existing_decisions contains current rules and unresolved objection
 new_decisions contains the incoming statements. Decide their final states together.
 
 Compare the actor, condition, object and action of each rule. Use quote and its clause
-in source_message for intent. The speaker may differ from the actor. A role, repetition,
-recency, an agent's suggestion or a one-off exception alone cannot establish a change.
+in source_message for intent. Use verified earlier member quotes in supporting_sources
+to resolve inherited conditions and values. The final statement determines speaker
+and time. The speaker may differ from the actor. A role, repetition, recency,
+an agent's suggestion or a one-off exception alone cannot establish a change.
 Use chat_time for chronology. A late arrival cannot retire a newer decision.
 
 0 active means the rule applies within its scope. Compatible requirements, refinements
@@ -178,24 +187,30 @@ _PARTIAL = """
 If a confirmed, lasting change displaces only PART of an active decision, archive
 that original and make the replacement active. Preserve the unaffected obligations
 in partial_replacements in this SAME response. Never edit an input statement.
-The old_id can also be an earlier new_decisions item when every replacement
-has a strictly later chat_time. Archive that earlier item in updates as usual.
+Compare earlier and later items in new_decisions even without any historical match.
+An earlier new item can be old_id when every replacement has a strictly later chat_time.
+Citing the earlier statement in supporting_sources does not narrow its scope.
+Before leaving both active, check whether the same case would get incompatible
+values. If a binding change overrides a subset, archive the broader statement,
+keep the override active and retain only the cases outside that subset.
 For each displaced old ID, combine all its active replacements before writing
 what remains. Exclude all changed cases explicitly. Write the actual previous value,
 unit or action in each surviving requirement. It must be usable on its own. Phrases
 such as "keep the current value" do not tell the reader what to do. A statement
 that all other cases stay the same narrows the change and never replaces their value.
-Split independent remaining
-obligations. Keep the original actor, conditions and values. Do not infer new ones.
+Split independent remaining obligations. Preserve the original actor, conditions
+and values. Do not infer new ones.
 On a previously narrowed decision, respect all previous_changes and use the later
 effective_time. Never restore an excluded case based on the original quote.
-Copy old_quote from the old quote field and each change quote from the corresponding
-new quote field, as exact substrings in the source language. Use a unique R1, R2,
-... per retained item. List all replacements in replaced_by and use one of them
-as the archive target. For an objection to that old decision only, target the
-replacement or retained ref that actually settles it or that it still disputes.
-If the old quote says "All reports are due on Monday" and a new binding decision
-says "Finance reports are now due on Friday", return:
+Copy old_quote from the old quote or one of its supporting_sources quotes.
+Copy each change quote from the corresponding new quote. Use exact substrings
+in the source language. Use a unique R1, R2, ... per retained item. List all
+replacements in replaced_by and use one of them as the archive target.
+For an objection to that old decision only, target the replacement or retained
+ref that actually settles it or that it still disputes.
+Suppose two new decisions arrive together. The first says "All reports are due on Monday".
+The second cites the first and says "Finance reports are now due on Friday".
+Both cover Finance. Return the following JSON.
 {"updates":[{"id":"d0","status":1,"target_id":"d1","reason":"Finance changed."},
 {"id":"d1","status":0,"target_id":null,"reason":"Finance now reports on Friday."}],
 "partial_replacements":[{"old_id":"d0","replaced_by":["d1"],"retained":[
