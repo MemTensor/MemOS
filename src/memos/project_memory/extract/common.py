@@ -209,13 +209,17 @@ def _attachment_inputs(row: dict) -> list[dict]:
     return items
 
 
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
 def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
     # Character budget accounts for JSON overhead and is conservative for CJK.
     limit = max(256, budget * 2)
     removed: list[str] = []
 
     def size() -> int:
-        return len(json.dumps([prior, current], ensure_ascii=False, separators=(",", ":")))
+        return _json_size([prior, current])
 
     if size() <= limit:
         return removed
@@ -703,11 +707,8 @@ def _turn_order(message: dict) -> float:
 
 
 def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[dict]]:
-    """Cut the Episode at Turn boundaries, in stored message_seq order. A segment of at most
-    four messages stays one window even over budget (it is compressed instead); oversized
-    Turns are likewise trimmed as one input."""
-    if len(messages) <= 4:
-        return [rows]
+    """Pack complete Turns in order. Only a single oversized Turn needs compression on
+    its own. The optional prior context shares the first window's budget at clipping time."""
     turns = [
         list(group)
         for _, group in groupby(
@@ -719,20 +720,18 @@ def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[d
     limit = max(256, budget * 2)
     windows: list[list[dict]] = []
     window: list[dict] = []
-    size = 0
-    for index, turn in enumerate(turns):
+    # Measure the same [prior, current] envelope as _bounded_input. The inner list's
+    # brackets are already counted, but adjacent Turns need a separating comma.
+    empty = _json_size([[], []])
+    size = empty
+    for turn in turns:
         inputs = [row for _, row in turn]
-        unit = len(json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))) - 2
-        if window and size + unit > limit:
+        unit = _json_size(inputs) - 2
+        if window and size + 1 + unit > limit:
             windows.append(window)
-            # What is left after the cut stays one window when it is at most four messages:
-            # splitting it further costs more than compressing it.
-            rest = turns[index:]
-            if sum(len(part) for part in rest) <= 4:
-                return [*windows, [row for part in rest for _, row in part]]
-            window, size = [], 0
+            window, size = [], empty
+        size += unit + int(bool(window))
         window.extend(inputs)
-        size += unit
     if window:
         windows.append(window)
     return windows
