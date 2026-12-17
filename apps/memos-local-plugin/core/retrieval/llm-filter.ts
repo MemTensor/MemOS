@@ -23,6 +23,7 @@
 import type { LlmClient } from "../llm/index.js";
 import type { Logger } from "../logger/types.js";
 import { RETRIEVAL_FILTER_PROMPT } from "../llm/prompts/index.js";
+import { extractPatternTerms } from "../storage/keyword.js";
 import type { RankedCandidate } from "./ranker.js";
 import type {
   RetrievalConfig,
@@ -83,9 +84,7 @@ export interface FilterResult {
     // New calls no longer mechanically refill a valid empty LLM result.
     | "llm_filtered_refilled"
     // The LLM was supposed to run but the call failed / parsed badly.
-    // We applied a mechanical relevance cutoff (top-K above
-    // `relativeThresholdFloor · topRelevance`) instead of dumping the
-    // entire ranked list into the prompt.
+    // Applied the bounded mechanical fallback to the original ranked list.
     | "llm_failed_safe_cutoff";
   /**
    * The LLM's self-report on whether the *kept* candidates are enough
@@ -105,10 +104,7 @@ export async function llmFilterCandidates(
     return passthrough(ranked, "disabled");
   }
   // `llmFilterMinCandidates` is the *minimum* list length required to
-  // RUN the filter. Default is 1, meaning even a single candidate gets
-  // a precision pass — openclaw behaviour, and matches the user
-  // reports that "a single off-topic memory sneaks through when the
-  // filter skips the check".
+  // run the filter. Callers can set it to 1 to check a single hit.
   if (ranked.length < deps.config.llmFilterMinCandidates) {
     return passthrough(ranked, "below_threshold");
   }
@@ -123,7 +119,7 @@ export async function llmFilterCandidates(
   }
   if (deps.signal?.aborted) {
     deps.log.debug("llm_filter.deadline_exceeded", { candidateCount: ranked.length });
-    return safeCutoff(ranked, deps);
+    return safeCutoff(input, deps);
   }
 
   const bodyChars =
@@ -171,7 +167,7 @@ ${list}`,
     const sufficient = coerceBool(rsp.value?.sufficient);
     if (!Array.isArray(raw)) {
       deps.log.debug("llm_filter.malformed", { got: typeof raw });
-      return safeCutoff(ranked, deps);
+      return safeCutoff(input, deps);
     }
     const orderedIndices: number[] = [];
     const seenIndices = new Set<number>();
@@ -212,7 +208,7 @@ ${list}`,
       err: err instanceof Error ? err.message : String(err),
       candidateCount: ranked.length,
     });
-    return safeCutoff(ranked, deps);
+    return safeCutoff(input, deps);
   }
 }
 
@@ -269,62 +265,90 @@ function passthrough(
   return { kept: [...ranked], dropped: [], outcome, sufficient: null };
 }
 
+/** An empty assistant turn can still contain a fact supplied by the user. */
+function unansweredQuestion({ candidate }: RankedCandidate): boolean {
+  if (candidate.refKind !== "trace" || candidate.agentText?.trim() || candidate.reflection?.trim()) {
+    return false;
+  }
+  const text = candidate.userText.trim();
+  const summary = candidate.summary?.trim();
+  if (summary && !text.includes(summary)) return false;
+
+  // Preserve mixed turns (a statement plus a follow-up question). Allow
+  // answer instructions after the last question mark.
+  const end = Math.max(text.lastIndexOf("?"), text.lastIndexOf("？"));
+  if (end < 0 || /[。！!；;，,\n]|\.\s/u.test(text.slice(0, end))) return false;
+  const tail = text.slice(end + 1).trim();
+  return !tail || /^(?:请|只|仅|不用|不要|如果|please\b|only\b|answer\b|use\b)/iu.test(tail);
+}
+
+function topicTerms(text: string): Set<string> {
+  const sample = text.slice(0, DEFAULT_CANDIDATE_BODY_CHARS).toLowerCase();
+  const words = sample.match(/[a-z0-9][a-z0-9_-]{2,}/g) ?? [];
+  return new Set([...extractPatternTerms(sample), ...words]);
+}
+
 /**
- * Mechanical fail-closed: when the LLM is unavailable / errored,
- * apply a relative-relevance cutoff so we don't dump the entire ranked
- * list into the prompt. Keeps:
- *   1. items whose score ≥ `topScore · 0.7`
- *   2. capped at `llmFilterMaxKeep` so the prompt stays small.
- *
- * The ranker already applied an initial cutoff with the same family of
- * floors, but the LLM is expected to prune further (because the
- * ranker is tuned for recall). This fallback uses a slightly tighter
- * ratio so the "fail" path doesn't ship as much noise as the success
- * path.
+ * A distractor can be a good answer to a *different* retrieved question.
+ * Exclude it only when another trace supports the current topic and the
+ * distractor matches multiple terms unique to the old question. Shared
+ * wording and purely semantic matches are inconclusive.
  */
+function fallbackExclusions(query: string, eligible: readonly RankedCandidate[]): Set<RankedCandidate> {
+  // An old question is itself evidence when the user asks about question history.
+  if (/问过|之前问|刚才问|提过.{0,6}问题|\b(?:did I ask|my (?:previous|last) question|questions? I asked)\b/iu.test(query)) {
+    return new Set();
+  }
+  const excluded = new Set(eligible.filter(unansweredQuestion));
+  if (!excluded.size) return excluded;
+  const current = topicTerms(query);
+  const previous = new Set<string>();
+  for (const { candidate } of excluded) {
+    if (candidate.refKind !== "trace") continue;
+    for (const term of topicTerms(candidate.userText)) previous.add(term);
+  }
+
+  const competing: RankedCandidate[] = [];
+  let hasCurrent = false;
+  for (const item of eligible) {
+    const c = item.candidate;
+    if (excluded.has(item) || c.refKind !== "trace") continue;
+    const terms = new Set<string>();
+    for (const text of [c.userText, c.agentText, c.summary]) {
+      if (text) for (const term of topicTerms(text)) terms.add(term);
+    }
+    let currentOnly = 0;
+    let previousOnly = 0;
+    for (const term of terms) {
+      if (current.has(term) && !previous.has(term)) currentOnly++;
+      if (previous.has(term) && !current.has(term)) previousOnly++;
+    }
+    // One term (often a single CJK bigram) is too weak to disambiguate.
+    if (currentOnly >= 2) hasCurrent = true;
+    if (currentOnly === 0 && previousOnly >= 2) competing.push(item);
+  }
+  if (hasCurrent) {
+    for (const item of competing) excluded.add(item);
+  }
+  return excluded;
+}
+
 function safeCutoff(
-  ranked: readonly RankedCandidate[],
+  { query, ranked }: FilterInput,
   deps: FilterDeps,
 ): FilterResult {
-  if (ranked.length === 0) {
-    return {
-      kept: [],
-      dropped: [],
-      outcome: "llm_failed_safe_cutoff",
-      sufficient: null,
-    };
-  }
-  const ratio = 0.7;
-  const topScore = ranked.reduce(
-    (m, c) => Math.max(m, c.score ?? c.relevance),
-    0,
-  );
-  const cutoff = topScore > 0 ? topScore * ratio : 0;
-  const keepCap = Math.max(0, deps.config.llmFilterMaxKeep);
-  if (keepCap === 0) {
-    return {
-      kept: [],
-      dropped: [...ranked],
-      outcome: "llm_failed_safe_cutoff",
-      sufficient: null,
-    };
-  }
-  const kept: RankedCandidate[] = [];
-  const dropped: RankedCandidate[] = [];
-  for (const c of ranked) {
-    const s = c.score ?? c.relevance;
-    if (s >= cutoff && kept.length < keepCap) kept.push(c);
-    else dropped.push(c);
-  }
-  // If the cutoff would have dropped everything, keep the single best
-  // candidate so the agent at least sees one option.
-  if (kept.length === 0 && ranked.length > 0) {
-    kept.push(ranked[0]!);
-    dropped.shift();
-  }
+  // The first MMR pick retains its full relevance. Later scores include
+  // both a lambda multiplier and a redundancy penalty, so use relevance
+  // for eligibility and preserve MMR order for the cap.
+  const top = ranked.reduce((max, item) => Math.max(max, item.relevance), 0);
+  const eligible = ranked.filter(item => item.relevance >= top * 0.7);
+  const excluded = fallbackExclusions(query, eligible);
+  const kept = eligible.filter(item => !excluded.has(item))
+    .slice(0, Math.max(0, deps.config.llmFilterMaxKeep));
+  const keptSet = new Set(kept);
   return {
     kept,
-    dropped,
+    dropped: ranked.filter(item => !keptSet.has(item)),
     outcome: "llm_failed_safe_cutoff",
     sufficient: null,
   };

@@ -22,10 +22,25 @@ Two Electron launches using a loopback chat provider and locally cached
 MiniLM produced two embedded traces in different sessions. The second query
 omitted the answer. The MemOS session event contained both fields of the
 saved fact, Viewer returned HTTP 200 on both launches and SQLite integrity
-was `ok`. This checks persisted recall with one relevant memory. A separate
-multi-candidate replay confirmed that the shared timeout fallback can still
-drop a relevant second result after diversity reranking. The compatibility
-change leaves retrieval behavior and the three-second foreground limit intact.
+was `ok`.
+
+### Multi-candidate timeout replay
+
+A separate replay on the same Desktop version used three synthetic traces,
+local MiniLM embeddings and a controlled chat provider. Capture was disabled
+to preserve the same evidence across runs. Both runs ranked an unanswered
+question first, the requested fact second and a fact about the other topic
+third. The provider selected the second result immediately or after 2.4 s.
+
+Before the fallback fix, only the unanswered question survived a filter
+timeout. With the fix, both paths injected only the requested fact, including
+both fields absent from the user's question. The filter still has at most
+two seconds inside the three-second foreground budget. The fallback uses
+pre-MMR relevance for eligibility and preserves MMR order. Topic matching
+is heuristic. This replay does not measure live provider latency or accuracy.
+
+Run `npx vitest run tests/unit/retrieval/ranked-fallback.test.ts` from the
+local plugin directory for the deterministic ranking and injection cases.
 
 ## DSH 0.2.2-rc.1 through rc.5 validation — 2026-11-19
 
