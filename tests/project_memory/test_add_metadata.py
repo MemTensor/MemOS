@@ -326,3 +326,16 @@ def test_metadata_follows_user_language_even_when_the_old_overview_uses_another(
     assert "语种变化时" in writer.prompts[0]
     assert result["topic_summary"] == "Improve exports to avoid interruptions."
     assert result["topic_description"] == "Testing is complete."
+
+
+def test_filter_other_deliverables_before_summarizing_or_reusing_prior_status():
+    topic = dict(
+        _topic(0),
+        topic_name="账户迁移",
+        topic_summary="迁移历史账户。",
+        topic_description="迁移已回滚。支付网关已上线。",
+    )
+    writer = Writer({"summary": "迁移历史账户。", "description": "仍运行旧系统。"})
+    _meta(writer, topic, _episodes("账户迁移仍运行旧系统。支付网关改造已发布。"))
+    assert "先按交付对象筛选" in writer.prompts[0]
+    assert "旧概览中的无关工作也必须删除" in writer.prompts[0]
