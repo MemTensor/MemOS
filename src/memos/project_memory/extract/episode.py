@@ -1,4 +1,4 @@
-"""抽取的编排：每个窗口对启用的每一类各调一次，再写这一窗口的摘要。
+"""抽取的编排：Decision、Timeline 独立分窗，Experience 与摘要共用完整窗口。
 
 三类条目各有自己的提示词、输出字段与补写轮次（`_EXTRACTION_ATTEMPTS`）：某一类被退回时只重问这一类，
 另外两类已经通过的草稿不受影响。窗口的进度按「窗口 + 类型」记进 checkpoint，中断后不用重问。
@@ -26,7 +26,7 @@ from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions, enabled_entry_types
 from memos.project_memory.judge import ModelError
 
-from . import decision, experience, gates, summary, timeline, timeline_checks
+from . import decision, experience, gates, reading, summary, timeline, timeline_checks
 from .common import (
     _EXTRACTION_ATTEMPTS,
     _GREETING,
@@ -252,9 +252,14 @@ def _for_kind(model_inputs: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
-def _ordered(drafts: list[dict]) -> list[dict]:
-    """Kind order, stable inside a kind: concurrent calls finish in any order."""
-    return sorted(drafts, key=lambda draft: _KIND_POSITION.get(draft.get("kind"), len(_KIND_ORDER)))
+def _ordered(drafts: list[dict], positions: dict[tuple[str, str], int]) -> list[dict]:
+    """Concurrent tasks can share a kind. Restore window order, keeping ties stable."""
+
+    def order(draft: dict) -> tuple[int, int]:
+        kind = draft["kind"]
+        return _KIND_POSITION[kind], positions.get((kind, draft["source_refs"][0]["message_id"]), 0)
+
+    return sorted(drafts, key=order)
 
 
 def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
@@ -466,6 +471,16 @@ def extract_episode(
     done = int(saved.get("windows_done") or 0)
     partial = saved.get("window") or {}
     kinds = [kind for kind in _KIND_ORDER if kind in enabled]
+    # A pre-upgrade checkpoint must finish on its original shared boundaries.
+    legacy = "reading" not in saved and bool(done or partial)
+    schedule = (
+        {}
+        if legacy
+        else reading.schedule(kinds, windows, messages, previous_messages, input_budget)
+    )
+    progress = saved.get("reading") or {}
+    quiet = set(progress.get("quiet", []))
+    clipped = {k: list(v) for k, v in progress.get("clipped", {}).items()}
     verify = {
         "episode": episode,
         "messages": messages,
@@ -479,6 +494,11 @@ def extract_episode(
 
     def state() -> dict[str, Any]:
         return {
+            **(
+                {}
+                if legacy
+                else {"reading": {"quiet": sorted(quiet), "clipped": jsonable(clipped)}}
+            ),
             "windows_done": done,
             "carry": carry,
             "episode_summary": summary_text,
@@ -548,32 +568,35 @@ def extract_episode(
                 if summary_text:
                     model_inputs["running_summary"] = summary_text
 
-            # A window of chatter pays nothing: no summary, no kind. Marking it finished keeps a
-            # retry from asking again, and its carry passes to the next window unchanged.
-            if not (finished >= set(kinds) and summary_done) and gates.chatter(
-                getattr(hub, "judge", None), window
-            ):
-                logger.info("Project Episode window %d is chatter: nothing extracted", index)
-                done = index
-                partial = {}
-                save_window(
-                    index,
-                    window_drafts,
-                    window_notes,
-                    window_dropped,
-                    window_summary,
-                    window_carry,
-                    set(kinds),
-                    True,
+            # One existing chatter verdict per full window. A reading task may span
+            # several such windows, or share its end window with another reading task.
+            if not held and gates.chatter(getattr(hub, "judge", None), window):
+                quiet.add(index)
+            jobs = []
+            if index not in quiet:
+                jobs.extend(
+                    (kind, kind, model_inputs, verify)
+                    for kind in kinds
+                    if legacy or kind == experience.KIND
                 )
-                continue
+            else:
+                summary_done = True
+            positions = {}
+            for task in schedule.get(index, []):
+                for row in task.window.rows:
+                    positions[task.kind, row["id"]] = task.number
+                if task.coverage <= quiet or task.key in finished:
+                    continue
+                inputs = task.inputs(choices, previous_summary)
+                visible = {row["id"] for row in task.window.rows}
+                lane = {**verify, "window_ids": visible, "truncations": task.window.clipped}
+                previous_clips = clipped.get(task.kind, [])
+                clipped[task.kind] = list(dict.fromkeys([*previous_clips, *task.window.clipped]))
+                jobs.append((task.key, task.kind, inputs, lane))
 
-            # The summary and every unfinished kind of this window go out together: none of
-            # them reads another's output. Each task runs in a copy of the caller's context so
-            # the usage meter opened by Add sees these calls.
             futures: dict[Any, str] = {}
-            for kind in kinds:
-                if kind in finished:
+            for key, kind, inputs, evidence in jobs:
+                if key in finished:
                     continue
                 futures[
                     pool.submit(
@@ -581,12 +604,16 @@ def extract_episode(
                         _kind_task,
                         hub,
                         kind,
-                        model_inputs,
-                        verify,
+                        inputs,
+                        evidence,
                         experience_lang,
                     )
-                ] = kind
-            summary_error: dict | None = None
+                ] = key
+            # An empty summary is valid until another task supplies drafts. Preserve
+            # the result across retries, and only repair it once the drafts are known.
+            summary_error = None
+            if summary_done and not window_summary and index not in quiet:
+                summary_error = {"reason": "summary_empty"}
             if not summary_done:
                 futures[
                     pool.submit(
@@ -610,13 +637,16 @@ def extract_episode(
                     continue
                 if key == "summary":
                     window_summary, window_carry, summary_error = outcome
+                    summary_done = (
+                        summary_error is None or summary_error["reason"] == "summary_empty"
+                    )
                     continue
                 kind_drafts, kind_notes, kind_dropped = outcome
                 window_drafts.extend(kind_drafts)
                 window_notes.extend(kind_notes)
                 window_dropped += kind_dropped
                 finished.add(key)
-                window_drafts = _ordered(window_drafts)
+                window_drafts = _ordered(window_drafts, positions)
                 save_window(
                     index,
                     window_drafts,
@@ -706,7 +736,9 @@ def extract_episode(
         drafts=drafts,
         dropped_drafts=dropped,
         draft_notes=notes,
-        input_truncations=truncations,
+        input_truncations=list(
+            dict.fromkeys([*truncations, *(mid for ids in clipped.values() for mid in ids)])
+        ),
         windows_done=len(windows),
         carry=carry,
     )

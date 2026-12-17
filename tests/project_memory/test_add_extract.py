@@ -185,3 +185,44 @@ def test_the_last_try_keeps_the_summary_without_a_vector(add_store, project_db, 
     assert (episode["stage"], episode["outcome"]) == (3, "pending")
     assert episode["warnings"] == ["EVIDENCE_EMBEDDING_UNAVAILABLE"]
     assert episode["episode_summary"] == "verify release"
+
+
+def test_retry_keeps_successful_kinds_and_summary_in_job(add_store, project_db, space):
+    from collections import Counter
+
+    from memos.project_memory.judge import ModelError
+
+    hub = model_hub()
+    calls = Counter()
+
+    def write(scope, _prompt, _inputs):
+        calls[scope] += 1
+        if scope == "episode.extract.timeline" and calls[scope] == 1:
+            raise ModelError("retry timeline")
+        return extract_reply(
+            scope,
+            {
+                "episode_summary": "use CSV",
+                "drafts": [
+                    {
+                        "kind": "decision",
+                        "message_id": "q",
+                        "quote": "use CSV",
+                        "content": "use CSV",
+                    }
+                ],
+            },
+        )
+
+    hub.write.side_effect = write
+    episode_id = _accept(
+        add_store, project_db, {"role": "user", "message_id": "q", "content": "use CSV"}
+    )
+    assert drain(project_db, _steps(project_db, add_store, hub)) == 3
+    assert calls == {
+        "episode.summary": 1,
+        "episode.extract.decision": 1,
+        "episode.extract.experience": 1,
+        "episode.extract.timeline": 2,
+    }
+    assert [d["quote"] for d in add_store.load_episode(episode_id)["drafts"]] == ["use CSV"]

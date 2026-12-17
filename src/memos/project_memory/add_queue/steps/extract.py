@@ -78,6 +78,7 @@ class ExtractStep(AddStep):
             data["extract"] = {
                 "at": self.ctx.clock().isoformat(),
                 "status": "drafted" if state["drafts"] else "skipped",
+                **{k: state[k] for k in ("reading", "window") if k in state},
                 "windows_done": state["windows_done"],
                 "carry": state["carry"],
                 "episode_summary": state["episode_summary"],
@@ -108,7 +109,7 @@ class ExtractStep(AddStep):
                 job.drafts = []
                 if isinstance(data.get("extract"), dict):
                     data["extract"] = {
-                        **data["extract"],
+                        "at": self.ctx.clock().isoformat(),
                         "status": "skipped",
                         "windows_done": 0,
                         "carry": None,

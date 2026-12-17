@@ -229,3 +229,52 @@ def plan(kind: str, messages: list[dict], previous: list[dict], budget: int) -> 
         windows.append(ReadingWindow(rows, prior, clipped))
         history = rows
     return windows
+
+
+@dataclass
+class ReadingTask:
+    kind: str
+    number: int
+    total: int
+    window: ReadingWindow
+    coverage: set[int]
+
+    @property
+    def key(self) -> str:
+        return self.kind if self.total == 1 else f"{self.kind}:{self.number}"
+
+    def inputs(self, anchors: list[dict], previous_summary: str) -> dict:
+        data = {"episode": self.window.rows, "prior": self.window.prior}
+        if self.number == 1:
+            data["previous_summary"] = previous_summary
+        if self.total > 1:
+            data["window"] = {"index": self.number, "total": self.total}
+        if self.kind == "decision":
+            visible = {row["id"] for row in self.window.rows}
+            if choices := [a for a in anchors if a["message_id"] in visible]:
+                data["anchors"] = choices
+        return data
+
+
+def schedule(
+    kinds: list[str],
+    windows: list[list[dict]],
+    messages: list[dict],
+    previous: list[dict],
+    budget: int,
+) -> dict[int, list[ReadingTask]]:
+    """Run each task once all overlapping full windows have a chatter verdict.
+    The mapping uses the original windows, before _bounded_input drops any rows.
+    """
+    owner = {row["id"]: i for i, rows in enumerate(windows, 1) for row in rows}
+    tasks: dict[int, list[ReadingTask]] = {}
+    for kind in kinds:
+        if kind == "experience":
+            continue
+        planned = plan(kind, messages, previous, budget)
+        for number, window in enumerate(planned, 1):
+            coverage = {owner[row["id"]] for row in window.rows}
+            tasks.setdefault(max(coverage), []).append(
+                ReadingTask(kind, number, len(planned), window, coverage)
+            )
+    return tasks
