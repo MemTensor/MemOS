@@ -5,7 +5,7 @@ for the full per-commit history use `git log` or the GitHub releases page.
 
 ## Index
 
-- Unreleased — Support DSH `0.3.0-rc.1` and `0.3.0-rc.2`. Automatic recall
+- Unreleased — Support DSH `0.3.0-rc.1` through `0.3.0-rc.3`. Automatic recall
   follows the current step's selected model after a switch and preserves
   request-series boundaries when adding memory context.
 

@@ -4,6 +4,29 @@ Validated on 2026-10-29, macOS arm64, Node.js 25.1.0, npm 11.6.2,
 pnpm 10.21.0. Scope: the local plugin; the Cloud plugin is separate.
 Related: MemOS issue #2520 and PR #2541.
 
+## DSH 0.3.0-rc.3 validation — 2026-12-17
+
+The six optional service peers now explicitly include 0.3.0-rc.1 through
+rc.3. The rc.3 fixture uses Cordis 4.2.1 and the rc.3 V4 session codec.
+The package tests reject rc.4 and stable 0.3.0 until validated.
+
+On macOS arm64, the signed rc.3 Desktop build and its bundled CLI were
+tested with isolated, initialized profiles and a populated pnpm store.
+Direct `dsh plugin add` on a fresh profile stopped at pnpm's script review.
+With the same reviewed build policy applied to both profiles, DSH rejected
+and rolled back the tarball built from `2b517c0f`. It registered the updated
+tarball without a version exception. The Unix installer also completed its
+SQLite and ONNX CPU probes on a separate profile.
+
+Two Electron launches using a loopback chat provider and locally cached
+MiniLM produced two embedded traces in different sessions. The second query
+omitted the answer. The MemOS session event contained both fields of the
+saved fact, Viewer returned HTTP 200 on both launches and SQLite integrity
+was `ok`. This checks persisted recall with one relevant memory. A separate
+multi-candidate replay confirmed that the shared timeout fallback can still
+drop a relevant second result after diversity reranking. The compatibility
+change leaves retrieval behavior and the three-second foreground limit intact.
+
 ## DSH 0.2.2-rc.1 through rc.5 validation — 2026-11-19
 
 This update incorporates PR #2614 in PR #2632 and was tested on macOS arm64,
@@ -19,7 +42,7 @@ host Cordis peer requirements. Runtime adapter changes were unnecessary
 after these dependency-selection fixes.
 
 The peer declarations list rc.1, rc.2, rc.3, rc.4 and rc.5 individually.
-The package regression continues to reject rc.6, stable 0.2.2 and 0.3.x
+At the time of this run the package rejected rc.6, stable 0.2.2 and 0.3.x
 under npm's default semver evaluation.
 
 Verification output:

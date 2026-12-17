@@ -65,10 +65,10 @@ describe("DSH compatibility fixture dependency selection", () => {
     },
   );
 
-  it.each(["0.3.0-rc.1", "0.3.0-rc.2"])(
+  it.each(["0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3"])(
     "pins %s to Cordis 4.2 and its own session codec",
     async (version) => {
-      hostCordis = "~4.2.0";
+      hostCordis = version === "0.3.0-rc.3" ? "~4.2.1" : "~4.2.0";
       process.argv[2] = version;
       await import("../../../scripts/check-dsh-compatibility.mjs");
       expect(writtenManifest?.devDependencies).toMatchObject({

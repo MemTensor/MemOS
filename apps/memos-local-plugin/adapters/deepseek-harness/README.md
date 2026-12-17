@@ -11,7 +11,7 @@ modifying the DSH repository.
 > is pinned to `0.2.1-rc.3`. The compatibility matrix compiles, builds, and tests
 > this adapter against the published `0.1.0-rc.6`, `0.1.7-rc.2`, `0.2.0-rc.2`,
 > `0.2.1-rc.2`, `0.2.1-rc.3`, `0.2.2-rc.1` through `0.2.2-rc.5`,
-> `0.3.0-rc.1`, and `0.3.0-rc.2` releases.
+> and `0.3.0-rc.1` through `0.3.0-rc.3` releases.
 > Validate the packaged Desktop/Web/CLI release as well as these API checks.
 
 ## How it works
@@ -117,7 +117,7 @@ the MemOS JSON-RPC bridge or a sidecar daemon.
 Prerequisites:
 
 - Node.js `>=22` in the actual host runtime, also satisfying the selected DSH
-  release's engine constraint. DSH `0.3.0-rc.1` and `0.3.0-rc.2` require
+  release's engine constraint. DSH `0.3.0-rc.1` through `0.3.0-rc.3` require
   `^24.22.3 || >=26.13.1` for the CLI. Desktop uses its bundled runtime.
 - A working DSH installation. The recommended one-command installer prepares
   an isolated `pnpm@11.7.0` for the install when pnpm is absent. Lower-level
@@ -125,7 +125,7 @@ Prerequisites:
 - A provider, model, and API credential already configured and verified with a
   normal DSH prompt. Host delegation avoids configuring that credential again
   in MemOS; it does not make an unconfigured DSH model route usable.
-- A plugin build whose DSH peer ranges include your host. For the two 0.3
+- A plugin build whose DSH peer ranges include your host. For the three 0.3
   candidates, use the source checkout below until a release includes this change.
   The published `2.0.21` and `2.0.21-beta.1` packages are skipped on these hosts.
 
@@ -137,13 +137,11 @@ curl -fsSL https://raw.githubusercontent.com/MemTensor/MemOS/main/apps/memos-loc
   | bash -s -- --agent dsh --profile web --version 2.0.16
 ```
 
-The installer prepares an isolated `pnpm@11.7.0` when pnpm is absent, handles
-only the reviewed pnpm build-script set described below, retries the same
-registry or local-tarball spec, and verifies that DSH composed the bundle. The
-temporary pnpm is removed when the installer exits and does not change the
-user's global package-manager setup. It fails closed when the dependency graph
-introduces an unreviewed script. Restart the selected DSH profile after
-installation.
+The installer prepares a temporary `pnpm@11.7.0` when pnpm is absent, applies
+the reviewed build policy below and checks SQLite and ONNX CPU support.
+For CLI profiles it verifies the composed bundle. Only Electron can compose
+the Desktop profile, so the installer checks registration and the patch on
+disk. Restart the selected profile after installation.
 
 ### Install from a local checkout
 
@@ -177,6 +175,20 @@ cd /path/to/MemOS/apps/memos-local-plugin
 npm pack
 dsh plugin --profile web add /absolute/path/to/memtensor-memos-local-plugin-<version>.tgz
 ```
+
+For Desktop 0.3.0-rc.3, open the app once to initialize its profile and
+fully quit it. With the matching `dsh` CLI on `PATH`, use the installer from
+the same checkout with the tarball you just built. A direct `dsh plugin add`
+on a fresh profile can stop at pnpm's build-script review before DSH checks
+version compatibility.
+
+```bash
+bash install.sh --agent dsh --profile desktop --version "/absolute/path/to/memtensor-memos-local-plugin-<version>.tgz"
+```
+
+Restart Desktop and verify MemOS is enabled. An older tarball can carry
+the same package version with different peer ranges. Rebuild it from the
+compatible checkout if DSH reports an incompatible host.
 
 The lower-level registry form is:
 
@@ -627,7 +639,7 @@ npm run test:dsh-compat
 # Or select a specific published API stack:
 npm run test:dsh-compat -- 0.2.1-rc.3
 npm run test:dsh-compat -- 0.2.2-rc.5
-npm run test:dsh-compat -- 0.3.0-rc.1 0.3.0-rc.2
+npm run test:dsh-compat -- 0.3.0-rc.1 0.3.0-rc.2 0.3.0-rc.3
 ```
 
 The script needs npm registry access. It installs each real host peer graph in
@@ -644,13 +656,13 @@ The six optional DSH service peers intentionally declare separate prerelease
 lines:
 
 ```text
->=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.4 || 0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2
+>=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.4 || 0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3
 ```
 
 npm semver only admits a prerelease when a comparator explicitly names its
 `major.minor.patch` tuple. Simply changing `<0.2.0` to `<0.3.0` would still
 exclude `0.2.1-rc.3`. The matrix pins Cordis `4.1.0` for the five 0.2.2
-candidates and `4.2.1` for `0.3.0-rc.1` and `0.3.0-rc.2`. Each fixture uses
+candidates and `4.2.1` for `0.3.0-rc.1` through `0.3.0-rc.3`. Each fixture uses
 its host's matching V3-to-V4 codec and checks the Cordis peer ranges.
 Other 0.3 previews and stable releases remain outside the declared range.
 Earlier fixtures retain their original host dependencies.
