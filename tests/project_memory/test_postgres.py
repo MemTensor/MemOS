@@ -859,7 +859,7 @@ def test_project_tool_input_survives_api_validation():
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     with sql(service.store) as cur:
         cur.execute("""INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,update_time,extra)
-                       SELECT kind||n, ARRAY['topic_db'], 'A', kind, 'entry '||n, now()+n*interval '1 day',
+                       SELECT kind||n, ARRAY['topic_db'], 'A', kind, kind||' entry '||n, now()+n*interval '1 day',
                               now()+(8-n)*interval '1 day',
                               CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END
                        FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n;
@@ -1080,3 +1080,39 @@ def test_topic_and_decision_detail_return_stored_update_time(client, service):
         assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
             "2021-05-04T01:02:03.654321Z"
         )
+
+
+def test_timeline_hides_synthetic_and_repeated_facts_before_ranking(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET extra='{"episode_id":"ep"}' WHERE id='event-1';
+            INSERT INTO project_entries(id, topic_ids, space_id, entry_type, content, chat_time, extra, embedding)
+            VALUES ('derived', '{topic_db}', 'A', 'timeline', 'User 新增结论「release now」',
+                    now(), '{"derived_from":"decision-1"}', '[1,0,0]'),
+                   ('copy', '{topic_db}', 'A', 'timeline', 'release   now。',
+                    now(), '{}', '[1,0,0]'),
+                   ('repeat', '{topic_db}', 'A', 'timeline', 'release complete.',
+                    now()+interval '1 hour', '{"episode_id":"ep"}', '[1,0,0]');
+        """)
+    topic = get(client, "topic_db").json()["data"]
+    preview = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
+        "topic_detail_list"
+    ][0]
+    page = client.post(
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "timeline", "size": 1}
+    ).json()["data"]
+    ranked = search(client).json()["data"]["project_mem"]
+    for items in (
+        topic["timeline"],
+        preview["timeline"],
+        page["entry_detail_list"],
+        ranked["timelines"],
+    ):
+        assert [item["id"] for item in items] == ["event-1"]
+    assert page["total"] == 1
+    assert topic["decisions"][0]["id"] == "decision-1"
+    for hidden in ("derived", "copy", "repeat"):
+        assert get(client, hidden).json()["data"] == {}
+    with sql(service.store) as cur:
+        cur.execute("SELECT count(*) FROM project_entries WHERE entry_type='timeline'")
+        assert cur.fetchone()[0] == 4
