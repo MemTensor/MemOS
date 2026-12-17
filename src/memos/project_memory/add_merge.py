@@ -150,6 +150,12 @@ def _apply_drafts(
         ),
         key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
     )
+    # Use all the input decisions, including later statements, already committed drafts
+    # and the decisions handled outside this loop in Space-wide mode.
+    decisions = [
+        *topic.get("decisions", []),
+        *(draft for ep in episodes for draft in ep["drafts"] if draft["kind"] == "decision"),
+    ]
     written: dict[str, dict] = {}
     for episode, draft in ordered:
         touched: set[str] = set()
@@ -159,7 +165,6 @@ def _apply_drafts(
                 topic,
                 episode,
                 draft,
-                timeline="timeline" in enabled,
                 recalled=(recall or {}).get(draft["draft_id"]) or [],
                 touched=touched,
                 warnings=warnings,
@@ -168,7 +173,7 @@ def _apply_drafts(
             # Already handled once across all assignments, not once per Topic.
             continue
         elif draft["kind"] == "timeline":
-            prepare_timeline(topic, episode, draft, touched)
+            prepare_timeline(topic, episode, draft, touched, decisions=decisions)
         written[draft["draft_id"]] = {
             "kind": draft["kind"],
             "episode_id": episode["id"],
@@ -281,7 +286,7 @@ def prepare_merge(
         }
     if "decision" in enabled and all_decisions():
         # A decision belongs to the Space, even before a Topic is assigned.
-        # Don't also feed it to legacy per-Topic merging or derive progress from it.
+        # Don't also feed it to legacy per-Topic merging.
         enabled = enabled - {"decision"}
         if batch := plan_status(store, hub, out["space_id"], assignments, embedder=embedder):
             out["decision_batch"] = batch

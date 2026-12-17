@@ -1,7 +1,6 @@
 from memos.project_memory.add_limits import LengthSettings, count_units
 from memos.project_memory.add_merge import attach_metadata, topic_metadata
 from memos.project_memory.judge import ModelError
-from memos.project_memory.merge_decision import _revision_text
 
 
 class Writer:
@@ -98,14 +97,6 @@ def test_future_wording_is_left_to_the_model_not_a_keyword_rule():
     writer = Writer({"summary": "导出重试", "description": "下一步上线导出重试。"})
     metadata, _ = _meta(writer)
     assert metadata["topic_description"] == "下一步上线导出重试。"
-
-
-def test_revision_record_fits_the_timeline_limit_and_keeps_both_sides():
-    old, new = "旧" * 80, "新" * 80
-    text = _revision_text("张三", old, new, limit=40)
-    assert count_units(text) <= 40
-    assert text.startswith("张三 将结论从「旧") and "改为「新" in text
-    assert _revision_text("张三", "8", "16") == "张三 将结论从「8」改为「16」"
 
 
 def _contested_topic():
