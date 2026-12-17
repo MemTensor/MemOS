@@ -13,6 +13,7 @@ from .common import (
     _ROLE_AGENT,
     _ROLE_MEMBER,
     _attachment_inputs,
+    _drop_group,
     _group_ceiling,
     _InputText,
     _json_size,
@@ -156,6 +157,7 @@ def _clip(rows: list[dict], limit: int, kind: str) -> list[str]:
     groups: dict[int, list[_InputText]] = {}
     signal = _RULE if kind == "decision" else _RESULT
     seen = set()
+    optional_files = []
     for row in rows:
         text = row["content"]
         member = row["role"] in _ROLE_MEMBER
@@ -164,12 +166,16 @@ def _clip(rows: list[dict], limit: int, kind: str) -> list[str]:
             priority = 3 if kind == "timeline" and text in seen else 4
         seen.add(text)
         groups.setdefault(priority, []).append(_InputText(row["id"], row, "content"))
+        if row.get("attachments") and text.strip() and not _REFERENCE.search(text):
+            optional_files.append(row)
         for item in row.get("attachments", []):
-            rank = 4 if _REFERENCE.search(text) else 0
+            rank = 4 if not text.strip() or _REFERENCE.search(text) else 0
             groups.setdefault(rank, []).append(_InputText(row["id"], item, "text"))
     changed = {}
     # Discard large logs even inside a result report before shortening other evidence.
-    for field in sorted(chain.from_iterable(groups.values()), key=lambda f: -f.size()):
+    # For an explicitly referenced file the data itself can be the whole rule.
+    bodies = (f for f in chain.from_iterable(groups.values()) if f.key == "content")
+    for field in sorted(bodies, key=lambda f: -f.size()):
         size = field.size()
         body = field.holder[field.key]
         if len(body) <= field.minimum:
@@ -195,6 +201,10 @@ def _clip(rows: list[dict], limit: int, kind: str) -> list[str]:
             )
             changed[field.message_id] = None
             excess -= size - field.size()
+            if excess <= 0:
+                return list(changed)
+        if priority == 0:
+            excess = _drop_group(optional_files, None, excess, changed)
             if excess <= 0:
                 return list(changed)
     return list(changed)

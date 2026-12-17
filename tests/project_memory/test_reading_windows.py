@@ -270,3 +270,25 @@ def test_cross_window_prior_preserves_a_proposal_in_the_middle():
     assert first.rows[0]["content"] == text
     assert proposal in last.prior[0]["content"]
     assert reading._json_size([last.prior, last.rows]) <= 580
+
+
+def test_explicitly_referenced_config_outlives_ordinary_background():
+    config = '{"timeout":30,"fields":"' + "x" * 650 + '"}'
+    user = msg("u", "user", "统一采用附件配置。", attachments=[{"status": "done", "text": config}])
+    agent = msg("a", "assistant", "我先检查一下。" * 80)
+    (window,) = reading.plan("decision", [user, agent], [], 570)
+    assert window.rows[0]["attachments"][0]["text"] == config
+    assert window.clipped == ["a"]
+
+
+def test_drop_unreferenced_attachments_before_violating_the_budget():
+    user = msg(
+        "u",
+        "user",
+        "生产超时改为 30 秒。",
+        attachments=[{"status": "done", "text": "x" * 100} for _ in range(20)],
+    )
+    (window,) = reading.plan("decision", [user], [], 320)
+    assert reading._json_size([window.prior, window.rows]) <= 640
+    assert window.rows[0]["content"] == user["content"]
+    assert window.clipped == ["u"]
