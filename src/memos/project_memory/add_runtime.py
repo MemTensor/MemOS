@@ -352,6 +352,7 @@ class EpisodeAddRuntime:
         for _ in range(3):
             if plan.get("attachment"):
                 plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
+                plan = attach_metadata(self.hub, plan)
             changeset = index_changeset(
                 prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
                 self.embedder,
