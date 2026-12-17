@@ -32,6 +32,7 @@ from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, Message, add_status
 from memos.project_dbs.postgres import insert_message_rows, lock_add_key
+from memos.utils import timed_stage
 
 from .add_boundary import CloseRules
 from .add_chunks import ChunkSettings
@@ -535,6 +536,13 @@ def _closed_event(cursor: Any, episode_id: str, reason: str, now: datetime) -> N
         now,
         stage=stage_name(SEGMENT),
         detail={"reason": reason},
+    )
+    timed_stage.emit_now(
+        "project_add",
+        stage_name(OPEN),
+        event="episode_closed",
+        episode_id=episode_id,
+        close_reason=reason,
     )
 
 
