@@ -89,12 +89,12 @@ export class AutomaticHistory {
         });
     }
 
-    bind<T extends { scopeId: string } | { objectId: string }>(priorScope: string | undefined, spaceId: string, write: () => T): T {
+    bind<T extends { scopeId: string } | { objectId: string }>(priorScope: string | undefined, spaceId: string, write: () => T, backfill = true): T {
         this.store.db.exec('BEGIN IMMEDIATE');
         try {
             const existing = priorScope && this.store.binding(priorScope)?.spaceIds.includes(spaceId);
             const result = write();
-            if (!existing) {
+            if (!existing && backfill) {
                 const scopeId = 'scopeId' in result ? result.scopeId : result.objectId;
                 const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=?', scopeId, spaceId)!;
                 const window = this.store.config!.historyWindow(String(binding.boundAt));
@@ -121,7 +121,7 @@ export class AutomaticHistory {
     }
 
     private valid(job: Job) {
-        if (this.closed) return false;
+        if (this.closed || this.store.suspendedSpaces.has(job.spaceId)) return false;
         const scope = this.store.memory.get(job.scopeId);
         return !!scope && this.store.memory.configured(scope.agentType) && !this.store.config?.value.paused && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
             ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff

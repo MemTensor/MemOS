@@ -39,7 +39,7 @@ test('admin and account-space HTTP requests enforce their private execution head
     const f = await fixture(t), old = await f.open('old');
     await f.open('new');
     let personalCalls = 0;
-    t.mock.method(f.service.personal, 'execute', async () => { personalCalls++; return { ok: true, status: 'OK', data: { spaces: [] }, error: null }; });
+    t.mock.method(f.service.personal, 'execute', async () => { personalCalls++; return { ok: true, status: 'OK', data: { code: 0, data: [] }, error: null }; });
     const command = { command: 'config set', input: { key: 'defaults.agent_id', value: 'must-not-write' } };
     assert.equal((await f.post('/api/admin', command, old.token)).status, 'CONTEXT_MISSING');
     assert.notEqual(f.service.config.value.personalDefaults?.agent_id, 'must-not-write');

@@ -122,10 +122,11 @@ test('native tool results retain business provenance but remove legacy current-r
 
 test('Cline session disposal closes and uploads the final user turn without a following prompt',async t=>{
  const {mkdtemp,rm}=await import('node:fs/promises'),{join}=await import('node:path');
- const {PluginService}=await import('../helpers/configured-service.ts');
+ const {PluginService,accountSpaces}=await import('../helpers/configured-service.ts');
  const directory=await mkdtemp('/tmp/memos-cline-dispose-');const service=new PluginService(join(directory,'data'),{home:join(directory,'home'),codexRoots:[]});
  t.after(async()=>{await service.stop();await rm(directory,{recursive:true,force:true});});
  service.configure({apiKey:'fixture-only',paused:false});service.store.setSpaceDomains(service.config.value.baseUrl,'fixture-space',['编程']);
+ accountSpaces(service, 'fixture-space');
  service.store.bindProject('fixture',directory,'fixture-space',service.config.value.baseUrl,'cline-cli');
  const uploads:any[]=[];
  service.cloud.call=async<T>(endpoint:string,input:any):Promise<T>=>{

@@ -6,6 +6,7 @@ import type { MemoryScope } from '../storage/memory-scopes.ts';
 import type { PluginService } from './service.ts';
 
 export function contextScope(service: PluginService, identity: CreationContext) {
+    if (service.store.revokedSession(identity.agentType, identity.nativeSessionId)) return;
     return service.store.memory.resolve(identity.agentType, identity.cwd, false);
 }
 
@@ -14,23 +15,27 @@ export function invalidResponse(message: string): never {
 }
 
 // Rebinding the same Space must not grant access to an in-flight read.
-export function bindingSnapshot(service: PluginService, scope: MemoryScope) {
+export function bindingSnapshot(service: PluginService, scope: MemoryScope, targets?: string[]) {
     const revision = service.config.revision;
+    const accessRevision = service.spaceAccess.revision;
     const signature = () => JSON.stringify(service.store.rows(
-        'SELECT spaceId,boundAt FROM bindings WHERE objectId=? AND connectionId=? ORDER BY spaceId', scope.id, scope.connectionId));
+        'SELECT spaceId,boundAt FROM bindings WHERE objectId=? AND connectionId=? ORDER BY spaceId', scope.id, scope.connectionId).filter(row => !targets || targets.includes(String(row.spaceId))));
     const initial = signature();
     function assertBindings() {
         if (revision !== service.config.revision || scope.connectionId !== service.store.connectionId())
             throw new ReadFailure(failure('UNAVAILABLE', 'Cloud connection changed during the request'));
+        if (service.spaceAccess.invalidated(accessRevision, targets ?? scope.spaceIds))
+            throw new ReadFailure(failure('NOT_BOUND', 'Space authorization changed or is unavailable'));
         if (service.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt || signature() !== initial)
             throw new ReadFailure(failure('NOT_BOUND', 'Project bindings changed'));
     }
     return assertBindings;
 }
 
-export function projectAccess(service: PluginService, scope: MemoryScope, current: () => Promise<CreationContext | undefined>) {
-    const assertBindings = bindingSnapshot(service, scope);
+export function projectAccess(service: PluginService, scope: MemoryScope, current: () => Promise<CreationContext | undefined>, targets?: string[]) {
+    const assertBindings = bindingSnapshot(service, scope, targets);
     async function assertCurrentContext() {
+        if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
         const identity = await current();
         if (!identity) throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
         assertBindings();
@@ -45,7 +50,9 @@ export function projectAccess(service: PluginService, scope: MemoryScope, curren
 
 export async function readDetail(service: PluginService, id: string, spaceIds: string[],
     check: () => void | Promise<void>, cliInput?: Record<string, unknown>) {
+    if (service.spaceAccess.inFlight) { await service.spaceAccess.settle(); await check(); }
     const result = await service.personal.execute('show', cliInput ?? { memory_id: id });
+    if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
     await check();
     const value = verifyDetail(result, id, spaceIds, !!cliInput);
     return { result, value };

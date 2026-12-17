@@ -6,13 +6,14 @@ import { promisify } from 'node:util';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService, configureAgent } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 const execute = promisify(execFile);
 
 for (const agentType of ['qwen-code']) test(`${agentType}: dialog CLI and trusted host identity manage one project across CLI bind/unbind, local binding API and expiry`, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pm-project-http-'));
   const service = new PluginService(directory, { home: directory, codexRoots: [] });
+  service.configure({ apiKey: 'fixture' }); accountSpaces(service, 'target');
   const calls: string[] = [];
   service.cloud.call = async endpoint => { calls.push(endpoint); throw new Error('unexpected cloud call'); };
   const server = createLocalServer(service); server.listen(0, '127.0.0.1'); await once(server, 'listening');

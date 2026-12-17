@@ -35,6 +35,7 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
         const url = new URL(req.url ?? '/', `http://${host}`), path = url.pathname;
         const business = !(req.method === 'GET' && (path === '/api/health' || !path.startsWith('/api/')));
         if (path === '/api/health') return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION,
+            spaceAccessRevision: service.spaceAccess.revision, spaceAccessCheckedAt: service.spaceAccess.checkedAt,
             supportedApiVersions: SUPPORTED_API_VERSIONS, runtimeRevision, pid: process.pid, state: lifecycle() });
         if (business && lifecycle() !== 'ready') { req.resume(); res.setHeader('Retry-After', '1'); return json({ error: 'Local service is upgrading; retry shortly' }, 503); }
         const protocol = req.headers['x-memos-api-version'];
@@ -131,6 +132,11 @@ function pagination(params: URLSearchParams) {
 
 async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, hostContext?: unknown) {
     const path = url.pathname;
+    if (method === 'GET' && path === '/api/memories/access') {
+        const id = url.searchParams.get('space_id'), since = Number(url.searchParams.get('since'));
+        return json({ current: !!id && url.searchParams.has('since') && Number.isSafeInteger(since)
+            && !service.spaceAccess.invalidated(since, [id]) });
+    }
     if (method === 'GET' && path === '/api/memories/filters')
         return json(memoryFilters(service));
     if (method === 'GET' && path === '/api/memories/spaces')

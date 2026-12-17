@@ -25,6 +25,8 @@ export async function executeMcpTool(service: PluginService, body: Record<string
     const invalid = validateMcpCall(body.name, inputArgs);
     if (invalid)
         return fail('INVALID_INPUT', invalid);
+    if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+        return fail('UNAVAILABLE', 'Cloud connection changed during the request');
     const identity = await service.mcpContext(body.context);
     if (!identity)
         return { ok:false, status:'CONTEXT_MISSING', data:null, error:{ message:'Valid current host context is required', code:service.contextFailure(body.context, 'mcp') } };
@@ -37,7 +39,8 @@ export async function executeMcpTool(service: PluginService, body: Record<string
     const scope = contextScope(service, identity);
     if (!scope?.spaceIds.length || scope.connectionId !== service.store.connectionId())
         return fail('NOT_BOUND', 'No usable project Space binding');
-    const { assertBindings, assertCurrentContext, readOwnedMemory } = projectAccess(service, scope, () => service.mcpContext(body.context));
+    const targets = args.space_id ? [args.space_id] : args.space_ids;
+    const { assertBindings, assertCurrentContext, readOwnedMemory } = projectAccess(service, scope, () => service.mcpContext(body.context), targets);
     const isAllowedSpace = (id: unknown) => typeof id === 'string' && scope.spaceIds.includes(id);
     try {
         await assertCurrentContext();
@@ -46,6 +49,7 @@ export async function executeMcpTool(service: PluginService, body: Record<string
             if (!spaces.every(isAllowedSpace))
                 return fail('OUT_OF_SCOPE', 'Space is outside the current project');
             const data = await service.cloud.callRaw('search/memory', { user_id: service.config.value.userId, query: args.query, space_ids: spaces, include_memory_view: ['project'] });
+            if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
             assertBindings();
             if (!data.project_detail_list || typeof data.project_detail_list !== 'object' || Array.isArray(data.project_detail_list))
                 invalidResponse('Cloud response lacks project search results');

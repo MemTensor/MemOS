@@ -7,7 +7,7 @@ import { readPage, topicPage } from './memory-browser.ts';
 export async function entryPage(service: PluginService, spaceIds: string[], topicId: string, type: string,
     page: number, size: number, assertBindings: () => void) {
     const { value } = await readDetail(service, topicId, spaceIds, assertBindings);
-    const data = await readPage(service, { topic_id: topicId, type }, page, size);
+    const data = await readPage(service, { topic_id: topicId, type }, page, size, String(value.space_id));
     assertBindings();
     const spaceId = String(value.space_id);
     const rows = verifyPage(data.entry_detail_list, spaceId, topicId);

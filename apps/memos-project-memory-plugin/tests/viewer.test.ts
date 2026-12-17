@@ -115,7 +115,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   const filterOptions = {agents:['codex','claude'],agent_names:{codex:'Codex CLI'},projects:[
     {id:'p1',name:'工程',root:'/dev/one',agent_types:['codex']}, {id:'p2',name:'工程',root:'/dev/two',agent_types:['claude']},
   ]};
-  async function harness(handler: (path: string) => unknown) {
+  async function harness(handler: (path: string) => unknown, health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}) {
     const nodes = new Map<string, Element>(), requests: string[] = [];
     const node = (selector: string) => {
       if (!nodes.has(selector)) nodes.set(selector, new Element());
@@ -131,7 +131,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const context: any = {...view, document, Date, URLSearchParams, window:{location:{hash:'#memories'}, addEventListener(){}},
       fetch: async (path: string) => {
         requests.push(path);
-        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? {apiVersion:LOCAL_API_VERSION} : path === '/api/memories/filters' ? filterOptions : await handler(path);
+        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? health : path === '/api/memories/filters' ? filterOptions : await handler(path);
         return {ok: true, json: async () => data};
       }};
     runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery; globalThis.review = () => { overviewTab="diagnostics"; return loadReviews(); };', context);
@@ -238,6 +238,44 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     fail = true; await h.node('#refresh-memory-entries').click();
     assert.match(h.node('#memory-entries').textContent, /page=2/);
     assert.match(h.node('#memory-detail-notice').textContent, /云端暂不可用/);
+  });
+
+  test('a manual refresh keeps the current Topic readable when a different Space was revoked', async () => {
+    const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0};
+    const h = await harness(path => {
+      if (path === '/api/memories/spaces') { health.spaceAccessRevision++; return { list: [] }; }
+      if (path.startsWith('/api/memories/access?')) {
+        const query = new URL(path,'http://localhost').searchParams;
+        assert.equal(query.get('space_id'),'space/a');
+        assert.equal(query.get('since'),'0');
+        return {current:true};
+      }
+      return path.includes('/topics?') ? topics : entry('current-' + health.spaceAccessRevision);
+    },health);
+    await h.start(); await h.click('#memory-topics','版本发布');
+    await h.node('#refresh-memory-entries').click();
+    assert.equal(h.node('#memory-dialog').open,true);
+    assert.match(h.node('#memory-entries').textContent,/current-1/);
+  });
+
+  test('manual access refresh closes a revoked Topic and discards a late detail response', async () => {
+    const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0};
+    let finish!: (body: unknown) => void;
+    const h = await harness(path => {
+      if (path === '/api/memories/spaces') { health.spaceAccessRevision++; return { list: [] }; }
+      if (path.startsWith('/api/memories/access?')) return { current:false };
+      if (path.includes('/topics?')) return health.spaceAccessRevision ? page('topic_detail_list',[]) : topics;
+      return new Promise(resolve => { finish = resolve; });
+    },health);
+    await h.start();
+    const pending = h.click('#memory-topics','版本发布');
+    await h.node('#refresh-memory-entries').click();
+    finish(entry('已撤权的内容')); await pending;
+    assert.equal(h.node('#memory-dialog').open, false);
+    assert.doesNotMatch(h.node('#memory-topics').textContent,/版本发布/);
+    assert.equal(h.node('#memory-summary').textContent,'');
+    assert.doesNotMatch(h.node('#memory-entries').textContent,/已撤权的内容/);
+    assert.equal(h.requests.filter(path => path === '/api/memories/spaces').length,1);
   });
 
   test('closing the topic cancels pending results arriving for that dialog instance', async () => {

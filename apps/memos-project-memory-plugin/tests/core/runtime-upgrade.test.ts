@@ -42,7 +42,8 @@ test('real managed upgrades drain upload receipts, restore Viewer on the same po
             uploads.push(body);
             if (holdUpload) { holdUpload = false; await new Promise<void>(resolve => { releaseUpload = resolve; }); }
             res.end(JSON.stringify({ code: 0, data: { success: true, task_id: 'fixture-task-' + uploads.length } }));
-        } else if (req.url?.endsWith('/get/memory')) res.end(JSON.stringify({ code: 0, data: { topic_detail_list: [], memories: [] } }));
+        } else if (req.url?.endsWith('/list/space')) res.end(JSON.stringify({ code: 0, data: [{ space_id: 'fixture-space' }] }));
+        else if (req.url?.endsWith('/get/memory')) res.end(JSON.stringify({ code: 0, data: { topic_detail_list: [], memories: [] } }));
         else res.end(JSON.stringify({ success: true, data: [] }));
     });
     cloud.listen(0, '127.0.0.1'); await once(cloud, 'listening');

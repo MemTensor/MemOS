@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 import type { AgentEvent } from '../../src/adapters/types.ts';
 import type { SearchResult } from '../../src/server/service.ts';
 
@@ -13,7 +13,7 @@ async function setup(t: TestContext) {
     const home = await mkdtemp(join(tmpdir(), 'pm-turn-retrieval-'));
     const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
     t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ apiKey: 'fixture-key' }); accountSpaces(service, 'space');
     const project = service.store.bindProject('Project', '/fixture/project', 'space', service.config.value.baseUrl, 'qwen-code');
     service.overview = () => 'CACHED_OVERVIEW';
     const event = (turnKey: string, userInput?: string): AgentEvent => ({ agentType: 'qwen-code', nativeSessionId: 'native', cwd: '/fixture/project', event: 'turn-start', turnKey, ...(userInput !== undefined ? { userInput } : {}) });

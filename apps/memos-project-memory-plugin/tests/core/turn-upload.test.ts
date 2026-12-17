@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService, Store } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService, Store } from '../helpers/configured-service.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { Configuration } from '../../src/config/config.ts';
@@ -34,6 +34,42 @@ import { Configuration } from '../../src/config/config.ts';
       };
       return { service, project, uploads, record };
   }
+
+  test('a rollback holds B without starving A or consuming retries and a fresh grant resumes B', async t => {
+      const { service, project, uploads, record } = setup(t);
+      service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 100 });
+      await record('held', new Date().toISOString());
+      service.deliveries.queueLive();
+      service.store.db.exec("CREATE TRIGGER fail_delete BEFORE DELETE ON bindings BEGIN SELECT RAISE(ABORT,'fixture'); END");
+      accountSpaces(service, 'A');
+      assert.equal((await service.spaceAccess.refresh()).ok, false);
+      await service.sync();
+      assert.deepEqual(uploads.map(upload => upload.space_ids), [['A']]);
+      assert.equal(service.store.row("SELECT attempts FROM batch_deliveries WHERE spaceId='B'")?.attempts, 0);
+      assert.equal(service.deliveries.nextPending(), undefined);
+      assert.ok((service.deliveries.nextRun() ?? Infinity) > Date.now());
+      service.store.db.exec('DROP TRIGGER fail_delete');
+      accountSpaces(service, 'A','B');
+      assert.equal((await service.spaceAccess.refresh()).ok, true);
+      await service.sync();
+      assert.deepEqual(uploads.map(upload => upload.space_ids), [['A'], ['B']]);
+  });
+
+  test('cloud revocation cancels a queued delivery to B while the same round still reaches A', async t => {
+      const { service, project, uploads, record } = setup(t);
+      service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 100 });
+      await record('queued-before-revoke', new Date().toISOString());
+      service.deliveries.queueLive();
+      assert.deepEqual(service.deliveries.pending().map(row => row.spaceId).sort(), ['A', 'B']);
+      accountSpaces(service, 'A');
+      assert.ok((await service.spaceAccess.refresh()).ok);
+      assert.equal(service.store.row("SELECT status FROM batch_deliveries WHERE spaceId='B'")?.status, 'cancelled');
+      await service.sync();
+      assert.deepEqual(uploads.map(upload => upload.space_ids), [['A']]);
+      assert.equal(service.store.row("SELECT status FROM batch_deliveries WHERE spaceId='A'")?.status, 'accepted');
+  });
 
   test('failed history target retries without resending successful Space or silently expanding to a new Space', async t => {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -180,12 +216,12 @@ import { Configuration } from '../../src/config/config.ts';
           if (endpoint === 'get/status') { polls.push(input.task_id); return status(input.task_id); }
           throw new Error('unexpected '+endpoint);
       };
-      service.cloud.call = cloud;
+      service.cloud.call = cloud; accountSpaces(service, 'one');
       return { get service() { return service; }, root, uploads, polls,
           pauseAfterNextUpload() { pauseNext = true; },
           setStatus(next: typeof status) { status = next; },
           bind: () => service.bindProject({ root, agentType: 'codex-cli', spaceId: 'one' }),
-          async reopen() { await service.stop(); service = new PluginService(data, { home, codexRoots: [roots] }); service.cloud.call = cloud; },
+          async reopen() { await service.stop(); service = new PluginService(data, { home, codexRoots: [roots] }); service.cloud.call = cloud; accountSpaces(service, 'one'); },
           live(agentType = 'codex-cli') {
               const session = service.store.registerSession({ agentType, nativeSessionId: 'live', cwd: root });
               service.store.startTurn(session.id, 'live-turn');

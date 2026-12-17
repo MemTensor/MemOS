@@ -62,6 +62,8 @@ export async function addMemory(service: PluginService, body: Record<string, unk
     if ('spaceId' in body && (typeof body.spaceId !== 'string' || !body.spaceId.trim()))
         return fail('INVALID_INPUT', 'The selected Space ID must not be empty');
     const spaceId = typeof body.spaceId === 'string' ? body.spaceId.trim() : undefined;
+    if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+        return fail('UNAVAILABLE', 'Cloud connection changed during the request');
     const identity = await service.projectContext(body.context);
     if (!identity) return fail('CONTEXT_MISSING', 'Valid current host identity is missing');
     const { store, cloud, config } = service;
@@ -72,6 +74,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
         if (scope?.id !== project.scopeId || !scope.spaceIds.length) return fail('NOT_BOUND', 'Project binding changed');
         project.assertBindings();
     }
+    if (store.revokedSession(agentType, nativeSessionId) || (!scope?.spaceIds.length && store.revokedProject(agentType, cwd))) return fail('NOT_BOUND', 'Project Space access has been revoked');
     if (!scope?.spaceIds.length && !spaceId) {
         const result = await personalMemory(service, { command: 'add', input: { messages }, context: body.context });
         const receipt = object(object(result.data).data ?? result.data);
@@ -91,6 +94,8 @@ export async function addMemory(service: PluginService, body: Record<string, unk
     const bindingTime = (id: string) => store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?',
         scope.id, scope.connectionId, id)?.boundAt;
     const targets = (spaceId ? [spaceId] : scope.spaceIds).map(id => ({ id, boundAt: bindingTime(id) }));
+    if (targets.every(target => service.spaceAccess.blocked(target.id)))
+        return fail('UNAVAILABLE', 'Space access could not be verified');
     const session = store.registerSession({ agentType, nativeSessionId, cwd });
     if (session.objectId !== scope.id) return fail('CONTEXT_MISSING', 'The current session project does not match the verified binding');
     // Keep the existing receipt table so pre-upgrade MCP tasks remain queryable.
@@ -99,7 +104,9 @@ export async function addMemory(service: PluginService, body: Record<string, unk
     const deliveries: Delivery[] = [];
     let singleFailure: Failure | undefined;
     for (const { id, boundAt } of targets) {
+        if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
         const currentHost = await service.projectContext(body.context);
+        if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
         const turn = store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, nativeTurnId);
         const expired = !currentHost || turn?.completedAt;
         if (expired && !deliveries.length) return fail('CONTEXT_MISSING', 'The user turn has ended or changed');
@@ -107,7 +114,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
         let delivery: Delivery;
         if (expired) {
             delivery = { spaceId: id, status: 'skipped', error: 'The current host identity has expired' };
-        } else if (revision !== config.revision || store.session(session.id)?.objectId !== scope.id || typeof boundAt !== 'string' || bindingTime(id) !== boundAt) {
+        } else if (service.spaceAccess.blocked(id) || store.revokedSession(agentType, nativeSessionId) || revision !== config.revision || store.session(session.id)?.objectId !== scope.id || typeof boundAt !== 'string' || bindingTime(id) !== boundAt) {
             delivery = { spaceId: id, status: 'skipped', error: 'Bindings or configuration have changed' };
         } else {
             try {

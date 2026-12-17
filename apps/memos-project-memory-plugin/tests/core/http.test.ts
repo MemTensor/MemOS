@@ -253,6 +253,11 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       data = { list: spaces };
       assert.deepEqual(await (await get('spaces')).json(), { list: spaces });
       assert.deepEqual(calls.at(-1), { path: '/list/space', body: {} });
+      const before = calls.length;
+      const since = service.spaceAccess.revision;
+      assert.deepEqual(await (await get('access?space_id=space&since=' + since)).json(), {current:true});
+      assert.deepEqual(await (await get('access?space_id=space&since=' + (since + 1))).json(), {current:false});
+      assert.equal(calls.length, before);
 
       const topic = { id: 'topic', topic_name: 'Topic' };
       data = { topic_detail_list: [topic], total: 2, current: 2, pages: 2, size: 1 };
@@ -308,8 +313,10 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       let reads: string[] = [];
       let switchAccount = false;
       service.personal.execute = async () => ({ ok: true, status: 'SUCCESS', error: null, data: {
-          data: { list: ['c', 'b', 'a', 'b'].map(space_id => ({ space_id, space_name: space_id.toUpperCase() })) },
+          code: 0, data: { list: ['c', 'b', 'a'].map(space_id => ({ space_id, space_name: space_id.toUpperCase() })) },
       } });
+      assert.ok((await service.spaceAccess.refresh()).ok);
+      service.personal.execute = async () => { throw new Error('Viewer pagination must reuse the synchronized inventory'); };
       service.cloud.call = async <T>(_endpoint: string, raw: unknown) => {
           const { space_id, page, size } = raw as { space_id: string; page: number; size: number };
           reads.push(space_id + ':' + page);
@@ -370,7 +377,8 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
           const endpoint = request.url?.split('/').slice(-2).join('/');
           let data: unknown;
-          if (endpoint === 'get/memory') {
+          if (endpoint === 'list/space') data = ['space-a','space-b','space'].map(space_id => ({ space_id }));
+          else if (endpoint === 'get/memory') {
               reads++;
               if (failedSpace === '*' || failedSpace === body.space_id) {
                   failedSpace = undefined;

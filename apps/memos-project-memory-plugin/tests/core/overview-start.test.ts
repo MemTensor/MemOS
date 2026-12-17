@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 import type { AgentEvent } from '../../src/adapters/types.ts';
 
 function deferred<T>() {
@@ -19,7 +19,7 @@ async function setup(t: TestContext, agentType = 'qwen-code') {
     const home = await mkdtemp(join(tmpdir(), 'pm-overview-start-'));
     const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
     t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ apiKey: 'fixture-key' }); accountSpaces(service, 'A','B');
     const project = service.store.bindProject('Project', '/fixture/project', 'A', service.config.value.baseUrl, agentType);
     const event: AgentEvent = { agentType, nativeSessionId: 'native', cwd: '/fixture/project', event: 'session-start' };
     const save = (space: string, content: string) => {

@@ -42,7 +42,7 @@ memos add 'The mobile release window is Thursday.' --space-id '<bound Space ID>'
 
 Save concise conclusions, applicable conditions, and necessary evidence. Distinguish facts from assumptions. Avoid unverified claims, duplicates, sensitive credentials, and information the user explicitly excludes from retention.
 
-Without `--space-id`, the server submits to every Space bound to the current Agent and project, or personal memory if unbound. With it, the server verifies the binding and submits only to that Space; unbound targets are rejected. The plugin determines the write scope.
+Without `--space-id`, the server submits to every Space bound to the current Agent and project, or personal memory for an ordinary unbound project. When a session loses its last Space through revocation, stop memory operations in that session. Never redirect them to personal memory or another Space, including after a key change or rebind. With it, the server verifies the binding and submits only to that Space; unbound targets are rejected. The plugin determines the write scope.
 
 Report accepted, failed, and unknown destinations per Space. Keep real task IDs for accepted submissions; do not resend an entire batch after partial success or timeout. See [writing.md](references/writing.md) for files, standard input, and receipts.
 
