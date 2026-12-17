@@ -332,7 +332,7 @@ def _evidence_terms(text: str) -> set[str]:
 
 
 _POLICY_QUERY = re.compile(
-    r"\b(?:current|standing|team|coding|project[- ]wide|repo(?:sitory)?[- ]wide)\b.{0,75}"
+    r"\b(?:current|standing|team[- ]wide|project[- ]wide|repo(?:sitory)?[- ]wide)\b.{0,75}"
     r"\b(?:policy|policies|rules?|conventions?|standards?)\b|"
     r"(?:现行|团队|项目|仓库)(?:的|通用|统一){0,2}(?:约定|规则|规范)",
     re.IGNORECASE,
@@ -384,56 +384,6 @@ _POLICY_STOP_WORDS = frozenset(
 def _policy_focus(query: str) -> str:
     match = list(_POLICY_QUERY.finditer(query))
     return query[match[-1].end() :].strip(" .:：?!？。") if match else ""
-
-
-# A general request may never name the individual practices. Use the same scoped
-# full-text search as a named facet, then retain only explicit user statements.
-_POLICY_TERMS = (
-    "team review reviewers maintainers release everyone agreed decided settled policy "
-    "convention conventions "
-    "standards guidelines rules require mandatory must always never 团队 规范 约定 统一 决定 改为 不再 必须"
-)
-_STANDING_SIGNAL = re.compile(
-    r"\b(?:reviewers?|review (?:requires?|bounced|rejected)|maintainers|"
-    r"team(?:'s)? (?:rules?|standards?|conventions?|now)|"
-    r"(?:message|word|update) from the|everyone|we (?:all|agreed|decided)|"
-    r"(?:was|is) (?:agreed|decided|settled|required)|"
-    r"(?:rules?|polic(?:y|ies)|conventions?) (?:is|has|changed|from|about)|always|never|must)\b|"
-    r"团队(?:决定|约定|规范|要求)|统一(?:使用|要求|改)|必须|一律|禁止",
-    re.IGNORECASE,
-)
-_PAST_POLICY = re.compile(
-    r"\b(?:old|previous|former|original|past|superseded) (?:and (?:the )?current |team |project )?"
-    r"(?:rules?|conventions?|polic(?:y|ies)|standards?)\b|\b(?:verbatim|as of|raw logs?)\b|"
-    r"\b(?:exceptions? (?:for|to)|history of|personal overrides?)\b|"
-    r"历史|例外|原文|旧版|旧规范|旧约定|以前|原始日志|演变",
-    re.IGNORECASE,
-)
-
-
-def _general_policy(query: str) -> bool:
-    return bool(
-        _POLICY_QUERY.search(query)
-        and not _HISTORICAL_POLICY_QUERY.search(_policy_focus(query))
-        and not _PAST_POLICY.search(query)
-        and re.fullmatch(
-            r"(?:(?:for|in|of) (?:the |this |our )?(?:repo(?:sitory)?|codebase|project|team)"
-            r"|(?:修改|实现|开发|编写|完成|修复).*)?",
-            _policy_focus(query).rstrip(".,!?。！？)）] \n"),
-            re.IGNORECASE,
-        )
-    )
-
-
-def _standing_source(row: Message) -> bool:
-    return (
-        row.role == "user"
-        and row.source_path == "/content"
-        and (
-            bool(_POLICY_CHANGE.search(row.content))
-            or (bool(_STANDING_SIGNAL.search(row.content)) and not _ONE_OFF.search(row.content))
-        )
-    )
 
 
 def _policy_facets(focus: str) -> list[set[str]]:
@@ -501,15 +451,7 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
         enumerate((score, row, _evidence_terms(row.content)) for score, row in best.values())
     )
     focus = _policy_focus(query)
-    general = _general_policy(query)
-    facets = [] if general else _policy_facets(focus)
-    standing = {
-        i: row.chat_time
-        for i, (_, row, _) in candidates.items()
-        if general and _standing_source(row)
-    }
-    dates = sorted(set(standing.values()))
-    freshness = {date: i / max(len(dates) - 1, 1) for i, date in enumerate(dates)}
+    facets = _policy_facets(focus)
     policy = _policy_choices(list(candidates.values()), facets)[:limit]
     if policy and len(policy) == len(facets) and not _HISTORICAL_POLICY_QUERY.search(focus):
         # Once each requested rule has a source, keep mixed-scope messages only if
@@ -534,8 +476,6 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
             gain = sum(weights[word] for word in sorted(overlap - covered))
             novelty = gain / (1 + gain)
             source = 0.06 if row.role in {"user", "tool"} else 0
-            if index in standing:
-                source += 0.65 + 0.20 * freshness[standing[index]]
             return score + 0.32 * novelty + source - 0.24 * similarity[index]
 
         index = policy.pop(0) if policy else max(candidates, key=priority)
@@ -810,20 +750,13 @@ class RetrievalStore:
             lexical = self.db.search_message_rows_by_fulltext(
                 cur, spaces, query, top_k=top_k, filters=filters
             )
-            general = _general_policy(query)
-            focus = _POLICY_TERMS if general else _policy_focus(query)
-            if focus:
+            if focus := _policy_focus(query):
                 try:
                     with self.db.savepoint(cur, budget(45)):
-                        extra = self.db.search_message_rows_by_fulltext(
-                            cur,
-                            spaces,
-                            focus,
-                            top_k=top_k * 3 if general else top_k,
-                            filters=filters,
-                        )
                         lexical.extend(
-                            hit for hit in extra if not general or _standing_source(hit.row)
+                            self.db.search_message_rows_by_fulltext(
+                                cur, spaces, focus, top_k=top_k, filters=filters
+                            )
                         )
                 except QueryAbortedError:
                     pass
