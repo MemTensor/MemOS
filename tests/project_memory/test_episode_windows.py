@@ -55,20 +55,20 @@ def _turn(prefix, member_length):
     return messages
 
 
-def test_prior_member_constraint_survives_before_prior_tool_result():
+def test_long_current_member_shares_half_a_window_with_short_prior_member():
     previous = _turn("P", 500)
     previous[1]["content"] = "甲" * 240
     previous[3]["content"] = "乙" * 340
     prior = _input_rows(previous, [])
     current = _input_rows(_turn("C", 18800), [])
     assert _size([prior, current]) == 24705
-    assert _bounded_input(prior, current, 12000) == ["P2"]
+    assert _bounded_input(prior, current, 12000) == ["C0"]
     assert "关键约束保留" in prior[0]["content"]
-    assert len(prior[2]["content"]) in (494, 495)
-    assert 23999 <= _size([prior, current]) <= 24000
+    assert len(prior[2]["content"]) == 1200
+    assert len(current[0]["content"]) == 11500
 
 
-def test_extreme_member_yields_only_the_overflow_and_preserves_other_evidence():
+def test_extreme_member_is_capped_at_half_and_preserves_other_evidence():
     messages = _turn("C", 23000)
     current = _input_rows(messages, [])
     assert _size([[], current]) == 25751
@@ -76,7 +76,7 @@ def test_extreme_member_yields_only_the_overflow_and_preserves_other_evidence():
     assert current[1:] == _input_rows(messages, [])[1:]
     assert current[0]["attachments"][0]["text"] == "丙" * 600
     assert current[0]["content"].count("…[省略]…") == 1
-    assert 23999 <= _size([[], current]) <= 24000
+    assert len(current[0]["content"]) == 12000
     assert len(messages[0]["content"]) == 23000
     assert _bounded_input([], current, 12000) == []
 
@@ -129,14 +129,14 @@ def test_equally_long_tools_share_the_cut_and_short_tool_stays_intact(sizes):
     assert 398 <= kept[1] <= kept[2] <= 400
 
 
-def test_json_escapes_count_toward_the_soft_limit_and_clipping_preserves_edges():
+def test_json_escapes_count_toward_the_member_limit_and_clipping_preserves_edges():
     text = "头" + '"\n' * 5500 + "尾"
     rows = [
         {"id": "m", "role": "member", "content": text},
         {"id": "t", "role": "tool", "content": "x" * 3000},
     ]
     assert _bounded_input([], rows, 12000) == ["m"]
-    assert 23996 <= _size([[], rows]) <= 24000
+    assert 11996 <= _size(rows[0]["content"]) - 2 <= 12000
     assert rows[0]["content"].startswith("头") and rows[0]["content"].endswith("尾")
 
 
@@ -191,3 +191,35 @@ def test_topic_summary_setting_controls_every_minimum_including_odd_lengths(monk
     )
     assert 121 <= len(member["content"]) <= 122
     assert _size([[], current]) <= budget * 2
+
+
+@pytest.mark.parametrize("extra", [0, 1, 4000])
+def test_member_share_applies_only_when_the_whole_window_overflows(extra):
+    current = [
+        {"id": "first", "role": "user", "content": "甲" * 6000},
+        {"id": "second", "role": "member", "content": "乙" * (6000 + extra)},
+        {"id": "agent", "role": "agent", "content": "答" * 1000},
+    ]
+    current[2]["content"] += "答" * (24000 - _size([[], current]))
+    assert _size([[], current]) == 24000
+    assert _bounded_input([], current, 12000) == []
+    assert len(current[1]["content"]) == 6000 + extra
+    current[2]["content"] += "答"
+    assert _bounded_input([], current, 12000) == (["second"] if extra else ["agent"])
+    assert [len(r["content"]) for r in current[:2]] == [6000, 6000]
+    assert _size([[], current]) <= 24000
+
+
+def test_large_tool_can_use_the_reserved_space_beyond_half_a_window():
+    current = [
+        {"id": "member", "role": "user", "content": "要求"},
+        {"id": "tool", "role": "tool", "content": "t" * 18000},
+    ]
+    assert _bounded_input([], current, 12000) == []
+
+
+def test_minimum_wins_when_a_tiny_member_allowance_cannot_fit_the_floor():
+    rows = [{"id": "m", "role": "member", "content": "甲" * 300}]
+    assert _bounded_input([], rows, 128) == ["m"]
+    assert len(rows[0]["content"]) == LIMITS.topic_summary
+    assert _bounded_input([], rows, 128) == []
