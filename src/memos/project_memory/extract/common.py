@@ -32,6 +32,7 @@ from memos.project_memory.config import all_decisions
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
+from .excerpts import at_boundaries, member_block
 
 
 def _speaker_role(member: dict, name: str) -> str | None:
@@ -215,11 +216,46 @@ def _json_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
+def _fit_middle(text: str, target: int, minimum: int) -> str:
+    """Find the longest head and tail that fit, including JSON escapes."""
+    low, high = minimum, min(len(text) - 1, max(target, minimum))
+    result = _shorten(text, high)
+    if _json_size(result) - 2 <= target:
+        return result
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _json_size(_shorten(text, mid)) - 2 <= target:
+            low = mid
+        else:
+            high = mid - 1
+    return _shorten(text, low)
+
+
+def _member_excerpt(text: str, target: int, minimum: int) -> str:
+    # One gap keeps the evidence unambiguous. If no single structured block can
+    # absorb the cut, find paragraph or sentence boundaries around the middle.
+    size = _json_size(text) - 2
+    min_block = len(_OMITTED) + 2
+    start, end = member_block(text, size - target + min_block, min_block)
+    block = text[start:end]
+    outside = size - (_json_size(block) - 2)
+    floor = max(min_block, minimum - (len(text) - len(block)))
+    result = _fit_middle(block, target - outside, floor)
+    if _json_size(result) - 2 + outside > target:
+        return _fit_middle(text, target, minimum)
+    keep = len(result) - len(_OMITTED)
+    left, right = at_boundaries(
+        block[: keep // 2], block[-(keep - keep // 2) :], len(result) - floor
+    )
+    return text[:start] + left + _OMITTED + right + text[end:]
+
+
 @dataclass
 class _InputText:
     message_id: str
     holder: dict
     key: str
+    original: str | None = None
 
     @property
     def minimum(self) -> int:
@@ -236,18 +272,13 @@ class _InputText:
         size = self.size()
         if size <= target or len(text) <= self.minimum:
             return 0
-        # The unescaped case takes one cut. For logs full of quotes or newlines,
-        # find the largest symmetric excerpt that fits, down to the raw text floor.
-        low, high = self.minimum, min(len(text) - 1, max(target, self.minimum))
-        result = _shorten(text, high)
-        if _json_size(result) - 2 > target:
-            while low < high:
-                mid = (low + high + 1) // 2
-                if _json_size(_shorten(text, mid)) - 2 <= target:
-                    low = mid
-                else:
-                    high = mid - 1
-            result = _shorten(text, low)
+        if self.holder.get("role") in _ROLE_MEMBER:
+            # The priority pass may trim a member again after the half-window cap.
+            # Always recut the original so the excerpt has only one omission.
+            self.original = self.original or text
+            result = _member_excerpt(self.original, target, self.minimum)
+        else:
+            result = _fit_middle(text, target, self.minimum)
         self.holder[self.key] = result
         return size - (_json_size(result) - 2)
 
@@ -283,7 +314,9 @@ def _group_ceiling(group: list[_InputText], excess: int) -> int:
     for field in group:
         text = field.holder[field.key]
         if len(text) > field.minimum:
-            bounds.append((field.size(), _json_size(_shorten(text, field.minimum)) - 2))
+            bounds.append(
+                (field.size(), _json_size(_shorten(field.original or text, field.minimum)) - 2)
+            )
     low, high = 0, max((size for size, _ in bounds), default=0)
     while low < high:
         mid = (low + high + 1) // 2
@@ -316,11 +349,9 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
 
     # Reserve half the window for agent/tool evidence, attachments and JSON overhead.
     # Once overloaded, trim all the way to the shared allowance, subject to the floor.
+    groups = _field_groups(prior, current)
     members = [
-        _InputText(row["id"], row, "content")
-        for rows in (prior, current)
-        for row in rows
-        if row["role"] in _ROLE_MEMBER
+        field for group in groups for field in group if field.holder.get("role") in _ROLE_MEMBER
     ]
     over = sum(field.size() for field in members) - limit // 2
     if over > 0:
@@ -328,7 +359,7 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
         if excess <= 0:
             return list(changed)
 
-    for group in _field_groups(prior, current):
+    for group in groups:
         excess -= trim(group, excess)
         if excess <= 0:
             return list(changed)

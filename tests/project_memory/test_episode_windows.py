@@ -223,3 +223,61 @@ def test_minimum_wins_when_a_tiny_member_allowance_cannot_fit_the_floor():
     assert _bounded_input([], rows, 128) == ["m"]
     assert len(rows[0]["content"]) == LIMITS.topic_summary
     assert _bounded_input([], rows, 128) == []
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_trim_inside_fence_before_markdown_and_prose_and_resolve_the_quote(fence):
+    from memos.project_memory.add_evidence import resolve_quote
+
+    before = f"请执行。\n{fence}python\n"
+    after = f"\n{fence}\n\n必须保留这条约束。\n\n" + "| 证据 | 结果 |\n" * 40 + "不要发布。"
+    text = before + "first\n" + "print(1)\n" * 160 + "last" + after
+    message = {"message_id": "m", "role": "user", "content": text}
+    current = _input_rows([message], [])
+    assert _bounded_input([], current, 800) == ["m"]
+    excerpt = current[0]["content"]
+    assert excerpt.startswith(before + "first\n")
+    assert excerpt.endswith("last" + after)
+    assert excerpt.count("…[省略]…") == 1
+    assert _size(excerpt) - 2 <= 800
+    _, ref = resolve_quote(message, excerpt, clipped=True)
+    assert (ref["start"], ref["end"]) == (0, len(text))
+
+
+@pytest.mark.parametrize(
+    "block",
+    ["| value | ok |\n" * 150, "> output\n" * 200, "- result\n" * 200, "## 日志\n" + "内容" * 1000],
+    ids=["table", "quote", "list", "heading"],
+)
+def test_markdown_block_gives_way_before_surrounding_instructions(block):
+    suffix = "\n\n保留中间决定。\n" + "说明" * 230 + "不要重试。"
+    text = "看这里。\n\n" + block + suffix
+    current = [{"id": "m", "role": "user", "content": text}]
+    _bounded_input([], current, 900)
+    assert current[0]["content"].endswith(suffix)
+    assert _size(current[0]["content"]) - 2 <= 900
+
+
+@pytest.mark.parametrize("separator", ["\n\n", "\n---\n", "。", "; "])
+def test_member_cut_uses_nearby_paragraph_or_sentence_boundaries(separator):
+    head, tail = "开始" * 90, "结束" * 90
+    text = head + separator + "中" * 1000 + separator + tail
+    current = [{"id": "m", "role": "user", "content": text}]
+    _bounded_input([], current, 420)
+    result = current[0]["content"]
+    assert result.startswith(head) and result.endswith(tail)
+    assert "中" not in result
+    assert LIMITS.topic_summary <= len(result) <= 420
+
+
+def test_second_member_cut_still_has_only_one_evidence_gap():
+    text = "开头\n```txt\n" + "大" * 1500 + "\n```\n" + "尾" * 500
+    current = [
+        {"id": "m", "role": "user", "content": text},
+        *[{"id": str(i), "role": "tool", "content": "t" * 150} for i in range(5)],
+    ]
+    _bounded_input([], current, 660)
+    assert _size([[], current]) <= 1320
+    assert current[0]["content"].count("…[省略]…") == 1
+    left, right = current[0]["content"].split(" …[省略]… ")
+    assert text.startswith(left) and text.endswith(right)
