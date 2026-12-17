@@ -310,8 +310,13 @@ def prepare_merge(
         proposed = proposals[basis["id"]]
         for field in _TOPIC_LISTS:
             proposed.setdefault(field, [])
-        # The summary and description S3 generated for this Topic (attach_metadata).
-        proposed.update(assignment.get("metadata") or {})
+        metadata = assignment.get("metadata")
+        if metadata:
+            if "metadata_basis" in assignment and assignment["metadata_basis"] != metadata_basis(
+                basis
+            ):
+                raise VersionConflictError("Refresh the Topic overview before merging")
+            proposed.update(metadata)
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
         kinds = {draft["draft_id"]: draft["kind"] for ep in episodes for draft in ep["drafts"]}
@@ -391,6 +396,7 @@ def prepare_merge(
                 "episode_ids": episode_ids,
                 "append": append,
                 **({"topicless": True} if is_unfiled else {}),
+                **({"metadata_basis": metadata_basis(basis)} if metadata else {}),
             }
         )
         if modifies_entries or basis.get("version") is None or out["formation"]:
@@ -422,6 +428,10 @@ def rebase_append_only(changeset: dict, topics: list[dict]) -> dict:
         current = deepcopy(by_id.get(edit["topic"]["id"]))
         if current is None:
             raise VersionConflictError("Append target is no longer in scope")
+        if "metadata_basis" in edit:
+            if metadata_basis(current) != edit["metadata_basis"]:
+                raise VersionConflictError("Topic overview changed before rebase")
+            current.update(metadata_basis(edit["topic"]))
         for field in _TOPIC_LISTS:
             current[field] = _extend(current.get(field) or [], edit["append"][field], field)
         current["anchor_keys"] = sorted(
@@ -646,15 +656,31 @@ def topic_metadata(
     }, warning
 
 
+def metadata_basis(topic: dict) -> dict[str, str]:
+    """Only the two fields this generation can overwrite, independent of entry versions."""
+    return {key: topic.get(key) or "" for key in ("topic_summary", "topic_description")}
+
+
 def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) -> dict:
-    """Write each assigned Topic's summary and description as its Episodes attach (stage3);
-    prepare_merge carries them into the ChangeSet unchanged."""
+    """Save the S3 input overview before attachment replaces the Topic snapshot.
+    After S4 reloads, regenerate only stale assignments or plans without a known baseline.
+    """
+    if all(
+        a.get("metadata") and a.get("metadata_basis") == metadata_basis(a["topic"])
+        for a in plan["assignments"]
+    ):
+        return plan
     out = deepcopy(plan)
     warnings = out.setdefault("warnings", [])
     for assignment in out["assignments"]:
-        assignment["metadata"], warning = topic_metadata(
-            hub, assignment["topic"], assignment["episodes"], limits
-        )
-        if warning:
+        topic = assignment["topic"]
+        basis = metadata_basis(topic)
+        if assignment.get("metadata") and assignment.get("metadata_basis") == basis:
+            continue
+        assignment["metadata_basis"] = basis
+        assignment["metadata"], warning = topic_metadata(hub, topic, assignment["episodes"], limits)
+        if "topic_updates" in out:
+            out["topic_updates"][topic["id"]] = assignment["metadata"].copy()
+        if warning and warning not in warnings:
             warnings.append(warning)
     return out

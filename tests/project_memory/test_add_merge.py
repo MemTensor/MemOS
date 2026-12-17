@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from memos.project_memory.add_merge import (
+    VersionConflictError,
     prepare_merge,
     rebase_append_only,
     unfiled_topic_id,
@@ -189,6 +190,19 @@ def test_same_conversation_provenance_merges_members_additively():
     rebased = rebase_append_only(change, [concurrent])
     (source,) = rebased["topics"][0]["topic"]["sources"]
     assert source["user_ids"] == ["concurrent", "earlier", "user"]
+
+
+def test_append_rebase_keeps_overview_only_if_its_baseline_matches():
+    plan = plan_for({"kind": "timeline", "content": "联调通过"})
+    assignment = plan["assignments"][0]
+    assignment["metadata"] = {"topic_summary": "优化连接池", "topic_description": "联调通过。"}
+    change = prepare_merge(Writer(), plan)
+    concurrent = dict(assignment["topic"], version=2)
+    rebased = rebase_append_only(change, [concurrent])
+    assert rebased["topics"][0]["topic"]["topic_description"] == "联调通过。"
+    concurrent["topic_description"] = "已发布。"
+    with pytest.raises(VersionConflictError, match="overview"):
+        rebase_append_only(change, [concurrent])
 
 
 def test_experience_confidence_follows_confirm_and_update():
