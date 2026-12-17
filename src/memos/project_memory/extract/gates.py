@@ -91,13 +91,35 @@ def chatter(judge: Callable | None, rows: list[dict]) -> bool:
     return answer is not None and answer.is_yes
 
 
+def _agent_quotes(draft: dict) -> list[str]:
+    """Show verified adoption proposals alongside this Episode's explicit citations."""
+    citations = [
+        item.get("quote") or ""
+        for item in draft.get("agent_citations") or []
+        if isinstance(item, dict)
+    ]
+    if draft.get("origin") != "adopted" or not all_decisions():
+        return [text[:400] for text in citations[:4]]
+    # Only _draft's resolved assistant spans belong here. The member acceptance and
+    # reason quotes in the same evidence list are not Agent proposals.
+    proposals = [
+        item["quote"]
+        for item in draft.get("evidence") or []
+        if item.get("kind") == "assistant_proposal" and item.get("quote")
+    ]
+    return list(dict.fromkeys(proposals + citations))
+
+
 def decision_state(drafts: list[dict]) -> dict[str, Any]:
+    full_space = all_decisions()
+    # Review the complete length-limited Decision, including trailing exceptions.
+    content_limit = None if full_space else 400
     return {
         "drafts": [
             {
                 "id": draft["draft_id"],
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
-                "content": (draft.get("content") or "")[:400],
+                "content": (draft.get("content") or "")[:content_limit],
                 "origin": draft.get("origin") or "member",
                 **(
                     {
@@ -110,14 +132,10 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
                         "author_name": draft.get("author_name"),
                         "author_role": draft.get("author_role"),
                     }
-                    if all_decisions()
+                    if full_space
                     else {}
                 ),
-                "agent_quotes": [
-                    (item.get("quote") or "")[:400]
-                    for item in draft.get("agent_citations") or []
-                    if isinstance(item, dict)
-                ][:4],
+                "agent_quotes": _agent_quotes(draft),
             }
             for draft in drafts
         ]
@@ -145,13 +163,16 @@ def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
 def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     """The reason a decision draft does not enter memory, or None to keep it."""
     draft_id = draft["draft_id"]
-    if all_decisions() and answered_yes(answers, f"temporary:{draft_id}", default=False):
+    full_space = all_decisions()
+    if full_space and answered_yes(answers, f"temporary:{draft_id}", default=False):
         return "temporary_instruction"
     if answered_yes(answers, f"preference:{draft_id}", default=False):
         return "preference"
-    if not answered_yes(answers, f"statement:{draft_id}", default=True):
+    # A rewrite or adoption needs affirmative support from the statement judge.
+    verbatim = draft.get("origin") != "adopted" and draft.get("content") == draft.get("quote")
+    if not answered_yes(answers, f"statement:{draft_id}", default=not full_space or verbatim):
         return "not_a_decision_statement"
-    if not all_decisions():
+    if not full_space:
         answer = answers.get(f"authorize:{draft_id}")
         if answer is not None and not answer.is_yes:
             return "member_did_not_authorize"

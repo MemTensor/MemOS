@@ -119,7 +119,9 @@ def _review_retained(hub: ModelHub, known: dict, parts: dict) -> None:
                 "replacements": [known[k] for k in part["replaced_by"]],
                 "retained": [],
             }
-        state[key]["retained"].append(part["content"])
+        state[key]["retained"].append(
+            {name: part[name] for name in ("content", "old_quote", "change_quotes")}
+        )
     questions = {key: noul(RETAINED_SCOPE.format(key=key)) for key in state}
     answers = hub.judge("dec.retained", state, questions)
     for key in state:
@@ -140,6 +142,27 @@ def _shared_sources(new: list[dict]) -> dict:
             row["source_ref"] = shared[row.pop("source_message")]
         records.append(row)
     return {"new_decisions": records, "sources": {key: t for t, key in shared.items()}}
+
+
+def _scope_supported(source, quote, key, known, pending, changes) -> bool:
+    """The scope must come from the Decision this active replacement retires."""
+    if not isinstance(source, str) or source not in known or key not in pending:
+        return False
+    before, after = known[source], known[key]
+    if source in pending:
+        if time_key(before["chat_time"]) >= time_key(after["chat_time"]):
+            return False
+    elif before["status"] != ACTIVE:
+        return False
+    retired = changes.get(source, {})
+    return (
+        changes.get(key, {}).get("status") == ACTIVE
+        and retired.get("target_id") == key
+        and retired.get("status") == ARCHIVED
+        and isinstance(quote, str)
+        and bool(quote.strip())
+        and quote in before["content"]
+    )
 
 
 def _validated_status(result, old, new, known, pending, pairs, retained) -> dict:
@@ -235,17 +258,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
         if "scope_from" in item or "scope_quote" in item:
             source, quote = item.get("scope_from"), item.get("scope_quote")
             if (
-                status != ACTIVE
-                or key not in pending
-                or not isinstance(source, str)
-                or source in pending
-                or source not in known
-                or known[source]["status"] != ACTIVE
-                or changes.get(source, {}).get("target_id") != key
-                or changes[source]["status"] != ARCHIVED
-                or not isinstance(quote, str)
-                or not quote.strip()
-                or quote not in known[source]["content"]
+                not _scope_supported(source, quote, key, known, pending, changes)
                 or count_units(_scoped(known[key]["content"], quote)) > LIMITS.decision
             ):
                 # Invalid optional context cannot introduce facts or invalidate a
@@ -524,18 +537,18 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         raise VersionConflictError("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
     affected = {t for r in prior if r["id"] in changes for t in r.get("topic_ids", ())}
-    active = {r["id"]: r["content"] for r in prior if r["status"] == ACTIVE}
+    active = {r["id"] for r in prior if r["status"] == ACTIVE}
+    known = {**rows, **{r["id"]: r for r in prior}}
+    incoming_ids = rows.keys() - batch["snapshot"].keys()
     pending = {}
     for key, r in rows.items():
         ep = scoped.get(r["episode_id"])
         quote = r["extra"].get("scope_quote")
-        if quote is not None:
+        if quote is not None or "scope_from" in r["extra"]:
             source = r["extra"].get("scope_from")
             if (
-                not quote
-                or quote not in active.get(source, "")
-                or changes.get(source, {}).get("target_id") != key
-                or changes[source]["status"] != ARCHIVED
+                not _scope_supported(source, quote, key, known, incoming_ids, changes)
+                or count_units(r["content"]) > LIMITS.decision
             ):
                 raise VersionConflictError("dec.status inherited scope lost its witness")
         if not ep or not any(
@@ -627,7 +640,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         for row in prior
         if row["status"] == CONFLICT and row["id"] in changes
     )
-    surviving = (parents & active.keys()) - changes.keys()
+    surviving = (parents & active) - changes.keys()
     if surviving:
         cur.execute(sql.TOUCH_DISPUTED_DECISIONS, (space, sorted(surviving)))
     return affected
