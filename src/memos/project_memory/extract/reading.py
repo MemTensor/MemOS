@@ -67,6 +67,11 @@ _RESULT = re.compile(
     r"\b(?:completed|submitted|merged|deployed|published|failed|blocked|paused|resumed|reverted|fixed)\b",
     re.I,
 )
+_QUALIFIER = re.compile(
+    r"仅在|仅限|尚未|仍用|除外|不变|不包括|未发布|\b(?:only|unless|except|unchanged|not yet)\b",
+    re.I,
+)
+_SENTENCE = re.compile(r"(?<=[。！？!?])|(?<=\.)(?=\s)")
 _REFERENCE = re.compile(r"附件|下面|以下|如下|配置为|\b(?:attached|below|following)\b", re.I)
 _ARTIFACT = re.compile(
     r'^\s*(?:[|{}\[]|"[^"]+"\s*:|diff --git|@@|[+-]{1,3}\s|'
@@ -85,15 +90,29 @@ def _parts(text: str, signal: re.Pattern) -> list[tuple[int, str]]:
         if offset >= end:
             start, end = next(fences, (len(text), len(text)))
         fenced = start <= offset < end
-        if fenced or _ARTIFACT.match(line):
+        offset += len(line)
+        # A Markdown bullet can start with the same marker as a patch line.
+        bullet = line.lstrip().startswith(("- ", "+ ")) and (
+            signal.search(line) or _QUALIFIER.search(line)
+        )
+        if fenced or (_ARTIFACT.match(line) and not bullet):
             rank = 2 if reference else 0
         elif line.strip().startswith(("```", "~~~")) or not line.strip():
             rank = 2 if reference else 1
         else:
-            reference = bool(_REFERENCE.search(line))
-            rank = 2 if reference or signal.search(line) else 1
+            rank = 1
+            for sentence in _SENTENCE.split(line):
+                if not sentence.strip():
+                    if sentence:
+                        lines.append((rank, sentence))
+                    continue
+                reference = bool(_REFERENCE.search(sentence))
+                rank = (
+                    2 if reference or signal.search(sentence) or _QUALIFIER.search(sentence) else 1
+                )
+                lines.append((rank, sentence))
+            continue
         lines.append((rank, line))
-        offset += len(line)
     return [
         (rank, "".join(line for _, line in group))
         for rank, group in groupby(lines, key=lambda v: v[0])
@@ -181,7 +200,7 @@ def _clip(rows: list[dict], limit: int, kind: str) -> list[str]:
     return list(changed)
 
 
-def _context(history: list[dict], remaining: int) -> list[dict]:
+def _context(history: list[dict], remaining: int, kind: str) -> list[dict]:
     """Use only spare budget. The closest earlier proposal takes precedence."""
     prior = []
     for row in reversed(history):
@@ -191,7 +210,13 @@ def _context(history: list[dict], remaining: int) -> list[dict]:
             field = _InputText(row["id"], candidate, "content")
             available = remaining - (_json_size(candidate) - field.size()) - int(bool(prior))
             if available >= min(field.minimum, len(candidate["content"])) and candidate["content"]:
-                field.clip(available)
+                if field.size() > available:
+                    candidate["content"] = _excerpt(
+                        candidate["content"],
+                        available,
+                        field.minimum,
+                        _RULE if kind == "decision" else _RESULT,
+                    )
                 if _json_size(candidate) + int(bool(prior)) <= remaining:
                     prior.append(candidate)
             break
@@ -225,7 +250,7 @@ def plan(kind: str, messages: list[dict], previous: list[dict], budget: int) -> 
     for group in groups[::direction]:
         rows = list(chain.from_iterable(group[::direction]))
         clipped = _clip(rows, limit, kind)
-        prior = _context(history, limit - _json_size([[], rows]))
+        prior = _context(history, limit - _json_size([[], rows]), kind)
         windows.append(ReadingWindow(rows, prior, clipped))
         history = rows
     return windows
