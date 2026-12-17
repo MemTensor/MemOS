@@ -199,7 +199,16 @@ class AddAcceptance:
                 conversation_key,
                 now,
             )
-            messages = normalize_turns(request.messages, task_id, now)[0]
+
+            def prior_tools(ids: list[str]) -> dict[str, str]:
+                cursor.execute(
+                    sql.PRIOR_TOOL_NAMES, (project_id, conversation_key, ctx.agent_id, ids)
+                )
+                return {row["tool_call_id"]: row["tool_name"] for row in cursor.fetchall()}
+
+            messages = normalize_turns(
+                request.messages, task_id, now, prior_tools=prior_tools if conversation_id else None
+            )[0]
             turns, rows, batch_start = self._store_messages(cursor, ctx, messages)
             closed = []
             for space in scopes:
