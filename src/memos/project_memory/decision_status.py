@@ -1,4 +1,4 @@
-"""Decision mode A. Select affected history, then decide linked changes together.
+"""Decision mode A. Select affected history, then judge the entire incoming batch together.
 
 Body, author and chat time belong to the original statement. Only the status and
 its provenance change. The active parent is a projection for project_dbs readers.
@@ -15,12 +15,13 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
+from .decision_evidence import supporting_quotes
 from .decision_prompts import RETAINED_SCOPE, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import select_decisions
 from .entry_recall import _draft_anchor_keys
-from .judge import ModelError, ModelHub, answered_yes, noul, to_json_text
+from .judge import ModelError, ModelHub, answered_yes, noul
 from .types import time_key
 
 
@@ -28,22 +29,24 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-PROMPT = status_prompt(grouped=False, partial=False)
+PROMPT = status_prompt(screened=False, partial=False)
 logger = get_logger(__name__)
 ACTIVE, ARCHIVED, CONFLICT = 0, 1, 2
-_REVIEW_CHARS = 32000
 
 
-def _review_pairs(groups: list[dict], old: list[dict]) -> set[frozenset[str]]:
-    """An objection inherits the edges of the decision it concerns."""
-    parents = {r["id"]: r.get("parent_decision_id") for r in old if r["status"] == CONFLICT}
+def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[frozenset[str]]:
+    """An objection inherits the historical matches of the decision it concerns."""
     pairs = set()
-    for group in groups:
-        for match in group["matches"]:
-            targets = {item["id"] for item in match["old"]}
-            targets.update(key for key, parent in parents.items() if parent in targets)
-            for target in targets.union(match["related_new"]):
-                pairs.add(frozenset((match["new_id"], target)))
+    objections: dict[str, list[str]] = {}
+    for row in old:
+        if row["status"] == CONFLICT:
+            objections.setdefault(row["parent_decision_id"], []).append(row["id"])
+    for key, targets in matches.items():
+        for item in targets:
+            parent = item["id"]
+            pairs.add(frozenset((key, parent)))
+            for objection in objections.get(parent, []):
+                pairs.add(frozenset((key, objection)))
     return pairs
 
 
@@ -52,22 +55,21 @@ def judge_batch(
     old: list[dict],
     new: list[dict],
     *,
-    groups: list[dict] | None = None,
+    history_matches: dict[str, list[dict]] | None = None,
     retained: dict | None = None,
 ) -> dict[str, dict]:
     """Validate the complete result before it can reach a write transaction."""
     if not new:
         return {}
     inputs = {"existing_decisions": old, "new_decisions": new}
-    if groups is not None:
-        inputs.update(_shared_sources(new))
     known = {r["id"]: r for r in old + new}
     pending = {r["id"] for r in new}
     pairs = None
-    if groups is not None:
-        inputs["groups"] = groups
-        pairs = _review_pairs(groups, old)
-    prompt = status_prompt(grouped=groups is not None, partial=retained is not None)
+    if history_matches is not None:
+        inputs.update(_shared_sources(new))
+        inputs["history_matches"] = history_matches
+        pairs = _history_pairs(history_matches, old)
+    prompt = status_prompt(screened=history_matches is not None, partial=retained is not None)
     disputed_splits: set[str] = set()
     for attempt in range(2):
         result = hub.write("dec.status", prompt, inputs)
@@ -88,7 +90,7 @@ def judge_batch(
                 retained.update(parts)
             return changes
         except ModelError as exc:
-            if attempt or not (groups is not None or retained is not None):
+            if attempt or (history_matches is None and retained is None):
                 raise
             # A retry cannot turn a rejected split into a silent full retirement.
             splits = result.get("partial_replacements") if isinstance(result, dict) else None
@@ -117,7 +119,9 @@ def _review_retained(hub: ModelHub, known: dict, parts: dict) -> None:
                 "replacements": [known[k] for k in part["replaced_by"]],
                 "retained": [],
             }
-        state[key]["retained"].append(part["content"])
+        state[key]["retained"].append(
+            {name: part[name] for name in ("content", "old_quote", "change_quotes")}
+        )
     questions = {key: noul(RETAINED_SCOPE.format(key=key)) for key in state}
     answers = hub.judge("dec.retained", state, questions)
     for key in state:
@@ -138,6 +142,27 @@ def _shared_sources(new: list[dict]) -> dict:
             row["source_ref"] = shared[row.pop("source_message")]
         records.append(row)
     return {"new_decisions": records, "sources": {key: t for t, key in shared.items()}}
+
+
+def _scope_supported(source, quote, key, known, pending, changes) -> bool:
+    """The scope must come from the Decision this active replacement retires."""
+    if not isinstance(source, str) or source not in known or key not in pending:
+        return False
+    before, after = known[source], known[key]
+    if source in pending:
+        if time_key(before["chat_time"]) >= time_key(after["chat_time"]):
+            return False
+    elif before["status"] != ACTIVE:
+        return False
+    retired = changes.get(source, {})
+    return (
+        changes.get(key, {}).get("status") == ACTIVE
+        and retired.get("target_id") == key
+        and retired.get("status") == ARCHIVED
+        and isinstance(quote, str)
+        and bool(quote.strip())
+        and quote in before["content"]
+    )
 
 
 def _validated_status(result, old, new, known, pending, pairs, retained) -> dict:
@@ -178,8 +203,10 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
     for part in parts.values():
         parent = part["old_id"]
         replacements[parent] = part["replaced_by"]
-        if pairs is not None and any(
-            frozenset((parent, key)) not in pairs for key in part["replaced_by"]
+        if (
+            pairs is not None
+            and parent not in pending
+            and any(frozenset((parent, key)) not in pairs for key in part["replaced_by"])
         ):
             raise ModelError("dec.status unselected replacement")
     for row in old:
@@ -210,7 +237,13 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
             ):
                 raise ModelError("dec.status cannot redirect a newer objection")
             continue
-        if pairs is not None and target and frozenset((key, target)) not in pairs:
+        # Screening restricts historical targets only. Every pair of new IDs is eligible.
+        if (
+            pairs is not None
+            and target
+            and (key not in pending or target not in pending)
+            and frozenset((key, target)) not in pairs
+        ):
             raise ModelError("dec.status unselected decision pair")
         if key not in pending:
             replaced = changes.get(parent)
@@ -225,17 +258,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
         if "scope_from" in item or "scope_quote" in item:
             source, quote = item.get("scope_from"), item.get("scope_quote")
             if (
-                status != ACTIVE
-                or key not in pending
-                or not isinstance(source, str)
-                or source in pending
-                or source not in known
-                or known[source]["status"] != ACTIVE
-                or changes.get(source, {}).get("target_id") != key
-                or changes[source]["status"] != ARCHIVED
-                or not isinstance(quote, str)
-                or not quote.strip()
-                or quote not in known[source]["content"]
+                not _scope_supported(source, quote, key, known, pending, changes)
                 or count_units(_scoped(known[key]["content"], quote)) > LIMITS.decision
             ):
                 # Invalid optional context cannot introduce facts or invalidate a
@@ -276,7 +299,17 @@ def _read(
         sql.decision_statements(lock=lock),
         (space, selected is None, ids + (selected or [])),
     )
-    return cur.fetchall()
+    rows = cur.fetchall()
+    # The status query projects only the primary quote. Fetch original sources in
+    # one batch for historical candidates. Commit reloads only retained parents.
+    if not lock:
+        incoming = set(ids)
+        history = {r["id"]: r for r in rows if r["id"] not in incoming and r["status"] != ARCHIVED}
+        if history:
+            cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
+            for parent in cur.fetchall():
+                history[parent["id"]]["extra"] = {"sources": parent["extra"].get("sources")}
+    return rows
 
 
 def _snapshot(rows: list[dict]) -> dict:
@@ -287,7 +320,9 @@ def _statement(r: dict) -> dict:
     exclusions = [
         q["quote"] for change in r.get("retained_history") or [] for q in change["change_quotes"]
     ]
+    support = supporting_quotes(r)
     return {
+        **({"supporting_sources": support} if support else {}),
         **({"previous_changes": exclusions} if exclusions else {}),
         "id": r["id"],
         "content": r["content"],
@@ -301,6 +336,21 @@ def _statement(r: dict) -> dict:
         "status": r.get("status"),
         "parent_decision_id": r.get("parent_decision_id"),
     }
+
+
+def _decision_sources(draft: dict, episode: dict) -> list[dict]:
+    # Readers use sources[0] for the speaker and for backward compatibility.
+    primary = {
+        "type": "primary",
+        "message_id": draft["source_refs"][0]["message_id"],
+        "author_name": draft.get("author_name") or draft["authors"][0],
+        "author_role": draft.get("author_role"),
+        "episode_id": episode["id"],
+        "quote": draft["quote"],
+        "conversation_id": episode.get("conversation_id"),
+        "user_ids": draft["authors"],
+    }
+    return [primary, *draft.get("supporting_sources", [])]
 
 
 def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False) -> dict[str, dict]:
@@ -340,17 +390,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                             "user_labels": {
                                 d["authors"][0]: d.get("author_name") or d["authors"][0]
                             },
-                            "sources": [
-                                {
-                                    "message_id": d["source_refs"][0]["message_id"],
-                                    "author_name": name,
-                                    "author_role": role,
-                                    "episode_id": ep["id"],
-                                    "quote": d["quote"],
-                                    "conversation_id": ep.get("conversation_id"),
-                                    "user_ids": d["authors"],
-                                }
-                            ],
+                            "sources": _decision_sources(d, ep),
                         },
                     },
                 )
@@ -364,79 +404,19 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
     return rows
 
 
-def _review_batches(groups: list[dict], known: dict):
-    """Pack only whole connected components. Do not truncate shared evidence."""
-    batch, size = [], 0
-    for group in groups:
-        records = [known[k] for k in group["old_ids"] + group["new_ids"]]
-        chars = len(to_json_text([group, records]))
-        if batch and size + chars > _REVIEW_CHARS:
-            yield batch
-            batch, size = [], 0
-        batch.append(group)
-        size += chars
-    if batch:
-        yield batch
-
-
 def _route(
     hub: ModelHub,
     old: list[dict],
     new: list[dict],
     candidates: dict | None,
     retained: dict | None,
-) -> tuple[dict, set[str]]:
-    """Skip status only for positively verified, independent drafts."""
+) -> dict[str, dict]:
+    """Screen history only. All incoming statements need the same status judgment."""
     if not new:
-        return {}, set()
-    direct, groups = select_decisions(hub, old, new, candidates)
-    pending = {r["id"] for r in new}
-    routed = [*direct, *(k for g in groups for k in g["new_ids"])]
-    if len(routed) != len(pending) or set(routed) != pending:
-        raise ModelError("dec.select incomplete or overlapping routes")
-    changes = {
-        k: {
-            "id": k,
-            "status": ACTIVE,
-            "target_id": None,
-            "reason": "Independent addition confirmed by dec.select.",
-        }
-        for k in direct
-    }
-    known = {r["id"]: r for r in old + new}
-    calls = 0
-    for calls, batch in enumerate(_review_batches(groups, known), 1):
-        prior = {k for g in batch for k in g["old_ids"]}
-        drafts = {k for g in batch for k in g["new_ids"]}
-        parts = {} if retained is not None else None
-        updates = judge_batch(
-            hub,
-            [r for r in old if r["id"] in prior],
-            [r for r in new if r["id"] in drafts],
-            groups=batch,
-            retained=parts,
-        )
-        if changes.keys() & updates.keys():
-            raise ModelError("dec.select overlapping review groups")
-        if parts:
-            # Temporary refs are unique only within a single model response.
-            names = {ref: f"batch{calls}:{ref}" for ref in parts}
-            retained.update({names[k]: val for k, val in parts.items()})
-            for update in updates.values():
-                if update.get("target_id") in names:
-                    update["target_id"] = names[update["target_id"]]
-        changes.update(updates)
-    logger.info(
-        "dec.select new=%d direct=%d old=%d selected=%d groups=%d status_calls=%d retained=%d",
-        len(new),
-        len(direct),
-        len(old),
-        sum(len(g["old_ids"]) for g in groups),
-        len(groups),
-        calls,
-        len(retained or {}),
-    )
-    return changes, set(direct)
+        return {}
+    selected, matches = select_decisions(hub, old, new, candidates)
+    logger.info("dec.status new=%d history=%d selected=%d", len(new), len(old), len(selected))
+    return judge_batch(hub, selected, new, history_matches=matches, retained=retained)
 
 
 def plan_status(
@@ -459,8 +439,8 @@ def plan_status(
     if limit:
         prepare_vectors(store, space, rows, embedder)
     with store.transaction(readonly=True) as cur:
+        cur.execute(sql.REPEATABLE_READ)
         if limit:
-            cur.execute(sql.REPEATABLE_READ)
             guard = status_guard(cur, space, list(rows))
             args = (cur, store.text_search_config, space, rows, limit, guard)
             if use_judge:
@@ -500,11 +480,9 @@ def plan_status(
                 if k in labels and k not in snapshot
             }
         )
-        changes, direct = _route(hub, old, new, links, retained)
+        changes = _route(hub, old, new, links, retained)
         for r in new:
-            label = r["id"]
-            row = rows[by_label[label]]
-            row["extra"]["status_route"] = "direct" if label in direct else "review"
+            rows[by_label[r["id"]]]["extra"]["status_route"] = "review"
     else:
         changes = judge_batch(hub, old, new, retained=retained)
     if retained:
@@ -559,18 +537,18 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         raise VersionConflictError("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
     affected = {t for r in prior if r["id"] in changes for t in r.get("topic_ids", ())}
-    active = {r["id"]: r["content"] for r in prior if r["status"] == ACTIVE}
+    active = {r["id"] for r in prior if r["status"] == ACTIVE}
+    known = {**rows, **{r["id"]: r for r in prior}}
+    incoming_ids = rows.keys() - batch["snapshot"].keys()
     pending = {}
     for key, r in rows.items():
         ep = scoped.get(r["episode_id"])
         quote = r["extra"].get("scope_quote")
-        if quote is not None:
+        if quote is not None or "scope_from" in r["extra"]:
             source = r["extra"].get("scope_from")
             if (
-                not quote
-                or quote not in active.get(source, "")
-                or changes.get(source, {}).get("target_id") != key
-                or changes[source]["status"] != ARCHIVED
+                not _scope_supported(source, quote, key, known, incoming_ids, changes)
+                or count_units(r["content"]) > LIMITS.decision
             ):
                 raise VersionConflictError("dec.status inherited scope lost its witness")
         if not ep or not any(
@@ -579,8 +557,13 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
             and _scoped(d["content"], quote) == r["content"]
             and (d.get("message_text") or d["quote"]) == r["source_message"]
             and d.get("author_role") == r["author_role"]
+            and r["extra"].get("sources")
             and r["extra"]["sources"][0].get("author_role") == r["author_role"]
             and r["extra"]["sources"][0].get("author_name") == r["author_name"]
+            and r["extra"]["sources"][0].get("type", "primary") == "primary"
+            and r["extra"]["sources"][0].get("message_id") == d["source_refs"][0]["message_id"]
+            and r["extra"]["sources"][0].get("quote") == d["quote"]
+            and r["extra"]["sources"][1:] == d.get("supporting_sources", [])
             and (d.get("author_name") or d["authors"][0]) == r["author_name"]
             and d["quote"] == r["quote"]
             and d["authors"] == r["user_ids"]
@@ -657,7 +640,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         for row in prior
         if row["status"] == CONFLICT and row["id"] in changes
     )
-    surviving = (parents & active.keys()) - changes.keys()
+    surviving = (parents & active) - changes.keys()
     if surviving:
         cur.execute(sql.TOUCH_DISPUTED_DECISIONS, (space, sorted(surviving)))
     return affected

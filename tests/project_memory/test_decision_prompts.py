@@ -168,7 +168,7 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 def test_decision_checks_use_english_and_preserve_question_ids():
     draft = {"draft_id": "x"}
     questions = gates.decision_questions([draft])
-    assert set(questions) == {"temporary:x", "preference:x", "statement:x", "authorize:x"}
+    assert set(questions) == {"temporary:x", "preference:x", "statement:x"}
     calls = []
 
     def judge(scope, state, questions):
@@ -179,7 +179,7 @@ def test_decision_checks_use_english_and_preserve_question_ids():
     soft.quote_meaning(
         judge, {"message_id": "m", "content": "Use the new form."}, "Use the form", kind="decision"
     )
-    soft.content_witnessed(judge, "Use 14 days", "Use two weeks", ["14"], "decision")
+    soft.content_witnessed(judge, "Use PG17", "Use PG16", ["PG17"], "decision")
     assert len(calls) == 3
     llm = Mock()
     llm.generate.return_value = '{"answers":{}}'

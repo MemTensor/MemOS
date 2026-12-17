@@ -246,13 +246,7 @@ def _ordered(drafts: list[dict]) -> list[dict]:
 
 
 def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
-    """Drop decision drafts that are a personal pick, not a settled statement, or not
-    authorized by the member's own words.
-
-    The questions go out once for the window's drafts, each seeing its own draft in the state.
-    A hub without the judge protocol (a test double) keeps every draft; an answer the backend
-    did not give keeps it too, but an `unsure` authorization drops it: a conclusion written
-    only by the Agent must not become a team decision on a guess."""
+    """Apply the configured admission questions to the window's Decision drafts in one call."""
     judge = getattr(hub, "judge", None)
     decisions = [draft for draft in drafts if draft["kind"] == "decision"]
     if judge is None or not decisions:
