@@ -213,7 +213,7 @@ if [[ "\${1:-}" == "-p" ]]; then
 fi
 if [[ "\${1:-}" == "-e" ]]; then
   source="\${2:-}"
-  if [[ "$source" == *"MEMOS_DSH_POLICY"* || "$source" == *"MEMOS_DSH_HOME"* ]]; then
+  if [[ "$source" == *"dsh?.profile?.bundles"* || "$source" == *"MEMOS_DSH_POLICY"* || "$source" == *"MEMOS_DSH_HOME"* ]]; then
     exec "${hostNode}" "$@"
   fi
   if [[ "$source" == *"better-sqlite3"* ]]; then
@@ -410,6 +410,55 @@ describe("install.sh — CLI surface", () => {
       expect(`${r.stdout}\n${r.stderr}`).toContain("unexpected-native-addon");
       const calls = readFileSync(fixture.log, "utf8").trim().split("\n");
       expect(calls).toEqual([`plugin --profile web add ${tarball}`]);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { registered: true, validPatch: true, code: 0 },
+    { registered: false, validPatch: true, code: 1 },
+    { registered: true, validPatch: false, code: 1 },
+  ])("checks Desktop registration ($registered) and patch ($validPatch) without a CLI launch", ({
+    registered, validPatch, code,
+  }) => {
+    const fixture = makeDshFixture();
+    try {
+      const profile = path.join(fixture.dshHome, "profiles", "desktop");
+      const name = "@memtensor/memos-local-plugin";
+      const plugin = path.join(profile, "node_modules", name);
+      mkdirSync(plugin, { recursive: true });
+      writeFileSync(path.join(profile, "package.json"), JSON.stringify({
+        dependencies: { [name]: "2.0.16-beta.1" },
+        dsh: { profile: { bundles: registered ? [name] : [] } },
+      }));
+      writeFileSync(path.join(plugin, "package.json"), JSON.stringify({
+        dsh: { bundle: { patch: "./cordis.patch.yml" } },
+      }));
+      writeFileSync(
+        path.join(plugin, "cordis.patch.yml"),
+        validPatch ? "- insert:\n    - id: memos-local-memory\n" : "[]",
+      );
+
+      const r = run(
+        ["--agent", "dsh", "--profile", "desktop", "--version", "2.0.16-beta.1"],
+        fixture.env,
+      );
+      expect(r.code).toBe(code);
+      expect(readFileSync(fixture.log, "utf8").trim()).toBe(
+        `plugin --profile desktop add ${name}@2.0.16-beta.1`,
+      );
+      if (code === 0) {
+        expect(r.stdout).toContain("restart DeepSeek Harness Desktop");
+        expect(r.stdout).not.toContain("dsh --profile desktop");
+        expect(r.stdout).not.toContain("DSH Web UI");
+        expect(readFileSync(fixture.nativeProbeLog, "utf8").trim().split("\n")).toEqual([
+          "better-sqlite3",
+          "onnxruntime-node",
+        ]);
+      } else {
+        expect(r.stderr + r.stdout).toContain("did not register");
+      }
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }

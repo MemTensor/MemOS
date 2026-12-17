@@ -10,8 +10,8 @@ modifying the DSH repository.
 > DeepSeek Harness is currently a developer preview. The development API stack
 > is pinned to `0.2.1-rc.3`. The compatibility matrix compiles, builds, and tests
 > this adapter against the published `0.1.0-rc.6`, `0.1.7-rc.2`, `0.2.0-rc.2`,
-> `0.2.1-rc.2`, `0.2.1-rc.3`, and the five `0.2.2-rc.1` through
-> `0.2.2-rc.5` releases.
+> `0.2.1-rc.2`, `0.2.1-rc.3`, `0.2.2-rc.1` through `0.2.2-rc.5`,
+> `0.3.0-rc.1`, and `0.3.0-rc.2` releases.
 > Validate the packaged Desktop/Web/CLI release as well as these API checks.
 
 ## How it works
@@ -117,14 +117,17 @@ the MemOS JSON-RPC bridge or a sidecar daemon.
 Prerequisites:
 
 - Node.js `>=22` in the actual host runtime, also satisfying the selected DSH
-  release's engine constraint. Desktop uses its bundled Node/Electron runtime.
+  release's engine constraint. DSH `0.3.0-rc.1` and `0.3.0-rc.2` require
+  `^24.22.3 || >=26.13.1` for the CLI. Desktop uses its bundled runtime.
 - A working DSH installation. The recommended one-command installer prepares
   an isolated `pnpm@11.7.0` for the install when pnpm is absent. Lower-level
   direct `dsh plugin` commands still require pnpm on `PATH`.
 - A provider, model, and API credential already configured and verified with a
   normal DSH prompt. Host delegation avoids configuring that credential again
   in MemOS; it does not make an unconfigured DSH model route usable.
-- `@memtensor/memos-local-plugin` version `2.0.16` or newer.
+- A plugin build whose DSH peer ranges include your host. For the two 0.3
+  candidates, use the source checkout below until a release includes this change.
+  The published `2.0.21` and `2.0.21-beta.1` packages are skipped on these hosts.
 
 For a published package, the recommended macOS/Linux path is the one-command
 installer. It delegates to DSH rather than copying files into the profile:
@@ -624,6 +627,7 @@ npm run test:dsh-compat
 # Or select a specific published API stack:
 npm run test:dsh-compat -- 0.2.1-rc.3
 npm run test:dsh-compat -- 0.2.2-rc.5
+npm run test:dsh-compat -- 0.3.0-rc.1 0.3.0-rc.2
 ```
 
 The script needs npm registry access. It installs each real host peer graph in
@@ -640,16 +644,15 @@ The six optional DSH service peers intentionally declare separate prerelease
 lines:
 
 ```text
->=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.4 || 0.2.2-rc.5
+>=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.4 || 0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2
 ```
 
 npm semver only admits a prerelease when a comparator explicitly names its
 `major.minor.patch` tuple. Simply changing `<0.2.0` to `<0.3.0` would still
-exclude `0.2.1-rc.3`. The five tested `0.2.2-rc.1` through `0.2.2-rc.5`
-versions are admitted explicitly. Other unvalidated `0.2.2` releases and
-`0.3.x` remain excluded by npm's default evaluation. All five new fixtures
-pin Cordis `4.1.0` and their matching V3-to-V4 codec. The matrix
-checks that Cordis satisfies the plugin and each host service peer range.
+exclude `0.2.1-rc.3`. The matrix pins Cordis `4.1.0` for the five 0.2.2
+candidates and `4.2.1` for `0.3.0-rc.1` and `0.3.0-rc.2`. Each fixture uses
+its host's matching V3-to-V4 codec and checks the Cordis peer ranges.
+Other 0.3 previews and stable releases remain outside the declared range.
 Earlier fixtures retain their original host dependencies.
 The former `0.1.0-rc.5` API baseline is no longer advertised: its core packages
 are unavailable from npm, so it cannot be revalidated by this matrix.
@@ -714,11 +717,11 @@ recall timeout.
    provider-neutral forced JSON/schema option. MemOS validates prompt-guided
    JSON locally and treats truncation, tool calls, empty text, or malformed
    output as failures.
-5. **Pre-request route edge.** Each per-turn recall runs before DSH finalizes
-   that turn's `agent/request`. It therefore uses the latest persisted request
-   route when present, otherwise public agent defaults, and fails open when no
-   route exists. Turn-end capture refreshes from the now-persisted current
-   route.
+5. **Model switches.** Recall uses the step's `modelSelection` on DSH 0.3,
+   including the selected model's default effort when no effort is specified.
+   Older hosts without a step selection fall back to the last persisted request
+   and then agent defaults. Turn-end capture refreshes from the persisted
+   request. Appending recall preserves the host's `startsRequestSeries` flag.
 6. **Direct-user turns only.** Every accepted, non-empty query whose source kind
    is `user` triggers one automatic recall, including greetings. Re-entry in the
    same logical turn is de-duplicated; plugin and tool messages cannot trigger
