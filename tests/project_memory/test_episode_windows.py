@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from memos.project_memory.extract.common import _input_rows, _windows
+from memos.project_memory.add_limits import LIMITS
+from memos.project_memory.extract.common import _bounded_input, _input_rows, _windows
 
 
 def _size(value):
@@ -36,3 +37,157 @@ def test_short_tail_keeps_turns_intact_and_isolates_oversized_turn():
     rows = _input_rows(messages, [])
     windows = _windows(rows, messages, 300)
     assert windows == [rows[:1], rows[1:2], rows[2:4], rows[4:]]
+
+
+def _turn(prefix, member_length):
+    messages = [
+        {
+            "message_id": f"{prefix}{i}",
+            "role": role,
+            "content": "甲" * (n // 2 - 3) + "关键约束保留" + "乙" * (n // 2 - 3),
+        }
+        for i, (role, n) in enumerate(
+            [("user", member_length), ("assistant", 250), ("tool", 1200), ("assistant", 420)]
+        )
+    ]
+    messages[0]["attachments"] = [{"status": "done", "filename": "test.md", "text": "丙" * 600}]
+    messages[1]["tool_calls"] = [{"function": {"name": "read"}}]
+    return messages
+
+
+def test_prior_member_constraint_survives_before_prior_tool_result():
+    previous = _turn("P", 500)
+    previous[1]["content"] = "甲" * 240
+    previous[3]["content"] = "乙" * 340
+    prior = _input_rows(previous, [])
+    current = _input_rows(_turn("C", 18800), [])
+    assert _size([prior, current]) == 24705
+    assert _bounded_input(prior, current, 12000) == ["P2"]
+    assert "关键约束保留" in prior[0]["content"]
+    assert len(prior[2]["content"]) in (494, 495)
+    assert 23999 <= _size([prior, current]) <= 24000
+
+
+def test_extreme_member_yields_only_the_overflow_and_preserves_other_evidence():
+    messages = _turn("C", 23000)
+    current = _input_rows(messages, [])
+    assert _size([[], current]) == 25751
+    assert _bounded_input([], current, 12000) == ["C0"]
+    assert current[1:] == _input_rows(messages, [])[1:]
+    assert current[0]["attachments"][0]["text"] == "丙" * 600
+    assert current[0]["content"].count("…[省略]…") == 1
+    assert 23999 <= _size([[], current]) <= 24000
+    assert len(messages[0]["content"]) == 23000
+    assert _bounded_input([], current, 12000) == []
+
+
+@pytest.mark.parametrize("level", range(8))
+def test_field_order_preserves_every_higher_priority_level(level):
+    def context(prefix, member, agent):
+        return [
+            {
+                "id": prefix + "m",
+                "role": member,
+                "content": "m" * 300,
+                "attachments": [{"text": "x" * 300}],
+            },
+            {"id": prefix + "a", "role": agent, "content": "a" * 300},
+            {"id": prefix + "t", "role": "tool", "content": "t" * 300},
+        ]
+
+    prior = context("p", "member", "agent")
+    current = context("c", "user", "assistant")
+    fields = [
+        (prior[2], "content"),
+        (prior[0]["attachments"][0], "text"),
+        (current[2], "content"),
+        (current[0]["attachments"][0], "text"),
+        (prior[1], "content"),
+        (current[1], "content"),
+        (prior[0], "content"),
+        (current[0], "content"),
+    ]
+    floors = [LIMITS.topic_summary] * 8
+    excess = sum(300 - floor for floor in floors[:level]) + 50
+    budget = (_size([prior, current]) - excess) // 2
+    changed = _bounded_input(prior, current, budget)
+    assert len(changed) == len(set(changed))
+    lengths = [len(holder[key]) for holder, key in fields]
+    assert lengths[:level] == floors[:level]
+    assert 248 <= lengths[level] <= 250
+    assert lengths[level + 1 :] == [300] * (7 - level)
+    assert _size([prior, current]) <= budget * 2
+
+
+@pytest.mark.parametrize("sizes", [(160, 600, 600), (600, 600, 160)])
+def test_equally_long_tools_share_the_cut_and_short_tool_stays_intact(sizes):
+    rows = [{"id": str(i), "role": "tool", "content": "t" * n} for i, n in enumerate(sizes)]
+    budget = (_size([[], rows]) - 400) // 2
+    _bounded_input([], rows, budget)
+    kept = sorted(len(r["content"]) for r in rows)
+    assert kept[0] == 160
+    assert 398 <= kept[1] <= kept[2] <= 400
+
+
+def test_json_escapes_count_toward_the_soft_limit_and_clipping_preserves_edges():
+    text = "头" + '"\n' * 5500 + "尾"
+    rows = [
+        {"id": "m", "role": "member", "content": text},
+        {"id": "t", "role": "tool", "content": "x" * 3000},
+    ]
+    assert _bounded_input([], rows, 12000) == ["m"]
+    assert 23996 <= _size([[], rows]) <= 24000
+    assert rows[0]["content"].startswith("头") and rows[0]["content"].endswith("尾")
+
+
+def test_hard_fallback_keeps_member_and_deduplicates_truncated_ids():
+    rows = [
+        {"id": "m", "role": "user", "content": "constraint", "speaker": "x" * 300},
+        {"id": "t", "role": "tool", "content": "t" * 500},
+        {"id": "a", "role": "assistant", "content": "a" * 500},
+    ]
+    changed = _bounded_input([], rows, 128)
+    assert rows[0]["id"] == "m" and rows[0]["content"] == "constraint"
+    assert len(changed) == len(set(changed))
+    assert _size([[], rows]) <= 256
+
+
+def test_unmodified_escaped_field_at_raw_floor_is_not_reported_as_clipped():
+    rows = [
+        {"id": "a", "role": "assistant", "content": "\x01" * 95},
+    ]
+    prior = [{"id": "b", "role": "user", "content": "y" * 150}]
+    assert _bounded_input(prior, rows, 355) == ["b"]
+    assert rows[0]["content"] == "\x01" * 95
+
+
+def test_unrepresentable_id_is_omitted_instead_of_breaking_budget_or_rewriting_id():
+    rows = [{"id": "i" * 300, "role": "user", "content": "x"}]
+    assert _bounded_input([], rows, 128) == ["i" * 300]
+    assert _size([[], rows]) <= 256
+    assert not rows
+
+
+def test_topic_summary_setting_controls_every_minimum_including_odd_lengths(monkeypatch):
+    from dataclasses import replace
+
+    from memos.project_memory.extract import common
+
+    monkeypatch.setattr(common, "LIMITS", replace(LIMITS, topic_summary=121))
+    current = [
+        {"id": "m", "role": "user", "content": "成" * 600, "attachments": [{"text": "附" * 600}]},
+        {"id": "a", "role": "assistant", "content": "助" * 600},
+        {"id": "t", "role": "tool", "content": "工" * 600},
+    ]
+    budget = (_size([[], current]) - (600 - 121) * 4 + 1) // 2
+    _bounded_input([], current, budget)
+    assert len(current) == 3
+    member, agent, tool = current
+    assert (
+        len(agent["content"])
+        == len(tool["content"])
+        == len(member["attachments"][0]["text"])
+        == 121
+    )
+    assert 121 <= len(member["content"]) <= 122
+    assert _size([[], current]) <= budget * 2

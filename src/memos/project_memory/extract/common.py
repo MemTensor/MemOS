@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import groupby
 from typing import Any
@@ -85,8 +86,9 @@ def _shorten(text: str, limit: int) -> str:
         return text
     if limit <= len(_OMITTED):
         return ""
-    keep = (limit - len(_OMITTED)) // 2
-    return text[:keep] + _OMITTED + text[-keep:]
+    keep = limit - len(_OMITTED)
+    head = keep // 2
+    return text[:head] + _OMITTED + text[-(keep - head) :]
 
 
 def experience_notes(messages: list[dict]) -> list[dict]:
@@ -213,56 +215,150 @@ def _json_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
+# A single field consuming over four fifths of the window can crowd out all other
+# evidence. Reclaim only the overflow, leaving unused space available to that field.
+_FIELD_SHARE_PERCENT = 80
+
+
+@dataclass
+class _InputText:
+    message_id: str
+    holder: dict
+    key: str
+
+    @property
+    def minimum(self) -> int:
+        # Reuse the Topic summary setting as a character floor (including the
+        # omission marker). Even a very small override must leave both ends.
+        return max(LIMITS.topic_summary, len(_OMITTED) + 2)
+
+    def size(self) -> int:
+        return _json_size(self.holder[self.key]) - 2  # exclude the surrounding quotes
+
+    def clip(self, target: int) -> int:
+        """Return the actual saving in compact JSON characters, including escapes."""
+        text = self.holder[self.key]
+        size = self.size()
+        if size <= target or len(text) <= self.minimum:
+            return 0
+        # The unescaped case takes one cut. For logs full of quotes or newlines,
+        # find the largest symmetric excerpt that fits, down to the raw text floor.
+        low, high = self.minimum, min(len(text) - 1, max(target, self.minimum))
+        result = _shorten(text, high)
+        if _json_size(result) - 2 > target:
+            while low < high:
+                mid = (low + high + 1) // 2
+                if _json_size(_shorten(text, mid)) - 2 <= target:
+                    low = mid
+                else:
+                    high = mid - 1
+            result = _shorten(text, low)
+        self.holder[self.key] = result
+        return size - (_json_size(result) - 2)
+
+
+def _field_groups(prior: list[dict], current: list[dict]) -> list[list[_InputText]]:
+    def bodies(rows: list[dict], roles: set[str]) -> list[_InputText]:
+        return [_InputText(row["id"], row, "content") for row in rows if row["role"] in roles]
+
+    def attached(rows: list[dict]) -> list[_InputText]:
+        return [
+            _InputText(row["id"], item, "text")
+            for row in rows
+            for item in row.get("attachments", [])
+        ]
+
+    return [
+        bodies(prior, {"tool"}),
+        attached(prior),
+        bodies(current, {"tool"}),
+        attached(current),
+        bodies(prior, _ROLE_AGENT),
+        bodies(current, _ROLE_AGENT),
+        bodies(prior, _ROLE_MEMBER),
+        bodies(current, _ROLE_MEMBER),
+    ]
+
+
+def _group_ceiling(group: list[_InputText], excess: int) -> int:
+    """Lower the longest fields together until the group has paid its share.
+    Shorter fields below the common ceiling keep their full text, regardless of order.
+    """
+    bounds = []
+    for field in group:
+        text = field.holder[field.key]
+        if len(text) > field.minimum:
+            bounds.append((field.size(), _json_size(_shorten(text, field.minimum)) - 2))
+    low, high = 0, max((size for size, _ in bounds), default=0)
+    while low < high:
+        mid = (low + high + 1) // 2
+        saving = sum(max(0, size - max(mid, floor)) for size, floor in bounds)
+        if saving >= excess:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
 def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
-    # Character budget accounts for JSON overhead and is conservative for CJK.
+    """Clip model input copies, leaving the source messages available for verification."""
     limit = max(256, budget * 2)
-    removed: list[str] = []
+    excess = _json_size([prior, current]) - limit
+    if excess <= 0:
+        return []
 
-    def size() -> int:
-        return _json_size([prior, current])
+    changed: dict[str, None] = {}
+    groups = _field_groups(prior, current)
+    share = limit * _FIELD_SHARE_PERCENT // 100
+    for group in groups:
+        for field in group:
+            size = field.size()
+            if size > share and (saved := field.clip(max(share, size - excess))):
+                excess -= saved
+                changed[field.message_id] = None
+                if excess <= 0:
+                    return list(changed)
 
-    if size() <= limit:
-        return removed
+    for group in groups:
+        ceiling = _group_ceiling(group, excess)
+        for field in group:
+            if saved := field.clip(ceiling):
+                excess -= saved
+                changed[field.message_id] = None
+                if excess <= 0:
+                    return list(changed)
 
-    def attached(rows: list[dict]) -> list[tuple[dict, dict, str]]:
-        return [(row, item, "text") for row in rows for item in row.get("attachments", [])]
+    # The text floors and metadata alone can exceed a tiny budget. Drop prior
+    # context first, then optional fields, before sacrificing a current message.
+    while prior and excess > 0:
+        row = prior.pop(0)
+        excess -= _json_size(row) + int(bool(prior))
+        changed[row["id"]] = None
+    for key in ("paths", "tools", "speaker", "attachments"):
+        for row in current:
+            if excess <= 0:
+                return list(changed)
+            if key in row:
+                excess -= _json_size({key: row.pop(key)}) - 1
+                changed[row["id"]] = None
 
-    def bodies(rows: list[dict]) -> list[tuple[dict, dict, str]]:
-        return [(row, row, "content") for row in rows]
-
-    # Shortened first: the previous Episode, tool results, attachment text, then the Agent's
-    # and last the member's own words.
-    by_priority = (
-        bodies(prior)
-        + attached(prior)
-        + bodies([row for row in current if row["role"] == "tool"])
-        + attached(current)
-        + bodies([row for row in current if row["role"] in _ROLE_AGENT])
-        + bodies([row for row in current if row["role"] in _ROLE_MEMBER])
-    )
-    for row, holder, key in by_priority:
-        excess = size() - limit
-        if excess <= 0:
-            break
-        body = holder[key]
-        keep = 48 if holder is row and row["role"] in _ROLE_MEMBER else 96
-        truncated = _shorten(body, max(keep, len(body) - excess))
-        if truncated != body:
-            holder[key] = truncated
-            if row["id"] not in removed:
-                removed.append(row["id"])
-    while size() > limit and (prior or len(current) > 1):
-        removed.append((prior if prior else current).pop(0)["id"])
-    if current and size() > limit:
-        row = current[0]
-        row.pop("paths", None)
-        row.pop("tools", None)
-        row.pop("attachments", None)
-        if size() > limit:
-            row["content"] = ""
-        if row["id"] not in removed:
-            removed.append(row["id"])
-    return removed
+    # Preserve the member's request over tool output, and chronological order
+    # among survivors. Keep at least one current message with its original ID.
+    for roles in ({"tool"}, _ROLE_AGENT, _ROLE_MEMBER):
+        for row in list(current):
+            if excess <= 0 or len(current) <= 1:
+                break
+            if row["role"] in roles:
+                current.remove(row)
+                excess -= _json_size(row) + 1
+                changed[row["id"]] = None
+    if current and excess > 0:
+        current[0]["content"] = ""
+        changed[current[0]["id"]] = None
+        # Caller-supplied IDs have no length limit. Never truncate an evidence ID.
+        if _json_size([prior, current]) > limit:
+            current.pop()
+    return list(changed)
 
 
 def _origin_task(row: dict) -> str:
