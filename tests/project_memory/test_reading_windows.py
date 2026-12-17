@@ -241,3 +241,32 @@ def test_parallel_timeline_windows_return_drafts_in_source_order():
         Delayed({}), {"id": "e"}, messages, input_budget=240, entry_types={"timeline"}
     )
     assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["1", "2", "3"]
+
+
+def test_dense_prose_keeps_the_decision_and_its_exception_together():
+    rule = "生产环境超时统一改为 30 秒。离线任务仍用 10 秒。"
+    text = "这是一段背景说明。" * 450 + rule + "额外的说明文字。" * 450
+    (window,) = reading.plan("decision", [msg("u", "user", text)], [], 320)
+    assert rule in window.rows[0]["content"]
+    assert reading._json_size([window.prior, window.rows]) <= 640
+
+
+def test_markdown_status_bullets_are_not_treated_as_a_diff():
+    report = "- 订单接口已发布。\n- 仅在预发，生产尚未部署。"
+    text = "- background\n" * 350 + report + "\n" + "- pending\n" * 350
+    (window,) = reading.plan("timeline", [msg("a", "assistant", text)], [], 320)
+    assert report in window.rows[0]["content"]
+
+
+def test_cross_window_prior_preserves_a_proposal_in_the_middle():
+    proposal = "方案 B 是统一使用 CSV。"
+    text = "一般说明。" * 40 + proposal + "其余说明。" * 40
+    (first, last) = reading.plan(
+        "decision",
+        [msg("a", "assistant", text), msg("u", "user", "就按 B 来。" + "x" * 210, 2)],
+        [],
+        290,
+    )
+    assert first.rows[0]["content"] == text
+    assert proposal in last.prior[0]["content"]
+    assert reading._json_size([last.prior, last.rows]) <= 580
