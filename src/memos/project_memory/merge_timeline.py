@@ -22,33 +22,31 @@ def _timeline_refs(row: dict) -> tuple:
     )
 
 
-def _covered_by_progress(topic: dict, draft: dict, episode_id: str) -> bool:
-    """The Episode's own decision change already states this report: one event, one entry."""
-    text = normalized_text(draft.get("content"))
-    if not text:
-        return False
-    for row in topic.get("timeline") or []:
-        if not row.get("derived_from") or row.get("episode_id") != episode_id:
-            continue
-        derived = normalized_text(row.get("derived_content"))
-        if derived and (derived in text or text in derived):
-            return True
-    return False
+def _statement(row: dict) -> str:
+    return normalized_text(row.get("content")).rstrip("。.!！")
 
 
 def prepare_timeline(
-    topic: dict, episode: dict, draft: dict, touched: set[str] | None = None
+    topic: dict,
+    episode: dict,
+    draft: dict,
+    touched: set[str] | None = None,
+    *,
+    decisions: list[dict],
 ) -> bool:
-    """Append one timeline draft to `topic`; False when the same statement is already there.
-
-    A draft repeating a decision change of the same Episode is that change's progress entry,
-    which the decision merge already wrote (`derived_from`); it is not appended twice.
-    `touched` receives the id of the appended entry, for the entry-level retry."""
-    if _covered_by_progress(topic, draft, episode["id"]):
+    """Only a Timeline draft can append progress. Never suppress an independent
+    delivery just because its text contains a rule or shares a Decision's source."""
+    text = _statement(draft)
+    if not text or any(_statement(row) == text for row in decisions):
         return False
     refs = _timeline_refs(draft)
-    if refs and any(_timeline_refs(row) == refs for row in topic.get("timeline") or []):
-        return False
+    for row in topic.get("timeline") or []:
+        if row.get("derived_from"):
+            continue
+        if refs and _timeline_refs(row) == refs:
+            return False
+        if row.get("episode_id") == episode["id"] and _statement(row) == text:
+            return False
     item = {
         "id": stable_entry_id("timeline", f"{topic['id']}:{draft['draft_id']}"),
         "content": draft["content"],
