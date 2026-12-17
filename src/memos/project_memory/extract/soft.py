@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 _QUOTE_SCOPE = "episode.quote.semantic"
 _CONTENT_SCOPE = "episode.content.witnessed"
+WITNESS_CHARS = 4000
 _VALIDATION_SCOPE = "episode.experience.validation"
 
 _QUOTE_QUESTION = """材料里给出的消息是否在表达下面这句引文的意思？措辞、标点、语序可以不同，
@@ -150,7 +151,7 @@ def content_witnessed(
     question = _TIMELINE_CONTENT_QUESTION if kind == "timeline" else _CONTENT_QUESTION
     answers = judge(
         _scope(_CONTENT_SCOPE, kind),
-        {"content": content[:800], "witness": witness[:4000]},
+        {"content": content[:800], "witness": witness[:WITNESS_CHARS]},
         {
             "faithful": noul(
                 decision_prompts.SUPPORTED_VALUES.format(missing=", ".join(missing or []))

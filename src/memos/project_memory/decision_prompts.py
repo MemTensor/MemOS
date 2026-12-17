@@ -7,8 +7,10 @@ changes, withdrawals, reinstatements and definite objections. Preserve dissent a
 Skip questions, tentative proposals, personal preferences, one-off tasks or exceptions,
 progress reports, restatements, reply style, memory storage and routine execution steps.
 
-Group by message_id. Split independently changeable requirements into separate rules,
-even within one sentence. Give each rule its own quote and content.
+Group by message_id. Keep independent statements from different messages separate.
+Split independently changeable requirements even within one sentence. Give each
+rule its own quote and content. For a default and an exception stated separately,
+quote each member message under its own ID. Never splice quotes across messages.
 For one change, keep old and new values together. Include its conditions, exceptions
 and cases left unchanged in the same rule, even across sentences.
 - Write content as a standalone rule in English. Preserve the actor, scope, obligation,
@@ -69,11 +71,8 @@ GATE_QUESTIONS = {
     ),
     "statement": (
         "Does the member state, adopt, revise or withdraw a definite rule or position "
-        "in draft {draft_id}? Exclude questions, wishes and tentative proposals."
-    ),
-    "authorize": (
-        "Does the member's quote support draft {draft_id}, including its scope and force? "
-        "An agent proposal requires explicit acceptance. Rank or silence is insufficient."
+        "in draft {draft_id}? Exclude questions, wishes and tentative proposals. "
+        "An agent proposal requires explicit acceptance by the member."
     ),
 }
 
@@ -92,7 +91,9 @@ SAME_QUOTE = (
 )
 QUOTE_FIELD = "Which field contains the evidence closest to quote?"
 SUPPORTED_VALUES = (
-    "Does witness support every disputed value in content ({missing})? Allow equivalent "
+    "Does witness support every disputed value in content ({missing}) for the stated "
+    "subject, condition and unit? Check member messages together for defaults and "
+    "exceptions. A matching number about an unrelated subject is insufficient. Allow equivalent "
     "representations of the same value. A timestamp or header cannot establish an effective "
     "date. Reject invented precision, changed units and unsupported identifiers."
 )

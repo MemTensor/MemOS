@@ -18,6 +18,7 @@ from memos.log import get_logger
 from memos.project_memory.add_evidence import (
     OMISSION,
     anchor_keys,
+    key_tokens,
     message_witnesses,
     omitted_spans,
     quote_ref,
@@ -321,6 +322,37 @@ def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> Non
         )
 
 
+def _member_values(
+    messages: dict[str, dict], primary: dict, missing: set[str], budget: int
+) -> list[dict]:
+    """Candidate evidence for a merged Decision. A numeric match still needs a Judge."""
+    numbers = {value for value in missing if value[0].isdigit()}
+    if not numbers:
+        return []
+    author = primary.get("role_id") or primary.get("origin_user_id") or primary.get("user_id")
+    found = []
+    for mid, row in messages.items():
+        if (
+            mid == str(primary["message_id"])
+            or row["role"] not in _ROLE_MEMBER
+            or _origin_task(row) != _origin_task(primary)
+            or (row.get("role_id") or row.get("origin_user_id") or row.get("user_id")) != author
+        ):
+            continue
+        text = text_at(row, "/content") or ""
+        if len(text) + 1 > budget or not numbers.intersection(key_tokens(text)):
+            continue
+        budget -= len(text) + 1
+        found.append(
+            {
+                "kind": "member_context",
+                "ref": source_ref(mid, "/content", 0, len(text)),
+                "quote": text,
+            }
+        )
+    return found
+
+
 def _draft(
     episode: dict,
     raw: dict,
@@ -392,24 +424,42 @@ def _draft(
         return drop("agent_citation_not_found")
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
+    text = text_at(row, field) or ""
+    source_quote = text[ref["start"] : ref["end"]]
+    space_decision = kind == "decision" and all_decisions()
+    member_values = []
     if kind == "decision":
-        # The member's own citation is the authorization; optional Agent citations are the only
-        # other place the values may come from. Same-Turn replies that were not cited do not
-        # witness a decision value.
-        witness = [raw["quote"], *contextual_text, *(quote for _, quote in agent_citations)]
+        # In space mode, member context goes through the same numeric check whether
+        # or not the extractor supplied a context pointer. Only use verified text.
+        if space_decision:
+            witness = [source_quote, *(item["quote"] for item in proposals)]
+        else:
+            witness = [raw["quote"], *contextual_text]
+        witness.extend(quote for _, quote in agent_citations)
     else:
         # Later Agent replies of the same Turn support a value the member said in other words
         # ("东八区" → "UTC+8", an example file name); they never authorize the draft.
         supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
         witness = [raw["quote"], *contextual_text, *supporting]
-    if missing := unwitnessed_tokens(content, "\n".join(witness)):
+    joined = "\n".join(witness)
+    if missing := unwitnessed_tokens(content, joined):
         # Numbers and names the rule could not find may still be the same value written
         # differently; only the model can say so. Without that support the source's own words
         # are stored, so the member's conclusion survives without the unsupported value.
-        joined = "\n".join(witness)
+        if space_decision:
+            member_values = _member_values(
+                episode_messages or {}, row, missing, soft.WITNESS_CHARS - len(joined)
+            )
+            if member_values:
+                earlier = [x["quote"] for x in member_values if x["ref"]["message_id"] in previous]
+                later = [
+                    x["quote"] for x in member_values if x["ref"]["message_id"] not in previous
+                ]
+                joined = "\n".join([*earlier, joined, *later])
         if not soft.content_witnessed(judge, content, joined, sorted(missing), kind):
+            member_values = []
             _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
-            content = raw["quote"].strip()
+            content = (source_quote if space_decision else raw["quote"]).strip()
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
     if not author:
@@ -425,16 +475,13 @@ def _draft(
         "agent_id": member.get("agent_id"),
         "conversation_id": episode.get("conversation_id"),
     }
-    text = text_at(row, field) or ""
     values = [x for x in raw.get("key_values") or [] if isinstance(x, str) and x and x in text]
     clues = [
         x for x in raw.get("current_state_clues") or [] if isinstance(x, str) and x and x in text
     ]
     content = cut_at_sentence(content, LIMITS.entry(kind))[0]
     content = relative_paths(content)
-    # A reference may match normalized whitespace, but commit checks the original slice.
-    source_quote = text[ref["start"] : ref["end"]]
-    evidence = [{"ref": ref, "quote": source_quote}]
+    evidence = [{"ref": ref, "quote": source_quote}, *member_values]
     if origin == "adopted":
         evidence.extend(proposals)
     for citation_ref, citation_quote in agent_citations:

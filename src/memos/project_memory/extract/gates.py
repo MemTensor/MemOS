@@ -103,24 +103,36 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
                         "source_message": draft.get("message_text") or draft.get("quote"),
                         "author_name": draft.get("author_name"),
                         "author_role": draft.get("author_role"),
+                        **_decision_context(draft),
                     }
                     if all_decisions()
                     else {}
                 ),
-                "agent_quotes": [
-                    (item.get("quote") or "")[:400]
-                    for item in draft.get("agent_citations") or []
-                    if isinstance(item, dict)
-                ][:4],
+                "agent_quotes": _agent_quotes(draft),
             }
             for draft in drafts
         ]
     }
 
 
+def _agent_quotes(draft: dict) -> list[str]:
+    citations = list(draft.get("agent_citations") or [])
+    if all_decisions() and draft.get("origin") == "adopted":
+        citations.extend(
+            item for item in draft.get("evidence", []) if item.get("kind") == "assistant_proposal"
+        )
+    return [(item.get("quote") or "")[:400] for item in citations if isinstance(item, dict)][:4]
+
+
+def _decision_context(draft: dict) -> dict:
+    quotes = [
+        item["quote"] for item in draft.get("evidence", []) if item.get("kind") == "member_context"
+    ]
+    return {"member_context": quotes} if quotes else {}
+
+
 def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """Check each decision draft for a personal pick, a settled statement, and whether
-    the member's own words authorize the conclusion."""
+    """Space mode checks temporary use, preference and a definite statement."""
     templates = (
         GATE_QUESTIONS
         if all_decisions()
@@ -146,9 +158,9 @@ def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
         return "preference"
     if not answered_yes(answers, f"statement:{draft_id}", default=True):
         return "not_a_decision_statement"
-    # This question keeps an explicit no out and lets a judge that did not answer (a test
-    # double, an older backend) keep the draft; an `unsure` answer still drops it, because a
-    # later Agent report must never become a team decision on a guess.
+    if all_decisions():
+        return None
+    # Only the legacy gate asks for a separate authorization verdict.
     answer = answers.get(f"authorize:{draft_id}")
     if answer is not None and not answer.is_yes:
         return "member_did_not_authorize"
