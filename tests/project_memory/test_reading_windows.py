@@ -122,3 +122,122 @@ def test_timeline_prefers_member_results_to_repeated_agent_reports_and_diff():
     assert window.rows[0]["content"] == messages[0]["content"]
     assert "r2" in window.clipped
     assert reading._json_size([window.prior, window.rows]) <= 1100
+
+
+def test_extract_schedules_independent_windows_only_once_without_new_judges():
+    from memos.project_memory.add_extraction import extract_episode
+    from tests.project_memory.test_add_extraction import GateJudge
+
+    messages = [msg(str(i), "user", "x" * 165, i) for i in range(1, 4)]
+    messages.insert(1, msg("t", "tool", "log" * 500, 1))
+    messages.insert(2, msg("a", "assistant", "<experience_note>private</experience_note>", 1))
+    hub = GateJudge({"drafts": [], "episode_summary": "正文"}, lambda *args: {})
+    states = []
+    result = extract_episode(hub, {"id": "e"}, messages, input_budget=240, on_window=states.append)
+    decision = hub.inputs("episode.extract.decision")
+    timeline = sorted(hub.inputs("episode.extract.timeline"), key=lambda i: i["window"]["index"])
+    full = hub.inputs("episode.summary")
+    assert full == hub.inputs("episode.extract.experience")
+    assert result["windows_done"] == len(full) == 2
+    assert [s for s, _, _ in hub.asked] == ["episode.chatter"] * 2
+    assert len(hub.calls) == 8
+    assert [[r["id"] for r in i["episode"]] for i in decision] == [["1"], ["2", "3"]]
+    assert [[r["id"] for r in i["episode"]] for i in timeline] == [["1", "2"], ["3"]]
+    assert all("experience_notes" not in i and "private" not in str(i) for i in decision + timeline)
+    assert all("anchors" not in i for i in timeline)
+    assert [i["window"]["index"] for i in timeline] == [1, 2]
+    assert "experience_notes" in full[0]
+    assert "t" in result["input_truncations"]
+    assert "t" not in states[-1]["reading"]["clipped"]["decision"]
+
+
+def test_merged_reading_window_is_not_skipped_when_only_last_full_window_is_chatter():
+    from memos.project_memory.add_extraction import extract_episode
+    from memos.project_memory.judge import Answer
+    from tests.project_memory.test_add_extraction import GateJudge
+
+    messages = [
+        msg("u", "user", "use CSV"),
+        msg("t", "tool", "x" * 900),
+        msg("v", "user", "thanks", 2),
+    ]
+
+    def decide(scope, state, questions):
+        return {
+            "chatter": Answer(
+                "chatter", "yes" if state["messages"][0]["content"] == "thanks" else "no"
+            )
+        }
+
+    hub = GateJudge({"drafts": [], "episode_summary": "CSV"}, decide)
+    extract_episode(hub, {"id": "e"}, messages, input_budget=200)
+    assert len(hub.asked) == 2
+    assert len(hub.inputs("episode.summary")) == 1
+    assert len(hub.inputs("episode.extract.experience")) == 1
+    (window,) = hub.inputs("episode.extract.decision")
+    assert [r["id"] for r in window["episode"]] == ["u", "v"]
+    assert "running_summary" not in window
+
+
+def test_cross_window_primary_evidence_is_rejected_but_prior_can_support_adoption():
+    from memos.project_memory.add_extraction import extract_episode
+    from tests.project_memory.test_add_extraction import Writer
+
+    proposal = "方案 B 是统一使用 CSV。"
+    messages = [
+        msg("u", "user", "x" * 410),
+        msg("a", "assistant", proposal),
+        msg("v", "user", "就按 B 来。", 2),
+    ]
+    good = {
+        "kind": "decision",
+        "message_id": "v",
+        "quote": "就按 B 来。",
+        "content": "统一使用 CSV。",
+        "origin": "adopted",
+        "context": [{"message_id": "a", "quote": proposal}],
+    }
+    other = {"kind": "decision", "message_id": "u", "quote": "x" * 30, "content": "x" * 30}
+    hub = Writer(
+        {"drafts": [], "episode_summary": "CSV"},
+        {"drafts": [good, other], "episode_summary": "CSV"},
+    )
+    result = extract_episode(hub, {"id": "e"}, messages, input_budget=256, entry_types={"decision"})
+    assert [d["origin"] for d in result["drafts"]] == ["adopted"]
+    assert result["drafts"][0]["context_refs"][0]["message_id"] == "a"
+    assert any(n["reason"] == "message_not_in_window" for n in result["draft_notes"])
+
+
+def test_parallel_timeline_windows_return_drafts_in_source_order():
+    import time
+
+    from memos.project_memory.add_extraction import extract_episode
+    from tests.project_memory.test_add_extraction import Writer
+
+    class Delayed(Writer):
+        def write(self, scope, prompt, inputs):
+            if scope == "episode.summary":
+                return {"episode_summary": "已提交"}
+            if inputs["window"]["index"] == 1:
+                time.sleep(0.08)
+            return {
+                "drafts": [
+                    {
+                        "kind": "timeline",
+                        "message_id": r["id"],
+                        "quote": r["content"][:6],
+                        "content": r["content"][:6],
+                    }
+                    for r in inputs["episode"]
+                ]
+            }
+
+    messages = [
+        msg(str(i), "user", name + "已提交。" + "x" * 159, i)
+        for i, name in enumerate(["项目", "订单", "服务"], 1)
+    ]
+    messages.insert(1, msg("t", "tool", "x" * 900))
+    result = extract_episode(
+        Delayed({}), {"id": "e"}, messages, input_budget=240, entry_types={"timeline"}
+    )
+    assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["1", "2", "3"]

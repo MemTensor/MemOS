@@ -801,6 +801,7 @@ def _verify_drafts(
     aliases: dict[str, str] | None = None,
     judge: Any | None = None,
     truncations: list[str] | None = None,
+    window_ids: set[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     by_id = {str(row["message_id"]): row for row in messages}
     witnesses = message_witnesses(messages)
@@ -832,6 +833,12 @@ def _verify_drafts(
             _note(notes, item, "no_member_turn")
             continue
         item, row = _member_anchored(item, row, member)
+        # Prior rows can explain an adoption, but cannot originate another draft.
+        if window_ids is not None and (
+            mid not in window_ids or str(row["message_id"]) not in window_ids
+        ):
+            _note(notes, item, "message_not_in_window")
+            continue
         turn = str(member.get("turn_id") or member["message_id"])
         support = {
             mid: later
