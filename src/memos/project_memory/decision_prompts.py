@@ -22,11 +22,12 @@ Keep independently stated decisions from different messages separate, including
 a default and a later exception. When one conclusion depends on earlier member
 messages, use the final member message_id and quote. In that rule add
 "context":[{"message_id":"<earlier member id>","quote":"<verbatim supporting span>"}].
-Cite only the spans needed to support that conclusion. Every value and unit must
-be present in the quoted evidence. Never use a summary as a quote.
+Cite only the spans needed to support that conclusion. Preserve the meaning and
+scope of each value, including units. Never use a summary as a quote.
 
 For explicit adoption of an agent proposal, set origin to "adopted", quote the member's
-acceptance and cite the proposal in agent_citations (episode) or context (prior).
+acceptance and cite the earlier proposal in agent_citations (episode) or context (prior).
+Never use a later agent reply to supply a value or proposal for a member's decision.
 Both lists contain {"message_id":"<id>","quote":"<exact text>"}.
 Optional fields include reason_quote (verbatim), citations (anchor IDs) and category
 ("scope", "external" or "internal").
@@ -75,18 +76,24 @@ GATE_QUESTIONS = {
         "Is draft {draft_id} only a personal preference? A member can speak for the team."
     ),
     "statement": (
-        "Does the member state, adopt, revise or withdraw a definite rule or position "
-        "in draft {draft_id}? Exclude questions, wishes and tentative proposals."
+        "Does draft {draft_id} faithfully express a definite decision, objection, change "
+        "or withdrawal by the member? Check content against the member quote and its "
+        "supporting sources. For adoption, check the accepted proposal in agent_quotes. "
+        "Verify the actor, action, conditions and scope. Compare whole dates, addresses "
+        "and ratios. Respect case-sensitive units. Allow equivalent wording and exact "
+        "unit conversions. Answer no for questions, wishes, tentative proposals, "
+        "unsupported details or values assigned to the wrong scope."
     ),
 }
 
 RETAINED_SCOPE = (
     "For {key}, do the retained rules together cover exactly the obligations of the "
-    "original decision that remain after all replacements? Check the actual actors, "
-    "conditions, exclusions, actions and values against the quotes. Honor previous "
-    "exclusions. Reject any overlap with the changed obligation, omitted unaffected "
-    "cases, unsupported restriction or new obligation. A separate unchanged obligation "
-    "can still apply to the same actors. Answer unsure if evidence is insufficient."
+    "original decision that remain after all replacements? Each retained item must "
+    "stand alone and preserve the actor, conditions, action, value and unit supported "
+    "by its old_quote. Allow exact unit conversions. Use change_quotes to identify "
+    "excluded cases, including their identifiers. Reject substituted values, overlapping scopes, missing "
+    "obligations or new restrictions. Honor previous exclusions. A separate unchanged "
+    "obligation can still apply to the same actors. Answer unsure if evidence is insufficient."
 )
 
 SAME_QUOTE = (
@@ -132,9 +139,9 @@ cases replaces a prior default for those cases even when past cases remain untou
 the established rule active and link the objection to it. A final resolution replaces
 the displaced rule and retires the objections it settles.
 
-Changing only a value or method preserves the scope of the old active rule, even
-when the change also resolves an objection. Compare each retiring active rule with
-its replacement. Use the old active content as the source of scope, never an objection.
+Changing only a value or method preserves the original scope, even when the
+change also resolves an objection. The source can be an existing active decision
+or a strictly earlier decision in new_decisions. Never take scope from an objection.
 
 - If the new content leaves a continuing condition, actor or subject implicit, you
   MUST include scope_from and scope_quote on the NEW active row. Copy the missing
@@ -164,7 +171,7 @@ Never rewrite content.
   parent_decision_id points to it. Link each to its new active replacement, using 1
   for a settled objection or 2 if still unresolved. Only displaced conflicts may
   remain 2 with a new parent. Never redirect unrelated history.
-- Each scope_from must identify an old active rule archived in favor of this new
+- Each scope_from must identify the earlier decision archived in favor of this new
   row. Check that scope_quote adds a missing restriction without repeating a condition
   already present in the new content. Include no fields beyond those shown.
 [user]

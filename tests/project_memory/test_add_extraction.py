@@ -241,16 +241,21 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
             "quote": "把连接池设成 8 个连接",
         }],
     }  # fmt: skip
-    judge = SoftJudge(
-        output,
-        {
-            "episode.quote.semantic.decision": {
+
+    def decide(scope, state, questions):
+        if scope == "episode.quote.semantic.decision":
+            return {
                 "same": Answer("same", "yes"),
                 "field": Answer("field", "/content"),
             }
-        },
-    )
+        if scope == "episode.gate.decision":
+            return {
+                k: Answer(k, "yes" if k.startswith(("statement:", "authorize:")) else "no")
+                for k in questions
+            }
+        return {}
 
+    judge = GateJudge(output, decide)
     (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
 
     assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
@@ -733,8 +738,10 @@ def test_experience_validation_is_witnessed_by_the_whole_episode(validation, wit
     assert draft["card"]["validation_witnessed"] is witnessed
 
 
-def test_example_value_from_the_same_turn_reply_keeps_the_decision():
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_example_value_from_the_same_turn_reply_keeps_the_decision(monkeypatch, mode):
     """v3 t_ledger_loc: the member names the rule, the Agent gives the example file name."""
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     member = row("ask", "user", "月报结果写到 reports 目录下，按月份命名。", role_id="lin")
     reply = row("reply", "assistant", "月报结果写到 reports/ 下，文件名按月份，比如 2026-10.txt。")
     output = {
@@ -753,7 +760,12 @@ def test_example_value_from_the_same_turn_reply_keeps_the_decision():
         ],
     }
     (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
-    assert "2026-10.txt" in draft["content"]
+    if mode == "legacy":
+        assert "2026-10.txt" in draft["content"]
+    else:
+        # A later example is not part of the member's original naming requirement.
+        assert draft["content"] == member["content"]
+        assert not draft["agent_citations"]
     assert draft["source_refs"][0]["message_id"] == "ask"
 
 

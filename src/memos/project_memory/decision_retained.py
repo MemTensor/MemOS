@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-import re
 
-from decimal import Decimal
 from typing import Any
 
 from memos.project_dbs import sql
@@ -13,77 +11,9 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_evidence import unwitnessed_tokens
 from .add_limits import LIMITS, count_units
-from .decision_evidence import QUANTITY, quantities, supporting_quotes
+from .decision_evidence import supporting_quotes
 from .judge import ModelError
 from .types import time_key
-
-
-_CONTINUITY = re.compile(
-    r"\b(?:unchanged|as[- ](?:is|before)|the same|"
-    r"(?:keep|retain|maintain|preserve|use|follow)s? (?:the |their |its )?"
-    r"(?:current|previous|existing|original|prior|same))\b"
-    r"|不变|照旧|同前|(?:沿用|保持|维持|按)(?:原有|原来|现有|当前|之前|原先)",
-    re.IGNORECASE,
-)
-
-
-def _scope_ids(text: str) -> set[str]:
-    return {
-        match[1]
-        for match in QUANTITY.finditer(text)
-        if match[1].isdecimal()
-        and not match[2]
-        and not re.match(r"[a-zA-Z_/]", text[match.end() :])
-    }
-
-
-def _previous_scope_ids(source: dict) -> set[str]:
-    # Planning uses _statement's projection. Commit rechecks the locked DB row.
-    quotes = source.get("previous_changes") or [
-        q["quote"]
-        for change in source.get("retained_history") or []
-        for q in change["change_quotes"]
-    ]
-    witnessed = {n for quote in quotes for n in _scope_ids(quote)}
-    return witnessed & _scope_ids(source["content"])
-
-
-def _check_retained_value(content: str, quote: str, changes: list[dict], source: dict) -> None:
-    # A retained clause must stand alone. Check only its own old quote, since
-    # the full old Decision can contain unrelated values in other clauses.
-    old = quantities(quote)
-    retained = quantities(content)
-    if old and old.isdisjoint(retained) and (retained or _CONTINUITY.search(content)):
-        raise ModelError(
-            "dec.status retained content must be self-contained. State the unaffected "
-            "scope and the original value with its unit from the old quote."
-        )
-    # A new scope can introduce a number (e.g. an account ID). It cannot
-    # supply a replacement quantity, or turn an identifier into a measurement.
-    additional = retained - old
-    if additional:
-        scope_numbers = {n for q in changes for n, unit in quantities(q["quote"]) if not unit}
-        scope_numbers.update(Decimal(n) for n in _previous_scope_ids(source) & _scope_ids(content))
-        if any(unit or n not in scope_numbers for n, unit in additional):
-            raise ModelError(
-                "dec.status retain only values and units from the old quote. "
-                "Use change quotes only to identify the excluded scope."
-            )
-
-
-def _measured_clause(text: str) -> str | None:
-    """Detect direct restatements of a changed rule with a different measurement.
-
-    Keep exclusions, unqualified numbers (e.g. client IDs) and other qualifiers.
-    The independent scope review handles paraphrases and non-numeric rules.
-    """
-    # Multiple quantities may themselves distinguish the applicable ranges.
-    if sum(bool(m[2]) for m in QUANTITY.finditer(text)) != 1:
-        return None
-    clause = QUANTITY.sub(lambda m: "#" if m[2] else m[0], text.casefold())
-    clause = re.sub(r"\b(?:has|have|uses?|retains?|keeps?)\s+(?:(?:a|an|the)\s+)?(?=#)", "", clause)
-    clause = re.sub(r"(?:改为|调整为|保持|维持)\s*(?=#)", "", clause)
-    return " ".join(clause.strip(" .。").split())
 
 
 def _text(value: Any) -> bool:
@@ -148,7 +78,6 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
         source = prior[key] if key in prior else pending[key]
         effective = time_key(source.get("effective_time") or source["chat_time"])
         contents = {source["content"].strip()}
-        replaced_clauses = set()
         for target in targets:
             replaced_at = time_key(pending[target]["chat_time"])
             if (
@@ -158,8 +87,6 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
             ):
                 raise ModelError("dec.status partial replacement needs later active decisions")
             contents.add(pending[target]["content"].strip())
-            if clause := _measured_clause(pending[target]["content"]):
-                replaced_clauses.add(clause)
         for row in retained:
             if not isinstance(row, dict) or row.keys() != {
                 "ref",
@@ -181,16 +108,13 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
             ):
                 raise ModelError("dec.status unsupported or duplicate retained statement")
             _check_quotes(row["change_quotes"], pending, targets)
-            _check_retained_value(content, quote, row["change_quotes"], source)
-            if _measured_clause(content) in replaced_clauses:
-                raise ModelError("dec.status retained scope repeats a changed rule")
-            # An excluded path or account number may first appear in the change.
-            # Only the verified spans may introduce new identifiers.
+            # Values and scope are reviewed together by dec.retained. Explicit
+            # paths and codes may also come from a newly excluded target.
             witness = "\n".join(
                 [source["content"], quote, *(q["quote"] for q in row["change_quotes"])]
             )
-            if unwitnessed_tokens(content, witness):
-                raise ModelError("dec.status retained value lacks supporting evidence")
+            if unwitnessed_tokens(content, witness, check_numbers=False):
+                raise ModelError("dec.status retained identifier lacks supporting evidence")
             contents.add(content.strip())
             result[ref] = {
                 "old_id": key,

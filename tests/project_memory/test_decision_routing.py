@@ -6,7 +6,7 @@ import pytest
 
 from memos.project_memory import decision_status as status
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import prepare_merge
+from memos.project_memory.add_merge import VersionConflictError, prepare_merge
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_decision_status as db
 
@@ -212,8 +212,7 @@ def test_evidence_deduplication_is_lossless():
         assert compact["sources"][record["source_ref"]] == original["source_message"]
 
 
-@pytest.mark.parametrize("select", [False, True])
-def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, select):
+def _same_batch_plan(setup, monkeypatch, select, old, new):
     from copy import deepcopy
 
     from memos.project_memory.add_store import json_value
@@ -223,15 +222,15 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
     store, _, _, tenant, space, _ = setup
-    plan = db.stage(store, space, "both", 1, OLD)
+    plan = db.stage(store, space, "both", 1, old)
     ep = plan.pop("staging_episode")
     first = ep["drafts"][0]
     second = deepcopy(first)
-    second.update(draft_id="later", quote=NEW, content=NEW, chat_time=db.event("x", 2)["chat_time"])
-    second["source_refs"][0].update(message_id="later", end=len(NEW))
+    second.update(draft_id="later", quote=new, content=new, chat_time=db.event("x", 2)["chat_time"])
+    second["source_refs"][0].update(message_id="later", end=len(new))
     ep["drafts"].append(second)
     with store.transaction() as cur:
-        insert_message(cur, tenant, "both", "later", 2, "user", NEW)
+        insert_message(cur, tenant, "both", "later", 2, "user", new)
         cur.execute("UPDATE episodes SET message_seq_end=2 WHERE id='both'")
         cur.execute(
             "UPDATE add_jobs SET drafts=%s WHERE episode_id='both'", (json_value(ep["drafts"]),)
@@ -243,10 +242,67 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
         "space_id": space,
         "version": None,
         "topic_name": "API",
-        "topic_summary": OLD,
+        "topic_summary": old,
         "topic_description": "",
     }
     plan["assignments"] = [{"topic": topic, "episodes": [ep]}]
+    return store, plan
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_same_batch_scope_is_verified_and_persists_once(setup, monkeypatch, select):
+    subject = "During peak hours, payment APIs"
+    old = subject + " time out after 30 seconds."
+    new = "Change it to 60 seconds."
+    store, plan = _same_batch_plan(setup, monkeypatch, select, old, new)
+    hub = Mock()
+    hub.write.return_value = {
+        "updates": [
+            db.change("d0", 1, "d1"),
+            dict(db.change("d1", 0), scope_from="d0", scope_quote=subject),
+        ],
+        "partial_replacements": [],
+    }
+    changes = prepare_merge(hub, plan, store=store)
+    target = next(r for r in changes["decision_batch"]["rows"].values() if r["quote"] == new)
+    assert target["extra"]["scope_quote"] == subject
+    target["extra"]["scope_quote"] = "Every night"
+    target["content"] = "[Scope: Every night] " + new
+    with pytest.raises(VersionConflictError, match="inherited scope"):
+        db.commit(store, changes)
+    changes = prepare_merge(hub, plan, store=store)
+    db.commit(store, changes)
+    db.commit(store, changes)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT * FROM project_entries WHERE entry_type='decision' ORDER BY chat_time")
+        first, second = cur.fetchall()
+    assert first["status"] == 1 and first["parent_decision_id"] == second["id"]
+    assert second["status"] == 0 and second["content"] == f"[Scope: {subject}] {new}"
+    assert second["extra"]["scope_from"] == first["id"]
+    assert second["extra"]["sources"][0]["quote"] == new
+
+
+@pytest.mark.parametrize("case", ["same_time", "invented", "unrelated"])
+def test_same_batch_scope_requires_earlier_replaced_source(case):
+    hub = Mock()
+    hub.write.return_value = {
+        "updates": [
+            db.change("a", 0) if case == "unrelated" else db.change("a", 1, "b"),
+            dict(
+                db.change("b", 0),
+                scope_from="a",
+                scope_quote="missing" if case == "invented" else "APIs",
+            ),
+        ]
+    }
+    new = [_event("a", 1, OLD), _event("b", 1 if case == "same_time" else 2, NEW)]
+    changes = status.judge_batch(hub, [], new)
+    assert changes["b"]["scope_omitted"] is True
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, select):
+    store, plan = _same_batch_plan(setup, monkeypatch, select, OLD, NEW)
     hub = Mock()
 
     def review(scope, state, questions):

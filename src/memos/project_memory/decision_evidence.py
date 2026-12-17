@@ -1,59 +1,10 @@
-"""Original member quotes and measured values shared by extraction and Decision status."""
+"""Quoted Decision evidence and the order of proposals and member statements."""
 
 from __future__ import annotations
 
 import re
 
-from decimal import Decimal
-
 from .types import time_key
-
-
-# Recognize spelling variants without converting between units.
-_UNITS = {
-    alias: names.split()[0]
-    for names in (
-        "ms msec millisecond milliseconds 毫秒",
-        "s sec secs second seconds 秒",
-        "min mins minute minutes 分钟",
-        "h hr hrs hour hours 小时",
-        "d day days 天 日",
-        "week weeks 周",
-        "month months 个月",
-        "year years 年",
-        "times time 次",
-        "% percent ％",
-        "bytes byte 字节",
-        "kb",
-        "mb",
-        "gb",
-        "tb",
-        "kib",
-        "mib",
-        "gib",
-        "tib",
-    )
-    for alias in names.split()
-}
-QUANTITY = re.compile(
-    r"(?<![a-zA-Z0-9_./])([+-]?\d+(?:\.\d+)?)"
-    rf"(?:[\s-]*({'|'.join(_UNITS)})(?![a-zA-Z]))?",
-    re.IGNORECASE,
-)
-
-
-def quantities(text: str) -> set[tuple[Decimal, str]]:
-    return {(Decimal(n), _UNITS.get(unit.lower(), "")) for n, unit in QUANTITY.findall(text)}
-
-
-def unsupported_quantities(content: str, quotes: list[str]) -> list[str]:
-    """Compare each value with its cited unit, allowing counts with an implicit 'times'."""
-
-    def values(text: str) -> set[tuple[Decimal, str]]:
-        return {(n, "" if unit == "times" else unit) for n, unit in quantities(text)}
-
-    supported = set().union(*(values(q) for q in quotes))
-    return [f"{n}{unit}" for n, unit in sorted(values(content) - supported)]
 
 
 def speaker_role(member: dict, name: str) -> str | None:
@@ -66,6 +17,20 @@ def speaker_role(member: dict, name: str) -> str | None:
         member.get("content") or "",
     )
     return header.group(1).strip() if header else None
+
+
+def assistant_precedes(proposal: dict, member: dict, *, in_history: bool = False) -> bool:
+    """Extraction can use an ordered prefix. Stored witnesses require conversation sequence."""
+    first, last = proposal.get("message_seq"), member.get("message_seq")
+    ordered = first < last if first is not None and last is not None else in_history
+    return (
+        ordered
+        and proposal["role"] in {"assistant", "agent"}
+        and proposal["message_id"] != member["message_id"]
+        and proposal.get("conversation_key") == member.get("conversation_key")
+        and time_key(proposal["chat_time"]) <= time_key(member["chat_time"])
+        and time_key(proposal.get("accept_time")) <= time_key(member.get("accept_time"))
+    )
 
 
 def member_support(

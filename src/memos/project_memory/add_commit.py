@@ -50,7 +50,8 @@ from .add_store import (
     load_episode,
     read_space,
 )
-from .decision_evidence import member_support
+from .config import all_decisions
+from .decision_evidence import assistant_precedes, member_support
 from .decision_status import apply_status
 from .types import time_key
 
@@ -80,45 +81,30 @@ _MEMBER_ROLES = {"user", "member"}
 _AGENT_ROLES = {"assistant", "agent"}
 
 
-def _assistant_precedes(proposal: dict, authorization: dict) -> bool:
-    # message_seq orders the whole conversation, across Episodes.
-    return (
-        proposal["role"] in _AGENT_ROLES
-        and proposal["message_seq"] < authorization["message_seq"]
-        and proposal["chat_time"] <= authorization["chat_time"]
-        and proposal["accept_time"] <= authorization["accept_time"]
-    )
-
-
 def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict]) -> bool:
     cited = [c for c in draft.get("agent_citations") or [] if isinstance(c, dict)]
+    found = False
     for evidence in draft.get("evidence") or []:
         ref = evidence.get("ref") or {}
-        if evidence.get("kind") == "assistant_proposal" and ref in (
-            draft.get("context_refs") or []
-        ):
-            proposal = rows.get(ref.get("message_id"))
-            if (
-                ref.get("source_path") == "/content"
-                and proposal is not None
-                and _assistant_precedes(proposal, authorization)
-                and _quote_matches(proposal, ref, evidence.get("quote"))
+        if evidence.get("kind") == "assistant_proposal":
+            if ref.get("source_path") != "/content" or ref not in (draft.get("context_refs") or []):
+                return False
+        elif evidence.get("kind") == "agent_citation":
+            if not any(
+                c.get("ref") == ref and c.get("quote") == evidence.get("quote") for c in cited
             ):
-                return True
-        elif evidence.get("kind") == "agent_citation" and any(
-            other.get("ref") == ref and other.get("quote") == evidence.get("quote")
-            for other in cited
+                return False
+        else:
+            continue
+        proposal = rows.get(ref.get("message_id"))
+        if (
+            proposal is None
+            or not assistant_precedes(proposal, authorization)
+            or not _quote_matches(proposal, ref, evidence.get("quote"))
         ):
-            # The member's judgment cites the Agent proposal as an explicit Agent citation
-            # instead of repeating it in context.
-            proposal = rows.get(ref.get("message_id"))
-            if (
-                proposal is not None
-                and proposal["role"] in _AGENT_ROLES
-                and _quote_matches(proposal, ref, evidence.get("quote"))
-            ):
-                return True
-    return False
+            return False
+        found = True
+    return found
 
 
 def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
@@ -201,6 +187,10 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                 row is None
                 or row["witness_episode_id"] != episode["id"]
                 or row["role"] not in _AGENT_ROLES
+                or (
+                    (draft.get("origin") == "adopted" or all_decisions())
+                    and not all(assistant_precedes(row, rows[r["message_id"]]) for r in refs)
+                )
                 or not _quote_matches(row, ref, citation.get("quote") or "")
             ):
                 raise DraftWitnessError("Agent citation must quote an Agent message in its Episode")
