@@ -16,12 +16,17 @@ from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 from memos.project_memory._experience_language import episode_language
-from memos.project_memory.add_evidence import anchor_keys, collect_anchors, unwitnessed_tokens
+from memos.project_memory.add_evidence import (
+    anchor_keys,
+    collect_anchors,
+    statement_key,
+    unwitnessed_tokens,
+)
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions, enabled_entry_types
 from memos.project_memory.judge import ModelError
 
-from . import decision, experience, gates, summary, timeline
+from . import decision, experience, gates, summary, timeline, timeline_checks
 from .common import (
     _EXTRACTION_ATTEMPTS,
     _GREETING,
@@ -153,6 +158,14 @@ def _kind(
         if kind == experience.KIND
         else spec.prompt(_LIMITS)
     )
+    if kind == timeline.KIND:
+        languages = timeline_checks.language_samples(verify["messages"])
+        samples = {
+            row["id"]: languages[row["id"]]
+            for row in model_inputs["episode"]
+            if languages.get(row["id"])
+        }
+        model_inputs = {**model_inputs, "language_samples": samples}
     drafts: list[dict] = []
     notes: list[dict] = []
     dropped = 0
@@ -183,6 +196,8 @@ def _kind(
         if kind == decision.KIND and all_decisions():
             raw = decision.expand_rules(raw)
         drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
+        if kind == timeline.KIND:
+            drafts = _gate_timelines(hub, drafts, notes, samples)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
         # nor is it fed back.
         foreign = sum(
@@ -213,9 +228,6 @@ def _kind_task(
     )
     if kind == "decision":
         drafts, rejected = _gate_decisions(hub, drafts, notes)
-        dropped += rejected
-    elif kind == "timeline":
-        drafts, rejected = _gate_timelines(hub, drafts, notes)
         dropped += rejected
     return drafts, notes, dropped
 
@@ -274,35 +286,66 @@ def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tup
     return kept, len(drafts) - len(kept)
 
 
-def _gate_timelines(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
-    """Drop timeline drafts that report no state change this Episode caused.
-
-    An explicit no drops the entry; an answer the backend did not give keeps it, and `unsure`
-    keeps it too: a real modification is worth recording even when the judge is not sure."""
-    judge = getattr(hub, "judge", None)
-    timelines = [draft for draft in drafts if draft["kind"] == "timeline"]
-    if judge is None or not timelines:
-        return drafts, 0
-    answers = judge(
-        gates.TIMELINE_SCOPE,
-        gates.timeline_state(timelines),
-        gates.timeline_questions(timelines),
-    )
+def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
+    """De-duplicate the complete Episode before repeated reports can qualify a new Topic."""
+    seen = {statement_key(d) for d in drafts if d["kind"] == "decision"}
     kept = []
     for draft in drafts:
-        if draft["kind"] == "timeline" and gates.drop_timeline(answers, draft):
+        if draft["kind"] == "timeline":
+            key = statement_key(draft)
+            if key in seen:
+                notes.append(
+                    {
+                        "kind": "timeline",
+                        "reason": "duplicate_statement",
+                        "message_id": draft["source_refs"][0]["message_id"],
+                        "content": draft["content"],
+                    }
+                )
+                continue
+            seen.add(key)
+        kept.append(draft)
+    return kept
+
+
+def _gate_timelines(
+    hub: ModelHub, drafts: list[dict], notes: list[dict], samples: dict[str, str]
+) -> list[dict]:
+    """Validate the final text before leaving the Timeline retry loop."""
+    languages = {d["draft_id"]: samples.get(d["source_refs"][0]["message_id"], "") for d in drafts}
+    reasons = {
+        d["draft_id"]: timeline_checks.invalid_content(
+            d["content"], languages[d["draft_id"]], d["quote"]
+        )
+        for d in drafts
+    }
+    candidates = [d for d in drafts if not reasons[d["draft_id"]]]
+    judge = getattr(hub, "judge", None)
+    if judge is not None and candidates:
+        answers = judge(
+            gates.TIMELINE_SCOPE,
+            gates.timeline_state(candidates, languages),
+            gates.timeline_questions(candidates),
+        )
+        for draft in candidates:
+            if gates.drop_timeline(answers, draft):
+                reasons[draft["draft_id"]] = "not_a_state_change"
+    kept = []
+    for draft in drafts:
+        reason = reasons[draft["draft_id"]]
+        if reason:
             notes.append(
                 {
                     "kind": draft["kind"],
-                    "reason": "not_a_state_change",
+                    "reason": reason,
                     "message_id": draft["source_refs"][0]["message_id"],
                     "quote": draft.get("quote"),
                     "content": draft.get("content"),
                 }
             )
-            continue
-        kept.append(draft)
-    return kept, len(drafts) - len(kept)
+        else:
+            kept.append(draft)
+    return kept
 
 
 def _gate_experiences(
@@ -655,6 +698,9 @@ def extract_episode(
     _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=set(truncations))
     drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
+    distinct = _distinct_progress(drafts, notes)
+    dropped += len(drafts) - len(distinct)
+    drafts = distinct
     result.update(
         episode_summary=summary_text if drafts else "",
         drafts=drafts,

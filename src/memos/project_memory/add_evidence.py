@@ -150,6 +150,11 @@ def _tool_action(name: str) -> str:
     return "mention"
 
 
+def statement_key(row: dict) -> str:
+    """Full statement identity shared by extraction and merge. See SQL _visible_progress."""
+    return "".join(str(row.get("content") or "").split()).rstrip("。.!！")
+
+
 def message_witnesses(messages: list[dict]) -> dict[str, dict]:
     """Find each message's member witness without changing its Turn.
 

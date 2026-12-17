@@ -248,7 +248,7 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         if entry.entry_type == "decision"
     }
     cursor.execute(sql.LOCK_STAGED_DECISIONS, (batch.space_id, moved))
-    renamed: dict[str, str] = {}
+    renamed: set[str] = set()
     destinations: dict[str, str] = {}
     for row in cursor.fetchall():
         eid = row["episode_id"]
@@ -274,14 +274,14 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         if row["version"] != entry.version or own in renamed:
             raise VersionConflictError("A staged Decision changed before Formation")
         entry.id = row["id"]
-        renamed[own] = entry.id
+        renamed.add(own)
         destinations[entry.id] = topic_id
     if destinations:
-        _bind_staged_decisions(cursor, batch, destinations, renamed)
+        _bind_staged_decisions(cursor, batch, destinations)
 
 
 def _bind_staged_decisions(
-    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str], renamed: dict[str, str]
+    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str]
 ) -> None:
     # The lane writer updates these locked rows in place, retaining creation times.
     # S4 rebuilds the provisional history and conflicts from the original drafts.
@@ -289,13 +289,6 @@ def _bind_staged_decisions(
         sql.BIND_STAGED_DECISIONS,
         (list(destinations), list(destinations.values()), batch.space_id),
     )
-    for update in batch.updates:
-        for entry in update.upsert_entries:
-            if (
-                entry.entry_type == "timeline"
-                and (key := getattr(entry.extra, "derived_from", None)) in renamed
-            ):
-                entry.extra.derived_from = renamed[key]
 
 
 def _write_topics(

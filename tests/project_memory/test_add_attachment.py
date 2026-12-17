@@ -180,7 +180,8 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
 
     store, _, _, tenant, space, _ = setup
     eid, text = "first", "池大小设为 16"
-    _episode(store, space, eid, text)
+    event = "连接池配置已上线"
+    _episode(store, space, eid, text + "。" + event)
     initial = {
         "id": "pending",
         "topic_name": "数据库连接配置",
@@ -198,7 +199,19 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
         )
         drafts = [draft]
         if eid == "first":
-            drafts.append(dict(draft, kind="timeline", draft_id="unchanged"))
+            start = len(text) + 1
+            drafts.append(
+                dict(
+                    draft,
+                    kind="timeline",
+                    draft_id="unchanged",
+                    content=event,
+                    quote=event,
+                    source_refs=[
+                        dict(draft["source_refs"][0], start=start, end=start + len(event))
+                    ],
+                )
+            )
         with store.transaction() as cur:
             cur.execute(
                 """UPDATE add_jobs SET drafts=%s, organize_result=jsonb_set(

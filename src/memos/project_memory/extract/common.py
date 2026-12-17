@@ -568,6 +568,8 @@ def _draft(
     if missing and (
         excluded_citation or not soft.content_witnessed(judge, content, joined, missing, kind)
     ):
+        if kind == "timeline":
+            return drop("timeline_unwitnessed_value")
         if excluded_citation and origin == "adopted":
             # An unsupported proposal cannot be replaced with a bare "I agree".
             return drop("unsupported_adopted_content")
