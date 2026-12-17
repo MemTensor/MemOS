@@ -274,3 +274,27 @@ def test_late_episode_is_marked_and_history_is_not_current_evidence():
     out, _ = _meta(writer, topic, episodes)
     assert out["topic_description"] == "已发布。"
     assert writer.inputs[0]["episode_summaries"][0].startswith("[earlier]")
+
+
+def test_only_refresh_stale_or_legacy_overviews_and_keep_the_old_plan_immutable():
+    same = {"summary": "开发导出", "description": "开发中。"}
+    writer = Writer(same, same, {"summary": "开发导出", "description": "已经暂停。"}, same)
+    plan = attach_metadata(
+        writer,
+        {
+            "assignments": [
+                {"topic": dict(_topic(), id=tid), "episodes": _episodes()} for tid in ("a", "b")
+            ]
+        },
+    )
+    first, second = plan["assignments"]
+    first["topic"].update(topic_description="暂停开发。", version=2)
+    second["topic"].update(version=3)
+    refreshed = attach_metadata(writer, plan)
+    assert len(writer.inputs) == 3
+    assert writer.inputs[-1]["previous_description"] == "暂停开发。"
+    assert first["metadata"]["topic_description"] == "开发中。"
+    assert refreshed["assignments"][0]["metadata"]["topic_description"] == "已经暂停。"
+    del refreshed["assignments"][1]["metadata_basis"]
+    attach_metadata(writer, refreshed)
+    assert len(writer.inputs) == 4
