@@ -408,6 +408,8 @@ def _draft(
         # are stored, so the member's conclusion survives without the unsupported value.
         joined = "\n".join(witness)
         if not soft.content_witnessed(judge, content, joined, sorted(missing), kind):
+            if kind == "timeline":
+                return drop("timeline_unwitnessed_value")
             _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
             content = raw["quote"].strip()
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
