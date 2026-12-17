@@ -260,7 +260,8 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
     assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
 
 
-def test_a_missing_value_the_model_confirms_is_not_replaced():
+def test_a_missing_value_the_model_confirms_is_not_replaced(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
     output = {
         "episode_summary": "超时时间",
@@ -299,7 +300,8 @@ def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
     assert draft["card"]["validation_witnessed"] is True
 
 
-def test_unwitnessed_value_falls_back_to_the_source_words():
+def test_unwitnessed_value_falls_back_to_the_source_words(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     writer = Writer(
         {
             "episode_summary": "调整池容量",
@@ -353,7 +355,8 @@ def test_adoption_requires_a_prior_assistant_proposal(role):
     assert result["dropped_drafts"] == 1
 
 
-def test_extraction_prompt_preserves_the_source_numeral_and_unit():
+def test_extraction_prompt_preserves_the_source_numeral_and_unit(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     quote = "重试次数限制为三次"
     current = row("member", "user", quote)
     later = row("assistant", "assistant", "限制为 3 次", chat_time="2026-11-19T09:01:00+08:00")
@@ -1364,7 +1367,57 @@ def test_a_question_is_not_kept_as_a_settled_statement():
     assert [note["reason"] for note in result["draft_notes"]] == ["not_a_decision_statement"]
 
 
-def test_a_conclusion_the_member_did_not_authorize_is_dropped():
+@pytest.mark.parametrize("value", ["30 seconds", "30000ms", "3.5%"])
+def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    first = row("m1", "user", f"All APIs use {value}.", turn_id="t1")
+    final = row(
+        "m2",
+        "user",
+        "支付 API 超时时间改为 60 秒。",
+        turn_id="t2",
+        chat_time="2026-11-19T09:01:00+08:00",
+    )
+    content = f"Payment APIs use 60 seconds. Other APIs keep {value}."
+    group = {
+        "kind": "decision",
+        "message_id": "m2",
+        "rules": [{"content": content, "quote": final["content"]}],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.decision":
+            return {}
+        return {k: Answer(k, "yes" if k.startswith("statement:") else "no") for k in questions}
+
+    judge = GateJudge({"episode_summary": "API timeouts", "drafts": [group]}, decide)
+    result = extract_episode(judge, {"id": "e"}, [first, final], entry_types=["decision"])
+    (draft,) = result["drafts"]
+    assert draft["content"] == content
+    assert draft["quote"] == final["content"]
+    assert all(scope != "episode.content.witnessed.decision" for scope, *_ in judge.asked)
+    (gate,) = [q for scope, _, q in judge.asked if scope == "episode.gate.decision"]
+    assert {key.split(":")[0] for key in gate} == {"statement", "temporary", "preference"}
+
+
+@pytest.mark.parametrize("identifier", ["PG17", "src/cache.py"])
+def test_space_decision_still_checks_identifiers(monkeypatch, identifier):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    quote = "Set the timeout."
+    item = {
+        "kind": "decision",
+        "message_id": "m",
+        "quote": quote,
+        "content": f"Set the {identifier} timeout to 30 seconds.",
+    }
+    writer = Writer({"episode_summary": quote, "drafts": [item]})
+    result = extract_episode(writer, {"id": "e"}, [row("m", "user", quote)])
+    assert result["drafts"][0]["content"] == quote
+    assert result["draft_notes"][0]["unwitnessed"] == [identifier]
+
+
+def test_a_conclusion_the_member_did_not_authorize_is_dropped(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     # The member asks for an unrelated cleanup; the conclusion only appears in the Agent reply.
     member = row(
         "ask", "user", "探针相关的删除吧，然后原来的两个目录移动到对的地方。", role_id="alice"
@@ -1516,9 +1569,12 @@ def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
 
 
 @pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
-def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind, mode, monkeypatch):
+    from memos.project_memory import decision_prompts
     from memos.project_memory.extract import soft
 
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     questions = {}
 
     def judge(scope, state, specs):
@@ -1529,6 +1585,10 @@ def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
     soft.content_witnessed(judge, "发布 20%", "测试 20%", ["20%"], kind)
     quote = questions["same"]["question"]
     content = questions["faithful"]["question"]
+    if kind == "decision" and mode == "all":
+        assert quote == decision_prompts.SAME_QUOTE
+        assert content == decision_prompts.SUPPORTED_VALUES.format(missing="20%")
+        return
     assert "已提交" in quote and "发布 20%" in content
     if kind == "timeline":
         assert "提交与合并" in quote and "不同验证范围" in content

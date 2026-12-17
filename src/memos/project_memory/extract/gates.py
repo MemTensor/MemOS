@@ -119,8 +119,7 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
 
 
 def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """Check each decision draft for a personal pick, a settled statement, and whether
-    the member's own words authorize the conclusion."""
+    """Use the admission questions for the configured Decision mode."""
     templates = (
         GATE_QUESTIONS
         if all_decisions()
@@ -146,12 +145,10 @@ def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
         return "preference"
     if not answered_yes(answers, f"statement:{draft_id}", default=True):
         return "not_a_decision_statement"
-    # This question keeps an explicit no out and lets a judge that did not answer (a test
-    # double, an older backend) keep the draft; an `unsure` answer still drops it, because a
-    # later Agent report must never become a team decision on a guess.
-    answer = answers.get(f"authorize:{draft_id}")
-    if answer is not None and not answer.is_yes:
-        return "member_did_not_authorize"
+    if not all_decisions():
+        answer = answers.get(f"authorize:{draft_id}")
+        if answer is not None and not answer.is_yes:
+            return "member_did_not_authorize"
     return None
 
 

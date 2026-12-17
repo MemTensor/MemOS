@@ -71,10 +71,6 @@ GATE_QUESTIONS = {
         "Does the member state, adopt, revise or withdraw a definite rule or position "
         "in draft {draft_id}? Exclude questions, wishes and tentative proposals."
     ),
-    "authorize": (
-        "Does the member's quote support draft {draft_id}, including its scope and force? "
-        "An agent proposal requires explicit acceptance. Rank or silence is insufficient."
-    ),
 }
 
 RETAINED_SCOPE = (
@@ -92,9 +88,8 @@ SAME_QUOTE = (
 )
 QUOTE_FIELD = "Which field contains the evidence closest to quote?"
 SUPPORTED_VALUES = (
-    "Does witness support every disputed value in content ({missing})? Allow equivalent "
-    "representations of the same value. A timestamp or header cannot establish an effective "
-    "date. Reject invented precision, changed units and unsupported identifiers."
+    "Does witness support each listed identifier or path in content ({missing})? "
+    "Check only the listed items. Reject invented identifiers and paths."
 )
 
 REPAIR = """[system]
@@ -168,14 +163,15 @@ Never rewrite content.
 """
 
 
-_GROUPED = """
-When source_ref is present, read the original message in sources[source_ref].
-The groups specify the only pairs to review. Each match links one new ID to
-selected old IDs (including their objections) or to related new IDs. A relation
-or clause is a hint. Verify it against the full evidence. Never compare across
-groups. Do not change an unlinked decision. Use effective_time when present for
-the most recent scope change. If crucial evidence is missing, return only
-{"needs_evidence":true} instead of inventing a link or assuming independence.
+_SCREENED = """
+Judge all new_decisions together, including those without a historical match.
+Compare incoming decisions with each other for revisions, replacements and objections.
+history_matches limits only comparisons with existing_decisions. For each new ID,
+consider only its listed historical targets and their objections. A missing entry
+means no historical target for that ID. Verify each suggested relation and clause
+against the full evidence. When source_ref is present, read sources[source_ref].
+Use effective_time when present for the most recent scope change. If crucial evidence
+is missing, return only {"needs_evidence":true}.
 """
 
 _PARTIAL = """
@@ -215,7 +211,7 @@ is insufficient, return only {"needs_evidence":true}.
 """
 
 
-def status_prompt(*, grouped: bool, partial: bool) -> str:
+def status_prompt(*, screened: bool, partial: bool) -> str:
     """Keep the previous status contract when both features are disabled."""
     prompt = STATUS
     if partial:
@@ -238,5 +234,5 @@ def status_prompt(*, grouped: bool, partial: bool) -> str:
                 "objection only, its applicable retained ref.",
             )
         )
-    additions = (_GROUPED if grouped else "") + (_PARTIAL if partial else "")
+    additions = (_SCREENED if screened else "") + (_PARTIAL if partial else "")
     return prompt.replace("[user]", additions + "[user]")

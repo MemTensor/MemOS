@@ -1,4 +1,4 @@
-"""Decision mode A. Select affected history, then decide linked changes together.
+"""Decision mode A. Select affected history, then judge the entire incoming batch together.
 
 Body, author and chat time belong to the original statement. Only the status and
 its provenance change. The active parent is a projection for project_dbs readers.
@@ -20,7 +20,7 @@ from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, sta
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import select_decisions
 from .entry_recall import _draft_anchor_keys
-from .judge import ModelError, ModelHub, answered_yes, noul, to_json_text
+from .judge import ModelError, ModelHub, answered_yes, noul
 from .types import time_key
 
 
@@ -28,22 +28,24 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-PROMPT = status_prompt(grouped=False, partial=False)
+PROMPT = status_prompt(screened=False, partial=False)
 logger = get_logger(__name__)
 ACTIVE, ARCHIVED, CONFLICT = 0, 1, 2
-_REVIEW_CHARS = 32000
 
 
-def _review_pairs(groups: list[dict], old: list[dict]) -> set[frozenset[str]]:
-    """An objection inherits the edges of the decision it concerns."""
-    parents = {r["id"]: r.get("parent_decision_id") for r in old if r["status"] == CONFLICT}
+def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[frozenset[str]]:
+    """An objection inherits the historical matches of the decision it concerns."""
     pairs = set()
-    for group in groups:
-        for match in group["matches"]:
-            targets = {item["id"] for item in match["old"]}
-            targets.update(key for key, parent in parents.items() if parent in targets)
-            for target in targets.union(match["related_new"]):
-                pairs.add(frozenset((match["new_id"], target)))
+    objections: dict[str, list[str]] = {}
+    for row in old:
+        if row["status"] == CONFLICT:
+            objections.setdefault(row["parent_decision_id"], []).append(row["id"])
+    for key, targets in matches.items():
+        for item in targets:
+            parent = item["id"]
+            pairs.add(frozenset((key, parent)))
+            for objection in objections.get(parent, []):
+                pairs.add(frozenset((key, objection)))
     return pairs
 
 
@@ -52,22 +54,21 @@ def judge_batch(
     old: list[dict],
     new: list[dict],
     *,
-    groups: list[dict] | None = None,
+    history_matches: dict[str, list[dict]] | None = None,
     retained: dict | None = None,
 ) -> dict[str, dict]:
     """Validate the complete result before it can reach a write transaction."""
     if not new:
         return {}
     inputs = {"existing_decisions": old, "new_decisions": new}
-    if groups is not None:
-        inputs.update(_shared_sources(new))
     known = {r["id"]: r for r in old + new}
     pending = {r["id"] for r in new}
     pairs = None
-    if groups is not None:
-        inputs["groups"] = groups
-        pairs = _review_pairs(groups, old)
-    prompt = status_prompt(grouped=groups is not None, partial=retained is not None)
+    if history_matches is not None:
+        inputs.update(_shared_sources(new))
+        inputs["history_matches"] = history_matches
+        pairs = _history_pairs(history_matches, old)
+    prompt = status_prompt(screened=history_matches is not None, partial=retained is not None)
     disputed_splits: set[str] = set()
     for attempt in range(2):
         result = hub.write("dec.status", prompt, inputs)
@@ -88,7 +89,7 @@ def judge_batch(
                 retained.update(parts)
             return changes
         except ModelError as exc:
-            if attempt or not (groups is not None or retained is not None):
+            if attempt or (history_matches is None and retained is None):
                 raise
             # A retry cannot turn a rejected split into a silent full retirement.
             splits = result.get("partial_replacements") if isinstance(result, dict) else None
@@ -178,8 +179,10 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
     for part in parts.values():
         parent = part["old_id"]
         replacements[parent] = part["replaced_by"]
-        if pairs is not None and any(
-            frozenset((parent, key)) not in pairs for key in part["replaced_by"]
+        if (
+            pairs is not None
+            and parent not in pending
+            and any(frozenset((parent, key)) not in pairs for key in part["replaced_by"])
         ):
             raise ModelError("dec.status unselected replacement")
     for row in old:
@@ -210,7 +213,13 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
             ):
                 raise ModelError("dec.status cannot redirect a newer objection")
             continue
-        if pairs is not None and target and frozenset((key, target)) not in pairs:
+        # Screening restricts historical targets only. Every pair of new IDs is eligible.
+        if (
+            pairs is not None
+            and target
+            and (key not in pending or target not in pending)
+            and frozenset((key, target)) not in pairs
+        ):
             raise ModelError("dec.status unselected decision pair")
         if key not in pending:
             replaced = changes.get(parent)
@@ -364,79 +373,19 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
     return rows
 
 
-def _review_batches(groups: list[dict], known: dict):
-    """Pack only whole connected components. Do not truncate shared evidence."""
-    batch, size = [], 0
-    for group in groups:
-        records = [known[k] for k in group["old_ids"] + group["new_ids"]]
-        chars = len(to_json_text([group, records]))
-        if batch and size + chars > _REVIEW_CHARS:
-            yield batch
-            batch, size = [], 0
-        batch.append(group)
-        size += chars
-    if batch:
-        yield batch
-
-
 def _route(
     hub: ModelHub,
     old: list[dict],
     new: list[dict],
     candidates: dict | None,
     retained: dict | None,
-) -> tuple[dict, set[str]]:
-    """Skip status only for positively verified, independent drafts."""
+) -> dict[str, dict]:
+    """Screen history only. All incoming statements need the same status judgment."""
     if not new:
-        return {}, set()
-    direct, groups = select_decisions(hub, old, new, candidates)
-    pending = {r["id"] for r in new}
-    routed = [*direct, *(k for g in groups for k in g["new_ids"])]
-    if len(routed) != len(pending) or set(routed) != pending:
-        raise ModelError("dec.select incomplete or overlapping routes")
-    changes = {
-        k: {
-            "id": k,
-            "status": ACTIVE,
-            "target_id": None,
-            "reason": "Independent addition confirmed by dec.select.",
-        }
-        for k in direct
-    }
-    known = {r["id"]: r for r in old + new}
-    calls = 0
-    for calls, batch in enumerate(_review_batches(groups, known), 1):
-        prior = {k for g in batch for k in g["old_ids"]}
-        drafts = {k for g in batch for k in g["new_ids"]}
-        parts = {} if retained is not None else None
-        updates = judge_batch(
-            hub,
-            [r for r in old if r["id"] in prior],
-            [r for r in new if r["id"] in drafts],
-            groups=batch,
-            retained=parts,
-        )
-        if changes.keys() & updates.keys():
-            raise ModelError("dec.select overlapping review groups")
-        if parts:
-            # Temporary refs are unique only within a single model response.
-            names = {ref: f"batch{calls}:{ref}" for ref in parts}
-            retained.update({names[k]: val for k, val in parts.items()})
-            for update in updates.values():
-                if update.get("target_id") in names:
-                    update["target_id"] = names[update["target_id"]]
-        changes.update(updates)
-    logger.info(
-        "dec.select new=%d direct=%d old=%d selected=%d groups=%d status_calls=%d retained=%d",
-        len(new),
-        len(direct),
-        len(old),
-        sum(len(g["old_ids"]) for g in groups),
-        len(groups),
-        calls,
-        len(retained or {}),
-    )
-    return changes, set(direct)
+        return {}
+    selected, matches = select_decisions(hub, old, new, candidates)
+    logger.info("dec.status new=%d history=%d selected=%d", len(new), len(old), len(selected))
+    return judge_batch(hub, selected, new, history_matches=matches, retained=retained)
 
 
 def plan_status(
@@ -500,11 +449,9 @@ def plan_status(
                 if k in labels and k not in snapshot
             }
         )
-        changes, direct = _route(hub, old, new, links, retained)
+        changes = _route(hub, old, new, links, retained)
         for r in new:
-            label = r["id"]
-            row = rows[by_label[label]]
-            row["extra"]["status_route"] = "direct" if label in direct else "review"
+            rows[by_label[r["id"]]]["extra"]["status_route"] = "review"
     else:
         changes = judge_batch(hub, old, new, retained=retained)
     if retained:
