@@ -215,11 +215,6 @@ def _json_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
-# A single field consuming over four fifths of the window can crowd out all other
-# evidence. Reclaim only the overflow, leaving unused space available to that field.
-_FIELD_SHARE_PERCENT = 80
-
-
 @dataclass
 class _InputText:
     message_id: str
@@ -306,27 +301,37 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
     excess = _json_size([prior, current]) - limit
     if excess <= 0:
         return []
-
     changed: dict[str, None] = {}
-    groups = _field_groups(prior, current)
-    share = limit * _FIELD_SHARE_PERCENT // 100
-    for group in groups:
-        for field in group:
-            size = field.size()
-            if size > share and (saved := field.clip(max(share, size - excess))):
-                excess -= saved
-                changed[field.message_id] = None
-                if excess <= 0:
-                    return list(changed)
 
-    for group in groups:
-        ceiling = _group_ceiling(group, excess)
+    def trim(group: list[_InputText], needed: int) -> int:
+        ceiling = _group_ceiling(group, needed)
+        total = 0
         for field in group:
             if saved := field.clip(ceiling):
-                excess -= saved
+                total += saved
                 changed[field.message_id] = None
-                if excess <= 0:
-                    return list(changed)
+                if total >= needed:
+                    break
+        return total
+
+    # Reserve half the window for agent/tool evidence, attachments and JSON overhead.
+    # Once overloaded, trim all the way to the shared allowance, subject to the floor.
+    members = [
+        _InputText(row["id"], row, "content")
+        for rows in (prior, current)
+        for row in rows
+        if row["role"] in _ROLE_MEMBER
+    ]
+    over = sum(field.size() for field in members) - limit // 2
+    if over > 0:
+        excess -= trim(members, over)
+        if excess <= 0:
+            return list(changed)
+
+    for group in _field_groups(prior, current):
+        excess -= trim(group, excess)
+        if excess <= 0:
+            return list(changed)
 
     # The text floors and metadata alone can exceed a tiny budget. Drop prior
     # context first, then optional fields, before sacrificing a current message.
