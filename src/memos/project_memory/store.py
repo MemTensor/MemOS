@@ -3,11 +3,15 @@
 import re
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
+from time import monotonic
 from types import SimpleNamespace
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
@@ -20,6 +24,7 @@ from memos.project_dbs.item import (
     MessageRowHit,
     TopicFilter,
 )
+from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import add_cursor, task_at
@@ -36,6 +41,7 @@ from memos.project_memory.views import (
 )
 
 
+logger = get_logger(__name__)
 _ENTRY_TOPIC_LIMIT = 6
 _MIN_ENTRY_SIMILARITY = 0.35
 
@@ -46,6 +52,17 @@ class MissingSpaceError(LookupError):
 
 class EvidenceUnavailableError(LookupError):
     pass
+
+
+@dataclass(frozen=True)
+class PendingEmbedding:
+    """One request's query vector and the cutoff for joining parallel reads."""
+
+    read_deadline: float
+    future: Future[Vector | None]
+
+
+_QueryVector = Vector | PendingEmbedding | None
 
 
 @dataclass(frozen=True)
@@ -133,17 +150,74 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
     raise ValueError(f"Unknown recall lane {kind}")
 
 
-def _search_rows(db: BaseProjectDB, cur, kind, params):
-    text = _ranked(db, cur, kind, params)
-    if params["vector"] is None:
-        return text, [], True
-    try:
-        # The vector lane has its own time budget; a failure keeps the text rows.
-        with db.savepoint(cur, budget(75)):
-            semantic = _ranked(db, cur, kind, params, semantic=True)
-    except QueryAbortedError:
-        return text, [], True
-    return text, [r for r in semantic if 1 - r["measure"] >= _MIN_ENTRY_SIMILARITY], False
+def _semantic_rows(db, cur, kind, params):
+    rows = _ranked(db, cur, kind, params, semantic=True)
+    return [r for r in rows if 1 - r["measure"] >= _MIN_ENTRY_SIMILARITY]
+
+
+class _ParallelReads:
+    """Run one text read on the caller's transaction and siblings on independent cursors."""
+
+    def __init__(self, db: BaseProjectDB, cur, workers: ThreadPoolExecutor, vector: _QueryVector):
+        self.db = db
+        self.cur = cur
+        self.workers = workers
+        self.vector = vector
+        self.deadline = (
+            vector.read_deadline
+            if isinstance(vector, PendingEmbedding)
+            else monotonic() + budget(0.30)
+        )
+        self.snapshot = None
+        if isinstance(db, PostgresProjectDB):
+            # Importing transactions must start before the exporting transaction ends.
+            cur.execute("SELECT pg_export_snapshot()")
+            self.snapshot = cur.fetchone()[0]
+
+    def fulltext(self, read: Callable, timeout_ms: int) -> list | None:
+        # Preserve the snapshot for sibling reads and fusion if this statement fails.
+        try:
+            with self.db.savepoint(self.cur, budget(timeout_ms)):
+                return read(self.cur)
+        except QueryAbortedError:
+            return None
+
+    def submit(self, read: Callable, timeout_ms: int, *, semantic: bool = False) -> Future:
+        def run():
+            try:
+                args = ()
+                if semantic:
+                    vector = self.vector
+                    if isinstance(vector, PendingEmbedding):
+                        vector = vector.future.result(timeout=max(0, self.deadline - monotonic()))
+                    if vector is None:
+                        return None
+                    args = (vector.values,)
+                if monotonic() >= self.deadline:
+                    return None
+                with self.db.transaction(budget(timeout_ms)) as cur:
+                    if monotonic() >= self.deadline:
+                        return None
+                    if self.snapshot is not None:
+                        cur.execute("SET TRANSACTION SNAPSHOT %s", (self.snapshot,))
+                    return read(cur, *args)
+            except Exception as exc:
+                # A timeout or a rejected vector rolls back only this transaction.
+                logger.warning("Project search read unavailable (%s)", type(exc).__name__)
+                return None
+
+        return self.workers.submit(copy_context().run, run)
+
+    def collect(self, *reads: Future | None) -> list:
+        # A slow sibling must not hold the exporting transaction open indefinitely.
+        active = [task for task in reads if task is not None]
+        done, pending = wait(active, timeout=max(0, self.deadline - monotonic()))
+        for future in pending:
+            future.cancel()
+        return [
+            task.result() if task is not None and task in done and not task.cancelled() else None
+            for task in reads
+        ]
 
 
 def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
@@ -192,6 +266,24 @@ def _extend_mixed_topics(db, cur, params, rows, *, semantic):
             continue
         seen.add(row["id"])
         rows.append(row)
+
+
+def _entry_candidates(db, cur, params, vector=None):
+    """Each entry search can expand its own full buckets as soon as its first hits arrive."""
+    semantic = vector is not None
+    if semantic:
+        params = {**params, "vector": vector}
+        rows = _semantic_rows(db, cur, "entry", params)
+    else:
+        rows = _ranked(db, cur, "entry", params)
+    partial = False
+    if params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT:
+        for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
+            try:
+                extend(db, cur, params, rows, semantic=semantic)
+            except QueryAbortedError:
+                partial = True  # Preserve ordinary mixed results on timeout.
+    return rows, partial
 
 
 def _diverse_entries(rows, limit, similarities):
@@ -570,6 +662,10 @@ def _episode_view(episode: Episode) -> dict:
 class RetrievalStore:
     def __init__(self, db: BaseProjectDB):
         self.db = db
+        self._workers = ThreadPoolExecutor(max_workers=32, thread_name_prefix="memos-project-read")
+
+    def close(self) -> None:
+        self._workers.shutdown(wait=False, cancel_futures=True)
 
     @contextmanager
     def _evidence_cursor(self, existing=None) -> Iterator:
@@ -636,7 +732,7 @@ class RetrievalStore:
         self,
         scope: Scope,
         query: str,
-        vector: Vector | None,
+        vector: _QueryVector,
         session: str | None,
         limit: int,
         threshold: float = 0.45,
@@ -650,10 +746,30 @@ class RetrievalStore:
             "filters": filters,
             "query": query,
             "session": session,
-            "vector": vector.values if vector else None,
+            "entry_types": sorted(ENTRY_FIELDS),
         }
         with self.db.transaction(budget(240)) as cur:
-            return self._topics(cur, params, session, threshold)
+            reads = _ParallelReads(self.db, cur, self._workers, vector)
+            entries = reads.submit(lambda c: _entry_candidates(self.db, c, params), 240)
+            topic_vectors = reads.submit(
+                lambda c, v: _semantic_rows(self.db, c, "topic", {**params, "vector": v}),
+                75,
+                semantic=True,
+            )
+            entry_vectors = reads.submit(
+                lambda c, v: _entry_candidates(self.db, c, params, v), 75, semantic=True
+            )
+            topics = reads.fulltext(lambda c: _ranked(self.db, c, "topic", params), 240)
+            lexical, semantic_topics, semantic = reads.collect(
+                entries, topic_vectors, entry_vectors
+            )
+            text, text_partial = lexical or ([], True)
+            vec, vec_partial = semantic or ([], True)
+            partial = topics is None or semantic_topics is None or text_partial or vec_partial
+            hits = self._topics(
+                cur, params, threshold, topics or [], semantic_topics or [], text, vec
+            )
+            return hits, partial
 
     def _diversify(self, cur, groups, spaces):
         # Bound the pairwise work across the entire request. Only read IDs
@@ -683,24 +799,13 @@ class RetrievalStore:
         for rows, limit in groups:
             rows[:] = _diverse_entries(rows, limit, similarities)
 
-    def _topics(self, cur, params, session, threshold):
-        text, vec, partial = _search_rows(self.db, cur, "topic", params)
-        roots = {r["id"]: (score, rank, r) for score, rank, r in _rank_topics(text, vec, session)}
+    def _topics(self, cur, params, threshold, topics, topic_vectors, text, vec):
+        session = params["session"]
+        roots = {
+            r["id"]: (score, rank, r)
+            for score, rank, r in _rank_topics(topics, topic_vectors, session)
+        }
         entries = defaultdict(list)
-        text, vec, missing = _search_rows(
-            self.db, cur, "entry", {**params, "entry_types": sorted(ENTRY_FIELDS)}
-        )
-        partial |= missing
-        if params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT:
-            for rows, semantic in ((text, False), (vec, True)):
-                try:
-                    _extend_unfiled_decisions(self.db, cur, params, rows, semantic=semantic)
-                except QueryAbortedError:
-                    partial = True  # Preserve the ordinary mixed results on timeout.
-                try:
-                    _extend_mixed_topics(self.db, cur, params, rows, semantic=semantic)
-                except QueryAbortedError:
-                    partial = True
         ranked = _rank_topics(text, vec, session)
         unfiled = []
         for score, rank, row in ranked:
@@ -806,33 +911,39 @@ class RetrievalStore:
                     decision=row["entry"] if row["kind"] == "decision" else None,
                 )
             )
-        return hits, partial
+        return hits
 
     def search_episodes(
         self,
         scope: Scope,
         query: str,
-        vector: Vector | None,
+        vector: _QueryVector,
         limit: int,
         threshold: float,
         filters: list[TopicFilter] | None = None,
     ) -> list[dict]:
         spaces = list(scope.spaces or ())
         with self.db.transaction(budget(100)) as cur:
-            lexical = self.db.search_episodes_by_fulltext(
-                cur, spaces, query, limit, filters=filters
+            reads = _ParallelReads(self.db, cur, self._workers, vector)
+            vectors = reads.submit(
+                lambda c, v: self.db.search_episodes_by_embedding(
+                    c, spaces, v, limit, filters=filters
+                ),
+                45,
+                semantic=True,
             )
-            semantic = []
-            if vector is not None:
-                try:
-                    with self.db.savepoint(cur, budget(45)):
-                        semantic = self.db.search_episodes_by_embedding(
-                            cur, spaces, vector.values, limit, filters=filters
-                        )
-                except QueryAbortedError:
-                    pass
+            lexical = (
+                reads.fulltext(
+                    lambda c: self.db.search_episodes_by_fulltext(
+                        c, spaces, query, limit, filters=filters
+                    ),
+                    100,
+                )
+                or []
+            )
+            (semantic,) = reads.collect(vectors)
         ranked = {hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical}
-        for hit in semantic:
+        for hit in semantic or ():
             if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
                 ranked[hit.episode.id] = (hit.score, hit.episode)
         ordered = sorted(ranked.values(), key=lambda item: (-item[0], item[1].id))
@@ -846,7 +957,7 @@ class RetrievalStore:
         self,
         scope: Scope,
         query: str,
-        vector: Vector | None,
+        vector: _QueryVector,
         limit: int,
         threshold: float,
         filters: list[TopicFilter] | None = None,
@@ -854,37 +965,41 @@ class RetrievalStore:
         spaces = list(scope.spaces or ())
         top_k = max(20, limit * 3)
         with self.db.transaction(budget(240)) as cur:
-            lexical = self.db.search_message_rows_by_fulltext(
-                cur, spaces, query, top_k=top_k, filters=filters
-            )
+            reads = _ParallelReads(self.db, cur, self._workers, vector)
+            focused = None
             if focus := _policy_focus(query):
-                try:
-                    with self.db.savepoint(cur, budget(45)):
-                        lexical.extend(
-                            self.db.search_message_rows_by_fulltext(
-                                cur, spaces, focus, top_k=top_k, filters=filters
-                            )
-                        )
-                except QueryAbortedError:
-                    pass
-            semantic = []
-            if vector is not None:
-                try:
-                    with self.db.savepoint(cur, budget(75)):
-                        semantic = self.db.search_message_rows_by_embedding(
-                            cur, spaces, vector.values, top_k=top_k, filters=filters
-                        )
-                except QueryAbortedError:
-                    pass  # The text index also covers rows without an embedding.
-                try:
-                    with self.db.savepoint(cur, budget(45)):
-                        semantic.extend(
-                            self.db.search_turns_by_embedding(
-                                cur, spaces, vector.values, top_k=limit, filters=filters
-                            )
-                        )
-                except QueryAbortedError:
-                    pass
+                focused = reads.submit(
+                    lambda c: self.db.search_message_rows_by_fulltext(
+                        c, spaces, focus, top_k=top_k, filters=filters
+                    ),
+                    45,
+                )
+            messages = reads.submit(
+                lambda c, v: self.db.search_message_rows_by_embedding(
+                    c, spaces, v, top_k=top_k, filters=filters
+                ),
+                75,
+                semantic=True,
+            )
+            turns = reads.submit(
+                lambda c, v: self.db.search_turns_by_embedding(
+                    c, spaces, v, top_k=limit, filters=filters
+                ),
+                45,
+                semantic=True,
+            )
+            lexical = (
+                reads.fulltext(
+                    lambda c: self.db.search_message_rows_by_fulltext(
+                        c, spaces, query, top_k=top_k, filters=filters
+                    ),
+                    240,
+                )
+                or []
+            )
+            extra, rows, turn_rows = reads.collect(focused, messages, turns)
+            lexical.extend(extra or [])
+            semantic = (rows or []) + (turn_rows or [])
             ranked = {}
             for hits, is_lexical in ((lexical, True), (semantic, False)):
                 for hit in hits:
