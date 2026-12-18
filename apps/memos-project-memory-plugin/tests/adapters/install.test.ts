@@ -145,7 +145,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   });
 
   test('default deployment detects only the configured targets and installs complete Skills and MCP on the first run', async t => {
-    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn', 'antigravity-cli']);
+    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn']);
     assert.equal(new Set(defaultAdapterIds).size, defaultAdapterIds.length);
     for (const commands of [[], ['codex'], ['dsh'], ['codex', 'dsh']]) await t.test(commands.join('+') || 'neither host', async t => {
       const options = await fixture(t, commands);
@@ -214,6 +214,28 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     assert.equal((await listAgents(options)).some(agent => agent.id === 'cursor-cli'), false);
   });
 
+  test('Viewer overlaps independent probes and checks both OpenCode profiles once per listing', async t => {
+    const options = await fixture(t, ['grok', 'opencode']);
+    const bin = join(options.home, 'bin'), log = join(bin, 'probes');
+    await writeFile(join(bin, 'grok'), `#!/bin/sh
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if [ -f "${log}" ]; then echo "grok 2.0.21 [unified]"; exit 0; fi
+  /bin/sleep 0.1
+done
+exit 1
+`);
+    for (const [index, version] of ['1.19.5', '2.3.2'].entries()) {
+      await writeFile(join(bin, 'opencode'), `#!/bin/sh\necho probe >> "${log}"\necho "${version}"\n`);
+      const rows = await listAgents({ ...options, defaultsOnly: true });
+      assert.equal(await readFile(log, 'utf8'), 'probe\n'.repeat(index + 1));
+      assert.equal(rows.find(row => row.id === 'grok-build')?.detected, true);
+      const openCode = rows.filter(row => row.command === 'opencode');
+      assert.deepEqual(openCode.map(row => row.version), [version, version]);
+      assert.deepEqual(openCode.map(row => row.support), index === 0
+        ? ['version-matched', 'unverified'] : ['unverified', 'version-matched']);
+    }
+  });
+
   test('unified aliases are probed once and never offered as a second installation',async t=>{
     const options=await fixture(t,['agent']),bin=join(options.home,'bin');
     const log=join(options.home,'probes');
@@ -238,7 +260,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   });
 
   test('new defaults install their host integration, complete Skills and MCP without changing the list', async t => {
-    for (const id of ['claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'antigravity-cli']) await t.test(id, async t => {
+    for (const id of ['claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent']) await t.test(id, async t => {
       const profile = getProfile(id), options = await fixture(t, [profile.command]);
       if (id.startsWith('opencode-')) await writeFile(join(options.home, 'bin/opencode'), `#!/bin/sh\nprintf '%s\\n' '${id === 'opencode-v1' ? '1.19.5' : '2.0.26'}'\n`, { mode: 0o755 });
       const results = await deployAdapters(options);
@@ -257,6 +279,22 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     });
   });
 
+  test('deployment neither probes Antigravity nor removes a manual installation', async t => {
+    const options = await fixture(t, ['agy']);
+    const marker = join(options.home, 'probed');
+    await writeFile(join(options.home, 'bin/agy'), `#!/bin/sh\necho probed > "${marker}"\n`);
+    const id = 'antigravity-cli';
+    assert.ok(!(await deployAdapters(options)).some(result => result.id === id));
+    await assert.rejects(stat(join(options.home, '.gemini')), { code: 'ENOENT' });
+    await installAdapter(id, options);
+    const manifest = await readManifest(options.home, id);
+    const hooks = await readFile(manifest.configPath!, 'utf8');
+    assert.ok(!(await deployAdapters(options)).some(result => result.id === id));
+    assert.deepEqual(await readManifest(options.home, id), manifest);
+    assert.equal(await readFile(manifest.configPath!, 'utf8'), hooks);
+    await assert.rejects(stat(marker), { code: 'ENOENT' });
+  });
+
   test('unsupported OpenCode major versions leave both integrations untouched', async t => {
     const options = await fixture(t, ['opencode']);
     await writeFile(join(options.home, 'bin/opencode'), "#!/bin/sh\nprintf '%s\\n' 'opencode 3.0.0'\n", { mode: 0o755 });
@@ -267,15 +305,17 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     }
   });
 
-  test('desktop defaults retain explicit MCP and account-directory limitations', { skip: process.platform !== 'darwin' }, async t => {
+  test('desktop defaults configure QwenWork automatically and install Doubao Skills without MCP', { skip: process.platform !== 'darwin' }, async t => {
     const options = await fixture(t, ['codex']);
     await writeFile(join(options.home, 'bin/plutil'), "#!/bin/sh\nprintf '%s\\n' '2.3.4'\n", { mode: 0o755 });
     let results = await deployAdapters(options);
     assert.equal(results.find(item => item.id === 'doubao-work')?.status, 'updated');
-    assert.equal((await readManifest(options.home, 'doubao-work') as any).mcp.status, 'failed');
-    assert.equal(results.find(item => item.id === 'qwenwork-cn')?.status, 'failed');
-    assert.match(results.find(item => item.id === 'qwenwork-cn')?.error ?? '', /current Qianwen Office account/);
+    assert.equal((await readManifest(options.home, 'doubao-work') as any).mcp, undefined);
+    assert.equal(results.find(item => item.id === 'qwenwork-cn')?.status, 'updated');
+    assert.ok(await readFile(join(options.home, '.qwenworkcn/skills/memos-memory/SKILL.md')));
+    assert.equal((await readManifest(options.home, 'qwenwork-cn') as any).mcpConfig.path, join(options.home, '.qwenworkcn/mcp.json'));
     assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+    await uninstallAdapter('qwenwork-cn', options);
     const skillDirectory = join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills');
     await installAdapter('qwenwork-cn', { ...options, skillDirectory });
     results = await deployAdapters(options);

@@ -35,6 +35,57 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     return { calls, config, client, failures, respond(data: unknown, code = 0, status = 200, extra = {}) { response = { status, body: { code, data, ...extra } }; } };
   }
 
+  test('search recovers on the second or third attempt, and stops at the first success', async t => {
+    const { client, config } = await setup(t);
+    const personal = new PersonalCloud(config);
+    t.after(() => personal.close());
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      calls++;
+      if (calls === 1 || calls === 3) throw new TypeError('connection reset');
+      if (calls === 4) return Response.json({ code: 503 }, { status: 503 });
+      return Response.json({ code: 0, data: { memory_detail_list: [],
+        project_detail_list: { topics: [], decisions: [], experiences: [], timelines: [], episodes: [], messages: [] } } });
+    });
+    assert.deepEqual(await client.call('search/memory', {}), { content: '' });
+    assert.equal(calls, 2);
+    assert.equal((await personal.execute('search', { query: 'question' })).ok, true);
+    assert.equal(calls, 5);
+  });
+
+  test('personal search retries temporary failures, but not quota, invalid requests or empty results', async t => {
+    const f = await setup(t), personal = new PersonalCloud(f.config);
+    t.after(() => personal.close());
+    const search = () => personal.execute('search', { query: 'question' });
+    f.respond(null, 503, 503, { message: 'busy fixture-secret' });
+    const failed = await search();
+    assert.equal(f.calls.length, 3);
+    assert.equal(failed.error?.httpStatus, 503);
+    assert.match(failed.error!.message, /busy \[REDACTED\]/);
+    f.respond(null, 40305, 429);
+    assert.equal((await search()).ok, false);
+    f.respond(null, 400, 400);
+    assert.equal((await search()).ok, false);
+    f.respond({ memory_detail_list: [] });
+    assert.equal((await search()).ok, true);
+    assert.equal(f.calls.length, 6);
+  });
+
+  test('search respects the original deadline and never replays a write or a cancelled search', async t => {
+    const { client } = await setup(t);
+    let calls = 0;
+    const abort = new AbortController();
+    t.mock.method(globalThis, 'fetch', async () => {
+      calls++;
+      if (calls === 3) abort.abort();
+      return Response.json({ code: 429, message: 'slow down' }, { status: 429, headers: { 'Retry-After': '5' } });
+    });
+    await assert.rejects(client.call('search/memory', {}, {}, { deadlineAt: Date.now() + 1000 }), { httpStatus: 429 });
+    await assert.rejects(client.call('add/message', {}), { httpStatus: 429 });
+    await assert.rejects(client.call('search/memory', {}, {}, { signal: abort.signal }), { httpStatus: 429 });
+    assert.equal(calls, 3);
+  });
+
   test('40305 leaves project and personal writes uncertain, including HTTP 429 responses', async t => {
     const f = await setup(t);
     const personal = new PersonalCloud(f.config);

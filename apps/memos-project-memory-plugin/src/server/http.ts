@@ -17,14 +17,12 @@ import { memoryFilters, memorySpaces, memoryPage } from './memory-browser.ts';
 import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
 import { unifiedUrl } from '../config/config.ts';
 
-const maxBusinessRequests = 16;
+const maxCaptureTransfers = 16;
 const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
 
 export function createLocalServer(service: PluginService, lifecycle: () => string = () => 'ready') {
     const runtimeRevision = currentRuntimeRevision();
-    const transfers = captureTransfers(dirname(service.config.path), maxBusinessRequests, () => service.store.requireCaptureSpace());
-    let active = 0;
-    let ordinary = 0;
+    const transfers = captureTransfers(dirname(service.config.path), maxCaptureTransfers, () => service.store.requireCaptureSpace());
     const server = createServer(async (req, res) => {
         const json = (value: unknown, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
         const host = req.headers.host ?? '';
@@ -41,17 +39,6 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
         const protocol = req.headers['x-memos-api-version'];
         if (business && protocol !== undefined && !SUPPORTED_API_VERSIONS.includes(Number(protocol))) {
             req.resume(); return json({ error: 'Local service protocol is incompatible; reload the Agent plugin' }, 426);
-        }
-        const hook = req.method === 'POST' ? hookPosts.has(path) : req.method === 'GET' && path === '/api/activation';
-        // Leave the last business slot available to the existing hook protocol.
-        if (business && (active >= maxBusinessRequests || (!hook && ordinary >= maxBusinessRequests - 1))) {
-            req.resume();
-            res.setHeader('Retry-After', '1');
-            return json({ error: 'The local service is busy; retry later' }, 503);
-        }
-        if (business) {
-            active++;
-            if (!hook) ordinary++;
         }
         try {
             if (req.method === 'GET' && !path.startsWith('/api/'))
@@ -95,11 +82,6 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
             if (error instanceof CaptureTransferError) return json({ error: error.message }, error.status);
             if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
             json(requestError(service, error), 400);
-        } finally {
-            if (business) {
-                active--;
-                if (!hook) ordinary--;
-            }
         }
     });
     server.once('close', transfers.close);
@@ -174,10 +156,11 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.shellCalls.redeem(body));
     if ((path === '/api/codex-shell-call/end'||path==='/api/shell-call/end') && method === 'POST')
         return json(service.shellCalls.end(body));
-    if (method === 'POST' && body?.agentType === 'cursor-cli') {
-        if (path === '/api/cursor-mcp/register') return json(await service.cursorMcpCalls.register(body));
-        if (path === '/api/cursor-mcp/redeem') return json(await service.cursorMcpCalls.redeemKey('cursor-cli', body.key, body.args));
-        if (path === '/api/cursor-mcp/end') return json(service.cursorMcpCalls.end(body));
+    if (method === 'POST' && (body?.agentType === 'cursor-cli' || body?.agentType === 'qwenwork-cn')) {
+        const prefix = body.agentType === 'cursor-cli' ? '/api/cursor-mcp/' : '/api/qwenwork-mcp/';
+        if (path === prefix + 'register') return json(await service.keyedMcpCalls.register(body));
+        if (path === prefix + 'redeem') return json(await service.keyedMcpCalls.redeemKey(body.agentType, body.key, body.args));
+        if (path === prefix + 'end') return json(service.keyedMcpCalls.end(body));
     }
     if (method === 'POST' && body?.agentType === 'grok-build') {
         if (path === '/api/grok-mcp/register') return json(await service.grokMcpCalls.register(body));
@@ -256,7 +239,10 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         const id = decodeURIComponent(path.slice('/api/sessions/'.length));
         if (!service.visibleSession(id)) return json({ error: 'Session not found' }, 404);
         const { page, size } = pagination(url.searchParams);
-        return json(service.store.sessionDetail(id, page, size, url.searchParams.get('unit') === 'turn' ? 'turn' : 'trace'));
+        const byTurn = url.searchParams.get('unit') === 'turn';
+        if (byTurn && url.searchParams.get('view') === 'compact')
+            return json(service.store.viewerSessionDetail(id, page, size));
+        return json(service.store.sessionDetail(id, page, size, byTurn ? 'turn' : 'trace'));
     }
     if (path === '/api/events' && method === 'POST')
         return json(await service.event(body as AgentEvent));
@@ -278,7 +264,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
             return json(await service.installedAdapters());
         const installer = await import('../adapters/installer.ts');
         if (path === '/api/adapters' && method === 'GET')
-            return json(await installer.listAgents());
+            return json(await installer.listAgents({ defaultsOnly: url.searchParams.get('defaultsOnly') === '1' }));
         const match = path.match(/^\/api\/adapters\/([^/]+)\/(install|repair|uninstall)$/);
         if (match && method === 'POST')
             return json(await service.changeAdapter(decodeURIComponent(match[1]!), match[2] === 'uninstall', body.skillDirectory));

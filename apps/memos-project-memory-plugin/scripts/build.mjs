@@ -95,6 +95,8 @@ export async function load(path,main){
   await atomic(join('dist',name),facade);
  }
  await chmod('dist/cli/index.js',0o755);
+ // Keep rollback builds on disk, but only ship the selected release in npm packages.
+ await atomic('dist/.npmignore',`/releases/*\n!/releases/${revision}/\n`);
  // Published after every required facade and the complete release are available.
  await atomic('dist/current.json',JSON.stringify({current:revision,previous:old?.current===revision?old.previous:old?.current??null}));
  if(existing)await removeStale();

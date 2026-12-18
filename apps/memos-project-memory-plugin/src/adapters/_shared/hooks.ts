@@ -30,7 +30,7 @@ export const hookEvents: Record<string,string[]> = {
  'antigravity-cli':['SessionStart','PreInvocation','PostInvocation','PreToolUse','PostToolUse','Stop'],
  'devin-cli':[...standardEvents.filter(x=>x!=='PreCompact'),'PostCompaction'], 'deepagents-dcode':[...standardEvents,'SubagentStop'],
  'qwenwork-cn':['SessionStart','UserPromptSubmit','PreToolUse','PostToolUse','PostToolUseFailure','Stop','SessionEnd'],
- 'workbuddy':[...standardEvents,'PostToolUseFailure','SubagentStop'], 'codebuddy-cli':[...standardEvents,'PostCompact'],
+ 'workbuddy':[...standardEvents,'PreToolUse','PostToolUseFailure','SubagentStop'], 'codebuddy-cli':[...standardEvents,'PostCompact'],
 };
 const eventName = (raw: Record<string,unknown>, fallback?: string): string => textField(raw,'hook_event_name','hookEventName') ?? fallback ?? '';
 const normalizedName = (name:string):string => name.replace(/_/g,'').toLowerCase();
@@ -397,7 +397,7 @@ export async function runHook(agentType:string, toolHook?: (name: string, input:
    }
    if(toolHook && (normalizedName(name)==='pretooluse'||normalizedName(name).startsWith('posttooluse'))){
      const decision=await toolHook(name,input);
-     if(normalizedName(name)==='pretooluse'&&(decision||agentType==='codex-cli')) {
+     if(normalizedName(name)==='pretooluse'&&(decision||agentType==='codex-cli'||agentType==='workbuddy')) {
        if(decision) process.stdout.write(JSON.stringify(decision));
        return;
      }

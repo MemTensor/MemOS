@@ -420,8 +420,10 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         }
         return edges;
     }
-    orderedRoundRecords(conversationId: string): TraceRow[] {
-        const records = this.roundRecords(conversationId);
+    orderedRoundRecords(conversationId: string, native?: TraceRow[]): TraceRow[] {
+        const records = native ? native.sort((a,b) => String(a.message.chat_time).localeCompare(String(b.message.chat_time))
+            || String(a.originSessionId).localeCompare(String(b.originSessionId)) || Number(a.sourceOrdinal)-Number(b.sourceOrdinal)
+            || String(a.sourceId).localeCompare(String(b.sourceId))) : this.roundRecords(conversationId);
         const rootIds = [...new Set(records.map(record=>String(record.rootTurnId)))];
         return orderTraceRecords(records, this.dependencyEdges(records, this.executions(rootIds))).records;
     }
@@ -512,12 +514,16 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
     rounds(sessionId: string): Row[] {
         return this.store.rows(`SELECT r.* FROM codex_rounds r WHERE ownerSessionId=? AND EXISTS(SELECT 1 FROM traces t JOIN codex_event_meta m ON m.traceId=t.id JOIN codex_event_sources es ON es.sourceId=m.sourceId WHERE t.conversationId=r.conversationId AND NOT(json_extract(t.message,'$.role')='system' AND coalesce(json_extract(t.raw,'$.type'),'') IN ('memos-bind-operation','memos-skill-read'))) ORDER BY r.startedAt,(SELECT MIN(m.sourceOrdinal) FROM traces t JOIN codex_event_meta m ON m.traceId=t.id JOIN sessions s ON s.id=r.ownerSessionId WHERE t.conversationId=r.conversationId AND m.originSessionId=s.nativeSessionId AND json_extract(t.message,'$.role')='user'),r.rootTurnId`, sessionId);
     }
-    detail(id: string, page: number, size: number, unit: 'trace' | 'turn') {
+    roundPage(id: string, page: number, size: number, unit: 'trace' | 'turn') {
         const all = this.rounds(id), selected = unit === 'turn' ? all.slice((page - 1) * size, page * size) : all;
         const groups = selected.map(round => ({ ...round, captureStatus: String(round.captureStatus), executionStatus: String(round.executionStatus), id: String(round.conversationId), roundNumber: all.findIndex(item => item.conversationId === round.conversationId) + 1, gaps: JSON.parse(String(round.gaps)), uploadOutOfDate: !!round.snapshotHash && round.snapshotHash !== round.eventSetHash, traces: this.orderedRoundRecords(String(round.conversationId)).filter(row => !isTraceControl({ sourceId: String(row.sourceId), raw: row.raw, message: row.message as Message })) }));
+        const session = this.decorateSessions([this.store.session(id)! as unknown as Row])[0] ?? this.store.session(id)!;
+        return { session, groups, turns: all, total: all.length };
+    }
+    detail(id: string, page: number, size: number, unit: 'trace' | 'turn') {
+        const { session, groups, turns: all } = this.roundPage(id, page, size, unit);
         const completeTraces = groups.flatMap(group => group.traces);
         const traces = unit === 'turn' ? completeTraces : completeTraces.slice((page - 1) * size, page * size);
-        const session = this.decorateSessions([this.store.session(id)! as unknown as Row])[0] ?? this.store.session(id);
         return { session, turns: all, traces, groups: unit === 'turn' ? groups : undefined, recalls: this.store.rows('SELECT * FROM recalls WHERE sessionId=? ORDER BY createdAt', id).map(row => ({ ...row, data: JSON.parse(String(row.data)) })), batches: this.store.sessionBatches(id), total: unit === 'turn' ? all.length : completeTraces.length, page, size };
     }
 }

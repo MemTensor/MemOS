@@ -13,6 +13,9 @@ let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
 let projectOptions = [], projectLoad = 0;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
+const bindingFilters = { agent: '', path: '' };
+const bindingPageSize = 10;
+let bindingPage = 1;
 let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
 let customProjectDomain = '', projectDomainSelection = '';
 let selectedProject, sessionRequest = 0;
@@ -42,6 +45,7 @@ function clearSpaceViews(keepTopic = false) {
   state.bindings = [];
   for (const dialog of document.querySelectorAll('.space-drawer[open]')) dialog.close();
   clear('#project-list');
+  clear('#binding-pages');
   memory.topics = null;
   if (!keepTopic) {
     memoryDetailRequest++;
@@ -169,7 +173,7 @@ function renderPage() {
     if (selectedSession && $('#session-detail').dataset.loading === 'true') void openSession(selectedSession, tracePage);
     else renderSessions();
   }
-  if (pageName() === 'agents') return renderAgents();
+  if (pageName() === 'agents') return renderAgents({ backgroundAuthorization: true });
 }
 async function reload() {
   const name = pageName(), request = ++reloadRequest;
@@ -479,7 +483,6 @@ function renderOverview() {
   }
   const storage = state.captureCapacity;
   let localStatus = t("运行正常");
-  if (storage?.status === 'warning') localStatus = t("本地数据库及 WAL 已达 2 GiB");
   if (storage?.status === 'stopped') localStatus = t("存储容量不足，已暂停新增采集");
   setText($('#local-status'), localStatus);
   const processingLabels = [];
@@ -524,11 +527,24 @@ function renderProjects() {
   renderBindings();
   return loading;
 }
-function renderBindings() {
-  const list = clear('#project-list'), bindings = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
+function renderBindings(page = bindingPage) {
+  const list = clear('#project-list'), agent = $('#binding-agent');
+  const available = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
+  const agents = new Set(available.map(scope => scope.agentType).filter(Boolean));
+  setFilterOptions(agent, t("全部 Agent"), Array.from(agents, id => [id, agentName(id)]), agent.value);
+  const bindings = available.filter(scope =>
+    (!bindingFilters.agent || scope.agentType === bindingFilters.agent) &&
+    (!bindingFilters.path || scope.root?.toLowerCase().includes(bindingFilters.path)));
   setText($('#binding-count'), bindings.length);
-  if (bindings.length) list.append(projectBindingTable(bindings, adapters, openProjectSpaces));
-  else empty(list, t("暂无绑定关系"));
+  const pages = Math.max(1, Math.ceil(bindings.length / bindingPageSize));
+  bindingPage = Math.min(page, pages);
+  const start = (bindingPage - 1) * bindingPageSize;
+  if (bindings.length) list.append(projectBindingTable(bindings.slice(start, start + bindingPageSize), adapters, openProjectSpaces));
+  else empty(list, available.length ? t("没有匹配的绑定关系") : t("暂无绑定关系"));
+  memoryPagination('#binding-pages', { current: bindingPage, pages }, next => {
+    renderBindings(next);
+    $('#binding-filters').scrollIntoView?.({ block: 'nearest' });
+  });
 }
 function openProjectSpaces(project, trigger) {
   const dialog = el('dialog', '', 'trace-drawer space-drawer'), header = el('header', '', 'drawer-header');
@@ -827,7 +843,7 @@ async function openSession(id, pageNumber = 1) {
   const request = ++sessionRequest;
   const target = clear('#session-detail'); target.className = 'empty'; target.dataset.loading = 'true'; setText(target, t("正在读取轮次…"));
   try {
-    const detail = await api(`/api/sessions/${encodeURIComponent(id)}?page=${pageNumber}&size=10&unit=turn`);
+    const detail = await api(`/api/sessions/${encodeURIComponent(id)}?page=${pageNumber}&size=10&unit=turn&view=compact`);
     if (request !== sessionRequest || selectedSession !== id || tracePage !== pageNumber || pageName() !== 'sessions') return;
     renderSessionDetail(detail);
   } catch (error) {
@@ -927,24 +943,36 @@ async function changeAdapter(agent, operation, notice, skillDirectory) {
   catch (error) { if (current()) notifyAgent(t("{0} 接入{1}已完成，刷新失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true); }
 }
 
-async function renderAgents() {
-  const request = reloadRequest, available = await api('/api/adapters');
-  const codex = available.find(agent => agent.id === 'codex-cli' && agent.installed);
-  if (codex) {
-    try { codex.authorization = await api('/api/adapters/codex-cli/authorization'); }
-    catch { codex.authorization = { status: 'unknown' }; }
-  }
-  if (pageName() !== 'agents' || request !== reloadRequest) return;
+async function renderAgents({ backgroundAuthorization = false } = {}) {
+  const request = reloadRequest, available = await api('/api/adapters?defaultsOnly=1');
+  const current = () => pageName() === 'agents' && request === reloadRequest;
+  if (!current()) return;
   adapters = available;
   const list = clear('#agent-list');
+  let checkAuthorization;
   for (const agent of adapters) {
-    const authorization = agent.id === 'codex-cli' && agent.installed ? codexHookStatus(agent.authorization) : undefined;
+    const authorization = agent.id === 'codex-cli' && agent.installed;
     const incompatible = agent.support === 'incompatible';
     const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
     const status = incompatible ? badge('blocked', agent.installed ? t("已安装") : t("不兼容"))
-      : badge(authorization?.tone ?? (agent.installed ? 'installed' : 'unverified'), authorization?.label ?? (agent.installed ? t("已适配") : t("未适配")));
-    heading.append(el('h2', agent.name ?? agent.id), status); card.append(heading);
-    if (authorization) card.append(el('p', authorization.message, 'muted'));
+      : authorization ? badge('unverified', t("正在检查授权…"))
+      : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已适配") : t("未适配"));
+    const name = el('h2', agent.name ?? agent.id);
+    heading.append(name, status); card.append(heading);
+    if (authorization) {
+      const message = el('p', '', 'muted');
+      attr(message, 'aria-live', 'polite');
+      card.append(message);
+      checkAuthorization = async () => {
+        const result = await api('/api/adapters/codex-cli/authorization').catch(() => ({ status: 'unknown' }));
+        if (!current() || adapters !== available) return;
+        agent.authorization = result;
+        const next = codexHookStatus(result);
+        heading.replaceChildren(name, badge(next.tone, next.label));
+        setText(message, next.message);
+        return agent;
+      };
+    }
     const supported = agent.versionBefore ? t("早于 {0}", agent.versionBefore)
       : Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null);
     const compatibility = {
@@ -962,12 +990,15 @@ async function renderAgents() {
     }
     let skillDirectory;
     if (agent.id === 'qwenwork-cn' && !agent.installed) {
+      const advanced = el('details', '', 'detail');
+      advanced.append(el('summary', t("手动指定 Skill 目录（可选）")));
       const label = el('label', t("千问办公个人 Skill 目录"));
       skillDirectory = el('input'); skillDirectory.type = 'text'; skillDirectory.name = 'skillDirectory';
       attr(skillDirectory, 'aria-label', t("千问办公个人 Skill 目录"));
       attr(skillDirectory, 'placeholder', t("填写千问办公当前账号的目录绝对路径"));
       label.append(skillDirectory);
-      card.append(label, el('p', t("当前版本需手动指定一次宿主提供的路径；目录尚不存在也可安装，后续更新自动沿用。"), 'muted'));
+      advanced.append(label, el('p', t("默认自动识别。仅在无法识别隔离账号时填写，后续更新沿用安装目录。"), 'muted'));
+      card.append(advanced);
     }
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
     notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
@@ -979,18 +1010,19 @@ async function renderAgents() {
         control.disabled = true;
         controls.append(control);
       } else {
-        controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value), operation === 'install' ? '' : 'secondary'));
+        controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value?.trim() || undefined), operation === 'install' ? '' : 'secondary'));
       }
     }
     if (authorization) controls.append(button(t("重新检查授权"), async () => {
       const generation = noticeGeneration;
-      await renderAgents();
-      const latest = adapters.find(item => item.id === 'codex-cli' && item.installed);
+      const latest = await renderAgents();
       if (latest && pageName() === 'agents' && generation === noticeGeneration) notifyAgent(agentActionMessage(latest, 'repair'));
     }));
     card.append(controls, notice); list.append(card);
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));
+  const pending = checkAuthorization?.();
+  if (!backgroundAuthorization) return pending;
 }
 let clearSavedKey = false, revealedSavedKey = null, keyVisibilityRequest = 0;
 function updateApiKeyVisibility(visible = false) {
@@ -1225,6 +1257,16 @@ $('#refresh').addEventListener('click', (event) => {
   });
 });
 $('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
+$('#binding-filters').addEventListener('submit', event => {
+  event.preventDefault();
+  bindingFilters.agent = $('#binding-agent').value;
+  bindingFilters.path = $('#binding-path').value.trim().toLowerCase();
+  renderBindings(1);
+});
+$('#binding-filters').addEventListener('reset', () => {
+  bindingFilters.agent = bindingFilters.path = '';
+  renderBindings(1);
+});
 $('#project-form select[name="agentType"]').addEventListener('change', () => { const report = pageNotifier(); void loadProjectOptions().catch(error => report(errorText(error.message), true)); });
 $('#project-form select[name="root"]').addEventListener('change', () => {
   const form = $('#project-form'); form.elements.spaceId.value = ''; form.elements.spaceName.value = ''; resetProjectDomain(); updateProjectSelection();

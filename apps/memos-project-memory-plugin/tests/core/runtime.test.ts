@@ -47,13 +47,13 @@ process.on('SIGTERM',()=>{server.close(()=>{for(const file of ['service.lock','s
     await waitFor(() => !existsSync(endpoint) ? true : undefined, 'service did not exit');
   }
 
-  test('deploy warns and logs integration failures without blocking the Viewer or replacing a healthy service', async t => {
+  test('deploy only prints Codex status and logs other failures without blocking the Viewer', async t => {
     const directory = await mkdtemp(join(tmpdir(), 'pm-deploy-runtime-'));
     t.after(async () => { await stop(directory); await rm(directory, { recursive: true, force: true }); });
     const service = await legacy(directory, currentRuntimeRevision());
     const home = join(directory, 'home'), bin = join(directory, 'bin');
     await mkdir(bin);
-    for (const name of ['agent', 'dsh', 'agy', 'plutil']) {
+    for (const name of ['codex', 'agent', 'dsh', 'agy', 'plutil']) {
       await writeFile(join(bin, name), name==='agent'?'#!/bin/sh\necho 2026.12.03-0abcdef\n':'#!/bin/sh\necho 1.0.0\n', { mode: 0o755 });
     }
     await mkdir(join(home, '.cursor'), { recursive: true });
@@ -63,28 +63,27 @@ process.on('SIGTERM',()=>{server.close(()=>{for(const file of ['service.lock','s
     const env = { HOME: home, PATH: bin, MEMOS_PM_DATA_DIR: directory };
     const deploy = fileURLToPath(new URL('../../src/runtime/deploy.ts', import.meta.url));
     const first = await run(process.execPath, [deploy], { env });
-    assert.match(first.stdout, /\[updated\] deepseek-harness/);
+    assert.match(first.stdout, /^\[updated\] codex-cli: approval unverified.*\/hooks.*\n$/);
+    assert.equal(first.stderr, '');
+    assert.ok(existsSync(join(home, '.memos-project-memory/adapters/deepseek-harness.json')));
     const log = join(directory, 'service.log');
     const warnings = await readFile(log, 'utf8');
-    for (const id of ['cursor-cli', 'antigravity-cli']) {
-      assert.ok(first.stderr.includes(id) && warnings.includes(id), id);
-    }
-    assert.match(warnings, /Unexpected end of JSON input/);
-    if (process.platform === 'darwin') assert.match(warnings, /doubao-work.*MCP registration failed/);
+    assert.match(warnings, /cursor-cli.*SyntaxError/);
+    assert.doesNotMatch(warnings, /antigravity-cli/);
+    assert.doesNotMatch(warnings, /doubao-work.*MCP registration failed/);
     assert.equal(await ensure(directory), service.url);
     assert.equal(service.child.exitCode, null);
 
     const lock = join(home, '.memos-project-memory/adapters/install.lock');
     await writeFile(lock, 'other-installer');
     const locked = await run(process.execPath, [deploy], { env });
-    assert.match(locked.stderr, /Another MemOS installation/);
+    assert.equal(locked.stdout + locked.stderr, '');
     assert.match(await readFile(log, 'utf8'), /Another MemOS installation/);
     assert.equal(await readFile(lock, 'utf8'), 'other-installer');
     await rm(log);
     await mkdir(log);
     const unwritable = await run(process.execPath, [deploy], { env });
-    assert.match(unwritable.stderr, /Another MemOS installation/);
-    assert.match(unwritable.stderr, /service\.log/);
+    assert.equal(unwritable.stdout + unwritable.stderr, '');
     await assert.rejects(run(process.execPath, [deploy], { env: { ...env, MEMOS_PM_URL: service.url } }),
       { code: 1, stderr: /cannot be upgraded automatically/ });
   });
@@ -186,6 +185,24 @@ process.on('SIGTERM',()=>{server.close(()=>{for(const file of ['service.lock','s
     assert.match(await readFile(join(root, 'dist/releases', next.previous, 'viewer/app.js'), 'utf8'), /version = 1/);
     const loaded = await run(process.execPath, ['--input-type=module', '-e', `console.log((await import(${JSON.stringify(new URL('file://' + join(root, 'dist/runtime/main.js')).href)})).runtime)`]);
     assert.equal(loaded.stdout.trim(), 'current');
+  });
+
+  test('npm pack includes only the current release and keeps the local rollback build', async t => {
+    const root = await fixture(t);
+    await writeFile(join(root, 'package.json'), await readFile(new URL('../../package.json', import.meta.url)));
+    await symlink(new URL('../../scripts/', import.meta.url), join(root, 'scripts'), 'dir');
+    await run(process.execPath, [script], { cwd: root });
+    const first = JSON.parse(await readFile(join(root, 'dist/current.json'), 'utf8')).current;
+    await writeFile(join(root, 'src/runtime/main.ts'), 'export const runtime = "next";\n');
+    const { stdout } = await run('npm', ['pack', '--json'], { cwd: root });
+    const { current, previous } = JSON.parse(await readFile(join(root, 'dist/current.json'), 'utf8'));
+    assert.notEqual(current, first);
+    assert.equal(previous, first);
+    assert.ok(existsSync(join(root, 'dist/releases', first, 'dist/runtime/main.js')));
+    const files: { path: string }[] = JSON.parse(stdout)[0].files;
+    const releases = files.filter(file => file.path.startsWith('dist/releases/'));
+    assert.ok(releases.some(file => file.path === `dist/releases/${current}/dist/runtime/main.js`));
+    assert.ok(releases.every(file => file.path.startsWith(`dist/releases/${current}/`)));
   });
 
   test('failed transpilation preserves previous runtime and stale outputs', async t => {

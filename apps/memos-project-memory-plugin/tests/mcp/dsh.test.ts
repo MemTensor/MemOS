@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, mkdir, rm, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
@@ -9,7 +10,7 @@ import { apply as applyIdentity } from '../../src/adapters/deepseek-harness/exte
 import { apply as applyMcp } from '../../src/adapters/deepseek-harness/mcp.ts';
 import { StdioMcpClient } from '../../src/mcp/client.ts';
 
-test('DSH carries its admitted call identity over standard MCP and isolates sessions, Agents and stale steps',async t=>{
+async function fixture(t: TestContext) {
  const home=await realpath(await mkdtemp('/tmp/memos-dsh-standard-'));t.after(()=>rm(home,{recursive:true,force:true}));
  const service=new PluginService(join(home,'data'),{home,codexRoots:[]});service.configure({apiKey:'fixture'});
  accountSpaces(service, 'A', 'B');
@@ -40,11 +41,17 @@ test('DSH carries its admitted call identity over standard MCP and isolates sess
   await handlers.get('agent/pre-step')!({agent,messages,turn,step:1},async()=>({kind:'enter',messages}));
   return {agent,toolSet,signal:new AbortController().signal,callId:'same-call-id'};
  };
- const a1=await admit('A1',roots[0]!,1),a2=await admit('A2',roots[0]!,1),b1=await admit('B1',roots[1]!,1);
  const search=tools.get('mcp__memos__search_project_memory');
+ return {admit,roots,search,calls,service,ctx,entry,env,tools};
+}
+
+test('DSH carries its admitted call identity over standard MCP and isolates sessions, Agents and stale steps',async t=>{
+ const {admit,roots,search,calls,service,ctx,entry,env}=await fixture(t);
+ const a1=await admit('A1',roots[0]!,1),a2=await admit('A2',roots[0]!,1),b1=await admit('B1',roots[1]!,1);
  const results=await Promise.all([a1,a2,b1].map(execution=>search.execute({query:'same query'},execution)));
  assert.deepEqual(results.map(result=>result.structuredContent.data.project_detail_list.topics[0].space_id),['A','A','B']);
- assert.deepEqual(calls.map(body=>body.space_ids),[['A'],['A'],['B']]);
+ // Independent searches may reach the cloud out of order. The replies above must still match their callers.
+ assert.deepEqual(calls.map(body=>body.space_ids).sort(),[['A'],['A'],['B']]);
  assert.doesNotMatch(JSON.stringify(results),/createContext|private|agentType|nativeSessionId/);
  const original=await ctx.bail('memos/mcp-context',a1);assert.ok(original);
  await admit('A1',roots[0]!,2,a1.agent);
@@ -55,4 +62,66 @@ test('DSH carries its admitted call identity over standard MCP and isolates sess
  service.store.bindProject('project',roots[0]!,'C',service.config.value.baseUrl,'claude-code');
  const other=(await service.createContext({agentType:'claude-code',nativeSessionId:'A2',nativeTurnId:'A2-user-1',cwd:roots[0]!,event:'turn-start'})).createContext;
  const foreign=await client.callTool('search_project_memory',{query:'foreign Agent'},{context:other});assert.equal(foreign.isError,true);assert.equal(calls.length,3);
+});
+
+test('DSH runs up to 20 MCP searches and routes each reply to its own session and Space',async t=>{
+ const {admit,roots,search,service}=await fixture(t);
+ // Hold a full group of searches open. A 21st request must wait for a free slot.
+ const users=[];
+ for(let k=0;k<21;k++)users.push(await admit('parallel-'+k,roots[k%2]!,1));
+ let release!:()=>void, notifyFull!:()=>void;
+ const gate=new Promise<void>(resolve=>{release=resolve;});
+ const full=new Promise<void>(resolve=>{notifyFull=resolve;});
+ let active=0, peak=0, started=0;
+ service.cloud.callRaw=async<T>(_endpoint:string,body:any)=>{
+  const query=String(body.query);
+  started++;
+  peak=Math.max(peak,++active);
+  if(active===20)notifyFull();
+  try {
+   await gate;
+   return {project_detail_list:{topics:[{id:query,space_id:body.space_ids[0]},{id:'foreign',space_id:'OTHER'}]}} as T;
+  } finally { active--; }
+ };
+ const requests=users.map((execution,k)=>search.execute({query:'request-'+k},execution));
+ try {
+  await Promise.race([full,new Promise<void>((_,reject)=>setTimeout(()=>reject(Error('searches did not overlap')),4000).unref())]);
+  await delay(25);
+  assert.equal(started,20);
+ } finally {release();}
+ const replies=await Promise.all(requests);
+ assert.equal(peak,20);
+ for(const [k,result] of replies.entries()){
+  assert.deepEqual(result.structuredContent.data.project_detail_list.topics,[{id:'request-'+k,space_id:k%2?'B':'A'}]);
+ }
+});
+
+test('DSH MCP waits for earlier reads and finishes each write before starting the next operation',async t=>{
+ const {admit,roots,search,service,tools}=await fixture(t);
+ const actor=await admit('writer',roots[0]!,1);
+ const write=tools.get('mcp__memos__add_conclusions');
+ const order:string[]=[];
+ service.cloud.callRaw=async<T>(_endpoint:string,body:any)=>{
+  order.push(body.query);
+  await delay(30);
+  order.push(body.query+' done');
+  return {project_detail_list:{topics:[]}} as T;
+ };
+ let writes=0;
+ service.cloud.call=async<T>(endpoint:string)=>{
+  assert.equal(endpoint,'add/message');
+  const name='write '+ ++writes;
+  order.push(name);
+  await delay(30);
+  order.push(name+' done');
+  return {success:true,task_id:'task-'+writes} as T;
+ };
+ const results=await Promise.all([
+  search.execute({query:'first'},actor),
+  write.execute({conclusions:['one']},actor),
+  write.execute({conclusions:['two']},actor),
+  search.execute({query:'last'},actor)
+ ]);
+ assert.deepEqual(results.map(r=>r.structuredContent.status),['EMPTY','ACCEPTED','ACCEPTED','EMPTY']);
+ assert.deepEqual(order,['first','first done','write 1','write 1 done','write 2','write 2 done','last','last done']);
 });

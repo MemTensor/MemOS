@@ -1,6 +1,6 @@
 import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { InternalIds, internalId } from './internal-ids.ts';
-import type { Deliveries } from './deliveries.ts';
+import { retentionMs, type Deliveries } from './deliveries.ts';
 import { shiftCalendarMonths, connectionIdentity, defaultUploadMaxTokens, type Configuration } from '../config/config.ts';
 import { hasTaskContent, compactUploadMessage } from '../adapters/_shared/message-content.ts';
 import { topicContent } from '../recall/format.ts';
@@ -65,7 +65,8 @@ export interface Batch {
 type Row = Record<string, unknown>;
 interface Project { id: string; name: string; root: string; createdAt: string }
 const now = () => new Date().toISOString();
-const liveRetentionMonths = 3;
+const historyRetentionMonths = 3;
+const visibleTraceSql = "COALESCE(json_extract(raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')";
 // A WorkBuddy Stop notification and its native final answer have distinct source IDs.
 function workBuddyFinalIdentity(turn: string | undefined, raw: Row, message: Message) {
     if (!turn || message.role !== 'assistant') return;
@@ -88,7 +89,7 @@ export class Store {
     // Transient holds do not rewrite the binding snapshot or consume upload attempts.
     readonly suspendedSpaces = new Set<string>();
     get uploadMaxTokens() { return this.config?.value.uploadMaxTokens ?? defaultUploadMaxTokens; }
-    captureCapacity() { return captureCapacity(this.db.location()); }
+    captureCapacity() { return captureCapacity(this.db); }
     requireCaptureSpace() {
         if (this.captureCapacity().status === 'stopped') throw new CaptureCapacityError();
     }
@@ -141,11 +142,15 @@ CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,mess
         // Existing rows have no first-insert provenance. A later live delivery does not prove live capture.
         if (!this.rows('PRAGMA table_info(traces)').some(column => column.name === 'isLive'))
             this.db.exec('ALTER TABLE traces ADD COLUMN isLive INTEGER NOT NULL DEFAULT 0');
-        this.db.exec(`CREATE INDEX IF NOT EXISTS live_trace_age ON traces(createdAt) WHERE isLive=1;
+        this.db.exec(`DROP INDEX IF EXISTS live_trace_age;
+            CREATE INDEX IF NOT EXISTS trace_age ON traces(coalesce(julianday(createdAt),0));
+            CREATE INDEX IF NOT EXISTS recall_age ON recalls(coalesce(julianday(createdAt),0));
             CREATE TABLE IF NOT EXISTS expired_trace_sources(agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,sourceHash TEXT NOT NULL,
                 PRIMARY KEY(agentType,nativeSessionId,sourceHash)) WITHOUT ROWID`);
-        this.db.function('trace_expiry', createdAt => shiftCalendarMonths(new Date(String(createdAt)), liveRetentionMonths).getTime());
+        this.db.function('trace_expiry', createdAt => shiftCalendarMonths(new Date(String(createdAt)), historyRetentionMonths).getTime());
         sanitizeStoredContent(this.db);
+        // Reuse the pages just read by sanitization when indexing an existing database.
+        this.db.exec('CREATE INDEX IF NOT EXISTS trace_session_created ON traces(sessionId,createdAt)');
         this.migrateSpaceBindings(path);
         this.memory = new MemoryScopes(this, path);
         this.codex = new CodexStorage(this, path);
@@ -297,23 +302,99 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         const alias = workBuddyFinalIdentity(record.nativeTurnId, object(record.raw), record.message);
         return !!alias && this.isExpiredSource(agentType, nativeSessionId, (alias.hook ? 'hook:' : 'native:') + alias.key);
     }
-    expireLiveTraces(deliveries: Deliveries): number {
+    // Bound each sweep, including upgrades with a backlog of detached source aliases.
+    private sourceCursor = 0;
+    private batchCursor = 0;
+    private pruneSourceKeys(keys: unknown[]) {
+        if (!keys.length) return;
+        this.db.prepare(`DELETE FROM internal_id_values AS a WHERE kind='source' AND key IN (SELECT value FROM json_each(?))
+            AND NOT EXISTS(SELECT 1 FROM traces WHERE sourceId=a.key)
+            AND NOT EXISTS(SELECT 1 FROM codex_event_meta WHERE sourceId=a.key)
+            AND NOT EXISTS(SELECT 1 FROM codex_event_sources WHERE sourceId=a.key)`).run(JSON.stringify(keys));
+    }
+    pruneMetadata() {
+        const cutoff = shiftCalendarMonths(new Date(),-historyRetentionMonths).toISOString();
+        const jobs = this.row("SELECT 1 FROM sqlite_master WHERE name='auto_history_jobs'");
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const sources = this.rows("SELECT rowid,key,kind FROM internal_id_values WHERE rowid>? ORDER BY rowid LIMIT 500",this.sourceCursor);
+            this.pruneSourceKeys(sources.filter(row=>row.kind==='source').map(row=>row.key));
+            // Discard old terminal manifests through the existing cascade. Pending sends,
+            // unresolved receipts and jobs that can resume on late acceptance stay intact.
+            if (jobs) this.db.prepare(`DELETE FROM auto_history_jobs AS j WHERE phase IN ('cancelled','failed')
+                AND cutoff<? AND NOT EXISTS(SELECT 1 FROM batch_deliveries d WHERE d.batchId=j.batchId
+                    AND (d.acceptanceUnknown=1 OR d.status IN ('pending','sending','blocked','accepted')
+                        OR (d.status='failed' AND nullif(trim(d.taskId),'') IS NOT NULL)))`).run(cutoff);
+            const batches = this.rows('SELECT rowid,id FROM batches WHERE rowid>? ORDER BY rowid LIMIT 500',this.batchCursor);
+            const page = JSON.stringify(batches.map(row=>row.id));
+            // Failed/cancelled snapshots no longer reserve any range after a definitive rejection.
+            this.db.prepare(`DELETE FROM history_receipts AS r WHERE batchId IN (SELECT value FROM json_each(?))
+                AND NOT EXISTS(SELECT 1 FROM batch_deliveries d WHERE d.batchId=r.batchId
+                    AND (d.acceptanceUnknown=1 OR nullif(trim(d.taskId),'') IS NOT NULL OR d.status NOT IN ('failed','cancelled','expired','skipped')))`).run(page);
+            // A paused job may resume with an older, frozen window. Keep all its matching receipts.
+            const window = jobs ? `min(?,coalesce((SELECT min(j.windowStart) FROM auto_history_jobs j
+                WHERE j.scopeId=b.objectId AND j.phase IN ('scan','upload','failed')
+                AND EXISTS(SELECT 1 FROM batch_deliveries d WHERE d.batchId=b.id AND d.spaceId=j.spaceId)),?))` : '?';
+            const old = this.rows(`SELECT b.id FROM batches b WHERE b.id IN (SELECT value FROM json_each(?))
+                AND octet_length(b.messages)=2 AND b.messages='[]'
+                AND b.status NOT IN ('pending','sending','deferred','blocked')
+                AND NOT EXISTS(SELECT 1 FROM batch_deliveries d WHERE d.batchId=b.id AND
+                    (d.acceptanceUnknown=1 OR d.status IN ('pending','sending','blocked','deferred','accepted')))
+                AND NOT EXISTS(SELECT 1 FROM batch_traces WHERE batchId=b.id)
+                AND NOT EXISTS(SELECT 1 FROM traces WHERE conversationId=b.conversationId)
+                ${jobs ? "AND NOT EXISTS(SELECT 1 FROM auto_history_jobs WHERE batchId=b.id)" : ""}
+                AND julianday(coalesce((SELECT max(u.completedAt) FROM history_receipts r JOIN turns u ON u.id=r.turnId WHERE r.batchId=b.id),
+                    (SELECT completedAt FROM turns WHERE id=b.conversationId),b.createdAt)) < julianday(${window})`,
+                page,cutoff,...(jobs ? [cutoff] : []));
+            if (old.length) {
+                const ids = JSON.stringify(old.map(row=>row.id));
+                this.db.prepare('DELETE FROM batch_deliveries WHERE batchId IN (SELECT value FROM json_each(?))').run(ids);
+                this.db.prepare('DELETE FROM batches WHERE id IN (SELECT value FROM json_each(?))').run(ids);
+            }
+            this.db.exec('COMMIT');
+            this.sourceCursor = sources.length===500 ? Number(sources.at(-1)!.rowid) : 0;
+            this.batchCursor = batches.length===500 ? Number(batches.at(-1)!.rowid) : 0;
+        } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    }
+    // Invalidate concurrent Codex reads only after the service commits an eviction.
+    codexExpiryRevision = 0;
+    expireLiveTraces(deliveries: Deliveries, pressure?: {maxId:number; limit:number; bytes:number}): number {
         const instant = new Date();
         // Tomorrow shifted back gives the indexed scan a safe upper bound even at a short month's end.
         const ceiling = new Date(instant);
         ceiling.setHours(24, 0, 0, 0);
-        ceiling.setMonth(ceiling.getMonth() - liveRetentionMonths);
+        ceiling.setMonth(ceiling.getMonth() - historyRetentionMonths);
         this.db.exec('BEGIN IMMEDIATE');
         try {
-            this.db.prepare('DELETE FROM history_downloads WHERE createdAt<? AND trace_expiry(createdAt)<?').run(ceiling.toISOString(), instant.getTime());
-            const expired = this.rows(`SELECT t.id,t.sourceId,coalesce(s.agentType,'codex-cli') AS agentType,
+            const cutoff = instant.getTime() - retentionMs;
+            if (!pressure) {
+                this.db.prepare('DELETE FROM history_downloads WHERE createdAt<? AND trace_expiry(createdAt)<?').run(ceiling.toISOString(), instant.getTime());
+                this.db.prepare('DELETE FROM recalls WHERE coalesce(julianday(createdAt),0)<=julianday(?)').run(new Date(cutoff).toISOString());
+                deliveries.expireHistoryBodies(cutoff);
+            }
+            // Early eviction must not cancel an upload, split an in-flight request or race new captures.
+            const eligible = pressure ? `t.id<=?
+                AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.id=t.conversationId AND u.completedAt IS NULL AND t.isLive=1)
+                AND NOT EXISTS(SELECT 1 FROM batches b WHERE b.id=t.batchId AND b.status IN ('pending','sending','deferred','blocked'))
+                AND NOT EXISTS(SELECT 1 FROM batch_traces bt JOIN batch_deliveries d ON d.batchId=bt.batchId
+                    WHERE bt.traceId=t.id AND (d.status IN ('pending','sending','blocked') OR d.acceptanceUnknown=1))`
+                : 'coalesce(julianday(t.createdAt),0)<=julianday(?)';
+            const expired = this.rows(`SELECT t.id,t.sourceId,t.sourceId AS storedKey,m.sourceId AS eventKey,
+                octet_length(t.raw)+octet_length(t.message) AS bodyBytes,coalesce(s.agentType,'codex-cli') AS agentType,
                 coalesce(m.originSessionId,s.nativeSessionId) AS nativeSessionId
                 FROM traces t LEFT JOIN sessions s ON s.id=t.sessionId LEFT JOIN codex_event_meta m ON m.traceId=t.id
-                WHERE t.isLive=1 AND t.createdAt<? AND trace_expiry(t.createdAt)<? AND (m.traceId IS NOT NULL OR s.id IS NOT NULL)
-                ORDER BY t.createdAt,t.id LIMIT 100`, ceiling.toISOString(), instant.getTime());
+                WHERE ${eligible}
+                ORDER BY coalesce(julianday(t.createdAt),0),t.id LIMIT ?`, pressure?.maxId ?? new Date(cutoff).toISOString(),pressure?.limit ?? 100);
+            if (pressure) {
+                // Limit WAL growth and avoid evicting a whole page of large transcripts at once.
+                let remaining = Math.min(pressure.bytes,16*1024**2);
+                const end = expired.findIndex(row=>(remaining -= Number(row.bodyBytes)) <= 0);
+                if (end >= 0) expired.length = end+1;
+            }
             if (expired.length) {
                 const remember = this.db.prepare('INSERT OR IGNORE INTO expired_trace_sources VALUES(?,?,?)');
                 for (const row of expired) {
+                    if (!row.nativeSessionId) continue;
                     const save = (id: string) => remember.run(String(row.agentType), String(row.nativeSessionId), createHash('sha256').update(id).digest('hex'));
                     save(String(row.sourceId));
                     if (row.agentType === 'workbuddy') {
@@ -327,8 +408,10 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
                 deliveries.expireTraces(ids);
                 this.codex.expireTraces(ids);
                 this.db.prepare('DELETE FROM traces WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(ids));
+                this.pruneSourceKeys(expired.flatMap(row=>[row.storedKey,row.eventKey]).filter(Boolean));
             }
             this.db.exec('COMMIT');
+            if (expired.some(row=>row.agentType==='codex-cli')) this.codexExpiryRevision++;
             return expired.length;
         } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     }
@@ -933,16 +1016,14 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     }
     diagnostic(message: string) { this.db.prepare('INSERT INTO diagnostics(message,createdAt) VALUES(?,?)').run(message, now()); }
     orderedSessions() {
+        // Look up the latest trace time by index. Codex counts come from eligible rounds.
         return this.codex.decorateSessions(this.rows(`SELECT s.*,
-            coalesce(t.turnCount,0) AS turnCount,
-            max(s.createdAt,coalesce(t.lastTraceAt,s.createdAt)) AS updatedAt
-            FROM sessions s LEFT JOIN (
-                SELECT t.sessionId,max(t.createdAt) AS lastTraceAt,
-                    count(DISTINCT CASE WHEN s.agentType='codex-cli' THEN NULL
-                        WHEN coalesce(json_extract(t.raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')
-                        THEN coalesce(t.conversationId,'trace:' || t.id) END) AS turnCount
-                FROM traces t JOIN sessions s ON s.id=t.sessionId GROUP BY t.sessionId
-            ) t ON t.sessionId=s.id`)).sort((left, right) => String(left.sourceStartedAt ?? left.createdAt).localeCompare(String(right.sourceStartedAt ?? right.createdAt)) || String(left.id).localeCompare(String(right.id)));
+            CASE WHEN s.agentType='codex-cli' THEN 0 ELSE (
+                SELECT count(DISTINCT coalesce(t.conversationId,'trace:' || t.id))
+                FROM traces t WHERE t.sessionId=s.id AND coalesce(json_extract(t.raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')
+            ) END AS turnCount,
+            max(s.createdAt,coalesce((SELECT max(t.createdAt) FROM traces t WHERE t.sessionId=s.id),s.createdAt)) AS updatedAt
+            FROM sessions s`)).sort((left, right) => String(left.sourceStartedAt ?? left.createdAt).localeCompare(String(right.sourceStartedAt ?? right.createdAt)) || String(left.id).localeCompare(String(right.id)));
     }
     state() {
         const scope = (objectId: string) => {
@@ -961,15 +1042,12 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             .map(row => ({ ...row, spaceIds: row.spaceIds === null ? null : JSON.parse(String(row.spaceIds)), uploaded: !!row.uploaded })) as unknown as Omit<Batch, 'messages'>[];
         return { projects, bindings: this.memory.all(), quarantinedSessions, tasks: this.rows('SELECT * FROM tasks').map((task): Row => ({ ...task, ...scope(String(task.objectId)) })), sessions, batches, recalls: this.rows('SELECT * FROM recalls ORDER BY createdAt DESC').map((r): Row => ({ ...r, data: JSON.parse(String(r.data)) })), cloudDiagnosticCount: Number(this.row('SELECT count(*) n FROM cloud_diagnostics')!.n), diagnostics: this.rows('SELECT * FROM diagnostics ORDER BY id DESC LIMIT 100') };
     }
-    sessionDetail(id: string, page = 1, size = 50, unit: 'trace' | 'turn' = 'trace') {
-        if (this.codex.hasSession(id)) return this.codex.detail(id, page, size, unit);
+    private tracePage(id: string, page: number, size: number, byTurn: boolean) {
         // Missing turn IDs stay separate rather than merging unrelated tasks.
         const groupKey = "COALESCE(conversationId, 'trace:' || id)";
-        const task = "COALESCE(json_extract(raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')";
-        const byTurn = unit === 'turn';
         const selected = byTurn
-            ? this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${task} AND ${groupKey} IN (SELECT ${groupKey} FROM traces WHERE sessionId=? AND ${task} GROUP BY ${groupKey} ORDER BY MIN(id) LIMIT ? OFFSET ?) ORDER BY id`, id, id, size, (page - 1) * size)
-            : this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${task} ORDER BY id LIMIT ? OFFSET ?`, id, size, (page - 1) * size);
+            ? this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${visibleTraceSql} AND ${groupKey} IN (SELECT ${groupKey} FROM traces WHERE sessionId=? AND ${visibleTraceSql} GROUP BY ${groupKey} ORDER BY MIN(id) LIMIT ? OFFSET ?) ORDER BY id`, id, id, size, (page - 1) * size)
+            : this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${visibleTraceSql} ORDER BY id LIMIT ? OFFSET ?`, id, size, (page - 1) * size);
         const traces = orderCursorTraces(selected.map((r): Row => ({ ...r, ...readTrace(r) })));
         const grouped = new Map<string, { id: string; traces: Row[]; captureStatus?: string; uploadOutOfDate?: boolean }>();
         if (byTurn) for (const trace of traces) {
@@ -977,7 +1055,29 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             if (!grouped.has(key)) grouped.set(key, { id: key, traces: [] });
             grouped.get(key)!.traces.push(trace);
         }
-        const total = Number(this.row(`SELECT count(${byTurn ? `DISTINCT ${groupKey}` : '*'}) AS total FROM traces WHERE sessionId=? AND ${task}`, id)?.total ?? 0);
-        return { session: this.session(id), turns: this.rows(`SELECT * FROM turns WHERE sessionId=? AND EXISTS(SELECT 1 FROM traces WHERE conversationId=turns.id AND sessionId=turns.sessionId AND ${task}) ORDER BY createdAt`, id), traces, groups: byTurn ? [...grouped.values()] : undefined, recalls: this.rows('SELECT * FROM recalls WHERE sessionId=? ORDER BY createdAt DESC',id).map(row => ({ ...row, data: JSON.parse(String(row.data)) })), batches: this.sessionBatches(id), total, page, size };
+        const total = Number(this.row(`SELECT count(${byTurn ? `DISTINCT ${groupKey}` : '*'}) AS total FROM traces WHERE sessionId=? AND ${visibleTraceSql}`, id)?.total ?? 0);
+        return { session: this.session(id)!, traces, groups: [...grouped.values()], total };
+    }
+    viewerSessionDetail(id: string, page: number, size: number) {
+        const { session, groups, total } = this.codex.hasSession(id)
+            ? this.codex.roundPage(id, page, size, 'turn') : this.tracePage(id, page, size, true);
+        const { nativeSessionId, agentType, title, cwd, createdAt } = session;
+        return {
+            session: { id, nativeSessionId, agentType, title, cwd, createdAt,
+                sourceStartedAt: 'sourceStartedAt' in session ? session.sourceStartedAt : undefined },
+            groups: groups.map((group: Row & { traces: Row[] }) => ({
+                roundNumber: group.roundNumber, startedAt: group.startedAt,
+                executionStatus: group.executionStatus, captureStatus: group.captureStatus,
+                traces: group.traces.map(({ message, sessionId, originSessionId, agentPath }) =>
+                    ({ message, sessionId, originSessionId, agentPath })),
+            })),
+            total, page, size,
+        };
+    }
+    sessionDetail(id: string, page = 1, size = 50, unit: 'trace' | 'turn' = 'trace') {
+        if (this.codex.hasSession(id)) return this.codex.detail(id, page, size, unit);
+        const byTurn = unit === 'turn';
+        const { session, traces, groups, total } = this.tracePage(id, page, size, byTurn);
+        return { session, turns: this.rows(`SELECT * FROM turns WHERE sessionId=? AND EXISTS(SELECT 1 FROM traces WHERE conversationId=turns.id AND sessionId=turns.sessionId AND ${visibleTraceSql}) ORDER BY createdAt`, id), traces, groups: byTurn ? groups : undefined, recalls: this.rows('SELECT * FROM recalls WHERE sessionId=? ORDER BY createdAt DESC',id).map(row => ({ ...row, data: JSON.parse(String(row.data)) })), batches: this.sessionBatches(id), total, page, size };
     }
 }

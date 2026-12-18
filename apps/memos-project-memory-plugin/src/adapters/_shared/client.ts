@@ -17,6 +17,10 @@ export class PayloadTooLarge extends Error {
 const execute = promisify(execFile);
 let starting: Promise<string> | null = null;
 let failure: { key: string; until: number; error: unknown } | undefined;
+/** Only a failed service probe is safe to retry before a request was sent. */
+export function serviceRetryDelay(error: unknown): number | undefined {
+    if (failure && failure.error === error) return Math.max(0, failure.until - Date.now());
+}
 async function startService(): Promise<string> {
     if (process.env.MEMOS_PM_URL) {
         const external = await running(5000);

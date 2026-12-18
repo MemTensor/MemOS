@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline';
 import { serviceRequest } from '../adapters/_shared/client.ts';
 import { object } from '../adapters/_shared/transcript.ts';
+import { qwenworkMcpRequest } from '../adapters/qwenwork-cn/tools.ts';
 import { cursorMcpRequest } from '../adapters/cursor-cli/mcp.ts';
 import { grokMcpRequest } from '../adapters/grok-build/mcp.ts';
 import { resolveMcpContext } from './context.ts';
@@ -62,22 +63,53 @@ export async function handleMcp(input: unknown, dependencies: McpDependencies = 
         return reply(toolError('MemOS is unavailable; check existing write receipts before retrying.', 'UNAVAILABLE'));
     }
 }
+// One dsh process shares a stdio connection across independent sessions.
+const maxConcurrentSearches = 20;
+
 export async function serveMcp(agentType = 'codex-cli') {
+    if (agentType === 'doubao-work') throw new Error('Doubao Work supports CLI commands only.');
     const dependencies = {...defaults, context:(metadata:unknown)=>resolveMcpContext(metadata,agentType)};
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    for await (const line of lines) {
+    const searches = new Set<Promise<void>>();
+    const parseError: Reply = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } };
+    const dispatch = async (input: unknown) => {
         let reply: Reply | undefined;
         try {
-            const input = JSON.parse(line);
             const adapted = agentType === 'cursor-cli' ? cursorMcpRequest(input)
+                : agentType === 'qwenwork-cn' ? qwenworkMcpRequest(input)
                 : agentType === 'grok-build' ? grokMcpRequest(input) : undefined;
             reply = adapted ? await handleMcp(adapted.input, { ...dependencies, context: adapted.context }) : await handleMcp(input, dependencies);
         }
         catch {
-            reply = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } };
+            reply = parseError;
         }
         if (reply)
             process.stdout.write(JSON.stringify(reply) + '\n');
+    };
+    try {
+        for await (const line of lines) {
+            let input: unknown;
+            try { input = JSON.parse(line); }
+            catch {
+                await Promise.all(searches);
+                process.stdout.write(JSON.stringify(parseError) + '\n');
+                continue;
+            }
+            const request = object(input);
+            // Only dsh project searches may reply out of order, correlated by JSON-RPC id.
+            // Writes and other operations wait for earlier searches and block later calls.
+            if (agentType === 'deepseek-harness' && request.method === 'tools/call'
+                && object(request.params).name === 'search_project_memory') {
+                if (searches.size >= maxConcurrentSearches) await Promise.race(searches);
+                const task = dispatch(input).finally(() => searches.delete(task));
+                searches.add(task);
+            } else {
+                await Promise.all(searches);
+                await dispatch(input);
+            }
+        }
+    } finally {
+        await Promise.all(searches);
     }
 }
 if (import.meta.main) {

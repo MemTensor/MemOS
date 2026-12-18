@@ -183,7 +183,6 @@ import { createLocalServer } from '../../src/server/http.ts';
     await assert.rejects(client.call('create/space',{space_name:'fixture'},{},{deadlineAt:Date.now()-1}),
       (error:any)=>{assert.equal(error.uncertain,false);return true;});
     assert.equal(requests,0);
-    assert.equal(client.freeRequests,4);
   });
 }
 

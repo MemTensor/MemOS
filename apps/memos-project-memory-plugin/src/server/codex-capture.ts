@@ -8,12 +8,13 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent } from '../adapters/types.ts';
-import { object, textField } from '../adapters/_shared/transcript.ts';
+import { isoTime, object, textField } from '../adapters/_shared/transcript.ts';
 import { currentBudget, throwIfExpired } from '../adapters/_shared/deadline.ts';
 import { parseCodexRollout, readCodexRollout } from '../adapters/codex-cli/rollout.ts';
 import { codexReaderVersion, type CodexReaderState, type CodexSnapshot } from '../adapters/codex-cli/types.ts';
 import type { Config } from '../config/config.ts';
 import { readSessionTitles } from '../adapters/session-titles.ts';
+import type { MemoryScope } from '../storage/memory-scopes.ts';
 import type { Store } from '../storage/store.ts';
 
 export interface CodexCaptureOptions { codexRoots?: string[] }
@@ -28,6 +29,7 @@ type ReceiptEvent = { receipt: Receipt; event: AgentEvent };
 type SourceWrite = { path: string; state: CodexReaderState | null; error: string | null; checkpoint?: string | null; nativeSessionId?: string; updatedAt?: string };
 type CapturePlan = ReturnType<typeof reconcileSources> & { rootGroups: string[][]; rootPaths: [string, string[]][]; events: ReceiptEvent[]; headers: Header[]; pending: [string, CodexReaderState][] };
 type SourceRecovery = {
+    admitted: boolean;
     state?: CodexReaderState;
     captured?: CodexSnapshot;
     reuseUnchanged: boolean;
@@ -320,6 +322,11 @@ export class CodexCapture {
         this.store.db.prepare('INSERT OR IGNORE INTO codex_receipts(id,event,createdAt) VALUES(?,?,?)').run(id, serialized, now());
         return id;
     }
+    private hasNewReceipt() {
+        // Unresolved notices still participate in every regular poll. Only a first
+        // attempt needs to bypass the interval or trigger a second concurrent pass.
+        return !!this.store.row("SELECT 1 FROM codex_receipts WHERE status='pending' AND error IS NULL LIMIT 1");
+    }
     async flush(forceDiscovery = false): Promise<boolean> {
         if (this.closed) return false;
         if (!this.store.memory.all().some(scope => scope.agentType === 'codex-cli' && scope.spaceIds.length)) {
@@ -327,10 +334,9 @@ export class CodexCapture {
         }
         while (this.running) {
             const changed = await this.running;
-            if (this.closed || !forceDiscovery && !this.store.row("SELECT 1 FROM codex_receipts WHERE status='pending' LIMIT 1")) return changed;
+            if (this.closed || !forceDiscovery && !this.hasNewReceipt()) return changed;
         }
-        if (!forceDiscovery && Date.now() - this.lastRead < 2_000
-            && !this.store.row("SELECT 1 FROM codex_receipts WHERE status='pending' LIMIT 1")) return false;
+        if (!forceDiscovery && Date.now() - this.lastRead < 2_000 && !this.hasNewReceipt()) return false;
         const work = (async () => {
             // Binding/config changes during a background read must not admit stale data.
             const admission = this.admission();
@@ -347,7 +353,7 @@ export class CodexCapture {
     }
     private admission() {
         return JSON.stringify([this.store.config?.value, this.store.memory.all(), this.store.rows('SELECT * FROM capture_windows ORDER BY id'),
-            this.store.row("SELECT count(*) AS n FROM expired_trace_sources WHERE agentType='codex-cli'")]);
+            this.store.codexExpiryRevision]);
     }
     /** Read-only planning also runs in the existing history reader Worker. */
     async plan(forceDiscovery: boolean): Promise<CapturePlan | undefined> {
@@ -365,8 +371,7 @@ export class CodexCapture {
             const prior = recovery.state?.parser.snapshot ?? recovery.captured;
             if (prior) before.set(path, prior);
             try {
-                // A binding may have changed in another connection during recovery.
-                if (!this.scopeFor(this.headers.get(path)?.id ?? '')) {
+                if (!recovery.admitted) {
                     results.push(recovery.state ? quarantinedSource(path, recovery.state, saved) : { kind: 'ignored' });
                     continue;
                 }
@@ -400,7 +405,8 @@ export class CodexCapture {
                 || persisted?.gaps !== JSON.stringify(snapshot.gaps);
             for (const turn of snapshot.turns) {
                 const old = oldTurns.get(turn.nativeTurnId);
-                if (metadataChanged || JSON.stringify(old) !== JSON.stringify(turn)) {
+                // Persisted checkpoints omit undefined fields. Keep JSON equality as the fallback.
+                if (metadataChanged || !old || (!isDeepStrictEqual(old, turn) && JSON.stringify(old) !== JSON.stringify(turn))) {
                     changedRoots.add(turn.rootTurnId); if (old) changedRoots.add(old.rootTurnId);
                     if (old && old.rootTurnId !== turn.rootTurnId) {
                         const group = new Set([...(relatedRoots.get(old.rootTurnId) ?? [old.rootTurnId]),
@@ -465,7 +471,9 @@ export class CodexCapture {
                 }
             }
         }
-        for (const header of this.headers.values()) if (this.scopeFor(header.id)) selected.add(header.path);
+        // This cache lives only for the synchronous header pass. Recheck each source before I/O.
+        const byDirectory = new Map<string, MemoryScope | undefined>();
+        for (const header of this.headers.values()) if (this.scopeFor(header.id, byDirectory)) selected.add(header.path);
         // A replaced path must be quarantined using its header alone. Never read
         // a replacement body just because this path used to belong to a bound project.
         for (const [path, source] of previous) {
@@ -500,7 +508,7 @@ export class CodexCapture {
             }
             if (restored) state.parser.snapshot.turns = [...turns.values()];
         }
-        return { state, captured, reuseUnchanged: !!saved && !recover,
+        return { state, captured, admitted: !!scope, reuseUnchanged: !!saved && !recover,
             writeCheckpoint: restored || !saved || !!saved.error || rebound };
     }
     private acceptRead(path: string, saved: Source | undefined, recovery: SourceRecovery,
@@ -516,9 +524,14 @@ export class CodexCapture {
         }
         const readScope = this.scopeFor(read.snapshot.nativeSessionId);
         if (!readScope) return { kind: 'ignored' };
-        this.filter(read.snapshot, readScope.id, false, captured ?? state?.parser.snapshot);
-        this.filter(read.state.parser.snapshot, readScope.id, true, captured ?? state?.parser.snapshot);
-        read.state.parser.pending = read.state.parser.pending.filter(item => this.store.memory.allows(readScope.id, this.store.memory.recordTime(item.raw)));
+        // Resolve after the asynchronous read and reuse only for this synchronous filter.
+        const allows = (time?: string) => {
+            const timestamp = isoTime(time);
+            return !!readScope.enabledAt && !!timestamp && readScope.enabledAt <= timestamp;
+        };
+        this.filter(read.snapshot, allows, false, captured ?? state?.parser.snapshot);
+        this.filter(read.state.parser.snapshot, allows, true, captured ?? state?.parser.snapshot);
+        read.state.parser.pending = read.state.parser.pending.filter(item => allows(this.store.memory.recordTime(item.raw)));
         const prior = state?.parser.snapshot;
         if (state && prior && (read.snapshot.nativeSessionId !== prior.nativeSessionId || read.snapshot.cwd !== prior.cwd || read.snapshot.parentNativeSessionId !== prior.parentNativeSessionId)) {
             return quarantinedSource(path, state, saved);
@@ -606,14 +619,19 @@ export class CodexCapture {
             for (const update of plan.updates) this.pendingSources.delete(update.path);
         } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
     }
-    private scopeFor(nativeSessionId: string) {
+    private scopeFor(nativeSessionId: string, byDirectory?: Map<string, MemoryScope | undefined>) {
         const seen = new Set<string>();
         let id: string | undefined = nativeSessionId;
         while (id && !seen.has(id)) {
             seen.add(id);
             const header = [...this.headers.values()].find(candidate => candidate.id === id);
             if (!header) return undefined;
-            if (header.sourceKind === 'user') return this.store.memory.resolve('codex-cli', header.cwd);
+            if (header.sourceKind === 'user') {
+                if (byDirectory?.has(header.cwd)) return byDirectory.get(header.cwd);
+                const scope = this.store.memory.resolve('codex-cli', header.cwd);
+                byDirectory?.set(header.cwd, scope);
+                return scope;
+            }
             if (header.sourceKind !== 'subagent') return undefined;
             id = header.parent;
         }
@@ -737,18 +755,18 @@ export class CodexCapture {
             parentNativeSessionId: source.parentNativeSessionId == null ? undefined : String(source.parentNativeSessionId), agentPath: source.agentPath == null ? undefined : String(source.agentPath),
             startedAt: source.startedAt == null ? undefined : String(source.startedAt), gaps: JSON.parse(String(source.gaps)), turns };
     }
-    private filter(snapshot: CodexSnapshot, scopeId: string, retainBoundaries = false, previous?: CodexSnapshot) {
+    private filter(snapshot: CodexSnapshot, allows: (time?: string) => boolean, retainBoundaries = false, previous?: CodexSnapshot) {
         const prior = new Map(previous?.turns.map(turn => [turn.nativeTurnId, turn]) ?? []);
         snapshot.turns = snapshot.turns.flatMap(turn => {
             const saved = prior.get(turn.nativeTurnId), captured = new Map(saved?.records.map(record => [record.sourceId, record]) ?? []);
             // Old accepted records are frozen, not readmitted by the new binding.
             // Only IDs still present in the verified source can retain their association.
-            const records = turn.records.flatMap(record => this.store.memory.allows(scopeId, record.message.chat_time) ? [record] : captured.has(record.sourceId) ? [captured.get(record.sourceId)!] : []);
+            const records = turn.records.flatMap(record => allows(record.message.chat_time) ? [record] : captured.has(record.sourceId) ? [captured.get(record.sourceId)!] : []);
             if (!records.length && !retainBoundaries) return [];
-            if (saved && records.length && !records.some(record => this.store.memory.allows(scopeId, record.message.chat_time))) return [{ ...saved, records }];
-            const boundary = records.length < turn.records.length || !this.store.memory.allows(scopeId, turn.startedAt);
+            if (saved && records.length && !records.some(record => allows(record.message.chat_time))) return [{ ...saved, records }];
+            const boundary = records.length < turn.records.length || !allows(turn.startedAt);
             return [{ ...turn, records,
-                expectedChildren: turn.expectedChildren.filter(child => this.store.memory.allows(scopeId, child.dispatchedAt) || saved?.expectedChildren.some(prior => prior.callId === child.callId)),
+                expectedChildren: turn.expectedChildren.filter(child => allows(child.dispatchedAt) || saved?.expectedChildren.some(prior => prior.callId === child.callId)),
                 gaps: boundary ? [...new Set([...turn.gaps, 'binding_boundary'])] : turn.gaps }];
         });
     }

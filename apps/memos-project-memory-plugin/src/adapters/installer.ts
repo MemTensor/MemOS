@@ -62,7 +62,7 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
   const command=`${quote(executable)} ${quote(entry)} ${quote(event)}`;
   // All callbacks share the same work deadline and reserve time for stdout delivery.
   const handler={type:'command',command,timeout:submitHookTimeoutSeconds};
-  if(profile.id==='codex-cli'&&event==='PreToolUse')return [event,{matcher:'Bash',hooks:[handler]}];
+  if((profile.id==='codex-cli'||profile.id==='workbuddy')&&event==='PreToolUse')return [event,{matcher:'Bash',hooks:[handler]}];
   if(profile.id==='cursor-cli')return [event,{command}];
   if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
   if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:handler.timeout*1000}]}];
@@ -198,7 +198,8 @@ export async function deployAdapters(options:Options={}){
   const directory=join(home,'.memos-project-memory/adapters');
   for(const name of (await readdir(directory)).filter(name=>name.endsWith('.json')).sort()){
    const id=name.slice(0,-5);
-   if(defaultAdapterIds.includes(id))continue;
+   // Antigravity is managed manually, including removal.
+   if(id==='antigravity-cli'||defaultAdapterIds.includes(id))continue;
    try{
     const removed=await removeAdapter(id,options);
     results.push({id,status:'uninstalled',instructions:removed.instructions});
@@ -363,9 +364,10 @@ async function detectCursorHosts(){
  }
  return {legacy,unified,grok:grok??unified,cursorUnified};
 }
-async function detectAgent(profile:AdapterProfile,hosts:Awaited<ReturnType<typeof detectCursorHosts>>):Promise<{detected:boolean;version:string|null}>{
+async function detectAgent(profile:AdapterProfile,hosts:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
   if(profile.id==='cursor-cli'||profile.id==='grok-build'){
-   const version=(profile.id==='cursor-cli'?hosts.legacy:hosts.grok)??null;
+   const {legacy,grok}=await hosts;
+   const version=(profile.id==='cursor-cli'?legacy:grok)??null;
    return {detected:!!version,version};
   }
   let version:string|null=null;let detected=false;let failure:unknown;
@@ -377,18 +379,24 @@ async function detectAgent(profile:AdapterProfile,hosts:Awaited<ReturnType<typeo
   if(!detected&&failure)throw failure;
   return {detected,version};
 }
-export async function listAgents(options:Options={}):Promise<Array<AdapterProfile&{route:string;detected:boolean;version:string|null;installed:boolean;support:string;versionBefore?:string}>>{
- const hosts=await detectCursorHosts();
- const available=profiles.filter(profile=>profile.id!=='cursor-cli'||hosts.legacy||hosts.cursorUnified||adapterConfigured(profile.agentId,options.home));
- return Promise.all(available.map(async profile=>{
-  const {detected,version}=await detectAgent(profile,hosts).catch(()=>({detected:false,version:null}));
+export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):Promise<Array<AdapterProfile&{route:string;detected:boolean;version:string|null;installed:boolean;support:string;versionBefore?:string}>>{
+ const hosts=detectCursorHosts();
+ const available=profiles.filter(profile=>!options.defaultsOnly||defaultAdapterIds.includes(profile.id));
+ // OpenCode profiles share a command, but have separate manifests and version ranges.
+ let openCode:ReturnType<typeof detectAgent>|undefined;
+ const rows=await Promise.all(available.map(async profile=>{
+  const probe=profile.command==='opencode'?(openCode??=detectAgent(profile,hosts)):detectAgent(profile,hosts);
+  const {detected,version}=await probe.catch(()=>({detected:false,version:null}));
   const installed=await adapterInstalled(profile,options);
   if(profile.id==='cursor-cli'){
-   const cursorVersion=hosts.legacy??hosts.cursorUnified??null;
+   const {legacy,cursorUnified}=await hosts;
+   const cursorVersion=legacy??cursorUnified??null;
+   if(!cursorVersion&&!installed)return undefined;
    return {...profile,route:profile.kind,installed,detected:!!cursorVersion,version:cursorVersion,versionBefore:cursorCutoverDate,
-    support:hosts.legacy?'range-matched':hosts.cursorUnified?'incompatible':'not-detected'};
+    support:legacy?'range-matched':cursorUnified?'incompatible':'not-detected'};
   }
   const matched=version!==null&&profile.versions.some(candidate=>version!.split(/\s+/).includes(candidate)||version!.split(/\s+/).includes(`v${candidate}`));
   return {...profile,route:profile.kind,detected,version,installed,support:!detected?'not-detected':matched?'version-matched':'unverified'};
  }));
+ return rows.filter(row=>row!==undefined);
 }

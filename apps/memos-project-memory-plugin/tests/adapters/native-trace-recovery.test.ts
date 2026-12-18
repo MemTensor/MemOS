@@ -9,6 +9,21 @@ test('WorkBuddy 5.11 native user and submit hook share an ID without startsNewUs
  const native=normalizeWorkBuddyRecord({sourceId:'row',raw:{type:'message',role:'user',id:'u',content:'hello',sessionId:'s',providerData:{conversationRequestId:'t'}}});
  assert.equal(native.sourceId,'workbuddy:s:t:user');
 });
+test('WorkBuddy split reminders leave only the original query and attachments',()=>{
+ const text=(text:string)=>({type:'input_text',text});
+ const reminder=(role:string)=>text(`<system-reminder data-role="${role}">HOST</system-reminder>`);
+ const normalize=(content:unknown[])=>normalizeWorkBuddyRecord({sourceId:'row',raw:{type:'message',role:'user',content}});
+ const query='  question\n<user_query>literal</user_query>  ', image={type:'input_image',image_url:'fixture'};
+ const wrapped=text(`<user_query>${query}</user_query>`);
+ for(const prefix of [[reminder('additional-data')],[reminder('user-context'),reminder('current-context'),reminder('additional-data')]]){
+  const record=normalize([...prefix,wrapped,image]);
+  assert.deepEqual(record.message?.content,[text(query),image]);
+  assert.deepEqual(normalizeWorkBuddyRecord(record).message,record.message);
+  assert.throws(()=>normalize([...prefix,text('<user_query>unfinished')]),/user_query/);
+ }
+ assert.deepEqual(normalize([wrapped,image]).message?.content,[wrapped,image]);
+ assert.throws(()=>normalize([reminder('user-context'),text('unexpected'),wrapped]),/user_query/);
+});
 test('OpenCode v2 delivery, step, tool and text events reproduce database clocks and IDs',async()=>{
  const events:AgentEvent[]=[],hooks=new Map<string,any>();
  const t=1797322723651;

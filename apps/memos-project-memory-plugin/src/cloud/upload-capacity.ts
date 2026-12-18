@@ -38,6 +38,20 @@ function part(root: Fragment, text: string, start: number, end: number): Message
         [uploadFragmentKey]: { ...root, start, end } };
 }
 
+// Retain only the existing fragment key and offsets once the body is gone.
+export function receiptRange(message: Message) {
+    const {key,start,end} = source(message);
+    return {key,start,end};
+}
+export function matchingReceipt(message: Message, start: number, end: number): Message | undefined {
+    const root = source(message);
+    if (start <= root.start && end >= root.end) return message;
+    start = Math.max(root.start,start);
+    end = Math.min(root.end,end);
+    if (start < end && typeof message.content === 'string')
+        return part(root,message.content.slice(start-root.start,end-root.start),start,end);
+}
+
 /** Recover complete source messages from durable receipts, even when pieces arrived in different batches. */
 export function restoreUploadFragments(messages: Message[]): Message[] {
     const groups = new Map<string, Message[]>(), ordered: (Message | Message[])[] = [];

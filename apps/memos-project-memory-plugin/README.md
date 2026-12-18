@@ -32,7 +32,7 @@ SQLite 的 `traces.message` 保存标准化正文，`traces.raw` 保留来源元
 
 插件仅为构建日期早于 `2026.12.04-3564be9` 的 Cursor CLI 启用旧接入。短提交哈希无法排序，同日构建均按 Grok Build 处理。部署和管理页按实际可执行文件合并 `agent`、`cursor-agent` 和 `grok` 别名。管理页显示旧版适配范围。若 Cursor 命令仅指向新版或合并版，安装和更新按钮置灰，已安装的接入仍可卸载。独立旧版与 Grok Build 共存时，两者可分别接入。若没有独立旧版，Grok Hook、Skill 和 MCP 配置成功后才卸载插件登记的旧 Cursor 接入，保留用户配置和项目绑定。旧版的自动注入上限为 10000 字符，尚未在旧版真机复验。
 
-Grok Build 的 `UserPromptSubmit` 复用公共检索模块执行云端检索，将召回正文写入 Hook 输出的 `hookSpecificOutput.additionalContext`；同轮重复提交复用检索缓存，工具回调不重新检索。当前 `1.0.92` 宿主会丢弃放行的提交 Hook 输出，真正的首请求前上下文注入仍需要宿主接收支持，不能把返回 JSON 当作注入成功。Prime Agent 和豆包工作支持采集，其首请求前自动注入能力尚未确认。
+Grok Build 的 `UserPromptSubmit` 复用公共检索模块执行云端检索，将召回正文写入 Hook 输出的 `hookSpecificOutput.additionalContext`；同轮重复提交复用检索缓存，工具回调不重新检索。当前 `1.0.92` 宿主会丢弃放行的提交 Hook 输出，真正的首请求前上下文注入仍需要宿主接收支持，不能把返回 JSON 当作注入成功。Prime Agent 支持采集，其首请求前自动注入能力尚未确认。豆包工作通过本机服务采集，检索由 Skill 引导调用 CLI。
 
 OpenCode v1/v2、Kilo、Antigravity、Pi、Cline 和 DeepSeek Harness 支持本轮检索结果注入。DSH rc.3/rc.4 还支持启动项目概览。
 
@@ -72,7 +72,7 @@ MCP 搜索限定当前项目绑定的 Space，可用 `space_ids` 缩小范围。
 项目任务查询的 JSON 结构与个人 CLI 一致。旧调用方需将顶层成功值从 `OK` 改为 `SUCCESS`，将原先读取的 `data.status`、`data.task_id`、`data.space_id`、`data.accepted` 移到 `data.data` 下。只有 `SUCCESS` 且 `data.data.status=completed` 才表示处理完成，`running` 仍在处理中。`TASK_FAILED` 表示云端明确报告处理失败，即使进程退出码为 0。查询异常时先检查顶层错误。归属仍有效的回执保留 `data.data.accepted=true` 和 `data.data.status=unknown`，不补造 `data.code=0`。归属或绑定校验失败时可能返回 `data=null`。
 部分受理时返回 `PARTIAL`，请逐项检查 `data.deliveries`，用每个已受理项的 `taskId` 分别调用 `get_task_status`。结果不确定时不自动重试，避免重复上传。
 
-`src/mcp/install.ts` 的 `USE_MCP` 默认为 `true`，只控制安装及更新时是否追加 MCP 配置。设为 `false` 时保留已有 MCP 配置和归属记录，运行时不读取该开关。所有 Agent 安装流程都经过公共准备步骤，没有按身份能力跳过的分支。23 个已确定配置位置的 profile 分别写入各自宿主的配置，并以 `--agent <Agent ID>` 固定接入归属；豆包工作尚未确认外部 MCP 的配置位置，安装结果会单独报告 MCP 注册失败，保留原有集成。已有用户管理或修改过的同名注册会报告冲突。
+`src/mcp/install.ts` 的 `USE_MCP` 默认为 `true`，只控制安装及更新时是否追加 MCP 配置。设为 `false` 时保留已有 MCP 配置和归属记录，运行时不读取该开关。豆包工作始终跳过 MCP 注册。其他支持 MCP 的适配器分别写入各自宿主的配置，并以 `--agent <Agent ID>` 固定接入归属。已有用户管理或修改过的同名注册会报告冲突。
 
 Copilot CLI、OpenCode v1/v2 和 pi 现有原生身份转接入口：模型只填写公共 MCP 业务参数，插件在执行时附加当前轮 token。OpenCode 和 pi 通过原生工具桥调用标准 MCP，同名直接注册禁用以避免重复；Copilot 通过原生 SDK 的 MCP 前置回调附加 `_meta`，须启用宿主实验扩展。
 
@@ -133,9 +133,9 @@ npm run deploy
 npm run viewer
 ```
 
-`npm run deploy` 先构建并通过 `npm link` 注册命令，再受控升级本地服务并按 `src/adapters/registry.ts` 的 `defaultAdapterIds` 清单配置 Agent。当前默认清单包含 Codex CLI、DeepSeek Harness、Claude Code、Cursor CLI、GitHub Copilot CLI、Grok Build、WorkBuddy、OpenCode（v1/v2）、pi、Prime Agent、豆包工作、千问办公和 Antigravity CLI，共 14 个 profile。OpenCode 根据宿主输出的主版本仅选择 v1 或 v2；未知主版本跳过，已有另一版本的接入仍需先卸载，避免同时写入共用配置。Claude App／Cursor App 的独立桌面执行面尚未验收，目前复用各自 CLI profile，自动检测依赖 `claude`／`agent` 命令。千问办公首次接入仍需在 Viewer 指定当前账户的个人 Skill 目录，后续部署沿用安装记录；缺少目录会单独报错。豆包工作会安装 Skills 和采集接入，但外部 MCP 配置目标未确认，结果会明确提示 MCP 注册失败。这份清单表示默认部署范围，四项能力的源码及宿主验收状态见 `AGENT-ADAPTER-AUDIT-20261214.md`。每次部署先根据 `~/.memos-project-memory/adapters/*.json` 卸载清单外的已有 MemOS 接入，再检测清单内宿主：存在则首次安装或覆盖更新四个 Skills、Hook／扩展和 MCP；不存在则跳过并保留其已有接入。清单内此前已卸载的接入会在检测到宿主后重新安装。扩展自动接入范围只需修改该清单，完整适配器注册表和 Viewer 的手动接入保持可用；清单外手动安装的接入会在下次部署时卸载。宿主探测异常或配置冲突会单独报错，独立 Agent 继续处理；无法识别的旧安装记录保留并报错。部署和 Viewer 的“更新接入配置”均按完整目录替换 MemOS Skill：只保留当前四个 Skill 及分发文件，覆盖旧内容，移除 `memos-cloud-server` 等未登记的旧 `memos`／`memos-*` 目录和多余文件；其他 Skill 保留。Codex 同时清理 `.codex/skills` 中的旧副本，自定义安装目录沿用原记录。符号链接仅替换或移除链接本身，不删除外部目标。宿主配置和非 Skill 文件仍按原有归属、共享保护更新；共用文件的默认 Agent 一起更新，组内写入失败时回滚，无关联 Agent 继续处理。卸载保留其他用户配置、共享文件以及用户修改过的引用文件；修改过的 `SKILL.md` 先保存副本，再删除生效入口，不删除项目绑定或记忆数据。重复部署不会重写未变化的文件。Agent 已运行会话可能缓存 Skill，部署后仍需按输出提示重新加载或新建会话。
+`npm run deploy` 先构建并通过 `npm link` 注册命令，再受控升级本地服务并按 `src/adapters/registry.ts` 的 `defaultAdapterIds` 清单配置 Agent。当前默认清单包含 Codex CLI、DeepSeek Harness、Claude Code、Cursor CLI、GitHub Copilot CLI、Grok Build、WorkBuddy、OpenCode（v1/v2）、pi、Prime Agent、豆包工作和千问办公，共 13 个 profile。Antigravity CLI 仅支持手动接入，部署时不探测、不安装、不更新，也不卸载已有接入。OpenCode 根据宿主输出的主版本仅选择 v1 或 v2；未知主版本跳过，已有另一版本的接入仍需先卸载，避免同时写入共用配置。Claude App／Cursor App 的独立桌面执行面尚未验收，目前复用各自 CLI profile，自动检测依赖 `claude`／`agent` 命令。千问办公首次接入自动识别 Skill 目录，仅在隔离账号无法确定时需要在 Viewer 指定目录。豆包工作仅安装四个 Skill，使用插件自带 CLI 和本机服务采集，不注册 MCP 或 Hook。这份清单表示默认部署范围，四项能力的源码及宿主验收状态见 `AGENT-ADAPTER-AUDIT-20261214.md`。每次部署先根据 `~/.memos-project-memory/adapters/*.json` 卸载清单外的已有 MemOS 接入（Antigravity CLI 除外），再检测清单内宿主：存在则按适配器支持的范围安装或更新接入；不存在则跳过并保留其已有接入。清单内此前已卸载的接入会在检测到宿主后重新安装。扩展自动接入范围只需修改该清单，完整适配器注册表仍支持手动接入，Viewer 的接入页面仅展示默认清单。宿主探测异常或配置冲突会单独报错，独立 Agent 继续处理；无法识别的旧安装记录保留并报错。部署和 Viewer 的“更新接入配置”均按完整目录替换 MemOS Skill：只保留当前四个 Skill 及分发文件，覆盖旧内容，移除 `memos-cloud-server` 等未登记的旧 `memos`／`memos-*` 目录和多余文件；其他 Skill 保留。Codex 同时清理 `.codex/skills` 中的旧副本，自定义安装目录沿用原记录。符号链接仅替换或移除链接本身，不删除外部目标。宿主配置和非 Skill 文件仍按原有归属、共享保护更新；共用文件的默认 Agent 一起更新，组内写入失败时回滚，无关联 Agent 继续处理。卸载保留其他用户配置、共享文件以及用户修改过的引用文件；修改过的 `SKILL.md` 先保存副本，再删除生效入口，不删除项目绑定或记忆数据。重复部署不会重写未变化的文件。Agent 已运行会话可能缓存 Skill，部署后可能需要重新加载或新建会话。
 
-本地服务就绪后，自动接入失败（包括安装锁冲突和 MCP 注册失败）只在终端显示 `[warning]`，并将时间和原因追加到数据目录下的 `service.log`（默认 `~/.memos-project-memory/service.log`）。接入失败或日志写入失败不会导致部署返回非零退出码，`npm run deploy && npm run viewer` 会继续打开 Viewer。构建、命令链接或本地服务升级失败仍会中止命令。
+本地服务就绪后，终端仅显示一行 Codex 接入及授权状态，未检测到 Codex 时不显示。自动接入失败（包括安装锁冲突和 MCP 注册失败）的时间和原因会追加到数据目录下的 `service.log`（默认 `~/.memos-project-memory/service.log`）。接入失败或日志写入失败不会导致部署返回非零退出码，`npm run deploy && npm run viewer` 会继续打开 Viewer。构建、命令链接或本地服务升级失败仍会中止命令。
 
 安装或更新会将修改过的 `SKILL.md` 原样备份为同目录的 `SKILL-旧版本号-customized.md`，重名时依次追加 `-1`、`-2`，然后写入新版 `SKILL.md`。旧安装记录没有版本信息时使用 `unknown`。备份不登记为受管文件，后续更新和卸载会保留，只有 `SKILL.md` 作为生效入口；共享入口由最后一个使用者卸载时处理。备份、入口替换或删除、安装记录更新共用原有事务，写入失败一起回滚。每次安装记录 `pluginVersion`；构建在不可变发布目录中保存包版本，并将版本纳入构建摘要。
 
@@ -175,22 +175,23 @@ Hook 安装器在 Homebrew 环境优先保留指向当前 Node 的稳定 `opt/<f
 
 源码开发可执行 `npm run dev`。宿主接入的安装/修复/卸载都在 Viewer 操作；不会自动改动所有宿主配置。宿主须重启，原生信任确认仍由宿主处理。DSH 接入会写入 `$DSH_HOME/cordis.patch.yml`（默认 `~/.dsh/cordis.patch.yml`）的插件专属配置块，保留其他配置；安装后直接 `dsh web` 等正常启动即可。
 
-**豆包工作（macOS 2.38.3）** 在 Viewer 安装接入并重启豆包后，在项目的本机工具中使用 `memos space list --scope account` 查看云端账户空间。首次使用可用 `memos space create` 创建并绑定空间，或用 `memos space bind` 绑定已有空间。用 `memos space unbind` 解除绑定。`memos-memory` 提供项目检索和主动写入。各命令使用宿主核实的当前轮次和所选项目目录。后台采集由本地服务监听轮次结束及轨迹落盘，上传路径使用 Mock 验证。
+**豆包工作（macOS 本机电脑模式）** 部署或在 Viewer 安装接入后，新建会话，按 Skill 中的绝对路径运行插件 CLI，无需全局 `memos` 命令。可用 `memos space list --scope account` 查看云端账户空间。首次使用可用 `memos space create` 创建并绑定空间，或用 `memos space bind` 绑定已有空间。用 `memos space unbind` 解除绑定。`memos-memory` 提供项目检索和主动写入。各命令使用宿主核实的当前轮次和所选项目目录。后台采集由本地服务监听轮次结束及轨迹落盘，上传路径使用 Mock 验证。
 
 已接入 Agent 的真实会话启动和续聊可以自动创建并绑定 Space；Viewer 和 CLI 仍可按明确意图手动新增。并发 session 复用项目级初始化，创建中的项目不会再次发出创建请求。项目绑定只有未绑定、创建中、已绑定三种状态。自动创建失败、超时或回执丢失后恢复未绑定，同一会话不重复自动创建，新会话会自动重试。用户可随时手动重试或绑定已有 Space。回执丢失时云端可能已创建成功，建议先核对账户。已保存 Space ID 时优先恢复本地绑定。暂停期间不自动初始化；已绑定项目的采集继续，与暂停时段重叠的完整轮次仅保留在本地，恢复后不自动补发。上传按 Space 独立记录受理回执：云端返回成功且提供有效 task_id 即视为上传成功，记为 accepted；后续 Episode 处理状态不影响上传结果。失败 Space 不影响其他目标，也不导致成功目标重复发送。升级轨迹时间格式时，本机会一次性清除旧轨迹、相关上传批次和回执，保留项目与 Space 绑定。
 
-可重试的上传请求失败后，等待时间依次为 5 秒、15 秒、30 秒、1 分钟、5 分钟、15 分钟，之后最多每 15 分钟尝试一次；429 会遵守更长的 `Retry-After`。尚未受理的目标从首次入队起保留 7 天，到期退出上传队列，本地轨迹和过期标记保留。上传结果未知或缺少有效回执的记录保持待核对状态。
+可重试的上传请求失败后，等待时间依次为 5 秒、15 秒、30 秒、1 分钟、5 分钟、15 分钟，之后最多每 15 分钟尝试一次；429 会遵守更长的 `Retry-After`。尚未受理的目标从首次入队起保留 7 天，到期退出上传队列。轨迹正文按首次入库时间单独清理。上传结果未知或缺少有效回执的记录保持待核对状态。
 
 云端返回 success=true 且提供有效 `task_id` 后，该目标记为 accepted（已接收），释放待上传队列容量；自动流程不再轮询 `get/status`，也不因后续 Episode 的 running/completed/failed 变化重传。需要时仍可手动执行 `memos status <task_id>` 查询原始处理状态。历史补传在每批受理后继续原清单，已受理 Space 不重传；实时投递优先，等待重试不占云请求槽位，在途历史请求不可抢占。超时、连接中断或异常关闭等无法确认云端是否已接收的请求继续保留“待核对”保护，不盲目自动重传。Viewer 只展示 Server 的受理记录；已接收表示上传成功，不承诺后续记忆提取完成。
 
 ## 本地服务容量保护
 
-- 本地 API 最多同时处理 16 个业务请求，普通业务最多占 15 个，Hook 可用剩余名额。健康检查独立响应。超出并发返回 HTTP 503 和 `Retry-After`，单次 HTTP 请求体上限为 10 MiB（含），按实际字节计数，超过返回 HTTP 413。CLI 和 MCP 主动请求沿用此上限。
+- 本地 API 不限制业务请求并发数。单次 HTTP 请求体上限为 10 MiB（含），按实际字节计数，超过返回 HTTP 413。CLI 和 MCP 主动请求沿用此上限。
 - 只有采集端点 `/api/events` 支持分片。v19 适配器只传一份相同的原始正文与标准化正文，保留各自元数据。超过 10 MiB 的事件按 10 MiB 顺序分片，不设固定的整事件字节上限。服务端将分片写入私有临时文件，核对传输 ID、偏移、总字节数和整包 SHA-256，全部通过后恢复原始结构并处理一次。v18 旧客户端继续按原有 2 MiB 协议传输，无整包校验和。
 - 最多同时暂存 16 个采集事件。分片间空闲 18 秒、传输失败或服务关闭时释放暂存文件。宿主截止时间和磁盘保护继续生效。完整 JSON 序列化和最终解析仍受可用内存及运行时限制。SQLite 按原消息入库，云端上传独立按 token 拆批。
-- 云请求共用 4 个并发名额，包含上传、手动查询和连接测试。后台上传保持单飞，概览刷新为交互请求留出容量。
+- 插件不对云请求设置共享并发上限。后台上传仍按顺序投递。
+- 自动召回、主动检索和 MCP 检索遇到网络故障、超时、HTTP 408、429 或 500/502/503/504 时，在原有时限内最多重试两次，并遵循云端的 `Retry-After`。权限、参数、额度错误和正常空结果不重试。最终失败保留脱敏后的错误信息，自动召回失败不阻塞对话。写入和连接探测不使用检索重试。
 - 待投递队列最多容纳 10,000 个目标投递或 512 MiB 的待发快照。发往多个 Space 的同一批次按目标分别计数，快照正文只计一次。暂时放不下的新批次保留本地轨迹，已有投递继续处理。运行概览显示等待入队的批次数，`GET /api/state` 中的 `deliveryCapacity` 提供当前已占用的目标数和快照字节数。
-- SQLite 主文件和 WAL 的合计大小达到 2 GiB 时，运行概览显示告警。达到 5 GiB，或数据目录所在卷可用空间降至 512 MiB 时，服务暂停新增采集，拒绝的采集请求返回 HTTP 507；已有投递和回执仍可处理。每次检查重新读取占用，两项停止条件均解除后自动恢复。数据库文件包含已保存的历史轨迹，因此投递完成不保证库文件缩小。可通过 `GET /api/state` 的 `captureCapacity` 查看状态、占用及剩余字节数。
+- SQLite 有效占用达到 2 GiB 时，服务自动从最早入库的轨迹开始分批清理，目标是降到约 1 GiB，无需人工处理。未满 7 天的轨迹也可能提前清理。提前清理会跳过尚在采集的实时轮次及待发送、在途、待核对的上传，若可清理数据不足则在后续维护时重试。空闲页由 SQLite 复用，文件大小可能保持不变。有效占用达到 5 GiB 或数据卷可用空间降至 512 MiB 时，暂停新增采集并返回 HTTP 507，已有投递和回执仍可处理，条件解除后自动恢复。`GET /api/state` 的 `captureCapacity` 提供文件和 WAL 合计大小 `bytes`、容量判断值 `usedBytes` 及磁盘剩余空间。
 
 ## 历史按容量分批上传
 
@@ -212,7 +213,7 @@ Hook 安装器在 Homebrew 环境优先保留指向当前 Node 的稳定 `opt/<f
 
 ## 任务轨迹
 
-绑定后首次实时采集的轨迹按首次入库时间 `createdAt` 保留 3 个自然月，到期后由本地 Server 自动删除，Viewer 随之更新。历史导入和无法确认来源的旧轨迹保留。
+实时采集、历史导入和来源不明的旧轨迹，以及召回记录，均从各自首次入库时间 `createdAt` 起保留 7 天（168 小时）。本地 Server 启动后和运行期间定期清理，重复采集和重试不延长保留期。消息原始时间 `chat_time` 和历史补传窗口保持独立。新增绑定时，仍可从宿主原始文件读取窗口内已过期的消息用于补传，不恢复到 Viewer。补传临时快照在受理、取消、最终失败或首次入队满 7 天后清除，保留去重摘要和回执。正文清除后无法直接用原快照重试。明确失败、取消或过期且无待核对结果的补传摘要会被清理。超过 3 个自然月补传窗口、无轨迹和活跃任务引用的已结束空批次及其回执会分批删除。等待云端处理结果、受理结果未知或仍在补传窗口内的回执会保留。来源摘要继续用于防止旧轨迹重新入库。
 
 顶部按 Agent、项目和时间选择范围；左侧为会话列表，右侧连续阅读按用户轮次归组的轨迹。用户问题和回答直接展示，thinking、tool use、tool result 等执行过程折叠呈现。展开后可查看完整内容，分页按轮次进行，不拆开同一轮。
 
@@ -338,4 +339,6 @@ npm run build
 
 本插件遵循 [Apache License 2.0](LICENSE)。
 
-千问办公 macOS 2.3.4 可通过 `qwenwork-cn` 接入本地 OpenCode/Flash 实时 Hook 和四个 MemOS Skill；本期验证个人身份，不回填历史。首次安装在 Viewer 填写宿主确认的个人 Skill 目录绝对路径，目录尚不存在也可创建。宿主共享存储模式使用 `~/.qwenworkcn/skills`，隔离模式使用身份目录，两种存储模式不等同于个人/企业账号类型；不按已有目录猜账号。当前宿主没有已验证的外部目录查询入口，因此需要一次性指定路径。重新部署沿用安装记录中的目录。
+千问办公 macOS 2.3.4、2.4.7 可通过 `qwenwork-cn` 接入本地 OpenCode/Flash 实时 Hook 和四个 MemOS Skill；本期验证个人身份，不回填历史。首次安装默认使用[千问办公官方目录](https://docs.qwenwork.cn/features/skills) `~/.qwenworkcn/skills`，缺失时自动创建。若 `QWEN_HOME` 位于受支持的身份目录内，使用该身份的 `skills`。检测到隔离布局却无法确定当前身份时，安装器停止写入，请在 Viewer 展开「手动指定 Skill 目录（可选）」并填写当前账号的个人 Skill 目录绝对路径。更新沿用安装记录中的目录。
+
+千问办公 2.4.7 的 OpenCode 引擎通过 `PreToolUse` 将当前轮与具体工具调用关联。工作区 Bash 支持独立执行 `memos` 或指向当前插件 CLI 的绝对路径，外部 MemOS MCP 工具使用一次性调用标识。工具名称、参数或轮次不匹配时拒绝使用该身份。更新后需重新加载千问办公的 MCP 服务。

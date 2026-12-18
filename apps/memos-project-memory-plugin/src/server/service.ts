@@ -15,10 +15,11 @@ import { profile as workbuddyProfile } from '../adapters/workbuddy/profile.ts';
 import { readSessionTitles } from '../adapters/session-titles.ts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Configuration, connectionError, connectionIdentity } from '../config/config.ts';
+import { trimTarget, trimThreshold } from '../storage/capture-capacity.ts';
 import { Store, type Session } from '../storage/store.ts';
 import { CloudClient, uploadLimitError, type CloudContext } from '../cloud/client.ts';
 import { PersonalCloud } from '../cloud/personal.ts';
-import { isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail } from '../cloud/errors.ts';
+import { failure, ReadFailure, isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail } from '../cloud/errors.ts';
 import { bindingSnapshot } from './memory-access.ts';
 import { contextScope, personalMemory } from './personal.ts';
 import { topicContent, overviewText } from '../recall/format.ts';
@@ -93,6 +94,7 @@ export class PluginService {
     private timer?: NodeJS.Timeout;
     private pruning?: Promise<void>;
     private captureTimer?: NodeJS.Timeout;
+    private nextTitleRefresh = 0;
     private fallbackTimer?: NodeJS.Timeout;
     private scheduledAt = Infinity;
     private background = false;
@@ -106,7 +108,7 @@ export class PluginService {
     private viewerReader?: Worker;
     private sessionRead?: Promise<ReturnType<Store['orderedSessions']>>;
     readonly codex: CodexCapture;
-    readonly cursorMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
+    readonly keyedMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
     readonly grokMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
     readonly shellCalls = new ShellCalls(input => this.bindContext(input));
     readonly claude: ClaudeCapture;
@@ -171,7 +173,7 @@ export class PluginService {
         this.spaceAccess.close();
         this.shellCalls.clear();
         this.grokMcpCalls.clear();
-        this.cursorMcpCalls.clear();
+        this.keyedMcpCalls.clear();
         this.turnRetrievals.clear();
         clearTimeout(this.timer); clearInterval(this.captureTimer); clearInterval(this.fallbackTimer);
         const viewerReader = this.viewerReader;
@@ -235,6 +237,8 @@ export class PluginService {
         if (this.capturing) return this.capturing;
         this.refreshAgentConfiguration();
         const storage = this.store.captureCapacity();
+        if (storage.usedBytes >= trimThreshold && !this.pruning && Date.now() >= this.nextTrimCheck)
+            void this.pruneTraces().catch(error=>this.diagnostic(error));
         if (storage.status !== this.lastStorageStatus) {
             process.stderr.write(`[memos-project-memory] capture storage ${storage.status}: database+WAL=${storage.bytes}, available=${storage.availableBytes} bytes\n`);
             if (this.lastStorageStatus === 'stopped' && storage.status !== 'stopped') void this.doubao.configure();
@@ -246,15 +250,18 @@ export class PluginService {
                 if (this.closed) return;
                 await capture.flush();
             }
-            if (!this.closed) await this.captureCodex();
+            if (this.closed) return;
+            const refreshTitles = Date.now() >= this.nextTitleRefresh;
+            await this.captureCodex(false, refreshTitles);
+            if (refreshTitles) this.nextTitleRefresh = Date.now() + 30_000;
         })().finally(() => { this.capturing = null; });
         return this.capturing;
     }
-    async captureCodex(forceDiscovery = false) {
+    async captureCodex(forceDiscovery = false, refreshTitles = true) {
         if (this.closed) return;
         this.refreshAgentConfiguration();
         await this.codex.flush(forceDiscovery);
-        if (!this.closed) await this.refreshSessionTitles();
+        if (!this.closed && refreshTitles) await this.refreshSessionTitles();
     }
     async refreshSessionTitles() {
         this.doubao.refreshSessionTitles();
@@ -563,7 +570,7 @@ export class PluginService {
         const context = this.store.creation.observe(input);
         // A late Stop must not revoke a newer turn. Follow the accepted lifecycle in storage.
         if (['turn-start', 'turn-end', 'session-end'].includes(input.event))
-            for (const calls of [this.shellCalls, this.grokMcpCalls, this.cursorMcpCalls]) calls.reconcile(input.agentType, input.nativeSessionId, () => this.store.row(
+            for (const calls of [this.shellCalls, this.grokMcpCalls, this.keyedMcpCalls]) calls.reconcile(input.agentType, input.nativeSessionId, () => this.store.row(
                 'SELECT nativeTurnId FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1 AND endedAt IS NULL',
                 input.agentType, input.nativeSessionId)?.nativeTurnId);
         await this.initializeNativeSpace(input, { deadlineAt, signal });
@@ -614,7 +621,6 @@ export class PluginService {
         if (running) return running;
         if (context.state !== 'ready') return fail('CREATE_UNCERTAIN', unknownSpaceCreation);
         if (connectionError(this.config.value)) return fail('UNAVAILABLE', connectionError(this.config.value)!);
-        if (!this.cloud.freeRequests) return fail('UNAVAILABLE', 'Cloud service is busy; retry later');
         this.store.db.prepare("UPDATE create_contexts SET state='creating',request=? WHERE token=? AND state='ready'").run(request, context.token);
         const work = (async (): Promise<CreateResult> => {
             let result: CreateResult;
@@ -656,7 +662,7 @@ export class PluginService {
         return token ? this.projectContext(token) : undefined;
     }
     async bindMcpContext(input: Parameters<PluginService['bindContext']>[0]) {
-        if (!input || typeof input !== 'object' || Array.isArray(input)) return { context: '' };
+        if (!input || typeof input !== 'object' || Array.isArray(input) || input.agentType === 'doubao-work') return { context: '' };
         const verified = await this.bindContext('context' in input ? { ...input, context: this.mcpOwner(input.context) } : input);
         if (!verified.context && typeof input.context === 'string' && input.context)
             return { context: '', code: this.contextFailure(input.context, 'mcp') };
@@ -956,16 +962,6 @@ export class PluginService {
                 return base;
             }
             if (!entry || entry.query !== userInput) {
-                // Retain at most one current turn per session and bound the total cache.
-                if (this.retrievalWork.size >= 200) {
-                    this.turnRetrievals.delete(sessionId);
-                    return { ...base, retrieval: { status: 'UNAVAILABLE', content: '' } };
-                }
-                if (!entry && this.turnRetrievals.size >= 200) {
-                    const idle = [...this.turnRetrievals].find(([, candidate]) => !candidate.pending);
-                    if (idle) this.turnRetrievals.delete(idle[0]);
-                    else return { ...base, retrieval: { status: 'UNAVAILABLE', content: '' } };
-                }
                 entry = { conversationId, query: userInput, scope };
                 this.turnRetrievals.set(sessionId, entry);
                 const current = entry;
@@ -974,18 +970,34 @@ export class PluginService {
                         const search = await this.search({ sessionId, conversationId, query: current.query, deadlineAt });
                         current.result = deadlineAt !== undefined && Date.now() >= deadlineAt
                             ? { status: 'UNAVAILABLE', content: '' }
-                            : { status: isCloudStatus(search.status) || search.status === 'NOT_BOUND' ? 'UNAVAILABLE' : search.status, content: search.ok ? search.data?.content ?? '' : '' };
+                            : { status: isCloudStatus(search.status) || search.status === 'NOT_BOUND' ? 'UNAVAILABLE' : search.status, content: search.ok ? search.data?.content ?? '' : '',
+                                ...(search.error ? { error: search.error } : {}) };
                     } catch {
                         current.result = { status: 'UNAVAILABLE', content: '' };
                     }
                 })();
                 entry.pending = work;
                 this.retrievalWork.add(work);
-                void work.finally(() => { current.pending = undefined; this.retrievalWork.delete(work); });
+                void work.finally(() => this.retrievalWork.delete(work));
             }
         }
         if (!entry) return { ...base, retrievalMissing: true };
-        await entry.pending;
+        if (entry.pending) {
+            await entry.pending;
+            entry.pending = undefined;
+            // Evict only completed turns, never the one we are about to deliver.
+            if (this.turnRetrievals.size > 200 && this.turnRetrievals.get(sessionId) === entry) {
+                let oldest: string | undefined, completed = 0;
+                for (const [id, value] of this.turnRetrievals) {
+                    if (value.pending) continue;
+                    if (value !== entry) oldest ??= id;
+                    if (++completed > 200 && oldest !== undefined) {
+                        this.turnRetrievals.delete(oldest);
+                        break;
+                    }
+                }
+            }
+        }
         if (deadlineAt !== undefined && Date.now() >= deadlineAt)
             return { ...base, retrieval: { status: 'UNAVAILABLE', content: '' } };
         if (this.turnRetrievals.get(sessionId) !== entry || this.retrievalScope(sessionId, conversationId) !== entry.scope) {
@@ -1027,14 +1039,6 @@ export class PluginService {
         }
         const revision = this.config.revision, permission = this.spaceAccess.revision;
         const work = withDeadline(budget.deadlineAt, async () => {
-            if (this.cloud.freeRequests <= 1) {
-                // The same startup budget covers waiting for an interactive cloud slot.
-                while (!this.closed && this.cloud.freeRequests <= 1)
-                    await withDeadline(budget.deadlineAt, () => this.cloud.nextRelease());
-                if (this.closed || this.config.revision !== revision) return;
-                const current = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?', scopeId, scope.connectionId, spaceId);
-                if (current?.boundAt !== binding.boundAt) return;
-            }
             if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
             if (this.closed || this.config.revision !== revision || this.spaceAccess.invalidated(permission, [spaceId])) return;
             throwIfExpired(budget.deadlineAt);
@@ -1155,7 +1159,15 @@ export class PluginService {
             throwIfExpired(input.deadlineAt);
             if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
             assertBindings();
-            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: scope.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt });
+            const beforeRetry = async () => {
+                if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+                const current = await this.searchTurn(input);
+                if (current?.sessionId !== turn.sessionId || current.conversationId !== turn.conversationId
+                    || !this.store.validContext(turn.sessionId, turn.conversationId))
+                    throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
+                assertBindings();
+            };
+            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: scope.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt, beforeRetry });
             if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
             throwIfExpired(input.deadlineAt);
             assertBindings();
@@ -1166,7 +1178,7 @@ export class PluginService {
             this.store.diagnostic(this.error(error));
             this.store.recall(session.id, turn.conversationId, 'search', query, '', 'failed');
             const result = operationFailure(error, this.error(error));
-            return { ...result, status:result.status === 'NOT_BOUND' || isCloudStatus(result.status) ? result.status : 'UNAVAILABLE' };
+            return { ...result, status:result.status === 'NOT_BOUND' || result.status === 'CONTEXT_MISSING' || isCloudStatus(result.status) ? result.status : 'UNAVAILABLE' };
         }
     }
     sync(): Promise<void> {
@@ -1178,11 +1190,29 @@ export class PluginService {
         });
         return this.syncing;
     }
+    private nextTrimCheck = 0;
     private pruneTraces() {
         return this.pruning ??= this.pruneTraceBatches().finally(() => { this.pruning = undefined; });
     }
     private async pruneTraceBatches() {
+        this.automatic.expireSessions();
+        const pressure = this.store.captureCapacity().usedBytes >= trimThreshold;
+        const maxId = pressure ? Number(this.store.row('SELECT max(id) AS id FROM traces')?.id ?? 0) : 0;
         while (!this.closed && this.store.expireLiveTraces(this.deliveries)) await yieldToIO();
+        if (this.closed) return;
+        this.store.pruneMetadata();
+        if (!pressure) return;
+        this.nextTrimCheck = Date.now() + 60000;
+        let average = 0;
+        while (!this.closed && maxId) {
+            const before = this.store.captureCapacity().usedBytes;
+            if (before <= trimTarget) break;
+            const limit = average > 0 ? Math.min(100,Math.max(1,Math.floor((before-trimTarget)/average))) : 100;
+            const removed = this.store.expireLiveTraces(this.deliveries,{maxId,limit,bytes:before-trimTarget});
+            if (!removed) break;
+            await yieldToIO();
+            if (!this.closed) average = (before-this.store.captureCapacity().usedBytes)/removed;
+        }
     }
     private async runSync() {
         await this.pruneTraces();
@@ -1227,10 +1257,6 @@ export class PluginService {
             }
             const queued = this.deliveries.nextPending();
             if (!queued) return;
-            if (!this.cloud.freeRequests) {
-                await this.cloud.nextRelease();
-                continue;
-            }
             const delivery = this.deliveries.ready(queued);
             if (!delivery) continue;
             const scope = this.store.memory.get(String(delivery.objectId));

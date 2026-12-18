@@ -165,7 +165,7 @@ test('the automatic history settings heading switches between Chinese and Englis
       fetch: async (path: string) => {
         requests.push(path);
         if (unavailable && path.endsWith('/authorization')) throw new Error('offline');
-        return { ok: true, json: async () => path === '/api/adapters'
+        return { ok: true, json: async () => path === '/api/adapters?defaultsOnly=1'
           ? [{ id: 'codex-cli', name: 'Codex', installed: true, limitations: ['Hook trust'] }]
           : path.endsWith('/authorization') ? { status } : { installed: true, authorization: { status } } };
       } };
@@ -235,7 +235,7 @@ test('the automatic history settings heading switches between Chinese and Englis
     runInNewContext(source + `
     let reloadCount = 0;
     reload = async () => { reloadCount++; };
-    globalThis.app = { setProjectSpaceMode, loadProjectOptions, displayProjectOptions, setBindings(bindings) { state.bindings = bindings; }, get reloadCount() { return reloadCount; },
+    globalThis.app = { setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setBindings(bindings) { state.bindings = bindings; }, get reloadCount() { return reloadCount; },
       select(bindingStatus) { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'Codex CLI',installed:true}]; projectOptions=[{name:'First',root:'/first',bindingStatus}]; }
     };`, context);
     context.app.select(); form.elements.agentType.value = 'codex-cli'; form.elements.root.value = '/first';
@@ -245,6 +245,63 @@ test('the automatic history settings heading switches between Chinese and Englis
     return { app: context.app, form, node, requests, alerts, submit, click };
   }
   const body = (request: Request) => JSON.parse(request.options.body);
+
+  test('binding filters apply locally to eligible rows and leave the project form alone', async () => {
+    const { app, node, form, requests } = await harness();
+    const filters = node('#binding-filters'), agent = node('#binding-agent'), path = node('#binding-path');
+    const submit = () => filters.listeners.submit!({ preventDefault() {} });
+    const count = () => node('#binding-count').textContent;
+    app.setBindings([
+      { agentType: 'codex-cli', root: '/Team/Alpha', spaceIds: ['a','b'] },
+      { agentType: 'codex-cli', root: '/Other/Alpha', spaceIds: ['c'], name: 'Team' },
+      { agentType: 'workbuddy', root: '/Team/Beta', spaceIds: ['d'] },
+      { agentType: 'hidden', root: '/Team/Gamma', spaceIds: ['e'], configured: false },
+      { agentType: 'empty', root: '/Team/Delta', spaceIds: [] },
+    ]);
+    app.renderBindings();
+    assert.deepEqual(agent.children.map(option => option.value), ['', 'codex-cli', 'workbuddy']);
+    agent.value = 'codex-cli';
+    assert.equal(count(), '3');
+    submit(); assert.equal(count(), '2');
+    path.value = '  eAm/  ';
+    app.renderBindings(); assert.equal(count(), '2');
+    submit(); assert.equal(count(), '1');
+    agent.value = ''; submit(); assert.equal(count(), '2');
+    agent.value = 'workbuddy'; path.value = 'Alpha'; submit(); assert.equal(count(), '0');
+    assert.equal(node('#project-list').children[0]?.textContent, '没有匹配的绑定关系');
+    filters.listeners.reset!(); assert.equal(count(), '3');
+    assert.equal(form.elements.agentType.value, 'codex-cli');
+    assert.equal(form.elements.root.value, '/first');
+    assert.equal(requests.length, 0);
+  });
+
+  test('binding pages show ten filtered projects, reset on search and clamp after removal', async () => {
+    const { app, node, requests } = await harness();
+    const bindings = Array.from({length: 28}, (_, i) => ({
+      id: String(i), agentType: i % 2 ? 'workbuddy' : 'codex-cli', root: '/team/' + i, spaceIds: ['a'],
+    }));
+    const rows = () => node('#project-list').children[0]!.children[1]!.children;
+    const firstId = () => rows()[0]!.children[2]!.children[0]!.attributes['data-scope-id'];
+    const pager = () => node('#binding-pages').children[0]!.children;
+    const next = () => pager()[2]!.listeners.click!();
+    app.setBindings(bindings); app.renderBindings();
+    assert.equal(rows().length, 10); assert.equal(pager()[0]!.disabled, true);
+    await next(); assert.equal(firstId(), '10');
+    await next(); assert.equal(rows().length, 8); assert.equal(pager()[2]!.disabled, true);
+    node('#binding-agent').value = 'workbuddy';
+    node('#binding-filters').listeners.submit!({ preventDefault() {} });
+    assert.equal(node('#binding-count').textContent, '14');
+    assert.equal(firstId(), '1'); assert.equal(rows().length, 10);
+    await next(); assert.equal(firstId(), '21'); assert.equal(rows().length, 4);
+    node('#binding-filters').listeners.reset!();
+    assert.equal(firstId(), '0');
+    await next(); await next();
+    app.setBindings(bindings.slice(0, 20)); app.renderBindings();
+    assert.equal(firstId(), '10'); assert.equal(pager()[2]!.disabled, true);
+    app.setBindings(bindings.slice(0, 10)); app.renderBindings();
+    assert.equal(node('#binding-pages').children.length, 0);
+    assert.equal(requests.length, 0);
+  });
 
   test('Viewer explains a binding under another connection without exposing its Space IDs', async () => {
     const h = await harness();

@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 import type { CodexCaptureOptions } from './codex-capture.ts';
 import type { HistoryReadRequest } from './history-reader.ts';
 import type { Store } from '../storage/store.ts';
-import type { Deliveries, HistoryRecord } from '../storage/deliveries.ts';
+import { retentionMs, type Deliveries, type HistoryRecord } from '../storage/deliveries.ts';
 import type { HistoryService, SelectedHistoryTurn } from './history.ts';
 
 interface Job {
@@ -20,7 +20,7 @@ export class AutomaticHistory {
     private reader?: Worker;
     private current?: Job;
     private options: CodexCaptureOptions & {home?: string};
-    private sessions = new Map<number, {position: number; steps: Generator<string | number>; missing: number}>();
+    private sessions = new Map<number, {position: number; steps: Generator<string | number>; missing: number; startedAt: number}>();
 
     constructor(store: Store, history: HistoryService, deliveries: Deliveries, options: CodexCaptureOptions & {home?: string}) {
         this.options = options;
@@ -152,6 +152,10 @@ export class AutomaticHistory {
             .run(turns.length ? 'upload' : 'done',skipped,job.id);
     }
 
+    expireSessions() {
+        for (const [id,session] of this.sessions)
+            if (session.startedAt <= Date.now() - retentionMs) this.clearSession(id);
+    }
     private clearSession(id: number) {
         this.sessions.delete(id);
         this.store.db.prepare('DELETE FROM auto_history_records WHERE jobId=?').run(id);
@@ -165,6 +169,7 @@ export class AutomaticHistory {
             const row = read.get(id,page);
             if (!row) return;
             page = Number(row.page);
+            this.store.db.prepare('DELETE FROM auto_history_records WHERE jobId=? AND page=?').run(id,page);
             yield* JSON.parse(String(row.records)) as HistoryRecord[];
         }
     }
@@ -177,6 +182,7 @@ export class AutomaticHistory {
         this.clearSession(job.id);
         const insert = this.store.db.prepare('INSERT INTO auto_history_records(jobId,page,records) VALUES(?,?,?)');
         let skipped = 0;
+        const startedAt = Date.now();
         let firstRead = true;
         for (let start = 0; start < turns.length; start += 32) {
             const group = turns.slice(start,start + 32);
@@ -187,14 +193,14 @@ export class AutomaticHistory {
                     {session:firstRead ? turns : undefined,keys});
                 firstRead = false;
                 return result;
-            });
+            },true);
             assertActive();
             if (part.records.length) insert.run(job.id,start,JSON.stringify(part.records));
             skipped += part.skipped;
         }
         assertActive();
         const steps = this.deliveries.sessionHistoryBatches(job.scopeId,job.spaceId,turns[0]!.sessionId,this.sessionRecords(job.id),true);
-        const session = {position,missing:skipped,steps};
+        const session = {position,missing:skipped,steps,startedAt};
         this.sessions.set(job.id,session);
         return session;
     }

@@ -704,6 +704,11 @@ body:has(.trace-drawer[open]) {
   font-size:11px}
 .binding-relations > .card-heading {
   margin-bottom:20px}
+#binding-filters {
+  display:grid;
+  grid-template-columns:minmax(140px,200px) minmax(0,1fr) auto auto;
+  gap:10px;
+  margin-bottom:16px}
 .binding-relations .binding-table th {
   background:#f8f9fc}
 .binding-project-directory {
@@ -764,6 +769,9 @@ body:has(.trace-drawer[open]) {
 @media(max-width:1000px) {
   .project-selection { grid-template-columns:180px minmax(0,1fr); }
 }
+@media(max-width:400px) {
+  #binding-pages button { padding-inline:8px; font-size:12px; }
+}
 @media(max-width:700px) {
   .project-card-heading { padding:20px 20px 0; }
   .project-form-body { padding:20px; }
@@ -772,6 +780,8 @@ body:has(.trace-drawer[open]) {
   .project-space-tabs { display:flex; }
   .project-space-tab { flex:1; justify-content:center; padding-inline:9px; }
   .binding-relations > .card-heading { align-items:flex-start; }
+  #binding-filters { grid-template-columns:1fr 1fr; }
+  #binding-filters select,#binding-filters input { grid-column:1 / -1; }
   .binding-relations > .card-heading small { max-width:105px; text-align:right; }
 }
 .space-binding-group > summary {
