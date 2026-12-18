@@ -316,7 +316,15 @@ def _write_topics(
     creates = [edit for edit in edits if edit["expected_version"] is None]
     # Attached plans commit their entries by lanes, without the Topic version fence, and the
     # summary and description S3 put in the plan.
-    lanes = bool(changeset.get("attachment"))
+    lanes = bool(changeset.get("attachment") or unfiled)
+    if unfiled:
+        for edit in edits:
+            if (
+                edit["topic"]["id"] not in changeset["recalled_topic_ids"]
+                or edit["episode_ids"] != [changeset["episode_id"]]
+                or edit["expected_version"] is None
+            ):
+                raise EpisodeFenceError("Unfiled draft exceeds its recalled Topics")
     change_set = TopicChangeSet(
         space_id=space,
         accept_time=aware_time(accept_time),
@@ -623,6 +631,11 @@ def _finalize_episode(
         "created_topic_ids": [ids[t] for t in changes["created_topic_ids"] if t in ids] or created,
         "warnings": list(dict.fromkeys([*episode.get("warnings", []), *changes["warnings"]])),
     }
+    if not linked and changes.get("staging"):
+        merged = set(episode["result"].get("merged_draft_ids", []))
+        merged.update(changes.get("merged_draft_ids", []))
+        if merged:
+            receipt["merged_draft_ids"] = sorted(merged)
     persist: dict[str, Any] = {"receipt": receipt}
     if changes.get("lanes"):
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
@@ -766,6 +779,13 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         _write_staged_updates(cursor, changeset, scoped, ids, now, skip=current["id"])
         if formation:
             _advance_formation(cursor, space, now)
+    if failures and changeset.get("merged_draft_ids"):
+        failed_ids = {eid for failure in failures for eid in failure.get("entry_ids", [])}
+        changeset["merged_draft_ids"] = [
+            did
+            for did in changeset["merged_draft_ids"]
+            if failed_ids.isdisjoint(changeset["draft_entries"][did]["entries"])
+        ]
     receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
     if failures:
         # The failed entries go back to the merge (Stage 2), with the rest already committed.

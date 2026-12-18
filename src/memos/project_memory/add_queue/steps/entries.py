@@ -30,7 +30,7 @@ from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 
-from .common import AddResult, AddStep, organize_result
+from .common import AddResult, AddStep, organize_result, plan_episodes
 from .topics import commit_key
 
 
@@ -67,18 +67,17 @@ def _mark_committed(
     failed_entries: set[str] | None = None,
 ) -> dict:
     """Mark every plan draft except the failed ones as committed (S2 only repairs those)."""
-    for assignment in plan.get("assignments") or []:
-        for episode in assignment.get("episodes") or []:
-            for draft in episode.get("drafts") or []:
-                did = draft.get("draft_id")
-                draft["committed"] = did not in failed_ids
-                item = (written or {}).get(did, {})
-                if not draft["committed"] and item.get("kind") == "experience":
-                    entries = set(item["entries"])
-                    failed = entries.intersection(failed_entries or ())
-                    committed = set(draft.get("committed_entry_ids", ()))
-                    draft["committed_entry_ids"] = sorted(committed | (entries - failed))
-                    draft["retry_entry_ids"] = sorted(failed)
+    for episode in plan_episodes(plan):
+        for draft in episode.get("drafts") or []:
+            did = draft.get("draft_id")
+            draft["committed"] = did not in failed_ids
+            item = (written or {}).get(did, {})
+            if not draft["committed"] and item.get("kind") == "experience":
+                entries = set(item["entries"])
+                failed = entries.intersection(failed_entries or ())
+                committed = set(draft.get("committed_entry_ids", ()))
+                draft["committed_entry_ids"] = sorted(committed | (entries - failed))
+                draft["retry_entry_ids"] = sorted(failed)
     return plan
 
 
@@ -98,8 +97,8 @@ class EntryStep(AddStep):
         plan = episode["topic_plan"]
         if not plan:
             raise EpisodeFenceError("The Episode has no entry plan")
+        plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
         if plan["assignments"]:
-            plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
             plan = attach_metadata(self.ctx.hub, plan)
         changeset = index_changeset(
             prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),

@@ -29,6 +29,7 @@ from .common import (
     RetryLaterError,
     last_attempt,
     organize_result,
+    plan_episodes,
     set_organize_result,
 )
 
@@ -155,22 +156,20 @@ class ExtractStep(AddStep):
         }
         plan = data.get("topic_plan") or {}
         repaired: dict[str, dict] = {}
-        for assignment in plan.get("assignments") or []:
-            for episode in assignment.get("episodes") or []:
-                for draft in episode.get("drafts") or []:
-                    draft_id = draft.get("draft_id")
-                    if draft_id in reasons and draft_id not in repaired:
-                        repaired[draft_id] = repair_draft(self.ctx.hub, draft, reasons[draft_id])
-        for assignment in plan.get("assignments") or []:
-            for episode in assignment.get("episodes") or []:
-                drafts = []
-                for draft in episode.get("drafts") or []:
-                    draft_id = draft.get("draft_id")
-                    draft = repaired.get(draft_id, draft)
-                    # Only the repaired ones are merged again; the rest already committed.
-                    draft["committed"] = draft_id not in repaired
-                    drafts.append(draft)
-                episode["drafts"] = drafts
+        for episode in plan_episodes(plan):
+            for draft in episode.get("drafts") or []:
+                draft_id = draft.get("draft_id")
+                if draft_id in reasons and draft_id not in repaired:
+                    repaired[draft_id] = repair_draft(self.ctx.hub, draft, reasons[draft_id])
+        for episode in plan_episodes(plan):
+            drafts = []
+            for draft in episode.get("drafts") or []:
+                draft_id = draft.get("draft_id")
+                draft = repaired.get(draft_id, draft)
+                # Only the repaired ones are merged again; the rest already committed.
+                draft["committed"] = draft_id not in repaired
+                drafts.append(draft)
+            episode["drafts"] = drafts
         data["topic_plan"] = plan
         current = [part.model_dump(mode="json") for part in job.drafts]
         job.drafts = [

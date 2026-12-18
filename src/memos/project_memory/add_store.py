@@ -109,6 +109,16 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     anchors = kept.get("anchors") or []
     receipt = kept.get("receipt") or {}
     staged = kept.get("staged") or {}
+    if row["stage"] == AddStage.DONE and receipt.get("merged_draft_ids"):
+        # Formation still sees the evidence, but a cross-Topic update already landed in S4.
+        done = set(receipt["merged_draft_ids"])
+        row = {
+            **row,
+            "drafts": [
+                {**draft, "committed": True} if draft["draft_id"] in done else draft
+                for draft in row["drafts"]
+            ],
+        }
     if row["stage"] == AddStage.EPISODE_OPEN:
         state = "open"
     elif extract.get("at"):

@@ -281,6 +281,7 @@ def prepare_merge(
                 "topic": unfiled_topic_snapshot(staging_episode["space_id"]),
                 "episodes": [staging_episode],
                 "topicless": True,
+                "recall": plan.get("staging_recall", {}),
             }
         )
         out["lanes"] = {
@@ -336,15 +337,11 @@ def prepare_merge(
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
         kinds = {draft["draft_id"]: draft["kind"] for ep in episodes for draft in ep["drafts"]}
-        recall = (
-            {}
-            if is_unfiled
-            else {
-                draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
-                for draft_id, ids in (assignment.get("recall") or {}).items()
-                if kinds.get(draft_id) == "decision"
-            }
-        )
+        recall = {
+            draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
+            for draft_id, ids in (assignment.get("recall") or {}).items()
+            if kinds.get(draft_id) == "decision"
+        }
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
         drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall, out["warnings"])
         out["draft_entries"].update(written)
@@ -419,6 +416,14 @@ def prepare_merge(
             out["kind"] = "modify"
         elif out["kind"] == "stage":
             out["kind"] = "append"
+    if staging_episode:
+        # These drafts updated existing entries in place. Formation must not replay them.
+        existing = {key for by_kind in entries.values() for key in by_kind}
+        out["merged_draft_ids"] = [
+            did
+            for did, item in out["draft_entries"].items()
+            if item["entries"] and set(item["entries"]) <= existing
+        ]
     out["recalled_topic_ids"] = []
     for tid, snap in recalled_topics.items():
         basis = recalled_basis[tid]

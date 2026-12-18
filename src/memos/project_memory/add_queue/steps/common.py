@@ -105,6 +105,13 @@ def set_organize_result(job: AddJob, data: dict[str, Any]) -> None:
     job.organize_result = JsonPart.model_validate(data)
 
 
+def plan_episodes(plan: dict) -> list[dict]:
+    """Include every copy of a draft, including the unfiled S4 plan."""
+    if staged := plan.get("staging_episode"):
+        return [staged]
+    return [ep for a in plan.get("assignments") or [] for ep in a["episodes"]]
+
+
 def last_attempt(job: AddJob) -> bool:
     """This run is the job's last try in its stage: a failure now marks it failed."""
     return job.attempt >= LAST_ATTEMPT
