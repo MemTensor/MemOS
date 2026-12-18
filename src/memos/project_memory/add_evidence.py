@@ -116,18 +116,19 @@ def key_tokens(text: str) -> set[str]:
     return {_canonical(token) for token in _KEY_TOKEN.findall(text)}
 
 
-def unwitnessed_tokens(text: str, witness: str) -> set[str]:
+def unwitnessed_tokens(text: str, witness: str, *, check_numbers: bool = True) -> set[str]:
     """Return key tokens of ``text`` that the witness does not support.
 
     Path-like tokens absorb sentence punctuation (``truthy/falsy.``) and the source may glue a
     prefix onto them (``non-skipped/non-todo``), so they only need to occur in the witness text.
-    Numbers and codes keep exact token matching, so ``1`` is never witnessed by ``10``.
+    Numeric checks can be disabled independently of codes such as ``PG17`` and paths.
     """
     supported = key_tokens(witness)
     return {
         token
         for token in key_tokens(text)
-        if token not in supported
+        if (check_numbers or not _UNIT.fullmatch(token))
+        and token not in supported
         and not ("/" in token and _occurs_whole(token.replace(" ", ""), witness))
     }
 
@@ -147,6 +148,11 @@ def _tool_action(name: str) -> str:
     if any(word in name for word in ("read", "view", "open", "search", "grep")):
         return "viewed"
     return "mention"
+
+
+def statement_key(row: dict) -> str:
+    """Full statement identity shared by extraction and merge. See SQL _visible_progress."""
+    return "".join(str(row.get("content") or "").split()).rstrip("。.!！")
 
 
 def message_witnesses(messages: list[dict]) -> dict[str, dict]:
@@ -199,6 +205,36 @@ def text_at(message: dict[str, Any], pointer: str) -> str | None:
         else:
             return None
     return field if isinstance(field, str) else None
+
+
+OMISSION = "…[省略]…"
+
+
+def omitted_spans(text: str, quote: str) -> list[tuple[int, int]]:
+    """Return at most two matches. Two are enough to reject an ambiguous reference.
+
+    Scan the two escaped literals separately to detect overlapping alternatives
+    without backtracking over a long tool response. Only the marker spans a gap.
+    """
+    if quote.count(OMISSION) != 1:
+        return []
+    left, right = (piece.strip() for piece in quote.split(OMISSION))
+    if not left or not right:
+        return []
+    prefix, suffix = re.compile(re.escape(left)), re.compile(re.escape(right))
+    first = prefix.search(text)
+    if not first:
+        return []
+    last = suffix.search(text, first.end() + 1)
+    if not last:
+        return []
+    spans = [(first.start(), last.end())]
+    other_end = suffix.search(text, last.start() + 1)
+    if other_end:
+        spans.append((first.start(), other_end.end()))
+    elif other_start := prefix.search(text, first.start() + 1, last.start() - 1):
+        spans.append((other_start.start(), last.end()))
+    return spans
 
 
 def quote_ref(message: dict[str, Any], quote: Any, pointer: str = "/content") -> dict | None:
@@ -311,9 +347,20 @@ def field_texts(message: dict[str, Any], hint: str | None = None) -> list[tuple[
 
 
 def resolve_quote(
-    message: dict[str, Any], quote: Any, hint: Any | None = None
+    message: dict[str, Any], quote: Any, hint: Any | None = None, *, clipped: bool = False
 ) -> tuple[str, dict] | None:
     """The field a quote really lives in, with its ref, or None when no field contains it."""
+    if clipped and isinstance(quote, str) and OMISSION in quote:
+        pointer = hint or "/content"
+        text = text_at(message, pointer)
+        if text is None:
+            return None
+        if quote in text:
+            return pointer, quote_ref(message, quote, pointer)
+        spans = omitted_spans(text, quote)
+        if len(spans) != 1:
+            return None
+        return pointer, source_ref(str(message["message_id"]), pointer, *spans[0])
     for pointer, _text in field_texts(message, hint if isinstance(hint, str) else None):
         if (ref := quote_ref(message, quote, pointer)) is not None:
             return pointer, ref

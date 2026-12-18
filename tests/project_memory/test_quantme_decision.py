@@ -328,6 +328,9 @@ def _committed_episode(citation_quote="方案", origin="adopted"):
         "role": "user",
         "turn_id": "t1",
         "content": "就用这个方案",
+        "message_seq": 2,
+        "chat_time": "2026-12-09T17:54:00+08:00",
+        "accept_time": "2026-12-09T17:54:00+08:00",
         "origin_task_id": "task",
         "user_id": "user",
     }
@@ -336,6 +339,9 @@ def _committed_episode(citation_quote="方案", origin="adopted"):
         "role": "assistant",
         "turn_id": "t1",
         "content": "方案 B",
+        "message_seq": 1,
+        "chat_time": "2026-12-09T17:53:00+08:00",
+        "accept_time": "2026-12-09T17:54:00+08:00",
         "origin_task_id": "task",
     }
     member_ref = {"message_id": "m1", "source_path": "/content", "start": 1, "end": 6}
@@ -355,7 +361,7 @@ def _committed_episode(citation_quote="方案", origin="adopted"):
             {"ref": agent_ref, "quote": citation_quote, "kind": "agent_citation"},
         ],
     }
-    return {"id": "ep", "drafts": [draft], "messages": [member, agent]}
+    return {"id": "ep", "drafts": [draft], "messages": [agent, member]}
 
 
 def test_commit_checks_an_agent_citation_against_the_committed_trajectory():
@@ -372,3 +378,16 @@ def test_an_agent_citation_can_be_the_adoption_witness():
     draft = episode["drafts"][0]
     rows = {message["message_id"]: message for message in episode["messages"]}
     assert _has_adoption_witness(draft, rows["m1"], rows)
+
+
+def test_one_valid_proposal_cannot_hide_a_future_citation():
+    episode = _committed_episode()
+    draft = episode["drafts"][0]
+    future = dict(episode["messages"][0], message_id="m3", message_seq=3)
+    episode["messages"].append(future)
+    citation = draft["agent_citations"][0]
+    later = dict(citation, ref=dict(citation["ref"], message_id="m3"))
+    draft["agent_citations"].append(later)
+    draft["evidence"].append(dict(later, kind="agent_citation"))
+    with pytest.raises(DraftWitnessError):
+        _assert_witnesses(None, episode)

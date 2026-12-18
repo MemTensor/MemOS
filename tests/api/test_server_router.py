@@ -427,3 +427,61 @@ def test_project_reads_without_database_do_not_return_sample_data(mock_init_serv
             "data": None,
         }
         assert not hasattr(mock_init_server.state, "project_retrieval")
+
+
+@pytest.mark.parametrize("endpoint", ["add", "search"])
+@pytest.mark.parametrize(
+    ("views", "mode"),
+    [(None, "personal"), (["project"], "project"), (["project", "preference"], "mixed")],
+)
+def test_request_memory_mode(client, mock_handlers, endpoint, views, mode):
+    payload = {"user_id": "u", "mem_cube_id": "cube"}
+    if endpoint == "add":
+        payload["messages"] = [{"role": "user", "content": "test"}]
+        view_field = "allow_memory_view"
+    else:
+        payload["query"] = "test"
+        view_field = "include_memory_view"
+    if views:
+        payload.update(space_ids=["space"], **{view_field: views})
+    with (
+        patch("memos.api.middleware.request_context.logger") as logger,
+        patch(
+            "memos.api.routers.server_router.search_project",
+            return_value=SearchResponse(message="ok", data={}),
+        ),
+    ):
+        response = client.post(f"/product/{endpoint}", json=payload)
+    assert response.status_code == 200
+    message, *args = logger.info.call_args.args
+    assert f"memory_mode={mode}" in message % tuple(args)
+
+
+def test_request_memory_mode_validation_and_unrelated_routes(client):
+    with patch("memos.api.middleware.request_context.logger") as logger:
+        assert client.post("/product/search", json={}).status_code == 422
+        message, *args = logger.error.call_args.args
+        assert "memory_mode=unknown" in message % tuple(args)
+        logger.reset_mock()
+        client.get("/health")
+        assert "memory_mode" not in str(logger.mock_calls)
+
+
+def test_request_error_keeps_original_handling(client, mock_handlers):
+    payload = {
+        "user_id": "u",
+        "allow_memory_view": ["project"],
+        "space_ids": ["sp"],
+        "messages": [{"role": "user", "content": "test"}],
+    }
+    handler = mock_handlers["add"].handle_add_memories
+    with patch("memos.api.middleware.request_context.logger") as logger:
+        handler.side_effect = ValueError("invalid")
+        assert client.post("/product/add", json=payload).status_code == 400
+        message, *args = logger.error.call_args.args
+        assert "memory_mode=project" in message % tuple(args)
+        logger.reset_mock()
+        handler.side_effect = RuntimeError("test")
+        with pytest.raises(RuntimeError):
+            client.post("/product/add", json=payload)
+        logger.error.assert_not_called()

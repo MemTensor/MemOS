@@ -410,6 +410,16 @@ CONVERSATION_SEQUENCES = """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
 FROM messages WHERE project_id = %s AND conversation_key = %s"""
 
 
+# A tool reply may arrive in a later Add. Resolve only its own conversation's
+# most recent call, without reading or returning any earlier message bodies.
+PRIOR_TOOL_NAMES = """SELECT DISTINCT ON (tool_call_id) tool_call_id, tool_name
+FROM messages
+WHERE project_id = %s AND conversation_key = %s AND agent_id IS NOT DISTINCT FROM %s
+  AND role = 'assistant' AND tool_call_id = ANY(%s::text[])
+  AND source_path LIKE '/tool_calls/%%/function/arguments'
+ORDER BY tool_call_id, message_seq DESC, chunk_seq DESC"""
+
+
 LOCK_OPEN_EPISODE = f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
        e.message_seq_start, e.message_seq_end
 FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
@@ -657,11 +667,42 @@ def add_topics(where: str) -> str:
 CURRENT_SCHEMA = "SELECT current_schema()"
 
 
+def _visible_progress(schema: str, alias: str = "e") -> str:
+    """Exclude legacy Decision mirrors before counting, ranking or loading Topic facts.
+
+    Match the complete statement, never substrings. Repeated progress is scoped to
+    one Episode so a later release of the same service can be reported again.
+    """
+    table = f"{schema}.project_entries" if schema else "project_entries"
+
+    def statement(row: str) -> str:
+        return f"rtrim(regexp_replace({row}.content, '[[:space:]]+', '', 'g'), '。.!！')"
+
+    # Keep NOT EXISTS outside the OR so Postgres can use a hash anti-join on
+    # (space, statement) instead of rescanning the Topic for each Timeline row.
+    return f"""({alias}.entry_type <> 'timeline' OR NULLIF({alias}.extra->>'derived_from', '') IS NULL)
+        AND NOT EXISTS (
+            SELECT 1 FROM {table} prior
+            WHERE {alias}.entry_type = 'timeline'
+              AND prior.space_id = {alias}.space_id AND prior.status = {int(EntryStatus.ACTIVE)}
+              AND (prior.topic_ids && {alias}.topic_ids
+                   OR (cardinality({alias}.topic_ids) = 0 AND cardinality(prior.topic_ids) = 0
+                       AND prior.extra->>'episode_id' = {alias}.extra->>'episode_id'))
+              AND (prior.entry_type = 'decision' OR (
+                  prior.entry_type = 'timeline'
+                  AND NULLIF(prior.extra->>'derived_from', '') IS NULL
+                  AND NULLIF(prior.extra->>'episode_id', '') = {alias}.extra->>'episode_id'
+                  AND (prior.chat_time, prior.id) < ({alias}.chat_time, {alias}.id)))
+              AND {statement("prior")} = {statement(alias)}
+        )"""
+
+
 def add_entries(restrict_ids: bool) -> str:
     entry_filter = "AND e.id = ANY(%s)" if restrict_ids else ""
     return f"""SELECT {_ENTRY_COLS} FROM project_entries e
     WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
       AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
+      AND {_visible_progress("")}
     {entry_filter} ORDER BY e.chat_time, e.id COLLATE "C" """
 
 
@@ -976,6 +1017,17 @@ FROM project_entries WHERE space_id=%s AND entry_type='decision'
 
 EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
 
+# Joined statement IDs have no entry of their own. Resolve them even after a replacement.
+JOINED_DECISION_IDS = """SELECT id, extra->'joined_drafts' AS joined
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+AND extra->'joined_drafts' ?| %s::text[]"""
+
+APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET
+user_ids=%s, topic_ids=%s, extra=extra || %s::jsonb, version=version+1,
+update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0
+AND parent_decision_id IS NULL"""
+
 DECISION_TEXT_ROOTS = """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
 SELECT COALESCE(parent_decision_id,id) AS root
 FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
@@ -994,7 +1046,7 @@ AND ((status=0 AND id=ANY(%s::text[])) OR
 
 
 def decision_statements(*, lock: bool) -> str:
-    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids,
+    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids, topic_ids,
            version, extra->>'effective_time' AS effective_time,
            extra->'retained_history' AS retained_history,
            extra->'sources'->0->>'quote' AS quote,
@@ -1007,9 +1059,27 @@ def decision_statements(*, lock: bool) -> str:
     return statement + (" FOR UPDATE" if lock else "")
 
 
-BIND_DECISION_TOPICS = """UPDATE project_entries SET topic_ids=ARRAY(
-SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
-update_time=now() WHERE space_id=%s AND id=%s AND NOT topic_ids @> %s::text[]"""
+# Formation replays original drafts only. Follow retained IDs across successive
+# splits, including archived intermediates, without following replacement rules.
+BIND_DECISION_TOPICS = """WITH RECURSIVE lineage(id, space_id, extra) AS (
+    SELECT id, space_id, extra FROM project_entries
+    WHERE space_id=%s AND entry_type='decision' AND id=%s
+    UNION
+    SELECT child.id, child.space_id, child.extra
+    FROM lineage parent
+    CROSS JOIN LATERAL jsonb_array_elements_text(
+        parent.extra->'partial_replacement'->'retained_ids') AS link(id)
+    JOIN project_entries child ON child.id=link.id AND child.space_id=parent.space_id
+        AND child.entry_type='decision' AND child.extra->>'retained_from'=parent.id
+)
+UPDATE project_entries SET topic_ids=ARRAY(
+    SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
+    update_time=clock_timestamp()
+WHERE id IN (SELECT id FROM lineage) AND NOT topic_ids @> %s::text[]"""
+
+TOUCH_DISPUTED_DECISIONS = """UPDATE project_entries SET version=version+1,
+update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
+WHERE space_id=%s AND entry_type='decision' AND status=0 AND id=ANY(%s::text[])"""
 
 INSERT_DECISION = """INSERT INTO project_entries
 (id,space_id,topic_ids,entry_type,status,parent_decision_id,content,chat_time,user_ids,extra,embedding)
@@ -1362,6 +1432,8 @@ def entry_page(
 ) -> tuple[str, str, list[Any]]:
     params: list[Any] = [topic_id, entry_type, int(EntryStatus.ACTIVE)]
     where = "%s = ANY(e.topic_ids) AND e.entry_type = %s AND e.status = %s"
+    if entry_type == "timeline":
+        where += " AND " + _visible_progress(schema)
     where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
     return _page(_ENTRY_COLS, f"{schema}.project_entries e WHERE {where}", RECENT_ORDER, params)
 
@@ -1375,7 +1447,7 @@ def preview_entries(schema: str) -> str:
                ) AS rn
         FROM {schema}.project_entries e
         CROSS JOIN LATERAL unnest(e.topic_ids) AS owned(topic_id)
-        WHERE owned.topic_id = ANY(%s) AND e.status = %s) e
+        WHERE owned.topic_id = ANY(%s) AND e.status = %s AND {_visible_progress(schema)}) e
     WHERE e.rn <= %s
     ORDER BY e.owner_topic_id, e.entry_type, e.rn"""
 
@@ -1387,13 +1459,13 @@ def topics_by_id(schema: str) -> str:
 
 def topic_entries(schema: str) -> str:
     return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
-    WHERE e.topic_ids && %s AND e.status = %s ORDER BY e.chat_time, e.id"""
+    WHERE e.topic_ids && %s AND e.status = %s AND {_visible_progress(schema)} ORDER BY e.chat_time, e.id"""
 
 
 def _entry_visible(schema: str, alias: str) -> str:
     # Earlier Space clears could leave rows with no Topic. Check storage time,
     # since a later Add may legitimately replay a message from before the clear.
-    return f"""(cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
+    return f"""{_visible_progress(schema, alias)} AND (cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
         SELECT 1 FROM {schema}.spaces s WHERE s.id = {alias}.space_id
           AND s.clear_time >= {alias}.create_time))"""
 

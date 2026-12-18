@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.project_memory.add_evidence import text_at
 from memos.project_memory.config import all_decisions
+from memos.project_memory.decision_evidence import supporting_quotes
 from memos.project_memory.decision_prompts import GATE_QUESTIONS
 from memos.project_memory.judge import answered_yes, noul
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
@@ -55,10 +56,12 @@ AUTHORIZE_QUESTION = (
     "origin 为 adopted 时，quote 必须是成员明确采纳该 Agent 方案的原话（如“就按这个”“可以”“改为…”）；"
     "成员只是继续交代别的工作，答 no。"
 )
-# A reusable practice backed by this Episode's own execution results.
+# A supported practice may be reusable before it has been verified.
 USABLE_QUESTION = (
-    "`drafts` 里 id 为 `{draft_id}` 的经验卡，是否有可复用的做法，且做法有本段证据支持"
-    "（测试、构建、评审结果或成员确认，而不只是经验笔记里的声称）？"
+    "`drafts` 里 id 为 `{draft_id}` 的经验卡，是否给出了有本段依据、下次可执行的做法或可避开的失败尝试？"
+    "有具体依据但尚未验证的方案可作为候选，不能仅因缺少成功结果而拒绝。"
+    "只有过程、空泛建议、无依据的猜测或仅有笔记自述时答 no。"
+    "材料不全、无法判断时答 unsure。"
 )
 
 _QUESTION_CHARS = 800
@@ -88,28 +91,51 @@ def chatter(judge: Callable | None, rows: list[dict]) -> bool:
     return answer is not None and answer.is_yes
 
 
+def _agent_quotes(draft: dict) -> list[str]:
+    """Show verified adoption proposals alongside this Episode's explicit citations."""
+    citations = [
+        item.get("quote") or ""
+        for item in draft.get("agent_citations") or []
+        if isinstance(item, dict)
+    ]
+    if draft.get("origin") != "adopted" or not all_decisions():
+        return [text[:400] for text in citations[:4]]
+    # Only _draft's resolved assistant spans belong here. The member acceptance and
+    # reason quotes in the same evidence list are not Agent proposals.
+    proposals = [
+        item["quote"]
+        for item in draft.get("evidence") or []
+        if item.get("kind") == "assistant_proposal" and item.get("quote")
+    ]
+    return list(dict.fromkeys(proposals + citations))
+
+
 def decision_state(drafts: list[dict]) -> dict[str, Any]:
+    full_space = all_decisions()
+    # Review the complete length-limited Decision, including trailing exceptions.
+    content_limit = None if full_space else 400
     return {
         "drafts": [
             {
                 "id": draft["draft_id"],
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
-                "content": (draft.get("content") or "")[:400],
+                "content": (draft.get("content") or "")[:content_limit],
                 "origin": draft.get("origin") or "member",
                 **(
                     {
                         "source_message": draft.get("message_text") or draft.get("quote"),
+                        **(
+                            {"supporting_sources": supporting_quotes(draft)}
+                            if draft.get("supporting_sources")
+                            else {}
+                        ),
                         "author_name": draft.get("author_name"),
                         "author_role": draft.get("author_role"),
                     }
-                    if all_decisions()
+                    if full_space
                     else {}
                 ),
-                "agent_quotes": [
-                    (item.get("quote") or "")[:400]
-                    for item in draft.get("agent_citations") or []
-                    if isinstance(item, dict)
-                ][:4],
+                "agent_quotes": _agent_quotes(draft),
             }
             for draft in drafts
         ]
@@ -117,8 +143,7 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
 
 
 def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """Check each decision draft for a personal pick, a settled statement, and whether
-    the member's own words authorize the conclusion."""
+    """Use the admission questions for the configured Decision mode."""
     templates = (
         GATE_QUESTIONS
         if all_decisions()
@@ -138,18 +163,19 @@ def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
 def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     """The reason a decision draft does not enter memory, or None to keep it."""
     draft_id = draft["draft_id"]
-    if all_decisions() and answered_yes(answers, f"temporary:{draft_id}", default=False):
+    full_space = all_decisions()
+    if full_space and answered_yes(answers, f"temporary:{draft_id}", default=False):
         return "temporary_instruction"
     if answered_yes(answers, f"preference:{draft_id}", default=False):
         return "preference"
-    if not answered_yes(answers, f"statement:{draft_id}", default=True):
+    # A rewrite or adoption needs affirmative support from the statement judge.
+    verbatim = draft.get("origin") != "adopted" and draft.get("content") == draft.get("quote")
+    if not answered_yes(answers, f"statement:{draft_id}", default=not full_space or verbatim):
         return "not_a_decision_statement"
-    # This question keeps an explicit no out and lets a judge that did not answer (a test
-    # double, an older backend) keep the draft; an `unsure` answer still drops it, because a
-    # later Agent report must never become a team decision on a guess.
-    answer = answers.get(f"authorize:{draft_id}")
-    if answer is not None and not answer.is_yes:
-        return "member_did_not_authorize"
+    if not full_space:
+        answer = answers.get(f"authorize:{draft_id}")
+        if answer is not None and not answer.is_yes:
+            return "member_did_not_authorize"
     return None
 
 
@@ -163,17 +189,16 @@ def experience_state(drafts: list[dict], sources: list[dict]) -> dict[str, Any]:
             "content": (draft.get("content") or "")[:400],
             "card": {k: card[k] for k in EXTRACT_CARD_FIELDS if card.get(k) not in (None, "")},
         }
-        if card.get("why"):
-            # Only expose the source of this draft and the spans already resolved by S2.
-            item["quote"] = draft["quote"]
-            item["message"] = draft["message_text"][:_QUESTION_CHARS]
-            context = []
-            for ref in draft.get("context_refs", []):
-                source = messages.get(ref["message_id"])
-                if source:
-                    text = text_at(source, ref["source_path"]) or ""
-                    context.append(text[ref["start"] : ref["end"]])
-            item["context"] = context
+        # Only expose the source of this draft and the spans already resolved by S2.
+        item["quote"] = draft["quote"]
+        item["message"] = draft["message_text"][:_QUESTION_CHARS]
+        context = []
+        for ref in draft.get("context_refs", []):
+            source = messages.get(ref["message_id"])
+            if source:
+                text = text_at(source, ref["source_path"]) or ""
+                context.append(text[ref["start"] : ref["end"]])
+        item["context"] = context
         rows.append(item)
     return {"drafts": rows}
 
@@ -195,14 +220,16 @@ def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
 
 
 # A progress entry is a change someone made, not a fact the Agent read.
-TIMELINE_QUESTION = """只看 `drafts` 中 id 为 `{draft_id}` 的 content 和 quote。引文是否支持所述对象已经发生可核对的交付或任务状态变化？初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。只有要求、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。材料太短而无法区分时答 unsure。"""
+TIMELINE_QUESTION = """只看 drafts 中 id 为 `{draft_id}` 的候选。content 是否遵循用户输入的语种（参照 user_language_sample，忽略技术标识符，quote 可用不同语种），并按“对象 + 动作（+ 对象）”的自然语序陈述了 quote 能证明的已发生的交付或任务变化？
+初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。若只是决定、采纳或复述规则，没有独立执行结果，答 no。相同对象有独立交付证据时可记交付。只有时间、代码、命令、日志、解析结果、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。证据不足答 unsure。"""
 
 
-def timeline_state(drafts: list[dict]) -> dict[str, Any]:
+def timeline_state(drafts: list[dict], samples: dict[str, str] | None = None) -> dict[str, Any]:
     return {
         "drafts": [
             {
                 "id": draft["draft_id"],
+                "user_language_sample": (samples or {}).get(draft["draft_id"], ""),
                 "content": (draft.get("content") or "")[:400],
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
             }
@@ -221,5 +248,6 @@ def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
 
 
 def drop_timeline(answers: dict[str, Answer], draft: dict) -> bool:
-    """An explicit no drops the entry; unsure or no answer keeps it."""
-    return not answered_yes(answers, f"state_change:{draft['draft_id']}", default=True)
+    """An uncertain verdict is insufficient evidence of progress."""
+    answer = answers.get(f"state_change:{draft['draft_id']}")
+    return answer is not None and not answer.is_yes

@@ -351,11 +351,7 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
     assert {d["content"]: d["id"] for d in decisions()}[original["content"]] == key
     assert project_db.get_entry(key).create_time == created
     assert reader.get(scope, key)["topic_ids"] == [topic["id"]]
-    assert all(
-        event["derived_from"] in {d["id"] for d in topic["decisions"]}
-        for event in topic["timeline"]
-        if event.get("derived_from")
-    )
+    assert topic["timeline"] == []
 
 
 def test_formation_combines_staged_decisions_without_losing_either_lookup(store, project_db):

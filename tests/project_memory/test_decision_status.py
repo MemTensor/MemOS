@@ -10,7 +10,7 @@ from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import VersionConflictError, prepare_merge
 from memos.project_memory.decision_status import judge_batch
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import Scope
 from tests.project_memory import test_committed_retrieval as db
@@ -21,7 +21,11 @@ setup = db.setup
 
 @pytest.fixture(autouse=True)
 def enable(monkeypatch):
+    # These tests exercise the full-history contract unless a case opts into filtering.
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
 
 
 def event(i, day, status=0):
@@ -110,10 +114,12 @@ def commit(store, changes):
         return commit_changeset(cur, eid, changes, key=eid + ":1")
 
 
-def prepare(store, plan, answer):
+def prepare(store, plan, answer, *, screen=None):
     hub = Mock()
+    hub.judge.side_effect = screen
     hub.write.side_effect = lambda scope, prompt, x: {
-        "updates": answer(x["existing_decisions"], x["new_decisions"][0]["id"])
+        "updates": answer(x["existing_decisions"], x["new_decisions"][0]["id"]),
+        "partial_replacements": [],
     }
     changes = prepare_merge(hub, plan, store=store)
     hub.write.assert_called_once()
@@ -124,8 +130,23 @@ def active(old, new):
     return [change(new, 0)]
 
 
-def test_staged_conflict_resolution_and_retrieval(setup):
+@pytest.mark.parametrize("select", [False, True])
+def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
     store, _, retrieval, tenant, space, _ = setup
+    screens = []
+
+    def screen(scope, state, questions):
+        assert scope == "dec.select"
+        (draft,) = state["incoming"]
+        (root,) = draft["candidates"]
+        key = draft["id"]
+        pair = f"{key}:{root}"
+        assert set(questions) == {key, pair}
+        screens.append(len(state["objections"]))
+        code = "resolve" if state["objections"] else "conflict"
+        return {key: Answer(key, "matched"), pair: Answer(pair, f"{code}:{root}.c1")}
 
     def conflict(old, new):
         assert [x["status"] for x in old] == [0]
@@ -137,9 +158,10 @@ def test_staged_conflict_resolution_and_retrieval(setup):
 
     for day, answer in enumerate([active, conflict, resolve], 1):
         plan = stage(store, space, str(day), day, f"pool size {day}")
-        changes = prepare(store, plan, answer)
+        changes = prepare(store, plan, answer, screen=screen)
         commit(store, changes)
         commit(store, changes)
+    assert screens == ([0, 1] if select else [])
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT * FROM project_entries WHERE space_id=%s ORDER BY chat_time", (space,))
         rows = cur.fetchall()
@@ -353,7 +375,6 @@ def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(
             {
                 "temporary:one": "yes",
                 "temporary:team": "no",
-                "authorize:team": "yes",
                 "statement:team": "yes",
                 "preference:team": "no",
             },
@@ -642,6 +663,135 @@ def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, sem
     assert [len(h.entries) for h in hits if h.group == "topics"] == [6]
     assert search.call_count == 2
     assert search.call_args.kwargs["entry_types"] == ["decision"]
+
+
+def test_new_objection_invalidates_stale_parent_edit(setup):
+    from memos.project_dbs.exceptions import UpdateConflictError
+
+    store, _, _, _, space, db = setup
+    plan = stage(store, space, "rule", 1, "Use a 30 second timeout.")
+    changes = prepare(store, plan, active)
+    commit(store, changes)
+    key = next(iter(changes["decision_batch"]["rows"]))
+    before = db.get_entry(key)
+    objection = stage(store, space, "objection", 2, "I object to the 30 second timeout.")
+    changes = prepare(store, objection, lambda old, n: [change(n, 2, old[0]["id"])])
+    commit(store, changes)
+    commit(store, changes)
+    with pytest.raises(UpdateConflictError):
+        db.update_decision(key, before.update_time, "Use a 45 second timeout.")
+    current = db.get_entry(key)
+    assert len(current.conflicts) == 1
+    assert current.version == before.version + 1
+    assert current.update_time > before.update_time
+    db.update_decision(key, current.update_time, "Use a 45 second timeout.")
+    assert not db.get_entry(key).conflicts
+
+
+def test_formation_files_retained_descendants_and_preserves_detail(setup, monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.project_memory import test_add_runtime as queue
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
+    store, _, retrieval, tenant, space, project_db = setup
+    hub = queue._staging_hub()
+    base = hub.write.side_effect
+    first = "All APIs have a 30 second timeout."
+    payment = "Payment APIs have a 60 second timeout."
+    search = "Search APIs have a 15 second timeout."
+    rest = "Non-payment APIs have a 30 second timeout."
+    final = "APIs except payment and search have a 30 second timeout."
+    splits = {payment: (first, rest), search: (rest, final)}
+
+    def write(scope, prompt, inputs):
+        if scope != "dec.status":
+            return base(scope, prompt, inputs)
+        (new,) = inputs["new_decisions"]
+        key = new["id"]
+        if new["content"] not in splits:
+            return {"updates": [change(key, 0)], "partial_replacements": []}
+        parent, remaining = splits[new["content"]]
+        prior = next(r["id"] for r in inputs["existing_decisions"] if r["content"] == parent)
+        return {
+            "updates": [change(key, 0), change(prior, 1, key)],
+            "partial_replacements": [
+                {
+                    "old_id": prior,
+                    "replaced_by": [key],
+                    "retained": [
+                        {
+                            "ref": "R1",
+                            "content": remaining,
+                            "old_quote": first,
+                            "change_quotes": [{"id": key, "quote": new["quote"]}],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    hub.write.side_effect = write
+
+    def review(scope, state, questions):
+        return {k: Answer(k, "yes") for k in questions} if scope == "dec.retained" else {}
+
+    hub.judge.side_effect = review
+    runtime = queue._runtime(store, project_db, hub, formation_count=4)
+    for i, text in enumerate([first, payment, search, "Set the connection pool size to 8."]):
+        user = f"member-{i}"
+        task = runtime.accept(
+            SimpleNamespace(
+                user_id=user,
+                space_ids=[space],
+                messages=[{"message_id": user, "role": "user", "content": text}],
+            )
+        )["task_id"]
+        queue._drain(runtime)
+        assert runtime.status(task, user)["status"] == "completed"
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT id,content,topic_ids FROM project_entries WHERE entry_type='decision'")
+        rows = {r["content"]: r for r in cur.fetchall()}
+    assert len(rows[first]["topic_ids"]) == 1
+    assert rows[final]["topic_ids"] == rows[rest]["topic_ids"] == rows[first]["topic_ids"]
+    detail = retrieval.get(Scope(tenant, (space,)), rows[final]["id"])
+    assert detail["content"] == final
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT extra->'rank' AS rank FROM topics")
+        assert cur.fetchone()["rank"]["active_decisions"] == 16
+
+
+def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
+    store, _, _, _, space, _ = setup
+
+    def publish(eid, day, text, answer):
+        plan = stage(store, space, eid, day, text)
+        topic = {
+            "id": eid,
+            "space_id": space,
+            "version": None,
+            "topic_name": eid,
+            "topic_summary": text,
+            "topic_description": "",
+        }
+        plan["staging"] = None
+        plan["assignments"] = [{"topic": topic, "episodes": [plan.pop("staging_episode")]}]
+        return commit(store, prepare(store, plan, answer))["topic_ids"][0]
+
+    def ranks():
+        with store.transaction(readonly=True) as cur:
+            cur.execute("SELECT id, extra->'rank' AS rank FROM topics")
+            return {r["id"]: r["rank"]["active_decisions"] for r in cur.fetchall()}
+
+    original = publish("old", 1, "Set pool size to 8.", active)
+    assert ranks() == {original: 4}
+    revised = publish(
+        "new",
+        2,
+        "Increase pool size to 16.",
+        lambda old, n: [change(n, 0), change(old[0]["id"], 1, n)],
+    )
+    assert ranks() == {original: 0, revised: 4}
 
 
 def test_full_mixed_topic_reranks_without_adding_slots(setup, monkeypatch):

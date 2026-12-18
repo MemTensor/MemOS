@@ -19,7 +19,7 @@ the job and calls save(tx, job, result). Rules for a step:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 
@@ -33,6 +33,8 @@ class StepResult:
     """What run hands to save; steps subclass it to carry their business data."""
 
     target: AddStage  # stage to advance to, above job.stage
+    # Fields of the stage_done log: save fills them, the Worker logs them once committed.
+    log_fields: dict[str, Any] = field(default_factory=dict)
     # ... to be supplemented
 
 
