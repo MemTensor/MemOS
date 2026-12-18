@@ -260,3 +260,88 @@ def test_focused_search_preserves_scope_and_falls_back_on_timeout():
         call("cursor", ["s"], query, top_k=20, filters=filters),
         call("cursor", ["s"], "for build tools", top_k=20, filters=filters),
     ]
+
+
+def test_evidence_keeps_conditions_conflicts_and_other_conversations():
+    from types import SimpleNamespace
+
+    from memos.project_memory.retrieval import _discount_echoes
+    from memos.project_memory.store import Hit
+
+    text = "Keep signed builds."
+    source = SimpleNamespace(conversation_id="a", message_id="m", episode_id="e", quote=text)
+    decision = SimpleNamespace(
+        id="d", space_id="s", content=text, conflicts=[], extra=SimpleNamespace(sources=[source])
+    )
+    hit = Hit("decisions", {"id": "d"}, 1, decision=decision)
+    msg = {"conversation_id": "a", "message_id": "m", "content": text, "relativity": 0.8}
+    episode = {"space_id": "s", "id": "e", "content": text, "relativity": 0.9}
+    partial = dict(msg, content=text + " Except for previews.")
+    other = dict(msg, conversation_id="b")
+    result = {
+        "decisions": [{"id": "d", "relativity": 0.9, "status": 0}],
+        "messages": [msg.copy(), partial, other],
+        "episodes": [episode.copy(), dict(episode, space_id="t")],
+    }
+
+    def rank(query="release process"):
+        _discount_echoes(result, [Hit("topics", {}, 1, entries=(hit,))], 1, 0.45, query)
+
+    decision.conflicts = ["open"]
+    rank()
+    assert result["messages"][0] == msg and len(result["episodes"]) == 2
+    decision.conflicts = []
+    result["decisions"].insert(0, {"id": "another", "relativity": 1.0, "status": 0})
+    rank()
+    assert len(result["messages"]) == 3
+    result["decisions"].pop(0)
+    rank("Keep signed builds.")
+    assert result["messages"][0] == msg and result["episodes"][0] == episode
+    rank()
+    assert result["messages"] == [partial, other]
+    assert partial["content"].endswith("Except for previews.")
+    assert 0.45 <= partial["relativity"] < other["relativity"] == 0.8
+    source.quote = "Retain all signed releases."
+    near = dict(msg, content=source.quote)
+    result["messages"] = [near]
+    rank()
+    assert result["messages"] == [near]
+    assert 0.45 <= near["relativity"] < 0.8
+    assert result["episodes"] == [dict(episode, space_id="t")]
+
+
+def test_mmr_keeps_original_ranking_if_no_similarity_and_preserves_objections():
+    from types import SimpleNamespace
+
+    from memos.project_memory.store import _diverse_entries
+
+    def row(key, score):
+        return (score, 0, {"id": key, "kind": "decision", "entry": SimpleNamespace(conflicts=[])})
+
+    rows = [row("a", 0.9), row("b", 0.89), row("c", 0.86)]
+    assert _diverse_entries(rows, 2, {}) == rows
+    # Similarities above 0.7 can break a near tie within a single Topic.
+    assert _diverse_entries(rows, 2, {("a", "b"): 0.8}) == [rows[0], rows[2], rows[1]]
+    assert _diverse_entries(rows, 2, {("a", "b"): 0.7}) == rows
+    rows[1][2]["entry"].conflicts.append("open")
+    assert _diverse_entries(rows, 2, {("a", "b"): 0.99}) == rows
+
+
+def test_mmr_skip_large_pool_and_preserve_order_on_timeout():
+    from unittest.mock import Mock
+
+    from memos.project_dbs.exceptions import QueryAbortedError
+    from memos.project_memory.store import RetrievalStore
+
+    db = Mock()
+    store = RetrievalStore(db)
+    rows = [(1.0, 0, {"id": str(i)}) for i in range(65)]
+    original = rows.copy()
+    store._diversify(None, [(rows, 6)], ["s"])
+    db.savepoint.assert_not_called()
+    assert rows == original
+    rows.pop()
+    db.savepoint.side_effect = QueryAbortedError("timeout")
+    store._diversify(None, [(rows, 6)], ["s"])
+    db.savepoint.assert_called_once()
+    assert rows == original[:-1]

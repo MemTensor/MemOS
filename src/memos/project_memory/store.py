@@ -68,6 +68,8 @@ class Hit:
     current_session: bool = False
     bucket: dict | None = None
     entries: tuple["Hit", ...] = ()
+    # Private evidence for the selected family only. Never put quotes in the response.
+    decision: Decision | None = None
 
     @property
     def key(self) -> tuple:
@@ -125,6 +127,7 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
             cur, spaces, query, top_k=params["entry_candidates"],
             per_topic=params.get("per_topic", _ENTRY_TOPIC_LIMIT),
             entry_types=params["entry_types"], conversation_id=session, filters=params["filters"],
+            topic_ids=params.get("topic_ids"),
         )  # fmt: skip
         return [_entry_row(hit, semantic) for hit in hits]
     raise ValueError(f"Unknown recall lane {kind}")
@@ -166,6 +169,51 @@ def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
         and row["id"] not in seen
         and (not semantic or 1 - row["measure"] >= _MIN_ENTRY_SIMILARITY)
     )
+
+
+def _extend_mixed_topics(db, cur, params, rows, *, semantic):
+    """Only mixed, full Topics can hide Decisions behind other entry types."""
+    counts = Counter(r["group_id"] for r in rows if r["group_id"])
+    topics = {
+        r["group_id"]
+        for r in rows
+        if r["kind"] != "decision" and counts[r["group_id"]] >= _ENTRY_TOPIC_LIMIT
+    }
+    if not topics:
+        return
+    extra = {**params, "entry_types": ["decision"], "topic_ids": sorted(topics)}
+    with db.savepoint(cur, budget(45)):
+        candidates = _ranked(db, cur, "entry", extra, semantic=semantic)
+    seen = {r["id"] for r in rows}
+    for row in candidates:
+        if row["id"] in seen or row["group_id"] not in topics:
+            continue
+        if semantic and 1 - row["measure"] < _MIN_ENTRY_SIMILARITY:
+            continue
+        seen.add(row["id"])
+        rows.append(row)
+
+
+def _diverse_entries(rows, limit, similarities):
+    """Select into the existing slots. Keep original scores and stable ties."""
+    if not similarities or not 0 < limit < len(rows):
+        return rows
+    pool = list(rows)
+    selected = []
+    penalty = defaultdict(float)
+    while len(selected) < limit:
+        best = max(pool, key=lambda r: r[0] * (1 - 0.2 * penalty[r[2]["id"]]))
+        pool.remove(best)
+        selected.append(best)
+        for _, _, other in pool:
+            if other["kind"] == "decision" and other["entry"].conflicts:
+                continue
+            key = other["id"]
+            cosine = similarities.get(tuple(sorted((key, best[2]["id"]))), 0)
+            # Only discount close neighbours. Two decisions from the same
+            # message can express unrelated obligations.
+            penalty[key] = max(penalty[key], (cosine - 0.7) / 0.3)
+    return selected + pool
 
 
 def _rank_topics(lexical, semantic, session):
@@ -607,6 +655,34 @@ class RetrievalStore:
         with self.db.transaction(budget(240)) as cur:
             return self._topics(cur, params, session, threshold)
 
+    def _diversify(self, cur, groups, spaces):
+        # Bound the pairwise work across the entire request. Only read IDs
+        # already authorized and above threshold, within their own Space.
+        ids = list(dict.fromkeys(row["id"] for rows, _ in groups for _, _, row in rows))
+        if not ids or len(ids) > 64:
+            return
+        try:
+            with self.db.savepoint(cur, budget(25)), self._evidence_cursor(cur) as evidence:
+                evidence.execute(
+                    """WITH candidates AS MATERIALIZED (
+                        SELECT id, space_id, embedding FROM project_entries
+                        WHERE space_id = ANY(%s) AND id = ANY(%s)
+                          AND status = 0 AND embedding IS NOT NULL
+                    )
+                    SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine
+                    FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id""",
+                    (spaces, ids),
+                )
+                similarities = {
+                    tuple(sorted((pair["lhs"], pair["rhs"]))): pair["cosine"]
+                    for pair in evidence
+                    if 0.7 < pair["cosine"] <= 1
+                }
+        except QueryAbortedError:
+            return
+        for rows, limit in groups:
+            rows[:] = _diverse_entries(rows, limit, similarities)
+
     def _topics(self, cur, params, session, threshold):
         text, vec, partial = _search_rows(self.db, cur, "topic", params)
         roots = {r["id"]: (score, rank, r) for score, rank, r in _rank_topics(text, vec, session)}
@@ -621,6 +697,10 @@ class RetrievalStore:
                     _extend_unfiled_decisions(self.db, cur, params, rows, semantic=semantic)
                 except QueryAbortedError:
                     partial = True  # Preserve the ordinary mixed results on timeout.
+                try:
+                    _extend_mixed_topics(self.db, cur, params, rows, semantic=semantic)
+                except QueryAbortedError:
+                    partial = True
         ranked = _rank_topics(text, vec, session)
         unfiled = []
         for score, rank, row in ranked:
@@ -648,6 +728,18 @@ class RetrievalStore:
                 )
             }
         )
+        limit = params["unfiled_decision_limit"]
+        if limit:
+            groups = [(entries[tid], _ENTRY_TOPIC_LIMIT) for tid in ids]
+            groups.append((unfiled, limit - len(ids)))
+            competing = []
+            for rows, slots in groups:
+                if 0 < slots < len(rows) and rows[slots][0] >= threshold:
+                    rows[:] = [r for r in rows if r[0] >= threshold]
+                    if any(r[2]["kind"] == "decision" for r in rows):
+                        competing.append((rows, slots))
+            if competing:
+                self._diversify(cur, competing, params["spaces"])
         self._fill_submitters(
             (
                 row["entry"]
@@ -662,7 +754,12 @@ class RetrievalStore:
             topic = topics[tid]
             score, rank, _ = priority(tid)
             related = tuple(
-                Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
+                Hit(
+                    row["kind"] + "s",
+                    _search_entry(row["entry"], topic, strength),
+                    entry_rank,
+                    decision=row["entry"] if row["kind"] == "decision" else None,
+                )
                 for strength, entry_rank, row in entries[tid][:_ENTRY_TOPIC_LIMIT]
                 if strength >= threshold
             )
@@ -706,6 +803,7 @@ class RetrievalStore:
                         row["entry"], SimpleNamespace(space_id=row["space_id"]), strength
                     ),
                     entry_rank,
+                    decision=row["entry"] if row["kind"] == "decision" else None,
                 )
             )
         return hits, partial

@@ -792,3 +792,58 @@ def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
         lambda old, n: [change(n, 0), change(old[0]["id"], 1, n)],
     )
     assert ranks() == {original: 0, revised: 4}
+
+
+def test_full_mixed_topic_reranks_without_adding_slots(setup, monkeypatch):
+    store, _, retrieval, tenant, space, project = setup
+    topic = db._commit(
+        store,
+        space,
+        "filed",
+        "Deployment",
+        {
+            "id": "topic",
+            "space_id": space,
+            "version": None,
+            "topic_name": "Deployment",
+            "topic_summary": "",
+            "topic_description": "",
+        },
+    )
+    # Equal text scores. Six similar events win by ID unless the Decision
+    # is pulled into the pool and the old events compete for the same slots.
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO project_entries
+                (id, space_id, topic_ids, entry_type, content, chat_time, embedding)
+                SELECT 'event' || n, %s, %s, 'timeline','release complete',now(),'[1,0,0]'::vector
+                FROM generate_series(1,6) n""",
+            (space, [topic]),
+        )
+        cur.execute(
+            """INSERT INTO project_entries
+                (id, space_id, topic_ids, entry_type, content, chat_time, embedding)
+                VALUES ('rule', %s, %s, 'decision','release signoff',now(),'[0,1,0]'::vector)""",
+            (space, [topic]),
+        )
+
+    def selected():
+        (hit,) = db._recall(retrieval, tenant, space, "release")
+        assert len(hit.entries) == 6
+        return {h.data["id"] for h in hit.entries}
+
+    assert "rule" in selected()
+    from memos.project_dbs.exceptions import QueryAbortedError
+
+    original = project.search_entries_by_fulltext
+
+    def timeout(*args, **kwargs):
+        if kwargs.get("topic_ids"):
+            raise QueryAbortedError("busy")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(project, "search_entries_by_fulltext", timeout)
+    assert "rule" not in selected()
+    monkeypatch.setattr(project, "search_entries_by_fulltext", original)
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    assert "rule" not in selected()
