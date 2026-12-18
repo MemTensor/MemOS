@@ -324,7 +324,28 @@ def _write_topics(
             base = committed.get(tid)
             if not base:
                 raise EpisodeFenceError("Missing attached Topic")
-            stale = "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base)
+            # A recalled Topic can carry a new vector without proposing any header text.
+            # Never install that vector after a concurrent edit to any of its inputs.
+            old = edit.get("basis") or edit["topic"]
+            renamed = old.get("topic_name") != base.get("topic_name")
+            if "metadata_basis" not in edit and (
+                renamed or metadata_basis(old) != metadata_basis(base)
+            ):
+                edit.pop("embedding", None)
+                edit["overview_done"] = True
+                continue
+            stale = "metadata_basis" in edit and (
+                renamed or edit["metadata_basis"] != metadata_basis(base)
+            )
+            if (
+                base.get("extra", {}).get("topic_embedding_model_id")
+                or base.get("embedding_model_id")
+            ) and not edit.get("embedding_model_id"):
+                edit.pop("embedding", None)
+            if "metadata_basis" in edit and "EMBEDDING_UNAVAILABLE" in changeset.get(
+                "warnings", []
+            ):
+                edit["metadata_failed"] = True
             missing = (
                 base.get("embedding")
                 and not edit.get("embedding")
