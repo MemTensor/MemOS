@@ -709,3 +709,132 @@ def test_formation_planning_failure_cannot_loop_across_scans(store, project_db):
     count = [c.args[0] for c in hub.write.call_args_list].count("episode.formation")
     assert count == 3
     assert _runtime(store, project_db, _staging_hub()).flush("test")["formation"]["ran"]
+
+
+def test_two_spaces_eighty_messages_publish_five_topics(
+    store, project_db, monkeypatch, record_property
+):
+    from collections import Counter
+    from datetime import datetime, timezone
+
+    from memos.project_memory.judge import Answer
+    from tests.project_memory.helpers import decision_gate
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
+    labels = [
+        "商户退款对账服务",
+        "收银台验收清单",
+        "退货回执校验器",
+        "跨境结算差异日报",
+        "入账异常值班手册",
+    ]
+    hub = model_hub()
+
+    def judge(scope, state, questions):
+        if scope == "episode.gate.decision":
+            answers = decision_gate(questions)
+            answers.update({k: Answer(k, "no") for k in questions if k.startswith("temporary:")})
+            return answers
+        return {k: Answer(k, "no") for k in questions}
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.summary" or scope.startswith("episode.extract."):
+            rows = inputs["episode"]
+            return extract_reply(
+                scope,
+                {
+                    "episode_summary": rows[0]["content"].split("，")[0],
+                    "drafts": [
+                        {
+                            "kind": "decision",
+                            "message_id": r["id"],
+                            "quote": r["content"],
+                            "content": r["content"],
+                        }
+                        for r in rows
+                    ],
+                },
+            )
+        if scope == "dec.status":
+            return {
+                "updates": [
+                    {"id": r["id"], "status": 0, "reason": "独立规则"}
+                    for r in inputs["new_decisions"]
+                ],
+                "partial_replacements": [],
+            }
+        if scope == "episode.formation":
+            return {
+                "clusters": [
+                    {
+                        "episode_ids": [
+                            r["id"] for r in inputs["episodes"] if name in r["summary"]
+                        ],
+                        "name": name,
+                        "deliverable": name,
+                        "independently_deliverable": True,
+                        "affects_existing_decisions": False,
+                    }
+                    for name in labels
+                ]
+            }
+        if scope == "episode.assign":
+            return {"attachments": []}
+        if scope == "episode.metadata":
+            return {"summary": "验收规则", "description": "已确定本批验收规则。"}
+        raise AssertionError(scope)
+
+    hub.judge.side_effect = judge
+    hub.write.side_effect = write
+    runtime = _runtime(store, project_db, hub)
+    with store.transaction() as cur:
+        cur.execute("INSERT INTO spaces(id,space_name,project_id) VALUES ('twin','T','project')")
+    tasks = {}
+    started = time.monotonic()
+    for i, space in enumerate(("test", "twin")):
+        messages = [
+            {
+                "message_id": f"{space}-{n}",
+                "role": "user",
+                "content": f"{labels[n // 16]}，第{n % 16 + 1}项验收必须提交留档记录。",
+                "chat_time": (
+                    datetime(2026, 12, 17, tzinfo=timezone.utc) + timedelta(seconds=n + i * 8)
+                ).isoformat(),
+            }
+            for n in range(80)
+        ]
+        result = runtime.accept(
+            SimpleNamespace(
+                user_id="member",
+                project_id="project",
+                session_id=f"conversation-{space}",
+                space_ids=[space],
+                messages=messages,
+            )
+        )
+        tasks[space] = result["task_id"]
+        assert result["status"] == "running"
+        runtime.acceptance.close_open(space, None)
+    runs = _drain(runtime)
+    published = set()
+    for space, task in tasks.items():
+        state = runtime.status(task, "member")
+        assert state["status"] == "completed", state
+        assert not state["memory_views"]["project"]["memory_ids"]
+        assert len(store.read_staged(space)) == 10
+        formed = runtime.flush(space)
+        assert formed["formation"]["ran"], formed
+        after = runtime.status(task, "member")["memory_views"]["project"]
+        ids = set(after["memory_ids"])
+        assert len(ids) == 5 and not ids.intersection(published)
+        published.update(ids)
+        rows = project_db.get_topics_detail(None, list(ids))
+        assert {r.topic_name for r in rows} == set(labels)
+        assert all(r.space_id == space and len(r.decisions) == 16 for r in rows)
+    calls = Counter(c.args[0] for c in hub.write.call_args_list + hub.judge.call_args_list)
+    record_property("calls", str(dict(calls)))
+    record_property("runs", runs)
+    record_property("seconds", time.monotonic() - started)
+    assert calls["dec.status"] == 20 and runs == 80
