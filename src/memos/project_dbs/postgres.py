@@ -1108,7 +1108,25 @@ class PostgresProjectDB(BaseProjectDB):
                 params,
             )
             row = cur.fetchone()
-        return self._job(row) if row else None
+            if not row:
+                return None
+            job = self._job(row)
+            if (
+                stage == AddStage.ORGANIZE_ENTRIES
+                and job.organize_result
+                and getattr(job.organize_result, "s4_expirations", 0) >= MAX_JOB_ATTEMPTS
+            ):
+                # Same row lock and transaction as the claim. No new worker is dispatched.
+                cur.execute(sql.expire_entry_job(self.schema), (job.episode_id, token))
+                return None
+            return job
+
+    def renew_entry_job(self, job: AddJob, lease: timedelta) -> None:
+        """A stale token can neither resurrect an expired lease nor extend its successor."""
+        if job.stage != AddStage.ORGANIZE_ENTRIES or lease <= timedelta(0):
+            raise ValueError("An entry renewal requires S4 and a positive lease")
+        with self._tx() as cur:
+            _update_held_job(cur, job, sql.renew_entry_job(self.schema), (lease,))
 
     def advance_job(self, cur: Any | None, job: AddJob, target_stage: AddStage) -> None:
         if AddStage(target_stage) <= job.stage:

@@ -1882,10 +1882,16 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # The stage is a literal, not a parameter, so the plan uses the partial claim index.
     # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
     # only that it failed), so later Episodes of its conversation wait on it at the failed
-    # stage and above. An expired lease is claimed again without counting as a failure;
+    # stage and above, except that a terminal S4 no longer blocks its successor.
     # SKIP LOCKED keeps claims apart. user_inflight_limit caps how many jobs one user
     # holds at once, so a bulk import cannot occupy every thread.
     gate = ""
+    expiration = ""
+    if stage == AddStage.ORGANIZE_ENTRIES:
+        expiration = """organize_result = CASE WHEN j.lease_until IS NULL THEN j.organize_result
+            ELSE COALESCE(j.organize_result,'{}'::jsonb) || jsonb_build_object(
+                's4_expirations',COALESCE((j.organize_result->>'s4_expirations')::int,0)+1)
+            END,"""
     if stage != AddStage.EXTRACT:
         # The previous Episode is the one episodes.previous_episode_id names.
         gate = f"""JOIN {schema}.episodes e ON e.id = j.episode_id
@@ -1893,7 +1899,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
             WHERE (p.episode_id IS NULL
                    OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
                    OR (p.stage = {int(AddStage.FAILED)}
-                       AND COALESCE(p.failed_stage, 0) > {int(stage)}))
+                       AND COALESCE(p.failed_stage, 0) > {min(int(stage), 3)}))
               AND"""
     busy_cte = ""
     busy_filter = ""
@@ -1914,7 +1920,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
         ORDER BY j.accept_time, j.episode_id
         LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
     UPDATE {schema}.add_jobs j
-    SET lease_token = %(token)s, lease_until = now() + %(lease)s, update_time = now(),
+    SET {expiration} lease_token = %(token)s, lease_until = now() + %(lease)s, update_time = now(),
         stage_events = j.stage_events || jsonb_build_object(
             'event', 'claimed', 'at', clock_timestamp(),
             'stage', %(label)s::text, 'attempt', j.attempt,
@@ -1926,6 +1932,22 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
 
 _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
     AND lease_until > now()"""
+
+
+def renew_entry_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs SET lease_until=clock_timestamp()+%s
+        WHERE episode_id=%s AND stage=%s AND lease_token=%s AND lease_until>clock_timestamp()"""
+
+
+def expire_entry_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+        SET stage=6, failed_stage=4, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
+            error=jsonb_build_object('reason','LEASE_EXPIRED','message','项目记忆整理失败',
+               'origin',jsonb_build_object('stage','organize_entries','episode_id',episode_id)),
+            stage_events=(stage_events - -1) || jsonb_build_object('event','finished',
+               'stage','failed','at',clock_timestamp(),'attempt',attempt,
+               'detail',jsonb_build_object('outcome','failed','reason','LEASE_EXPIRED'))
+        WHERE episode_id=%s AND stage=4 AND lease_token=%s"""
 
 
 def advance_job(schema: str) -> str:
