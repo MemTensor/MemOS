@@ -110,7 +110,7 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
     from types import SimpleNamespace
 
     from memos.project_memory.add_commit import commit_formation
-    from memos.project_memory.add_merge import VersionConflictError, attach_metadata, prepare_merge
+    from memos.project_memory.add_merge import attach_metadata, prepare_merge
     from memos.project_memory.add_queue.steps.entries import EntryStep
     from memos.project_memory.add_runtime import EpisodeAddRuntime
     from tests.project_memory.test_add_metadata import Writer
@@ -141,8 +141,17 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
             return commit_formation(store, edit)
         return commit(store, "one", edit)
 
-    with pytest.raises(VersionConflictError, match="overview"):
-        finish()
+    pending = finish()
+    assert pending["pending_overviews"] == [old["id"]]
+    (saved,) = store.read_topics("space")
+    assert saved["embedding"] == "[1,0,0]"
+    assert len(saved["timeline"]) == 1
+    assert not saved["extra"].get("committed_at")
+    if standalone:
+        (attached,) = pending_formation_plans(store)
+    else:
+        attached = store.load_episode("one")["topic_plan"]
+    assert attached["assignments"][0]["episodes"][0]["drafts"][0]["committed"]
     assert store.read_topics("space")[0]["topic_description"] == "联调通过。"
 
     runtime = EpisodeAddRuntime(

@@ -421,6 +421,8 @@ def prepare_merge(
                 "append": append,
                 **({"topicless": True} if is_unfiled else {}),
                 **({"metadata_basis": metadata_basis(basis)} if metadata else {}),
+                **({"metadata_failed": True} if assignment.get("metadata_failed") else {}),
+                **({"overview_done": True} if assignment.get("overview_done") else {}),
             }
         )
         if modifies_entries or basis.get("version") is None or out["formation"]:
@@ -735,7 +737,12 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
     After S4 reloads, regenerate only stale assignments or plans without a known baseline.
     """
     if all(
-        a.get("metadata") and a.get("metadata_basis") == metadata_basis(a["topic"])
+        a.get("overview_done")
+        or (
+            a.get("metadata")
+            and not a.get("metadata_failed")
+            and a.get("metadata_basis") == metadata_basis(a["topic"])
+        )
         for a in plan["assignments"]
     ):
         return plan
@@ -749,7 +756,11 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
     for assignment, group in zip(out["assignments"], groups, strict=True):
         topic = assignment["topic"]
         basis = metadata_basis(topic)
-        if assignment.get("metadata") and assignment.get("metadata_basis") == basis:
+        if assignment.get("overview_done") or (
+            assignment.get("metadata")
+            and not assignment.get("metadata_failed")
+            and assignment.get("metadata_basis") == basis
+        ):
             continue
         assignment["metadata_basis"] = basis
         pending = [
@@ -762,6 +773,10 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
         assignment["metadata"], warning = topic_metadata(
             hub, topic, group["episodes"], limits, pending=pending, scores=scores[topic["id"]]
         )
+        if warning and warning.startswith("METADATA_FALLBACK:"):
+            assignment["metadata_failed"] = True
+        else:
+            assignment.pop("metadata_failed", None)
         if "topic_updates" in out:
             out["topic_updates"][topic["id"]] = assignment["metadata"].copy()
         if warning and warning not in warnings:

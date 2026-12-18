@@ -317,6 +317,22 @@ def _write_topics(
     # Attached plans commit their entries by lanes, without the Topic version fence, and the
     # summary and description S3 put in the plan.
     lanes = bool(changeset.get("attachment") or unfiled)
+    if lanes:
+        for edit in updates:
+            tid = edit["topic"]["id"]
+            base = committed.get(tid)
+            if not base:
+                raise EpisodeFenceError("Missing attached Topic")
+            stale = "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base)
+            missing = (
+                base.get("embedding")
+                and not edit.get("embedding")
+                and metadata_basis(base) != metadata_basis(edit["topic"])
+            )
+            if stale or missing or edit.get("metadata_failed"):
+                changeset.setdefault("pending_overviews", []).append(tid)
+                edit.pop("embedding", None)
+                edit["overview_done"] = True
     if unfiled:
         for edit in edits:
             if (
@@ -364,7 +380,16 @@ def _write_topics(
         # the conclusions and lessons are readable and recallable before Formation.
         create = build_create(edit["topic"], vectors=edit.get("item_embeddings"))
         write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
+    blocked = set(changeset.get("pending_overviews", []))
+    failed_ids = {key for f in failures for key in f["entry_ids"]}
+    failed_episodes = {
+        item.get("episode_id")
+        for item in changeset.get("draft_entries", {}).values()
+        if failed_ids.intersection(item["entries"])
+    }
     for edit in edits:
+        if failed_episodes.intersection(edit["episode_ids"]):
+            blocked.add(edit["topic"]["id"])
         vector = edit.get("embedding")
         model = edit.get("embedding_model_id") if vector is not None else None
         marks = {"last_commit_key": key, "embedding_model_id": model}
@@ -378,7 +403,13 @@ def _write_topics(
             if vector is not None:
                 # The header vector was written with the entries, under the same model.
                 marks["topic_embedding_model_id"] = model
-        mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
+        mark_topics(
+            cursor,
+            [ids[edit["topic"]["id"]]],
+            marks,
+            committed=edit["topic"]["id"] not in blocked
+            and edit["topic"]["id"] not in changeset.get("recalled_topic_ids", []),
+        )
     if batch := changeset.get("decision_batch"):
         # The ordinary writer ranked its Topics before the Space-wide changes.
         # A replacement may also retire an entry in a different Topic.
@@ -443,7 +474,7 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise VersionConflictError("A target Topic changed while preparing this Episode")
     # Both Add paths hold the Space lock. A changed overview must be regenerated
     # outside the transaction; unrelated entry writes do not invalidate this proposal.
-    if "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
+    if not lanes and "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
         raise VersionConflictError("Topic overview changed before commit")
     vectors = edit.get("item_embeddings")
     if lanes and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
@@ -458,6 +489,8 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         embedding=edit.get("embedding"),
         keep_new_ids=lanes,
     )
+    if lanes and edit.get("overview_done"):
+        update.topic_summary = update.topic_description = update.embedding = None
     if lanes and not vectors:
         _retain_vectors(cursor, update)
     return update
@@ -776,6 +809,10 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         _fence(scope, row["accept_time"])
         _assert_witnesses(cursor, row)
     ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
+    if attached and changeset.get("pending_overviews"):
+        return _partial(
+            cursor, current["topic_plan"], changeset, failures, episode_id, "topic_plan"
+        )
     if attached:
         _receipt_moved(cursor, changeset, ids, now, skip=current["id"], failures=failures)
     else:
@@ -797,6 +834,20 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
             sql.MERGE_ORGANIZE_RESULT, (json_value({"entries_failed": failures}), episode_id)
         )
     return receipt
+
+
+def _partial(cursor, plan, changes, failures, owner, field):
+    from .entry_progress import advance_plan
+
+    remaining = advance_plan(plan, changes, failures)
+    cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({field: remaining}), owner))
+    return {
+        "topic_ids": [],
+        "entries_failed": failures,
+        "remaining_plan": remaining,
+        "pending_overviews": changes.get("pending_overviews", []),
+        "metadata_failed": any(e.get("metadata_failed") for e in changes["topics"]),
+    }
 
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
@@ -836,8 +887,15 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         if attachment:
             # Detached Formation has no repair job. Its existing retry loop must re-read
             # stale rows before any temporary cards or receipts are removed.
-            if failures:
-                raise VersionConflictError("An entry changed during Formation")
+            if failures or changeset.get("pending_overviews"):
+                return _partial(
+                    cursor,
+                    data["formation_plan"],
+                    changeset,
+                    failures,
+                    attachment["owner"],
+                    "formation_plan",
+                )
             _receipt_moved(cursor, changeset, ids, now, skip=None)
         else:
             _write_staged_updates(cursor, changeset, scoped, ids, now)
