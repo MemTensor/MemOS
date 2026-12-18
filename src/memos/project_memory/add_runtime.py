@@ -42,7 +42,7 @@ from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire
-from .formation_run import FormationRun
+from .formation_run import FormationPlanning, FormationRun
 from .judge import ModelError
 
 
@@ -327,20 +327,37 @@ class EpisodeAddRuntime:
                 formation_interval=self.settings.formation_interval,
             ):
                 return {**outcome, "reason": "NOT_DUE"}
-            plan = organize_staged(
-                self.hub,
-                staged,
-                space,
-                self.store.read_topics(space_id),
-                now=now,
-                count_attempt=not force,
-            )
-            if plan["formation"] is None:
+            intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
+            if reason := intake.claim(force):
+                return {**outcome, "reason": reason}
+
+            def prepare():
+                proposal = organize_staged(
+                    self.hub,
+                    staged,
+                    space,
+                    self.store.read_topics(space_id),
+                    now=now,
+                    count_attempt=not force,
+                )
+                if proposal["assignments"]:
+                    proposal = attach_metadata(self.hub, proposal)
+                return proposal
+
+            success = False
+            try:
+                plan = guarded(prepare, lambda: None, 120)
+                if plan["formation"] is None:
+                    raise ModelError("Formation unavailable")
+                if plan["assignments"]:
+                    plan = attach_formation(self.store, plan)
+                success = True
+            except (ModelError, TimeoutError):
                 self._back_off(space_id)
+                logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
                 return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
-            if plan["assignments"]:
-                # The summary and description of each Topic, committed with the entries.
-                plan = attach_formation(self.store, attach_metadata(self.hub, plan))
+            finally:
+                intake.finish(success)
             return self._complete_formation(plan, force=force)
         except VersionConflictError:
             self._back_off(space_id, self.settings.scan_seconds * 5)

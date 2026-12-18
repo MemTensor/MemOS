@@ -698,3 +698,14 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
         assert progress["failures"] == 3 and "provider payload" not in str(progress)
     assert runtime.flush("test")["formation"]["ran"]
     assert "formation_run" not in store.load_episode(owner["id"])["organize_result"]
+
+
+def test_formation_planning_failure_cannot_loop_across_scans(store, project_db):
+    hub = _staging_hub(formation_error=True)
+    runtime = _settled_runtime(store, project_db, hub, formation_count=2)
+    for _ in range(5):
+        runtime = _runtime(store, project_db, hub, formation_count=2)
+        assert runtime.form_space("test")["reason"] == "FORMATION_MODEL_UNAVAILABLE"
+    count = [c.args[0] for c in hub.write.call_args_list].count("episode.formation")
+    assert count == 3
+    assert _runtime(store, project_db, _staging_hub()).flush("test")["formation"]["ran"]

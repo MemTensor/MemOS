@@ -74,3 +74,74 @@ class FormationRun:
             count = self.state["failures"] + int(not deferred)
             self.state.update(reason=reason, token=None, failures=3 if terminal else count)
             self._write(cur)
+
+
+class FormationPlanning:
+    """Coordinate the model call before a persisted assignment has an owner."""
+
+    def __init__(self, store: Any, space: str, staged: list[dict], version: int):
+        from .entry_checkpoint import digest
+
+        self.store = store
+        self.space = space
+        self.version = version
+        self.owner = staged[0]["id"]
+        self.key = digest([version, sorted(ep["id"] for ep in staged)])
+        self.token = str(uuid4())
+
+    def claim(self, force: bool) -> str | None:
+        with self.store.transaction() as cur:
+            scope = read_space(cur, self.space, lock=True)
+            row = load_episode(cur, self.owner, lock=True)
+            if (
+                not scope
+                or not row
+                or scope["formation_version"] != self.version
+                or row["outcome"] != "staged"
+            ):
+                return "FORMATION_CONFLICT"
+            progress = row["organize_result"].get("formation_planning") or {}
+            now = scope["commit_clock"].timestamp()
+            if progress.get("token") and progress["until"] > now:
+                return "FORMATION_RUNNING"
+            self.failures = (
+                progress.get("failures", 0) + int(bool(progress.get("token")))
+                if progress.get("key") == self.key
+                else 0
+            )
+            if self.failures >= 3:
+                if not force:
+                    return "FORMATION_MODEL_UNAVAILABLE"
+                self.failures = 0
+            cur.execute(
+                sql.MERGE_ORGANIZE_RESULT,
+                (
+                    json_value(
+                        {
+                            "formation_planning": {
+                                "key": self.key,
+                                "token": self.token,
+                                "until": now + MAX_SECONDS + 15,
+                                "failures": self.failures,
+                            }
+                        }
+                    ),
+                    self.owner,
+                ),
+            )
+        return None
+
+    def finish(self, success: bool) -> None:
+        state = (
+            {}
+            if success
+            else {
+                "formation_planning": {
+                    "key": self.key,
+                    "reason": "MODEL_CALL_FAILED",
+                    "failures": self.failures + 1,
+                }
+            }
+        )
+        with self.store.transaction() as cur:
+            cur.execute(sql.FINISH_PLANNING, (json_value(state), self.owner, self.token))
