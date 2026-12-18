@@ -955,6 +955,11 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
         if i == 0:
             saved = store.load_episode("batch")
             assert saved["stage"] == 4 and saved["organize_result"]["s4_checkpoint"]["records"]
+            assert saved["organize_result"]["retry"]["reason"] == "MODEL_CALL_FAILED"
+            events = project.get_task_jobs("task")[0].stage_events
+            assert (
+                events[-1].detail["reason"] == "MODEL_CALL_FAILED" and events[-1].detail["applied"]
+            )
     result = store.load_episode("batch")
     assert result["stage"] == (5 if recover else 6)
     assert "private-model-payload" not in str(result)

@@ -4,8 +4,8 @@ Each step implements `work(job)` (reads and model calls, no business writes) and
 `write(cur, tx, job, result)` (business writes in the stage transaction). `AddStep` wraps them
 into the `run` / `save` contract of `BaseStep`:
 
-- run meters the model usage and run time of `work`; a failure is recorded in the event log
-  (claimed + stage_done, and finished when it is the third) before the Worker counts it;
+- run meters model usage and work time. For S4 the Worker appends failure events
+  in the same transaction as the guarded retry or terminal state change.
 - save runs `write` with a dictionary cursor on the stage transaction (`add_cursor`) inside a
   savepoint, then records claimed, finished (at DONE) and stage_done events;
 - an error that no retry can fix (`TERMINAL_ERRORS`: the Space was cleared or removed, a Draft
@@ -251,7 +251,7 @@ class AddStep(BaseStep):
         # fields the step wrote (see add_outcome); an unfinished one is pending.
         end = AddStage.FAILED if failed else AddStage.DONE
         outcome = add_outcome(end, job.topic_ids, job.drafts) if done else AddOutcome.PENDING
-        reason = (result.error or {}).get("reason")
+        reason = (result.error or {}).get("reason") or result.data.get("retry_reason")
         next_stage = stage_name(end if done else result.target)
         result.log_fields = {
             "attempt": job.attempt,
@@ -261,7 +261,7 @@ class AddStep(BaseStep):
             "calls": sum(row["calls"] for row in result.usage),
             "total_tokens": sum(row["total_tokens"] for row in result.usage),
         }
-        if failed and reason:
+        if reason:
             result.log_fields["reason"] = reason
         self._events(
             cur,
