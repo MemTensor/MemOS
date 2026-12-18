@@ -348,6 +348,55 @@ def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
     assert [r["extra"]["sources"][0]["quote"] for r in rows] == [r["content"] for r in rows]
 
 
+@pytest.mark.parametrize("mode", ["all", "legacy"])
+def test_decision_gate_uses_local_ids_without_renaming_drafts(monkeypatch, mode):
+    from copy import deepcopy
+
+    from memos.project_memory.extract.episode import _gate_decisions
+    from memos.project_memory.judge import to_answers
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    drafts = [
+        {
+            "kind": "decision",
+            "draft_id": "33eea730-9439-5678-a6b8-a99c01f46192",
+            "quote": "改主意了，确定用 B 方案，异步写入",
+            "content": "确定使用 B 方案，并采用异步写入。",
+            "source_refs": [{"message_id": "m1"}],
+        },
+        {"kind": "timeline", "draft_id": "timeline"},
+        {
+            "kind": "decision",
+            "draft_id": "919a9bb0-df0e-40ac-93eb-4b72d2fbcbe4",
+            "quote": "要不要改成 90 秒？",
+            "content": "要不要改成 90 秒？",
+            "source_refs": [{"message_id": "m2"}],
+        },
+        {"kind": "experience", "draft_id": "experience"},
+    ]
+    original = deepcopy(drafts)
+
+    def judge(scope, state, questions):
+        assert scope == "episode.gate.decision"
+        assert [d["id"] for d in state["drafts"]] == ["d0", "d1"]
+        assert all(d["draft_id"] not in str(questions) for d in drafts if d["kind"] == "decision")
+        kinds = ("statement", "preference", "temporary" if mode == "all" else "authorize")
+        assert set(questions) == {f"{kind}:d{i}" for kind in kinds for i in range(2)}
+        yes = {"statement:d0", "authorize:d0", "authorize:d1"}
+        return to_answers({k: "yes" if k in yes else "no" for k in reversed(questions)}, questions)
+
+    hub = Mock()
+    hub.judge.side_effect = judge
+    notes = []
+    kept, dropped = _gate_decisions(hub, drafts, notes)
+    hub.judge.assert_called_once()
+    assert drafts == original
+    assert kept == [original[0], original[1], original[3]]
+    assert dropped == 1
+    assert notes[0]["message_id"] == "m2"
+    assert notes[0]["reason"] == "not_a_decision_statement"
+
+
 def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(monkeypatch):
     from memos.project_memory.extract import decision, gates
     from memos.project_memory.extract.episode import _gate_decisions
@@ -375,13 +424,13 @@ def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(
 
     def judge(scope, state, questions):
         assert state["drafts"][0]["source_message"] == text
-        assert "temporary:one" in questions
+        assert "temporary:d0" in questions
         return to_answers(
             {
-                "temporary:one": "yes",
-                "temporary:team": "no",
-                "statement:team": "yes",
-                "preference:team": "no",
+                "temporary:d0": "yes",
+                "temporary:d1": "no",
+                "statement:d1": "yes",
+                "preference:d1": "no",
             },
             questions,
         )
@@ -1035,3 +1084,172 @@ def test_full_mixed_topic_reranks_without_adding_slots(setup, monkeypatch):
     monkeypatch.setattr(project, "search_entries_by_fulltext", original)
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     assert "rule" not in selected()
+
+
+def revised(older, newer, content, refs):
+    return [
+        change(older, "archived", newer),
+        dict(change(newer, "active"), updated_content=content, inherit_from=refs),
+    ]
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_updates_inherit_only_the_cited_sources_and_keep_latest_first(setup, monkeypatch, select):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
+    store, _, retrieval, tenant, space, _ = setup
+
+    def screen(scope, state, questions):
+        assert scope == "dec.select"
+        return {"d1": Answer("", "matched"), "d1:d0": Answer("", "update:d0.c1")}
+
+    initial = "Only staff can export. Links last 2 hours. Guests excluded."
+    expanded = "Only staff and editors can export. Links last 2 hours. Guests excluded."
+    latest = "Only staff and editors can export. Links last 4 hours. Guests excluded."
+    first = stage(store, space, "msg1", 1, initial)
+    commit(store, prepare(store, first, active))
+    for i, (message, text, refs) in enumerate(
+        [
+            ("Also allow editors.", expanded, ["d0"]),
+            ("Change link validity to 4 hours.", latest, ["d0", "d0.s1"]),
+            ("All exports are disabled.", "All exports are disabled.", []),
+        ],
+        2,
+    ):
+        plan = stage(store, space, f"msg{i}", i, message)
+
+        def answer(old, new, i=i, text=text, refs=refs):
+            if i == 3:
+                assert old[0]["supporting_sources"][0]["quote"] == initial
+                assert old[0]["supporting_sources"][0]["ref"] == "d0.s1"
+            return revised(old[0]["id"], new, text, refs)
+
+        changes = prepare(store, plan, answer, screen=screen)
+        row = next(iter(changes["decision_batch"]["rows"].values()))
+        assert row["content"] == text
+        if i == 2:
+            row["content"] = "tampered"
+            with pytest.raises(VersionConflictError):
+                commit(store, changes)
+            row["content"] = text
+        commit(store, changes)
+        commit(store, changes)
+        with store.transaction(readonly=True) as cur:
+            cur.execute(
+                "SELECT * FROM project_entries WHERE space_id=%s ORDER BY chat_time", (space,)
+            )
+            rows = cur.fetchall()
+        assert len(rows) == i and [r["status"] for r in rows] == [1] * (i - 1) + [0]
+        assert rows[-1]["content"] == text and rows[-1]["embedding"] is not None
+        sources = rows[-1]["extra"]["sources"]
+        expected = [f"msg{i}"] if i == 4 else [f"msg{j}" for j in range(i, 0, -1)]
+        assert [s["message_id"] for s in sources] == expected
+        assert sources[0]["quote"] == message
+        assert all(s["type"] == "supporting" for s in sources[1:])
+        detail = retrieval.get(Scope(tenant, (space,)), rows[-1]["id"])
+        assert [s["quote"] for s in detail["sources"]] == [s["quote"] for s in sources]
+        if refs:
+            assert sources[-1]["quote"] == initial
+            assert sources[-1]["episode_id"] == "msg1"
+
+
+@pytest.mark.parametrize("refs", [["other"], ["a.s1"], ["a", "a"], ["b"], [None], "a"])
+def test_rewrite_rejects_unverified_sources(refs):
+    hub = Mock()
+    hub.write.return_value = {"actions": revised("a", "b", "Use the pool.", refs)}
+    with pytest.raises(ModelError, match="inherit_from"):
+        judge_batch(hub, [event("a", 1), event("other", 1)], [event("b", 2)])
+
+
+def test_same_batch_rewrite_requires_verified_replacement():
+    hub = Mock()
+    actions = revised("a", "b", "Use the pool.", ["a"])
+    hub.write.return_value = {"actions": actions}
+    assert (
+        judge_batch(hub, [], [event("a", 1), event("b", 2)])["b"]["updated_content"]
+        == "Use the pool."
+    )
+    with pytest.raises(ModelError):
+        judge_batch(hub, [event("a", 1, 2)], [event("b", 2)])
+    hub.write.return_value = {"actions": [actions[1]]}
+    with pytest.raises(ModelError):
+        judge_batch(hub, [event("a", 1)], [event("b", 2)])
+    hub.write.return_value = {"actions": [dict(actions[1], action="join", target_id="a")]}
+    with pytest.raises(ModelError):
+        judge_batch(hub, [event("a", 1)], [event("b", 2)])
+
+
+def test_screened_update_retries_omitted_body_without_another_selector_call():
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [change("a", "archived", "b"), change("b", "active")]},
+        {"actions": revised("a", "b", "Use the pool.", ["a"])},
+    ]
+    changes = judge_batch(
+        hub,
+        [event("a", 1)],
+        [event("b", 2)],
+        history_matches={"b": [{"id": "a", "relation": "possible_update"}]},
+    )
+    assert changes["b"]["updated_content"] == "Use the pool."
+    assert "updated_content" in hub.write.call_args.args[2]["validation_error"]
+    hub.judge.assert_not_called()
+
+
+def test_inheritance_keeps_direct_evidence_once_and_excludes_old_confirmations():
+    from memos.project_memory.decision_update import attach_sources
+
+    def source(message, kind="primary"):
+        return {"type": kind, "message_id": message, "conversation_id": "c", "quote": message}
+
+    older = [source("m1"), source("m2", "confirmation"), source("m0", "supporting")]
+    current = [source("m3"), source("m1", "supporting")]
+    pending = {"a": {"extra": {"sources": older}}, "b": {"extra": {"sources": current}}}
+    changes = {
+        "a": {"status": 1, "target_id": "b"},
+        "b": {"status": 0, "inherit_from": [["a", 0], ["a", 1]]},
+    }
+    attach_sources(None, "space", pending, changes, set())
+    assert pending["b"]["extra"]["sources"] == [*current, older[-1]]
+    assert len(current) == 2 and older[0]["type"] == "primary"
+    changes["a"]["target_id"] = "other"
+    with pytest.raises(VersionConflictError):
+        attach_sources(None, "space", pending, changes, set())
+
+
+def test_inheritance_coalesces_only_contained_spans_in_the_same_message():
+    from memos.project_memory.decision_update import attach_sources
+
+    def evidence(msg, quote, kind="supporting", conversation="a"):
+        return {"message_id": msg, "quote": quote, "type": kind, "conversation_id": conversation}
+
+    full = "Staff only. Links last one day."
+    before = [evidence("m1", full, "primary"), evidence("m1", "one day")]
+    primary = evidence("m2", "Include editors.", "primary")
+    other = evidence("m1", "Staff only.", conversation="b")
+    separate = evidence("m1", "Audit regularly.")
+    new = [primary, evidence("m1", "Staff only."), other, separate]
+    pending = {"a": {"extra": {"sources": before}}, "b": {"extra": {"sources": new}}}
+    changes = {
+        "a": {"status": 1, "target_id": "b"},
+        "b": {"status": 0, "inherit_from": [["a", 0], ["a", 1]]},
+    }
+    attach_sources(None, "space", pending, changes, set())
+    result = pending["b"]["extra"]["sources"]
+    assert result[0] == primary and other in result and separate in result
+    assert len(result) == 4 and evidence("m1", full) in result
+    assert new[1]["quote"] == "Staff only."
+
+
+def test_supporting_quote_keeps_the_statement_it_qualifies():
+    hub = Mock()
+    old = dict(
+        event("a", 1),
+        quote="Also allow editors.",
+        supporting_sources=[{"quote": "Only staff can publish."}],
+    )
+    hub.write.return_value = {
+        "actions": revised("a", "b", "Only staff and editors can publish.", ["a.s1"])
+    }
+    result = judge_batch(hub, [old], [event("b", 2)])
+    assert result["b"]["inherit_from"] == [("a", 0), ("a", 1)]

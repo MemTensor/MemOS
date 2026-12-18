@@ -103,7 +103,16 @@ def test_selected_history_and_all_new_share_one_status_call():
         {"x": Answer("x", "yes")},
     ]
     response = _partial("x", "y")
-    response["actions"].extend([db.change("a", "archived", "z"), db.change("z", "active")])
+    response["actions"].extend(
+        [
+            db.change("a", "archived", "z"),
+            dict(
+                db.change("z", "active"),
+                updated_content="Keep audit logs for one year.",
+                inherit_from=["a"],
+            ),
+        ]
+    )
     hub.write.return_value = response
     parts = {}
     changes = status._route(hub, old, new, {"x": ["b"], "y": [], "z": ["a"]}, parts)

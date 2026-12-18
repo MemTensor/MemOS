@@ -10,8 +10,16 @@ Keep a member's explicit confirmation of an existing decision as a separate draf
 that member's own quote. A question, quotation, acknowledgement of receipt or report
 that someone else agreed does not confirm a decision.
 
-Group by message_id. Split independently changeable requirements into separate rules,
-even within one sentence. Give each rule its own quote and content.
+Group by message_id. Split only independent matters. Keep all terms of the same
+operation together: permissions, limits, conditions, exclusions and the outcome.
+For example, export access and link lifetime belong together. A separate duty to
+audit exports has its own outcome. Give each rule its own quote and content.
+Read each rule without the conversation or title. Name the specific subject,
+scope, action and result. Resolve references using evidence. Never invent reasons.
+Copy explicit exclusions into both quote and content even if an exclusive list
+implies them. Include adjacent sentences about the same operation in the quote.
+Keep a new standing prohibition, an explicit confirmation, a withdrawal or an
+objection to an existing decision.
 For one change, keep old and new values together. Include its conditions, exceptions
 and cases left unchanged in the same rule, even across sentences.
 - Write content as a standalone rule in the same language as the input text.
@@ -39,11 +47,16 @@ Optional fields include reason_quote (verbatim), citations (anchor IDs) and cate
 ("scope", "external" or "internal").
 
 Apply validation_errors if supplied. Return only JSON. Use the source message ID from episode.
-Return {"drafts":[]} if none qualify. Example for one message containing two rules.
+Return {"drafts":[]} if none qualify. Example with two independent obligations:
 {"drafts":[{"kind":"decision","message_id":"<message id>","rules":[
-  {"quote":"<first clause>","content":"<first rule in the language of the first clause>"},
-  {"quote":"<second clause>","content":"<second rule in the language of the second clause>"}
+  {"quote":"Exclude interns. Only staff can publish. Approval expires after a day.",
+   "content":"Only staff may publish. Interns are excluded. Approval expires after a day."},
+  {"quote":"Audit publication logs monthly.","content":"Audit publication logs monthly."}
 ]}]}
+Final check: drop drafts that merely decline an unadopted alternative, even if
+the refusal is definite or restates the current policy. "A longer term was
+suggested. We will not adopt it. Recap our terms." yields {"drafts":[]}.
+Do not treat it as confirmation or dissent against an existing decision.
 [user]
 {inputs}
 """
@@ -84,11 +97,13 @@ GATE_QUESTIONS = {
     "statement": (
         "Does draft {draft_id} faithfully express a definite decision, confirmation, objection, change "
         "or withdrawal by the member? Check content against the member quote and its "
-        "supporting sources. For adoption, check the accepted proposal in agent_quotes. "
+        "supporting sources. An explicit change overrides earlier terms in those sources. "
+        "Revoking a restriction is a decision. For adoption, check the accepted proposal in agent_quotes. "
         "Verify the actor, action, conditions and scope. Compare whole dates, addresses "
         "and ratios. Respect case-sensitive units. Allow equivalent wording and exact "
         "unit conversions. Answer no for questions, wishes, tentative proposals, "
-        "unsupported details or values assigned to the wrong scope."
+        "unsupported details or values assigned to the wrong scope. Answer no if the member merely "
+        "declines an unadopted alternative, even if the refusal itself is explicit."
     ),
 }
 
@@ -135,7 +150,7 @@ as an id. Omit unchanged existing IDs. Choose one action per ID:
 - archived: retire a decision and point target_id to its active replacement.
 - conflict: link an unresolved objection to its active decision using target_id.
 Use lowercase action names. For every action except join, write a brief reason
-in the language of the corresponding decision. Never rewrite content.
+in the language of the corresponding decision. Preserve original quotes and sources.
 
 Compare the actor, condition, object and action of each rule. Use quote and its clause
 in source_message for intent. Use verified earlier member quotes in supporting_sources
@@ -153,27 +168,36 @@ Conflict means an incompatible position remains unresolved for the same scope. K
 the established rule active and link the objection to it. A final resolution replaces
 the displaced rule and retires the objections it settles.
 
-Changing only a value or method preserves the original scope, even when the
-change also resolves an objection. The source can be an existing active decision
-or a strictly earlier decision in new_decisions. Never take scope from an objection.
+When a NEW active decision replaces a policy for the same operation, include
+updated_content and inherit_from on that active action, even for a short follow-up.
+An earlier new decision in this batch can be the predecessor.
+- Write a standalone paragraph in the new statement's language. State what changed
+  and the complete result. Carry forward unchanged limits, permissions, timing,
+  exclusions, reasons and exceptions. Mark superseded values clearly. Never invent
+  details, revive rejected proposals, use a scope prefix or say only "other terms unchanged".
+- An addition to an exclusive list expands that list only. Keep the word meaning
+  "only" directly before the NEW list. Preserve explicit exclusions and prior
+  changes. Revoke the restriction only when the member explicitly lifts it.
+- In inherit_from list only quotes supporting terms that still apply. Use the
+  archived predecessor ID for its primary quote (e.g. "d0") and the exact ref
+  of each continuing supporting quote (e.g. "d0.s1"). Each supporting quote
+  travels with its primary amendment for context. Include all needed earlier
+  sources, even across successive edits. For example, if d0 adds an editor and
+  d0.s1 establishes the original access list, a change only to duration still needs
+  ["d0","d0.s1"]. Use [] if no earlier terms survive.
+  Never cite an objection, the new decision itself or unrelated history.
+- Omit both fields for independent additions, confirmations, objections and archived rows.
 
-- If the new content leaves a continuing condition, actor or subject implicit, you
-  MUST include scope_from and scope_quote on the NEW active row. Copy the missing
-  condition or noun phrase verbatim from the old content. Exclude the old action
-  and value. Silence about a condition in a value change does not remove it.
-- Omit both fields when the restriction is already present in meaning, explicitly
-  changed or unsupported. Ignore differences in word order, singular and plural.
-
-Suppose the old rule is "During peak hours, use route A."
-The team adopts "Switch to route B." Only the route changed.
+Suppose d0 states "Only staff may publish. Guests excluded. Approval lasts one day."
+The member says "Also allow auditors." The restriction continues. Return:
 {"actions":[
-  {"id":"old","action":"archived","target_id":"new","reason":"The team replaced route A."},
-  {"id":"new","action":"active","target_id":null,"reason":"Route B now applies at peak hours.",
-   "scope_from":"old","scope_quote":"During peak hours"}
+  {"id":"d0","action":"archived","target_id":"d1","reason":"Publishing access changed."},
+  {"id":"d1","action":"active","target_id":null,"reason":"Auditors are now eligible.",
+   "updated_content":"Publishing access expanded from staff alone to only staff and auditors. Guests remain excluded. Approval still lasts one day.","inherit_from":["d0"]}
 ]{empty_partials}}
-If the replacement says "Use route B at peak times", omit both scope fields.
 
 If a member confirms an existing active decision without changing it, use join alone.
+Declining an unadopted alternative alone does not confirm the current decision.
 Compare with the current decision, even when the speaker repeats earlier change wording.
 For example, if d0 already requires B and d1 confirms B again, return
 {"actions":[{"id":"d1","action":"join","target_id":"d0"}]{empty_partials}}
@@ -191,9 +215,9 @@ Return only JSON. Use input IDs. Check that no id has two actions.
   parent_decision_id points to it. Link each to its new active replacement, using archived
   for a settled objection or conflict if still unresolved. Only displaced conflicts may
   remain unresolved with a new parent. Never redirect unrelated history.
-- Each scope_from must identify the earlier decision archived in favor of this new
-  row. Check that scope_quote adds a missing restriction without repeating a condition
-  already present in the new content. Include no fields beyond those shown.
+- Check each continuing condition against the earlier policy and its evidence.
+  Keep exclusive lists explicitly exclusive unless revoked. Check each exclusion.
+  Include no fields beyond those shown.
 [user]
 {inputs}
 """
@@ -211,7 +235,9 @@ is missing, return only {"needs_evidence":true}.
 """
 
 _PARTIAL = """
-If a confirmed, lasting change displaces only PART of an active decision, archive
+Changing one field for the same scope calls for updated_content and inherit_from
+with partial_replacements=[]. Split only for distinct subsets or separate obligations.
+For a split, omit updated_content and inherit_from on the replacement. Archive
 that original and make the replacement active. Preserve the unaffected obligations
 in partial_replacements in this SAME response. Never edit an input statement.
 Compare earlier and later items in new_decisions even without any historical match.
@@ -248,7 +274,7 @@ Both cover Finance. Return the following JSON.
 For complete replacements, compatible additions, unconfirmed proposals, one-off
 exceptions or unresolved objections do not split the old decision. Return an empty
 partial_replacements array when nothing is split. Always include this array. A value change for the whole
-original scope calls for scope inheritance, not a split. Never retain an unchanged
+original scope calls for updated_content. Never retain an unchanged
 copy of the whole old decision. If a split is necessary but its scope or evidence
 is insufficient, return only {"needs_evidence":true}.
 """
