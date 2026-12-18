@@ -809,3 +809,35 @@ def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setu
     failed = commit(store, b)["entries_failed"]
     assert failed[0]["entry_ids"] == list(b["decision_batch"]["rows"])
     assert failed[0]["roots"] == list(a["decision_batch"]["rows"])
+
+
+def test_twenty_hot_claims_use_accept_order_and_release(setup):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from memos.project_memory.add_store import json_value
+    from memos.project_memory.entry_hot import acquire
+
+    store, _, _, _, space, _ = setup
+    jobs = [f"job-{i:02}" for i in range(20)]
+    for i, eid in enumerate(jobs):
+        stage(store, space, eid, i + 1, "pool")
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE add_jobs SET lease_token=episode_id,lease_until=now()+interval '600 seconds',
+            organize_result=organize_result || %s WHERE episode_id=ANY(%s)""",
+            (json_value({"s4_hot": {"keys": ["decision:pool"]}}), jobs),
+        )
+
+    def take(eid):
+        return acquire(store, space, eid, eid, ["decision:pool"])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        claims = list(pool.map(take, reversed(jobs)))
+    assert claims == [False] * 19 + [True]
+    for eid in jobs:
+        if eid != jobs[0]:
+            assert take(eid)
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET stage=5,organize_result='{}' WHERE episode_id=%s", (eid,)
+            )

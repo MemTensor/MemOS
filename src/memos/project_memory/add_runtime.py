@@ -41,6 +41,7 @@ from .add_vectors import SourceVectors
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
+from .entry_hot import acquire
 from .formation_run import FormationRun
 from .judge import ModelError
 
@@ -374,6 +375,9 @@ class EpisodeAddRuntime:
                 return {**outcome, "reason": reason}
             terminal = False
             try:
+                if not acquire(self.store, run.space, run.owner, run.token, run.hot):
+                    run.release("VERSION_CONFLICT", deferred=True)
+                    return {**outcome, "reason": "FORMATION_RUNNING"}
                 with checkpoints(run.state["records"], run.persist):
                     changeset = guarded(lambda: self._prepare_formation(plan), lambda: None, 120)
                 changeset["formation_token"] = run.token

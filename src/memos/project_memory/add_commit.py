@@ -852,10 +852,15 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
 
 
 def _partial(cursor, plan, changes, failures, owner, field):
+    from .entry_hot import targets
     from .entry_progress import advance_plan
 
     remaining = advance_plan(plan, changes, failures)
-    cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({field: remaining}), owner))
+    payload = {field: remaining}
+    if field == "formation_plan":
+        cursor.execute("SELECT extract(epoch from clock_timestamp())::float8 AS now")
+        payload["s4_hot"] = {"keys": targets(failures), "until": cursor.fetchone()["now"] + 1200}
+    cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
     return {
         "topic_ids": [],
         "entries_failed": failures,

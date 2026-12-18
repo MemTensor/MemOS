@@ -33,6 +33,7 @@ class FormationRun:
             if not scope or not owner or owner["space_id"] != self.space:
                 return None, "FORMATION_REJECTED"
             data = owner["organize_result"]
+            self.hot = (data.get("s4_hot") or {}).get("keys", [])
             plan = data.get("formation_plan")
             if not plan or plan["attachment"] != self.attachment:
                 return None, "FORMATION_CONFLICT"

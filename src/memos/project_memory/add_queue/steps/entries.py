@@ -16,6 +16,9 @@ failed at once.
 
 from __future__ import annotations
 
+import random
+
+from datetime import timedelta
 from typing import Any
 
 from memos.project_dbs import sql
@@ -26,10 +29,11 @@ from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.entry_checkpoint import online
+from memos.project_memory.entry_hot import acquire, counts, targets
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 
-from .common import AddResult, AddStep, organize_result, stage_error
+from .common import AddResult, AddStep, RetryLaterError, organize_result, stage_error
 from .topics import commit_key
 
 
@@ -53,6 +57,15 @@ class EntryStep(AddStep):
         plan = episode["topic_plan"]
         if not plan:
             raise EpisodeFenceError("The Episode has no entry plan")
+        hot = episode.get("organize_result", {}).get("s4_hot") or {}
+        if hot.get("keys") and not acquire(
+            self.store, job.space_id, job.episode_id, job.lease_token, hot["keys"]
+        ):
+            raise RetryLaterError(
+                timedelta(seconds=random.uniform(1, 5)),
+                count_attempt=False,
+                reason="VERSION_CONFLICT",
+            )
         with online(self.store, job, plan):
             return self._prepare(job, plan)
 
@@ -85,7 +98,8 @@ class EntryStep(AddStep):
             return
         data = organize_result(job)
         retry = data.get("retry") or {}
-        round_ = int(retry.get("round") or 0) + 1
+        attempts = counts(retry, failures, pending, getattr(job, "attempt", 0))
+        round_ = max(attempts.values(), default=1)
         drafts = _failed_drafts(result.data["changeset"], failures)
         failed = {eid for failure in failures for eid in failure.get("entry_ids", ())}
         written = result.data["changeset"].get("draft_entries", {})
@@ -108,12 +122,28 @@ class EntryStep(AddStep):
         target = AddStage.ORGANIZE_ENTRIES
         if any(d["reason"] not in {"version_conflict", "entry_not_in_topic"} for d in drafts):
             target = AddStage.EXTRACT
-        retry = {"round": round_, "drafts": drafts, "at": self.ctx.clock().isoformat()}
+        retry = {
+            "counts": attempts,
+            "round": round_,
+            "drafts": drafts,
+            "at": self.ctx.clock().isoformat(),
+        }
         cur.execute(
             sql.RETRY_ENTRIES,
             (
                 int(target),
-                json_value({"retry": retry, "topic_plan": plan}),
+                json_value(
+                    {
+                        "retry": retry,
+                        "topic_plan": plan,
+                        "s4_hot": {
+                            "keys": targets(failures),
+                            "until": self.ctx.clock().timestamp() + 1200,
+                        },
+                        "entries_failed": failures,
+                        "s4_expirations": data.get("s4_expirations", 0),
+                    }
+                ),
                 job.episode_id,
                 int(AddStage.DONE),
             ),
