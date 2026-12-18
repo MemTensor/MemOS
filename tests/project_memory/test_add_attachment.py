@@ -350,3 +350,22 @@ def test_partial_formation_hides_only_pending_topic(store):
     commit_formation(store, retry)
     assert all(len(t["timeline"]) == 1 and t["committed_at"] for t in store.read_topics("space"))
     assert not pending_formation_plans(store)
+
+
+def test_vector_without_text_proposal_cannot_overwrite_concurrent_header(store):
+    from memos.project_memory.add_index import index_changeset
+    from memos.project_memory.add_merge import prepare_merge
+
+    attached = attach(store, make_plan(store, "one"), "one")
+    change = index_changeset(
+        prepare_merge(None, attached), lambda texts: [[0, 1, 0]] * len(texts), 3, model_id="old"
+    )
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id='one'")
+        cur.execute("""UPDATE topics SET topic_description='new',embedding='[1,0,0]'::vector,
+          extra=extra || '{"topic_embedding_model_id":"current"}'""")
+    commit(store, "one", change)
+    (topic,) = store.read_topics("space")
+    assert topic["topic_description"] == "new" and topic["embedding"] == "[1,0,0]"
+    assert topic["extra"]["topic_embedding_model_id"] == "current"
+    assert len(topic["timeline"]) == 1
