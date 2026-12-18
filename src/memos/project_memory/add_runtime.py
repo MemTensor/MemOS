@@ -5,7 +5,7 @@ Episodes wait in `add_jobs` at stage 1 and the Add queue (`add_queue`, one Worke
 claims and runs them stage by stage: S1 segment, S2 extract, S3 topics, S4 entries. The timer
 closes due Episodes (`close_due_episodes`) and scans for Spaces whose completed staged
 Episodes reach the count or time threshold. `flush` closes a Space's open Episodes now,
-waits for in-flight stages and forces Formation (dev and eval).
+and forces Formation on ready work without waiting for the entire Space (dev and eval).
 
 The queue and the timer run only in processes with
 PROJECT_MEMORY_ADD_WORKER on (the default). Quiet-Space Formation runs one at a time per Space
@@ -452,21 +452,23 @@ class EpisodeAddRuntime:
     def flush(
         self, space_id: str, conversation_id: str | None = None, *, wait_seconds: float = 0.0
     ) -> dict[str, Any]:
-        """Close open Episodes, wait for in-flight stages, then force Formation (dev and eval).
+        """Close selected Episodes and force Formation on ready work across the Space.
 
-        Episodes still in flight after ``wait_seconds`` are reported and Formation waits for them;
-        call again once they finish. Formation covers the whole Space's staged Episodes.
+        Only wait while nothing is ready. In-flight Episodes remain owned by the Add
+        workers and can be picked up by a later flush once staged.
         """
         closed = self.acceptance.close_open(space_id, conversation_id)
         deadline = time.monotonic() + wait_seconds
-        while (pending := self.store.unfinished_episode_ids(space_id)) and (
-            time.monotonic() < deadline
-        ):
-            time.sleep(0.1)
-        if pending:
-            formation = {"space_id": space_id, "ran": False, "reason": "EPISODES_IN_FLIGHT"}
-        else:
+        while True:
+            pending = self.store.unfinished_episode_ids(space_id)
             formation = self.form_space(space_id, force=True)
+            if not pending or formation.get("reason") != "NO_STAGED":
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                formation["reason"] = "EPISODES_IN_FLIGHT"
+                break
+            time.sleep(min(0.1, remaining))
         return {
             "space_id": space_id,
             "closed_episode_ids": closed,

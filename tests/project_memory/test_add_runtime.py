@@ -221,6 +221,75 @@ def test_flush_closes_open_episodes_and_forms_the_tail_batch(store, project_db):
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
 
 
+@pytest.mark.parametrize("wait_seconds", [0, 5])
+def test_flush_publishes_ready_episodes_while_s4_is_pending(
+    store, project_db, monkeypatch, wait_seconds
+):
+    from memos.project_memory import add_runtime
+
+    hub = _staging_hub()
+    runtime = _runtime(store, project_db, hub, formation_count=20)
+    tasks = {}
+    for i in range(11):
+        user = f"worker-{i}"
+        tasks[user] = _add(runtime, user, f"Worker {i} uses {i + 5} pool connections.", run=False)[
+            "task_id"
+        ]
+    ready = set(runtime.acceptance.close_open("test"))
+    assert _drain(runtime) == 44
+    assert len(ready) == store.staged_count("test") == 11
+
+    late = _add(runtime, "late", "Reserve two connections for health checks.", run=False)
+    (pending,) = runtime.acceptance.close_open("test")
+    assert drain(project_db, runtime.steps[:3]) == 3
+    assert store.load_episode(pending)["stage"] == 4
+
+    # A caller's wait budget must never delay work that can already run.
+    clock = Mock(wraps=time)
+    clock.sleep.side_effect = AssertionError("waited for an unrelated Episode")
+    monkeypatch.setattr(add_runtime, "time", clock)
+    result = runtime.flush("test", wait_seconds=wait_seconds)
+    assert result["pending_episode_ids"] == [pending]
+    assert result["formation"]["ran"], result
+    assert set(result["formation"]["moved"]) == ready
+    assert result["staged_remaining"] == 0
+    (topic,) = project_db.list_topics("test", published_only=True, preview_size=20).items
+    assert len(topic.decisions) == 11
+    for user, task in tasks.items():
+        assert runtime.status(task, user)["memory_views"]["project"]["memory_ids"] == [topic.id]
+    assert runtime.status(late["task_id"], "late")["status"] == "running"
+    assert store.load_episode(pending)["stage"] == 4
+
+    assert _drain(runtime) == 1
+    tail = runtime.flush("test")
+    assert tail["pending_episode_ids"] == []
+    assert set(tail["formation"]["moved"]) == {pending}
+    assert tail["staged_remaining"] == 0
+    assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
+
+
+def test_flush_wait_stops_at_first_ready_episode(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    runtime = _runtime(store, project_db, _staging_hub())
+    _add(runtime, "first", "Use the first pool.", run=False)
+    _add(runtime, "late", "Use the second pool.", run=False)
+
+    def finish_one(_seconds):
+        _drain(runtime)
+        runtime.acceptance.close_open("test", "conv-late")
+
+    clock = Mock(wraps=time)
+    clock.sleep.side_effect = finish_one
+    monkeypatch.setattr(add_runtime, "time", clock)
+    result = runtime.flush("test", "conv-first", wait_seconds=5)
+    clock.sleep.assert_called_once()
+    assert result["formation"]["ran"]
+    assert set(result["formation"]["moved"]) == set(result["closed_episode_ids"])
+    assert len(result["pending_episode_ids"]) == 1
+    assert result["staged_remaining"] == 0
+
+
 def test_quiet_space_forms_staged_episodes_only_after_the_interval(store, project_db):
     runtime = _runtime(store, project_db, _staging_hub(), formation_interval=3600)
     _add(runtime, "alice", "Pool size is 8 connections.", run=False)
