@@ -80,3 +80,19 @@ def test_model_failure_keeps_unrelated_timeline_and_only_retries_decision(monkey
     advance_plan(plan, changes, changes["model_failures"])
     assert timeline["committed"] and not decision["committed"]
     assert "retry_entry_ids" not in decision
+
+
+def test_budget_rejects_truncated_status_and_passes_timeout(monkeypatch, caplog):
+    from memos.project_memory.entry_budget import guarded
+    from memos.project_memory.judge import LLMBackend
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")
+    llm = Mock()
+    llm.generate.return_value = '{"incomplete":{"updates":[]}, "unclosed":'
+    backend = LLMBackend(llm)
+    with pytest.raises(ModelError):
+        guarded(lambda: backend._call("dec.status", "system", "user"), lambda: None, 120)
+    llm.generate.assert_called_once()
+    assert 0 < llm.generate.call_args.kwargs["timeout"] <= 1200
+    assert "unclosed" not in caplog.text

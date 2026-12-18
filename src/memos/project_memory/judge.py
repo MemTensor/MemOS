@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import re
 import time
 
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any, Protocol
@@ -222,6 +224,31 @@ def normalize_noul(v: Any) -> str:
 # ── 后端 ───────────────────────────────────────────────────────────────────
 
 
+def _generate(llm: Any, messages: list, seconds: float | None) -> str:
+    if seconds is None:
+        return llm.generate(messages)
+    # MemOS OpenAI adapters build a fixed request body. Scope SDK options to
+    # a private wrapper so concurrent non-entry calls keep their own policy.
+    if type(llm).__module__ in {"memos.llms.openai", "memos.llms.openai_new"}:
+        llm = copy(llm)
+        for name in ("client", "backup_client"):
+            client = getattr(llm, name, None)
+            if client is not None and hasattr(client, "with_options"):
+                timeout = getattr(client, "timeout", None)
+                read = getattr(timeout, "read", timeout)
+                limit = (
+                    min(seconds, read) if isinstance(read, float | int) and read > 0 else seconds
+                )
+                setattr(llm, name, client.with_options(timeout=limit, max_retries=0))
+        return llm.generate(messages)
+    try:
+        inspect.signature(llm.generate).bind(messages, timeout=seconds)
+    except (TypeError, ValueError):
+        # The outer watchdog still fences a synchronous adapter with no timeout argument.
+        return llm.generate(messages)
+    return llm.generate(messages, timeout=seconds)
+
+
 class LLMBackend:
     """用 MemOS 已配置的大模型答判别题、做生成。"""
 
@@ -245,7 +272,9 @@ class LLMBackend:
             if scope in {"dec.select", "episode.assign", "episode.formation"}
             else self.retries + 1
         )
-        if remaining() is not None:
+        bounded = remaining() is not None
+        if bounded:
+            strict = strict or scope in {"dec.status", "dec.update", "episode.metadata"}
             attempts = 1
         for _ in range(attempts):
             remaining()
@@ -255,18 +284,24 @@ class LLMBackend:
                     model_log_context(scope=scope),
                     expect_usage(CHAT, model if isinstance(model, str) else None),
                 ):
-                    raw = self.llm.generate(messages)
+                    raw = _generate(self.llm, messages, remaining())
                 if strict:
                     return _decision_json(raw)
                 if scope == "exp.merge":
-                    result = json.loads(_FENCE.sub("", raw.strip()))
+                    result = json.loads(
+                        _FENCE.sub("", raw.strip()),
+                        object_pairs_hook=_unique_fields,
+                        parse_constant=_invalid_number,
+                    )
                     if not isinstance(result, list) or not result:
                         raise ModelError("exp.merge requires a non-empty array")
                     return result
                 return parse_json(raw)
             except Exception as e:
                 last = e
-                logger.warning("[ProjectMemory] %s 调用失败：%s", scope, e)
+                logger.warning(
+                    "[ProjectMemory] %s 调用失败：%s", scope, type(e).__name__ if bounded else e
+                )
         raise ModelError(f"{scope}: {last}")
 
     def answer(
@@ -586,7 +621,7 @@ class ModelHub:
                 "[ProjectMemory] %s 的 Jev 判定失败，按 %s 回退：%s",
                 scope,
                 _fallback_name(group),
-                exc,
+                type(exc).__name__ if remaining() is not None else exc,
             )
             return self._fallback(group, scope, state, asked)
         self._breakers.record(group, True)
