@@ -1,4 +1,4 @@
-"""Project Space routes and the optional development flush route."""
+"""Project Space routes and optional development and evaluation endpoints."""
 
 from __future__ import annotations
 
@@ -6,10 +6,13 @@ import os
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field
 
+from memos.api.product_models import BaseResponse
+
 from .errors import from_service
+from .types import EvalTaskStatus
 
 
 class CreateSpaceRequest(BaseModel):
@@ -75,6 +78,20 @@ def create_router(plugin) -> APIRouter:
     def delete_space(req: SpaceIdRequest):
         guarded(svc().delete_space, req.space_id)
         return _ok(None, "Space deleted")
+
+    if os.getenv("PROJECT_MEMORY_ENABLE_EVAL_STATUS", "false").lower() == "true":
+
+        @router.get(
+            "/scheduler/eval_status",
+            summary="Eval: poll project memory Add stages by task ID",
+            response_model=BaseResponse[list[EvalTaskStatus]],
+        )
+        def eval_status(task_id: str = Query(..., pattern=r"\S")) -> dict[str, Any]:
+            """Poll while running or episode_open. Only all-DONE tasks are completed.
+
+            Project ownership is checked by the gateway, as for /scheduler/status.
+            """
+            return _ok([guarded(svc().eval_task_status, task_id)])
 
     if os.getenv("PROJECT_MEMORY_ENABLE_FLUSH", "false").lower() == "true":
         # Development and evaluation only: closes every open Episode and forces LLM Formation.
