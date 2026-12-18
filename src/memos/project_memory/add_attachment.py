@@ -28,6 +28,7 @@ from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
 from .config import all_decisions, experience_topic_mode
 from .entry_recall import recall_entries
+from .merge_timeline import routed_assignments
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -318,7 +319,7 @@ def _plan_view(plan: dict) -> None:
     created = set((plan.get("attachment") or {}).get("created_topic_ids") or [])
     groups: list[dict] = []
     updates: dict[str, dict] = {}
-    for assignment in plan["assignments"]:
+    for assignment in routed_assignments(plan):
         topic = assignment["topic"]
         topic_id = topic["id"]
         episodes = assignment["episodes"]
