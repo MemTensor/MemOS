@@ -1,9 +1,11 @@
 """PostgreSQL-only: the Add queue framework (Worker, AddQueue, QueueSettings) with fake steps."""
 
+import os
 import threading
 import time
 import uuid
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -383,19 +385,46 @@ def test_the_plugin_runs_add_on_the_queue_without_redis(monkeypatch):
         reset_project_hooks()
 
 
-def test_entry_worker_renews_until_commit(pg_db, space):  # noqa: F811
+def test_entry_worker_renews_until_commit(pg_db, space, record_property):  # noqa: F811
+    """Set MEMOS_TEST_S4_LEASE_SECONDS=600 to exercise the production renewal cadence."""
     eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
-    lease = timedelta(seconds=0.25)
+    seconds = float(os.getenv("MEMOS_TEST_S4_LEASE_SECONDS", "1"))
+    lease = timedelta(seconds=seconds)
     job = pg_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
     step = Mock(stage=job.stage)
+    release = threading.Event()
+    started = time.monotonic()
 
-    def slow(job):
-        time.sleep(0.45)
+    def slow(_):
+        assert release.wait(seconds + 30)
         return StepResult(target=AddStage.DONE)
 
     step.run.side_effect = slow
-    Worker(pg_db, step, 1, lease).run_job(job)
-    assert job_row(pg_db, eid)[0] == 5
+    with (
+        patch.object(pg_db, "renew_entry_job", wraps=pg_db.renew_entry_job) as renew,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        future = executor.submit(Worker(pg_db, step, 1, lease).run_job, job)
+        try:
+            time.sleep(seconds + 0.25)
+            assert not future.done()
+            assert pg_db.claim_job(job.stage, lease) is None
+            with pg_db._tx() as cur:
+                cur.execute(
+                    """SELECT lease_token, lease_until > clock_timestamp(), attempt
+                       FROM project_memory.add_jobs WHERE episode_id = %s""",
+                    (eid,),
+                )
+                assert cur.fetchone() == (job.lease_token, True, 0)
+            assert renew.call_count >= 4
+            record_property("renewals", renew.call_count)
+            record_property("elapsed_seconds", round(time.monotonic() - started, 2))
+        finally:
+            release.set()
+        future.result(timeout=10)
+    step.save.assert_called_once()
+    assert job_row(pg_db, eid)[0] == AddStage.DONE
+    assert job_row(pg_db, eid)[3:5] == (None, False)
 
 
 def test_entry_timeout_records_failure_only_under_lease(pg_db, space, monkeypatch):  # noqa: F811
