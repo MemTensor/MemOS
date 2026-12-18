@@ -1114,64 +1114,94 @@ def _jev(writer, decide):
     return writer
 
 
-def test_a_confident_jev_pick_attaches_without_the_llm():
-    target = topic("topic-export", "project", name="导出接口")
-    current = episode("new", episode_summary="继续 topic-export 的导出重试")
-    writer = Writer([])
-    asked = []
+def test_jev_assigns_multiple_topics_in_one_full_context_request():
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeJev, FakeLLM
 
-    def decide(scope, state, questions):
-        asked.append((scope, state, questions))
-        return {"topic": Answer("topic", "topic-export", confidence=0.9)}
-
-    plan = _assigned_plan(_jev(writer, decide), current, recall_candidates(current, [target]), {})
-
-    assert writer.calls == []
-    assert [scope for scope, *_ in asked] == ["episode.assign"]
-    (assignment,) = plan["assignments"]
-    assert assignment["topic"]["id"] == "topic-export"
-
-
-def test_a_low_confidence_jev_pick_falls_back_to_the_llm():
-    target = topic("topic-export", "project", name="导出接口")
-    current = episode("new", episode_summary="继续 topic-export 的导出重试")
-    writer = _jev(
-        Writer([_one_attachment("topic-export")]),
-        lambda scope, state, questions: {"topic": Answer("topic", "topic-export", confidence=0.2)},
+    current = episode("e", episode_summary="deploy " * 210, anchors=[{"path": "app.py"}])
+    current["drafts"][0]["quote"] = "ship all"
+    topics = [topic(f"t{i}", "project", deliverable="deploy") for i in range(12)]
+    topics[0]["topic_description"] = "full detail"
+    jev = FakeJev({"t0": "same_goal", "t11": "same_goal", "t1": "reject"})
+    llm = FakeLLM({})
+    plan = _assigned_plan(
+        ModelHub(llm, {"topic": jev}), current, topics, {"instructions": "全量发布"}
     )
+    assert [a["topic"]["id"] for a in plan["assignments"]] == ["t0", "t11"]
+    assert not llm.calls
+    (call,) = jev.calls
+    scope, state, questions = call
+    assert scope == "episode.assign"
+    assert len(state["candidates"]) == len(questions) == 12
+    assert state["episode_summary"] == current["episode_summary"]
+    assert state["anchors"][0]["key"] == "app.py"
+    assert state["evidence"][0]["quote"] == "ship all"
+    assert state["candidates"][0]["description"] == "full detail"
+    assert "全量发布" in state["rules"] and "同一具体决策事项" in state["rules"]
 
-    plan = _assigned_plan(writer, current, recall_candidates(current, [target]), {})
 
-    assert [scope for scope, _ in writer.calls] == ["episode.assign"]
-    (assignment,) = plan["assignments"]
-    assert assignment["topic"]["id"] == "topic-export"
+@pytest.mark.parametrize(
+    "value", ["reject", "unsure", "shared_anchor", "previous_episode", "explicit_reference"]
+)
+def test_jev_rejection_or_unsupported_basis_never_triggers_llm(value):
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeJev, FakeLLM
 
-
-def test_a_jev_pick_without_a_derivable_basis_falls_back_to_the_llm():
-    target = topic("top", "project", name="Cache rollout")
-    current = episode("new")
-    writer = _jev(
-        Writer([_one_attachment("top")]),
-        lambda scope, state, questions: {"topic": Answer("topic", "top", confidence=0.9)},
+    jev, llm = FakeJev({"t": value}), FakeLLM({})
+    plan = _assigned_plan(
+        ModelHub(llm, jev), episode("e"), [topic("t", "project", deliverable="deployment")], {}
     )
-
-    plan = _assigned_plan(writer, current, recall_candidates(current, [target]), {})
-
-    # The Jev pick cannot prove a basis, so the LLM assigns; its answer still passes the same
-    # guardrails, and a lone candidate with no deliverable evidence stays staged.
-    assert [scope for scope, _ in writer.calls] == ["episode.assign"]
-    assert plan["assignments"] == []
-    assert plan["staging"]["reason"] == "NO_CONFIRMED_TOPIC"
+    assert not plan["assignments"]
+    assert len(jev.calls) == 1 and not llm.calls
 
 
-def test_jev_candidates_keep_every_certain_candidate_and_fill_to_eight():
-    from memos.project_memory.add_algorithm import _jev_candidates
+def test_jev_low_confidence_stages_and_malformed_answers_fail_without_fallback():
+    from unittest.mock import Mock
 
-    candidates = [{"id": f"c{i}", "recall": {"must_consider": i < 3}} for i in range(12)]
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeLLM
 
-    assert [c["id"] for c in _jev_candidates(candidates)] == [f"c{i}" for i in range(8)]
-    certain = [{"id": f"k{i}", "recall": {"must_consider": True}} for i in range(9)]
-    assert _jev_candidates(certain) == certain
+    jev, llm = Mock(), FakeLLM({})
+    hub = ModelHub(llm, jev)
+    args = (hub, episode("e"), [topic("t", "project", deliverable="deployment")], {})
+    jev.answer.return_value = {"t": Answer("t", "same_goal", confidence=0.2)}
+    assert not _assigned_plan(*args)["assignments"]
+    for result in ({}, {"t": Answer("t", "bogus")}):
+        jev.answer.return_value = result
+        with pytest.raises(ModelError):
+            _assigned_plan(*args)
+    assert jev.answer.call_count == 3 and not llm.calls
+
+
+def test_assignment_timeout_and_open_circuit_do_not_call_llm():
+    from memos.project_memory.judge import JEV_FAILURES_BEFORE_OPEN, JevCircuitOpenError, ModelHub
+    from tests.project_memory.test_model_hub import FakeJev, FakeLLM
+
+    llm, jev = FakeLLM({}), FakeJev(error=ModelError("timeout"))
+    hub = ModelHub(llm, jev)
+    args = (hub, episode("e"), [topic("t", "project")], {})
+    for _ in range(JEV_FAILURES_BEFORE_OPEN):
+        with pytest.raises(ModelError, match="timeout"):
+            _assigned_plan(*args)
+    with pytest.raises(JevCircuitOpenError):
+        _assigned_plan(*args)
+    assert len(jev.calls) == JEV_FAILURES_BEFORE_OPEN and not llm.calls
+
+
+def test_assignment_without_topic_backend_calls_full_llm_once_even_on_failure():
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeLLM
+
+    llm = FakeLLM({"attachments": []})
+    hub = ModelHub(llm, {})
+    assert not _assigned_plan(hub, episode("e"), [], {})["assignments"]
+    assert not llm.calls
+    assert not _assigned_plan(hub, episode("e"), [topic("t", "project")], {})["assignments"]
+    assert len(llm.calls) == 1 and "attachments" in llm.calls[0][0]["content"]
+    llm.payload = "broken"
+    with pytest.raises(ModelError):
+        _assigned_plan(hub, episode("e"), [topic("t", "project")], {})
+    assert len(llm.calls) == 2
 
 
 def test_a_formation_gate_no_skips_the_clustering_round():
@@ -1213,38 +1243,6 @@ def test_an_unsure_formation_gate_still_forms():
 
     assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     assert plan["assignments"]
-
-
-def test_assignment_single_choice_defers_parallel_work_to_full_judgment():
-    from memos.project_memory.add_algorithm import _attach_rejected, _choose_topics
-
-    ep = episode("e", episode_summary="修改导出和校验")
-    candidates = [topic("a", "project", "导出"), topic("b", "project", "校验")]
-    seen = []
-
-    def decide(scope, state, questions):
-        (key,) = questions
-        seen.append(questions[key])
-        return {key: Answer(key, "stage")}
-
-    writer = _jev(
-        Writer([{"attachments": []}, {"assignments": [{"episode_id": "e", "attachments": []}]}]),
-        decide,
-    )
-    assert _choose_topics(writer, ep, candidates) == []
-    rejected = [{"episode_ids": ["e"], "reason": "not_new_work"}]
-    assert _attach_rejected(writer, rejected, [ep], {"e": candidates}) == []
-    assert seen[0] == seen[1]
-    assert "同时落实多项" in seen[0]["question"]
-    assert "完整归属判断" in seen[0]["criteria"]["stage"]
-    assert writer.prompts == [_ASSIGN, _ASSIGN_BATCH]
-    for prompt in writer.prompts:
-        assert "先别动甲，只做乙" in prompt and "明确撤销甲已有决定" in prompt
-        assert "same_work | other" not in prompt
-    assert (
-        '{"assignments": [{"episode_id": "<输入的 episode_id>", "attachments": []}]}'
-        in _ASSIGN_BATCH
-    )
 
 
 def test_formation_prompt_distinguishes_new_work_and_uses_configured_name_limit(monkeypatch):

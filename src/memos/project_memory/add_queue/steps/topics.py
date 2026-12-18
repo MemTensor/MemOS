@@ -13,6 +13,7 @@ from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import ranked_topics
 from memos.project_memory.add_merge import VersionConflictError, attach_metadata
+from memos.project_memory.judge import JEV_COOLDOWN_SECONDS, JevCircuitOpenError
 
 from .common import AddResult, AddStep, RetryLaterError
 
@@ -44,14 +45,19 @@ class TopicStep(AddStep):
             # and no previous-Episode basis for attaching.
             episode = {**episode, "previous": None}
         ranked, degraded = ranked_topics(self.store, episode, self.ctx.embedder)
-        plan = organize_episode(
-            self.ctx.hub,
-            episode,
-            recall_candidates(episode, topics, ranked, degraded=degraded),
-            None,
-            space,
-            now=self.ctx.clock(),
-        )
+        try:
+            plan = organize_episode(
+                self.ctx.hub,
+                episode,
+                recall_candidates(episode, topics, ranked, degraded=degraded),
+                None,
+                space,
+                now=self.ctx.clock(),
+            )
+        except JevCircuitOpenError as exc:
+            raise RetryLaterError(
+                timedelta(seconds=JEV_COOLDOWN_SECONDS), count_attempt=False, reason=str(exc)
+            ) from exc
         current_space = self.store.read_space(job.space_id)
         if current_space is None:
             raise EpisodeFenceError("The Space was removed")

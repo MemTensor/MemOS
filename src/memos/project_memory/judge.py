@@ -109,6 +109,10 @@ class ModelError(RuntimeError):
     """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
 
 
+class JevCircuitOpenError(ModelError):
+    """A configured Topic judge is cooling down. Requeue without spending an attempt."""
+
+
 class Backend(Protocol):
     def answer(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
@@ -236,7 +240,7 @@ class LLMBackend:
             scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
         )
         # dec.select validates the historical matches and handles its own retry.
-        attempts = 1 if scope == "dec.select" else self.retries + 1
+        attempts = 1 if scope in {"dec.select", "episode.assign"} else self.retries + 1
         for _ in range(attempts):
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
@@ -324,7 +328,7 @@ class JevBackend:
         try:
             response = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
             response.raise_for_status()
-            if scope == "dec.select":
+            if scope in {"dec.select", "episode.assign"}:
                 payload = response.json(
                     object_pairs_hook=_unique_fields, parse_constant=_invalid_number
                 )
@@ -334,15 +338,24 @@ class JevBackend:
             raise ModelError(f"Jev 判定失败（{scope}）：{exc}") from exc
         if not isinstance(payload, dict):
             raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
-        if scope == "dec.select":
+        if scope in {"dec.select", "episode.assign"}:
             answers = payload.get("answers", payload)
             if not isinstance(answers, dict):
-                raise ModelError("dec.select expects an answer map")
+                raise ModelError(f"{scope} expects an answer map")
+            if scope == "episode.assign" and answers.keys() != questions.keys():
+                raise ModelError("episode.assign requires exactly the requested Topics")
             for key in questions:
                 answer = answers.get(key)
                 choice = answer.get("choice") if isinstance(answer, dict) else answer
                 if choice is not None and not isinstance(choice, str):
-                    raise ModelError("dec.select expects a string choice")
+                    raise ModelError(f"{scope} expects a string choice")
+                if (
+                    scope == "episode.assign"
+                    and isinstance(answer, dict)
+                    and "confidence" in answer
+                    and _confidence(answer["confidence"]) is None
+                ):
+                    raise ModelError("episode.assign invalid confidence")
         return to_answers(payload, questions)
 
     def generate(self, scope, prompt, inputs, placeholders=None):
@@ -498,6 +511,10 @@ class ModelHub:
             return self._single_jev
         return self.jev_backends.get(group) if group else None
 
+    @property
+    def has_topic_jev(self) -> bool:
+        return self._backend_for("topic") is not None
+
     def _fallback(
         self, group: str | None, scope: str, state: dict[str, Any], asked: dict[str, Any]
     ) -> dict[str, Answer]:
@@ -524,10 +541,23 @@ class ModelHub:
             return self._require(self.llm_backend).answer(scope, state, asked)
         backend = self._backend_for(group)
         if backend is None or self._breakers.open(group):
+            if scope == "episode.assign" and backend is not None:
+                raise JevCircuitOpenError("Topic Jev is cooling down")
             return self._fallback(group, scope, state, asked)
         started = time.monotonic()
         try:
             answers = backend.answer(scope, state, asked)
+            if scope == "episode.assign" and (
+                not isinstance(answers, dict)
+                or answers.keys() != asked.keys()
+                or any(
+                    not isinstance(a, Answer)
+                    or not isinstance(a.value, str)
+                    or a.value not in asked[k]["criteria"]
+                    for k, a in answers.items()
+                )
+            ):
+                raise ModelError("episode.assign requires one valid choice per Topic")
         except ModelError as exc:
             self._breakers.record(group, False)
             logger.info(
@@ -537,6 +567,8 @@ class ModelHub:
                 getattr(backend, "model", "") or "",
                 int((time.monotonic() - started) * 1000),
             )
+            if scope == "episode.assign":
+                raise
             logger.warning(
                 "[ProjectMemory] %s 的 Jev 判定失败，按 %s 回退：%s",
                 scope,
