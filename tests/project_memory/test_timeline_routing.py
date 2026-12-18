@@ -5,8 +5,13 @@ from copy import deepcopy
 import pytest
 
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
+from tests.project_memory import test_add_store, test_add_topics
 from tests.project_memory.test_add_merge import plan_for
 from tests.project_memory.test_add_metadata import Writer
+
+
+add_store = test_add_store.add_store
+space = test_add_topics.space
 
 
 def _plan(*texts):
@@ -134,3 +139,74 @@ def test_duplicated_local_index_cannot_authorize_a_second_topic():
         "search": [],
         "export": [text],
     }
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_postgres_replays_only_the_planned_timeline_destinations(
+    add_store, project_db, space, joint
+):
+    from memos.project_memory.add_acceptance import AddAcceptance
+    from tests.project_memory.helpers import drain
+    from tests.project_memory.test_add_entries import _all_steps, _lane_hub
+    from tests.project_memory.test_add_topics import _add
+
+    with add_store.transaction() as cur:
+        for tid in ("search", "export"):
+            cur.execute(
+                """INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                first_chat_time,last_chat_time) VALUES (%s,%s,%s,'connection pool sizing','',now(),now())""",
+                (tid, space, tid),
+            )
+
+    hub = _lane_hub()
+    base = hub.write.side_effect
+    calls = []
+
+    def write(scope, prompt, inputs):
+        calls.append(scope)
+        if scope == "episode.assign":
+            item = base(scope, prompt, inputs)["attachments"][0]
+            return {"attachments": [dict(item, topic_id=t["id"]) for t in inputs["candidates"]]}
+        if scope == "episode.metadata":
+            return _reply(
+                {
+                    "n": 1,
+                    "confidence": 0.98 if joint or inputs["name"] == "export" else 0.12,
+                    "joint_object": inputs["name"] if joint else "",
+                }
+            )
+        return base(scope, prompt, inputs)
+
+    hub.write.side_effect = write
+    text = (
+        "The joint export and search release passed acceptance."
+        if joint
+        else "The export release passed acceptance."
+    )
+    acceptance = AddAcceptance(add_store, db=project_db)
+    eid = _add(acceptance, "t1", text)
+    steps = _all_steps(project_db, add_store, hub)
+    drain(project_db, steps[:3])
+    stored = add_store.load_episode(eid)
+    assert stored["stage"] == 4
+    assert set(stored["topic_ids"]) == {"search", "export"}
+    plan = stored["topic_plan"]
+    (did,) = (d["draft_id"] for d in stored["drafts"] if d["kind"] == "timeline")
+    targets = {"search", "export"} if joint else {"export"}
+    drain(project_db, _all_steps(project_db, add_store, hub)[3:])
+    assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
+    status = acceptance.status("t1", "member")
+    assert status["status"] == "completed"
+    assert set(status["memory_views"]["project"]["memory_ids"]) == {"search", "export"}
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT topic_ids,content FROM project_entries WHERE entry_type='timeline'")
+        rows = cur.fetchall()
+        assert len(rows) == len(targets)
+        assert {tuple(row["topic_ids"]) for row in rows} == {(tid,) for tid in targets}
+        assert all(row["content"] == text for row in rows)
+        cur.execute("SELECT topic_ids FROM project_entries WHERE entry_type='experience'")
+        assert set(cur.fetchone()["topic_ids"]) == {"search", "export"}
+    assert set(plan["timeline_routes"][did]) == targets
+    assert {
+        g["topic_id"] for g in plan["groups"] if any(d["draft_id"] == did for d in g["drafts"])
+    } == targets
