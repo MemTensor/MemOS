@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from memos.context.context import model_log_context
 from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
+from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
@@ -37,6 +38,11 @@ from .add_merge import VersionConflictError, attach_metadata, prepare_merge
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_vectors import SourceVectors
+from .entry_budget import guarded
+from .entry_checkpoint import checkpoints
+from .entry_groups import refresh_candidates
+from .formation_run import FormationRun
+from .judge import ModelError
 
 
 if TYPE_CHECKING:
@@ -303,7 +309,7 @@ class EpisodeAddRuntime:
             pending = pending_formation_plans(self.store, space_id)
             if pending:
                 for plan in pending:
-                    result = self._complete_formation(plan)
+                    result = self._complete_formation(plan, force=force)
                     if not result["ran"]:
                         break
                 return result
@@ -334,7 +340,7 @@ class EpisodeAddRuntime:
             if plan["assignments"]:
                 # The summary and description of each Topic, committed with the entries.
                 plan = attach_formation(self.store, attach_metadata(self.hub, plan))
-            return self._complete_formation(plan)
+            return self._complete_formation(plan, force=force)
         except VersionConflictError:
             self._back_off(space_id, self.settings.scan_seconds * 5)
             return {**outcome, "reason": "FORMATION_CONFLICT"}
@@ -344,39 +350,67 @@ class EpisodeAddRuntime:
         finally:
             planning.release()
 
-    def _complete_formation(self, plan: dict) -> dict[str, Any]:
-        """Commit a Formation's Entries, resuming persisted assignments after a restart."""
-        outcome = {"space_id": plan["space_id"], "ran": False}
-        for _ in range(3):
-            if plan.get("attachment"):
-                plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
-                plan = attach_metadata(self.hub, plan)
-            changeset = index_changeset(
-                prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
-                self.embedder,
-                self.store.dim,
-                model_id=self.embedding_model_id,
-            )
-            from memos.project_memory.entry_groups import refresh_candidates
+    def _prepare_formation(self, plan: dict) -> dict:
+        if plan.get("attachment"):
+            plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
+            plan = attach_metadata(self.hub, plan)
+        changeset = index_changeset(
+            prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
+            self.embedder,
+            self.store.dim,
+            model_id=self.embedding_model_id,
+        )
+        refresh_candidates(self.store, changeset)
+        return changeset
 
-            refresh_candidates(self.store, changeset)
+    def _complete_formation(self, plan: dict, *, force: bool = False) -> dict[str, Any]:
+        outcome = {"space_id": plan["space_id"], "ran": False}
+        if not plan.get("attachment"):
+            committed = commit_formation(self.store, self._prepare_formation(plan))
+        else:
+            run = FormationRun(self.store, plan)
+            plan, reason = run.claim(force)
+            if reason:
+                return {**outcome, "reason": reason}
+            terminal = False
             try:
+                with checkpoints(run.state["records"], run.persist):
+                    changeset = guarded(lambda: self._prepare_formation(plan), lambda: None, 120)
+                changeset["formation_token"] = run.token
                 committed = commit_formation(self.store, changeset)
-            except VersionConflictError:
-                if not plan.get("attachment"):
-                    raise
-            else:
                 if committed.get("remaining_plan"):
-                    plan = committed["remaining_plan"]
-                    continue
-                return {
-                    **outcome,
-                    "ran": True,
-                    **committed,
-                    "staged": len(plan["staged_updates"]),
-                    "rejected": plan["formation"].get("rejected", []),
-                }
-        raise VersionConflictError("Repeated concurrent Formation changes")
+                    reason = (
+                        "MODEL_CALL_FAILED"
+                        if committed.get("metadata_failed")
+                        else "VERSION_CONFLICT"
+                    )
+            except LeaseLostError:
+                return {**outcome, "reason": "FORMATION_CONFLICT"}
+            except VersionConflictError:
+                reason = "VERSION_CONFLICT"
+            except (EpisodeFenceError, DraftWitnessError):
+                reason = "FORMATION_REJECTED"
+                terminal = True
+            except (ModelError, TimeoutError):
+                reason = "MODEL_CALL_FAILED"
+            except (ConnectionError, ProjectDBError):
+                reason = "STORE_UNAVAILABLE"
+            except Exception as exc:
+                logger.warning("Formation preparation failed (%s)", type(exc).__name__)
+                reason = "PREPARE_FAILED"
+            if reason:
+                run.release(reason, terminal=terminal)
+                logger.warning(
+                    "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
+                )
+                return {**outcome, "reason": reason}
+        return {
+            **outcome,
+            "ran": True,
+            **committed,
+            "staged": len(plan["staged_updates"]),
+            "rejected": plan["formation"].get("rejected", []),
+        }
 
     def flush(
         self, space_id: str, conversation_id: str | None = None, *, wait_seconds: float = 0.0

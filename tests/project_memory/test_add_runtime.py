@@ -313,8 +313,7 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
 
     with monkeypatch.context() as patch:
         patch.setattr(add_runtime, "prepare_merge", interrupt)
-        with pytest.raises(ConnectionError):
-            runtime.flush("test")
+        assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     # The moved Episodes stay staged: their receipt is written by the carrier's S4, which the
     # interruption skipped.
     assert store.staged_count("test") == 2
@@ -672,3 +671,30 @@ def test_personal_only_content_skips_the_project_path(store):
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM add_jobs WHERE 't-personal' = ANY(task_ids)")
         assert cur.fetchone()["n"] == 0
+
+
+def test_formation_budget_survives_restarts_and_force_can_resume(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+    from memos.project_memory.judge import ModelError
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    calls = []
+
+    def bad(*args, **kwargs):
+        calls.append(True)
+        raise ModelError("provider payload")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "prepare_merge", bad)
+        for i in range(5):
+            result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
+            assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
+        assert len(calls) == 3
+        (plan,) = add_runtime.pending_formation_plans(store, "test")
+        owner = store.load_episode(plan["attachment"]["owner"])
+        assert owner["stage"] == 5
+        progress = owner["organize_result"]["formation_run"]
+        assert progress["failures"] == 3 and "provider payload" not in str(progress)
+    assert runtime.flush("test")["formation"]["ran"]
+    assert "formation_run" not in store.load_episode(owner["id"])["organize_result"]
