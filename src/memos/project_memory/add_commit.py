@@ -360,7 +360,7 @@ def _write_topics(
         *changeset.get("deferred_failures", ()),
     ]
     if lanes:
-        failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates))
+        failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates, committed))
         _file_staged_decisions(cursor, changeset, scoped, change_set)
     try:
         results = write_change_set(

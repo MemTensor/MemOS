@@ -59,7 +59,10 @@ def _mark_committed(
                 failed = entries.intersection(failed_entries or ())
                 committed = set(draft.get("committed_entry_ids", ()))
                 draft["committed_entry_ids"] = sorted(committed | (entries - failed))
-                draft["retry_entry_ids"] = sorted(failed)
+                if item.get("refresh_candidates"):
+                    draft.pop("retry_entry_ids", None)
+                else:
+                    draft["retry_entry_ids"] = sorted(failed)
                 draft["required_entry_ids"] = sorted(failed & (required or set()))
     return plan
 
