@@ -185,13 +185,15 @@ def extract_reply(scope, reply):
 def decision_gate(questions, *, statement="yes", preference="no", authorize="yes"):
     """Answer one `episode.gate.decision` call: three questions per decision draft.
 
-    The questions are keyed `preference:` / `statement:` / `authorize:`, so a double has to
-    answer them one by one: a blanket "yes" would drop the draft as a personal preference."""
+    Both modes ask about preferences and statements. Legacy also asks for authorization,
+    while all mode checks whether the instruction is temporary."""
     from memos.project_memory.judge import Answer
 
     def pick(key):
         if key.startswith("preference:"):
             return preference
+        if key.startswith("temporary:"):
+            return "no"
         if key.startswith("authorize:"):
             return authorize
         return statement
