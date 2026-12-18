@@ -59,7 +59,7 @@ def test_route_before_legacy_decision_and_experience_merge(monkeypatch):
     assert routed["timeline_routes"] == {"d1": ["export"]}
     assert [r["kind"] for r in writer.inputs[0]["pending_entries"]] == ["decision", "experience"]
     assert "导出订单" in str(writer.inputs[0]["pending_entries"][1])
-    assert "适用" in writer.prompts[0] and "同一规则" in writer.prompts[0]
+    assert "applicability" in writer.prompts[0] and "same rule" in writer.prompts[0]
     assert changes["linked_topic_ids"] == ["search", "export"]
 
 
