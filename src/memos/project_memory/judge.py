@@ -10,7 +10,8 @@
 
 判定归属由 `SCOPE_GROUP` 决定：scope 在表里就用对应的 Jev 分组，不在表里就走大模型并告警一次，
 所以新判定题不会悄悄开始用 Jev。分组可以声明 `unsure` 回退（`GROUP_FALLBACK`）：这类题只为省
-调用，Jev 不可用时不再花一次大模型。`write()` 只做生成，固定走大模型。
+调用，Jev 不可用时不再花一次大模型。Topic 归属只在没有配置 Jev 时调用大模型，
+已配置的 Jev 失败后由任务重试。`write()` 只做生成，固定走大模型。
 """
 
 from __future__ import annotations
@@ -237,7 +238,7 @@ class LLMBackend:
         strict = scope == "dec.select" or (
             scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
         )
-        # dec.select validates the historical matches and handles its own retry.
+        # dec.select handles its own retry. Topic retries belong to the job or background scan.
         attempts = (
             1
             if scope in {"dec.select", "episode.assign", "episode.formation"}
@@ -261,7 +262,7 @@ class LLMBackend:
                 return parse_json(raw)
             except Exception as e:
                 last = e
-                logger.warning("[ProjectMemory] %s 调用失败，重试：%s", scope, e)
+                logger.warning("[ProjectMemory] %s 调用失败：%s", scope, e)
         raise ModelError(f"{scope}: {last}")
 
     def answer(

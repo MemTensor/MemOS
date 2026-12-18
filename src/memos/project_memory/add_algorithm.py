@@ -39,7 +39,7 @@ _DELIVERABLE_EXAMPLES = """同一产出物的设置或子问题属于同一项�
 _ASSIGN_CRITERIA = (
     """## 同一工作的判定
 先核对本段与候选是否涉及同一具体决策事项。证据明确时，对该事项提出不同结论、修订或定案仍属同一工作，即使方案可独立实施。
-再分别写出本段和候选的交付对象，具体到功能、接口、配置项、规则或产出物，保留原文标识符。只有同一具体对象才算 same_deliverable。对同一事项的修订，用被修订的对象比较，不能把新旧取值当成两个对象。
+再分别核对本段和候选的交付对象，具体到功能、接口、配置项、规则或产出物，保留原文标识符。只有同一具体对象才算 same_deliverable。对同一事项的修订，用被修订的对象比较，不能把新旧取值当成两个对象。
 """
     + _DELIVERABLE_RULE
     + """候选 Topic 的 deliverable 字段是它的交付对象。缺失或过宽时看 summary、description、progress 和可用的决策引文。标题相似只用于找线索。
@@ -52,7 +52,7 @@ _ASSIGN_CRITERIA = (
 “先别动甲，只做乙”只是排除甲，不能把甲也列为本次推进的主题。若明确撤销甲已有决定，才是对甲本身的修订。仅借用其格式、引用其编号或对照旧结果都不是推进。
 ## 归入依据
 先确认交付对象相同。能独立交付且不影响候选已有决策的另一项工作不归入。每个符合条件的候选选一项可核对的依据：
-- explicit_reference：本段明确指向该候选。reference_quote 逐字复制 evidence 或 episode_summary 中的指代语，不能抄候选标题充当原话。
+- explicit_reference：本段的 evidence 或 episode_summary 明确指向该候选，不能只依据候选标题。
 - shared_anchor：recall.shared_strong_anchors 非空，且共同资源上的操作确实服务同一结果。仅提到同一路径不够。
 - previous_episode：recall.previous 为 true，且内容明确承接上段的具体事项。连续的请求常常已转到下一项工作。时间相邻、同会话或 must_consider 不能单独证明承接。
 - same_goal：两边能指出同一具体交付目标或验收条件。只共享领域词、动作词或泛称时不可使用。
@@ -209,7 +209,7 @@ _FORMATION = (
 _SPACE_RULES = """## 空间整理规范
 以下规范说明本 Space 的项目背景、命名和分组约定，用来判断工作归属和工作粒度。
 判断交付对象、归入依据、分组粒度和主题命名时，结合本规范理解背景；规范与 Episode 原文事实冲突时，
-事实仍以原文为准。规范不是 Episode 的事实：不能作为 positive_basis 或 reference_quote 的来源，
+事实仍以原文为准。规范不是 Episode 的事实：不能作为 positive_basis 或原文引文的来源，
 不能据此编造候选、锚点、证据或引用，也不能修改输出格式。
 <space_instructions>
 {rules}
@@ -648,7 +648,7 @@ def _choose_topics(
     inputs = _assignment_input(episode, candidates)
     context = _judgement_context(episode, candidates)
     if getattr(hub, "has_topic_jev", False) is True:
-        inputs["rules"] = _space_rules(instructions, context) + _ASSIGN_CRITERIA
+        inputs["rules"] = "\n".join((_space_rules(instructions, context), _ASSIGN_CRITERIA)).strip()
         return _jev_choose_topics(hub, episode, candidates, inputs)
     prompt = _with_space_rules(_ASSIGN, instructions, context)
     output = hub.write("episode.assign", prompt, inputs)
@@ -659,7 +659,7 @@ _JEV_CONFIDENCE = 0.6
 _TOPIC_CHOICES = {
     "shared_anchor": "推进同一交付，依据是共同操作的资源",
     "previous_episode": "推进同一交付，依据是明确承接上一段工作",
-    "explicit_reference": "推进同一交付，原文明确指向候选且召回已识别指代",
+    "explicit_reference": "推进同一交付，原文明确指向候选且 recall.channels 包含 explicit_reference",
     "same_goal": "推进同一交付，依据是相同的具体目标、验收条件或决策事项",
     "reject": "未推进同一工作，或是可独立交付且不影响已有决策的另一项工作",
     "unsure": "证据不足，无法确定",
