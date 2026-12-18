@@ -1,8 +1,8 @@
 """Receipt, turn ownership and closure for the project Add endpoint.
 
 Acceptance is synchronous and model-free. It writes the request's messages as `messages` rows:
-every message takes the conversation's next `message_seq` in chat_time order (an RFC 3339
-date-time stored in UTC; ties keep the input order), every row-producing message takes a
+every message takes the conversation's next `message_seq` in chat_time order (UTC, stable
+ties). Partially timed batches keep turns together. Every row-producing message takes a
 `turn_seq` (a user message opens one, the first row-producing message of the request always
 does, assistant and tool messages continue it), and each field of a message is cut into rows by
 the rules of `add_rows`. A re-delivered message is stored again with new seqs: replay is the
@@ -32,6 +32,7 @@ from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, Message, add_status
 from memos.project_dbs.postgres import insert_message_rows, lock_add_key
+from memos.utils import timed_stage
 
 from .add_boundary import CloseRules
 from .add_chunks import ChunkSettings
@@ -198,7 +199,16 @@ class AddAcceptance:
                 conversation_key,
                 now,
             )
-            messages = normalize_turns(request.messages, task_id, now)[0]
+
+            def prior_tools(ids: list[str]) -> dict[str, str]:
+                cursor.execute(
+                    sql.PRIOR_TOOL_NAMES, (project_id, conversation_key, ctx.agent_id, ids)
+                )
+                return {row["tool_call_id"]: row["tool_name"] for row in cursor.fetchall()}
+
+            messages = normalize_turns(
+                request.messages, task_id, now, prior_tools=prior_tools if conversation_id else None
+            )[0]
             turns, rows, batch_start = self._store_messages(cursor, ctx, messages)
             closed = []
             for space in scopes:
@@ -535,6 +545,13 @@ def _closed_event(cursor: Any, episode_id: str, reason: str, now: datetime) -> N
         now,
         stage=stage_name(SEGMENT),
         detail={"reason": reason},
+    )
+    timed_stage.emit_now(
+        "project_add",
+        stage_name(OPEN),
+        event="episode_closed",
+        episode_id=episode_id,
+        close_reason=reason,
     )
 
 

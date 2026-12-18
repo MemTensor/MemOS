@@ -105,17 +105,22 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
 
 
 @pytest.mark.parametrize("standalone", [False, True])
-def test_entry_commit_writes_the_stage3_overview_and_replays_once(store, standalone):
-    """S4 commits the summary and description S3 put in the plan with the entries, over a
-    header another Episode rewrote in the meantime, and a replay changes nothing."""
+def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone):
+    """A concurrent overview rewrite invalidates the proposal, not the assignment."""
+    from types import SimpleNamespace
+
     from memos.project_memory.add_commit import commit_formation
-    from memos.project_memory.add_merge import prepare_merge
+    from memos.project_memory.add_merge import attach_metadata, prepare_merge
+    from memos.project_memory.add_queue.steps.entries import EntryStep
+    from memos.project_memory.add_runtime import EpisodeAddRuntime
+    from tests.project_memory.test_add_metadata import Writer
 
     plan = make_plan(store, "one", standalone=standalone)
-    plan["assignments"][0]["metadata"] = {
-        "topic_summary": "连接池大小",
-        "topic_description": "连接池调为 16。",
-    }
+    writer = Writer(
+        {"summary": "优化连接池", "description": "开发中。"},
+        {"summary": "优化连接池", "description": "已经通过联调。"},
+    )
+    plan = attach_metadata(writer, plan)
     attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
     assert attached["assignments"][0]["metadata"] == plan["assignments"][0]["metadata"]
     edit = prepare_merge(None, attached)
@@ -123,7 +128,7 @@ def test_entry_commit_writes_the_stage3_overview_and_replays_once(store, standal
     # Another Episode's S4 rewrote the header after this merge read its baseline.
     with store.transaction() as cur:
         cur.execute(
-            """UPDATE topics SET topic_summary = 'earlier', topic_description = 'earlier',
+            """UPDATE topics SET topic_summary = '优化连接池', topic_description = '联调通过。',
                embedding = '[1,0,0]'::vector, version = version + 1 WHERE id = %s""",
             (old["id"],),
         )
@@ -136,13 +141,38 @@ def test_entry_commit_writes_the_stage3_overview_and_replays_once(store, standal
             return commit_formation(store, edit)
         return commit(store, "one", edit)
 
-    receipt = finish()
+    pending = finish()
+    assert pending["pending_overviews"] == [old["id"]]
+    (saved,) = store.read_topics("space")
+    assert saved["embedding"] == "[1,0,0]"
+    assert len(saved["timeline"]) == 1
+    assert not saved["extra"].get("committed_at")
+    if standalone:
+        (attached,) = pending_formation_plans(store)
+    else:
+        attached = store.load_episode("one")["topic_plan"]
+    assert attached["assignments"][0]["episodes"][0]["drafts"][0]["committed"]
+    assert store.read_topics("space")[0]["topic_description"] == "联调通过。"
+
+    runtime = EpisodeAddRuntime(
+        store, writer, None, embedder=lambda texts: [[0, 1, 0] for _ in texts]
+    )
+    if standalone:
+        result = runtime._complete_formation(attached)
+        receipt = finish()
+        assert result["created_topic_ids"] == receipt["created_topic_ids"]
+    else:
+        job = SimpleNamespace(episode_id="one")
+        edit = EntryStep(None, runtime.context).work(job).data["changeset"]
+        receipt = finish()
+    assert len(writer.inputs) == 2
+    assert writer.inputs[-1]["previous_description"] == "联调通过。"
     assert finish() == receipt
     assert receipt["created_topic_ids"] == [old["id"]]
     (topic,) = store.read_topics("space")
     assert (topic["topic_summary"], topic["topic_description"], topic["embedding"]) == (
-        "连接池大小",
-        "连接池调为 16。",
+        "优化连接池",
+        "已经通过联调。",
         "[0,1,0]",
     )
     assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
@@ -180,7 +210,8 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
 
     store, _, _, tenant, space, _ = setup
     eid, text = "first", "池大小设为 16"
-    _episode(store, space, eid, text)
+    event = "连接池配置已上线"
+    _episode(store, space, eid, text + "。" + event)
     initial = {
         "id": "pending",
         "topic_name": "数据库连接配置",
@@ -198,7 +229,19 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
         )
         drafts = [draft]
         if eid == "first":
-            drafts.append(dict(draft, kind="timeline", draft_id="unchanged"))
+            start = len(text) + 1
+            drafts.append(
+                dict(
+                    draft,
+                    kind="timeline",
+                    draft_id="unchanged",
+                    content=event,
+                    quote=event,
+                    source_refs=[
+                        dict(draft["source_refs"][0], start=start, end=start + len(event))
+                    ],
+                )
+            )
         with store.transaction() as cur:
             cur.execute(
                 """UPDATE add_jobs SET drafts=%s, organize_result=jsonb_set(
@@ -270,3 +313,59 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
     assert (overview_model, topic["vector"]) == expected
     assert (entry_model, entries[did]) == expected
     assert (entry_model, entries[old["timeline"][0]["id"]]) == expected
+
+
+def test_partial_formation_hides_only_pending_topic(store):
+    from memos.project_dbs import sql
+    from memos.project_memory.add_commit import commit_formation
+    from memos.project_memory.add_merge import prepare_merge
+
+    plan = make_plan(store, "one", standalone=True)
+    other = make_plan(store, "two", standalone=True)
+    other["assignments"][0]["topic"]["id"] = "other"
+    other["staged_updates"][0]["topic_id"] = "other"
+    for key in ("assignments", "staged_updates"):
+        plan[key].extend(other[key])
+    plan = attach_formation(store, plan)
+    changes = prepare_merge(None, plan)
+    first, second = [a["topic"]["id"] for a in plan["assignments"]]
+    changes["topics"][1]["metadata_failed"] = True
+    partial = commit_formation(store, changes)
+    assert partial["pending_overviews"] == [second]
+    with store.transaction() as cur:
+        cur.execute(sql.topics_by_id(store.schema_name), ([first, second],))
+        assert [r["id"] for r in cur.fetchall()] == [first]
+        cur.execute("SELECT id FROM project_entries WHERE %s=ANY(topic_ids)", (second,))
+        key = cur.fetchone()["id"]
+        cur.execute(sql.get_entry(store.schema_name), (key, 0))
+        assert not cur.fetchall()
+    assert store.load_episode("one")["receipt_topic_ids"] == [first]
+    assert not store.load_episode("two")["receipt_topic_ids"]
+    assert pending_formation_plans(store)
+    from memos.project_memory.add_attachment import refresh_topic_plan
+
+    (plan,) = pending_formation_plans(store)
+    retry = prepare_merge(None, refresh_topic_plan(store, plan))
+    assert not retry["draft_entries"]
+    commit_formation(store, retry)
+    assert all(len(t["timeline"]) == 1 and t["committed_at"] for t in store.read_topics("space"))
+    assert not pending_formation_plans(store)
+
+
+def test_vector_without_text_proposal_cannot_overwrite_concurrent_header(store):
+    from memos.project_memory.add_index import index_changeset
+    from memos.project_memory.add_merge import prepare_merge
+
+    attached = attach(store, make_plan(store, "one"), "one")
+    change = index_changeset(
+        prepare_merge(None, attached), lambda texts: [[0, 1, 0]] * len(texts), 3, model_id="old"
+    )
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id='one'")
+        cur.execute("""UPDATE topics SET topic_description='new',embedding='[1,0,0]'::vector,
+          extra=extra || '{"topic_embedding_model_id":"current"}'""")
+    commit(store, "one", change)
+    (topic,) = store.read_topics("space")
+    assert topic["topic_description"] == "new" and topic["embedding"] == "[1,0,0]"
+    assert topic["extra"]["topic_embedding_model_id"] == "current"
+    assert len(topic["timeline"]) == 1

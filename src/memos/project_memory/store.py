@@ -3,23 +3,30 @@
 import re
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
+from time import monotonic
 from types import SimpleNamespace
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
 from memos.project_dbs.item import (
     AnyEntry,
     Decision,
+    EntryStatus,
     Episode,
     Experience,
     Message,
     MessageRowHit,
+    Timeline,
     TopicFilter,
 )
+from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import add_cursor, task_at
@@ -36,6 +43,7 @@ from memos.project_memory.views import (
 )
 
 
+logger = get_logger(__name__)
 _ENTRY_TOPIC_LIMIT = 6
 _MIN_ENTRY_SIMILARITY = 0.35
 
@@ -46,6 +54,17 @@ class MissingSpaceError(LookupError):
 
 class EvidenceUnavailableError(LookupError):
     pass
+
+
+@dataclass(frozen=True)
+class PendingEmbedding:
+    """One request's query vector and the cutoff for joining parallel reads."""
+
+    read_deadline: float
+    future: Future[Vector | None]
+
+
+_QueryVector = Vector | PendingEmbedding | None
 
 
 @dataclass(frozen=True)
@@ -68,6 +87,8 @@ class Hit:
     current_session: bool = False
     bucket: dict | None = None
     entries: tuple["Hit", ...] = ()
+    # Private evidence for the selected family only. Never put quotes in the response.
+    decision: Decision | None = None
 
     @property
     def key(self) -> tuple:
@@ -125,47 +146,200 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
             cur, spaces, query, top_k=params["entry_candidates"],
             per_topic=params.get("per_topic", _ENTRY_TOPIC_LIMIT),
             entry_types=params["entry_types"], conversation_id=session, filters=params["filters"],
+            topic_ids=params.get("topic_ids"),
         )  # fmt: skip
         return [_entry_row(hit, semantic) for hit in hits]
     raise ValueError(f"Unknown recall lane {kind}")
 
 
-def _search_rows(db: BaseProjectDB, cur, kind, params):
-    text = _ranked(db, cur, kind, params)
-    if params["vector"] is None:
-        return text, [], True
-    try:
-        # The vector lane has its own time budget; a failure keeps the text rows.
-        with db.savepoint(cur, budget(75)):
-            semantic = _ranked(db, cur, kind, params, semantic=True)
-    except QueryAbortedError:
-        return text, [], True
-    return text, [r for r in semantic if 1 - r["measure"] >= _MIN_ENTRY_SIMILARITY], False
+def _semantic_rows(db, cur, kind, params):
+    rows = _ranked(db, cur, kind, params, semantic=True)
+    return [r for r in rows if 1 - r["measure"] >= _MIN_ENTRY_SIMILARITY]
+
+
+class _ParallelReads:
+    """Run one text read on the caller's transaction and siblings on independent cursors."""
+
+    def __init__(self, db: BaseProjectDB, cur, workers: ThreadPoolExecutor, vector: _QueryVector):
+        self.db = db
+        self.cur = cur
+        self.workers = workers
+        self.vector = vector
+        self.deadline = (
+            vector.read_deadline
+            if isinstance(vector, PendingEmbedding)
+            else monotonic() + budget(0.30)
+        )
+        self.snapshot = None
+        if isinstance(db, PostgresProjectDB):
+            # Importing transactions must start before the exporting transaction ends.
+            cur.execute(sql.EXPORT_SNAPSHOT)
+            self.snapshot = cur.fetchone()[0]
+
+    def fulltext(self, read: Callable, timeout_ms: int) -> list | None:
+        # Preserve the snapshot for sibling reads and fusion if this statement fails.
+        try:
+            with self.db.savepoint(self.cur, budget(timeout_ms)):
+                return read(self.cur)
+        except QueryAbortedError:
+            return None
+
+    def submit(self, read: Callable, timeout_ms: int, *, semantic: bool = False) -> Future:
+        def run():
+            try:
+                args = ()
+                if semantic:
+                    vector = self.vector
+                    if isinstance(vector, PendingEmbedding):
+                        vector = vector.future.result(timeout=max(0, self.deadline - monotonic()))
+                    if vector is None:
+                        return None
+                    args = (vector.values,)
+                if monotonic() >= self.deadline:
+                    return None
+                with self.db.transaction(budget(timeout_ms)) as cur:
+                    if monotonic() >= self.deadline:
+                        return None
+                    if self.snapshot is not None:
+                        cur.execute(sql.IMPORT_SNAPSHOT, (self.snapshot,))
+                    return read(cur, *args)
+            except Exception as exc:
+                # A timeout or a rejected vector rolls back only this transaction.
+                logger.warning("Project search read unavailable (%s)", type(exc).__name__)
+                return None
+
+        return self.workers.submit(copy_context().run, run)
+
+    def collect(self, *reads: Future | None) -> list:
+        # A slow sibling must not hold the exporting transaction open indefinitely.
+        active = [task for task in reads if task is not None]
+        done, pending = wait(active, timeout=max(0, self.deadline - monotonic()))
+        for future in pending:
+            future.cancel()
+        return [
+            task.result() if task is not None and task in done and not task.cancelled() else None
+            for task in reads
+        ]
+
+
+def _match_score(row, semantic):
+    measure = row["measure"]
+    return 1 - measure if semantic else measure / (measure + 0.1)
 
 
 def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
     """Only a full synthetic per-Space bucket can hide more unfiled Decisions."""
-    counts = Counter(row["space_id"] for row in rows if row["group_id"] is None)
-    spaces = [space for space, count in counts.items() if count >= _ENTRY_TOPIC_LIMIT]
+    expand = params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT
+    buckets = defaultdict(list)
+    for i, row in enumerate(rows):
+        if row["group_id"] is None:
+            buckets[row["space_id"]].append(i)
+    spaces = [
+        space
+        for space, indices in buckets.items()
+        if len(indices) >= _ENTRY_TOPIC_LIMIT
+        and (expand or not any(rows[i]["kind"] == "decision" for i in indices))
+    ]
     if not spaces:
         return
     extra = {
         **params,
         "spaces": spaces,
         "entry_types": ["decision"],
-        "per_topic": params["unfiled_decision_limit"],
+        "per_topic": params["unfiled_decision_limit"] if expand else 1,
     }
     with db.savepoint(cur, budget(75)):
         candidates = _ranked(db, cur, "entry", extra, semantic=semantic)
     seen = {row["id"] for row in rows}
-    rows.extend(
-        row
-        for row in candidates
-        if row["group_id"] is None
-        and not row["topic_ids"]
-        and row["id"] not in seen
-        and (not semantic or 1 - row["measure"] >= _MIN_ENTRY_SIMILARITY)
-    )
+    for row in candidates:
+        if row["group_id"] is not None or row["topic_ids"] or row["id"] in seen:
+            continue
+        score = _match_score(row, semantic)
+        if semantic and score < _MIN_ENTRY_SIMILARITY:
+            continue
+        if expand:
+            rows.append(row)
+        elif score >= params["threshold"]:
+            # Preserve the original per-Space cap and keep all reports if the rule is weak.
+            rows[buckets[row["space_id"]][-1]] = row
+
+
+def _extend_mixed_topics(db, cur, params, rows, *, semantic):
+    """Only mixed, full Topics can hide Decisions behind other entry types."""
+    counts = Counter(r["group_id"] for r in rows if r["group_id"])
+    topics = {
+        r["group_id"]
+        for r in rows
+        if r["kind"] != "decision" and counts[r["group_id"]] >= _ENTRY_TOPIC_LIMIT
+    }
+    if params["unfiled_decision_limit"] <= _ENTRY_TOPIC_LIMIT:
+        topics.difference_update(r["group_id"] for r in rows if r["kind"] == "decision")
+    if not topics:
+        return
+    extra = {**params, "entry_types": ["decision"], "topic_ids": sorted(topics)}
+    with db.savepoint(cur, budget(45)):
+        candidates = _ranked(db, cur, "entry", extra, semantic=semantic)
+    seen = {r["id"] for r in rows}
+    for row in candidates:
+        if row["id"] in seen or row["group_id"] not in topics:
+            continue
+        if semantic and 1 - row["measure"] < _MIN_ENTRY_SIMILARITY:
+            continue
+        seen.add(row["id"])
+        rows.append(row)
+
+
+def _entry_candidates(db, cur, params, vector=None):
+    """Each entry search can expand its own full buckets as soon as its first hits arrive."""
+    semantic = vector is not None
+    if semantic:
+        params = {**params, "vector": vector}
+        rows = _semantic_rows(db, cur, "entry", params)
+    else:
+        rows = _ranked(db, cur, "entry", params)
+    partial = False
+    # A full mixed bucket can hide its only matching rule even for top_k=1 in legacy mode.
+    for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
+        try:
+            extend(db, cur, params, rows, semantic=semantic)
+        except QueryAbortedError:
+            partial = True  # Preserve ordinary mixed results on timeout.
+    return rows, partial
+
+
+def _reserve_decision(rows, slots, threshold):
+    """Keep one matching active rule within the existing budget, without changing scores."""
+    if not 0 < slots < len(rows):
+        return
+    for index, (score, _, row) in enumerate(rows):
+        if score < threshold or row["kind"] != "decision":
+            continue
+        if row["entry"].status == EntryStatus.ACTIVE:
+            if index >= slots:
+                rows.insert(slots - 1, rows.pop(index))
+            break
+
+
+def _diverse_entries(rows, limit, similarities):
+    """Select into the existing slots. Keep original scores and stable ties."""
+    if not similarities or not 0 < limit < len(rows):
+        return rows
+    pool = list(rows)
+    selected = []
+    penalty = defaultdict(float)
+    while len(selected) < limit:
+        best = max(pool, key=lambda r: r[0] * (1 - 0.2 * penalty[r[2]["id"]]))
+        pool.remove(best)
+        selected.append(best)
+        for _, _, other in pool:
+            if other["kind"] == "decision" and other["entry"].conflicts:
+                continue
+            key = other["id"]
+            cosine = similarities.get(tuple(sorted((key, best[2]["id"]))), 0)
+            # Only discount close neighbours. Two decisions from the same
+            # message can express unrelated obligations.
+            penalty[key] = max(penalty[key], (cosine - 0.7) / 0.3)
+    return selected + pool
 
 
 def _rank_topics(lexical, semantic, session):
@@ -175,7 +349,7 @@ def _rank_topics(lexical, semantic, session):
         seen = set()
         for rank, row in enumerate(rows, 1):
             key = row["id"]
-            score = 1 - row["measure"] if is_vector else row["measure"] / (row["measure"] + 0.1)
+            score = _match_score(row, is_vector)
             if row["current"] and row["kind"] == "topic":
                 score = min(1, score + 0.1)
             strength, rrf, _ = scores.get(key, (0, 0, row))
@@ -239,9 +413,11 @@ def _search_source(evidence) -> dict:
 
 
 def _search_statement(card, evidence=None) -> dict:
+    # Timeline reports expose the quoted message time, as in Topic detail.
+    created = card.chat_time if isinstance(card, Timeline) else card.create_time
     data = {
         "content": card.content,
-        "create_time": card.create_time.isoformat(),
+        "create_time": created.isoformat(),
         "user_ids": card.user_ids,
     }
     if all_decisions() and evidence is not None:
@@ -265,17 +441,26 @@ def _search_entry(entry, topic, score: float) -> dict:
     if isinstance(entry, Decision):
         if all_decisions():
             data.update(status=0, chat_time=entry.chat_time.isoformat())
+            if len(entry.user_ids) > 1 and any(
+                getattr(s, "type", None) == "confirmation" for s in extra.sources
+            ):
+                data["speaker"] = ", ".join(extra.user_labels.get(u, u) for u in entry.user_ids)
         if entry.history:
             data["history"] = [
                 {
                     **_search_statement(card, card.source),
+                    **(
+                        {"speaker": ", ".join(card.user_ids)}
+                        if card.confirmations and all_decisions()
+                        else {}
+                    ),
                     **(
                         {"id": card.id, "chat_time": card.chat_time.isoformat()}
                         if all_decisions()
                         else {}
                     ),
                     "reason": card.reason or None,
-                    "sources": [_search_source(card.source)] if card.source else [],
+                    "sources": [_search_source(s) for s in card.member_sources],
                     "change_sources": [_search_source(card.change_source)]
                     if card.change_source
                     else [],
@@ -332,7 +517,7 @@ def _evidence_terms(text: str) -> set[str]:
 
 
 _POLICY_QUERY = re.compile(
-    r"\b(?:current|standing|team|coding|project[- ]wide|repo(?:sitory)?[- ]wide)\b.{0,75}"
+    r"\b(?:current|standing|team[- ]wide|project[- ]wide|repo(?:sitory)?[- ]wide)\b.{0,75}"
     r"\b(?:policy|policies|rules?|conventions?|standards?)\b|"
     r"(?:现行|团队|项目|仓库)(?:的|通用|统一){0,2}(?:约定|规则|规范)",
     re.IGNORECASE,
@@ -384,56 +569,6 @@ _POLICY_STOP_WORDS = frozenset(
 def _policy_focus(query: str) -> str:
     match = list(_POLICY_QUERY.finditer(query))
     return query[match[-1].end() :].strip(" .:：?!？。") if match else ""
-
-
-# A general request may never name the individual practices. Use the same scoped
-# full-text search as a named facet, then retain only explicit user statements.
-_POLICY_TERMS = (
-    "team review reviewers maintainers release everyone agreed decided settled policy "
-    "convention conventions "
-    "standards guidelines rules require mandatory must always never 团队 规范 约定 统一 决定 改为 不再 必须"
-)
-_STANDING_SIGNAL = re.compile(
-    r"\b(?:reviewers?|review (?:requires?|bounced|rejected)|maintainers|"
-    r"team(?:'s)? (?:rules?|standards?|conventions?|now)|"
-    r"(?:message|word|update) from the|everyone|we (?:all|agreed|decided)|"
-    r"(?:was|is) (?:agreed|decided|settled|required)|"
-    r"(?:rules?|polic(?:y|ies)|conventions?) (?:is|has|changed|from|about)|always|never|must)\b|"
-    r"团队(?:决定|约定|规范|要求)|统一(?:使用|要求|改)|必须|一律|禁止",
-    re.IGNORECASE,
-)
-_PAST_POLICY = re.compile(
-    r"\b(?:old|previous|former|original|past|superseded) (?:and (?:the )?current |team |project )?"
-    r"(?:rules?|conventions?|polic(?:y|ies)|standards?)\b|\b(?:verbatim|as of|raw logs?)\b|"
-    r"\b(?:exceptions? (?:for|to)|history of|personal overrides?)\b|"
-    r"历史|例外|原文|旧版|旧规范|旧约定|以前|原始日志|演变",
-    re.IGNORECASE,
-)
-
-
-def _general_policy(query: str) -> bool:
-    return bool(
-        _POLICY_QUERY.search(query)
-        and not _HISTORICAL_POLICY_QUERY.search(_policy_focus(query))
-        and not _PAST_POLICY.search(query)
-        and re.fullmatch(
-            r"(?:(?:for|in|of) (?:the |this |our )?(?:repo(?:sitory)?|codebase|project|team)"
-            r"|(?:修改|实现|开发|编写|完成|修复).*)?",
-            _policy_focus(query).rstrip(".,!?。！？)）] \n"),
-            re.IGNORECASE,
-        )
-    )
-
-
-def _standing_source(row: Message) -> bool:
-    return (
-        row.role == "user"
-        and row.source_path == "/content"
-        and (
-            bool(_POLICY_CHANGE.search(row.content))
-            or (bool(_STANDING_SIGNAL.search(row.content)) and not _ONE_OFF.search(row.content))
-        )
-    )
 
 
 def _policy_facets(focus: str) -> list[set[str]]:
@@ -501,15 +636,7 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
         enumerate((score, row, _evidence_terms(row.content)) for score, row in best.values())
     )
     focus = _policy_focus(query)
-    general = _general_policy(query)
-    facets = [] if general else _policy_facets(focus)
-    standing = {
-        i: row.chat_time
-        for i, (_, row, _) in candidates.items()
-        if general and _standing_source(row)
-    }
-    dates = sorted(set(standing.values()))
-    freshness = {date: i / max(len(dates) - 1, 1) for i, date in enumerate(dates)}
+    facets = _policy_facets(focus)
     policy = _policy_choices(list(candidates.values()), facets)[:limit]
     if policy and len(policy) == len(facets) and not _HISTORICAL_POLICY_QUERY.search(focus):
         # Once each requested rule has a source, keep mixed-scope messages only if
@@ -534,8 +661,6 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
             gain = sum(weights[word] for word in sorted(overlap - covered))
             novelty = gain / (1 + gain)
             source = 0.06 if row.role in {"user", "tool"} else 0
-            if index in standing:
-                source += 0.65 + 0.20 * freshness[standing[index]]
             return score + 0.32 * novelty + source - 0.24 * similarity[index]
 
         index = policy.pop(0) if policy else max(candidates, key=priority)
@@ -573,6 +698,10 @@ def _episode_view(episode: Episode) -> dict:
 class RetrievalStore:
     def __init__(self, db: BaseProjectDB):
         self.db = db
+        self._workers = ThreadPoolExecutor(max_workers=32, thread_name_prefix="memos-project-read")
+
+    def close(self) -> None:
+        self._workers.shutdown(wait=False, cancel_futures=True)
 
     @contextmanager
     def _evidence_cursor(self, existing=None) -> Iterator:
@@ -639,7 +768,7 @@ class RetrievalStore:
         self,
         scope: Scope,
         query: str,
-        vector: Vector | None,
+        vector: _QueryVector,
         session: str | None,
         limit: int,
         threshold: float = 0.45,
@@ -649,29 +778,66 @@ class RetrievalStore:
             "spaces": list(scope.spaces or ()),
             "k": max(10, limit * 2),
             "entry_candidates": max(60, limit * 12),
+            "limit": limit,
+            "threshold": threshold,
             "unfiled_decision_limit": limit if all_decisions() else 0,
             "filters": filters,
             "query": query,
             "session": session,
-            "vector": vector.values if vector else None,
+            "entry_types": sorted(ENTRY_FIELDS),
         }
         with self.db.transaction(budget(240)) as cur:
-            return self._topics(cur, params, session, threshold)
+            reads = _ParallelReads(self.db, cur, self._workers, vector)
+            entries = reads.submit(lambda c: _entry_candidates(self.db, c, params), 240)
+            topic_vectors = reads.submit(
+                lambda c, v: _semantic_rows(self.db, c, "topic", {**params, "vector": v}),
+                75,
+                semantic=True,
+            )
+            entry_vectors = reads.submit(
+                lambda c, v: _entry_candidates(self.db, c, params, v), 75, semantic=True
+            )
+            topics = reads.fulltext(lambda c: _ranked(self.db, c, "topic", params), 240)
+            lexical, semantic_topics, semantic = reads.collect(
+                entries, topic_vectors, entry_vectors
+            )
+            text, text_partial = lexical or ([], True)
+            vec, vec_partial = semantic or ([], True)
+            partial = topics is None or semantic_topics is None or text_partial or vec_partial
+            hits = self._topics(
+                cur, params, threshold, topics or [], semantic_topics or [], text, vec
+            )
+            return hits, partial
 
-    def _topics(self, cur, params, session, threshold):
-        text, vec, partial = _search_rows(self.db, cur, "topic", params)
-        roots = {r["id"]: (score, rank, r) for score, rank, r in _rank_topics(text, vec, session)}
+    def _diversify(self, cur, groups, spaces):
+        # Bound the pairwise work across the entire request. Only read IDs
+        # already authorized and above threshold, within their own Space.
+        ids = list(dict.fromkeys(row["id"] for rows, _ in groups for _, _, row in rows))
+        if not ids or len(ids) > 64:
+            return
+        try:
+            with self.db.savepoint(cur, budget(25)), self._evidence_cursor(cur) as evidence:
+                evidence.execute(
+                    sql.ENTRY_PAIR_SIMILARITIES,
+                    (spaces, ids),
+                )
+                similarities = {
+                    tuple(sorted((pair["lhs"], pair["rhs"]))): pair["cosine"]
+                    for pair in evidence
+                    if 0.7 < pair["cosine"] <= 1
+                }
+        except QueryAbortedError:
+            return
+        for rows, limit in groups:
+            rows[:] = _diverse_entries(rows, limit, similarities)
+
+    def _topics(self, cur, params, threshold, topics, topic_vectors, text, vec):
+        session = params["session"]
+        roots = {
+            r["id"]: (score, rank, r)
+            for score, rank, r in _rank_topics(topics, topic_vectors, session)
+        }
         entries = defaultdict(list)
-        text, vec, missing = _search_rows(
-            self.db, cur, "entry", {**params, "entry_types": sorted(ENTRY_FIELDS)}
-        )
-        partial |= missing
-        if params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT:
-            for rows, semantic in ((text, False), (vec, True)):
-                try:
-                    _extend_unfiled_decisions(self.db, cur, params, rows, semantic=semantic)
-                except QueryAbortedError:
-                    partial = True  # Preserve the ordinary mixed results on timeout.
         ranked = _rank_topics(text, vec, session)
         unfiled = []
         for score, rank, row in ranked:
@@ -699,6 +865,21 @@ class RetrievalStore:
                 )
             }
         )
+        limit = params["unfiled_decision_limit"]
+        if limit:
+            groups = [(entries[tid], _ENTRY_TOPIC_LIMIT) for tid in ids]
+            groups.append((unfiled, limit - len(ids)))
+            competing = []
+            for rows, slots in groups:
+                if 0 < slots < len(rows) and rows[slots][0] >= threshold:
+                    rows[:] = [r for r in rows if r[0] >= threshold]
+                    if any(r[2]["kind"] == "decision" for r in rows):
+                        competing.append((rows, slots))
+            if competing:
+                self._diversify(cur, competing, params["spaces"])
+        for tid in ids:
+            _reserve_decision(entries[tid], _ENTRY_TOPIC_LIMIT, threshold)
+        _reserve_decision(unfiled, params["limit"] - len(ids), threshold)
         self._fill_submitters(
             (
                 row["entry"]
@@ -713,7 +894,12 @@ class RetrievalStore:
             topic = topics[tid]
             score, rank, _ = priority(tid)
             related = tuple(
-                Hit(row["kind"] + "s", _search_entry(row["entry"], topic, strength), entry_rank)
+                Hit(
+                    row["kind"] + "s",
+                    _search_entry(row["entry"], topic, strength),
+                    entry_rank,
+                    decision=row["entry"] if row["kind"] == "decision" else None,
+                )
                 for strength, entry_rank, row in entries[tid][:_ENTRY_TOPIC_LIMIT]
                 if strength >= threshold
             )
@@ -757,35 +943,42 @@ class RetrievalStore:
                         row["entry"], SimpleNamespace(space_id=row["space_id"]), strength
                     ),
                     entry_rank,
+                    decision=row["entry"] if row["kind"] == "decision" else None,
                 )
             )
-        return hits, partial
+        return hits
 
     def search_episodes(
         self,
         scope: Scope,
         query: str,
-        vector: Vector | None,
+        vector: _QueryVector,
         limit: int,
         threshold: float,
         filters: list[TopicFilter] | None = None,
     ) -> list[dict]:
         spaces = list(scope.spaces or ())
         with self.db.transaction(budget(100)) as cur:
-            lexical = self.db.search_episodes_by_fulltext(
-                cur, spaces, query, limit, filters=filters
+            reads = _ParallelReads(self.db, cur, self._workers, vector)
+            vectors = reads.submit(
+                lambda c, v: self.db.search_episodes_by_embedding(
+                    c, spaces, v, limit, filters=filters
+                ),
+                45,
+                semantic=True,
             )
-            semantic = []
-            if vector is not None:
-                try:
-                    with self.db.savepoint(cur, budget(45)):
-                        semantic = self.db.search_episodes_by_embedding(
-                            cur, spaces, vector.values, limit, filters=filters
-                        )
-                except QueryAbortedError:
-                    pass
+            lexical = (
+                reads.fulltext(
+                    lambda c: self.db.search_episodes_by_fulltext(
+                        c, spaces, query, limit, filters=filters
+                    ),
+                    100,
+                )
+                or []
+            )
+            (semantic,) = reads.collect(vectors)
         ranked = {hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical}
-        for hit in semantic:
+        for hit in semantic or ():
             if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
                 ranked[hit.episode.id] = (hit.score, hit.episode)
         ordered = sorted(ranked.values(), key=lambda item: (-item[0], item[1].id))
@@ -799,7 +992,7 @@ class RetrievalStore:
         self,
         scope: Scope,
         query: str,
-        vector: Vector | None,
+        vector: _QueryVector,
         limit: int,
         threshold: float,
         filters: list[TopicFilter] | None = None,
@@ -807,44 +1000,41 @@ class RetrievalStore:
         spaces = list(scope.spaces or ())
         top_k = max(20, limit * 3)
         with self.db.transaction(budget(240)) as cur:
-            lexical = self.db.search_message_rows_by_fulltext(
-                cur, spaces, query, top_k=top_k, filters=filters
+            reads = _ParallelReads(self.db, cur, self._workers, vector)
+            focused = None
+            if focus := _policy_focus(query):
+                focused = reads.submit(
+                    lambda c: self.db.search_message_rows_by_fulltext(
+                        c, spaces, focus, top_k=top_k, filters=filters
+                    ),
+                    45,
+                )
+            messages = reads.submit(
+                lambda c, v: self.db.search_message_rows_by_embedding(
+                    c, spaces, v, top_k=top_k, filters=filters
+                ),
+                75,
+                semantic=True,
             )
-            general = _general_policy(query)
-            focus = _POLICY_TERMS if general else _policy_focus(query)
-            if focus:
-                try:
-                    with self.db.savepoint(cur, budget(45)):
-                        extra = self.db.search_message_rows_by_fulltext(
-                            cur,
-                            spaces,
-                            focus,
-                            top_k=top_k * 3 if general else top_k,
-                            filters=filters,
-                        )
-                        lexical.extend(
-                            hit for hit in extra if not general or _standing_source(hit.row)
-                        )
-                except QueryAbortedError:
-                    pass
-            semantic = []
-            if vector is not None:
-                try:
-                    with self.db.savepoint(cur, budget(75)):
-                        semantic = self.db.search_message_rows_by_embedding(
-                            cur, spaces, vector.values, top_k=top_k, filters=filters
-                        )
-                except QueryAbortedError:
-                    pass  # The text index also covers rows without an embedding.
-                try:
-                    with self.db.savepoint(cur, budget(45)):
-                        semantic.extend(
-                            self.db.search_turns_by_embedding(
-                                cur, spaces, vector.values, top_k=limit, filters=filters
-                            )
-                        )
-                except QueryAbortedError:
-                    pass
+            turns = reads.submit(
+                lambda c, v: self.db.search_turns_by_embedding(
+                    c, spaces, v, top_k=limit, filters=filters
+                ),
+                45,
+                semantic=True,
+            )
+            lexical = (
+                reads.fulltext(
+                    lambda c: self.db.search_message_rows_by_fulltext(
+                        c, spaces, query, top_k=top_k, filters=filters
+                    ),
+                    240,
+                )
+                or []
+            )
+            extra, rows, turn_rows = reads.collect(focused, messages, turns)
+            lexical.extend(extra or [])
+            semantic = (rows or []) + (turn_rows or [])
             ranked = {}
             for hits, is_lexical in ((lexical, True), (semantic, False)):
                 for hit in hits:

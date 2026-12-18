@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
-from memos.context.context import ContextThreadPoolExecutor
+from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.log import get_logger
-from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
+from memos.project_dbs.item import AddStage
 from memos.project_memory.add_commit import VersionConflictError
+from memos.project_memory.add_store import stage_name
+from memos.project_memory.entry_budget import guarded
 from memos.project_memory.judge import ModelError
+from memos.utils import timed_stage
 
 from .settings import QueueSettings
-from .steps.common import RetryLaterError
+from .steps.common import RetryLaterError, stage_error
 
 
 if TYPE_CHECKING:
@@ -83,6 +88,7 @@ class Worker:
         try:
             while not self._stopping.is_set():
                 limit = self.settings.user_inflight_limit or None
+                started = time.perf_counter()
                 try:
                     job = self.db.claim_job(
                         self.step.stage,
@@ -97,6 +103,14 @@ class Worker:
                     self._stopping.wait(idle * random.uniform(0.8, 1.2))
                     idle = min(idle * 2, float(self.settings.idle_max_seconds))
                     continue
+                timed_stage.emit_now(
+                    "project_add",
+                    stage_name(stage),
+                    event="job_claim",
+                    result="claimed",
+                    episode_id=job.episode_id,
+                    duration_ms=round((time.perf_counter() - started) * 1000),
+                )
                 idle = float(self.settings.idle_seconds)
                 self.run_job(job)
         except BaseException as e:
@@ -107,13 +121,32 @@ class Worker:
     def run_job(self, job: AddJob) -> None:
         """Run one claimed job: run, then advance and save in one transaction."""
         try:
-            result = self.step.run(job)
+            with model_log_context(scene=stage_name(job.stage), episode_id=job.episode_id):
+                if job.stage == AddStage.ORGANIZE_ENTRIES:
+                    # Give the preparation its own copy: a late callback must not mutate
+                    # the owner's retry payload after the deadline.
+                    pending = job.model_copy(deep=True)
+                    result = guarded(
+                        lambda: self.step.run(pending),
+                        lambda: self.db.renew_entry_job(job, self.lease),
+                        min(120.0, self.lease.total_seconds() / 5),
+                    )
+                    job.organize_result, job.topic_ids = pending.organize_result, pending.topic_ids
+                else:
+                    result = self.step.run(job)
             with self.db.transaction(snapshot=False) as tx:
                 # Advance first: the lease is checked before any business write.
                 self.db.advance_job(tx, job, result.target)
                 self.step.save(tx, job, result)
         except LeaseLostError:
-            logger.info("Project Add job %s was taken over; result dropped", job.episode_id)
+            timed_stage.emit_now(
+                "project_add",
+                stage_name(job.stage),
+                event="lease_lost",
+                episode_id=job.episode_id,
+                attempt=job.attempt,
+                **({"applied": False} if job.stage == AddStage.ORGANIZE_ENTRIES else {}),
+            )
         except RetryLaterError as retry:
             self._retry(job, retry.delay, retry.count_attempt, retry)
         except VersionConflictError as e:
@@ -126,7 +159,28 @@ class Worker:
             # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
             logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
                            int(job.stage), type(e).__name__)  # fmt: skip
-            self._fail(job, e)
+            if job.stage == AddStage.ORGANIZE_ENTRIES:
+                self._retry(job, timedelta(seconds=MODEL_RETRY_SECONDS), True, e)
+            else:
+                self._fail(job, e)
+        else:
+            # Only a committed stage is logged; a rolled-back one never happened.
+            if result.log_fields:
+                timed_stage.emit_now(
+                    "project_add",
+                    stage_name(job.stage),
+                    event="stage_done",
+                    episode_id=job.episode_id,
+                    **result.log_fields,
+                )
+            if result.target == AddStage.DONE and getattr(result, "error", None) is None:
+                timed_stage.emit_now(
+                    "project_add",
+                    stage_name(job.stage),
+                    event="episode_finished",
+                    episode_id=job.episode_id,
+                    accepted_at_ms=int(job.accept_time.timestamp() * 1000),
+                )
 
     def _retry(self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception) -> None:
         # A deferral that does not count as an attempt is not a failure: no error is stored.
@@ -136,18 +190,51 @@ class Worker:
             else {"type": type(error).__name__, "message": str(error)[:2000]}
         )
         try:
-            self.db.retry_job(job, delay, detail, count_attempt=count_attempt)
+            if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
+                reason = "PREPARE_FAILED"
+                if isinstance(error, VersionConflictError):
+                    reason = "VERSION_CONFLICT"
+                elif isinstance(error, ConnectionError | ProjectDBError):
+                    reason = "STORE_UNAVAILABLE"
+                elif isinstance(error, ModelError | TimeoutError):
+                    reason = "MODEL_CALL_FAILED"
+                detail = stage_error(job, reason, "项目记忆整理失败")
+                self.db.retry_job(job, delay, detail, entry_run=getattr(error, "entry_run", {}))
+            else:
+                self.db.retry_job(job, delay, detail, count_attempt=count_attempt)
         except LeaseLostError:
-            logger.info("Project Add job %s was taken over; retry dropped", job.episode_id)
+            timed_stage.emit_now(
+                "project_add",
+                stage_name(job.stage),
+                event="lease_lost",
+                episode_id=job.episode_id,
+                attempt=job.attempt,
+                **({"applied": False} if job.stage == AddStage.ORGANIZE_ENTRIES else {}),
+            )
         except Exception as e:
             logger.warning("Project Add job %s: recording the retry failed (%s)",
                            job.episode_id, type(e).__name__)  # fmt: skip
+        else:
+            timed_stage.emit_now(
+                "project_add",
+                stage_name(job.stage),
+                event="job_retry",
+                episode_id=job.episode_id,
+                attempt=job.attempt,
+                error_type=type(error).__name__,
+            )
 
     def _fail(self, job: AddJob, error: Exception) -> None:
         try:
             self.db.fail_job(job, {"type": type(error).__name__, "message": str(error)[:2000]})
         except LeaseLostError:
-            logger.info("Project Add job %s was taken over; failure dropped", job.episode_id)
+            timed_stage.emit_now(
+                "project_add",
+                stage_name(job.stage),
+                event="lease_lost",
+                episode_id=job.episode_id,
+                attempt=job.attempt,
+            )
         except Exception as e:
             # Not recorded: the lease expires and the job is claimed again.
             logger.warning("Project Add job %s: recording the failure failed (%s)",

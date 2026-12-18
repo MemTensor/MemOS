@@ -637,3 +637,58 @@ def test_attachments_are_stored_and_loaded_with_the_episode(add_store):
         ("image", "pending"),
         ("file", "done"),
     ]
+
+
+def test_memory_tool_result_can_arrive_in_a_later_add_in_the_same_conversation(add_store):
+    _spaces(add_store, "space-a")
+    accept = AddAcceptance(add_store)
+    start = _request("start", "u1")
+    start.messages.append(
+        {
+            "role": "assistant",
+            "message_id": "a1",
+            "tool_calls": [
+                {
+                    "id": "mem",
+                    "type": "function",
+                    "function": {"name": "memos_search", "arguments": '{"query":"tests"}'},
+                },
+                {
+                    "id": "cmd",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": '{"cmd":"pytest"}'},
+                },
+            ],
+        }
+    )
+    accept.accept(start)
+    second = _request("next", "u2")
+    second.messages = [
+        {"role": "tool", "message_id": "retrieved", "tool_call_id": "mem", "content": "old result"},
+        {"role": "tool", "message_id": "kept", "tool_call_id": "cmd", "content": "tests passed"},
+    ]
+    assert [m.message_id for m in accept.accept(second).rows] == ["kept"]
+    other = _request("other", "u3", conversation_id="different")
+    other.messages = second.messages
+    assert [m.message_id for m in accept.accept(other).rows] == ["retrieved", "kept"]
+    agent = _request("agent", "u4")
+    agent.info = {"related_id": "another-agent"}
+    agent.messages = second.messages
+    assert [m.message_id for m in accept.accept(agent).rows] == ["retrieved", "kept"]
+
+
+def test_failed_task_waits_for_active_sibling_and_keeps_success(add_store, project_db):
+    _spaces(add_store, "space-a", "space-b")
+    accept = AddAcceptance(add_store, db=project_db)
+    accept.accept(_request("multi", "m", spaces=["space-a", "space-b"]))
+    with add_store.transaction() as cur:
+        cur.execute("""UPDATE add_jobs SET stage=6,failed_stage=4,
+                      error='{"reason":"MODEL_CALL_FAILED"}' WHERE space_id='space-a'""")
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE space_id='space-b'")
+    assert task_status(add_store, project_db, "multi")["status"] == "running"
+    with add_store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=5,topic_ids='{topic_ok}' WHERE space_id='space-b'")
+    result = task_status(add_store, project_db, "multi")
+    assert result["status"] == "failed"
+    assert result["memory_views"]["project"]["memory_ids"] == ["topic_ok"]
+    assert result["memory_views"]["project"]["error"]["reason"] == "MODEL_CALL_FAILED"

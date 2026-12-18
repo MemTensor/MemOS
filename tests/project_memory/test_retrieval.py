@@ -173,7 +173,7 @@ def test_current_policy_search_covers_later_team_updates_without_promoting_a_one
     assert [row["message_id"] for row in result] == ["test-current", "export-current", "legacy"]
 
 
-def test_general_conventions_recover_user_rules_before_message_cutoff():
+def test_general_conventions_keep_original_scores_and_tool_candidates():
     from contextlib import nullcontext
     from datetime import datetime, timezone
     from types import SimpleNamespace
@@ -203,78 +203,158 @@ def test_general_conventions_recover_user_rules_before_message_cutoff():
     store = RetrievalStore(db)
     scope = Scope("p", ("s",))
     filters = [object()]
-    for query, rule in (
-        ("Edit the parser. Follow the team's current conventions.", "We agreed to use UTC."),
-        ("按团队规范修改解析器", "团队决定统一使用 UTC。"),
-    ):
-        db.reset_mock()
-        db.search_message_rows_by_fulltext.side_effect = [
-            [hit(1, "tool", "parser " * 10, score=2.0)],
-            [
-                hit(2, "assistant", "We agreed on YAML."),
-                hit(3, "user", "Use local time for this patch."),
-                hit(4, "user", rule),
-                hit(5, "user", "Maintainers require logging.", score=0.001),
-            ],
-        ]
-        result = store.search_messages(scope, query, None, 1, 0.45, filters)
-        assert [item["message_id"] for item in result] == [4]
-        assert result[0]["content"] == rule
-        assert db.search_message_rows_by_fulltext.call_count == 2
-        for call in db.search_message_rows_by_fulltext.call_args_list:
-            assert call.args[:2] == ("cursor", ["s"])
-            assert call.kwargs["filters"] is filters
-
-    for query in ("edit parser", "compare old and current conventions", "查看团队规范的历史"):
-        db.reset_mock()
-        db.search_message_rows_by_fulltext.side_effect = [[]] * 2
-        assert not store.search_messages(scope, query, None, 1, 0.45)
-        assert db.search_message_rows_by_fulltext.call_count == (2 if "的历史" in query else 1)
+    query = "Edit the parser. Follow the team's current conventions."
+    db.search_message_rows_by_fulltext.side_effect = [
+        [
+            hit(1, "tool", "parser diagnostics", score=2.0),
+            hit(2, "user", "We agreed to use UTC.", day=2),
+        ],
+        [],
+    ]
+    result = store.search_messages(scope, query, None, 1, 0.45, filters)
+    assert [item["message_id"] for item in result] == [1]
+    db.search_message_rows_by_fulltext.assert_called_once_with(
+        "cursor", ["s"], query, top_k=20, filters=filters
+    )
 
 
-def test_convention_expansion_is_for_general_requests_only():
-    from memos.project_memory.store import _general_policy
+def test_policy_focus_uses_only_the_requested_subject():
+    from memos.project_memory.store import _policy_focus
 
-    assert _general_policy("Improve exception handling. Apply current project standards.")
-    assert _general_policy("请按团队约定开发这个模块")
-    assert not _general_policy("List exceptions to current project standards.")
-    assert not _general_policy("Give the original rules verbatim, then current conventions.")
-    assert not _general_policy("Current conventions for database migrations")
-    assert not _general_policy("给出团队约定的历史版本")
-    assert not _general_policy("查找团队规范中关于数据库迁移的条目")
+    assert _policy_focus("What are the current conventions?") == ""
+    assert _policy_focus("Team rules for parsing") == ""
+    assert _policy_focus("Coding standards for logging") == ""
+    assert _policy_focus("Team-wide rules for parsing") == "for parsing"
+    assert _policy_focus("按团队规范修改解析器") == "修改解析器"
 
 
-def test_convention_expansion_excludes_attachments_and_falls_back_on_timeout():
+def test_focused_search_preserves_scope_and_falls_back_on_timeout():
     from contextlib import nullcontext
-    from datetime import datetime, timezone
+    from threading import Barrier
     from types import SimpleNamespace
-    from unittest.mock import Mock
+    from unittest.mock import Mock, call
 
     from memos.project_dbs.exceptions import QueryAbortedError
     from memos.project_memory.store import RetrievalStore, Scope
 
-    def message(key: str, path: str, text: str) -> SimpleNamespace:
-        row = SimpleNamespace(
-            project_id="p",
-            conversation_key="c",
-            message_id=key,
-            message_seq=key,
-            id=key,
-            role="user",
-            chat_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
-            content=text,
-            source_path=path,
-        )
-        return SimpleNamespace(row=row, score=0.2)
-
     db = Mock()
     db.transaction.side_effect = lambda *_: nullcontext("cursor")
     db.savepoint.side_effect = lambda *_: nullcontext()
-    original = message("first", "/content", "The build uses npm.")
-    attachment = message("other", "/attachments/0/text", "We agreed to use yarn.")
-    for extra in ([attachment], QueryAbortedError("timed out")):
-        db.search_message_rows_by_fulltext.side_effect = [[original], extra]
-        result = RetrievalStore(db).search_messages(
-            Scope("p", ("s",)), "Follow current team rules", None, 5, 0.45
-        )
-        assert [row["message_id"] for row in result] == ["first"]
+    row = SimpleNamespace(
+        project_id="p",
+        conversation_key="c",
+        message_id="first",
+        message_seq=1,
+        id="first",
+        role="assistant",
+        content="The build uses npm.",
+    )
+    filters = [object()]
+    query = "Current conventions for build tools"
+    started = Barrier(2, timeout=2)
+
+    def search_text(cur, spaces, text, **kwargs):
+        started.wait()
+        if text != query:
+            raise QueryAbortedError("timed out")
+        return [SimpleNamespace(row=row, score=0.2)]
+
+    db.search_message_rows_by_fulltext.side_effect = search_text
+    store = RetrievalStore(db)
+    try:
+        result = store.search_messages(Scope("p", ("s",)), query, None, 5, 0.45, filters)
+    finally:
+        store.close()
+    assert [item["message_id"] for item in result] == ["first"]
+    db.search_message_rows_by_fulltext.assert_has_calls(
+        [
+            call("cursor", ["s"], query, top_k=20, filters=filters),
+            call("cursor", ["s"], "for build tools", top_k=20, filters=filters),
+        ],
+        any_order=True,
+    )
+
+
+def test_evidence_keeps_conditions_conflicts_and_other_conversations():
+    from types import SimpleNamespace
+
+    from memos.project_memory.retrieval import _discount_echoes
+    from memos.project_memory.store import Hit
+
+    text = "Keep signed builds."
+    source = SimpleNamespace(conversation_id="a", message_id="m", episode_id="e", quote=text)
+    decision = SimpleNamespace(
+        id="d", space_id="s", content=text, conflicts=[], extra=SimpleNamespace(sources=[source])
+    )
+    hit = Hit("decisions", {"id": "d"}, 1, decision=decision)
+    msg = {"conversation_id": "a", "message_id": "m", "content": text, "relativity": 0.8}
+    episode = {"space_id": "s", "id": "e", "content": text, "relativity": 0.9}
+    partial = dict(msg, content=text + " Except for previews.")
+    other = dict(msg, conversation_id="b")
+    result = {
+        "decisions": [{"id": "d", "relativity": 0.9, "status": 0}],
+        "messages": [msg.copy(), partial, other],
+        "episodes": [episode.copy(), dict(episode, space_id="t")],
+    }
+
+    def rank(query="release process"):
+        _discount_echoes(result, [Hit("topics", {}, 1, entries=(hit,))], 1, 0.45, query)
+
+    decision.conflicts = ["open"]
+    rank()
+    assert result["messages"][0] == msg and len(result["episodes"]) == 2
+    decision.conflicts = []
+    result["decisions"].insert(0, {"id": "another", "relativity": 1.0, "status": 0})
+    rank()
+    assert len(result["messages"]) == 3
+    result["decisions"].pop(0)
+    rank("Keep signed builds.")
+    assert result["messages"][0] == msg and result["episodes"][0] == episode
+    rank()
+    assert result["messages"] == [partial, other]
+    assert partial["content"].endswith("Except for previews.")
+    assert 0.45 <= partial["relativity"] < other["relativity"] == 0.8
+    source.quote = "Retain all signed releases."
+    near = dict(msg, content=source.quote)
+    result["messages"] = [near]
+    rank()
+    assert result["messages"] == [near]
+    assert 0.45 <= near["relativity"] < 0.8
+    assert result["episodes"] == [dict(episode, space_id="t")]
+
+
+def test_mmr_keeps_original_ranking_if_no_similarity_and_preserves_objections():
+    from types import SimpleNamespace
+
+    from memos.project_memory.store import _diverse_entries
+
+    def row(key, score):
+        return (score, 0, {"id": key, "kind": "decision", "entry": SimpleNamespace(conflicts=[])})
+
+    rows = [row("a", 0.9), row("b", 0.89), row("c", 0.86)]
+    assert _diverse_entries(rows, 2, {}) == rows
+    # Similarities above 0.7 can break a near tie within a single Topic.
+    assert _diverse_entries(rows, 2, {("a", "b"): 0.8}) == [rows[0], rows[2], rows[1]]
+    assert _diverse_entries(rows, 2, {("a", "b"): 0.7}) == rows
+    rows[1][2]["entry"].conflicts.append("open")
+    assert _diverse_entries(rows, 2, {("a", "b"): 0.99}) == rows
+
+
+def test_mmr_skip_large_pool_and_preserve_order_on_timeout():
+    from unittest.mock import Mock
+
+    from memos.project_dbs.exceptions import QueryAbortedError
+    from memos.project_memory.store import RetrievalStore
+
+    db = Mock()
+    store = RetrievalStore(db)
+    rows = [(1.0, 0, {"id": str(i)}) for i in range(65)]
+    original = rows.copy()
+    store._diversify(None, [(rows, 6)], ["s"])
+    db.savepoint.assert_not_called()
+    assert rows == original
+    rows.pop()
+    db.savepoint.side_effect = QueryAbortedError("timeout")
+    store._diversify(None, [(rows, 6)], ["s"])
+    db.savepoint.assert_called_once()
+    assert rows == original[:-1]

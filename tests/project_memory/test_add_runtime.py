@@ -87,18 +87,18 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     ],
                 },
             )
-        if scope in {"episode.assign", "episode.assign.batch"}:
-            rows = inputs.get("episodes")
-            if rows is None:
-                return {"action": "stage"}
-            return {
-                "assignments": [{"episode_id": r["episode_id"], "action": "stage"} for r in rows]
-            }
+        if scope == "episode.assign":
+            return {"attachments": []}
         if scope == "episode.formation":
             if formation_error:
                 raise ModelError("Formation down")
             if not cluster:
-                return {"clusters": []}
+                return {
+                    "clusters": [],
+                    "remain_staged": [
+                        {"episode_id": ep["id"], "reason": "ambiguous"} for ep in inputs["episodes"]
+                    ],
+                }
             ids = [ep["id"] for ep in inputs["episodes"]]
             return {
                 "clusters": [
@@ -247,6 +247,30 @@ def _settled_runtime(store, project_db, hub, **settings):
     return runtime
 
 
+def test_formation_counts_s4_completions_during_planning_in_next_batch(store, project_db):
+    hub = _staging_hub(cluster=False)
+    runtime = _settled_runtime(store, project_db, hub, formation_count=2)
+    write = hub.write.side_effect
+    batches = []
+
+    def interleave(scope, prompt, inputs):
+        if scope == "episode.formation":
+            batches.append(len(inputs["episodes"]))
+            if len(batches) == 1:
+                for user in ("carol", "dan"):
+                    _add(runtime, user, "Use a 30 second pool timeout.", run=False)
+                runtime.acceptance.close_open("test")
+                _drain(runtime)
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = interleave
+    assert runtime.form_space("test")["ran"]
+    assert store.staged_count("test") == 4
+    assert runtime.form_space("test")["ran"]
+    assert batches == [2, 4]
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
+
+
 def test_forced_flush_does_not_age_unclustered_episodes(store, project_db):
     runtime = _settled_runtime(store, project_db, _staging_hub(cluster=False))
     for _ in range(4):
@@ -289,8 +313,7 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
 
     with monkeypatch.context() as patch:
         patch.setattr(add_runtime, "prepare_merge", interrupt)
-        with pytest.raises(ConnectionError):
-            runtime.flush("test")
+        assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     # The moved Episodes stay staged: their receipt is written by the carrier's S4, which the
     # interruption skipped.
     assert store.staged_count("test") == 2
@@ -308,10 +331,10 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
 
 
-@pytest.mark.parametrize("inline", [False, True])
-def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch, inline):
+@pytest.mark.parametrize("by_count", [False, True])
+def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch, by_count):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    runtime = _runtime(store, project_db, _staging_hub(), formation_count=2 if inline else 10)
+    runtime = _runtime(store, project_db, _staging_hub(), formation_count=2 if by_count else 10)
     reader = RetrievalStore(project_db)
     scope = Scope(None, ("test",))
 
@@ -336,7 +359,7 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
     key = original["id"]
     created = project_db.get_entry(key).create_time
     assert reader.get(scope, key)["content"] == original["content"]
-    if not inline:
+    if not by_count:
         # An in-flight Episode from before the writer recorded the draft's ID.
         with store.transaction() as cur:
             cur.execute(
@@ -344,18 +367,16 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
                 (key,),
             )
     add("bob", "Use a 30 second pool timeout.")
-    if not inline:
+    if by_count:
+        assert runtime.form_due_spaces()
+    else:
         assert runtime.flush("test")["formation"]["ran"]
     (topic,) = store.read_topics("test")
     assert len(topic["decisions"]) == 2
     assert {d["content"]: d["id"] for d in decisions()}[original["content"]] == key
     assert project_db.get_entry(key).create_time == created
     assert reader.get(scope, key)["topic_ids"] == [topic["id"]]
-    assert all(
-        event["derived_from"] in {d["id"] for d in topic["decisions"]}
-        for event in topic["timeline"]
-        if event.get("derived_from")
-    )
+    assert topic["timeline"] == []
 
 
 def test_formation_combines_staged_decisions_without_losing_either_lookup(store, project_db):
@@ -412,7 +433,14 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                 else {"name": "Connection pool", "independently_deliverable": True,
                       "affects_existing_decisions": False}
             )  # fmt: skip
-            return {"clusters": [{"episode_ids": [eid], **assignment} for eid in pool]}
+            return {
+                "clusters": [{"episode_ids": [eid], **assignment} for eid in pool],
+                "remain_staged": [
+                    {"episode_id": ep["id"], "reason": "ambiguous"}
+                    for ep in inputs["episodes"]
+                    if ep["id"] not in pool
+                ],
+            }
         if scope == "episode.metadata":
             return {"summary": "Connection pool", "description": "Connection pool sizing"}
         if scope == "dec.update":
@@ -432,6 +460,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
         _drain(worker)
         assert worker.status(task, user)["status"] == "completed"
         if worker is seed:
+            assert seed.form_due_spaces()
             (topic_before,) = store.read_topics("test")
     (old,) = store.read_staged("test")
     with store.transaction(readonly=True) as cur:
@@ -443,6 +472,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                                    "content": "The release announcement is approved."}])
     )  # fmt: skip
     _drain(runtime)
+    assert runtime.form_due_spaces()
 
     (topic_after,) = store.read_topics("test")
     assert topic_after["id"] == topic_before["id"]
@@ -498,23 +528,49 @@ def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, p
     Topic shows them only when S4 commits them together with the entries."""
     hub = _staging_hub()
     runtime = _runtime(store, project_db, hub, formation_count=1)
+    _add(runtime, "seed", "Use eight pool connections.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.form_due_spaces()
+    (seed,) = store.read_topics("test")
+    base = hub.write.side_effect
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.assign":
+            return {
+                "attachments": [
+                    {
+                        "topic_id": seed["id"],
+                        "same_deliverable": True,
+                        "relationship": "same_work",
+                        "independently_deliverable": False,
+                        "affects_existing_decisions": True,
+                        "positive_basis": "same_goal",
+                    }
+                ]
+            }
+        if scope == "episode.metadata":
+            return {"summary": "Updated pool", "description": "Updated sizing"}
+        return base(scope, prompt, inputs)
+
+    hub.write.side_effect = write
     task = _add(runtime, "alice", "Limit per-worker connections to eight.", run=False)["task_id"]
     runtime.flush("test")
     s1, s2, s3, s4 = runtime.steps
     drain(project_db, [s1, s2, s3])
     (topic,) = store.read_topics("test")
-    assert (topic["topic_summary"], topic["decisions"]) == ("", [])
+    assert topic["topic_summary"] == "Connection pool" and len(topic["decisions"]) == 1
     carriers = [
         ep for eid in store.unfinished_episode_ids("test")
         if (ep := store.load_episode(eid))["topic_plan"]
     ]  # fmt: skip
     (assignment,) = carriers[0]["topic_plan"]["assignments"]
-    assert assignment["metadata"]["topic_summary"] == "Connection pool"
+    assert assignment["metadata"]["topic_summary"] == "Updated pool"
     assert runtime.status(task, "alice")["status"] == "running"
     drain(project_db, [s4])
     assert runtime.status(task, "alice")["status"] == "completed"
     (topic,) = store.read_topics("test")
-    assert topic["topic_summary"] == "Connection pool" and len(topic["decisions"]) == 1
+    assert topic["topic_summary"] == "Updated pool" and len(topic["decisions"]) == 2
 
 
 def _image_request(user="member"):
@@ -624,3 +680,258 @@ def test_experience_extra_budget_is_independent(monkeypatch):
     runtime = EpisodeAddRuntime(Mock(), Mock(), Mock())
     assert runtime.context.input_budget == 864
     assert runtime.context.experience_extra_budget == 73
+
+
+def test_formation_budget_survives_restarts_and_force_can_resume(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+    from memos.project_memory.judge import ModelError
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    calls = []
+
+    def bad(*args, **kwargs):
+        calls.append(True)
+        raise ModelError("provider payload")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "prepare_merge", bad)
+        for i in range(5):
+            result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
+            assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
+        assert len(calls) == 3
+        (plan,) = add_runtime.pending_formation_plans(store, "test")
+        owner = store.load_episode(plan["attachment"]["owner"])
+        assert owner["stage"] == 5
+        progress = owner["organize_result"]["formation_run"]
+        assert progress["failures"] == 3 and "provider payload" not in str(progress)
+    assert runtime.flush("test")["formation"]["ran"]
+    assert "formation_run" not in store.load_episode(owner["id"])["organize_result"]
+
+
+def test_formation_planning_failure_cannot_loop_across_scans(store, project_db):
+    hub = _staging_hub(formation_error=True)
+    runtime = _settled_runtime(store, project_db, hub, formation_count=2)
+    for _ in range(5):
+        runtime = _runtime(store, project_db, hub, formation_count=2)
+        assert runtime.form_space("test")["reason"] == "FORMATION_MODEL_UNAVAILABLE"
+    count = [c.args[0] for c in hub.write.call_args_list].count("episode.formation")
+    assert count == 3
+    assert _runtime(store, project_db, _staging_hub()).flush("test")["formation"]["ran"]
+
+
+def test_two_spaces_eighty_messages_publish_five_topics(
+    store, project_db, monkeypatch, record_property
+):
+    from collections import Counter
+    from datetime import datetime, timezone
+
+    from memos.project_memory.judge import Answer
+    from tests.project_memory.helpers import decision_gate
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
+    labels = [
+        "商户退款对账服务",
+        "收银台验收清单",
+        "退货回执校验器",
+        "跨境结算差异日报",
+        "入账异常值班手册",
+    ]
+    hub = model_hub()
+
+    def judge(scope, state, questions):
+        if scope == "episode.gate.decision":
+            answers = decision_gate(questions)
+            answers.update({k: Answer(k, "no") for k in questions if k.startswith("temporary:")})
+            return answers
+        return {k: Answer(k, "no") for k in questions}
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.summary" or scope.startswith("episode.extract."):
+            rows = inputs["episode"]
+            return extract_reply(
+                scope,
+                {
+                    "episode_summary": rows[0]["content"].split("，")[0],
+                    "drafts": [
+                        {
+                            "kind": "decision",
+                            "message_id": r["id"],
+                            "quote": r["content"],
+                            "content": r["content"],
+                        }
+                        for r in rows
+                    ],
+                },
+            )
+        if scope == "dec.status":
+            return {
+                "actions": [
+                    {"id": r["id"], "action": "active", "reason": "独立规则"}
+                    for r in inputs["new_decisions"]
+                ],
+                "partial_replacements": [],
+            }
+        if scope == "episode.formation":
+            return {
+                "clusters": [
+                    {
+                        "episode_ids": [
+                            r["id"] for r in inputs["episodes"] if name in r["summary"]
+                        ],
+                        "name": name,
+                        "deliverable": name,
+                        "independently_deliverable": True,
+                        "affects_existing_decisions": False,
+                    }
+                    for name in labels
+                ]
+            }
+        if scope == "episode.assign":
+            return {"attachments": []}
+        if scope == "episode.metadata":
+            return {"summary": "验收规则", "description": "已确定本批验收规则。"}
+        raise AssertionError(scope)
+
+    hub.judge.side_effect = judge
+    hub.write.side_effect = write
+    runtime = _runtime(store, project_db, hub)
+    with store.transaction() as cur:
+        cur.execute("INSERT INTO spaces(id,space_name,project_id) VALUES ('twin','T','project')")
+    tasks = {}
+    started = time.monotonic()
+    for i, space in enumerate(("test", "twin")):
+        messages = [
+            {
+                "message_id": f"{space}-{n}",
+                "role": "user",
+                "content": f"{labels[n // 16]}，第{n % 16 + 1}项验收必须提交留档记录。",
+                "chat_time": (
+                    datetime(2026, 12, 17, tzinfo=timezone.utc) + timedelta(seconds=n + i * 8)
+                ).isoformat(),
+            }
+            for n in range(80)
+        ]
+        result = runtime.accept(
+            SimpleNamespace(
+                user_id="member",
+                project_id="project",
+                session_id=f"conversation-{space}",
+                space_ids=[space],
+                messages=messages,
+            )
+        )
+        tasks[space] = result["task_id"]
+        assert result["status"] == "running"
+        runtime.acceptance.close_open(space, None)
+    runs = _drain(runtime)
+    published = set()
+    for space, task in tasks.items():
+        state = runtime.status(task, "member")
+        assert state["status"] == "completed", state
+        assert not state["memory_views"]["project"]["memory_ids"]
+        assert len(store.read_staged(space)) == 10
+        formed = runtime.flush(space)
+        assert formed["formation"]["ran"], formed
+        after = runtime.status(task, "member")["memory_views"]["project"]
+        ids = set(after["memory_ids"])
+        assert len(ids) == 5 and not ids.intersection(published)
+        published.update(ids)
+        rows = project_db.get_topics_detail(None, list(ids))
+        assert {r.topic_name for r in rows} == set(labels)
+        assert all(r.space_id == space and len(r.decisions) == 16 for r in rows)
+    calls = Counter(c.args[0] for c in hub.write.call_args_list + hub.judge.call_args_list)
+    record_property("calls", str(dict(calls)))
+    record_property("runs", runs)
+    record_property("seconds", time.monotonic() - started)
+    assert calls["dec.status"] == 20 and runs == 80
+
+
+def test_formation_expired_planner_cannot_publish_after_takeover(store, project_db):
+    from memos.project_memory.formation_run import FormationPlanning
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    staged = store.read_staged("test")
+    other = FormationPlanning(store, "test", staged, store.read_space("test")["formation_version"])
+    write = hub.write.side_effect
+
+    def take_over(scope, prompt, inputs):
+        if scope == "episode.formation":
+            assert other.claim(force=True) == "FORMATION_RUNNING"
+            with store.transaction() as cur:
+                cur.execute(
+                    """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                       '{formation_planning,until}', '0') WHERE episode_id=%s""",
+                    (other.owner,),
+                )
+            assert other.claim(force=False) is None
+            assert other.failures == 1
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = take_over
+    result = runtime.flush("test")["formation"]
+    assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
+    assert store.read_topics("test") == []
+    assert store.staged_count("test") == 2
+    current = store.load_episode(other.owner)["organize_result"]
+    assert current["formation_planning"]["token"] == other.token
+    other.finish(False)
+    hub.write.side_effect = write
+    assert runtime.flush("test")["formation"]["ran"]
+
+
+def test_formation_expirations_preserve_checkpoint_and_online_receipt(
+    store, project_db, monkeypatch
+):
+    from memos.project_dbs.exceptions import LeaseLostError
+    from memos.project_memory import add_runtime
+    from memos.project_memory.formation_run import FormationRun
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    with monkeypatch.context() as m:
+        m.setattr(runtime, "_complete_formation", lambda plan, **kw: {"ran": False})
+        runtime.flush("test")
+    (plan,) = add_runtime.pending_formation_plans(store, "test")
+    owner = plan["attachment"]["owner"]
+
+    def receipt():
+        with store.transaction(readonly=True) as cur:
+            cur.execute(
+                """SELECT stage, error, attempt, lease_until, lease_token, topic_ids
+                   FROM add_jobs WHERE episode_id=%s""",
+                (owner,),
+            )
+            return cur.fetchone()
+
+    initial = receipt()
+    assert initial["stage"] == 5 and initial["lease_token"] is None
+    run = FormationRun(store, plan)
+    assert run.claim(False)[1] is None
+    run.persist({"checked": True})
+    for failures in range(1, 4):
+        new = FormationRun(store, plan)
+        assert new.claim(True)[1] == "FORMATION_RUNNING"
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                   '{formation_run,until}', '0') WHERE episode_id=%s""",
+                (owner,),
+            )
+        _, reason = new.claim(False)
+        assert reason == ("PREPARE_FAILED" if failures == 3 else None)
+        assert new.state["failures"] == failures and new.state["records"] == {"checked": True}
+        with pytest.raises(LeaseLostError):
+            run.persist({"late": True})
+        with pytest.raises(LeaseLostError):
+            run.release("MODEL_CALL_FAILED")
+        assert receipt() == initial
+        run = new
+    assert runtime.form_space("test")["reason"] == "PREPARE_FAILED"
+    assert store.staged_count("test") == 2
+    assert runtime.flush("test")["formation"]["ran"]
+    assert store.staged_count("test") == 0
+    assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 1

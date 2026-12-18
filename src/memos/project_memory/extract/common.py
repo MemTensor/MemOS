@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import groupby
 from typing import Any
@@ -28,21 +29,11 @@ from memos.project_memory.add_evidence import (
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions
+from memos.project_memory.decision_evidence import assistant_precedes, member_support, speaker_role
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
-
-
-def _speaker_role(member: dict, name: str) -> str | None:
-    """A role declared in a speaker header is context, never proof of authority."""
-    if role := member.get("author_role"):
-        return role if isinstance(role, str) else None
-    # Require the actual member name at the start, not a third party in quoted prose.
-    header = re.match(
-        rf"^(?:\[[^\]\n]{{1,64}}\]\s*)?{re.escape(name)}\s*\(([^()\r\n]{{1,64}})\)",
-        member.get("content") or "",
-    )
-    return header.group(1).strip() if header else None
+from .excerpts import at_boundaries, member_block
 
 
 _GREETING = re.compile(
@@ -86,8 +77,9 @@ def _shorten(text: str, limit: int) -> str:
         return text
     if limit <= len(_OMITTED):
         return ""
-    keep = (limit - len(_OMITTED)) // 2
-    return text[:keep] + _OMITTED + text[-keep:]
+    keep = limit - len(_OMITTED)
+    head = keep // 2
+    return text[:head] + _OMITTED + text[-(keep - head) :]
 
 
 def experience_notes(messages: list[dict]) -> list[dict]:
@@ -210,121 +202,242 @@ def _attachment_inputs(row: dict) -> list[dict]:
     return items
 
 
-def _protected_content(original: str, base: str, remaining: int) -> tuple[str, int]:
-    """Fit the longest head/tail excerpt, charging only the extra serialized characters."""
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
-    def cost(text: str) -> int:
-        return len(json.dumps(text, ensure_ascii=False))
 
-    base_cost = cost(base)
-    high = min(_EXPERIENCE_TOOL_CHARS, len(original))
-    # Removing the omission marker can make the full text cheaper than a shorter excerpt.
-    target = _shorten(original, high)
-    delta = cost(target) - base_cost
-    if delta <= remaining:
-        return target, max(0, delta)
-
-    # Below full length the marker stays fixed and escaped size is monotone.
-    low = len(base)
-    while low + 1 < high:
-        mid = (low + high) // 2
-        if cost(_shorten(original, mid)) - base_cost <= remaining:
+def _fit_middle(text: str, target: int, minimum: int) -> str:
+    """Find the longest head and tail that fit, including JSON escapes."""
+    low, high = minimum, min(len(text) - 1, max(target, minimum))
+    result = _shorten(text, high)
+    if _json_size(result) - 2 <= target:
+        return result
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _json_size(_shorten(text, mid)) - 2 <= target:
             low = mid
         else:
-            high = mid
-    text = _shorten(original, low)
-    return text, cost(text) - base_cost
+            high = mid - 1
+    return _shorten(text, low)
+
+
+def _member_excerpt(text: str, target: int, minimum: int) -> str:
+    # One gap keeps the evidence unambiguous. If no single structured block can
+    # absorb the cut, find paragraph or sentence boundaries around the middle.
+    size = _json_size(text) - 2
+    min_block = len(_OMITTED) + 2
+    start, end = member_block(text, size - target + min_block, min_block)
+    block = text[start:end]
+    outside = size - (_json_size(block) - 2)
+    floor = max(min_block, minimum - (len(text) - len(block)))
+    result = _fit_middle(block, target - outside, floor)
+    if _json_size(result) - 2 + outside > target:
+        return _fit_middle(text, target, minimum)
+    keep = len(result) - len(_OMITTED)
+    left, right = at_boundaries(
+        block[: keep // 2], block[-(keep - keep // 2) :], len(result) - floor
+    )
+    return text[:start] + left + _OMITTED + right + text[end:]
+
+
+@dataclass
+class _InputText:
+    message_id: str
+    holder: dict
+    key: str
+    original: str | None = None
+
+    @property
+    def minimum(self) -> int:
+        # Reuse the Topic summary setting as a character floor (including the
+        # omission marker). Even a very small override must leave both ends.
+        return max(LIMITS.topic_summary, len(_OMITTED) + 2)
+
+    def size(self) -> int:
+        return _json_size(self.holder[self.key]) - 2  # exclude the surrounding quotes
+
+    def clip(self, target: int) -> int:
+        """Return the actual saving in compact JSON characters, including escapes."""
+        text = self.holder[self.key]
+        size = self.size()
+        if size <= target or len(text) <= self.minimum:
+            return 0
+        if self.holder.get("role") in _ROLE_MEMBER:
+            # The priority pass may trim a member again after the half-window cap.
+            # Always recut the original so the excerpt has only one omission.
+            self.original = self.original or text
+            result = _member_excerpt(self.original, target, self.minimum)
+        else:
+            result = _fit_middle(text, target, self.minimum)
+        self.holder[self.key] = result
+        return size - (_json_size(result) - 2)
+
+
+def _group_fields(rows: list[dict], roles: set[str] | None) -> list[_InputText]:
+    if roles is None:
+        return [
+            _InputText(row["id"], item, "text")
+            for row in rows
+            for item in row.get("attachments", [])
+        ]
+    return [_InputText(row["id"], row, "content") for row in rows if row["role"] in roles]
+
+
+def _drop_group(
+    rows: list[dict], roles: set[str] | None, excess: int, changed: dict[str, None]
+) -> int:
+    """Drop rows or individual attachments in source order, counting JSON separators."""
+    kept = []
+    remaining = len(rows)
+    for row in rows:
+        if excess > 0 and roles is not None and row["role"] in roles:
+            remaining -= 1
+            excess -= _json_size(row) + int(remaining > 0)
+            changed[row["id"]] = None
+            continue
+        kept.append(row)
+        if excess <= 0 or roles is not None or not row.get("attachments"):
+            continue
+        items = row["attachments"]
+        changed[row["id"]] = None
+        for index, item in enumerate(items):
+            if index == len(items) - 1:
+                # Removing the last item also removes the key, brackets and comma.
+                excess -= _json_size({"attachments": [item]}) - 1
+                del row["attachments"]
+            else:
+                excess -= _json_size(item) + 1
+                if excess <= 0:
+                    del items[: index + 1]
+                    break
+    rows[:] = kept
+    return excess
+
+
+def _group_ceiling(group: list[_InputText], excess: int) -> int:
+    """Lower the longest fields together until the group has paid its share.
+    Shorter fields below the common ceiling keep their full text, regardless of order.
+    """
+    bounds = []
+    for field in group:
+        text = field.holder[field.key]
+        if len(text) > field.minimum:
+            bounds.append(
+                (field.size(), _json_size(_shorten(field.original or text, field.minimum)) - 2)
+            )
+    low, high = 0, max((size for size, _ in bounds), default=0)
+    while low < high:
+        mid = (low + high + 1) // 2
+        saving = sum(max(0, size - max(mid, floor)) for size, floor in bounds)
+        if saving >= excess:
+            low = mid
+        else:
+            high = mid - 1
+    return low
 
 
 def _bounded_input(
-    prior: list[dict], current: list[dict], budget: int, experience_extra_budget: int
-) -> tuple[list[str], list[dict], dict[str, list[str]]]:
-    """Bound ordinary inputs in place and return their cuts, the experience rows and their cuts."""
-    # Character budget accounts for JSON overhead and is conservative for CJK.
+    prior: list[dict],
+    current: list[dict],
+    budget: int,
+    *,
+    clipped: dict[str, dict[str, str]] | None = None,
+) -> list[str]:
+    """Clip input copies. Keep member rows even if their text floors and metadata exceed the budget."""
     limit = max(256, budget * 2)
-    removed: list[str] = []
+    excess = _json_size([prior, current]) - limit
+    if excess <= 0:
+        return []
+    changed: dict[str, None] = {}
 
-    def size() -> int:
-        return len(json.dumps([prior, current], ensure_ascii=False, separators=(",", ":")))
+    def trim(group: list[_InputText], needed: int) -> int:
+        ceiling = _group_ceiling(group, needed)
+        total = 0
+        for field in group:
+            text = field.holder[field.key]
+            if saved := field.clip(ceiling):
+                if clipped is not None:
+                    path = "/content" if field.key == "content" else field.holder["source_path"]
+                    clipped.setdefault(field.message_id, {}).setdefault(path, text)
+                total += saved
+                changed[field.message_id] = None
+                if total >= needed:
+                    break
+        return total
 
-    if size() <= limit:
-        return removed, current, {}
-    originals: dict[str, str] = {}
-    clipped: dict[str, list[str]] = {}
-
-    def attached(rows: list[dict]) -> list[tuple[dict, dict, str]]:
-        return [(row, item, "text") for row in rows for item in row.get("attachments", [])]
-
-    def bodies(rows: list[dict]) -> list[tuple[dict, dict, str]]:
-        return [(row, row, "content") for row in rows]
-
-    # Shortened first: the previous Episode, tool results, attachment text, then the Agent's
-    # and last the member's own words.
-    by_priority = (
-        bodies(prior)
-        + attached(prior)
-        + bodies([row for row in current if row["role"] == "tool"])
-        + attached(current)
-        + bodies([row for row in current if row["role"] in _ROLE_AGENT])
-        + bodies([row for row in current if row["role"] in _ROLE_MEMBER])
+    # Reserve half the window for agent/tool evidence, attachments and JSON overhead.
+    # Once overloaded, trim all the way to the shared allowance, subject to the floor.
+    # None selects attachment text. Deletion follows the same order, stopping
+    # before either member group even when their retained text exceeds the budget.
+    removable = (
+        (prior, {"tool"}),
+        (prior, None),
+        (current, {"tool"}),
+        (current, None),
+        (prior, _ROLE_AGENT),
+        (current, _ROLE_AGENT),
     )
-    for row, holder, key in by_priority:
-        excess = size() - limit
+    order = (*removable, (prior, _ROLE_MEMBER), (current, _ROLE_MEMBER))
+    groups = [_group_fields(rows, roles) for rows, roles in order]
+    members = [
+        field for group in groups for field in group if field.holder.get("role") in _ROLE_MEMBER
+    ]
+    over = sum(field.size() for field in members) - limit // 2
+    if over > 0:
+        excess -= trim(members, over)
+        if excess <= 0:
+            return list(changed)
+
+    for group in groups:
+        excess -= trim(group, excess)
+        if excess <= 0:
+            return list(changed)
+
+    for rows, roles in removable:
         if excess <= 0:
             break
-        body = holder[key]
-        keep = 48 if holder is row and row["role"] in _ROLE_MEMBER else 96
-        truncated = _shorten(body, max(keep, len(body) - excess))
-        if truncated != body:
-            holder[key] = truncated
-            path = "/content" if holder is row else holder["source_path"]
-            clipped.setdefault(row["id"], []).append(path)
+        excess = _drop_group(rows, roles, excess, changed)
+    return list(changed)
+
+
+def _experience_window(
+    current: list[dict], clipped: dict[str, dict[str, str]], extra_budget: int
+) -> tuple[list[dict], dict[str, list[str]]]:
+    """Extend surviving tool explanations only. Track exactly the fields still shortened."""
+    rows = current.copy()
+    remaining = extra_budget * 2
+    cuts: dict[str, list[str]] = {}
+    for i in reversed(range(len(rows))):
+        row = rows[i]
+        originals = clipped.get(row["id"])
+        if not originals:
+            continue
+        paths = [
+            a["source_path"] for a in row.get("attachments", []) if a["source_path"] in originals
+        ]
+        original = originals.get("/content")
+        if original is not None:
+            base = row["content"]
             if (
-                experience_extra_budget > 0
-                and holder is row
+                remaining > 0
                 and row["role"] in _ROLE_AGENT
                 and row.get("tools")
-                and len(truncated) < _EXPERIENCE_TOOL_CHARS
-                and body.strip()
+                and len(base) < _EXPERIENCE_TOOL_CHARS
+                and original.strip()
             ):
-                originals[row["id"]] = body
-            if row["id"] not in removed:
-                removed.append(row["id"])
-    while size() > limit and (prior or len(current) > 1):
-        removed.append((prior if prior else current).pop(0)["id"])
-    if current and size() > limit:
-        row = current[0]
-        row.pop("paths", None)
-        row.pop("tools", None)
-        row.pop("attachments", None)
-        if size() > limit:
-            row["content"] = ""
-        if row["id"] not in removed:
-            removed.append(row["id"])
-    # Only surviving fields can supply a marked excerpt. Never bring back dropped rows,
-    # attachments or raw content that was stripped while assembling the input.
-    experience = current.copy()
-    remaining = experience_extra_budget * 2
-    cuts: dict[str, list[str]] = {}
-    for index in reversed(range(len(current))):
-        row = current[index]
-        mid = row["id"]
-        if mid not in clipped:
-            continue
-        paths = clipped[mid]
-        base = row["content"]
-        if remaining > 0 and mid in originals and row.get("tools"):
-            text, used = _protected_content(originals[mid], base, remaining)
-            if text != base:
-                experience[index] = {**row, "content": text}
-                remaining -= used
-            if text == originals[mid]:
-                paths.remove("/content")
-        if not row.get("attachments"):
-            paths = ["/content"] if base and "/content" in paths else []
+                limit = min(len(original), _EXPERIENCE_TOOL_CHARS)
+                text = _shorten(original, limit)
+                available = _json_size(base) + remaining
+                if _json_size(text) > available:
+                    text = _fit_middle(original, available - 2, len(base))
+                if text != base:
+                    rows[i] = {**row, "content": text}
+                    remaining -= max(0, _json_size(text) - _json_size(base))
+            if rows[i]["content"] != original:
+                paths.append("/content")
         if paths:
-            cuts[mid] = paths
-    return removed, experience, cuts
+            cuts[row["id"]] = paths
+    return rows, cuts
 
 
 def _origin_task(row: dict) -> str:
@@ -332,9 +445,11 @@ def _origin_task(row: dict) -> str:
 
 
 def _context_refs(raw: Any, allowed: dict[str, dict]) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
     return [
         ref
-        for item in raw or []
+        for item in raw
         if isinstance(item, dict)
         and isinstance(item.get("message_id"), str)
         and (row := allowed.get(item["message_id"])) is not None
@@ -342,15 +457,18 @@ def _context_refs(raw: Any, allowed: dict[str, dict]) -> list[dict]:
     ]
 
 
-def _agent_citation_refs(raw: Any, messages: dict[str, dict]) -> list[tuple[dict, str]] | None:
-    """The Agent citations a decision provides: `(ref, verbatim quote)` for each.
+def _agent_citation_refs(
+    raw: Any, messages: dict[str, dict], previous: dict[str, dict], authorization: dict | None
+) -> tuple[list[tuple[dict, str]], bool] | None:
+    """Return verified Agent spans and whether any were excluded by chronology.
 
-    A decision needs the member's own citation. An Agent citation is optional, but every one
-    that is provided must resolve in an Agent message of this Episode; `None` means one did
-    not, and the caller drops the whole draft rather than trusting an unverified value."""
+    Exclude later replies before resolving quotes. A bad quote in an eligible
+    message still invalidates the draft, as does an unknown ID or wrong role.
+    """
     if not isinstance(raw, list):
-        return []
+        return [], False
     found: list[tuple[dict, str]] = []
+    excluded = False
     seen: set[tuple] = set()
     for item in raw:
         if not isinstance(item, dict):
@@ -359,6 +477,11 @@ def _agent_citation_refs(raw: Any, messages: dict[str, dict]) -> list[tuple[dict
         row = messages.get(mid)
         if row is None or row.get("role") not in _ROLE_AGENT:
             return None
+        if authorization is not None and (
+            previous.get(mid) != row or not assistant_precedes(row, authorization, in_history=True)
+        ):
+            excluded = True
+            continue
         quote = resolve_quote(row, item.get("quote"), item.get("source_path") or "/content")
         if quote is None:
             return None
@@ -369,7 +492,7 @@ def _agent_citation_refs(raw: Any, messages: dict[str, dict]) -> list[tuple[dict
         seen.add(key)
         text = text_at(row, field) or ""
         found.append((ref, text[ref["start"] : ref["end"]]))
-    return found
+    return found, excluded
 
 
 def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> None:
@@ -435,47 +558,75 @@ def _draft(
     origin = raw.get("origin")
     if kind == "decision" and (not member_statement or origin == "delegated"):
         return drop("decision_not_from_member")
+    # Use the original slice even when the model normalized its quote.
+    text = text_at(row, field) or ""
+    source_quote = text[ref["start"] : ref["end"]]
+    space_decision = kind == "decision" and all_decisions()
     contexts = _context_refs(raw.get("context"), previous)
+    member_sources = []
     contextual_text = []
     proposals = []
     for context in contexts:
         earlier = previous[context["message_id"]]
         stored = text_at(earlier, context["source_path"]) or ""
         quote = stored[context["start"] : context["end"]]
+        if space_decision and earlier["role"] in _ROLE_MEMBER:
+            same_episode = context["message_id"] in (episode_messages or {})
+            episode_id = episode["id"] if same_episode else episode.get("previous_episode_id")
+            source = member_support(
+                earlier, row, context, episode_id, episode.get("conversation_id")
+            )
+            if source and source not in member_sources:
+                member_sources.append(source)
         contextual_text.append(quote)
-        if earlier["role"] in _ROLE_AGENT and time_key(earlier["chat_time"]) <= time_key(
-            row["chat_time"]
-        ):
+        if assistant_precedes(earlier, row, in_history=True):
             proposals.append({"ref": context, "quote": quote, "kind": "assistant_proposal"})
-    # A decision's Agent citations are optional but explicit: every one provided is verified,
-    # and a wrong one rejects the draft instead of letting an unverified value through.
-    agent_citations = (
-        _agent_citation_refs(raw.get("agent_citations"), episode_messages or {})
-        if kind == "decision"
-        else []
-    )
-    if agent_citations is None:
-        return drop("agent_citation_not_found")
+    agent_citations = []
+    excluded_citation = False
+    if kind == "decision":
+        citations = _agent_citation_refs(
+            raw.get("agent_citations"),
+            episode_messages or {},
+            previous,
+            row if space_decision or origin == "adopted" else None,
+        )
+        if citations is None:
+            return drop("agent_citation_not_found")
+        agent_citations, excluded_citation = citations
+        # With only the member's own span left, preserve its scope verbatim.
+        # Otherwise validate the draft against all remaining verified spans below.
+        if excluded_citation and origin != "adopted" and not member_sources and not agent_citations:
+            content = source_quote
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
-    if kind == "decision":
-        # The member's own citation is the authorization; optional Agent citations are the only
-        # other place the values may come from. Same-Turn replies that were not cited do not
-        # witness a decision value.
+    if space_decision or excluded_citation:
+        witness = [source_quote, *(s["quote"] for s in member_sources)]
+        if origin == "adopted":
+            witness.extend(p["quote"] for p in proposals)
+        witness.extend(quote for _, quote in agent_citations)
+    elif kind == "decision":
+        # Only explicit citations count as evidence for Decision identifiers and paths.
         witness = [raw["quote"], *contextual_text, *(quote for _, quote in agent_citations)]
     else:
         # Later Agent replies of the same Turn support a value the member said in other words
         # ("东八区" → "UTC+8", an example file name); they never authorize the draft.
         supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
         witness = [raw["quote"], *contextual_text, *supporting]
-    if missing := unwitnessed_tokens(content, "\n".join(witness)):
-        # Numbers and names the rule could not find may still be the same value written
-        # differently; only the model can say so. Without that support the source's own words
-        # are stored, so the member's conclusion survives without the unsupported value.
-        joined = "\n".join(witness)
-        if not soft.content_witnessed(judge, content, joined, sorted(missing), kind):
-            _note(notes, raw, "content_replaced_by_quote", unwitnessed=sorted(missing))
-            content = raw["quote"].strip()
+    joined = "\n".join(witness)
+    # The full-space statement gate reviews values in context. Keep the
+    # independent path and identifier check, including after citation filtering.
+    missing = sorted(unwitnessed_tokens(content, joined, check_numbers=not space_decision))
+    if missing and (
+        excluded_citation or not soft.content_witnessed(judge, content, joined, missing, kind)
+    ):
+        if kind == "timeline":
+            return drop("timeline_unwitnessed_value")
+        if excluded_citation and origin == "adopted":
+            # An unsupported proposal cannot be replaced with a bare "I agree".
+            return drop("unsupported_adopted_content")
+        _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
+        content = source_quote if space_decision else raw["quote"].strip()
+        member_sources = []
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
     if not author:
@@ -491,15 +642,12 @@ def _draft(
         "agent_id": member.get("agent_id"),
         "conversation_id": episode.get("conversation_id"),
     }
-    text = text_at(row, field) or ""
     values = [x for x in raw.get("key_values") or [] if isinstance(x, str) and x and x in text]
     clues = [
         x for x in raw.get("current_state_clues") or [] if isinstance(x, str) and x and x in text
     ]
     content = cut_at_sentence(content, LIMITS.entry(kind))[0]
     content = relative_paths(content)
-    # A reference may match normalized whitespace, but commit checks the original slice.
-    source_quote = text[ref["start"] : ref["end"]]
     evidence = [{"ref": ref, "quote": source_quote}]
     if origin == "adopted":
         evidence.extend(proposals)
@@ -534,6 +682,11 @@ def _draft(
         "authors": [str(author)],
         "author_name": member.get("role_name") or str(author),
         "chat_time": jsonable(row.get("chat_time")),
+        **(
+            {"message_seq": row["message_seq"]}
+            if kind == "timeline" and "message_seq" in row
+            else {}
+        ),
         "evidence": evidence,
         "key_values": list(dict.fromkeys(values)),
         "anchor_ids": [str(a.get("anchor_id") or a["observation_id"]) for a in anchors],
@@ -554,8 +707,10 @@ def _draft(
         elif judge is None and not any(why in excerpt for excerpt in (text, *contextual_text)):
             # Without a judge, keep only an explanation found verbatim in a verified source.
             draft["card"]["why"] = None
-    if kind == "decision" and all_decisions():
-        draft["author_role"] = _speaker_role(member, draft["author_name"])
+    if space_decision:
+        draft["author_role"] = speaker_role(member, draft["author_name"])
+        if member_sources:
+            draft["supporting_sources"] = member_sources
     if kind in _CITING:
         # Citations point only at anchors this Episode observed; others are noted and dropped.
         draft["citations"], unknown = _citations(raw.get("citations"), resolvable or {})
@@ -655,7 +810,7 @@ def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
 
     Models often quote the Agent's reply ("月报用不上 export，那份拷贝不再恢复") and cite the
     member's message of the same Turn as context. The member's message is the authorization,
-    so it becomes the source; the verified Agent quote only supports the content's key values.
+    so it becomes the source. Only legacy mode can use a later reply for example values.
     """
     if item.get("kind") != "decision" or row["role"] not in _ROLE_AGENT or row is member:
         return item, row
@@ -670,8 +825,7 @@ def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
     rest = [c for c in contexts if c is not cited]
     citations = [c for c in item.get("agent_citations") or [] if isinstance(c, dict)]
     if found is not None:
-        # The Agent quote the model used becomes an explicit Agent citation, so its values are
-        # verified like any other; it is not a licence to restate the member.
+        # The same citation and chronology checks apply after re-anchoring.
         field, ref = found
         citations.append(
             {
@@ -703,6 +857,7 @@ def _verify_drafts(
     aliases: dict[str, str] | None = None,
     judge: Any | None = None,
     truncations: dict[str, list[str]] | None = None,
+    window_ids: set[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     by_id = {str(row["message_id"]): row for row in messages}
     witnesses = message_witnesses(messages)
@@ -734,6 +889,12 @@ def _verify_drafts(
             _note(notes, item, "no_member_turn")
             continue
         item, row = _member_anchored(item, row, member)
+        # Prior rows can explain an adoption, but cannot originate another draft.
+        if window_ids is not None and (
+            mid not in window_ids or str(row["message_id"]) not in window_ids
+        ):
+            _note(notes, item, "message_not_in_window")
+            continue
         turn = str(member.get("turn_id") or member["message_id"])
         support = {
             mid: later
@@ -762,18 +923,17 @@ def _verify_drafts(
     return list(valid.values()), notes
 
 
-def _turn_order(message: dict) -> float:
-    """Stored message order when the row carries it, the chat time for rows that do not."""
-    seq = message.get("message_seq")
-    return float(seq) if seq is not None else time_key(message.get("chat_time"))
+def _turn_order(messages: list[dict]) -> tuple[float, int]:
+    """Reorder whole turns for late uploads, never split a request from its replies."""
+    first = min(
+        (time_key(m["chat_time"]) for m in messages if m.get("chat_time")), default=float("-inf")
+    )
+    return first, messages[0].get("message_seq") or 0
 
 
 def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[dict]]:
-    """Cut the Episode at Turn boundaries, in stored message_seq order. A segment of at most
-    four messages stays one window even over budget (it is compressed instead); oversized
-    Turns are likewise trimmed as one input."""
-    if len(messages) <= 4:
-        return [rows]
+    """Pack complete Turns in order. Only a single oversized Turn needs compression on
+    its own. The optional prior context shares the first window's budget at clipping time."""
     turns = [
         list(group)
         for _, group in groupby(
@@ -781,24 +941,22 @@ def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[d
             key=lambda pair: pair[0].get("turn_id") or pair[0]["message_id"],
         )
     ]
-    turns.sort(key=lambda turn: _turn_order(turn[0][0]))
+    turns.sort(key=lambda turn: _turn_order([message for message, _ in turn]))
     limit = max(256, budget * 2)
     windows: list[list[dict]] = []
     window: list[dict] = []
-    size = 0
-    for index, turn in enumerate(turns):
+    # Measure the same [prior, current] envelope as _bounded_input. The inner list's
+    # brackets are already counted, but adjacent Turns need a separating comma.
+    empty = _json_size([[], []])
+    size = empty
+    for turn in turns:
         inputs = [row for _, row in turn]
-        unit = len(json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))) - 2
-        if window and size + unit > limit:
+        unit = _json_size(inputs) - 2
+        if window and size + 1 + unit > limit:
             windows.append(window)
-            # What is left after the cut stays one window when it is at most four messages:
-            # splitting it further costs more than compressing it.
-            rest = turns[index:]
-            if sum(len(part) for part in rest) <= 4:
-                return [*windows, [row for part in rest for _, row in part]]
-            window, size = [], 0
+            window, size = [], empty
+        size += unit + int(bool(window))
         window.extend(inputs)
-        size += unit
     if window:
         windows.append(window)
     return windows
@@ -865,8 +1023,8 @@ COMMON_RULE = """## 核验
 - 只有成员能授权 decision；Agent 自己的说法最多作为 timeline 或 experience。
 - 消息的 attachments 是图片描述或文件解析文本：引用其中内容时 source_path 写该项给出的
   /attachments/<i>/text，quote 取自该文本。
-- 同一内容不要重复输出；一句话里有几条能各自改动的规则时，每条单独输出一条草稿。
 """
+_SPLIT_RULE = "- 同一内容不要重复输出；一句话里有几条能各自改动的规则时，每条单独输出一条草稿。\n"
 # Decisions and experiences cite the code locations they rest on (Copilot-style citations).
 CITATION_RULE = """## citations
 可附 citations 数组：从 anchors 里选这条结论所依据的代码位置，填它们的 id（如 a1）；
@@ -895,6 +1053,7 @@ def frame(kind: str, label: str, parts: list[str]) -> str:
             INPUT_RULE,
             DRAFT_RULE,
             COMMON_RULE,
+            "- 同一内容不要重复输出。\n" if kind == "decision" else _SPLIT_RULE,
             TAIL,
         ]
     )

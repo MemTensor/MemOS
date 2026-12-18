@@ -75,6 +75,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         end_time = time.time()
 
+        mode = ""
+        if request.url.path in {"/product/add", "/product/search"}:
+            mode = f", memory_mode={getattr(request.state, 'memory_mode', 'unknown')}"
+
         # Process the request
         try:
             if not response:
@@ -86,11 +90,11 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
             if response.status_code == 200:
                 logger.info(
-                    f"Request completed: source: {self.source}, path: {request.url.path}, status: {response.status_code}, cost: {(end_time - start_time) * 1000:.2f}ms"
+                    f"Request completed: source: {self.source}, path: {request.url.path}, status: {response.status_code}, cost: {(end_time - start_time) * 1000:.2f}ms{mode}"
                 )
             else:
                 logger.error(
-                    f"Request Failed: source: {self.source}, path: {request.url.path}, status: {response.status_code}, cost: {(end_time - start_time) * 1000:.2f}ms"
+                    f"Request Failed: source: {self.source}, path: {request.url.path}, status: {response.status_code}, cost: {(end_time - start_time) * 1000:.2f}ms{mode}"
                 )
         except Exception as e:
             end_time = time.time()

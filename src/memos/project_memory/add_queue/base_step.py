@@ -3,7 +3,7 @@
 A Worker claims a job of its stage, calls run(job), then in one write transaction advances
 the job and calls save(tx, job, result). Rules for a step:
 
-- run reads (storage methods with cur=None) and calls models; it writes nothing.
+- run reads and calls models. S4 can persist lease-fenced coordination and checkpoints.
 - Fields that go to add_jobs (user_id, task_ids, drafts, organize_result, topic_ids) are set
   on the given job itself; episode_id, stage and lease_token stay as claimed. The outcome is
   not stored: it is derived from the stage, drafts and topic_ids (item.add_outcome).
@@ -19,7 +19,7 @@ the job and calls save(tx, job, result). Rules for a step:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 
@@ -33,6 +33,8 @@ class StepResult:
     """What run hands to save; steps subclass it to carry their business data."""
 
     target: AddStage  # stage to advance to, above job.stage
+    # Fields of the stage_done log: save fills them, the Worker logs them once committed.
+    log_fields: dict[str, Any] = field(default_factory=dict)
     # ... to be supplemented
 
 

@@ -669,3 +669,25 @@ def test_project_fact_supplement_keeps_existing_entry_point():
     assert updated["sources"][-1]["action"] == "update"
     assert updated["card"]["apply_steps"] == reply["card"]["apply_steps"]
     assert updated["exp_status"] == "candidate"
+
+
+def test_checkpointed_candidate_correction_tracks_the_quote():
+    from unittest.mock import Mock
+
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    first = "入口是 loader.py，旧入口有误。"
+    second = "入口是 loader.py，旧入口无误。"
+    plan, correction = _entry_correction(first)
+    hub = Hub(lambda ids: [correction])
+    hub.write = Mock(wraps=hub.write)
+    saved = {}
+    with checkpoints({}, saved.update):
+        prepare_merge(hub, deepcopy(plan))
+    with checkpoints(saved, saved.update):
+        prepare_merge(hub, deepcopy(plan))
+        plan["assignments"][0]["episodes"][0]["drafts"][0]["quote"] = second
+        prepare_merge(hub, plan)
+    assert [
+        json.loads(call.args[3]["{{new_card}}"]).get("quote") for call in hub.write.call_args_list
+    ] == [first, second]

@@ -17,7 +17,7 @@ import re
 
 from typing import Any
 
-from .types import stable_uuid
+from .types import stable_uuid, time_key
 
 
 _FILE = re.compile(
@@ -116,18 +116,19 @@ def key_tokens(text: str) -> set[str]:
     return {_canonical(token) for token in _KEY_TOKEN.findall(text)}
 
 
-def unwitnessed_tokens(text: str, witness: str) -> set[str]:
+def unwitnessed_tokens(text: str, witness: str, *, check_numbers: bool = True) -> set[str]:
     """Return key tokens of ``text`` that the witness does not support.
 
     Path-like tokens absorb sentence punctuation (``truthy/falsy.``) and the source may glue a
     prefix onto them (``non-skipped/non-todo``), so they only need to occur in the witness text.
-    Numbers and codes keep exact token matching, so ``1`` is never witnessed by ``10``.
+    Numeric checks can be disabled independently of codes such as ``PG17`` and paths.
     """
     supported = key_tokens(witness)
     return {
         token
         for token in key_tokens(text)
-        if token not in supported
+        if (check_numbers or not _UNIT.fullmatch(token))
+        and token not in supported
         and not ("/" in token and _occurs_whole(token.replace(" ", ""), witness))
     }
 
@@ -147,6 +148,28 @@ def _tool_action(name: str) -> str:
     if any(word in name for word in ("read", "view", "open", "search", "grep")):
         return "viewed"
     return "mention"
+
+
+def statement_key(row: dict) -> str:
+    """Full statement identity shared by extraction and merge. See SQL _visible_progress."""
+    return "".join(str(row.get("content") or "").split()).rstrip("。.!！")
+
+
+def timeline_order(row: dict) -> tuple:
+    """Order progress by report time, then source position. Old rows retain stable ties."""
+    reported = time_key(row.get("time") or row.get("chat_time"))
+    seq = row.get("message_seq")
+    if seq is None:
+        return (reported,)
+    refs = row.get("source_refs") or []
+    ref = refs[0] if refs else {}
+    return (
+        reported,
+        row.get("conversation_id") or "",
+        seq,
+        ref.get("source_path") or "",
+        ref.get("start") or 0,
+    )
 
 
 def message_witnesses(messages: list[dict]) -> dict[str, dict]:
