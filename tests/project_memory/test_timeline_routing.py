@@ -168,13 +168,17 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
             item = base(scope, prompt, inputs)["attachments"][0]
             return {"attachments": [dict(item, topic_id=t["id"]) for t in inputs["candidates"]]}
         if scope == "episode.metadata":
-            return _reply(
+            reply = _reply(
                 {
                     "n": 1,
                     "confidence": 0.98 if joint or inputs["name"] == "export" else 0.12,
                     "joint_object": inputs["name"] if joint else "",
                 }
             )
+            reply["entry_matches"] = [
+                {"n": 1, "confidence": 0.97 if inputs["name"] == "export" else 0.1}
+            ]
+            return reply
         return base(scope, prompt, inputs)
 
     hub.write.side_effect = write
@@ -205,7 +209,8 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
         assert {tuple(row["topic_ids"]) for row in rows} == {(tid,) for tid in targets}
         assert all(row["content"] == text for row in rows)
         cur.execute("SELECT topic_ids FROM project_entries WHERE entry_type='experience'")
-        assert set(cur.fetchone()["topic_ids"]) == {"search", "export"}
+        # The Timeline's shared score cannot authorize the experience in the same Episode.
+        assert cur.fetchone()["topic_ids"] == ["export"]
     assert set(plan["timeline_routes"][did]) == targets
     assert {
         g["topic_id"] for g in plan["groups"] if any(d["draft_id"] == did for d in g["drafts"])

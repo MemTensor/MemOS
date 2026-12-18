@@ -6,6 +6,7 @@ to its kind, and assembles the detached ChangeSet."""
 
 from __future__ import annotations
 
+import json
 import re
 
 from copy import deepcopy
@@ -21,17 +22,18 @@ from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
 from .config import ENTRY_TYPE_NAMES, all_decisions, enabled_entry_types
 from .decision_status import plan_status
 from .entry_checkpoint import active
+from .entry_routing import (
+    choose_routes,
+    entry_candidates,
+    entry_scores,
+    entry_text,
+    routed_assignments,
+)
 from .judge import ModelError, fill
 from .merge_common import _extend, _identity
 from .merge_decision import _prepare_decision
 from .merge_experience import prepare_experiences
-from .merge_timeline import (
-    prepare_timeline,
-    routed_assignments,
-    timeline_candidates,
-    timeline_routes,
-    timeline_scores,
-)
+from .merge_timeline import prepare_timeline
 from .types import as_list, time_key
 
 
@@ -586,12 +588,19 @@ def _metadata_inputs(
         return result
 
     pending_ids = {d["draft_id"] for d in pending or []}
-    if pending:
-        inputs["pending_timeline"] = [
-            {"n": n, "content": take(d["content"]), "quote": take(d.get("quote"))}
-            for n, d in enumerate(pending, 1)
-            if remaining
-        ]
+    for draft in pending or []:
+        if not remaining:
+            break
+        key = "pending_timeline" if draft["kind"] == "timeline" else "pending_entries"
+        rows = inputs.setdefault(key, [])
+        rows.append(
+            {
+                "n": len(rows) + 1,
+                "kind": draft["kind"],
+                "content": take(entry_text(draft)),
+                "quote": take(draft.get("quote")),
+            }
+        )
     decisions = recent("decision", "decisions")
     inputs["evidence"] = {
         "timeline": collect(row.get("content") for row in recent("timeline", "timeline")[:5]),
@@ -660,7 +669,7 @@ def _metadata_error(out: Any, inputs: dict) -> str | None:
         inputs["previous_summary"],
         inputs["previous_description"],
         *inputs["episode_summaries"],
-        *(row["content"] for row in inputs.get("pending_timeline", [])),
+        *(row["content"] for key, _, _ in _MATCH_GROUPS for row in inputs.get(key, [])),
         *(
             text
             for group, items in inputs["evidence"].items()
@@ -685,18 +694,39 @@ def _fallback(topic: dict) -> dict[str, str]:
     return {"summary": summary, "description": description}
 
 
-_TIMELINE_OUTPUT = """## 逐条判断新增进展
-pending_timeline 是这个 Episode 同时涉及多项工作时的进展。只判断每条进展本身与当前主题的关系。
-按 content 识别发生变化的对象，按 quote 核验，不能把整段的归属套给每条进展。
-confidence 为 0 到 1 的数：明确改变本主题交付或验收状态才可达 0.90，间接关联或拿不准低于 0.5，无关为 0。
-同一会话、同文件、同批发布、互为依赖或被顺带提及都不证明状态同时改变。无关进展不得写入概览。
-通常只归一个主题。仅当同一事件直接改变多个交付对象的状态时，joint_object 才逐字摘录 quote 中出现在 content 且指向当前主题的最短对象名称，否则留空。
-例如“导出已上线，搜索暂停”是两个独立事件，不能共享。“导出和搜索联合验收通过”是同一事件，导出主题摘“导出”，搜索主题摘“搜索”。
-## 输出
-只输出一个 JSON，timeline_matches 对每个 n 回答一次，禁止添加输入以外的编号：
-{"summary":"<工作和目的>","description":"<背景、做法和现状>","timeline_matches":[{"n":1,"confidence":0.95,"joint_object":""}]}
-[用户]
-{inputs}"""
+_ROUTING_RULES = """## 逐条判断归属
+先识别本主题的交付对象，再按每条 content 和 quote 独立判断。不能把整个 Episode 的主题套给每条草稿。
+confidence 为 0 到 1 的数，表示该条直接属于当前主题的把握。无关为 0，间接关联或拿不准低于 0.5，原文明确指向本主题才可达 0.90。
+同一会话、同文件、同批发布、互为依赖或顺带提及均不足以共享。无关内容不得写入概览。
+通常每条只归一个主题，joint_object 留空。仅在同一条明确覆盖多个交付对象时，逐字摘录 quote 中同时出现在 content 且指向当前主题的最短对象名称作为 joint_object。
+"""
+_TIMELINE_RULES = """pending_timeline 只看本条进展。仅当同一事件直接改变多个交付对象的状态时才可共享。
+“导出已上线，搜索暂停”是两个独立事件。“导出和搜索联合验收通过”是同一事件，导出主题摘“导出”，搜索主题摘“搜索”。
+"""
+_ENTRY_RULES = """pending_entries 按 kind 判断，分数只表示归属，不评估决策有效性或经验可靠性。
+- decision 看规则约束、变更或否决的具体对象。只有同一规则明确约束多个对象才能共享。“导出采用搜索的格式”只属于导出；“导出和搜索都禁用明文”才同时约束两者。
+- experience 看实际发生问题和应用方法的任务、条件。content 包括经验卡片的任务、问题和适用条件。通用做法可能复用到别处，不能据此共享。只有原文明确说明同一方法已在多个对象上应用或验证，才分别摘录对象名。
+"""
+_MATCH_GROUPS = (
+    ("pending_timeline", "timeline_matches", _TIMELINE_RULES),
+    ("pending_entries", "entry_matches", _ENTRY_RULES),
+)
+
+
+def _metadata_output(material: dict) -> str:
+    groups = [(name, rules) for key, name, rules in _MATCH_GROUPS if key in material]
+    if not groups:
+        return _METADATA_OUTPUT
+    example: dict[str, Any] = {"summary": "<工作和目的>", "description": "<背景、做法和现状>"}
+    for name, _ in groups:
+        example[name] = [{"n": 1, "confidence": 0.95, "joint_object": ""}]
+    return (
+        _ROUTING_RULES
+        + "".join(rules for _, rules in groups)
+        + "## 输出\n只输出一个 JSON。每个数组按对应输入的 n 各回答一次，编号分别从 1 开始，不得跨数组引用。\n"
+        + json.dumps(example, ensure_ascii=False)
+        + "\n[用户]\n{inputs}"
+    )
 
 
 def topic_metadata(
@@ -729,7 +759,7 @@ def topic_metadata(
         "description": limits.description(_active_entries(topic, enabled) + drafted),
     }
     prompt = fill(
-        _METADATA + (_TIMELINE_OUTPUT if pending else _METADATA_OUTPUT),
+        _METADATA + _metadata_output(material),
         {
             "{summary_limit}": str(room["summary"]),
             "{description_limit}": str(room["description"]),
@@ -749,12 +779,17 @@ def topic_metadata(
             continue
         if error := _metadata_error(metadata, material):
             continue
-        if pending and scores is not None and not scores:
-            shown = material["pending_timeline"]
-            rows = [
-                {**row, "draft_id": d["draft_id"]} for row, d in zip(shown, pending, strict=False)
-            ]
-            scores.update(timeline_scores(rows, metadata.get("timeline_matches")))
+        if pending and scores is not None and usable is None:
+            for key, field, _ in _MATCH_GROUPS:
+                shown = material.get(key, [])
+                drafts = (
+                    d for d in pending if (d["kind"] == "timeline") == (key == "pending_timeline")
+                )
+                rows = [
+                    {**row, "draft_id": d["draft_id"]}
+                    for row, d in zip(shown, drafts, strict=False)
+                ]
+                scores.update(entry_scores(rows, metadata.get(field)))
         usable = {key: metadata[key].strip() for key in room}
         if all(count_units(usable[key]) <= room[key] for key in room):
             break
@@ -792,11 +827,11 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
         return plan
     out = deepcopy(plan)
     warnings = out.setdefault("warnings", [])
-    candidates = {}
-    if "timeline_routes" not in out and "timeline" in enabled_entry_types():
-        candidates = timeline_candidates(out["assignments"])
+    # A stale overview must not choose new destinations for a committed S3 plan.
+    routed = "timeline_routes" in out or "entry_routes" in out or "attachment" in out
+    candidates = {} if routed else entry_candidates(out["assignments"], enabled_entry_types())
     scores = {}
-    groups = routed_assignments(out) if "timeline_routes" in out else out["assignments"]
+    groups = routed_assignments(out) if routed else out["assignments"]
     for assignment, group in zip(out["assignments"], groups, strict=True):
         topic = assignment["topic"]
         basis = metadata_basis(topic)
@@ -826,5 +861,9 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
         if warning and warning not in warnings:
             warnings.append(warning)
     if candidates:
-        out["timeline_routes"] = timeline_routes(out["assignments"], scores)
+        for did, targets in choose_routes(candidates, scores).items():
+            field = (
+                "timeline_routes" if candidates[did][0]["kind"] == "timeline" else "entry_routes"
+            )
+            out.setdefault(field, {})[did] = targets
     return out
