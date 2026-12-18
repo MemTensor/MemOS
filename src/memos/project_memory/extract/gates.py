@@ -221,9 +221,18 @@ def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
 
 
 # A progress entry is a change someone made, not a fact the Agent read.
-TIMELINE_QUESTION = """只看 drafts 中 id 为 `{draft_id}` 的候选。content 是否遵循用户输入的语种（参照 user_language_sample，忽略技术标识符，quote 可用不同语种），并按“对象 + 动作（+ 对象）”的自然语序陈述了 quote 能证明的已发生的交付或任务变化？
-结合引文前后的 before_quote、after_quote 检查引文有无省略条件。仅约定触发条件、假设结果、达到阈值但未报告执行，均不能证明动作发生。不要把“决定满足条件就暂停”写成“已暂停”。上下文只能限定引文，不能替代结果证据。
-初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。若只是决定、采纳或复述规则，没有独立执行结果，答 no。相同对象有独立交付证据时可记交付。只有时间、代码、命令、日志、解析结果、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。证据不足答 unsure。"""
+TIMELINE_QUESTION = """Consider only draft `{draft_id}` in drafts. Does content use the
+language of the user's input (see user_language_sample, ignoring technical identifiers,
+even if quote is in another language)? Does it naturally describe an actual change to a
+deliverable or task in object + action form, supported by quote?
+Check before_quote and after_quote for omitted conditions. Context may qualify the quote
+but cannot replace evidence. A rule, hypothetical result or reached threshold alone does
+not prove execution. A conditional decision to pause cannot establish an actual pause.
+A completed first draft, formal review, PR submission or effective partial pause may qualify.
+Answer no for decisions, adoptions or restatements without independent execution evidence.
+A separate delivery on the same object may qualify. Answer no if the claim overstates a partial result
+or only reports a time, code, command, log, parsed data, plan, observation or routine operation.
+Answer unsure if evidence is insufficient."""
 
 
 def timeline_state(drafts: list[dict], samples: dict[str, str] | None = None) -> dict[str, Any]:

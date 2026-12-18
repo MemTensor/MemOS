@@ -43,8 +43,10 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
     prompt = REPAIR if draft.get("kind") == "decision" and all_decisions() else DRAFT_REPAIR
     if draft.get("kind") == timeline.KIND:
         prompt = prompt.replace(
-            "## 规则",
-            "## 规则\n" + timeline.CONTENT_RULE + "\n沿用原 content 的语种，quote 保持原文。",
+            "## Rules",
+            "## Rules\n"
+            + timeline.CONTENT_RULE
+            + "\nKeep the original content language and quote.",
         )
     reply = hub.write("draft.repair", prompt, {"draft": draft, "reason": reason})
     fixed = reply.get("draft") if isinstance(reply, dict) else None

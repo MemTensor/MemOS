@@ -84,8 +84,8 @@ def test_user_language_wins_and_quote_stays_verbatim(request_text, quote, conten
     assert len(writer.inputs(timeline.SCOPE)) == 2
     assert "validation_errors" in writer.inputs(timeline.SCOPE)[1]
     for prompt in [timeline.prompt({}), gates.TIMELINE_QUESTION]:
-        assert "用户输入的语种" in prompt
-        assert "对象 + 动作" in prompt
+        assert "language of the user's input" in prompt
+        assert "object + action" in prompt
 
 
 def test_code_only_request_uses_previous_member_language():
@@ -102,7 +102,7 @@ def test_repair_cannot_change_language_or_copy_raw_output(broken):
 
     class Repair:
         def write(self, scope, prompt, inputs):
-            assert "用户输入的语种" in prompt
+            assert "language of the user's input" in prompt
             return {"draft": {"content": broken}}
 
     assert repair_draft(Repair(), draft, "retry") == draft
