@@ -206,20 +206,17 @@ def test_truncated_or_duplicate_selections_cannot_certify_empty_history(broken):
     assert engine.generate.call_count == 2
 
 
-@pytest.mark.parametrize("flag", ["SELECT", "PARTIAL"])
-def test_status_strict_only_with_new_features(monkeypatch, flag):
+def test_status_always_rejects_duplicate_action_fields(monkeypatch):
     for key in ["SELECT", "PARTIAL"]:
         monkeypatch.delenv("PROJECT_MEMORY_DECISION_" + key, raising=False)
     hub, engine = model({})
-    engine.generate.return_value = '{"updates":[{"id":"d1","id":"d2"}]}'
-    assert hub.write("dec.status", "test") == {"updates": [{"id": "d2"}]}
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_" + flag, "true")
+    engine.generate.return_value = '{"actions":[{"id":"d1","action":"active","action":"join"}]}'
     with pytest.raises(ModelError):
         hub.write("dec.status", "test")
-    assert engine.generate.call_count == 3
-    assert hub.write("other.scope", "test") == {"updates": [{"id": "d2"}]}
-    engine.generate.return_value = "```json\n" + '{"updates":[]}' + "\n```"
-    assert hub.write("dec.status", "test") == {"updates": []}
+    assert engine.generate.call_count == 2
+    assert hub.write("other.scope", "test") == {"actions": [{"id": "d1", "action": "join"}]}
+    engine.generate.return_value = "```json\n" + '{"actions":[]}' + "\n```"
+    assert hub.write("dec.status", "test") == {"actions": []}
 
 
 @pytest.mark.parametrize("bad_choice", [["none"], {"value": "none"}])

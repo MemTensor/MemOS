@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from memos.project_memory import decision_status
+from memos.project_memory import decision_prompts, decision_status
 from memos.project_memory.extract import (
     decision,
     experience,
@@ -128,7 +128,7 @@ def test_category_preserves_storage_contract_and_source(category, stored):
 
 def test_status_contract_and_scope_label():
     hub = Mock()
-    hub.write.return_value = {"updates": [{"id": "n", "status": 0, "reason": "Approved"}]}
+    hub.write.return_value = {"actions": [{"id": "n", "action": "active", "reason": "Approved"}]}
     decision_status.judge_batch(hub, [], [{"id": "n"}])
     _, prompt, _ = hub.write.call_args.args
     check_english(prompt)
@@ -147,6 +147,8 @@ def test_status_contract_and_scope_label():
     ):
         assert field in system
     assert "unchanged" in system.lower()
+    assert '"actions"' in system and '"action":"join"' in system
+    assert '"updates"' not in system and '"joins"' not in system
     assert "language of the corresponding decision" in system
     assert decision_status._scoped("Use the new form.", "Recurring requests").isascii()
     assert decision_status._scoped("Use the new form.", None) == "Use the new form."
@@ -155,7 +157,7 @@ def test_status_contract_and_scope_label():
 def test_partial_update_keeps_the_original_decision_language():
     hub = Mock()
     hub.write.return_value = {
-        "updates": [{"id": "n", "status": 0, "reason": "已确认"}],
+        "actions": [{"id": "n", "action": "active", "reason": "已确认"}],
         "partial_replacements": [],
     }
     decision_status.judge_batch(hub, [], [{"id": "n"}], retained={})
@@ -167,8 +169,8 @@ def test_partial_update_keeps_the_original_decision_language():
 
 def test_status_example_is_valid_and_carries_only_the_missing_condition():
     prompt = decision_status.PROMPT
-    example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"updates":') :])
-    archived, active = example["updates"]
+    example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"actions":') :])
+    archived, active = example["actions"]
     hub = Mock()
     hub.write.return_value = example
     old = {
@@ -182,6 +184,23 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
     decision = decision_status.judge_batch(hub, [old], [new])[new["id"]]
     assert decision.get("scope_from") == old["id"]
     assert decision.get("scope_quote") == "During peak hours"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("screened", [False, True])
+def test_action_examples_share_one_contract(partial, screened):
+    prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
+    examples = [
+        json.JSONDecoder().raw_decode(prompt[m.start() :])[0]
+        for m in re.finditer(r'\{"actions":', prompt)
+    ]
+    assert len(examples) == (3 if partial else 2)
+    for example in examples:
+        assert ("partial_replacements" in example) == partial
+        actions = example["actions"]
+        assert len({item["id"] for item in actions}) == len(actions)
+        assert all(item["action"] in {"active", "archived", "conflict", "join"} for item in actions)
+    assert examples[1]["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}]
 
 
 def test_decision_checks_use_english_and_preserve_question_ids():
