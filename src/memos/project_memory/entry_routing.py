@@ -78,7 +78,8 @@ def choose_routes(
     """Keep one destination unless the best match and each extra have distinct evidence."""
     routes = {}
     for did, (draft, topics) in candidates.items():
-        text = _route_terms(entry_text(draft))
+        content = entry_text(draft).casefold()
+        text = _route_terms(content)
         ranked = []
         for topic in topics:
             tid = topic["id"]
@@ -86,9 +87,11 @@ def choose_routes(
             identity = _route_terms(
                 " ".join(topic.get(k) or "" for k in ("topic_name", "deliverable", "topic_summary"))
             )
-            # A quote may contain several independent statements. Require support
-            # in the individual draft and in the selected Topic as well.
-            if witness and not (_route_terms(witness) & identity & text):
+            # A quote can mention both "search service" and "export service".
+            # Sharing the word "service" alone does not put both in the draft.
+            if witness and (
+                witness not in content or not (_route_terms(witness) & identity & text)
+            ):
                 confidence, witness = 0, ""
             if confidence < _SHARED_CONFIDENCE:
                 witness = ""

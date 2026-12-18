@@ -212,3 +212,15 @@ def test_postgres_entry_membership_after_worker_restart(
         d["kind"]: set(stored["topic_plan"]["entry_routes"][d["draft_id"]])
         for d in stored["drafts"]
     } == expected
+
+
+@pytest.mark.parametrize("kind", ["decision", "experience"])
+def test_shared_generic_noun_does_not_link_an_independent_clause(kind):
+    plan = _plan("导出服务改用分批读取")
+    for group in plan["assignments"]:
+        group["topic"]["topic_name"] += "服务"
+        group["episodes"][0]["drafts"][0].update(
+            kind=kind, quote="导出服务改用分批读取，搜索服务保持原样"
+        )
+    writer = Writer(_reply(match(1, 0.99, "搜索服务")), _reply(match(1, 0.95, "导出服务")))
+    assert attach_metadata(writer, plan)["entry_routes"] == {"d1": ["export"]}
