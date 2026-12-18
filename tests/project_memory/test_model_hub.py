@@ -311,3 +311,34 @@ def test_noul_fallback_is_chosen_by_the_caller(default):
     assert not answered_yes(answers, NO, default=default)
     assert answered_yes(answers, UNSURE, default=default) is default
     assert answered_yes(answers, "missing", default=default) is default
+
+
+@pytest.mark.parametrize(
+    ("answers", "valid"),
+    [
+        ({"a": {"choice": "reject"}, "b": {"choice": "unsure"}}, True),
+        ({"a": {"choice": "reject"}}, False),
+        ({"a": {"choice": ["reject"]}, "b": "reject"}, False),
+        ({"a": {"choice": "same_goal", "confidence": "high"}, "b": "reject"}, False),
+    ],
+)
+def test_topic_jev_http_is_one_strict_batch(monkeypatch, answers, valid):
+    from unittest.mock import Mock
+
+    from memos.project_memory import judge
+    from memos.project_memory.add_algorithm import _choose_topics
+
+    post = Mock()
+    post.return_value.json.return_value = {"answers": answers}
+    monkeypatch.setattr(judge.requests, "post", post)
+    llm = FakeLLM({"attachments": []})
+    hub = ModelHub(llm, JevBackend("https://jev.invalid/judge"))
+    topics = [{"id": key, "deliverable": "report"} for key in "ab"]
+    if not valid:
+        with pytest.raises(ModelError):
+            _choose_topics(hub, {}, topics)
+    else:
+        assert _choose_topics(hub, {}, topics) == []
+    post.assert_called_once()
+    assert set(post.call_args.kwargs["json"]["questions"]) == {"a", "b"}
+    assert not llm.calls
