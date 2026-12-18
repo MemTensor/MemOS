@@ -1058,3 +1058,17 @@ def test_inheritance_coalesces_only_contained_spans_in_the_same_message():
     assert result[0] == primary and other in result and separate in result
     assert len(result) == 4 and evidence("m1", full) in result
     assert new[1]["quote"] == "Staff only."
+
+
+def test_supporting_quote_keeps_the_statement_it_qualifies():
+    hub = Mock()
+    old = dict(
+        event("a", 1),
+        quote="Also allow editors.",
+        supporting_sources=[{"quote": "Only staff can publish."}],
+    )
+    hub.write.return_value = {
+        "actions": revised("a", "b", "Only staff and editors can publish.", ["a.s1"])
+    }
+    result = judge_batch(hub, [old], [event("b", 2)])
+    assert result["b"]["inherit_from"] == [("a", 0), ("a", 1)]
