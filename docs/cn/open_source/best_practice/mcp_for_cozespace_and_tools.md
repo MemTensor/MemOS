@@ -21,7 +21,7 @@ MemOS提供两种MCP部署方式，您可以根据实际需求选择：
 
 **配置方式：**
 
-请访问 [MemOS云服务MCP配置指南](https://memos-docs.openmem.net/cn/mcp_agent/mcp/guide) 获取详细的配置说明。
+请访问 [MemOS云服务MCP配置指南](https://memos.memtensor.com/docs/mcp_agent/mcp/guide/) 获取详细的配置说明。
 
 主要步骤：
 1. 在 [MemOS API控制台](https://memos-dashboard.openmem.net/cn/apikeys/) 注册账号并获取API Key
