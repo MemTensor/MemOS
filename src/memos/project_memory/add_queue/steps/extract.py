@@ -31,6 +31,7 @@ from .common import (
     organize_result,
     plan_episodes,
     set_organize_result,
+    stage_error,
 )
 
 
@@ -51,8 +52,7 @@ class ExtractStep(AddStep):
     def work(self, job: AddJob) -> AddResult:
         data = organize_result(job)
         if data.get("retry"):
-            # S4 could not commit some entries: repair just those drafts and go back to S4
-            # through S3, which skips its own work while the plan exists.
+            # Repair only the named drafts. Still-bound plans go straight back to S4.
             return self._repair(job, data)
         pending = ensure_attachments(self.ctx.attachments, job.episode_id)
         if pending:
@@ -166,6 +166,10 @@ class ExtractStep(AddStep):
                         if reason in {"version_conflict", "entry_not_in_topic"}
                         else repair_draft(self.ctx.hub, draft, reason)
                     )
+        if not reasons or repaired.keys() != reasons.keys():
+            return AddResult(
+                target=AddStage.DONE, error=stage_error(job, "PREPARE_FAILED", "项目记忆整理失败")
+            )
         for episode in plan_episodes(plan):
             drafts = []
             for draft in episode.get("drafts") or []:
@@ -177,9 +181,36 @@ class ExtractStep(AddStep):
                 drafts.append(draft)
             episode["drafts"] = drafts
         data["topic_plan"] = plan
+        target = AddStage.ORGANIZE_ENTRIES
+        if attachment := plan.get("attachment"):
+            stored = self.store.load_episode(job.episode_id)
+            if (
+                not stored
+                or stored["space_id"] != job.space_id
+                or attachment["owner"] != job.episode_id
+            ):
+                raise EpisodeFenceError("Invalid assignment owner")
+            expected = {
+                a["topic"]["id"]
+                for a in plan["assignments"]
+                if any(ep["id"] == job.episode_id for ep in a["episodes"])
+            }
+            if expected - set(stored["topic_ids"]):
+                # Only a completely unbound carrier can be safely assigned again.
+                if stored["topic_ids"] or plan.get("formation"):
+                    raise EpisodeFenceError("Partially detached assignment")
+                data.pop("topic_plan")
+                job.topic_ids = []
+                target = AddStage.ORGANIZE_TOPICS
         current = [part.model_dump(mode="json") for part in job.drafts]
         job.drafts = [
-            JsonPart.model_validate(repaired.get(part.get("draft_id"), part)) for part in current
+            JsonPart.model_validate(
+                repaired.get(
+                    part.get("draft_id"),
+                    {**part, "committed": True} if target == AddStage.ORGANIZE_TOPICS else part,
+                )
+            )
+            for part in current
         ]
         data["retry"] = {
             **retry,
@@ -188,7 +219,7 @@ class ExtractStep(AddStep):
             "repaired": sorted(repaired),
         }
         set_organize_result(job, jsonable(data))
-        return AddResult(target=AddStage.ORGANIZE_ENTRIES if plan else AddStage.ORGANIZE_TOPICS)
+        return AddResult(target=target)
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if result.data.get("summary") is None:
