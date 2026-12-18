@@ -1014,7 +1014,7 @@ def retry_experiences(schema: str) -> str:
 
 
 DECISION_STATUS_GUARD = """SELECT count(*) FILTER (WHERE status IN (0,2)) AS eligible,
-  md5(string_agg(json_build_array(id,status,parent_decision_id,version)::text,
+  md5(string_agg(json_build_array(id,status,parent_decision_id,version,topic_ids)::text,
                  ',' ORDER BY id)) AS fingerprint,
   array_agg(id ORDER BY id) FILTER (WHERE id=ANY(%s::text[])) AS replay
 FROM project_entries WHERE space_id=%s AND entry_type='decision'

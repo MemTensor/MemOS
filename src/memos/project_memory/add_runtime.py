@@ -357,6 +357,9 @@ class EpisodeAddRuntime:
                 self.store.dim,
                 model_id=self.embedding_model_id,
             )
+            from memos.project_memory.entry_groups import refresh_candidates
+
+            refresh_candidates(self.store, changeset)
             try:
                 committed = commit_formation(self.store, changeset)
             except VersionConflictError:

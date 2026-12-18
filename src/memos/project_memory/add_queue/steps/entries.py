@@ -61,6 +61,9 @@ class EntryStep(AddStep):
             self.ctx.dim,
             model_id=self.ctx.embedding_model_id,
         )
+        from memos.project_memory.entry_groups import refresh_candidates
+
+        refresh_candidates(self.store, changeset)
         job.topic_ids = list(changeset["linked_topic_ids"])
         return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
