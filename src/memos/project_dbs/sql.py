@@ -647,8 +647,21 @@ def decision_children(schema: str) -> str:
     ORDER BY e.chat_time, e.id """
 
 
+# Old, non-Add Topic rows have no publication marker. Hide only Add reservations.
+_PENDING = "(t.extra ? 'created_by_episode_id' AND t.extra->>'committed_at' IS NULL)"
+
+
+def _public_ids(schema: str, alias: str) -> str:
+    return f"""ARRAY(SELECT member FROM unnest({alias}.topic_ids) AS member
+       WHERE NOT EXISTS (SELECT 1 FROM {schema}.topics t WHERE t.id=member AND {_PENDING}))"""
+
+
+def _public_entry(schema: str) -> str:
+    return _ENTRY_COLS.replace("e.topic_ids", _public_ids(schema, "e") + " AS topic_ids")
+
+
 def entries_by_id(schema: str) -> str:
-    return f"SELECT {_ENTRY_COLS} FROM {schema}.project_entries e WHERE e.id = ANY(%s)"
+    return f"SELECT {_public_entry(schema)} FROM {schema}.project_entries e WHERE e.id = ANY(%s)"
 
 
 # ---------- Add Topic snapshots and candidate ranking ----------
@@ -1072,7 +1085,8 @@ BIND_DECISION_TOPICS = """WITH RECURSIVE lineage(id, space_id, extra) AS (
     JOIN project_entries child ON child.id=link.id AND child.space_id=parent.space_id
         AND child.entry_type='decision' AND child.extra->>'retained_from'=parent.id
 )
-UPDATE project_entries SET topic_ids=ARRAY(
+UPDATE project_entries SET extra=CASE WHEN cardinality(topic_ids)=0
+    THEN extra || '{"staged_before_binding":true}'::jsonb ELSE extra END, topic_ids=ARRAY(
     SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
     update_time=clock_timestamp()
 WHERE id IN (SELECT id FROM lineage) AND NOT topic_ids @> %s::text[]"""
@@ -1435,11 +1449,13 @@ def entry_page(
     if entry_type == "timeline":
         where += " AND " + _visible_progress(schema)
     where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
-    return _page(_ENTRY_COLS, f"{schema}.project_entries e WHERE {where}", RECENT_ORDER, params)
+    return _page(
+        _public_entry(schema), f"{schema}.project_entries e WHERE {where}", RECENT_ORDER, params
+    )
 
 
 def preview_entries(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM (
+    return f"""SELECT {_public_entry(schema)} FROM (
         SELECT e.*, owned.topic_id AS owner_topic_id,
                row_number() OVER (
                    PARTITION BY owned.topic_id, e.entry_type
@@ -1454,24 +1470,27 @@ def preview_entries(schema: str) -> str:
 
 def topics_by_id(schema: str) -> str:
     return f"""SELECT {_TOPIC_COLS} FROM {schema}.topics t
-    WHERE t.id = ANY(%s)"""
+    WHERE t.id = ANY(%s) AND NOT {_PENDING}"""
 
 
 def topic_entries(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
     WHERE e.topic_ids && %s AND e.status = %s AND {_visible_progress(schema)} ORDER BY e.chat_time, e.id"""
 
 
 def _entry_visible(schema: str, alias: str) -> str:
     # Earlier Space clears could leave rows with no Topic. Check storage time,
     # since a later Add may legitimately replay a message from before the clear.
-    return f"""{_visible_progress(schema, alias)} AND (cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
+    return f"""{_visible_progress(schema, alias)}
+        AND (cardinality({alias}.topic_ids)=0 OR cardinality({_public_ids(schema, alias)})>0
+             OR {alias}.extra->>'staged_before_binding'='true')
+        AND (cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
         SELECT 1 FROM {schema}.spaces s WHERE s.id = {alias}.space_id
           AND s.clear_time >= {alias}.create_time))"""
 
 
 def get_entry(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
     WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
                   FROM {schema}.project_entries c
                   WHERE c.id = %s
@@ -1480,7 +1499,7 @@ def get_entry(schema: str) -> str:
 
 
 def get_merged_decision(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
     WHERE e.entry_type = 'decision' AND e.status = %s
       AND e.extra->'merged_decision_ids' ? %s
       AND {_entry_visible(schema, "e")}
@@ -1556,7 +1575,7 @@ def search_topics(
     statement = f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
            %s = ANY(t.conversation_ids) AS in_conversation
     FROM {schema}.topics t{terms}
-    WHERE {where} AND {match}
+    WHERE {where} AND {match} AND NOT {_PENDING}
     ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
     LIMIT %s"""
     return statement, [*params, top_k]
@@ -1584,7 +1603,7 @@ def search_entries(
         where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
     if topic_ids is not None:
         # An entry may belong to several Topics: any of the requested ones qualifies.
-        where += " AND x.topic_ids && %s"
+        where += f" AND {_public_ids(schema, 'x')} && %s"
         params.append(list(topic_ids))
     if entry_types is not None:
         where += " AND x.entry_type = ANY(%s)"
@@ -1596,7 +1615,7 @@ def search_entries(
             COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
             {measure} AS measure
         FROM {schema}.project_entries x
-        LEFT JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id) ON true{joins}{terms}
+        LEFT JOIN LATERAL unnest({_public_ids(schema, "x")}) AS owned(topic_id) ON true{joins}{terms}
         WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
           AND {where} AND {condition}"""
     best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
@@ -1885,7 +1904,11 @@ JOB_FIELDS = tuple(AddJob.model_fields)
 
 
 def task_jobs(schema: str) -> str:
-    return f"""SELECT {", ".join(JOB_FIELDS)} FROM {schema}.add_jobs
+    fields = ", ".join(
+        _public_ids(schema, "j") + " AS topic_ids" if name == "topic_ids" else name
+        for name in JOB_FIELDS
+    )
+    return f"""SELECT {fields} FROM {schema}.add_jobs j
     WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id"""
 
 
