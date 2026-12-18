@@ -315,3 +315,43 @@ def test_unknown_write_failure_cannot_end_successfully(monkeypatch):
     result = AddResult(target=AddStage.DONE, data={"changeset": {}})
     _step(EntryStep).write(Mock(), None, _job(), result)
     assert result.error["reason"] == "PREPARE_FAILED"
+
+
+def test_repair_of_unbound_episode_discards_stale_assignment_for_s3():
+    draft = {"draft_id": "d", "kind": "decision", "content": "before", "quote": "before"}
+    job = _job(
+        stage=AddStage.EXTRACT,
+        space_id="s",
+        drafts=[JsonPart.model_validate(draft)],
+        organize_result=JsonPart.model_validate(
+            {
+                "topic_plan": {
+                    "attachment": {"owner": "episode"},
+                    "assignments": [
+                        {
+                            "topic": {"id": "gone"},
+                            "episodes": [{"id": "episode", "drafts": [draft]}],
+                        }
+                    ],
+                },
+                "retry": {"round": 1, "drafts": [{"draft_id": "d", "reason": "quote_not_found"}]},
+            }
+        ),
+    )
+    step = _step(ExtractStep, RepairHub({"draft": {"content": "new"}}))
+    step.store.load_episode.return_value = {"id": "episode", "space_id": "s", "topic_ids": []}
+    result = step.work(job)
+    assert result.target == AddStage.ORGANIZE_TOPICS
+    assert "topic_plan" not in job.organize_result.model_dump()
+    assert job.drafts[0].content == "new"
+
+
+def test_repair_missing_source_is_not_silently_completed():
+    job = _job(
+        stage=AddStage.EXTRACT,
+        organize_result=JsonPart.model_validate(
+            {"topic_plan": {"assignments": []}, "retry": {"drafts": [{"draft_id": "missing"}]}}
+        ),
+    )
+    result = _step(ExtractStep).work(job)
+    assert result.error["reason"] == "PREPARE_FAILED"
