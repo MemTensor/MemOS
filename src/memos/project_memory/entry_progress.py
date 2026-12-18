@@ -41,8 +41,12 @@ def _mark_committed(
     ] or ([(None, plan["staging_episode"])] if plan.get("staging_episode") else []):
         for draft in episode.get("drafts") or []:
             did = draft.get("draft_id")
-            draft["committed"] = did not in failed_ids
             item = (written or {}).get(did, {})
+            if draft.get("committed") and topic and topic not in item.get("owners", {}):
+                continue
+            draft["committed"] = did not in failed_ids
+            if item.get("unresolved"):
+                continue
             if not draft["committed"] and item.get("entries"):
                 # A shared draft may have a distinct operation on each Topic.
                 owners = item.get("owners", {})

@@ -110,6 +110,8 @@ class EntryStep(AddStep):
                 reason = (
                     "MODEL_CALL_FAILED" if receipt.get("metadata_failed") else "VERSION_CONFLICT"
                 )
+            if any(f.get("reason") == "model_call_failed" for f in failures):
+                reason = "MODEL_CALL_FAILED"
             result.error = stage_error(job, reason, "项目记忆整理失败")
             return
         plan = receipt.get("remaining_plan") or _mark_committed(
@@ -120,7 +122,10 @@ class EntryStep(AddStep):
             {k for f in failures for k in f.get("required", [])},
         )
         target = AddStage.ORGANIZE_ENTRIES
-        if any(d["reason"] not in {"version_conflict", "entry_not_in_topic"} for d in drafts):
+        if any(
+            d["reason"] not in {"version_conflict", "entry_not_in_topic", "model_call_failed"}
+            for d in drafts
+        ):
             target = AddStage.EXTRACT
         retry = {
             "counts": attempts,
@@ -141,6 +146,7 @@ class EntryStep(AddStep):
                             "until": self.ctx.clock().timestamp() + 1200,
                         },
                         "entries_failed": failures,
+                        "s4_checkpoint": data.get("s4_checkpoint", {}),
                         "s4_expirations": data.get("s4_expirations", 0),
                     }
                 ),

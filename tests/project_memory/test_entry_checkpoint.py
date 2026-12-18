@@ -40,3 +40,43 @@ def test_cache_rejects_new_dependencies():
         memo("exp", {"version": 1}, compute)
         memo("exp", {"version": 2}, compute)
     assert compute.call_count == 2
+
+
+def test_model_failure_keeps_unrelated_timeline_and_only_retries_decision(monkeypatch):
+    from memos.project_memory import add_merge
+    from memos.project_memory.entry_progress import advance_plan
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    monkeypatch.setattr(add_merge, "plan_status", Mock(side_effect=ModelError("truncated")))
+    decision = {"draft_id": "rule", "kind": "decision", "authors": ["member"], "content": "pool"}
+    timeline = {
+        "draft_id": "progress",
+        "kind": "timeline",
+        "authors": ["member"],
+        "content": "deployed",
+        "chat_time": "2026-12-16T01:00:00Z",
+        "quote": "deployed",
+        "source_refs": [{"message_id": "m"}],
+    }
+    episode = {"space_id": "s", "id": "e", "drafts": [decision, timeline]}
+    plan = {
+        "space_id": "s",
+        "episode_id": "e",
+        "staging": {"reason": "test"},
+        "formation": None,
+        "assignments": [],
+        "staged_updates": [],
+        "warnings": [],
+        "staging_episode": episode,
+    }
+
+    def append(topic, ep, draft, touched, **kwargs):
+        touched.add("event")
+
+    monkeypatch.setattr(add_merge, "prepare_timeline", append)
+    with checkpoints({}, Mock()):
+        changes = add_merge.prepare_merge(Mock(), plan)
+    assert changes["draft_entries"]["progress"]["entries"] == ["event"]
+    advance_plan(plan, changes, changes["model_failures"])
+    assert timeline["committed"] and not decision["committed"]
+    assert "retry_entry_ids" not in decision
