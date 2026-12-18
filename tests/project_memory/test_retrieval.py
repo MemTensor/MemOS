@@ -230,6 +230,7 @@ def test_policy_focus_uses_only_the_requested_subject():
 
 def test_focused_search_preserves_scope_and_falls_back_on_timeout():
     from contextlib import nullcontext
+    from threading import Barrier
     from types import SimpleNamespace
     from unittest.mock import Mock, call
 
@@ -248,18 +249,30 @@ def test_focused_search_preserves_scope_and_falls_back_on_timeout():
         role="assistant",
         content="The build uses npm.",
     )
-    db.search_message_rows_by_fulltext.side_effect = [
-        [SimpleNamespace(row=row, score=0.2)],
-        QueryAbortedError("timed out"),
-    ]
     filters = [object()]
     query = "Current conventions for build tools"
-    result = RetrievalStore(db).search_messages(Scope("p", ("s",)), query, None, 5, 0.45, filters)
+    started = Barrier(2, timeout=2)
+
+    def search_text(cur, spaces, text, **kwargs):
+        started.wait()
+        if text != query:
+            raise QueryAbortedError("timed out")
+        return [SimpleNamespace(row=row, score=0.2)]
+
+    db.search_message_rows_by_fulltext.side_effect = search_text
+    store = RetrievalStore(db)
+    try:
+        result = store.search_messages(Scope("p", ("s",)), query, None, 5, 0.45, filters)
+    finally:
+        store.close()
     assert [item["message_id"] for item in result] == ["first"]
-    assert db.search_message_rows_by_fulltext.call_args_list == [
-        call("cursor", ["s"], query, top_k=20, filters=filters),
-        call("cursor", ["s"], "for build tools", top_k=20, filters=filters),
-    ]
+    db.search_message_rows_by_fulltext.assert_has_calls(
+        [
+            call("cursor", ["s"], query, top_k=20, filters=filters),
+            call("cursor", ["s"], "for build tools", top_k=20, filters=filters),
+        ],
+        any_order=True,
+    )
 
 
 def test_evidence_keeps_conditions_conflicts_and_other_conversations():
