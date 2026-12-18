@@ -14,26 +14,17 @@ from .types import time_key
 
 
 def validate_joins(
-    raw: list, changes: dict, known: dict, pending: set, pairs: set | None
-) -> dict[str, str]:
+    joins: dict[str, str], changes: dict, known: dict, pending: set, pairs: set | None
+) -> None:
     """Only an incoming statement can join an unchanged or newly active root."""
-    if not isinstance(raw, list):
-        raise ModelError("dec.status joins must be an array")
-    joins = {}
-    for item in raw:
-        if not isinstance(item, dict) or item.keys() != {"id", "target_id"}:
-            raise ModelError("dec.status invalid join fields")
-        key, target = item["id"], item["target_id"]
+    for key, target in joins.items():
         if (
-            not isinstance(key, str)
-            or key not in pending
-            or key in changes
-            or key in joins
+            key not in pending
             or not isinstance(target, str)
             or target not in known
             or target == key
         ):
-            raise ModelError("dec.status invalid or duplicate join")
+            raise ModelError(f"dec.status invalid join for {key}")
         if target in pending:
             active = changes.get(target, {}).get("status") == EntryStatus.ACTIVE
         else:
@@ -47,8 +38,6 @@ def validate_joins(
             raise ModelError(
                 "dec.status join requires an earlier or concurrent final active decision"
             )
-        joins[key] = target
-    return joins
 
 
 def joined_replays(cur: Any, space: str, rows: dict) -> dict[str, str]:
