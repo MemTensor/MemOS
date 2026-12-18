@@ -143,9 +143,9 @@ class Worker:
                 "project_add",
                 stage_name(job.stage),
                 event="lease_lost",
-                applied=False,
                 episode_id=job.episode_id,
                 attempt=job.attempt,
+                **({"applied": False} if job.stage == AddStage.ORGANIZE_ENTRIES else {}),
             )
         except RetryLaterError as retry:
             self._retry(job, retry.delay, retry.count_attempt, retry)
@@ -207,9 +207,9 @@ class Worker:
                 "project_add",
                 stage_name(job.stage),
                 event="lease_lost",
-                applied=False,
                 episode_id=job.episode_id,
                 attempt=job.attempt,
+                **({"applied": False} if job.stage == AddStage.ORGANIZE_ENTRIES else {}),
             )
         except Exception as e:
             logger.warning("Project Add job %s: recording the retry failed (%s)",
