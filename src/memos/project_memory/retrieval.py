@@ -105,6 +105,56 @@ def chronological_decisions(hits: list[dict]) -> list[dict]:
     return sorted(rows.values(), key=lambda r: (time_key(r["chat_time"]), r["id"]))
 
 
+def _discount_echoes(project, selected, limit, threshold, query):
+    """Keep original evidence when it adds context beyond delivered decisions."""
+    delivered = {
+        row["id"]
+        for row in sorted(project["decisions"], key=lambda r: -r["relativity"])[:limit]
+        if row["status"] == 0
+    }
+    messages, episodes = {}, {}
+    for root in selected:
+        for hit in (root, *root.entries):
+            decision = hit.decision
+            if not decision or decision.id not in delivered or decision.conflicts:
+                continue
+            for source in decision.extra.sources:
+                if source.conversation_id and source.message_id and source.quote:
+                    key = source.conversation_id, source.message_id
+                    messages.setdefault(key, set()).add(
+                        (source.quote.strip(), decision.content.strip())
+                    )
+                if source.episode_id:
+                    key = decision.space_id, source.episode_id
+                    episodes.setdefault(key, set()).add(
+                        (decision.content.strip(), decision.content.strip())
+                    )
+
+    def keep(row, statements):
+        text = row["content"].strip()
+        if not statements or not text or (query and query.casefold() in text.casefold()):
+            return True
+        if any(text == original == conclusion for original, conclusion in statements):
+            return False
+        # Never truncate or rewrite evidence. A partial quote or summary can
+        # include an independent requirement, exception or change of scope.
+        covered = {w for original, _ in statements for w in terms(original)}
+        words = set(terms(text))
+        if words:
+            fraction = len(words & covered) / len(words)
+            row["relativity"] = max(threshold, row["relativity"] * (1 - 0.2 * fraction**2))
+        return True
+
+    project["messages"] = [
+        row
+        for row in project["messages"]
+        if keep(row, messages.get((row.get("conversation_id"), row["message_id"])))
+    ]
+    project["episodes"] = [
+        row for row in project["episodes"] if keep(row, episodes.get((row["space_id"], row["id"])))
+    ]
+
+
 class ProjectRetrieval:
     def __init__(
         self,
@@ -264,4 +314,8 @@ class ProjectRetrieval:
             rows.sort(key=lambda row: -row["relativity"])
         if all_decisions() and project["decisions"]:
             project["decisions"] = chronological_decisions(project["decisions"])
+            if len(scope.spaces or ()) == 1 and views == ["project"]:
+                _discount_echoes(project, selected, limit, threshold, query)
+                for group in ("messages", "episodes"):
+                    project[group].sort(key=lambda row: -row["relativity"])
         return data
