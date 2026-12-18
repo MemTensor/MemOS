@@ -290,6 +290,109 @@ def test_flush_wait_stops_at_first_ready_episode(store, project_db, monkeypatch)
     assert result["staged_remaining"] == 0
 
 
+@pytest.mark.parametrize("keep_first_page", [False, True])
+def test_flush_visits_each_ready_episode_once_across_pages(store, project_db, keep_first_page):
+    hub = _staging_hub()
+    runtime = _runtime(store, project_db, hub)
+    for i in range(52):
+        _add(runtime, f"user-{i}", f"Pool {i} needs {i + 3} connections.", run=False)
+    ready = set(runtime.acceptance.close_open("test"))
+    assert drain(project_db, runtime.steps, limit=220) == 208
+    assert len(ready) == store.staged_count("test") == 52
+
+    write = hub.write.side_effect
+    batches = []
+
+    def record(scope, prompt, inputs):
+        if scope == "episode.formation":
+            batches.append({ep["id"] for ep in inputs["episodes"]})
+            if keep_first_page and len(batches) == 1:
+                return {
+                    "clusters": [],
+                    "remain_staged": [
+                        {"episode_id": eid, "reason": "ambiguous"} for eid in batches[0]
+                    ],
+                }
+            response = write(scope, prompt, inputs)
+            response["clusters"][0]["name"] = f"Pool settings {len(batches)}"
+            return response
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = record
+    result = runtime.flush("test")
+    formation = result["formation"]
+    assert formation["ran"], result
+    assert list(map(len, batches)) == [50, 2]
+    assert batches[0] | batches[1] == ready
+    kept = batches[0] if keep_first_page else set()
+    assert set(formation["moved"]) == ready - kept
+    assert formation["staged"] == len(ready)
+    assert result["staged_remaining"] == len(kept)
+    assert {ep["id"] for ep in store.read_staged("test")} == kept
+    assert all(ep["staged_attempts"] == 0 for ep in store.read_staged("test"))
+    published = project_db.list_topics("test", published_only=True, preview_size=60).items
+    assert set(formation["created_topic_ids"]) == {topic.id for topic in published}
+    assert sum(len(topic.decisions) for topic in published) == len(ready - kept)
+
+
+def test_flush_reports_committed_page_if_next_page_fails(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 2)
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    _add(runtime, "third", "Use a ten second timeout.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    ready = {ep["id"] for ep in store.read_staged("test")}
+    write = hub.write.side_effect
+
+    def fail_tail(scope, prompt, inputs):
+        if scope == "episode.formation" and len(inputs["episodes"]) == 1:
+            raise ModelError("unavailable")
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = fail_tail
+    result = runtime.flush("test")
+    partial = result["formation"]
+    assert not partial["ran"] and partial["reason"] == "FORMATION_MODEL_UNAVAILABLE"
+    assert len(partial["moved"]) == 2
+    assert result["staged_remaining"] == 1
+    assert project_db.list_topics("test", published_only=True).total == 1
+    hub.write.side_effect = write
+    retry = runtime.flush("test")
+    assert set(retry["formation"]["moved"]) == ready - set(partial["moved"])
+    assert retry["staged_remaining"] == 0
+
+
+def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    ready = {ep["id"] for ep in store.read_staged("test")}
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "prepare_merge", Mock(side_effect=ConnectionError))
+        assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
+    assert project_db.list_topics("test").total == 1
+    assert project_db.list_topics("test", published_only=True).total == 0
+
+    _add(runtime, "third", "Set a timeout for new connections.", run=False)
+    ready.update(runtime.acceptance.close_open("test"))
+    _drain(runtime)
+    _add(runtime, "pending", "Reserve one slot for admin access.", run=False)
+    result = runtime.flush("test")
+    assert result["pending_episode_ids"] == result["closed_episode_ids"]
+    assert len(result["pending_episode_ids"]) == 1
+    assert result["formation"]["ran"], result
+    assert set(result["formation"]["moved"]) == ready
+    assert result["staged_remaining"] == 0
+    assert not add_runtime.pending_formation_plans(store, "test")
+    published = project_db.list_topics("test", published_only=True).items
+    assert sum(len(topic.decisions) for topic in published) == 3
+    assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 2
+
+
 def test_quiet_space_forms_staged_episodes_only_after_the_interval(store, project_db):
     runtime = _runtime(store, project_db, _staging_hub(), formation_interval=3600)
     _add(runtime, "alice", "Pool size is 8 connections.", run=False)

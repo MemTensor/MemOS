@@ -381,7 +381,7 @@ class PostgresAddStore:
             cursor.execute(sql.UNFINISHED_EPISODES, (space_id,))
             return [row["episode_id"] for row in cursor.fetchall()]
 
-    def read_staged(self, space_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def read_staged(self, space_id: str, limit: int | None = 50) -> list[dict[str, Any]]:
         """Staged Episodes, latest conversation time first, with their Turn count and where
         their predecessor went."""
         with self.transaction(readonly=True) as cursor:

@@ -29,7 +29,7 @@ from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 
 from .add_acceptance import AddAcceptance
-from .add_algorithm import formation_due, organize_staged
+from .add_algorithm import FORMATION_BATCH_SIZE, formation_due, organize_staged
 from .add_attachment import pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
@@ -57,6 +57,22 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 logger = get_logger(__name__)
+
+
+def _formation_result(results: list[dict]) -> dict[str, Any]:
+    """Keep the last batch's status and all committed receipts, even on partial failure."""
+    if len(results) == 1:
+        return results[0]
+    completed = [r for r in results if r["ran"]]
+    return {
+        **results[-1],
+        "formation_version": completed[-1]["formation_version"],
+        "staged": sum(r["staged"] for r in completed),
+        "topic_ids": sorted({tid for r in completed for tid in r["topic_ids"]}),
+        "created_topic_ids": sorted({tid for r in completed for tid in r["created_topic_ids"]}),
+        "moved": {eid: tid for r in completed for eid, tid in r["moved"].items()},
+        "rejected": [item for r in completed for item in r["rejected"]],
+    }
 
 
 @dataclass(frozen=True)
@@ -294,7 +310,7 @@ class EpisodeAddRuntime:
 
     @model_log_context(scene="formation")
     def form_space(self, space_id: str, *, force: bool = False) -> dict[str, Any]:
-        """Run one Formation over a Space's staged Episodes without a new Episode to carry it.
+        """Resume pending work or organize staged Episodes. A flush covers all ready batches.
 
         Planning holds this process's lock of the Space only, so Episode commits keep going;
         the commit locks the Space row and rechecks every version it relies on. A forced run
@@ -306,67 +322,89 @@ class EpisodeAddRuntime:
         planning = self._formation_lock(space_id)
         if not planning.acquire(blocking=False):
             return {**outcome, "reason": "FORMATION_RUNNING"}
+        results = []
         try:
-            pending = pending_formation_plans(self.store, space_id)
-            if pending:
-                for plan in pending:
-                    result = self._complete_formation(plan, force=force)
+            resumed = set()
+            for plan in pending_formation_plans(self.store, space_id):
+                result = self._complete_formation(plan, force=force)
+                results.append(result)
+                if not result["ran"]:
+                    return _formation_result(results)
+                resumed.update(u["episode_id"] for u in plan["staged_updates"])
+            if results and not force:
+                return results[-1]
+
+            # Take one snapshot. Unclustered Episodes stay staged and must not
+            # starve older pages or be submitted to the model twice in this flush.
+            space = self.store.read_space(space_id)
+            if space:
+                staged = self.store.read_staged(
+                    space_id, limit=None if force else FORMATION_BATCH_SIZE
+                )
+                if resumed:
+                    staged = [ep for ep in staged if ep["id"] not in resumed]
+                for start in range(0, len(staged), FORMATION_BATCH_SIZE):
+                    page = staged[start : start + FORMATION_BATCH_SIZE]
+                    result = self._form_batch(space, page, force=force)
+                    results.append(result)
                     if not result["ran"]:
                         break
-                return result
-            space = self.store.read_space(space_id)
-            staged = self.store.read_staged(space_id) if space else []
-            if not staged:
-                return {**outcome, "reason": "NO_STAGED"}
-            now = self.now()
-            if not force and not formation_due(
-                space,
-                staged,
-                now,
-                formation_count=self.settings.formation_count,
-                formation_interval=self.settings.formation_interval,
-            ):
-                return {**outcome, "reason": "NOT_DUE"}
-            intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
-            if reason := intake.claim(force):
-                return {**outcome, "reason": reason}
-
-            def prepare():
-                proposal = organize_staged(
-                    self.hub,
-                    staged,
-                    space,
-                    self.store.read_topics(space_id),
-                    now=now,
-                    count_attempt=not force,
-                )
-                if proposal["assignments"]:
-                    proposal = attach_metadata(self.hub, proposal)
-                return proposal
-
-            success = False
-            try:
-                plan = guarded(prepare, lambda: None, 120)
-                if plan["formation"] is None:
-                    raise ModelError("Formation unavailable")
-                if plan["assignments"]:
-                    plan = intake.attach(plan)
-                success = True
-            except (ModelError, TimeoutError):
-                self._back_off(space_id)
-                logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
-                return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
-            finally:
-                intake.finish(success)
-            return self._complete_formation(plan, force=force)
+                    # Keep the original version fence, advanced by our own commits only.
+                    space = {**space, "formation_version": result["formation_version"]}
         except VersionConflictError:
             self._back_off(space_id, self.settings.scan_seconds * 5)
-            return {**outcome, "reason": "FORMATION_CONFLICT"}
+            results.append({**outcome, "reason": "FORMATION_CONFLICT"})
         except (EpisodeFenceError, DraftWitnessError):
             self._back_off(space_id)
-            return {**outcome, "reason": "FORMATION_REJECTED"}
+            results.append({**outcome, "reason": "FORMATION_REJECTED"})
         finally:
             planning.release()
+        return _formation_result(results) if results else {**outcome, "reason": "NO_STAGED"}
+
+    def _form_batch(self, space: dict, staged: list[dict], *, force: bool) -> dict[str, Any]:
+        space_id = space["id"]
+        outcome = {"space_id": space_id, "ran": False}
+        now = self.now()
+        if not force and not formation_due(
+            space,
+            staged,
+            now,
+            formation_count=self.settings.formation_count,
+            formation_interval=self.settings.formation_interval,
+        ):
+            return {**outcome, "reason": "NOT_DUE"}
+        intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
+        if reason := intake.claim(force):
+            return {**outcome, "reason": reason}
+
+        def prepare():
+            proposal = organize_staged(
+                self.hub,
+                staged,
+                space,
+                self.store.read_topics(space_id),
+                now=now,
+                count_attempt=not force,
+            )
+            if proposal["assignments"]:
+                proposal = attach_metadata(self.hub, proposal)
+            return proposal
+
+        success = False
+        try:
+            plan = guarded(prepare, lambda: None, 120)
+            if plan["formation"] is None:
+                raise ModelError("Formation unavailable")
+            if plan["assignments"]:
+                plan = intake.attach(plan)
+            success = True
+        except (ModelError, TimeoutError):
+            self._back_off(space_id)
+            logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
+            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
+        finally:
+            intake.finish(success)
+        return self._complete_formation(plan, force=force)
 
     def _prepare_formation(self, plan: dict) -> dict:
         if plan.get("attachment"):
