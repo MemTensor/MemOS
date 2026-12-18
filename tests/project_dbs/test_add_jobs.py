@@ -574,7 +574,12 @@ def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
         assert job_row(pg_db, eid)[7]["s4_expirations"] == count
     assert job is None
     row = job_row(pg_db, eid)
-    assert row[0] == 6 and row[10] == 4 and row[5]["reason"] == "LEASE_EXPIRED"
+    assert (
+        row[0] == 6
+        and row[10] == 4
+        and row[5]["reason"] == "PREPARE_FAILED"
+        and row[5]["code"] == 50001
+    )
     second = add_job(pg_db, space, stage, previous=eid)
     assert claim(pg_db, stage).episode_id == second
 
@@ -586,3 +591,31 @@ def test_s4_final_failure_releases_successor(pg_db, space):
     for _ in range(3):
         pg_db.fail_job(claim(pg_db, stage), {"reason": "MODEL_CALL_FAILED"})
     assert claim(pg_db, stage).episode_id == second
+
+
+def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs SET organize_result='{"retry":{"round":2}}'
+                      WHERE episode_id=%s""",
+            (eid,),
+        )
+    job = claim(pg_db, stage)
+    pg_db.retry_job(job, timedelta(), {"reason": "MODEL_CALL_FAILED"}, entry_run={})
+    assert job_row(pg_db, eid)[0] == 6
+
+
+def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    add_job(pg_db, space, stage)
+    job = claim(pg_db, stage)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET lease_until=now()+interval '30 milliseconds' WHERE episode_id=%s",
+            (job.episode_id,),
+        )
+        cur.execute("SELECT pg_sleep(0.05)")
+        with pytest.raises(LeaseLostError):
+            pg_db.advance_job(cur, job, AddStage.DONE)

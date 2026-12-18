@@ -1179,6 +1179,10 @@ class PostgresProjectDB(BaseProjectDB):
         entry_run: dict | None = None,
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
+        budget = MAX_JOB_ATTEMPTS
+        if job.stage == AddStage.ORGANIZE_ENTRIES and job.organize_result:
+            retry = job.organize_result.model_dump(mode="json").get("retry") or {}
+            budget = max(1, budget - int(retry.get("round") or 0))
         with self._tx() as cur:
             _update_held_job(
                 cur,
@@ -1187,9 +1191,9 @@ class PostgresProjectDB(BaseProjectDB):
                 (
                     count_attempt,
                     count_attempt,
-                    MAX_JOB_ATTEMPTS,
+                    budget,
                     count_attempt,
-                    MAX_JOB_ATTEMPTS,
+                    budget,
                     json_value(error),
                     json_value([draft.model_dump(mode="json") for draft in job.drafts]),
                     json_value(job.organize_result.model_dump(mode="json"))
@@ -1200,7 +1204,7 @@ class PostgresProjectDB(BaseProjectDB):
             )
 
             if entry_run is not None and error:
-                final = job.attempt + 1 >= MAX_JOB_ATTEMPTS
+                final = job.attempt + 1 >= budget
                 info = {
                     **entry_run,
                     "applied": True,
