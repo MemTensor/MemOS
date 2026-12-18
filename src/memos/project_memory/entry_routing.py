@@ -27,13 +27,24 @@ def entry_candidates(assignments: list[dict], enabled: frozenset[str] | None = N
     if len(assignments) < 2:
         return {}
     candidates: _Candidates = {}
+    already_written = set()
     for group in assignments:
         for episode in group["episodes"]:
             for draft in episode.get("drafts", []):
-                if draft.get("draft_id") and (enabled is None or draft["kind"] in enabled):
-                    _, topics = candidates.setdefault(draft["draft_id"], (draft, []))
-                    topics.append(group["topic"])
-    return {did: item for did, item in candidates.items() if len(item[1]) > 1}
+                did = draft.get("draft_id")
+                if not did or (enabled is not None and draft["kind"] not in enabled):
+                    continue
+                # Pre-upgrade retries can have one committed copy and one pending
+                # operation. Leave their destinations to S4's per-copy progress.
+                if draft.get("committed") or draft.get("committed_entry_ids"):
+                    already_written.add(did)
+                _, topics = candidates.setdefault(did, (draft, []))
+                topics.append(group["topic"])
+    return {
+        did: item
+        for did, item in candidates.items()
+        if len(item[1]) > 1 and did not in already_written
+    }
 
 
 def entry_scores(rows: list[dict], matches: object) -> dict[str, tuple[float, str]]:
@@ -67,23 +78,31 @@ def entry_scores(rows: list[dict], matches: object) -> dict[str, tuple[float, st
     return scores
 
 
+def _route_terms(text: str) -> set[str]:
+    # _terms keeps dots inside paths and identifiers. Ignore a trailing full stop.
+    return {term.rstrip(".") for term in _terms(text) if term.strip(".")}
+
+
 def choose_routes(
     candidates: _Candidates, scores: dict[str, dict[str, tuple[float, str]]]
 ) -> dict[str, list[str]]:
     """Keep one destination unless the best match and each extra have distinct evidence."""
     routes = {}
     for did, (draft, topics) in candidates.items():
-        text = _terms(entry_text(draft))
+        content = entry_text(draft).casefold()
+        text = _route_terms(content)
         ranked = []
         for topic in topics:
             tid = topic["id"]
             confidence, witness = scores.get(tid, {}).get(did, (0, ""))
-            identity = _terms(
+            identity = _route_terms(
                 " ".join(topic.get(k) or "" for k in ("topic_name", "deliverable", "topic_summary"))
             )
-            # A quote may contain several independent statements. Require support
-            # in the individual draft and in the selected Topic as well.
-            if witness and not (_terms(witness) & identity & text):
+            # A quote can mention both "search service" and "export service".
+            # Sharing the word "service" alone does not put both in the draft.
+            if witness and (
+                witness not in content or not (_route_terms(witness) & identity & text)
+            ):
                 confidence, witness = 0, ""
             if confidence < _SHARED_CONFIDENCE:
                 witness = ""
