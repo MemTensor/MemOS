@@ -214,7 +214,8 @@ class _VisionLLM:
         return self.reply
 
 
-def test_vision_image_parser_reuses_the_image_parser_prompt():
+@pytest.mark.parametrize("context", ["看看这个图表", "Check this chart", ""])
+def test_vision_image_parser_reuses_the_image_parser_prompt(context):
     reply = json.dumps(
         {
             "summary": "Latency dashboard",
@@ -222,10 +223,14 @@ def test_vision_image_parser_reuses_the_image_parser_prompt():
         }
     )
     llm = _VisionLLM(reply)
-    text = vision_image_parser(llm)("https://cdn.example/chart.png", "看看这个图表")
+    text = vision_image_parser(llm)("https://cdn.example/chart.png", context)
     assert text == "Latency dashboard\np95 latency is 120 ms"
     prompt, image = llm.messages[0]["content"]
-    assert "看看这个图表" in prompt["text"]
+    assert "language of the user's input" in prompt["text"]
+    assert "memory_type" in prompt["text"]
+    if context:
+        assert prompt["text"].count(context) == 1
+    assert not any("一" <= c <= "龥" for c in prompt["text"].replace(context, ""))
     assert image["image_url"]["url"] == "https://cdn.example/chart.png"
 
     for failing in (_VisionLLM(RuntimeError("down")), _VisionLLM("")):
