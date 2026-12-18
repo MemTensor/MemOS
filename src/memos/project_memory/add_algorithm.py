@@ -453,7 +453,14 @@ def recall_candidates(
 ) -> list[dict]:
     """Fuse indexed and scoped local signals using weighted reciprocal ranks over the Space's
     Topics (Add does not narrow by domain)."""
-    by_id = {topic["id"]: topic for topic in topics if topic["space_id"] == episode["space_id"]}
+    # Add reserves Topic IDs before publication. Only the owning S4 plan
+    # can use a reservation, including when the previous Episode has failed.
+    by_id = {
+        topic["id"]: topic
+        for topic in topics
+        if topic["space_id"] == episode["space_id"]
+        and (not topic.get("created_by_episode_id") or topic.get("committed_at"))
+    }
     words = _terms(str(episode.get("episode_summary") or ""))
     anchor_frequency = Counter(
         key for topic in by_id.values() for key in topic.get("anchor_keys") or []
