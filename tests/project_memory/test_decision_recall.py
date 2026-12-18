@@ -17,6 +17,9 @@ SETTING = "PROJECT_MEMORY_DECISION_STATUS_TOP_K"
 @pytest.fixture(autouse=True)
 def use_recall(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    # A shared per-batch recall budget applies only when selection is disabled.
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")
     monkeypatch.setenv(SETTING, "16")
 
 
@@ -46,7 +49,7 @@ def capture(store, plan, embedder=None):
 
     def answer(scope, prompt, request):
         assert scope == "dec.status"
-        return {"updates": [db.change(r["id"], 0) for r in request["new_decisions"]]}
+        return {"actions": [db.change(r["id"], "active") for r in request["new_decisions"]]}
 
     hub.write.side_effect = answer
     changes = prepare_merge(hub, plan, store=store, embedder=embedder)
@@ -122,9 +125,9 @@ def test_index_uses_final_text_after_a_scope_is_inherited(setup):
         old = payload["existing_decisions"][0]["id"]
         new = payload["new_decisions"][0]["id"]
         return {
-            "updates": [
-                db.change(old, 1, new),
-                dict(db.change(new, 0), scope_from=old, scope_quote="For volunteers"),
+            "actions": [
+                db.change(old, "archived", new),
+                dict(db.change(new, "active"), scope_from=old, scope_quote="For volunteers"),
             ]
         }
 
@@ -172,7 +175,7 @@ def test_top_k_channels_and_drafts_share_one_budget(setup, monkeypatch):
     second = db.stage(store, space, "e2", 4, "Change paper notices")["staging_episode"]
     hub = Mock()
     hub.write.side_effect = lambda s, p, x: {
-        "updates": [db.change(r["id"], 0) for r in x["new_decisions"]]
+        "actions": [db.change(r["id"], "active") for r in x["new_decisions"]]
     }
     monkeypatch.setenv(SETTING, "1")
     decision_status.plan_status(

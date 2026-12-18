@@ -100,9 +100,9 @@ def draft_for(eid):
     }
 
 
-def changeset(eid, draft, basis):
+def changeset(eid, draft, basis, *, store=None, hub=None):
     out = prepare_merge(
-        None,
+        hub,
         {
             "episode_id": eid,
             "space_id": "space",
@@ -114,6 +114,7 @@ def changeset(eid, draft, basis):
                 {"topic": basis, "episodes": [{"id": eid, "space_id": "space", "drafts": [draft]}]}
             ],
         },
+        store=store,
     )
     out["topics"][0]["topic"]["topic_summary"] = draft["content"]
     return out
@@ -311,7 +312,10 @@ def test_vector_index_uses_same_commit_and_ignores_domains(store):
         ("assistant", True, 1, False),
     ],
 )
-def test_commit_checks_the_original_assistant_proposal(store, role, same_conversation, seq, fits):
+@pytest.mark.parametrize("via", ["context", "agent_citations"])
+def test_commit_checks_the_original_assistant_proposal(
+    store, role, same_conversation, seq, fits, via
+):
     draft = draft_for("adopted")
     ref = {"message_id": "proposal", "source_path": "/content", "start": 0, "end": 6}
     draft.update(
@@ -321,6 +325,10 @@ def test_commit_checks_the_original_assistant_proposal(store, role, same_convers
         authorizing_evidence_refs=draft["source_refs"],
         evidence=[{"kind": "assistant_proposal", "ref": ref, "quote": "Propose"}],
     )
+    if via == "agent_citations":
+        draft["context_refs"] = []
+        draft["agent_citations"] = [{"ref": ref, "quote": "Propose"}]
+        draft["evidence"][0]["kind"] = "agent_citation"
     # The span should select the exact cited proposal, even when the message is longer.
     ref["end"] = len("Propose")
     # The proposal precedes the authorization (seq 1 < 2) or follows it (seq 3).
@@ -365,7 +373,11 @@ def test_commit_checks_the_original_assistant_proposal(store, role, same_convers
 
 
 @pytest.mark.parametrize("proposal_id", ["earlier-proposal", "later-proposal"])
-def test_commit_checks_adoption_in_conversation_order_across_episodes(store, proposal_id):
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_commit_checks_adoption_in_conversation_order_across_episodes(
+    store, proposal_id, mode, monkeypatch
+):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     now = datetime(2026, 11, 19, tzinfo=timezone.utc)
     acceptance = AddAcceptance(store, CloseRules(max_turns=1), clock=lambda: now)
     proposal = "建议把池大小设为 16。"
@@ -432,6 +444,12 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
             "UPDATE add_jobs SET stage = 4, drafts = %s WHERE episode_id = %s",
             (json_value([draft]), current_id),
         )
+
+    def approve(scope, prompt, payload):
+        assert scope == "dec.status"
+        (new,) = payload["new_decisions"]
+        return {"actions": [{"id": new["id"], "action": "active", "reason": "Adopted"}]}
+
     prepared = changeset(
         current_id,
         draft,
@@ -442,6 +460,8 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(store, pro
             "topic_name": "Connection pool",
             "topic_description": "",
         },
+        store=store,
+        hub=SimpleNamespace(write=approve) if mode == "all" else None,
     )
     if proposal_id == "earlier-proposal":
         (topic_id,) = commit(store, current_id, prepared)["topic_ids"]

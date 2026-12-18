@@ -55,11 +55,11 @@ class RepairHub:
 def test_a_failed_entry_names_the_draft_behind_it():
     changeset = {
         "draft_entries": {
-            "d1": {"kind": "decision", "entries": ["decision_a", "timeline_a"]},
+            "d1": {"kind": "decision", "entries": ["decision_a"]},
             "d2": {"kind": "experience", "entries": ["exp_b"]},
         }
     }
-    failures = [{"entry_ids": ["timeline_a"], "reason": "version_conflict"}]
+    failures = [{"entry_ids": ["decision_a"], "reason": "version_conflict"}]
 
     assert _failed_drafts(changeset, failures) == [
         {"draft_id": "d1", "kind": "decision", "reason": "version_conflict"}
