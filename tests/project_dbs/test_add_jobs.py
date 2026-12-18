@@ -552,3 +552,37 @@ def test_the_outcome_of_a_job_is_derived_from_its_columns(pg_db, space):
     assert [j.outcome for j in pg_db.get_task_jobs("t")] == [AddOutcome.SKIPPED]
     job = claim(pg_db, AddStage.EXTRACT)  # nothing to claim: stage 5 is not a work stage
     assert job is None
+
+
+def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    job = claim(pg_db, stage)
+    pg_db.renew_entry_job(job, LEASE)
+    for count in range(1, 4):
+        with pg_db._tx() as cur:
+            cur.execute(
+                "UPDATE project_memory.add_jobs SET lease_until=now()-interval '1s' WHERE episode_id=%s",
+                (eid,),
+            )
+        with pytest.raises(LeaseLostError):
+            pg_db.renew_entry_job(job, LEASE)
+        old = job
+        job = claim(pg_db, stage)
+        with pytest.raises(LeaseLostError):
+            pg_db.renew_entry_job(old, LEASE)
+        assert job_row(pg_db, eid)[7]["s4_expirations"] == count
+    assert job is None
+    row = job_row(pg_db, eid)
+    assert row[0] == 6 and row[10] == 4 and row[5]["reason"] == "LEASE_EXPIRED"
+    second = add_job(pg_db, space, stage, previous=eid)
+    assert claim(pg_db, stage).episode_id == second
+
+
+def test_s4_final_failure_releases_successor(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    first = add_job(pg_db, space, stage)
+    second = add_job(pg_db, space, stage, previous=first)
+    for _ in range(3):
+        pg_db.fail_job(claim(pg_db, stage), {"reason": "MODEL_CALL_FAILED"})
+    assert claim(pg_db, stage).episode_id == second
