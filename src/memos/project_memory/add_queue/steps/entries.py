@@ -25,6 +25,7 @@ from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
+from memos.project_memory.entry_checkpoint import online
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 
@@ -52,6 +53,10 @@ class EntryStep(AddStep):
         plan = episode["topic_plan"]
         if not plan:
             raise EpisodeFenceError("The Episode has no entry plan")
+        with online(self.store, job, plan):
+            return self._prepare(job, plan)
+
+    def _prepare(self, job: AddJob, plan: dict) -> AddResult:
         plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
         if plan["assignments"]:
             plan = attach_metadata(self.ctx.hub, plan)
