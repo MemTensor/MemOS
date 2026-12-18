@@ -502,7 +502,7 @@ def staged(setup, *, tamper=False):
         cur.execute("UPDATE add_jobs SET drafts=%s WHERE episode_id='m1'", (json_value(drafts),))
     plan["staging_episode"] = store.load_episode("m1")
     hub = Mock()
-    hub.write.return_value = {"updates": [db.change("d0", 0)]}
+    hub.write.return_value = {"actions": [db.change("d0", "active")]}
     changes = prepare_merge(hub, plan, store=store)
     return changes, hub.write.call_args.args[2]["new_decisions"][0]
 
@@ -532,7 +532,7 @@ def test_commit_and_later_partial_replacement_keep_both_sources(setup):
         )
     hub = Mock()
     hub.write.return_value = {
-        "updates": [db.change("d0", 1, "d1"), db.change("d1", 0)],
+        "actions": [db.change("d0", "archived", "d1"), db.change("d1", "active")],
         "partial_replacements": [
             {
                 "old_id": "d0",
