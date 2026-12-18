@@ -252,6 +252,7 @@ def test_vision_image_parser_reuses_the_image_parser_prompt(context):
     assert "language of the user's input" in prompt["text"]
     assert "memory_type" in prompt["text"]
     assert "every tag" in prompt["text"]
+    assert "English request" in prompt["text"] and "Chinese request" in prompt["text"]
     assert prompt["text"].index("User request:") < prompt["text"].index("Check each item")
     if context:
         assert prompt["text"].count(context) == 1
