@@ -1,4 +1,4 @@
-"""Stage 3 durably assigns Episodes before S4 merges their Entries.
+"""Persist S3 assignments and unfiled plans before S4 merges their Entries.
 
 `attach_plan` writes in the caller's transaction: S3's stage transaction for an Episode's own
 plan (the queue's lease fences it), or a transaction of its own for a quiet Space's Formation

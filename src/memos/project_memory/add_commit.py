@@ -1,7 +1,7 @@
 """PostgreSQL writes of one prepared Episode result and its read projection.
 
-New plans arrive with Stage 3's durable Topic assignments. Stage 4 publishes their Entry
-changes and receipt together, preserving independently written Topic metadata.
+Stage 4 publishes Entry changes and the receipt together for assigned and unfiled
+Episodes, preserving independently written Topic metadata.
 `commit_changeset` runs in the caller's stage transaction, after the queue's advance_job
 checked the job's lease; stored ownership, the Space clear time and source witnesses fence it.
 Attached plans commit through the writer's entry lanes (design figure 15): no topics.version

@@ -31,7 +31,7 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 state; status active (staged), moved (committed: episodes.topic_ids set and
                 add_jobs.topic_ids once its entries are committed), archived /
                 long_unassigned (skipped: its drafts are dropped);
-- topic_plan S3's Topic assignments (with the attachment key) that S4 merges into;
+- topic_plan S3's existing Topic assignments or an unfiled staging_episode for S4;
 - last_error    the last retryable error (PipelineError shape); add_jobs.error is the final one;
 - warnings      warnings raised before the commit (e.g. BOUNDARY_MODEL_UNAVAILABLE).
 """
