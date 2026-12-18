@@ -10,9 +10,8 @@ SCOPE = "episode.extract.timeline"
 LIMIT = "timeline"
 
 CONTENT_RULE = """- Write content in the language of the user's input for the corresponding message.
-  Use language_samples when available. For code-only requests, use the most recent meaningful
-  user input in this Episode. If the user writes in Chinese and the Agent reports a fix in
-  English, write content in Chinese. Reverse the languages for an English request.
+  Use the corresponding user prose in language_samples when available. For code-only
+  requests, use the most recent meaningful user input in this Episode.
   Never translate quote. Preserve paths, technical identifiers, versions and values.
 - Use a complete sentence in natural object + action order for the target language.
   Identify what changed and how. Include a time only when supported. "Export resumed at 15:00"

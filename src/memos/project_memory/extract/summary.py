@@ -14,7 +14,8 @@ Summarize the entire Episode for Topic assignment, retrieval and merging.
 """
     + OUTPUT_LANGUAGE
     + """Apply this to both episode_summary and carry. If the window contains no meaningful
-user prose, retain the language established by earlier user messages or running_summary.
+user prose, use earlier user messages. Rely on running_summary only when no user prose is
+available across the supplied windows. A previous summary must never override user wording.
 
 ## Input
 - episode lists this window's messages in order with id, role, content and optionally

@@ -23,6 +23,9 @@ def test_summary_language_is_explicit_in_system_message(template, placeholder, f
     for data in ("Please check the export.", "请检查导出。"):
         system, user = split_prompt(fill(template, {placeholder: data}))
         assert "language of the user's input" in system
+        assert "wording and grammar" in system
+        assert "user/member" in system
+        assert "silently check" in system
         assert all(field in system for field in fields)
         assert user == data
 

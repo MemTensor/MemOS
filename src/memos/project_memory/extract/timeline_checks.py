@@ -16,7 +16,6 @@ _CODE = re.compile(
     re.IGNORECASE,
 )
 _NON_PROSE = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`]*`|https?://\S+", re.S)
-_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 
 
 def _artifact(text: str) -> bool:
@@ -89,7 +88,7 @@ def _conditional_only(draft: dict) -> bool:
     return True
 
 
-def invalid_content(draft: dict, sample: str) -> str | None:
+def invalid_content(draft: dict) -> str | None:
     content, quote = draft["content"], draft["quote"]
     text = content.strip()
     if _artifact(quote.strip()):
@@ -100,7 +99,4 @@ def invalid_content(draft: dict, sample: str) -> str | None:
         return "timeline_repeats_decision"
     if _conditional_only(draft):
         return "timeline_conditional_rule"
-    # Scripts catch obvious mismatches only. The judge distinguishes e.g. French from English.
-    if sample and bool(_CJK.search(sample)) != bool(_CJK.search(_NON_PROSE.sub(" ", text))):
-        return "timeline_language_mismatch"
     return None
