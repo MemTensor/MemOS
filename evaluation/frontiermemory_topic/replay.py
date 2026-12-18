@@ -203,6 +203,9 @@ def flush_space(
         result = runtime.flush(SPACE)
         results.append(result)
         drain_work(runtime, queue, clock, ledger)
+        # A successful Formation may still leave Add workers finishing the tail.
+        if result.get("pending_episode_ids"):
+            continue
         if result["formation"].get("reason") != "EPISODES_IN_FLIGHT":
             return results
     raise RuntimeError("Add replay could not settle in-flight Episodes before flushing")
