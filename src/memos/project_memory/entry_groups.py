@@ -148,7 +148,45 @@ def apply_groups(
     return affected
 
 
-def fence_lanes(cur: Any, changes: dict, edits: list[dict], updates: list) -> list[dict]:
+def _new_candidates(edits: list[dict], committed: dict, operations: dict) -> dict[str, set[str]]:
+    """Recheck overlapping assigned cards, including multi-Topic Experience inserts."""
+    seen = {
+        r["id"]
+        for e in edits
+        for field in ("experiences", "decisions")
+        for r in (e.get("basis") or {}).get(field, [])
+    }
+    hits = {}
+
+    def keys(item, field):
+        if field == "decisions":
+            return {item["content"].casefold().strip()} if item.get("content") else set()
+        card = item.get("card", {})
+        return {
+            (k, str(card[k]).strip().casefold()) for k in ("problem", "apply_steps") if card.get(k)
+        }
+
+    for edit in edits:
+        topic = edit["topic"]
+        for field in ("experiences", "decisions"):
+            for item in topic.get(field, []):
+                if item["id"] not in operations:
+                    continue
+                signature = keys(item, field)
+                for tid in item.get("topic_ids") or [topic["id"]]:
+                    for row in committed.get(tid, {}).get(field, []):
+                        if (
+                            row["id"] not in seen
+                            and not row.get("archived")
+                            and not signature.isdisjoint(keys(row, field))
+                        ):
+                            hits.setdefault(item["id"], set()).add(row["id"])
+    return hits
+
+
+def fence_lanes(
+    cur: Any, changes: dict, edits: list[dict], updates: list, committed: dict | None = None
+) -> list[dict]:
     """Lock all targets in order. Reject the full component before any of its writes.
 
     Stable inserts and deletes participate in the same fence as overwrites. A
@@ -174,6 +212,8 @@ def fence_lanes(cur: Any, changes: dict, edits: list[dict], updates: list) -> li
             operations[key] = (tid, baseline.get(key))
     if not operations:
         return []
+    candidates = _new_candidates(edits, committed or {}, operations)
+    unsafe.update(candidates)
     cur.execute(sql.LOCK_ENTRY_DEPENDENCIES, (sorted(operations),))
     held = {r["id"]: r for r in cur.fetchall()}
     for key, (tid, expected) in operations.items():
@@ -207,15 +247,23 @@ def fence_lanes(cur: Any, changes: dict, edits: list[dict], updates: list) -> li
             continue
         roots = sorted(group & unsafe)
         tid, expected = operations[roots[0]]
+        new_targets = {k for op in group for k in candidates.get(op, ())}
+        if new_targets:
+            for item in changes.get("draft_entries", {}).values():
+                if not group.isdisjoint(item["entries"]):
+                    item["refresh_candidates"] = True
         failures.append(
             {
                 "entry_ids": sorted(group),
                 "reason": "version_conflict",
                 "entry_type": expected[0]
                 if expected
-                else held.get(roots[0], {}).get("entry_type", "entry"),
+                else next(
+                    (e.entry_type for u in updates for e in u.upsert_entries if e.id in group),
+                    "entry",
+                ),
                 "topic_id": tid,
-                "roots": roots,
+                "roots": sorted(new_targets) or roots,
                 "required": sorted(k for k in group if k in operations and operations[k][1]),
             }
         )
