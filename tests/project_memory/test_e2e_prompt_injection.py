@@ -240,6 +240,9 @@ def test_e2e_formation_prompt_injection(add_store, project_db):
     drain(project_db, steps)
     _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
+    from tests.project_memory.test_add_runtime import _runtime
+
+    assert _runtime(add_store, project_db, hub, formation_count=2).form_space("s")["ran"]
     _check(
         hub,
         [
@@ -267,6 +270,9 @@ def test_e2e_assignment_and_experience_merge_prompt_injection(add_store, project
     drain(project_db, steps)
     _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
+    from tests.project_memory.test_add_runtime import _runtime
+
+    assert _runtime(add_store, project_db, hub, formation_count=2).form_space("s")["ran"]
     (topic["id"],) = [row["id"] for row in add_store.read_topics("s")]
     _add(acceptance, "t3", "We raised the limit to 16.", conversation="c")
     drain(project_db, steps)

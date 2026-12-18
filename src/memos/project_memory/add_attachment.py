@@ -338,7 +338,7 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
     Without it the plan is a quiet Space's Formation, owned by its first assigned Episode."""
-    if not plan["assignments"]:
+    if not plan["assignments"] and not plan.get("staging_episode"):
         return plan
     if plan["episode_id"] != carrier_id:
         raise EpisodeFenceError("Attachment carrier differs from the organizing Episode")
@@ -374,6 +374,13 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
         _assert_witnesses(cur, ep)
+    if staged := out.get("staging_episode"):
+        if out["assignments"] or staged["id"] != carrier_id or staged["space_id"] != space:
+            raise EpisodeFenceError("Invalid unfiled Episode plan")
+        if current["drafts"] != staged["drafts"] or current["topic_ids"]:
+            raise VersionConflictError("Episode drafts or Topic assignment changed")
+        cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
+        return out
     ids, created = _attach_topics(cur, out, episodes)
     _bind(cur, out, ids, created, carrier_id)
     out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}

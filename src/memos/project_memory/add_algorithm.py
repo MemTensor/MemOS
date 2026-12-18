@@ -1291,7 +1291,7 @@ def organize_episode(
     hub: ModelHub,
     episode: dict,
     candidates: list[dict],
-    staged: list[dict],
+    staged: list[dict] | None,
     space: dict,
     *,
     now: datetime,
@@ -1320,6 +1320,9 @@ def organize_episode(
         return jsonable(plan)
 
     plan["staging"] = {"episode_id": episode["id"], "reason": "NO_CONFIRMED_TOPIC"}
+    if staged is None:
+        plan["staging_episode"] = _episode_input(episode)
+        return jsonable(plan)
     count = int(space.get("staged_since_last_formation") or 0)
     staged = [
         ep for ep in staged if ep["space_id"] == episode["space_id"] and ep["id"] != episode["id"]

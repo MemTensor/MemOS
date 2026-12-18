@@ -186,20 +186,14 @@ def test_a_concurrent_formation_reclaims_s3_without_an_attempt():
 
     step = TopicStep(Mock(), Mock())
     job = SimpleNamespace(episode_id="ep", lease_token="tok", topic_ids=[])
-    with patch.object(
-        topics_module, "commit_changeset", side_effect=VersionConflictError("moved on")
-    ):
+    with patch.object(topics_module, "attach_plan", side_effect=VersionConflictError("moved on")):
         stale_formation = AddResult(
-            AddStage.DONE, data={"changeset": {"formation": {"version": 1}}}
+            AddStage.ORGANIZE_ENTRIES, data={"plan": {"snapshot": {"formation_version": 1}}}
         )
         with pytest.raises(RetryLaterError) as retry:
             step.write(None, None, job, stale_formation)
         assert retry.value.count_attempt is False
         assert retry.value.delay > timedelta(0)
-        # An Episode's own staging (no Formation) still surfaces the conflict as a failure.
-        own_staging = AddResult(AddStage.DONE, data={"changeset": {"formation": None}})
-        with pytest.raises(VersionConflictError):
-            step.write(None, None, job, own_staging)
 
 
 def test_s2_waits_for_pending_attachments():

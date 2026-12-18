@@ -1,4 +1,4 @@
-"""S4 decisions and experiences: merge the Drafts of attached Episodes into their Topics.
+"""S4 writes all drafts, including unfiled entries with empty topic_ids.
 
 S3 attached the Episode (and any staged Episodes its Formation moved) to Topics and stored the
 plan in organize_result.topic_plan, with the summary and description S3 generated for each
@@ -97,9 +97,10 @@ class EntryStep(AddStep):
             raise EpisodeFenceError("The Episode no longer exists")
         plan = episode["topic_plan"]
         if not plan:
-            raise EpisodeFenceError("The Episode has no attached Topics")
-        plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
-        plan = attach_metadata(self.ctx.hub, plan)
+            raise EpisodeFenceError("The Episode has no entry plan")
+        if plan["assignments"]:
+            plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
+            plan = attach_metadata(self.ctx.hub, plan)
         changeset = index_changeset(
             prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),
             self.ctx.embedder,
