@@ -862,7 +862,7 @@ AND organize_result->'formation_run'->>'token'=%s
 AND (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())
 FOR UPDATE"""
 
-FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan' - 'formation_run')
+FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan' - 'formation_run' - 's4_hot')
        || %s::jsonb WHERE episode_id = %s"""
 
 
@@ -1996,7 +1996,7 @@ def retry_job(schema: str) -> str:
         failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
                             ELSE failed_stage END,
         error = %s, drafts = %s, organize_result = CASE WHEN stage=4 AND
-            organize_result ? 's4_checkpoint' THEN organize_result ELSE %s::jsonb END,
+            (organize_result ? 's4_checkpoint' OR organize_result ? 's4_hot') THEN organize_result ELSE %s::jsonb END,
         lease_token = NULL, lease_until = NULL,
         next_retry_time = now() + %s, update_time = now()
     {_HELD_JOB}"""
@@ -2066,3 +2066,19 @@ FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
 
 SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
+
+# Order under the same short Space gate used for commits. No advisory/session lock.
+HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
+    CASE WHEN stage=4 AND lease_until>clock_timestamp() THEN lease_token
+         WHEN stage=5 AND (organize_result->'formation_run'->>'until')::float8 >
+             extract(epoch from clock_timestamp()) THEN organize_result->'formation_run'->>'token'
+    END AS token
+FROM add_jobs WHERE space_id=%s AND organize_result ? 's4_hot'
+AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
+    AND coalesce((organize_result->'formation_run'->>'failures')::int,0)<3))
+ORDER BY accept_time,episode_id"""
+
+HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
+WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_timestamp())
+ OR (stage=5 AND organize_result->'formation_run'->>'token'=%s AND
+ (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())))"""
