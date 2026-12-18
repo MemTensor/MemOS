@@ -448,7 +448,7 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(
     def approve(scope, prompt, payload):
         assert scope == "dec.status"
         (new,) = payload["new_decisions"]
-        return {"updates": [{"id": new["id"], "status": 0, "reason": "Adopted"}]}
+        return {"actions": [{"id": new["id"], "action": "active", "reason": "Adopted"}]}
 
     prepared = changeset(
         current_id,

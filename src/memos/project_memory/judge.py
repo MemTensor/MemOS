@@ -31,7 +31,7 @@ import requests
 from memos.context.context import model_log_context
 from memos.llms.usage import CHAT, expect_usage
 
-from .config import all_decisions, decision_partial_enabled, decision_selection_enabled, jev_configs
+from .config import all_decisions, jev_configs
 from .decision_prompts import CHECK, CHECK_SCOPES
 from .prompts import JUDGE_LLM
 
@@ -232,9 +232,7 @@ class LLMBackend:
         messages.append({"role": "user", "content": user})
         last: Exception | None = None
         model = getattr(getattr(self.llm, "config", None), "model_name_or_path", None)
-        strict = scope == "dec.select" or (
-            scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
-        )
+        strict = scope in {"dec.select", "dec.status"}
         # dec.select validates the historical matches and handles its own retry.
         attempts = 1 if scope == "dec.select" else self.retries + 1
         for _ in range(attempts):

@@ -48,11 +48,23 @@ def _case():
     return old, new, updates, split
 
 
+def _actions(updates):
+    return [
+        {
+            "id": key,
+            "action": ("active", "archived", "conflict")[row["status"]],
+            "target_id": row["target_id"],
+            "reason": row["reason"],
+        }
+        for key, row in updates.items()
+    ]
+
+
 def _reject_retained(old, new, updates, split):
     """A semantically wrong remainder must reach the judge with the cited spans."""
     hub = Mock()
     hub.write.return_value = {
-        "updates": [dict(v, id=k) for k, v in updates.items()],
+        "actions": _actions(updates),
         "partial_replacements": [split],
     }
     hub.judge.return_value = {"D1": Answer("D1", "no")}
@@ -176,7 +188,7 @@ def test_retained_judge_receives_the_exact_evidence_for_a_numeric_exception(host
     )
     hub = Mock()
     hub.write.return_value = {
-        "updates": [dict(v, id=k) for k, v in updates.items()],
+        "actions": _actions(updates),
         "partial_replacements": [split],
     }
     hub.judge.return_value = {"D1": Answer("D1", "yes")}
@@ -269,13 +281,13 @@ def test_retained_judge_sees_which_old_clause_was_cited():
 def test_new_value_in_retained_clause_uses_the_existing_correction_path():
     old, new, updates, split = _case()
     old["parent_decision_id"] = None
-    changes = [dict(v, id=k) for k, v in updates.items()]
+    changes = _actions(updates)
     invalid = deepcopy(split)
     invalid["retained"][0]["content"] = "Non-payment APIs time out after 60 seconds."
     hub = Mock()
     hub.judge.side_effect = [{"D1": Answer("D1", verdict)} for verdict in ("no", "yes")]
     hub.write.side_effect = [
-        {"updates": changes, "partial_replacements": [item]} for item in (invalid, split)
+        {"actions": changes, "partial_replacements": [item]} for item in (invalid, split)
     ]
     parts = {}
     judge_batch(hub, [old], [new], retained=parts)
@@ -551,7 +563,7 @@ def test_unconfirmed_scope_never_publishes_even_on_retry(verdict):
     split["retained"][0]["content"] = "Checkout endpoints must time out after 30 seconds."
     hub = Mock()
     hub.write.return_value = {
-        "updates": [dict(v, id=k) for k, v in updates.items()],
+        "actions": _actions(updates),
         "partial_replacements": [split],
     }
     hub.judge.return_value = {"D1": Answer("D1", verdict)} if verdict else {}
@@ -569,8 +581,7 @@ def test_scope_review_accepts_only_the_corrected_plan():
     invalid["retained"][0]["content"] = "Internal APIs have a 30 second timeout."
     hub = Mock()
     hub.write.side_effect = [
-        {"updates": [dict(v, id=k) for k, v in updates.items()], "partial_replacements": [item]}
-        for item in (invalid, split)
+        {"actions": _actions(updates), "partial_replacements": [item]} for item in (invalid, split)
     ]
     hub.judge.side_effect = [{"D1": Answer("D1", "no")}, {"D1": Answer("D1", "yes")}]
     parts = {}
@@ -586,8 +597,7 @@ def test_retry_cannot_discard_an_unverified_remainder():
     old, new, updates, split = _case()
     hub = Mock()
     hub.write.side_effect = [
-        {"updates": [dict(v, id=k) for k, v in updates.items()], "partial_replacements": groups}
-        for groups in ([split], [])
+        {"actions": _actions(updates), "partial_replacements": groups} for groups in ([split], [])
     ]
     hub.judge.return_value = {"D1": Answer("D1", "unsure")}
     parts = {}
