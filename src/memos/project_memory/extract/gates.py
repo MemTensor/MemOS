@@ -36,10 +36,10 @@ TIMELINE_SCOPE = "episode.gate.timeline"
 
 # Only chatter, thanks, acknowledgement and sign-off: nothing worth recording.
 CHATTER_QUESTION = (
-    "这段对话是否只有寒暄、致谢、确认收到或结束语，没有成员确定的结论、做法、"
-    "可复用的经验或可核对的进展？"
+    "Does this conversation consist solely of greetings, thanks, acknowledgements or farewells, "
+    "with no member conclusions, agreed practices, reusable lessons or verifiable progress?"
 )
-# A personal taste or a one-off pick is not something the team follows.
+
 PREFERENCE_QUESTION = (
     "`drafts` 里 id 为 `{draft_id}` 的草稿，是说话者个人的偏好、喜好或一次性的主观选择"
     "（如“我想…”“我喜欢…”“希望…”“这次先用…”），而不是团队要长期遵守的做法、规则或取值吗？"
