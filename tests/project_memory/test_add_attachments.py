@@ -86,6 +86,29 @@ def _parser(store, image=None, file=None, **kwargs):
     return AttachmentParser(store, image=fake_image, file=fake_file, **kwargs), calls
 
 
+def test_agent_image_uses_the_turn_user_request_as_context(add_store):
+    _accept(add_store, task="setup")
+    AddAcceptance(add_store).accept(
+        SimpleNamespace(
+            task_id="diagram",
+            user_id="member",
+            space_ids=["space"],
+            session_id="charts",
+            messages=[
+                {"role": "user", "message_id": "ask", "content": "Draw a latency chart."},
+                {
+                    "role": "assistant",
+                    "message_id": "answer",
+                    "content": [{"type": "text", "text": "Here is the chart."}, IMAGE],
+                },
+            ],
+        )
+    )
+    parser, calls = _parser(add_store)
+    assert parser.parse_messages("project", "charts", ["answer"]) == 1
+    assert calls[0][2] == "Draw a latency chart."
+
+
 def test_pending_attachments_are_parsed_and_written_back(add_store):
     accepted = _accept(add_store, IMAGE, FILE)
     before, content = _attachments(add_store)
@@ -228,6 +251,8 @@ def test_vision_image_parser_reuses_the_image_parser_prompt(context):
     prompt, image = llm.messages[0]["content"]
     assert "language of the user's input" in prompt["text"]
     assert "memory_type" in prompt["text"]
+    assert "every tag" in prompt["text"]
+    assert prompt["text"].index("User request:") < prompt["text"].index("Check each item")
     if context:
         assert prompt["text"].count(context) == 1
     assert not any("一" <= c <= "龥" for c in prompt["text"].replace(context, ""))
