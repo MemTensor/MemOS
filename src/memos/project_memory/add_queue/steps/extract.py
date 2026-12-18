@@ -83,6 +83,7 @@ class ExtractStep(AddStep):
                 "episode_summary": state["episode_summary"],
                 "draft_notes": state["draft_notes"],
                 "input_truncations": state["input_truncations"],
+                "experience_truncations": state["experience_truncations"],
                 "dropped_drafts": state["dropped_drafts"],
             }
             set_organize_result(job, jsonable(data))
@@ -93,6 +94,7 @@ class ExtractStep(AddStep):
             episode["messages"],
             previous.get("messages"),
             input_budget=self.ctx.input_budget,
+            experience_extra_budget=self.ctx.experience_extra_budget,
             checkpoint=checkpoint,
             on_window=persist,
         )

@@ -1678,9 +1678,9 @@ def test_validation_does_not_join_messages_or_guess_between_clipped_sources():
         {"kind": "experience", "draft_id": str(i), "card": {"validation": s, "signal": "test"}}
         for i, s in enumerate(["left right", "start …[省略]… end", "start 1 end"])
     ]
-    _witness_validations(cards, ms, truncated={"a", "b"})
+    _witness_validations(cards, ms, truncated={"a": ["/content"], "b": ["/content"]})
     assert [d["card"]["validation_witnessed"] for d in cards] == [False, False, True]
-    _witness_validations(cards, ms, truncated=set())
+    _witness_validations(cards, ms, truncated={})
     assert not cards[1]["card"]["validation_witnessed"]
 
 
@@ -1732,3 +1732,157 @@ def test_validation_context_preserves_distant_hits_in_one_tool_result():
     text = " ".join(item["text"] for item in excerpts)
     assert left in text and right in text
     assert len(text) <= 6001
+
+
+def _tool_explanation(mid, content, role="assistant", **kwargs):
+    return row(
+        mid,
+        role,
+        content,
+        tool_calls=[{"function": {"name": "check", "arguments": '{"value":"private-arg"}'}}],
+        **kwargs,
+    )
+
+
+def _window_size(inputs):
+    return len(
+        json.dumps([inputs["prior"], inputs["episode"]], ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+def test_experience_budget_protects_only_tool_explanations_and_reuses_retry_input():
+    messages = [
+        row("u", "user", "检查导出"),
+        _tool_explanation("a", "a" * 300),
+        _tool_explanation("b", "b" * 1000, role="agent"),
+        row("c", "assistant", "c" * 1000),
+        row("d", "tool", "d" * 1000),
+    ]
+    hub = Writer({"episode_summary": ""}, {"drafts": []})
+    extract_episode(
+        hub, {}, messages, input_budget=420, entry_types={"experience", "decision", "timeline"}
+    )
+    base = hub.inputs("episode.summary")[0]
+    for scope in ("episode.extract.decision", "episode.extract.timeline"):
+        assert hub.inputs(scope)[0]["episode"] == base["episode"][:-1]
+    exp, retry = hub.inputs("episode.extract.experience")
+    assert exp["episode"] == retry["episode"]
+    assert [r["id"] for r in exp["episode"]] == ["u", "a", "b", "c", "d"]
+    assert exp["episode"][1]["content"] == "a" * 300
+    protected = exp["episode"][2]["content"]
+    assert 511 <= len(protected) <= 512 and protected.count("…[省略]…") == 1
+    assert len(base["episode"][1]["content"]) <= 96
+    assert exp["episode"][3:] == base["episode"][3:]
+    assert exp["episode"][1] is not base["episode"][1]
+    assert "private-arg" not in json.dumps(exp)
+    assert messages[2]["content"] == "b" * 1000
+
+
+def test_experience_budget_counts_escaped_increment_latest_first_per_window():
+    from memos.project_memory.add_extraction import _shorten
+
+    body = 'a"\\\n' * 300
+    messages = [
+        m
+        for i in ("1", "2", "3")
+        for m in (
+            row(i, "user", "检查", turn_id=i),
+            _tool_explanation(i + "a", body, turn_id=i),
+            _tool_explanation(i + "b", body, turn_id=i),
+        )
+    ]
+    hub = Writer({"episode_summary": "", "drafts": []})
+    extract_episode(
+        hub, {}, messages, input_budget=300, experience_extra_budget=40, entry_types={"experience"}
+    )
+    bases = hub.inputs("episode.summary")
+    assert len(bases) == 3
+    for base, exp in zip(bases, hub.inputs("episode.extract.experience"), strict=True):
+        base_text = base["episode"][-1]["content"]
+        size_limit = len(json.dumps(base_text, ensure_ascii=False)) + 80
+        expected = max(
+            (
+                text
+                for limit in range(len(base_text), 513)
+                if len(json.dumps(text := _shorten(body, limit), ensure_ascii=False)) <= size_limit
+            ),
+            key=len,
+        )
+        assert exp["episode"][-1]["content"] == expected
+        assert 76 <= _window_size(exp) - _window_size(base) <= 80
+        assert exp["episode"][-1]["content"].count("…[省略]…") == 1
+
+
+def test_experience_budget_preserves_longer_base_and_does_not_restore_removed_rows():
+    hub = Writer({"drafts": [], "episode_summary": ""})
+    extract_episode(hub, {}, [_tool_explanation("one", "x" * 2000)], input_budget=400)
+    (base,) = hub.inputs("episode.summary")
+    assert len(base["episode"][0]["content"]) > 512
+    assert hub.inputs("episode.extract.experience")[0]["episode"] == base["episode"]
+    hub = Writer({"drafts": [], "episode_summary": ""})
+    extract_episode(
+        hub, {}, [_tool_explanation(str(i), "x" * 300) for i in range(5)], input_budget=150
+    )
+    assert [r["id"] for r in hub.inputs("episode.extract.experience")[0]["episode"]] == ["4"]
+
+
+def test_experience_budget_chatter_sees_only_base():
+    def chatter(scope, state, questions):
+        assert scope == "episode.chatter"
+        assert len(state["messages"][0]["content"]) <= 96
+        return {"chatter": Answer("chatter", "yes")}
+
+    hub = GateJudge({"drafts": []}, chatter)
+    states = []
+    extract_episode(
+        hub,
+        {},
+        [_tool_explanation("a", "a" * 1000), row("b", "user", "b" * 500)],
+        input_budget=200,
+        on_window=states.append,
+    )
+    assert not hub.calls and len(hub.asked) == 1
+    assert not states[-1]["experience_truncations"]
+
+
+@pytest.mark.parametrize("length", [200, 1500])
+def test_experience_budget_checkpoint_uses_actual_clipped_sources(length):
+    output = _experience_output()
+    text = "start " + "x" * length + " end"
+    short = "start …[省略]… end"
+    messages = [
+        _experience_rows()[0],
+        _tool_explanation("fix", text, attachments=[{"status": "done", "text": "z" * 1000}]),
+        row("tail", "assistant", "y" * 1000),
+    ]
+    item = output["drafts"][0]
+    item["quote"] = text if length == 200 else short
+    item["card"]["validation"] = short
+    states = []
+    hub = Writer(output)
+    result = extract_episode(
+        hub,
+        {"id": "e"},
+        messages,
+        input_budget=330,
+        entry_types={"experience"},
+        on_window=states.append,
+    )
+    (draft,) = result["drafts"]
+    assert draft["quote"] == text
+    assert draft["card"]["validation_witnessed"] is (length > 512)
+    assert "fix" in states[-1]["input_truncations"]
+    paths = states[-1]["experience_truncations"]["fix"]
+    assert "/attachments/0/text" in paths
+    assert ("/content" in paths) is (length > 512)
+    resume = Writer(output)
+    restored = extract_episode(
+        resume,
+        {"id": "e"},
+        messages,
+        input_budget=330,
+        entry_types={"experience"},
+        checkpoint=states[-1],
+    )
+    assert not resume.calls
+    assert restored["drafts"][0]["card"]["validation_witnessed"] is (length > 512)

@@ -615,3 +615,12 @@ def test_personal_only_content_skips_the_project_path(store):
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM add_jobs WHERE 't-personal' = ANY(task_ids)")
         assert cur.fetchone()["n"] == 0
+
+
+def test_experience_extra_budget_is_independent(monkeypatch):
+    assert RuntimeSettings().experience_extra_budget == 2048
+    monkeypatch.setenv("PROJECT_MEMORY_INPUT_BUDGET", "864")
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_EXTRA_BUDGET", "73")
+    runtime = EpisodeAddRuntime(Mock(), Mock(), Mock())
+    assert runtime.context.input_budget == 864
+    assert runtime.context.experience_extra_budget == 73
