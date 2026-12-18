@@ -664,13 +664,7 @@ class RetrievalStore:
         try:
             with self.db.savepoint(cur, budget(25)), self._evidence_cursor(cur) as evidence:
                 evidence.execute(
-                    """WITH candidates AS MATERIALIZED (
-                        SELECT id, space_id, embedding FROM project_entries
-                        WHERE space_id = ANY(%s) AND id = ANY(%s)
-                          AND status = 0 AND embedding IS NOT NULL
-                    )
-                    SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine
-                    FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id""",
+                    sql.ENTRY_PAIR_SIMILARITIES,
                     (spaces, ids),
                 )
                 similarities = {

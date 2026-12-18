@@ -1,9 +1,11 @@
 """PostgreSQL-only: the Add queue framework (Worker, AddQueue, QueueSettings) with fake steps."""
 
+import os
 import threading
 import time
 import uuid
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -186,20 +188,14 @@ def test_a_concurrent_formation_reclaims_s3_without_an_attempt():
 
     step = TopicStep(Mock(), Mock())
     job = SimpleNamespace(episode_id="ep", lease_token="tok", topic_ids=[])
-    with patch.object(
-        topics_module, "commit_changeset", side_effect=VersionConflictError("moved on")
-    ):
+    with patch.object(topics_module, "attach_plan", side_effect=VersionConflictError("moved on")):
         stale_formation = AddResult(
-            AddStage.DONE, data={"changeset": {"formation": {"version": 1}}}
+            AddStage.ORGANIZE_ENTRIES, data={"plan": {"snapshot": {"formation_version": 1}}}
         )
         with pytest.raises(RetryLaterError) as retry:
             step.write(None, None, job, stale_formation)
         assert retry.value.count_attempt is False
         assert retry.value.delay > timedelta(0)
-        # An Episode's own staging (no Formation) still surfaces the conflict as a failure.
-        own_staging = AddResult(AddStage.DONE, data={"changeset": {"formation": None}})
-        with pytest.raises(VersionConflictError):
-            step.write(None, None, job, own_staging)
 
 
 def test_s2_waits_for_pending_attachments():
@@ -387,3 +383,203 @@ def test_the_plugin_runs_add_on_the_queue_without_redis(monkeypatch):
         assert plugin._runtime is None
     finally:
         reset_project_hooks()
+
+
+def test_entry_worker_renews_until_commit(pg_db, space, record_property):  # noqa: F811
+    """Set MEMOS_TEST_S4_LEASE_SECONDS=600 to exercise the production renewal cadence."""
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    seconds = float(os.getenv("MEMOS_TEST_S4_LEASE_SECONDS", "1"))
+    lease = timedelta(seconds=seconds)
+    job = pg_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    step = Mock(stage=job.stage)
+    release = threading.Event()
+    started = time.monotonic()
+
+    def slow(_):
+        assert release.wait(seconds + 30)
+        return StepResult(target=AddStage.DONE)
+
+    step.run.side_effect = slow
+    with (
+        patch.object(pg_db, "renew_entry_job", wraps=pg_db.renew_entry_job) as renew,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        future = executor.submit(Worker(pg_db, step, 1, lease).run_job, job)
+        try:
+            time.sleep(seconds + 0.25)
+            assert not future.done()
+            assert pg_db.claim_job(job.stage, lease) is None
+            with pg_db._tx() as cur:
+                cur.execute(
+                    """SELECT lease_token, lease_until > clock_timestamp(), attempt
+                       FROM project_memory.add_jobs WHERE episode_id = %s""",
+                    (eid,),
+                )
+                assert cur.fetchone() == (job.lease_token, True, 0)
+            assert renew.call_count >= 4
+            record_property("renewals", renew.call_count)
+            record_property("elapsed_seconds", round(time.monotonic() - started, 2))
+        finally:
+            release.set()
+        future.result(timeout=10)
+    step.save.assert_called_once()
+    assert job_row(pg_db, eid)[0] == AddStage.DONE
+    assert job_row(pg_db, eid)[3:5] == (None, False)
+
+
+def test_entry_timeout_records_failure_only_under_lease(pg_db, space, monkeypatch):  # noqa: F811
+    from memos.project_memory import entry_budget
+
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    job = pg_db.claim_job(AddStage.ORGANIZE_ENTRIES, LEASE)
+    monkeypatch.setattr(entry_budget, "MAX_SECONDS", 0.05)
+    step = Mock(stage=job.stage)
+    release = threading.Event()
+    step.run.side_effect = lambda _: release.wait(1)
+    try:
+        Worker(pg_db, step, 1, LEASE).run_job(job)
+    finally:
+        release.set()
+    assert job_row(pg_db, eid)[5]["reason"] == "MODEL_CALL_FAILED"
+    assert not step.save.called
+    events = pg_db.get_task_jobs("t")[0].stage_events
+    assert events[-1].model_dump()["detail"]["applied"] is True
+
+
+@pytest.mark.parametrize("late", ["success", "error", "checkpoint"])
+def test_entry_takeover_discards_inflight_work(pg_db, space, late):  # noqa: F811
+    from memos.project_memory import entry_checkpoint
+    from memos.project_memory.add_store import PostgresAddStore
+    from memos.project_memory.judge import ModelError
+
+    store = PostgresAddStore({"embedding_dimension": 8}, pool=pg_db.pool)
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    original = pg_db.claim_job(stage, LEASE)
+    started, release = threading.Event(), threading.Event()
+    stale = Mock(stage=stage)
+
+    def prepare(job):
+        started.set()
+        assert release.wait(10)
+        if late == "error":
+            raise ModelError("expired worker")
+        if late == "checkpoint":
+            with entry_checkpoint.online(store, job, {}):
+                entry_checkpoint.memo("old", {}, lambda: {"late": True})
+        return StepResult(target=AddStage.DONE)
+
+    stale.run.side_effect = prepare
+    with (
+        patch("memos.project_memory.add_queue.worker.timed_stage.emit_now") as emit,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        future = pool.submit(Worker(pg_db, stale, 1, LEASE).run_job, original)
+        try:
+            assert started.wait(5)
+            with pg_db._tx() as cur:
+                cur.execute(
+                    "UPDATE project_memory.add_jobs SET lease_until=now()-interval '1s' WHERE episode_id=%s",
+                    (eid,),
+                )
+            current = pg_db.claim_job(stage, LEASE)
+            assert current.lease_token != original.lease_token
+            with entry_checkpoint.online(store, current, {}):
+                entry_checkpoint.memo("current", {}, lambda: {"ok": True})
+            snapshot = job_row(pg_db, eid)
+        finally:
+            release.set()
+        future.result(timeout=5)
+        assert emit.call_args.kwargs["event"] == "lease_lost"
+        assert emit.call_args.kwargs["applied"] is False
+    assert job_row(pg_db, eid) == snapshot
+    stale.save.assert_not_called()
+    fresh = FakeExtract(pg_db)
+    fresh.stage = stage
+    fresh.run = Mock(return_value=SummaryResult(AddStage.DONE, summary="winner"))
+    Worker(pg_db, fresh, 1, LEASE).run_job(current)
+    assert summary_of(pg_db, eid) == "winner"
+    assert job_row(pg_db, eid)[0] == AddStage.DONE
+
+
+def _claim_in_child(ready):
+    from memos.configs.project_db import PostgresProjectDBConfig
+    from memos.project_dbs.postgres import PostgresProjectDB
+    from memos.project_memory import entry_checkpoint
+    from memos.project_memory.add_store import PostgresAddStore
+    from tests.project_dbs.conftest import DIM, pg_kwargs
+
+    kwargs = pg_kwargs()
+    kwargs["db_name"] = kwargs.pop("dbname")
+    db = PostgresProjectDB(
+        PostgresProjectDBConfig(**kwargs, text_search_parser="simple", embedding_dimension=DIM)
+    )
+    store = PostgresAddStore({"embedding_dimension": DIM}, pool=db.pool)
+    job = db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(seconds=2))
+    with entry_checkpoint.online(store, job, {}):
+        entry_checkpoint.memo("dec.status", ["window"], lambda: {"validated": True})
+    ready.set()
+    threading.Event().wait(60)
+
+
+def test_entry_worker_process_exit_resumes_only_after_expiry(pg_db, space):  # noqa: F811
+    import multiprocessing
+
+    from memos.project_memory import entry_checkpoint
+    from memos.project_memory.add_store import PostgresAddStore
+
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET organize_result='{}' WHERE episode_id=%s", (eid,)
+        )
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    child = ctx.Process(target=_claim_in_child, args=(ready,))
+    child.start()
+    try:
+        assert ready.wait(30)
+        before = job_row(pg_db, eid)
+        assert before[7]["s4_checkpoint"]["records"]
+    finally:
+        child.terminate()
+        child.join(timeout=5)
+    assert not child.is_alive()
+    assert pg_db.claim_job(stage, LEASE) is None
+    deadline = time.monotonic() + 5
+    while not (replacement := pg_db.claim_job(stage, LEASE)):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert replacement.lease_token != before[3]
+    assert replacement.organize_result.s4_expirations == 1
+    store = PostgresAddStore({"embedding_dimension": 8}, pool=pg_db.pool)
+    with entry_checkpoint.online(store, replacement, {}):
+        cached = entry_checkpoint.memo("dec.status", ["window"], lambda: pytest.fail("replayed"))
+        assert cached == {"validated": True}
+    assert pg_db.claim_job(stage, LEASE) is None
+
+
+def test_entry_renewal_respects_stage_user_limit_and_space_clear(pg_db, space):  # noqa: F811
+    from memos.project_dbs.exceptions import LeaseLostError
+
+    stage = AddStage.ORGANIZE_ENTRIES
+    first = add_job(pg_db, space, stage)
+    job = pg_db.claim_job(stage, LEASE, user_inflight_limit=1)
+    second = add_job(pg_db, space, stage, conversation="next")
+    with pytest.raises(ValueError):
+        pg_db.renew_entry_job(job.model_copy(update={"stage": AddStage.ORGANIZE_TOPICS}), LEASE)
+    with pytest.raises(ValueError):
+        pg_db.renew_entry_job(job, timedelta())
+    with pytest.raises(LeaseLostError):
+        pg_db.renew_entry_job(job.model_copy(update={"episode_id": second}), LEASE)
+    pg_db.renew_entry_job(job, LEASE)
+    assert pg_db.claim_job(stage, LEASE, user_inflight_limit=1) is None
+    assert job_row(pg_db, first)[3] == job.lease_token
+    assert job_row(pg_db, second)[3] is None
+    pg_db.clear_space(space)
+    with pytest.raises(LeaseLostError):
+        pg_db.renew_entry_job(job, LEASE)
+    with pytest.raises(LeaseLostError):
+        pg_db.advance_job(None, job, AddStage.DONE)
+    assert pg_db.claim_job(stage, LEASE) is None

@@ -293,6 +293,7 @@ def test_attached_and_staged_workers_preserve_ids(setup):
         (staged,) = cur.fetchall()
         assert not staged["topic_ids"]
     add("bob", "Use a 30 second pool timeout.")
+    assert runtime.form_due_spaces()
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id,topic_ids FROM project_entries WHERE entry_type='decision'")
         stored = cur.fetchall()
@@ -756,6 +757,7 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
         )["task_id"]
         queue._drain(runtime)
         assert runtime.status(task, user)["status"] == "completed"
+    assert runtime.form_due_spaces()
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id,content,topic_ids FROM project_entries WHERE entry_type='decision'")
         rows = {r["content"]: r for r in cur.fetchall()}
@@ -799,6 +801,185 @@ def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
         lambda old, n: [change(n, "active"), change(old[0]["id"], "archived", n)],
     )
     assert ranks() == {original: 0, revised: 4}
+
+
+def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setup):
+    from memos.project_memory.entry_groups import refresh_candidates
+
+    store, _, _, _, space, _ = setup
+    a, b = [
+        prepare(store, stage(store, space, e, day, "pool"), active)
+        for day, e in enumerate(("a", "b"), 1)
+    ]
+    refresh_candidates(store, b)
+    commit(store, a)
+    failed = commit(store, b)["entries_failed"]
+    assert failed[0]["entry_ids"] == list(b["decision_batch"]["rows"])
+    assert failed[0]["roots"] == list(a["decision_batch"]["rows"])
+
+
+def test_twenty_hot_claims_use_accept_order_and_release(setup):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from memos.project_memory.add_store import json_value
+    from memos.project_memory.entry_hot import acquire
+
+    store, _, _, _, space, _ = setup
+    jobs = [f"job-{i:02}" for i in range(20)]
+    for i, eid in enumerate(jobs):
+        stage(store, space, eid, i + 1, "pool")
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE add_jobs SET lease_token=episode_id,lease_until=now()+interval '600 seconds',
+            organize_result=organize_result || %s WHERE episode_id=ANY(%s)""",
+            (json_value({"s4_hot": {"keys": ["decision:pool"]}}), jobs),
+        )
+
+    def take(eid):
+        return acquire(store, space, eid, eid, ["decision:pool"])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        claims = list(pool.map(take, reversed(jobs)))
+    assert claims == [False] * 19 + [True]
+    for eid in jobs:
+        if eid != jobs[0]:
+            assert take(eid)
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET stage=5,organize_result='{}' WHERE episode_id=%s", (eid,)
+            )
+
+
+def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, record_property):
+    import os
+    import threading
+    import time
+
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_extraction import jsonable
+    from memos.project_memory.add_queue import Worker
+    from memos.project_memory.add_store import PostgresAddStore, json_value
+    from tests.project_memory import test_add_runtime as queue
+    from tests.project_memory.helpers import drain, project_db_on
+
+    base, _, _, _, space, _ = setup
+    dsn = os.environ["PG_TEST_DSN"]
+    project = project_db_on(dsn, base.schema_name, maxconn=32)
+    try:
+        store = PostgresAddStore(
+            {"dsn": dsn, "schema_name": base.schema_name, "embedding_dimension": 3},
+            pool=project.pool,
+        )
+        commit(store, prepare(store, stage(store, space, "seed", 1, "pool"), active))
+        for n in range(20):
+            eid = f"e{n:02}"
+            plan = stage(store, space, eid, 2, f"pool size {n}")
+            with store.transaction() as cur:
+                cur.execute(
+                    "UPDATE add_jobs SET organize_result=organize_result || %s WHERE episode_id=%s",
+                    (json_value({"topic_plan": jsonable(plan)}), eid),
+                )
+        barrier = threading.Barrier(20)
+        hub = Mock()
+
+        def answer(scope, prompt, inputs):
+            assert scope == "dec.status"
+            (old,) = inputs["existing_decisions"]
+            (new,) = inputs["new_decisions"]
+            if old["content"] == "pool":
+                barrier.wait(timeout=15)
+            return {
+                "actions": [change(old["id"], "archived", new["id"]), change(new["id"], "active")]
+            }
+
+        hub.write.side_effect = answer
+        runtime = queue._runtime(store, project, hub)
+        stage4 = next(step for step in runtime.steps if step.stage == AddStage.ORGANIZE_ENTRIES)
+        lease = timedelta(seconds=600)
+        workers = [Worker(project, stage4, 1, lease) for _ in range(20)]
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            futures = [
+                pool.submit(worker.run_job, project.claim_job(stage4.stage, lease))
+                for worker in workers
+            ]
+            for future in futures:
+                future.result()
+        runs = drain(project, [stage4])
+        record_property("seconds", time.monotonic() - started)
+        record_property("calls", hub.write.call_count)
+        record_property("retry_runs", runs)
+        with store.transaction() as cur:
+            cur.execute("SELECT stage, error FROM add_jobs WHERE stage<>5")
+            assert not cur.fetchall()
+            cur.execute("SELECT status,count(*) AS n FROM project_entries GROUP BY status")
+            assert {r["status"]: r["n"] for r in cur.fetchall()} == {0: 1, 1: 20}
+        assert hub.write.call_count == 39 and runs == 19
+    finally:
+        project.close()
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_extraction import jsonable
+    from memos.project_memory.add_queue import Worker
+    from memos.project_memory.add_store import json_value
+    from tests.project_memory import test_add_runtime as queue
+
+    store, _, _, _, space, project = setup
+    plan = stage(store, space, "batch", 1, "pool")
+    ep = plan["staging_episode"]
+    ep["drafts"] = [{**ep["drafts"][0], "draft_id": str(i)} for i in range(19)]
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET drafts=%s,organize_result=organize_result || %s WHERE episode_id='batch'",
+            (json_value(ep["drafts"]), json_value({"topic_plan": jsonable(plan)})),
+        )
+    calls = []
+
+    def write(scope, prompt, inputs):
+        assert scope == "dec.status"
+        rows = inputs["new_decisions"]
+        calls.append(len(rows))
+        if len(calls) > 1 and (not recover or len(calls) == 2):
+            raise ModelError("private-model-payload")
+        return {"actions": [change(row["id"], "active") for row in rows]}
+
+    for i in range(2 if recover else 3):
+        hub = Mock()
+        hub.write.side_effect = write
+        runtime = queue._runtime(store, project, hub)
+        step = next(s for s in runtime.steps if s.stage == AddStage.ORGANIZE_ENTRIES)
+        lease = timedelta(seconds=600)
+        with store.transaction() as cur:
+            cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id='batch'")
+        job = project.claim_job(step.stage, lease)
+        Worker(project, step, 1, lease).run_job(job)
+        if i == 0:
+            saved = store.load_episode("batch")
+            assert saved["stage"] == 4 and saved["organize_result"]["s4_checkpoint"]["records"]
+            assert saved["organize_result"]["retry"]["reason"] == "MODEL_CALL_FAILED"
+            events = project.get_task_jobs("task")[0].stage_events
+            assert (
+                events[-1].detail["reason"] == "MODEL_CALL_FAILED" and events[-1].detail["applied"]
+            )
+    result = store.load_episode("batch")
+    assert result["stage"] == (5 if recover else 6)
+    assert "private-model-payload" not in str(result)
+    if recover:
+        assert "s4_checkpoint" not in result["organize_result"]
+    else:
+        assert result["error"]["reason"] == "MODEL_CALL_FAILED"
+    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7])
+    with store.transaction() as cur:
+        cur.execute("SELECT count(*) AS n FROM project_entries")
+        assert cur.fetchone()["n"] == (19 if recover else 0)
 
 
 def test_full_mixed_topic_reranks_without_adding_slots(setup, monkeypatch):
