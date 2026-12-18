@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from . import decision
-from .judge import noul
+from .judge import ModelError, noul
 from .merge_common import (
     _iso_utc,
     _submitters,
@@ -202,6 +202,11 @@ def _prepare_decision(
             homes[row["id"]] = home
     # Only conclusions about the same matter are worth comparing; an explicit no drops one
     # before the comparison, so a sibling rule is never mistaken for a revision.
+    if item.get("retry_entry_ids"):
+        pending = set(item["retry_entry_ids"]) - set(item.get("committed_entry_ids", ()))
+        candidates = {k: v for k, v in candidates.items() if k in pending}
+        if not candidates:
+            raise ModelError("Decision retry target no longer available")
     prior = _relevant_decisions(hub, draft, list(candidates.values()))
     kept = {candidate.id for candidate in prior}
     candidates = {key: value for key, value in candidates.items() if key in kept}

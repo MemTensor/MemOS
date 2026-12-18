@@ -353,11 +353,9 @@ def prepare_merge(
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
         drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall, out["warnings"])
         for did, item in written.items():
-            if item["kind"] == "timeline" and did in out["draft_entries"]:
-                # One shared milestone has a stable entry id per Topic. Keep all for retries.
-                out["draft_entries"][did]["entries"].extend(item["entries"])
-            else:
-                out["draft_entries"][did] = item
+            record = out["draft_entries"].setdefault(did, item)
+            record.setdefault("owners", {})[basis["id"]] = list(item["entries"])
+            record["entries"] = list(dict.fromkeys([*record["entries"], *item["entries"]]))
         for tid, snap in recalled_topics.items():
             if snap != snapshot_before[tid]:
                 revised.setdefault(tid, set()).update(episode_ids)

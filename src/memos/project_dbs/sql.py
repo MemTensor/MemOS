@@ -999,6 +999,11 @@ def recalled_topics(schema: str) -> str:
     WHERE id = ANY(%s::text[])"""
 
 
+def retry_decisions(schema: str) -> str:
+    return f"""SELECT id, topic_ids FROM {schema}.project_entries
+    WHERE space_id=%s AND entry_type='decision' AND status=0 AND id=ANY(%s::text[])"""
+
+
 def retry_experiences(schema: str) -> str:
     return f"""SELECT id, topic_ids FROM {schema}.project_entries
     WHERE space_id = %s AND entry_type = 'experience'
