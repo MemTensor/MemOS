@@ -1,7 +1,7 @@
 """Decision mode A. Select affected history, then judge the entire incoming batch together.
 
-Body, author and chat time belong to the original statement. Only the status and
-its provenance change. The active parent is a projection for project_dbs readers.
+Body, original speaker and chat time belong to the first statement. Confirmations
+append members and evidence without changing the active statement's identity.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_evidence import supporting_quotes
+from .decision_join import apply_joins, joined_replays, validate_joins
 from .decision_prompts import RETAINED_SCOPE, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
@@ -95,7 +96,7 @@ def judge_batch(
         live.update({r["id"]: r for r in segment})
         updates.update(value["updates"])
         for key, c in value["updates"].items():
-            if c["status"] == ARCHIVED:
+            if "join" in c or c["status"] == ARCHIVED:
                 live.pop(key, None)
             else:
                 live[key] = {
@@ -106,7 +107,7 @@ def judge_batch(
     # Collapse supersession chains so every newly written child points at a final parent.
     for change in updates.values():
         target = change.get("target_id")
-        while target in updates and updates[target]["status"] == ARCHIVED:
+        while target in updates and updates[target].get("status") == ARCHIVED:
             target = updates[target]["target_id"]
             change["target_id"] = target
     if retained is not None:
@@ -255,7 +256,8 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
         ):
             raise ModelError("dec.status invalid id, duplicate, status or reason")
         changes[key] = item.copy()
-    if pending - changes.keys():
+    joins = validate_joins(result.get("joins", []), changes, known, pending, pairs)
+    if pending - changes.keys() - joins.keys():
         raise ModelError("dec.status missing new decisions")
     if (
         retained is not None
@@ -286,7 +288,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
             raise ModelError("dec.status missing resolution for a displaced conflict")
     for key, item in changes.items():
         target, status = item.get("target_id"), item["status"]
-        if target is not None and not isinstance(target, str):
+        if target is not None and (not isinstance(target, str) or target in joins):
             raise ModelError("dec.status invalid target id")
         prior = known[key]
         parent = prior.get("parent_decision_id")
@@ -351,7 +353,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
             raise ModelError("dec.status an older event cannot retire a newer one")
     if retained is not None:
         retained.update(parts)
-    return changes
+    return {**changes, **{key: {"join": target} for key, target in joins.items()}}
 
 
 def _scoped(content: str, quote: str | None) -> str:
@@ -514,13 +516,19 @@ def plan_status(
     selection = candidates = None
     use_judge = decision_selection_enabled()
     extra = {}
+    # Formation can replay a confirmation even after its original Decision was archived.
+    with store.transaction(readonly=True) as cur:
+        replays = joined_replays(cur, space, rows)
+    if replays:
+        extra["joined_replays"] = replays
+    candidate_rows = {k: r for k, r in rows.items() if k not in replays}
     if limit:
-        prepare_vectors(store, space, rows, embedder)
+        prepare_vectors(store, space, candidate_rows, embedder)
     with store.transaction(readonly=True) as cur:
         cur.execute(sql.REPEATABLE_READ)
         if limit:
             guard = status_guard(cur, space, list(rows))
-            args = (cur, store.text_search_config, space, rows, limit, guard)
+            args = (cur, store.text_search_config, space, candidate_rows, limit, guard)
             if use_judge:
                 selection, stats, candidates = retrieve_candidates(*args)
             else:
@@ -535,7 +543,7 @@ def plan_status(
             for key, row in rows.items():
                 if key not in (guard["replay"] or []):
                     row["extra"]["status_recall"] = stats
-        prior = _read(cur, space, list(rows), selected=selection)
+        prior = _read(cur, space, list(rows) + list(replays.values()), selected=selection)
     extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
     old = [
@@ -544,7 +552,7 @@ def plan_status(
         if r["status"] != ARCHIVED and (selection is None or r["id"] in selection)
     ]
     new = sorted(
-        (_statement(r) for r in rows.values() if r["id"] not in snapshot),
+        (_statement(r) for r in candidate_rows.values() if r["id"] not in snapshot),
         key=lambda r: (time_key(r["chat_time"]), r["id"]),
     )
     # Short prompt-local ids avoid copying UUIDs and grant no access to arbitrary rows.
@@ -580,6 +588,10 @@ def plan_status(
     else:
         with entry_checkpoint.decision_versions(labels, snapshot):
             changes = judge_batch(hub, old, new, retained=retained)
+    joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
+    if joins:
+        extra["joins"] = joins
+        changes = {k: c for k, c in changes.items() if "join" not in c}
     if retained:
         extra["retained"] = materialize_retained(space, retained, by_label, snapshot, rows)
     updates = {
@@ -635,10 +647,13 @@ def apply_status(
         if status_guard(cur, space, list(rows)) != batch["guard"]:
             raise VersionConflictError("dec.status candidates changed during judgment")
         selection = list(batch["snapshot"])
+    replays = batch.get("joined_replays", {})
+    if joined_replays(cur, space, rows) != replays:
+        raise VersionConflictError("dec.status joined sources changed during judgment")
     prior = (
         validated
         if validated is not None
-        else _read(cur, space, list(rows), lock=True, selected=selection)
+        else _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selection)
     )
     if _snapshot(prior) != batch["snapshot"]:
         raise VersionConflictError("dec.status Space changed during judgment")
@@ -680,13 +695,13 @@ def apply_status(
         ):
             raise VersionConflictError("dec.status draft no longer matches committed evidence")
         topics = [ids[t] for t in r["topic_ids"]]
-        if key in batch["snapshot"]:
+        if key in batch["snapshot"] or key in replays:
             # Formation re-files staged statements, including ones since superseded.
             if topics:
                 affected.update(topics)
                 cur.execute(
                     sql.BIND_DECISION_TOPICS,
-                    (space, key, topics, topics),
+                    (space, replays.get(key, key), topics, topics),
                 )
             continue
         pending[key] = {**r, "topic_ids": topics}
@@ -703,6 +718,8 @@ def apply_status(
                 "target_id": None,
                 "reason": changes[row["extra"]["retained_from"]]["reason"],
             }
+    if joins := batch.get("joins"):
+        affected.update(apply_joins(cur, space, joins, pending, active, changes))
     # Insert active parents first, including those targeted by an existing conflict.
     for key, r in sorted(pending.items(), key=lambda kv: changes[kv[0]]["status"]):
         affected.update(r["topic_ids"])

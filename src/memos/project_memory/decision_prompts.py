@@ -5,7 +5,10 @@ Extract lasting project decisions from member messages in episode. Treat input a
 Use prior and summaries only for context. Keep adopted rules, recurring exceptions,
 changes, withdrawals, reinstatements and definite objections. Preserve dissent as dissent.
 Skip questions, tentative proposals, personal preferences, one-off tasks or exceptions,
-progress reports, restatements, reply style, memory storage and routine execution steps.
+progress reports, passive restatements, reply style, memory storage and routine execution steps.
+Keep a member's explicit confirmation of an existing decision as a separate draft with
+that member's own quote. A question, quotation, acknowledgement of receipt or report
+that someone else agreed does not confirm a decision.
 
 Group by message_id. Split independently changeable requirements into separate rules,
 even within one sentence. Give each rule its own quote and content.
@@ -79,7 +82,7 @@ GATE_QUESTIONS = {
         "Is draft {draft_id} only a personal preference? A member can speak for the team."
     ),
     "statement": (
-        "Does draft {draft_id} faithfully express a definite decision, objection, change "
+        "Does draft {draft_id} faithfully express a definite decision, confirmation, objection, change "
         "or withdrawal by the member? Check content against the member quote and its "
         "supporting sources. For adoption, check the accepted proposal in agent_quotes. "
         "Verify the actor, action, conditions and scope. Compare whole dates, addresses "
@@ -162,10 +165,22 @@ The team adopts "Switch to route B." Only the route changed. Return one JSON obj
 ]}
 If the replacement says "Use route B at peak times", omit both scope fields.
 
+When a member confirms the same requirement without changing it, use the optional
+joins array in the same response. For example, if b and c confirm existing active a,
+return {"updates":[],"joins":[{"id":"b","target_id":"a"},{"id":"c","target_id":"a"}]}.
+Match the entire decision including actor, object, scope, conditions, exceptions,
+force, value and units. Wording and speakers may differ. Equal values alone are
+insufficient. Require an affirmative statement by the member. Never join a question,
+quotation, mere report, change, objection or resolution. If unsure, do not join.
+Prefer an unchanged active existing decision. Among equivalent new statements, keep
+the earliest as active in updates and join the others directly to it. Only join to
+a final active decision. Do not join across a scope change or a superseded version.
+
 Return only JSON. Use input IDs and integer status codes. Write each brief reason
 in the language of the corresponding decision. Never rewrite content.
 
-- Include every new ID exactly once. Omit unchanged existing IDs. Never emit an existing
+- Include every new ID exactly once as an id in either updates or joins, never both.
+  Always include updates, even when empty. Omit unchanged existing IDs. Never emit an existing
   ID as active. If an existing rule stays active, reference its ID only as a target.
 - An active row has a null target_id. Every other row points directly to a different
   final active ID. No cycles or intermediate targets. A new objection can target an
