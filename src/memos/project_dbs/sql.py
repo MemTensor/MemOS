@@ -284,6 +284,12 @@ WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
 ORDER BY episode_id"""
 
 
+STAGED_EPISODE_IDS = f"""SELECT e.id
+FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
+WHERE j.space_id = %s AND {staged_jobs("j")}
+ORDER BY e.last_chat_time DESC, e.id"""
+
+
 READ_STAGED = f"""SELECT {EPISODE_COLUMNS},
        (SELECT COUNT(DISTINCT m.message_seq) FROM messages m
          WHERE m.project_id = sp.project_id
@@ -306,6 +312,7 @@ FROM {EPISODE_FROM}
   LEFT JOIN episodes p ON p.id = e.previous_episode_id
   LEFT JOIN add_jobs pj ON pj.episode_id = p.id
 WHERE j.space_id = %s AND {staged_jobs("j")}
+  AND (%s::text[] IS NULL OR e.id = ANY(%s::text[]))
 ORDER BY e.last_chat_time DESC, e.id LIMIT %s"""
 
 

@@ -87,13 +87,14 @@ def test_flush_space_retries_until_nothing_is_in_flight(monkeypatch):
     runtime = Mock()
     runtime.flush.side_effect = [
         {"formation": {"ran": False, "reason": "EPISODES_IN_FLIGHT"}},
-        {"formation": {"ran": True}},
+        {"formation": {"ran": True}, "pending_episode_ids": ["late"]},
+        {"formation": {"ran": True}, "pending_episode_ids": []},
     ]
     drained = []
     monkeypatch.setattr(module, "drain_work", lambda *args: drained.append(args))
     results = module.flush_space(runtime, deque(), Mock(), Mock())
-    assert [r["formation"].get("ran") for r in results] == [False, True]
-    assert len(drained) == 2
+    assert [r["formation"].get("ran") for r in results] == [False, True, True]
+    assert len(drained) == 3
     runtime.flush.assert_called_with(module.SPACE)
 
 

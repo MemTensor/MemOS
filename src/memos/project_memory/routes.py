@@ -35,7 +35,10 @@ class EpisodeFlushRequest(BaseModel):
     space_id: str
     conversation_id: str | None = Field(None, description="只关这个会话的段；不传关整个 Space 的")
     wait_seconds: float = Field(
-        0.0, ge=0, le=300, description="等待在途 Episode 处理完的秒数；仍有在途时不整理，稍后再调"
+        0.0,
+        ge=0,
+        le=300,
+        description="暂无可整理内容时，等待首批 Episode 就绪的最长秒数。其余在途段完成后可再次调用。",
     )
 
 
@@ -98,7 +101,7 @@ def create_router(plugin) -> APIRouter:
 
         @router.post(
             "/flush_project_memory",
-            summary="Dev/eval: close open Episodes, settle in-flight stages, force Formation",
+            summary="Dev/eval: close open Episodes and force Formation on ready work",
         )
         def flush_episodes(req: EpisodeFlushRequest):
             return _ok(plugin.flush_episodes(req.space_id, req.conversation_id, req.wait_seconds))

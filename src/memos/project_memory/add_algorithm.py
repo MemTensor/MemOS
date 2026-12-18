@@ -26,6 +26,9 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 
+FORMATION_BATCH_SIZE = 50
+
+
 # Sibling work in one module shares vocabulary, so recall alone cannot separate it.
 _DELIVERABLE_RULE = """同一模块、同一数据格式族、同一配置前缀或同一流程的不同阶段，只要交付对象和验收条件不同，就是不同工作。
 例如同一导出模块里的“失败重试”和“结果落盘”，同一解析器里“格式 A 的容错”和“格式 B 的容错”。
@@ -1170,7 +1173,7 @@ def organize_staged(
     count_attempt: bool = True,
 ) -> dict:
     """Run Formation over a Space's staged Episodes without a new Episode to carry it."""
-    staged = [ep for ep in staged if ep["space_id"] == space["id"]][:50]
+    staged = [ep for ep in staged if ep["space_id"] == space["id"]][:FORMATION_BATCH_SIZE]
     plan = {
         "episode_id": None,
         "space_id": space["id"],
