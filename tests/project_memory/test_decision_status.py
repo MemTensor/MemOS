@@ -40,15 +40,15 @@ def event(i, day, status=0):
     }
 
 
-def change(i, status, target=None):
-    return {"id": i, "status": status, "target_id": target, "reason": "confirmed"}
+def change(i, action, target=None):
+    return {"id": i, "action": action, "target_id": target, "reason": "confirmed"}
 
 
 def test_one_call_all_old_and_multiple_new():
     hub = Mock()
     old = [event(str(i), 1) for i in range(60)]
     new = [event("b", 2), event("c", 3)]
-    hub.write.return_value = {"updates": [change("b", 0), change("c", 2, "b")]}
+    hub.write.return_value = {"actions": [change("b", "active"), change("c", "conflict", "b")]}
     changes = judge_batch(hub, old, new)
     assert changes["c"]["target_id"] == "b"
     hub.write.assert_called_once()
@@ -63,17 +63,17 @@ def test_one_call_all_old_and_multiple_new():
         [],
         [change("n", True)],
         [change("n", 9)],
-        [change("n", 0)] * 2,
-        [change("n", 2)],
-        [change("n", 2, "ghost")],
-        [change("n", 0), change("ghost", 1, "n")],
-        [change("n", 0), change("old", 1, "n")],
-        [change("n", 1, "old"), change("old", 1, "n")],
+        [change("n", "active")] * 2,
+        [change("n", "conflict")],
+        [change("n", "conflict", "ghost")],
+        [change("n", "active"), change("ghost", "archived", "n")],
+        [change("n", "active"), change("old", "archived", "n")],
+        [change("n", "archived", "old"), change("old", "archived", "n")],
     ],
 )
 def test_reject_invalid_or_backdated_changes(updates):
     hub = Mock()
-    hub.write.return_value = {"updates": updates}
+    hub.write.return_value = {"actions": updates}
     with pytest.raises(ModelError):
         judge_batch(hub, [event("old", 5)], [event("n", 3)])
 
@@ -118,7 +118,7 @@ def prepare(store, plan, answer, *, screen=None):
     hub = Mock()
     hub.judge.side_effect = screen
     hub.write.side_effect = lambda scope, prompt, x: {
-        "updates": answer(x["existing_decisions"], x["new_decisions"][0]["id"]),
+        "actions": answer(x["existing_decisions"], x["new_decisions"][0]["id"]),
         "partial_replacements": [],
     }
     changes = prepare_merge(hub, plan, store=store)
@@ -127,7 +127,7 @@ def prepare(store, plan, answer, *, screen=None):
 
 
 def active(old, new):
-    return [change(new, 0)]
+    return [change(new, "active")]
 
 
 @pytest.mark.parametrize("select", [False, True])
@@ -150,11 +150,11 @@ def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
 
     def conflict(old, new):
         assert [x["status"] for x in old] == [0]
-        return [change(new, 2, old[0]["id"])]
+        return [change(new, "conflict", old[0]["id"])]
 
     def resolve(old, new):
         assert [x["status"] for x in old] == [0, 2]
-        return [change(new, 0), *(change(x["id"], 1, new) for x in old)]
+        return [change(new, "active"), *(change(x["id"], "archived", new) for x in old)]
 
     for day, answer in enumerate([active, conflict, resolve], 1):
         plan = stage(store, space, str(day), day, f"pool size {day}")
@@ -271,7 +271,7 @@ def test_attached_and_staged_workers_preserve_ids(setup):
         if scope != "dec.status":
             return base(scope, prompt, inputs)
         seen.append(inputs)
-        return {"updates": [change(row["id"], 0) for row in inputs["new_decisions"]]}
+        return {"actions": [change(row["id"], "active") for row in inputs["new_decisions"]]}
 
     hub.write.side_effect = write
     runtime = queue._runtime(store, project_db, hub, formation_count=2)
@@ -309,11 +309,11 @@ def test_superseding_a_disputed_rule_requires_explicit_resolution():
     hub = Mock()
     old = [event("a", 1), {**event("b", 2, 2), "parent_decision_id": "a"}]
     new = [event("c", 3)]
-    updates = [change("a", 1, "c"), change("c", 0)]
-    hub.write.return_value = {"updates": updates}
+    updates = [change("a", "archived", "c"), change("c", "active")]
+    hub.write.return_value = {"actions": updates}
     with pytest.raises(ModelError):
         judge_batch(hub, old, new)
-    updates.append(change("b", 2, "c"))
+    updates.append(change("b", "conflict", "c"))
     assert judge_batch(hub, old, new)["b"]["status"] == 2
 
 
@@ -321,15 +321,19 @@ def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
     store, _, _, _, space, _ = setup
 
     def conflict(old, new):
-        return [change(new, 2, old[0]["id"])]
+        return [change(new, "conflict", old[0]["id"])]
 
     def replace(old, new):
-        return [change(new, 0), change(old[0]["id"], 1, new), change(old[1]["id"], 2, new)]
+        return [
+            change(new, "active"),
+            change(old[0]["id"], "archived", new),
+            change(old[1]["id"], "conflict", new),
+        ]
 
     def resolve(old, new):
         assert [x["content"] for x in old] == ["pool 32", "pool 24"]
         assert old[0]["parent_decision_id"] == old[1]["id"]
-        return [change(new, 0), *(change(x["id"], 1, new) for x in old)]
+        return [change(new, "active"), *(change(x["id"], "archived", new) for x in old)]
 
     for day, (answer, n) in enumerate(
         [(active, 16), (conflict, 32), (replace, 24), (resolve, 32)], 1
@@ -432,7 +436,7 @@ def test_all_judge_sees_source_and_only_archives_the_changed_rule(setup):
     plan = stage(store, space, "credits3", 3, "Contributors now update the credits file.")
 
     def replace(old, new):
-        return [change(new, 0), change(old[1]["id"], 1, new)]
+        return [change(new, "active"), change(old[1]["id"], "archived", new)]
 
     commit(store, prepare(store, plan, replace))
     with store.transaction(readonly=True) as cur:
@@ -461,9 +465,9 @@ def test_scope_evidence_and_author_survive_storage_and_recall(setup):
         assert after["source_message"] == statement
         assert after["author_name"] == "user"
         return {
-            "updates": [
-                change(before["id"], 1, after["id"]),
-                dict(change(after["id"], 0), scope_from=before["id"], scope_quote=subject),
+            "actions": [
+                change(before["id"], "archived", after["id"]),
+                dict(change(after["id"], "active"), scope_from=before["id"], scope_quote=subject),
             ]
         }
 
@@ -517,7 +521,10 @@ def test_no_unrelated_or_invented_scope(source, quote):
     old = [event("a", 1), event("b", 1)]
     hub = Mock()
     hub.write.return_value = {
-        "updates": [change("a", 1, "n"), dict(change("n", 0), scope_from=source, scope_quote=quote)]
+        "actions": [
+            change("a", "archived", "n"),
+            dict(change("n", "active"), scope_from=source, scope_quote=quote),
+        ]
     }
     changes = judge_batch(hub, old, [event("n", 2)])
     assert changes["n"]["status"] == 0 and changes["a"]["status"] == 1
@@ -676,7 +683,7 @@ def test_new_objection_invalidates_stale_parent_edit(setup):
     key = next(iter(changes["decision_batch"]["rows"]))
     before = db.get_entry(key)
     objection = stage(store, space, "objection", 2, "I object to the 30 second timeout.")
-    changes = prepare(store, objection, lambda old, n: [change(n, 2, old[0]["id"])])
+    changes = prepare(store, objection, lambda old, n: [change(n, "conflict", old[0]["id"])])
     commit(store, changes)
     commit(store, changes)
     with pytest.raises(UpdateConflictError):
@@ -711,11 +718,11 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
         (new,) = inputs["new_decisions"]
         key = new["id"]
         if new["content"] not in splits:
-            return {"updates": [change(key, 0)], "partial_replacements": []}
+            return {"actions": [change(key, "active")], "partial_replacements": []}
         parent, remaining = splits[new["content"]]
         prior = next(r["id"] for r in inputs["existing_decisions"] if r["content"] == parent)
         return {
-            "updates": [change(key, 0), change(prior, 1, key)],
+            "actions": [change(key, "active"), change(prior, "archived", key)],
             "partial_replacements": [
                 {
                     "old_id": prior,
@@ -791,7 +798,7 @@ def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
         "new",
         2,
         "Increase pool size to 16.",
-        lambda old, n: [change(n, 0), change(old[0]["id"], 1, n)],
+        lambda old, n: [change(n, "active"), change(old[0]["id"], "archived", n)],
     )
     assert ranks() == {original: 0, revised: 4}
 
@@ -884,7 +891,9 @@ def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, rec
             (new,) = inputs["new_decisions"]
             if old["content"] == "pool":
                 barrier.wait(timeout=15)
-            return {"updates": [change(old["id"], 1, new["id"]), change(new["id"], 0)]}
+            return {
+                "actions": [change(old["id"], "archived", new["id"]), change(new["id"], "active")]
+            }
 
         hub.write.side_effect = answer
         runtime = queue._runtime(store, project, hub)
@@ -940,7 +949,7 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
         calls.append(len(rows))
         if len(calls) > 1 and (not recover or len(calls) == 2):
             raise ModelError("private-model-payload")
-        return {"updates": [change(row["id"], 0) for row in rows]}
+        return {"actions": [change(row["id"], "active") for row in rows]}
 
     for i in range(2 if recover else 3):
         hub = Mock()

@@ -44,7 +44,9 @@ def test_only_changed_family_is_retried(monkeypatch):
         "updates": {k: {"target_id": v} for k, v in zip("xyz", "abc", strict=True)},
     }
     failed = []
-    entry_groups.apply_groups(Mock(), "s", batch, {}, {}, failed)
+    cur = Mock()
+    cur.fetchall.return_value = []
+    entry_groups.apply_groups(cur, "s", batch, {}, {}, failed)
     assert applied == ["a", "c"]
     assert failed[0]["entry_ids"] == ["b"]
 

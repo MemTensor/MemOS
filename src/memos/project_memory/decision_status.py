@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 PROMPT = status_prompt(screened=False, partial=False)
 logger = get_logger(__name__)
 ACTIVE, ARCHIVED, CONFLICT = 0, 1, 2
+_ACTION_STATUS = {"active": ACTIVE, "archived": ARCHIVED, "conflict": CONFLICT}
 
 
 def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[frozenset[str]]:
@@ -155,11 +156,7 @@ def _judge(
                 retained.update(parts)
             return changes
         except ModelError as exc:
-            if (
-                entry_checkpoint.active()
-                or attempt
-                or (history_matches is None and retained is None)
-            ):
+            if attempt:
                 raise
             # A retry cannot turn a rejected split into a silent full retirement.
             splits = result.get("partial_replacements") if isinstance(result, dict) else None
@@ -174,6 +171,8 @@ def _judge(
                 "[user]", f"Correct the previous validation error: {exc}\n[user]"
             )
             inputs = {"validation_error": str(exc), **inputs}
+            if isinstance(result, dict) and isinstance(result.get("actions"), list):
+                inputs["previous_actions"] = result["actions"]
     raise AssertionError("unreachable")
 
 
@@ -234,31 +233,51 @@ def _scope_supported(source, quote, key, known, pending, changes) -> bool:
     )
 
 
-def _validated_status(result, old, new, known, pending, pairs, retained) -> dict:
-    if not isinstance(result, dict) or not isinstance(result.get("updates"), list):
-        raise ModelError("dec.status needs an updates array")
-    changes = {}
-    fields = {"id", "status", "target_id", "reason", "scope_from", "scope_quote"}
-    for item in result["updates"]:
+def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
+    """Reject conflicting choices before interpreting any action or publishing a change."""
+    if not isinstance(result, dict) or not isinstance(result.get("actions"), list):
+        raise ModelError("dec.status requires one actions array with one action per new ID")
+    if result.keys() - {"actions", "partial_replacements"}:
+        raise ModelError("dec.status use only actions and optional partial_replacements")
+
+    actions = {}
+    fields = {"id", "action", "target_id", "reason", "scope_from", "scope_quote"}
+    for item in result["actions"]:
         if not isinstance(item, dict) or item.keys() - fields:
-            raise ModelError("dec.status invalid update fields")
-        key, status = item.get("id"), item.get("status")
+            raise ModelError("dec.status invalid action fields")
+        key, action = item.get("id"), item.get("action")
+        if not isinstance(key, str) or key not in known:
+            raise ModelError("dec.status unknown action ID")
+        if not isinstance(action, str) or (action != "join" and action not in _ACTION_STATUS):
+            raise ModelError(f"dec.status choose active, archived, conflict or join for {key}")
+        if key in actions:
+            raise ModelError(
+                f"dec.status duplicate ID {key} ({actions[key]['action']}, {action}). "
+                "Return exactly one action per ID. Use join alone for an unchanged confirmation."
+            )
+        actions[key] = item
+    if missing := pending - actions.keys():
+        raise ModelError(f"dec.status missing new decisions: {sorted(missing)}")
+    return actions
+
+
+def _validated_status(result, old, new, known, pending, pairs, retained) -> dict:
+    changes = {}
+    joins = {}
+    for key, item in _actions_by_id(result, known, pending).items():
+        if item["action"] == "join":
+            if "scope_from" in item or "scope_quote" in item:
+                raise ModelError(f"dec.status join cannot change scope for {key}")
+            joins[key] = item.get("target_id")
+            continue
         reason = item.get("reason")
-        if (
-            not isinstance(key, str)
-            or key not in known
-            or key in changes
-            or type(status) is not int
-            or status not in (ACTIVE, ARCHIVED, CONFLICT)
-            or not isinstance(reason, str)
-            or not reason.strip()
-            or len(reason) > 500
-        ):
-            raise ModelError("dec.status invalid id, duplicate, status or reason")
-        changes[key] = item.copy()
-    joins = validate_joins(result.get("joins", []), changes, known, pending, pairs)
-    if pending - changes.keys() - joins.keys():
-        raise ModelError("dec.status missing new decisions")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ModelError(f"dec.status missing or invalid reason for {key}")
+        change = item.copy()
+        change["status"] = _ACTION_STATUS[change.pop("action")]
+        changes[key] = change
+    # A join may target an active row that appears later in the response.
+    validate_joins(joins, changes, known, pending, pairs)
     if (
         retained is not None
         and "partial_replacements" not in result
