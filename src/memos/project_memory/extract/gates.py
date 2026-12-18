@@ -231,7 +231,8 @@ Check before_quote and after_quote for omitted conditions. Context may qualify t
 but cannot replace evidence. A rule, hypothetical result or reached threshold alone does
 not prove execution. A conditional decision to pause cannot establish an actual pause.
 A completed first draft, formal review, PR submission or effective partial pause may qualify.
-Answer no for decisions, adoptions or restatements without independent execution evidence.
+Answer no for decisions, adoptions, rejected proposals, superseded values or restated rules
+without independent execution evidence.
 A separate delivery on the same object may qualify. Answer no if the claim overstates a partial result
 or only reports a time, code, command, log, parsed data, plan, observation or routine operation.
 Answer unsure if evidence is insufficient."""

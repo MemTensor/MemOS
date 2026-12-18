@@ -1,8 +1,8 @@
 """Receipt, turn ownership and closure for the project Add endpoint.
 
 Acceptance is synchronous and model-free. It writes the request's messages as `messages` rows:
-every message takes the conversation's next `message_seq` in chat_time order (an RFC 3339
-date-time stored in UTC; ties keep the input order), every row-producing message takes a
+every message takes the conversation's next `message_seq` in chat_time order (UTC, stable
+ties). Partially timed batches keep turns together. Every row-producing message takes a
 `turn_seq` (a user message opens one, the first row-producing message of the request always
 does, assistant and tool messages continue it), and each field of a message is cut into rows by
 the rules of `add_rows`. A re-delivered message is stored again with new seqs: replay is the
