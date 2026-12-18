@@ -123,7 +123,7 @@ def index_changeset(
         topic = edit["topic"]
         edit.update(embedding_model_id=model_id, item_embeddings={})
         edit.pop("embedding", None)
-        if not edit.get("topicless"):
+        if not edit.get("topicless") and not edit.get("overview_done"):
             # No Topic row is written for unfiled entries: only their own vectors matter.
             texts.append(
                 "\n".join(topic[k] for k in ("topic_name", "topic_summary", "topic_description"))

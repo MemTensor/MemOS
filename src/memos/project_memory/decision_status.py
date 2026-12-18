@@ -12,6 +12,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
+from . import entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
@@ -53,6 +54,69 @@ def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[froze
 
 
 def judge_batch(
+    hub: ModelHub,
+    old: list[dict],
+    new: list[dict],
+    *,
+    history_matches: dict[str, list[dict]] | None = None,
+    retained: dict | None = None,
+) -> dict[str, dict]:
+    if not entry_checkpoint.active():
+        return _judge(hub, old, new, history_matches=history_matches, retained=retained)
+    # Carry the surviving statements (including objections) forward in time.
+    # Nothing becomes durable as an entry until every segment has validated.
+    live = {r["id"]: r for r in old}
+    updates = {}
+    parts = {}
+    for segment in entry_checkpoint.windows(new):
+        matches = None
+        history = list(live.values())
+        if history_matches is not None:
+            carried = [k for k in live if k in updates and live[k]["status"] == ACTIVE]
+            matches = {
+                r["id"]: [
+                    *[v for v in history_matches.get(r["id"], []) if v["id"] in live],
+                    *[{"id": k} for k in carried],
+                ]
+                for r in segment
+            }
+            roots = {v["id"] for values in matches.values() for v in values}
+            history = [r for r in history if r["id"] in roots or r["parent_decision_id"] in roots]
+
+        def compute(history=history, segment=segment, matches=matches):
+            split = {} if retained is not None else None
+            judged = _judge(hub, history, segment, history_matches=matches, retained=split)
+            return {"updates": judged, "parts": split or {}}
+
+        value = entry_checkpoint.memo(
+            "dec.status", [history, segment, matches, retained is not None], compute
+        )
+        if parts.keys() & value["parts"].keys():
+            raise ModelError("dec.status duplicate split reference across batches")
+        parts.update(value["parts"])
+        live.update({r["id"]: r for r in segment})
+        updates.update(value["updates"])
+        for key, c in value["updates"].items():
+            if "join" in c or c["status"] == ARCHIVED:
+                live.pop(key, None)
+            else:
+                live[key] = {
+                    **live[key],
+                    "status": c["status"],
+                    "parent_decision_id": c.get("target_id"),
+                }
+    # Collapse supersession chains so every newly written child points at a final parent.
+    for change in updates.values():
+        target = change.get("target_id")
+        while target in updates and updates[target].get("status") == ARCHIVED:
+            target = updates[target]["target_id"]
+            change["target_id"] = target
+    if retained is not None:
+        retained.update(parts)
+    return updates
+
+
+def _judge(
     hub: ModelHub,
     old: list[dict],
     new: list[dict],
@@ -338,7 +402,14 @@ def _read(
 
 
 def _snapshot(rows: list[dict]) -> dict:
-    return {r["id"]: (r["status"], r["parent_decision_id"], r["version"]) for r in rows}
+    return {
+        r["id"]: (
+            r["status"],
+            r["parent_decision_id"],
+            r["version"],
+        )
+        for r in rows
+    }
 
 
 def _statement(r: dict) -> dict:
@@ -435,11 +506,14 @@ def _route(
     new: list[dict],
     candidates: dict | None,
     retained: dict | None,
+    dependencies: dict | None = None,
 ) -> dict[str, dict]:
     """Screen history only. All incoming statements need the same status judgment."""
     if not new:
         return {}
     selected, matches = select_decisions(hub, old, new, candidates)
+    if dependencies is not None:
+        dependencies.update({key: [r["id"] for r in values] for key, values in matches.items()})
     logger.info("dec.status new=%d history=%d selected=%d", len(new), len(old), len(selected))
     return judge_batch(hub, selected, new, history_matches=matches, retained=retained)
 
@@ -478,11 +552,18 @@ def plan_status(
                 selection, stats, candidates = retrieve_candidates(*args)
             else:
                 selection, stats = retrieve(*args)
-            extra["guard"] = guard
+            extra.update(
+                guard=guard,
+                queries={k: dict(r) for k, r in rows.items()},
+                candidates=candidates,
+                selection=selection,
+                limit=limit,
+            )
             for key, row in rows.items():
                 if key not in (guard["replay"] or []):
                     row["extra"]["status_recall"] = stats
         prior = _read(cur, space, list(rows) + list(replays.values()), selected=selection)
+    extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
     old = [
         _statement(r)
@@ -511,11 +592,21 @@ def plan_status(
                 if k in labels and k not in snapshot
             }
         )
-        changes = _route(hub, old, new, links, retained)
+        dependencies = {}
+        with entry_checkpoint.decision_versions(labels, snapshot):
+            changes = _route(hub, old, new, links, retained, dependencies)
+        extra.update(
+            screened=True,
+            matches={
+                by_label[key]: [by_label[root] for root in targets]
+                for key, targets in dependencies.items()
+            },
+        )
         for r in new:
             rows[by_label[r["id"]]]["extra"]["status_route"] = "review"
     else:
-        changes = judge_batch(hub, old, new, retained=retained)
+        with entry_checkpoint.decision_versions(labels, snapshot):
+            changes = judge_batch(hub, old, new, retained=retained)
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:
         extra["joins"] = joins
@@ -556,7 +647,15 @@ def _metadata(change: dict, split: dict | None) -> dict:
     }
 
 
-def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> set[str]:
+def apply_status(
+    cur: Any,
+    space: str,
+    batch: dict,
+    ids: dict,
+    scoped: dict,
+    *,
+    validated: list[dict] | None = None,
+) -> set[str]:
     """Write under the Space lock and return Topics whose ranking signals may have changed."""
     from .add_merge import VersionConflictError
     from .decision_retained import prepare_retained
@@ -570,7 +669,11 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
     replays = batch.get("joined_replays", {})
     if joined_replays(cur, space, rows) != replays:
         raise VersionConflictError("dec.status joined sources changed during judgment")
-    prior = _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selection)
+    prior = (
+        validated
+        if validated is not None
+        else _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selection)
+    )
     if _snapshot(prior) != batch["snapshot"]:
         raise VersionConflictError("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
