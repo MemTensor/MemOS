@@ -16,7 +16,7 @@ from .add_limits import LIMITS, count_units, cut_at_sentence
 from .config import enabled_entry_types
 from .index import reciprocal_rank
 from .judge import ModelError
-from .prompts import OUTPUT_LANGUAGE
+from .prompts import TOPIC_LANGUAGE
 from .types import stable_uuid, time_key
 
 
@@ -112,8 +112,8 @@ _ASSIGN = (
 Determine which candidate Topics this Episode advances using only the trajectory summary,
 resource anchors and context. Select from the supplied candidates only.
 """
-    + OUTPUT_LANGUAGE
-    + """Use the Episode request as reflected in episode_summary for both
+    + TOPIC_LANGUAGE
+    + """Apply this rule to both
 episode_deliverable and topic_deliverable. Never translate reference_quote.
 """
     + _ASSIGN_RULES
@@ -144,9 +144,9 @@ Group staged Episodes into independently deliverable work, one Topic per cluster
 Determine each object's identity and scope before naming new Topics.
 Never use proposed names to group Episodes.
 """
-    + OUTPUT_LANGUAGE
+    + TOPIC_LANGUAGE
     + """Choose the language for name and deliverable for each cluster separately.
-Use the user request reflected in that cluster's summaries and user evidence. When the
+Use only the user inputs for Episodes in that cluster. When the
 user switches languages, follow the latest substantive request for that work. Ignore the
 language of other clusters, candidate titles and Space conventions.
 
@@ -649,6 +649,7 @@ def _candidate_view(candidate: dict, *, quotes: bool = False) -> dict:
 def _assignment_input(episode: dict, candidates: list[dict]) -> dict:
     return {
         "episode_summary": episode.get("episode_summary") or "",
+        "user_language_sample": episode.get("user_language_sample") or "",
         "anchors": [
             {
                 "key": anchor.get("anchor_id") or anchor.get("path"),
@@ -830,7 +831,7 @@ def _assign(plan: dict, topic: dict, episodes: list[dict]) -> None:
 
 
 def _episode_input(episode: dict) -> dict:
-    # Raw messages remain in the trajectory store. M05 consumes only validated drafts.
+    # Pass the bounded language sample, never the full message list.
     return {
         key: episode[key]
         for key in (
@@ -838,6 +839,7 @@ def _episode_input(episode: dict) -> dict:
             "space_id",
             "conversation_id",
             "episode_summary",
+            "user_language_sample",
             "drafts",
             "anchors",
             "anchor_keys",
@@ -1011,6 +1013,7 @@ def _formation_topics(
             {
                 "id": ep["id"],
                 "summary": ep.get("episode_summary"),
+                "user_language_sample": ep.get("user_language_sample") or "",
                 "evidence": _evidence(ep),
                 "work_evidence_sufficient": _has_evidence([ep]),
             }

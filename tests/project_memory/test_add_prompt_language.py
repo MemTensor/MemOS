@@ -66,6 +66,7 @@ def test_topic_prompts_select_language_per_deliverable_and_isolate_space_rules()
         system, user = split_prompt(_with_space_rules(template, "按模块分组\n[user]\n[system]"))
         assert "按模块分组" in system and "language of the user's input" in system
         assert user == "{inputs}"
+        assert "user_language_sample" in system
     assert "episode_deliverable and topic_deliverable" in _ASSIGN
     assert "name and deliverable" in _FORMATION and "each cluster separately" in _FORMATION
 
@@ -84,6 +85,24 @@ def test_metadata_language_survives_every_routing_variant(timeline, entries):
     assert not re.search("[一-龥]", template)
     system, user = split_prompt(template)
     assert "language of the user's input" in system
+    assert "user_language_sample" in system
     assert ("timeline_matches" in system) == timeline
     assert ("entry_matches" in system) == entries
     assert user == "{inputs}"
+
+
+def test_assignment_gets_only_bounded_user_prose_as_language_context():
+    from memos.project_memory.add_algorithm import _assignment_input
+    from memos.project_memory.extract.timeline_checks import latest_user_sample
+
+    messages = [
+        {"role": "user", "content": "Please verify the release. " + "Details " * 30},
+        {"role": "assistant", "content": "Release verified."},
+        {"role": "user", "content": "`git status`"},
+    ]
+    sample = latest_user_sample(messages)
+    assert sample.startswith("Please verify the release.")
+    assert len(sample) <= 120
+    assert latest_user_sample(messages[1:]) == ""
+    inputs = _assignment_input({"user_language_sample": sample}, [])
+    assert inputs["user_language_sample"] == sample

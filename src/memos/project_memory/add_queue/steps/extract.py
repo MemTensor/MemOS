@@ -21,6 +21,7 @@ from memos.project_memory.add_extraction import extract_episode, jsonable
 from memos.project_memory.add_index import summary_vector
 from memos.project_memory.add_layout import vector_values
 from memos.project_memory.extract.repair import repair_draft
+from memos.project_memory.extract.timeline_checks import latest_user_sample
 from memos.project_memory.judge import ModelError
 
 from .common import (
@@ -136,6 +137,9 @@ class ExtractStep(AddStep):
             if result["windows_done"]
             else None
         )
+        # Staged Episodes have no messages when they later reach Formation.
+        if result["drafts"] and (sample := latest_user_sample(episode["messages"])):
+            data["extract"]["user_language_sample"] = sample
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))
         job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]

@@ -26,18 +26,29 @@ def _artifact(text: str) -> bool:
     )
 
 
+def _prose_sample(row: dict) -> str:
+    text = _NON_PROSE.sub(" ", row.get("content") or "")
+    prose = " ".join(line.strip() for line in text.splitlines() if not _artifact(line.strip()))
+    return prose[:120].strip()
+
+
+def latest_user_sample(messages: list[dict]) -> str:
+    """Give Topic models a short user excerpt without inferring a language from its script."""
+    for row in reversed(messages):
+        if row["role"] in ("user", "member") and (sample := _prose_sample(row)):
+            return sample
+    return ""
+
+
 def language_samples(messages: list[dict]) -> dict[str, str]:
-    """Use the source's member, even when the Agent reports in another language.
-    Keep short samples local to extraction. Only fall back within this Episode."""
+    """Match each Timeline source to its user's prose within this Episode."""
     members = message_witnesses(messages)
     samples: dict[str, str] = {}
     previous = ""
     for row in messages:
         if row["role"] not in ("user", "member"):
             continue
-        text = _NON_PROSE.sub(" ", row.get("content") or "")
-        prose = " ".join(line.strip() for line in text.splitlines() if not _artifact(line.strip()))
-        previous = prose[:120] or previous
+        previous = _prose_sample(row) or previous
         samples[str(row["message_id"])] = previous
     return {mid: samples[str(member["message_id"])] for mid, member in members.items()}
 

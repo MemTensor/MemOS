@@ -142,6 +142,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "closed_at": _parsed(close.get("at")),
         "extracted_at": _parsed(extract.get("at")),
         "extract_status": extract.get("status"),
+        "user_language_sample": extract.get("user_language_sample") or "",
         "anchors": anchors,
         "anchor_keys": anchor_keys(anchors),
         "draft_notes": extract.get("draft_notes") or [],
