@@ -104,13 +104,30 @@ class DecisionCard(BaseModel):  # one superseded conclusion; an ARCHIVED child r
     create_time: datetime | None = Field(default=None, exclude=True)  # read-only row metadata
     reason: str | None = None  # child extra: why it was superseded
     source: EntrySource | None = None  # child extra: where the old conclusion came from
+    # A formerly active row can have member confirmations in addition to its primary source.
+    confirmations: list[EntrySource] = Field(default_factory=list, exclude=True)
     change_source: EntrySource | None = None  # child extra: the statement that replaced it
     embedding: list[float] | None = Field(default=None, exclude=True)  # write-only
 
     @model_validator(mode="before")
     @classmethod
     def _list_sources(cls, data: object) -> object:
-        return _single_sources(data, ("sources", "source"), ("change_sources", "change_source"))
+        result = _single_sources(data, ("sources", "source"), ("change_sources", "change_source"))
+        if (
+            isinstance(result, dict)
+            and isinstance(data, dict)
+            and isinstance(data.get("sources"), list)
+        ):
+            result["confirmations"] = [
+                s
+                for s in data["sources"][1:]
+                if isinstance(s, dict) and s.get("type") == "confirmation"
+            ]
+        return result
+
+    @property
+    def member_sources(self) -> list[EntrySource]:
+        return ([self.source] if self.source else []) + self.confirmations
 
 
 class ConflictCard(BaseModel):  # a conclusion that cannot hold with the current one; CONFLICT row
