@@ -1965,7 +1965,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
 
 
 _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
-    AND lease_until > now()"""
+    AND lease_until > CASE WHEN stage=4 THEN clock_timestamp() ELSE now() END"""
 
 
 def renew_entry_job(schema: str) -> str:
@@ -1982,7 +1982,7 @@ def job_event(schema: str) -> str:
 def expire_entry_job(schema: str) -> str:
     return f"""UPDATE {schema}.add_jobs
         SET stage=6, failed_stage=4, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
-            error=jsonb_build_object('reason','LEASE_EXPIRED','message','项目记忆整理失败',
+            error=jsonb_build_object('code',50001,'reason','PREPARE_FAILED','message','项目记忆整理失败',
                'origin',jsonb_build_object('stage','organize_entries','episode_id',episode_id)),
             stage_events=(stage_events - -1) || jsonb_build_object('event','finished',
                'stage','failed','at',clock_timestamp(),'attempt',attempt,

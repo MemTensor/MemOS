@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.log import get_logger
-from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_commit import VersionConflictError
 from memos.project_memory.add_store import stage_name
@@ -193,6 +193,8 @@ class Worker:
                 reason = "PREPARE_FAILED"
                 if isinstance(error, VersionConflictError):
                     reason = "VERSION_CONFLICT"
+                elif isinstance(error, ConnectionError | ProjectDBError):
+                    reason = "STORE_UNAVAILABLE"
                 elif isinstance(error, ModelError | TimeoutError):
                     reason = "MODEL_CALL_FAILED"
                 detail = stage_error(job, reason, "项目记忆整理失败")
