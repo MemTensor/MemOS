@@ -17,6 +17,11 @@ _CODE = re.compile(
 )
 _NON_PROSE = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`]*`|https?://\S+", re.S)
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_REJECTED_PROPOSAL = re.compile(
+    r"^[^，,。.!！;；]*(?:(?:方案|提案|建议)(?:已被|被|已)?(?:不予采纳|不采纳|不采用|否决|拒绝)"
+    r"|\b(?:proposal|suggestion) (?:was |is |has been )?(?:rejected|declined|not adopted))$",
+    re.I,
+)
 
 
 def _artifact(text: str) -> bool:
@@ -49,6 +54,8 @@ def invalid_content(content: str, sample: str, quote: str) -> str | None:
         return "timeline_not_a_report"
     if _artifact(text) or re.fullmatch(r".+[,，]\s*\d{1,2}:\d\d", text):
         return "timeline_not_a_sentence"
+    if _REJECTED_PROPOSAL.fullmatch(text.rstrip("。.!！")):
+        return "timeline_repeats_decision"
     if re.search(r"^(?:.{0,15}已)?(?:决定|决议|敲定|确定采用)|^(?:we )?decided to\b", text, re.I):
         return "timeline_repeats_decision"
     # Scripts catch obvious mismatches only. The judge distinguishes e.g. French from English.

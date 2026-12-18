@@ -596,7 +596,7 @@ def test_recalled_statements_display_their_own_speakers():
 
 
 def test_unfiled_decisions_can_fill_the_requested_recall_limit(setup, monkeypatch):
-    store, _, retrieval, tenant, space, _ = setup
+    store, _, retrieval, tenant, space, project = setup
     for i in range(1, 9):
         plan = stage(store, space, f"policy{i}", i, f"Contributors apply policy {i} to module {i}.")
         commit(store, prepare(store, plan, active))
@@ -609,10 +609,15 @@ def test_unfiled_decisions_can_fill_the_requested_recall_limit(setup, monkeypatc
         return len(result["project_mem"]["decisions"])
 
     try:
+        search = Mock(wraps=project.search_entries_by_fulltext)
+        monkeypatch.setattr(project, "search_entries_by_fulltext", search)
         assert count(3) == 3
+        search.assert_called_once()
         assert count(8) == 8
         monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+        search.reset_mock()
         assert count(8) == 6
+        search.assert_called_once()
     finally:
         reader.close()
 
@@ -660,7 +665,7 @@ def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, sem
     search.assert_called_once()
     assert search.call_args.kwargs["per_topic"] == 6
 
-    # Ties use entry IDs. Timelines take all six original unfiled slots.
+    # Equal-scoring Timelines take all six original unfiled slots.
     insert("a", "timeline", [])
     insert("b", "decision", [])
     search.reset_mock()
@@ -670,6 +675,12 @@ def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, sem
     assert [len(h.entries) for h in hits if h.group == "topics"] == [6]
     assert search.call_count == 2
     assert search.call_args.kwargs["entry_types"] == ["decision"]
+
+    # In legacy mode, the matching rule replaces a report in that same Space.
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    hits = recall()
+    assert sum(h.group == "timelines" for h in hits) == 5
+    assert sum(h.group == "decisions" for h in hits) == 1
 
 
 def test_new_objection_invalidates_stale_parent_edit(setup):
@@ -853,4 +864,5 @@ def test_full_mixed_topic_reranks_without_adding_slots(setup, monkeypatch):
     assert "rule" not in selected()
     monkeypatch.setattr(project, "search_entries_by_fulltext", original)
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    assert "rule" not in selected()
+    # Legacy uses the same active-rule reservation, without the all-mode MMR pass.
+    assert "rule" in selected()

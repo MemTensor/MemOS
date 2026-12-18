@@ -18,10 +18,12 @@ from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
 from memos.project_dbs.item import (
     AnyEntry,
     Decision,
+    EntryStatus,
     Episode,
     Experience,
     Message,
     MessageRowHit,
+    Timeline,
     TopicFilter,
 )
 from memos.project_dbs.postgres import PostgresProjectDB
@@ -171,7 +173,7 @@ class _ParallelReads:
         self.snapshot = None
         if isinstance(db, PostgresProjectDB):
             # Importing transactions must start before the exporting transaction ends.
-            cur.execute("SELECT pg_export_snapshot()")
+            cur.execute(sql.EXPORT_SNAPSHOT)
             self.snapshot = cur.fetchone()[0]
 
     def fulltext(self, read: Callable, timeout_ms: int) -> list | None:
@@ -199,7 +201,7 @@ class _ParallelReads:
                     if monotonic() >= self.deadline:
                         return None
                     if self.snapshot is not None:
-                        cur.execute("SET TRANSACTION SNAPSHOT %s", (self.snapshot,))
+                        cur.execute(sql.IMPORT_SNAPSHOT, (self.snapshot,))
                     return read(cur, *args)
             except Exception as exc:
                 # A timeout or a rejected vector rolls back only this transaction.
@@ -220,29 +222,46 @@ class _ParallelReads:
         ]
 
 
+def _match_score(row, semantic):
+    measure = row["measure"]
+    return 1 - measure if semantic else measure / (measure + 0.1)
+
+
 def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
     """Only a full synthetic per-Space bucket can hide more unfiled Decisions."""
-    counts = Counter(row["space_id"] for row in rows if row["group_id"] is None)
-    spaces = [space for space, count in counts.items() if count >= _ENTRY_TOPIC_LIMIT]
+    expand = params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT
+    buckets = defaultdict(list)
+    for i, row in enumerate(rows):
+        if row["group_id"] is None:
+            buckets[row["space_id"]].append(i)
+    spaces = [
+        space
+        for space, indices in buckets.items()
+        if len(indices) >= _ENTRY_TOPIC_LIMIT
+        and (expand or not any(rows[i]["kind"] == "decision" for i in indices))
+    ]
     if not spaces:
         return
     extra = {
         **params,
         "spaces": spaces,
         "entry_types": ["decision"],
-        "per_topic": params["unfiled_decision_limit"],
+        "per_topic": params["unfiled_decision_limit"] if expand else 1,
     }
     with db.savepoint(cur, budget(75)):
         candidates = _ranked(db, cur, "entry", extra, semantic=semantic)
     seen = {row["id"] for row in rows}
-    rows.extend(
-        row
-        for row in candidates
-        if row["group_id"] is None
-        and not row["topic_ids"]
-        and row["id"] not in seen
-        and (not semantic or 1 - row["measure"] >= _MIN_ENTRY_SIMILARITY)
-    )
+    for row in candidates:
+        if row["group_id"] is not None or row["topic_ids"] or row["id"] in seen:
+            continue
+        score = _match_score(row, semantic)
+        if semantic and score < _MIN_ENTRY_SIMILARITY:
+            continue
+        if expand:
+            rows.append(row)
+        elif score >= params["threshold"]:
+            # Preserve the original per-Space cap and keep all reports if the rule is weak.
+            rows[buckets[row["space_id"]][-1]] = row
 
 
 def _extend_mixed_topics(db, cur, params, rows, *, semantic):
@@ -253,6 +272,8 @@ def _extend_mixed_topics(db, cur, params, rows, *, semantic):
         for r in rows
         if r["kind"] != "decision" and counts[r["group_id"]] >= _ENTRY_TOPIC_LIMIT
     }
+    if params["unfiled_decision_limit"] <= _ENTRY_TOPIC_LIMIT:
+        topics.difference_update(r["group_id"] for r in rows if r["kind"] == "decision")
     if not topics:
         return
     extra = {**params, "entry_types": ["decision"], "topic_ids": sorted(topics)}
@@ -277,13 +298,26 @@ def _entry_candidates(db, cur, params, vector=None):
     else:
         rows = _ranked(db, cur, "entry", params)
     partial = False
-    if params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT:
-        for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
-            try:
-                extend(db, cur, params, rows, semantic=semantic)
-            except QueryAbortedError:
-                partial = True  # Preserve ordinary mixed results on timeout.
+    # A full mixed bucket can hide its only matching rule even for top_k=1 in legacy mode.
+    for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
+        try:
+            extend(db, cur, params, rows, semantic=semantic)
+        except QueryAbortedError:
+            partial = True  # Preserve ordinary mixed results on timeout.
     return rows, partial
+
+
+def _reserve_decision(rows, slots, threshold):
+    """Keep one matching active rule within the existing budget, without changing scores."""
+    if not 0 < slots < len(rows):
+        return
+    for index, (score, _, row) in enumerate(rows):
+        if score < threshold or row["kind"] != "decision":
+            continue
+        if row["entry"].status == EntryStatus.ACTIVE:
+            if index >= slots:
+                rows.insert(slots - 1, rows.pop(index))
+            break
 
 
 def _diverse_entries(rows, limit, similarities):
@@ -315,7 +349,7 @@ def _rank_topics(lexical, semantic, session):
         seen = set()
         for rank, row in enumerate(rows, 1):
             key = row["id"]
-            score = 1 - row["measure"] if is_vector else row["measure"] / (row["measure"] + 0.1)
+            score = _match_score(row, is_vector)
             if row["current"] and row["kind"] == "topic":
                 score = min(1, score + 0.1)
             strength, rrf, _ = scores.get(key, (0, 0, row))
@@ -379,9 +413,11 @@ def _search_source(evidence) -> dict:
 
 
 def _search_statement(card, evidence=None) -> dict:
+    # Timeline reports expose the quoted message time, as in Topic detail.
+    created = card.chat_time if isinstance(card, Timeline) else card.create_time
     data = {
         "content": card.content,
-        "create_time": card.create_time.isoformat(),
+        "create_time": created.isoformat(),
         "user_ids": card.user_ids,
     }
     if all_decisions() and evidence is not None:
@@ -742,6 +778,8 @@ class RetrievalStore:
             "spaces": list(scope.spaces or ()),
             "k": max(10, limit * 2),
             "entry_candidates": max(60, limit * 12),
+            "limit": limit,
+            "threshold": threshold,
             "unfiled_decision_limit": limit if all_decisions() else 0,
             "filters": filters,
             "query": query,
@@ -779,16 +817,7 @@ class RetrievalStore:
             return
         try:
             with self.db.savepoint(cur, budget(25)), self._evidence_cursor(cur) as evidence:
-                evidence.execute(
-                    """WITH candidates AS MATERIALIZED (
-                        SELECT id, space_id, embedding FROM project_entries
-                        WHERE space_id = ANY(%s) AND id = ANY(%s)
-                          AND status = 0 AND embedding IS NOT NULL
-                    )
-                    SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine
-                    FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id""",
-                    (spaces, ids),
-                )
+                evidence.execute(sql.ENTRY_SIMILARITIES, (spaces, ids))
                 similarities = {
                     tuple(sorted((pair["lhs"], pair["rhs"]))): pair["cosine"]
                     for pair in evidence
@@ -845,6 +874,9 @@ class RetrievalStore:
                         competing.append((rows, slots))
             if competing:
                 self._diversify(cur, competing, params["spaces"])
+        for tid in ids:
+            _reserve_decision(entries[tid], _ENTRY_TOPIC_LIMIT, threshold)
+        _reserve_decision(unfiled, params["limit"] - len(ids), threshold)
         self._fill_submitters(
             (
                 row["entry"]
