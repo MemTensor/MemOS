@@ -20,6 +20,7 @@ from .add_evidence import anchor_keys
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
 from .config import ENTRY_TYPE_NAMES, all_decisions, enabled_entry_types
 from .decision_status import plan_status
+from .entry_checkpoint import active
 from .judge import ModelError, fill
 from .merge_common import _extend, _identity
 from .merge_decision import _prepare_decision
@@ -249,6 +250,34 @@ def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple
     )
 
 
+def _model_failure(out: dict, assignments: list[dict], kind: str) -> None:
+    """Unknown links within this lane require all its pending drafts to stay open."""
+    pending = {}
+    for a in assignments:
+        for ep in a["episodes"]:
+            for draft in ep["drafts"]:
+                if draft.get("committed") or draft["kind"] != kind:
+                    continue
+                did = draft["draft_id"]
+                key = stable_entry_id(kind, f"pending:{ep['id']}:{did}")
+                pending[did] = {
+                    "kind": kind,
+                    "episode_id": ep["id"],
+                    "entries": [key],
+                    "unresolved": True,
+                }
+    if not pending:
+        raise ModelError("No source draft for failed entry judgment")
+    out["draft_entries"].update(pending)
+    out.setdefault("model_failures", []).append(
+        {
+            "entry_type": kind,
+            "reason": "model_call_failed",
+            "entry_ids": [item["entries"][0] for item in pending.values()],
+        }
+    )
+
+
 def prepare_merge(
     hub: ModelHub,
     plan: dict,
@@ -299,7 +328,14 @@ def prepare_merge(
         # A decision belongs to the Space, even before a Topic is assigned.
         # Don't also feed it to legacy per-Topic merging.
         enabled = enabled - {"decision"}
-        if batch := plan_status(store, hub, out["space_id"], assignments, embedder=embedder):
+        try:
+            batch = plan_status(store, hub, out["space_id"], assignments, embedder=embedder)
+        except ModelError:
+            if not active():
+                raise
+            _model_failure(out, assignments, "decision")
+            batch = None
+        if batch:
             out["decision_batch"] = batch
             for key, row in batch["rows"].items():
                 out["draft_entries"][row["draft_id"]] = {
@@ -318,17 +354,24 @@ def prepare_merge(
     revised: dict[str, set[str]] = {}
     proposals = {a["topic"]["id"]: deepcopy(a["topic"]) for a in assignments}
     if "experience" in enabled:
-        out["draft_entries"].update(
-            prepare_experiences(
-                hub,
-                assignments,
-                proposals,
-                recalled_topics,
-                mode=plan.get("experience_mode", "all"),
-                warnings=out["warnings"],
-                revised=revised,
+        try:
+            out["draft_entries"].update(
+                prepare_experiences(
+                    hub,
+                    assignments,
+                    proposals,
+                    recalled_topics,
+                    mode=plan.get("experience_mode", "all"),
+                    warnings=out["warnings"],
+                    revised=revised,
+                )
             )
-        )
+        except ModelError:
+            if not active():
+                raise
+            # prepare_experiences projects rows only after every verdict is valid.
+            _model_failure(out, assignments, "experience")
+            revised.clear()
     for assignment in assignments:
         basis = assignment["topic"]
         is_unfiled = bool(assignment.get("topicless"))

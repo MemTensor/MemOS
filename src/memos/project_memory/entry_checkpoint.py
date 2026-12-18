@@ -104,6 +104,12 @@ def online(store: Any, job: Any, plan: dict) -> Iterator[None]:
 
     with checkpoints(records, persist):
         yield
+    if records:
+        from memos.project_dbs.item import JsonPart
+
+        job.organize_result = JsonPart.model_validate(
+            {**state, "s4_checkpoint": {"plan": identity, "records": records}}
+        )
 
 
 def windows(rows: list[dict]) -> Iterator[list[dict]]:

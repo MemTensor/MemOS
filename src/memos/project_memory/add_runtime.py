@@ -402,7 +402,7 @@ class EpisodeAddRuntime:
                 if committed.get("remaining_plan"):
                     reason = (
                         "MODEL_CALL_FAILED"
-                        if committed.get("metadata_failed")
+                        if committed.get("metadata_failed") or changeset.get("model_failures")
                         else "VERSION_CONFLICT"
                     )
             except LeaseLostError:

@@ -240,7 +240,7 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         for u in changes["staged_updates"]
         if u["status"] == "moved" and u["episode_id"] in scoped
     ]
-    if not moved or changes.get("decision_batch"):
+    if not moved or changes.get("decision_batch") or all_decisions():
         return
     decisions = {
         entry.id: (update.topic_id, entry)
@@ -355,7 +355,7 @@ def _write_topics(
         ],
         updates=[_update(cursor, committed, edit, lanes=lanes) for edit in updates],
     )
-    failures: list[dict] = []
+    failures: list[dict] = list(changeset.get("model_failures", ()))
     if lanes:
         failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates))
         _file_staged_decisions(cursor, changeset, scoped, change_set)
