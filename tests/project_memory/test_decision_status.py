@@ -794,3 +794,18 @@ def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
         lambda old, n: [change(n, 0), change(old[0]["id"], 1, n)],
     )
     assert ranks() == {original: 0, revised: 4}
+
+
+def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setup):
+    from memos.project_memory.entry_groups import refresh_candidates
+
+    store, _, _, _, space, _ = setup
+    a, b = [
+        prepare(store, stage(store, space, e, day, "pool"), active)
+        for day, e in enumerate(("a", "b"), 1)
+    ]
+    refresh_candidates(store, b)
+    commit(store, a)
+    failed = commit(store, b)["entries_failed"]
+    assert failed[0]["entry_ids"] == list(b["decision_batch"]["rows"])
+    assert failed[0]["roots"] == list(a["decision_batch"]["rows"])

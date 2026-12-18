@@ -380,6 +380,17 @@ def _write_topics(
         # the conclusions and lessons are readable and recallable before Formation.
         create = build_create(edit["topic"], vectors=edit.get("item_embeddings"))
         write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
+    if batch := changeset.get("decision_batch"):
+        # The ordinary writer ranked its Topics before the Space-wide changes.
+        # A replacement may also retire an entry in a different Topic.
+        if batch.get("grouped"):
+            from .entry_groups import apply_groups
+
+            affected = apply_groups(cursor, space, batch, ids, scoped, failures)
+        else:
+            affected = apply_status(cursor, space, batch, ids, scoped)
+        if affected:
+            refresh_topic_ranks(cursor, sorted(affected), current_schema(cursor))
     blocked = set(changeset.get("pending_overviews", []))
     failed_ids = {key for f in failures for key in f["entry_ids"]}
     failed_episodes = {
@@ -410,12 +421,6 @@ def _write_topics(
             committed=edit["topic"]["id"] not in blocked
             and edit["topic"]["id"] not in changeset.get("recalled_topic_ids", []),
         )
-    if batch := changeset.get("decision_batch"):
-        # The ordinary writer ranked its Topics before the Space-wide changes.
-        # A replacement may also retire an entry in a different Topic.
-        affected = apply_status(cursor, space, batch, ids, scoped)
-        if affected:
-            refresh_topic_ranks(cursor, sorted(affected), current_schema(cursor))
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,

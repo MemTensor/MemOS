@@ -313,7 +313,14 @@ def _read(
 
 
 def _snapshot(rows: list[dict]) -> dict:
-    return {r["id"]: (r["status"], r["parent_decision_id"], r["version"]) for r in rows}
+    return {
+        r["id"]: (
+            r["status"],
+            r["parent_decision_id"],
+            r["version"],
+        )
+        for r in rows
+    }
 
 
 def _statement(r: dict) -> dict:
@@ -410,11 +417,14 @@ def _route(
     new: list[dict],
     candidates: dict | None,
     retained: dict | None,
+    dependencies: dict | None = None,
 ) -> dict[str, dict]:
     """Screen history only. All incoming statements need the same status judgment."""
     if not new:
         return {}
     selected, matches = select_decisions(hub, old, new, candidates)
+    if dependencies is not None:
+        dependencies.update({key: [r["id"] for r in values] for key, values in matches.items()})
     logger.info("dec.status new=%d history=%d selected=%d", len(new), len(old), len(selected))
     return judge_batch(hub, selected, new, history_matches=matches, retained=retained)
 
@@ -447,11 +457,18 @@ def plan_status(
                 selection, stats, candidates = retrieve_candidates(*args)
             else:
                 selection, stats = retrieve(*args)
-            extra["guard"] = guard
+            extra.update(
+                guard=guard,
+                queries={k: dict(r) for k, r in rows.items()},
+                candidates=candidates,
+                selection=selection,
+                limit=limit,
+            )
             for key, row in rows.items():
                 if key not in (guard["replay"] or []):
                     row["extra"]["status_recall"] = stats
         prior = _read(cur, space, list(rows), selected=selection)
+    extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
     old = [
         _statement(r)
@@ -480,7 +497,15 @@ def plan_status(
                 if k in labels and k not in snapshot
             }
         )
-        changes = _route(hub, old, new, links, retained)
+        dependencies = {}
+        changes = _route(hub, old, new, links, retained, dependencies)
+        extra.update(
+            screened=True,
+            matches={
+                by_label[key]: [by_label[root] for root in targets]
+                for key, targets in dependencies.items()
+            },
+        )
         for r in new:
             rows[by_label[r["id"]]]["extra"]["status_route"] = "review"
     else:
@@ -521,7 +546,15 @@ def _metadata(change: dict, split: dict | None) -> dict:
     }
 
 
-def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> set[str]:
+def apply_status(
+    cur: Any,
+    space: str,
+    batch: dict,
+    ids: dict,
+    scoped: dict,
+    *,
+    validated: list[dict] | None = None,
+) -> set[str]:
     """Write under the Space lock and return Topics whose ranking signals may have changed."""
     from .add_merge import VersionConflictError
     from .decision_retained import prepare_retained
@@ -532,7 +565,11 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         if status_guard(cur, space, list(rows)) != batch["guard"]:
             raise VersionConflictError("dec.status candidates changed during judgment")
         selection = list(batch["snapshot"])
-    prior = _read(cur, space, list(rows), lock=True, selected=selection)
+    prior = (
+        validated
+        if validated is not None
+        else _read(cur, space, list(rows), lock=True, selected=selection)
+    )
     if _snapshot(prior) != batch["snapshot"]:
         raise VersionConflictError("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
