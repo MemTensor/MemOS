@@ -128,7 +128,7 @@ def test_truncation_preserves_original_and_revalidates_anchor_source():
     ]
     writer = Writer({"episode_summary": "", "drafts": []})
     result = extract_episode(writer, {"id": "episode"}, messages, input_budget=300)
-    serialized = json.dumps(writer.calls[0][1])
+    serialized = json.dumps(writer.inputs("episode.extract.experience")[0])
     assert "src/cache.py" in serialized
     assert len(serialized) < 1500
     assert result["input_truncations"]
@@ -920,7 +920,7 @@ def test_parsed_attachment_text_is_extraction_input_and_a_citable_source():
     }
     writer = Writer(output)
     result = extract_episode(writer, {"id": "episode"}, [member])
-    (sent,) = writer.calls[0][1]["episode"]
+    (sent,) = writer.inputs("episode.extract.experience")[0]["episode"]
     assert sent["attachments"] == [
         {
             "source_path": "/attachments/0/text",
@@ -939,13 +939,13 @@ def test_unparsed_attachments_are_not_sent_and_long_ones_are_trimmed_first():
     pending = _with_attachment("not yet", status="pending")
     writer = Writer({"episode_summary": "", "drafts": []})
     extract_episode(writer, {"id": "episode"}, [pending])
-    assert "attachments" not in writer.calls[0][1]["episode"][0]
+    assert "attachments" not in writer.inputs("episode.extract.experience")[0]["episode"][0]
 
     long = _with_attachment("段落。" * 3000)
     reply = row("reply", "assistant", "收到，按规范改。")
     writer = Writer({"episode_summary": "", "drafts": []})
     result = extract_episode(writer, {"id": "episode"}, [long, reply], input_budget=1000)
-    member, agent = writer.calls[0][1]["episode"]
+    member, agent = writer.inputs("episode.extract.experience")[0]["episode"]
     assert len(member["attachments"][0]["text"]) < 3000
     assert agent["content"] == "收到，按规范改。"  # the attachment gave way before the reply
     assert member["content"] == "按附件里的规范做。"
