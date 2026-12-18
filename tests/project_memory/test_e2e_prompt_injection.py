@@ -185,7 +185,7 @@ def _expected(rec):
 
 
 def _steps(project_db, store, hub):
-    ctx = StepContext(store, hub, formation_count=2, embedder=lambda texts: [[1, 0, 0] for _ in texts],
+    ctx = StepContext(store, hub, embedder=lambda texts: [[1, 0, 0] for _ in texts],
                       embedding_model_id="m")  # fmt: skip
     return [
         SegmentStep(project_db, ctx),

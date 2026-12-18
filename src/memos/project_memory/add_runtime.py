@@ -110,8 +110,6 @@ class EpisodeAddRuntime:
             embedder=self.embedder,
             embedding_model_id=embedding_model_id,
             input_budget=self.settings.input_budget,
-            formation_count=self.settings.formation_count,
-            formation_interval=self.settings.formation_interval,
             clock=lambda: self.now(),
             attachments=self.attachments,
         )

@@ -93,7 +93,12 @@ def _staging_hub(*, cluster=True, formation_error=False):
             if formation_error:
                 raise ModelError("Formation down")
             if not cluster:
-                return {"clusters": []}
+                return {
+                    "clusters": [],
+                    "remain_staged": [
+                        {"episode_id": ep["id"], "reason": "ambiguous"} for ep in inputs["episodes"]
+                    ],
+                }
             ids = [ep["id"] for ep in inputs["episodes"]]
             return {
                 "clusters": [
@@ -405,7 +410,14 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                 else {"name": "Connection pool", "independently_deliverable": True,
                       "affects_existing_decisions": False}
             )  # fmt: skip
-            return {"clusters": [{"episode_ids": [eid], **assignment} for eid in pool]}
+            return {
+                "clusters": [{"episode_ids": [eid], **assignment} for eid in pool],
+                "remain_staged": [
+                    {"episode_id": ep["id"], "reason": "ambiguous"}
+                    for ep in inputs["episodes"]
+                    if ep["id"] not in pool
+                ],
+            }
         if scope == "episode.metadata":
             return {"summary": "Connection pool", "description": "Connection pool sizing"}
         if scope == "dec.update":

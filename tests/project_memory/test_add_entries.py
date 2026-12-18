@@ -52,7 +52,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     hub = _merge_hub()
     embed = Mock(side_effect=lambda texts: [[1, 0, 0] for _ in texts])
     acceptance = AddAcceptance(add_store, db=project_db)
-    steps = _all_steps(project_db, add_store, hub, formation_count=2, embedder=embed,
+    steps = _all_steps(project_db, add_store, hub, embedder=embed,
                        embedding_model_id="m")  # fmt: skip
     first = _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
     drain(project_db, steps)
@@ -175,7 +175,7 @@ def _two_attached(add_store, project_db, hub, first, second):
     """A Topic from a seed Episode, then two Episodes of other conversations attached to it and
     waiting for S4; returns the step context, their ids and the Topic as it is now."""
     acceptance = AddAcceptance(add_store, db=project_db)
-    ctx = StepContext(add_store, hub, formation_count=1)
+    ctx = StepContext(add_store, hub)
     steps = [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
              TopicStep(project_db, ctx), EntryStep(project_db, ctx)]  # fmt: skip
     _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
@@ -265,7 +265,7 @@ def test_a_disabled_type_is_a_skipped_lane(add_store, project_db, space, monkeyp
     monkeypatch.setattr(config, "ENTRY_TYPES", frozenset({"decision", "timeline"}))
     acceptance = AddAcceptance(add_store, db=project_db)
     episode_id = _add(acceptance, "t0", "Pool size is 8 connections.")
-    drain(project_db, _all_steps(project_db, add_store, _lane_hub(), formation_count=1))
+    drain(project_db, _all_steps(project_db, add_store, _lane_hub()))
     assert add_store.load_episode(episode_id)["outcome"] == "staged"
     assert _lanes(add_store, episode_id) == {
         "decision": "committed",

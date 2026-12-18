@@ -75,8 +75,6 @@ class StepContext:
     embedder: Callable[[list[str]], list[list[float]]] | None = None
     embedding_model_id: str | None = None
     input_budget: int = 12_000
-    formation_count: int = 10
-    formation_interval: int = 7200
     clock: Callable[[], datetime] = _utcnow
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None

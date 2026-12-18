@@ -5,6 +5,7 @@ import pytest
 from memos.project_memory.add_algorithm import (
     _ASSIGN,
     organize_episode,
+    organize_staged,
     recall_candidates,
 )
 from memos.project_memory.add_limits import LIMITS, count_units
@@ -110,9 +111,7 @@ def test_recall_preserves_predecessor_and_does_not_expose_drafts(previous):
         ]
     )
 
-    plan = organize_episode(
-        writer, ep, ranked, [episode("staged")], {"staged_since_last_formation": 9}, now=NOW
-    )
+    plan = organize_episode(writer, ep, ranked, {"staged_since_last_formation": 9})
     assert plan["assignments"][0]["topic"]["id"] == "prior"
     assert "secret draft content" not in str(writer.calls[0][1])
 
@@ -150,9 +149,7 @@ def test_name_only_match_is_staged():
             }
         ]
     )
-    plan = organize_episode(
-        writer, ep, recall_candidates(ep, [topic("top", "project")]), [], {}, now=NOW
-    )
+    plan = organize_episode(writer, ep, recall_candidates(ep, [topic("top", "project")]), {})
     assert not plan["assignments"]
     assert plan["staging"]["episode_id"] == "new"
 
@@ -189,7 +186,7 @@ def test_mention_only_anchor_does_not_establish_same_work():
             {"path": "README.md", "status": "unresolved", "change_kind": "mention"},
         ],
     )
-    plan = organize_episode(writer, ep, recall_candidates(ep, [previous]), [], {}, now=NOW)
+    plan = organize_episode(writer, ep, recall_candidates(ep, [previous]), {})
     assert plan["assignments"] == []
 
 
@@ -210,16 +207,11 @@ def test_formation_checks_evidence_and_transfers_prior_episodes():
             }
         ]
     )
-    plan = organize_episode(
+    plan = organize_staged(
         writer,
-        ep,
+        [ep, old],
+        {"id": "space", "formation_version": 4, "staged_since_last_formation": 3},
         [],
-        [old],
-        {
-            "formation_version": 4,
-            "staged_since_last_formation": 3,
-            "last_formation_at": NOW - timedelta(hours=3),
-        },
         now=NOW,
     )
     (assignment,) = plan["assignments"]
@@ -239,29 +231,27 @@ def test_formation_clusters_every_staged_episode_with_its_own_candidates():
     old[1]["drafts"] = [{"kind": "timeline"}]
     no_match = episode("no-match", domains=["unavailable"])
     foreign = episode("foreign", space_id="foreign-space")
-    writer = Writer([{"attachments": []}, {"clusters": []}])
-    plan = organize_episode(
+    batch = [current, *old, no_match]
+    writer = Writer([_keep_staged(batch)])
+    plan = organize_staged(
         writer,
-        current,
-        recall_candidates(current, candidates),
-        [*old, no_match, foreign],
-        {"formation_version": 2, "staged_since_last_formation": 11},
+        [*batch, foreign],
+        {"id": "space", "formation_version": 2, "staged_since_last_formation": 11},
+        [*candidates, topic("foreign-topic", "project", space_id="foreign-space")],
         now=NOW,
-        all_topics=[*candidates, topic("foreign-topic", "project", space_id="foreign-space")],
     )
-    # One clustering round after the carrier's own assignment; no per-Episode pre-pass.
-    assert [scope for scope, _ in writer.calls] == ["episode.assign", "episode.formation"]
-    assert [ep["id"] for ep in writer.calls[1][1]["episodes"]] == [
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
+    assert [ep["id"] for ep in writer.calls[0][1]["episodes"]] == [
         "new",
         *[f"old-{i}" for i in range(10)],
         "no-match",
     ]
-    assert plan["formation"] == {"version": 2, "consumed": 11}
+    assert plan["formation"]["version"] == 2 and plan["formation"]["consumed"] == 11
     by_id = {row["episode_id"]: row for row in plan["staged_updates"]}
     assert by_id["old-0"]["status"] == "long_unassigned"
     assert by_id["old-1"]["status"] == "archived"
     assert by_id["no-match"]["status"] == "active"
-    assert [row["attempts"] for row in plan["staged_updates"]] == [3, 3, *([1] * 9)]
+    assert [row["attempts"] for row in plan["staged_updates"]] == [1, 3, 3, *([1] * 9)]
 
 
 @pytest.mark.parametrize(
@@ -271,26 +261,18 @@ def test_formation_clusters_every_staged_episode_with_its_own_candidates():
 def test_invalid_formation_reply_preserves_the_staging_plan(reply):
     current = episode("new")
     candidates = [topic("project-topic", "project"), topic("other-topic", "other")]
-    writer = Writer([reply, reply])
-    plan = organize_episode(
-        writer,
-        current,
-        [],
-        [episode("old-a"), episode("old-b", domains=["other"])],
-        {"staged_since_last_formation": 9},
-        now=NOW,
-        all_topics=candidates,
+    writer = Writer([reply])
+    plan = organize_staged(
+        writer, [current, episode("old-a"), episode("old-b")], {"id": "space"}, candidates, now=NOW
     )
     assert [scope for scope, _ in writer.calls] == ["episode.formation"]
-    assert plan["staging"]["episode_id"] == "new"
+    assert plan["staging"] is None
     assert plan["warnings"] == ["FORMATION_MODEL_UNAVAILABLE"]
     assert plan["assignments"] == plan["staged_updates"] == []
     assert plan["formation"] is None
 
 
 def test_rejected_cluster_does_not_discard_other_assignments_or_trigger_another_call():
-    from memos.project_memory.add_algorithm import organize_staged
-
     reply = formation_reply(["new"])
     reply["clusters"].append({"episode_ids": ["old"], "independently_deliverable": False})
     writer = Writer([reply])
@@ -324,16 +306,10 @@ def test_formation_keeps_bounded_context_across_the_space():
         for i in range(20)
     ]  # fmt: skip
     all_topics = [*primary, *secondary, topic("foreign", "reliability", space_id="foreign")]
-    writer = Writer([{"attachments": []}, {"clusters": []}])
-    plan = organize_episode(
-        writer,
-        current,
-        recall_candidates(current, all_topics),
-        [unresolved, related],
-        {"staged_since_last_formation": 9},
-        now=NOW,
-        all_topics=all_topics,
-    )
+    batch = [current, unresolved, related]
+    writer = Writer([{"attachments": []}, _keep_staged(batch)])
+    direct_plan = organize_episode(writer, current, recall_candidates(current, all_topics), {})
+    plan = organize_staged(writer, batch, {"id": "space"}, all_topics, now=NOW)
     direct = writer.calls[0][1]["candidates"]
     assert all("domain" not in candidate for candidate in direct)
     assert "domains" not in writer.calls[0][1]
@@ -344,7 +320,14 @@ def test_formation_keeps_bounded_context_across_the_space():
     assert "foreign" not in {candidate["id"] for candidate in existing}
     assert all("domain" not in candidate for candidate in existing)
     assert plan["assignments"] == []
-    assert "domain" not in plan["staging"]
+    assert "domain" not in direct_plan["staging"]
+
+
+def _keep_staged(episodes):
+    return {
+        "clusters": [],
+        "remain_staged": [{"episode_id": ep["id"], "reason": "ambiguous"} for ep in episodes],
+    }
 
 
 def formation_reply(ids, name="Cache deployment"):
@@ -390,28 +373,13 @@ def test_formation_does_not_join_episodes_linked_only_by_conversation():
     new = episode("new", episode_summary="tire tread depth")
     old = episode("old", episode_summary="fuel card payment", staged_at=NOW - timedelta(hours=3))
     writer = Writer([formation_reply(["new", "old"])])
-    plan = organize_episode(
-        writer,
-        new,
-        [],
-        [old],
-        {"staged_since_last_formation": 3, "last_formation_at": NOW - timedelta(hours=3)},
-        now=NOW,
-    )
+    plan = _formation_plan(writer, new, [old])
     assert plan["assignments"] == []
     assert {u["episode_id"]: u["status"] for u in plan["staged_updates"]}["old"] == "active"
 
 
-def _formation_plan(writer, new, staged, candidates=(), all_topics=None):
-    return organize_episode(
-        writer,
-        new,
-        list(candidates),
-        staged,
-        {"staged_since_last_formation": 3, "last_formation_at": NOW - timedelta(hours=3)},
-        now=NOW,
-        all_topics=all_topics,
-    )
+def _formation_plan(writer, new, staged, all_topics=None):
+    return organize_staged(writer, [new, *staged], {"id": "space"}, all_topics or [], now=NOW)
 
 
 def test_formation_records_why_each_cluster_was_rejected():
@@ -449,9 +417,8 @@ def test_formation_attaches_a_cluster_to_an_existing_topic_every_member_recalled
             {"episode_ids": ["new", "old"], "topic_id": "combine", "same_deliverable": True}
         ]
     }
-    writer = Writer([{"attachments": []}, reply])
-    candidates = recall_candidates(new, [existing])
-    plan = _formation_plan(writer, new, [old], candidates, all_topics=[existing])
+    writer = Writer([reply])
+    plan = _formation_plan(writer, new, [old], all_topics=[existing])
     (assignment,) = plan["assignments"]
     assert assignment["topic"]["id"] == "combine"
     assert assignment["topic"]["version"] == 1
@@ -470,15 +437,8 @@ def test_formation_rejects_an_existing_topic_not_recalled_by_every_member():
             {"episode_ids": ["new", "old"], "topic_id": "combine", "same_deliverable": True}
         ]
     }
-    writer = Writer(
-        [
-            {"attachments": []},
-            reply,
-            {"assignments": [{"episode_id": "new", "attachments": []}]},
-        ]
-    )
-    candidates = recall_candidates(new, [existing])
-    plan = _formation_plan(writer, new, [old], candidates, all_topics=[existing])
+    writer = Writer([reply])
+    plan = _formation_plan(writer, new, [old], all_topics=[existing])
     assert plan["assignments"] == []
     assert plan["formation"]["rejected"] == [
         {"episode_ids": ["new", "old"], "reason": "topic_not_recalled"}
@@ -520,9 +480,7 @@ def test_attach_needs_an_explicit_same_deliverable_judgment(judged):
         Writer([reply]),
         current,
         recall_candidates(current, [target]),
-        [],
-        {"staged_since_last_formation": 0, "last_formation_at": NOW},
-        now=NOW,
+        {},
     )
     assert plan["assignments"] == []
     assert plan["staging"]["reason"] == "NO_CONFIRMED_TOPIC"
@@ -549,13 +507,13 @@ def test_formation_due_covers_a_quiet_space_after_the_interval():
 
 
 def test_organize_staged_forms_topics_without_a_carrier_episode():
-    from memos.project_memory.add_algorithm import organize_staged
-
     first = episode("first", staged_at=NOW - timedelta(hours=3), staged_attempts=1)
     second = episode("second", staged_at=NOW - timedelta(hours=2))
     lone = episode("lone", episode_summary="fuel card payment", staged_at=NOW)
     foreign = episode("foreign", space_id="other-space")
-    writer = Writer([formation_reply(["first", "second"])])
+    reply = formation_reply(["first", "second"])
+    reply["remain_staged"] = _keep_staged([lone])["remain_staged"]
+    writer = Writer([reply])
     space = {"id": "space", "formation_version": 3, "staged_since_last_formation": 3}
     plan = organize_staged(writer, [first, second, lone, foreign], space, [], now=NOW)
     assert [scope for scope, _ in writer.calls] == ["episode.formation"]
@@ -564,12 +522,10 @@ def test_organize_staged_forms_topics_without_a_carrier_episode():
     assert {row["id"] for row in assignment["episodes"]} == {"first", "second"}
     updates = {u["episode_id"]: (u["status"], u["attempts"]) for u in plan["staged_updates"]}
     assert updates == {"first": ("moved", 2), "second": ("moved", 1), "lone": ("active", 1)}
-    assert plan["formation"] == {"version": 3, "consumed": 3}
+    assert plan["formation"]["version"] == 3 and plan["formation"]["consumed"] == 3
 
 
 def test_organize_staged_keeps_the_plan_when_formation_is_unavailable():
-    from memos.project_memory.add_algorithm import organize_staged
-
     writer = Writer([ModelError("down")])
     plan = organize_staged(writer, [episode("a", staged_at=NOW)], {"id": "space"}, [], now=NOW)
     assert plan["formation"] is None
@@ -669,21 +625,8 @@ def test_formation_attach_needs_the_same_deliverable_judgment():
     new = episode("new")
     old = episode("old", staged_at=NOW - timedelta(hours=3))
     reply = {"clusters": [{"episode_ids": ["new", "old"], "topic_id": "combine"}]}
-    writer = Writer(
-        [
-            {"attachments": []},
-            reply,
-            {
-                "assignments": [
-                    {"episode_id": "new", "attachments": []},
-                    {"episode_id": "old", "attachments": []},
-                ]
-            },
-        ]
-    )
-    plan = _formation_plan(
-        writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
-    )
+    writer = Writer([reply])
+    plan = _formation_plan(writer, new, [old], all_topics=[existing])
     assert plan["assignments"] == []
     assert plan["formation"]["rejected"] == [
         {"episode_ids": ["new", "old"], "reason": "not_same_deliverable"}
@@ -730,9 +673,7 @@ def test_explicit_reference_is_the_model_s_call_backed_by_a_quote(quote, attache
         Writer([reply]),
         current,
         candidates,
-        [],
-        {"staged_since_last_formation": 0, "last_formation_at": NOW},
-        now=NOW,
+        {},
     )
     assert bool(plan["assignments"]) is attached
 
@@ -813,7 +754,7 @@ def test_formation_warns_about_a_stance_in_the_name_without_rejecting():
 
 
 def _rejected_formation(reason):
-    """The carrier and one staged Episode both recall `existing`; Formation turns them down."""
+    """Two staged Episodes both recall `existing`; Formation turns them down."""
     existing = topic("ledger", "project", name="Cache rollout", deliverable="Cache rollout")
     drafts = None
     if reason == "insufficient_evidence":
@@ -826,10 +767,8 @@ def _rejected_formation(reason):
         reply["clusters"][0]["independently_deliverable"] = False
     elif reason == "invalid_name":
         reply["clusters"][0]["name"] = "2026-11 cache"
-    writer = Writer([{"attachments": []}, reply])
-    plan = _formation_plan(
-        writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
-    )
+    writer = Writer([reply])
+    plan = _formation_plan(writer, new, [old], all_topics=[existing])
     return writer, plan
 
 
@@ -837,13 +776,13 @@ def _rejected_formation(reason):
 def test_rejected_formation_records_reason_without_reassigning(reason):
     writer, plan = _rejected_formation(reason)
     assert plan["formation"]["rejected"] == [{"episode_ids": ["new", "old"], "reason": reason}]
-    assert [scope for scope, _ in writer.calls] == ["episode.assign", "episode.formation"]
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     assert plan["assignments"] == []
     assert plan["staged_updates"][0]["reason"] == f"FORMATION_{reason.upper()}"
 
 
 def _assigned_plan(writer, ep, candidates, space):
-    return organize_episode(writer, ep, candidates, [], space, now=NOW)
+    return organize_episode(writer, ep, candidates, space)
 
 
 def _one_attachment(tid):
@@ -902,17 +841,12 @@ def test_space_instructions_reach_formation():
         ]
     }
     writer = Writer([formation])
-    organize_episode(
+    organize_staged(
         writer,
-        episode("new"),
-        [],
         [old],
-        {
-            "staged_since_last_formation": 9,
-            "instructions": "按模块划分主题，同一模块的规则合并。",
-        },
+        {"id": "space", "instructions": "按模块划分主题，同一模块的规则合并。"},
+        [candidate],
         now=NOW,
-        all_topics=[candidate],
     )
     assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     for prompt in writer.prompts:
@@ -1079,10 +1013,72 @@ def test_formation_prompt_distinguishes_new_work_and_uses_configured_name_limit(
     from memos.project_memory.add_limits import LengthSettings
 
     monkeypatch.setattr(add_algorithm, "LIMITS", LengthSettings(topic_name=12))
-    writer = Writer([{"clusters": []}])
+    writer = Writer([_keep_staged([episode("new")])])
     add_algorithm._formation_topics(writer, [episode("new")], {}, {})
     (prompt,) = writer.prompts
     assert prompt.count("12 字以内") == 2
     assert "名称不参与分组判断" in prompt
     assert "work_evidence_sufficient 为 false 时不单独建题" in prompt
-    assert "省略该组" in prompt
+    assert "放入 remain_staged" in prompt
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [
+        [],
+        None,
+        [{"episode_id": "b"}],
+        [{"episode_id": "x", "reason": "missing"}],
+        [{"episode_id": "a", "reason": "duplicate"}],
+        [{"episode_id": "b", "reason": "unclear"}] * 2,
+    ],
+)
+def test_formation_requires_exactly_one_destination_per_episode(remaining):
+    reply = formation_reply(["a"])
+    reply["remain_staged"] = remaining
+    writer = Writer([reply])
+    plan = organize_staged(writer, [episode("a"), episode("b")], {"id": "space"}, [], now=NOW)
+    assert plan["formation"] is None
+    assert not plan["assignments"] and not plan["staged_updates"]
+    assert len(writer.calls) == 1
+
+
+def test_one_formation_groups_shared_release_rule_and_handles_existing_and_staged():
+    releases = [
+        episode(str(i), episode_summary=f"Northwind {component} enforces RELEASE_CODENAME")
+        for i, component in enumerate(
+            (
+                "manifest",
+                "CI",
+                "deployment",
+                "docs",
+                "tests",
+                "registry",
+                "metadata",
+                "notes",
+                "approval",
+                "changelog",
+            )
+        )
+    ]
+    reply = formation_reply([ep["id"] for ep in releases], "发布代号规范")
+    reply["clusters"][0]["deliverable"] = "Northwind RELEASE_CODENAME"
+    reply["clusters"].append({"episode_ids": ["cache"], "topic_id": "t", "same_deliverable": True})
+    reply["remain_staged"] = [{"episode_id": "wait", "reason": "insufficient_evidence"}]
+    writer = Writer([reply])
+    plan = organize_staged(
+        writer,
+        [*releases, episode("cache"), episode("wait")],
+        {"id": "space"},
+        [topic("t", "project")],
+        now=NOW,
+    )
+    assert len(writer.calls) == 1
+    assert "同一决策" in writer.prompts[0] and "不同位置" in writer.prompts[0]
+    assert "remain_staged" in writer.prompts[0]
+    assert {a["topic"]["topic_name"]: len(a["episodes"]) for a in plan["assignments"]} == {
+        "发布代号规范": 10,
+        "Cache rollout": 1,
+    }
+    wait = plan["staged_updates"][-1]
+    assert wait["status"] == "active" and wait["reason"] == "FORMATION_INSUFFICIENT_EVIDENCE"
