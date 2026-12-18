@@ -71,7 +71,7 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
         return draft
     if draft.get("kind") == timeline.KIND:
         original = draft["content"]
-        if quote != draft["quote"] or timeline_checks.invalid_content(content, original, quote):
+        if quote != draft["quote"] or timeline_checks.invalid_content(repaired, original):
             return draft
         if content != original:
             judge = getattr(hub, "judge", None)

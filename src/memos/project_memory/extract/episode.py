@@ -319,10 +319,7 @@ def _gate_timelines(
     """Validate the final text before leaving the Timeline retry loop."""
     languages = {d["draft_id"]: samples.get(d["source_refs"][0]["message_id"], "") for d in drafts}
     reasons = {
-        d["draft_id"]: timeline_checks.invalid_content(
-            d["content"], languages[d["draft_id"]], d["quote"]
-        )
-        for d in drafts
+        d["draft_id"]: timeline_checks.invalid_content(d, languages[d["draft_id"]]) for d in drafts
     }
     candidates = [d for d in drafts if not reasons[d["draft_id"]]]
     judge = getattr(hub, "judge", None)
