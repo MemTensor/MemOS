@@ -19,7 +19,7 @@ REST = "All APIs except payment APIs use a timeout of 30 seconds."
 
 def _partial(old, new):
     return {
-        "updates": [db.change(old, 1, new), db.change(new, 0)],
+        "actions": [db.change(old, "archived", new), db.change(new, "active")],
         "partial_replacements": [
             {
                 "old_id": old,
@@ -44,7 +44,11 @@ def _event(key, day, content):
 def test_reject_history_selected_only_for_a_different_draft():
     hub = Mock()
     hub.write.return_value = {
-        "updates": [db.change("a", 1, "y"), db.change("x", 0), db.change("y", 0)]
+        "actions": [
+            db.change("a", "archived", "y"),
+            db.change("x", "active"),
+            db.change("y", "active"),
+        ]
     }
     old = [db.event(i, 1) for i in "ab"]
     new = [db.event(i, 2) for i in "xy"]
@@ -56,7 +60,7 @@ def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
     hub = Mock()
     hub.judge.return_value = {"a": Answer("a", "yes")}
     response = _partial("a", "x")
-    response["updates"].append(db.change("conflict", 2, "R1"))
+    response["actions"].append(db.change("conflict", "conflict", "R1"))
     hub.write.return_value = response
     conflict = dict(db.event("conflict", 1, 2), parent_decision_id="a")
     old = [_event("a", 1, OLD), conflict]
@@ -99,7 +103,7 @@ def test_selected_history_and_all_new_share_one_status_call():
         {"x": Answer("x", "yes")},
     ]
     response = _partial("x", "y")
-    response["updates"].extend([db.change("a", 1, "z"), db.change("z", 0)])
+    response["actions"].extend([db.change("a", "archived", "z"), db.change("z", "active")])
     hub.write.return_value = response
     parts = {}
     changes = status._route(hub, old, new, {"x": ["b"], "y": [], "z": ["a"]}, parts)
@@ -118,7 +122,7 @@ def test_selected_history_and_all_new_share_one_status_call():
 def test_no_historical_match_does_not_skip_status():
     hub = Mock()
     hub.judge.return_value = {"x": Answer("x", "none"), "x:a": Answer("x:a", "none")}
-    hub.write.return_value = {"updates": [db.change("x", 0)]}
+    hub.write.return_value = {"actions": [db.change("x", "active")]}
     new = [_event("x", 2, NEW)]
     status._route(hub, [_event("a", 1, "Keep logs.")], new, None, None)
     hub.judge.assert_called_once()
@@ -132,7 +136,7 @@ def test_late_event_cannot_restore_previously_retired_scope():
     old = dict(db.event("a", 1), effective_time=db.event("", 3)["chat_time"])
     hub.write.return_value = {
         "partial_replacements": [],
-        "updates": [db.change("a", 1, "x"), db.change("x", 0)],
+        "actions": [db.change("a", "archived", "x"), db.change("x", "active")],
     }
     with pytest.raises(ModelError, match="older event"):
         status.judge_batch(hub, [old], [db.event("x", 2)], retained={})
@@ -161,7 +165,7 @@ def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup
         return index_changeset(prepare_merge(hub, plan, store=store, embedder=embed), embed, 3)
 
     hub.judge.side_effect = screen
-    hub.write.return_value = {"updates": [db.change("d0", 0)]}
+    hub.write.return_value = {"actions": [db.change("d0", "active")]}
     first = prepare(db.stage(store, space, "first", 1, OLD))
     hub.judge.assert_not_called()
     hub.write.assert_called_once()
@@ -193,7 +197,7 @@ def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup
 def test_invalid_partial_plan_retries_once_without_committing_partial_state():
     hub = Mock()
     hub.judge.return_value = {"a": Answer("a", "yes")}
-    incomplete = {"updates": [db.change("a", 1, "x"), db.change("x", 0)]}
+    incomplete = {"actions": [db.change("a", "archived", "x"), db.change("x", "active")]}
     hub.write.side_effect = [incomplete, _partial("a", "x")]
     parts = {}
     status.judge_batch(hub, [_event("a", 1, OLD)], [_event("x", 2, NEW)], retained=parts)
@@ -257,9 +261,9 @@ def test_same_batch_scope_is_verified_and_persists_once(setup, monkeypatch, sele
     store, plan = _same_batch_plan(setup, monkeypatch, select, old, new)
     hub = Mock()
     hub.write.return_value = {
-        "updates": [
-            db.change("d0", 1, "d1"),
-            dict(db.change("d1", 0), scope_from="d0", scope_quote=subject),
+        "actions": [
+            db.change("d0", "archived", "d1"),
+            dict(db.change("d1", "active"), scope_from="d0", scope_quote=subject),
         ],
         "partial_replacements": [],
     }
@@ -286,10 +290,10 @@ def test_same_batch_scope_is_verified_and_persists_once(setup, monkeypatch, sele
 def test_same_batch_scope_requires_earlier_replaced_source(case):
     hub = Mock()
     hub.write.return_value = {
-        "updates": [
-            db.change("a", 0) if case == "unrelated" else db.change("a", 1, "b"),
+        "actions": [
+            db.change("a", "active") if case == "unrelated" else db.change("a", "archived", "b"),
             dict(
-                db.change("b", 0),
+                db.change("b", "active"),
                 scope_from="a",
                 scope_quote="missing" if case == "invented" else "APIs",
             ),

@@ -19,7 +19,7 @@ RULE = "Production callback timeout is 60 seconds."
 
 
 def join(source, target):
-    return {"id": source, "target_id": target}
+    return {"id": source, "action": "join", "target_id": target}
 
 
 def embed(texts):
@@ -55,7 +55,7 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
     root = seed["draft_entries"]["alice"]["entries"][0]
     hub = Mock()
     hub.judge.return_value = {"d1": Answer("", "matched"), "d1:d0": Answer("", "join:d0.c1")}
-    hub.write.return_value = {"updates": [], "joins": [join("d1", "d0")]}
+    hub.write.return_value = {"actions": [join("d1", "d0")]}
 
     def prepare(plan):
         return index_changeset(prepare_merge(hub, plan, store=store, embedder=embed), embed, 3)
@@ -94,7 +94,9 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
     db.commit(
         store,
         db.prepare(
-            store, newer, lambda old, new: [db.change(old[0]["id"], 1, new), db.change(new, 0)]
+            store,
+            newer,
+            lambda old, new: [db.change(old[0]["id"], "archived", new), db.change(new, "active")],
         ),
     )
     hub.reset_mock()
@@ -118,7 +120,7 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
 def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkeypatch):
     store, plan = _same_batch_plan(setup, monkeypatch, True, RULE, "Confirmed. " + RULE)
     hub = Mock()
-    hub.write.return_value = {"updates": [db.change("d0", 0)], "joins": [join("d1", "d0")]}
+    hub.write.return_value = {"actions": [db.change("d0", "active"), join("d1", "d0")]}
     from memos.project_memory.entry_checkpoint import checkpoints
     from memos.project_memory.entry_groups import refresh_candidates
 
@@ -139,21 +141,21 @@ def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkey
 
 
 @pytest.mark.parametrize(
-    ("updates", "joins"),
+    "actions",
     [
-        ([db.change("n", 0)], [join("n", "a")]),
-        ([], [join("n", "n")]),
-        ([], [join("n", "missing")]),
-        ([], [join("n", "a"), join("n", "a")]),
-        ([], [join("n", "c")]),
-        ([db.change("a", 1, "n")], [join("n", "a")]),
-        ([db.change("n", 0)], [join("a", "n")]),
-        ([], [join("n", "unselected")]),
+        [db.change("n", "active"), join("n", "a")],
+        [join("n", "n")],
+        [join("n", "missing")],
+        [join("n", "a"), join("n", "a")],
+        [join("n", "c")],
+        [db.change("a", "archived", "n"), join("n", "a")],
+        [db.change("n", "active"), join("a", "n")],
+        [join("n", "unselected")],
     ],
 )
-def test_reject_invalid_joins(updates, joins):
+def test_reject_invalid_joins(actions):
     hub = Mock()
-    hub.write.return_value = {"updates": updates, "joins": joins}
+    hub.write.return_value = {"actions": actions}
     old = [
         db.event("a", 1),
         db.event("unselected", 1),
@@ -166,12 +168,11 @@ def test_reject_invalid_joins(updates, joins):
 def test_join_cannot_target_a_join_or_a_later_version():
     hub = Mock()
     hub.write.return_value = {
-        "updates": [db.change("first", 0)],
-        "joins": [join("second", "first"), join("third", "second")],
+        "actions": [db.change("first", "active"), join("second", "first"), join("third", "second")],
     }
     with pytest.raises(ModelError, match="final active"):
         judge_batch(hub, [], [db.event("first", 1), db.event("second", 2), db.event("third", 3)])
-    hub.write.return_value = {"updates": [], "joins": [join("early", "later")]}
+    hub.write.return_value = {"actions": [join("early", "later")]}
     root = dict(db.event("later", 1), effective_time=db.event("split", 3)["chat_time"])
     with pytest.raises(ModelError, match="earlier or concurrent"):
         judge_batch(hub, [root], [db.event("early", 2)])
@@ -180,8 +181,7 @@ def test_join_cannot_target_a_join_or_a_later_version():
 def test_multiple_confirmations_and_a_different_scope_in_one_status_call():
     hub = Mock()
     hub.write.return_value = {
-        "updates": [db.change("test", 0)],
-        "joins": [join("b", "a"), join("c", "a")],
+        "actions": [db.change("test", "active"), join("b", "a"), join("c", "a")],
         "partial_replacements": [],
     }
     confirm = dict(db.event("b", 2), content=RULE)
@@ -197,3 +197,45 @@ def test_multiple_confirmations_and_a_different_scope_in_one_status_call():
     assert result["test"]["status"] == 0
     hub.write.assert_called_once()
     hub.judge.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_action_feedback_allows_one_corrected_confirmation(reverse):
+    hub = Mock()
+    active = {"id": "d1", "action": "active", "target_id": None}
+    confirm = join("d1", "d0")
+    actions = [active, confirm] if not reverse else [confirm, active]
+    hub.write.side_effect = [
+        {"actions": actions, "partial_replacements": []},
+        {"actions": [confirm], "partial_replacements": []},
+    ]
+    old = dict(db.event("d0", 1), content=RULE)
+    new = dict(db.event("d1", 2), content=RULE)
+    result = judge_batch(hub, [old], [new], history_matches={"d1": [{"id": "d0"}]}, retained={})
+    assert result == {"d1": {"join": "d0"}}
+    assert hub.write.call_count == 2
+    retry = hub.write.call_args.args[2]
+    assert all(word in retry["validation_error"] for word in ("d1", "active", "join"))
+    assert retry["previous_actions"] == actions
+    assert "previous_actions" not in hub.write.call_args_list[0].args[2]
+
+
+def test_reject_ambiguous_legacy_and_mixed_responses():
+    hub = Mock()
+    confirm = join("d1", "d0")
+    legacy = {
+        "updates": [{"id": "d1", "status": 0, "target_id": None}],
+        "joins": [{"id": "d1", "target_id": "d0"}],
+    }
+    for bad in (
+        legacy,
+        {**legacy, "actions": [confirm]},
+        {"actions": [dict(confirm, scope_from="d0")]},
+        {"actions": [dict(confirm, status=0)]},
+        {"actions": [dict(confirm, action="other")]},
+    ):
+        hub.reset_mock()
+        hub.write.return_value = bad
+        with pytest.raises(ModelError):
+            judge_batch(hub, [db.event("d0", 1)], [db.event("d1", 2)])
+        assert hub.write.call_count == 2

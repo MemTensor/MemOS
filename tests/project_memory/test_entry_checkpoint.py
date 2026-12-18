@@ -18,10 +18,11 @@ def test_restart_reuses_validated_batch_without_prompt_or_raw_response():
         calls.append(len(news))
         if len(calls) == 2:
             raise ModelError("bad JSON")
-        return {"updates": [change(r["id"], 0) for r in news], "raw": "secret"}
+        return {"actions": [change(r["id"], "active") for r in news]}
 
     hub.write.side_effect = write
     news = [event(str(n), n) for n in range(1, 20)]
+    news[0]["quote"] = "secret"
     with checkpoints({}, kept.update), pytest.raises(ModelError):
         judge_batch(hub, [], news)
     assert kept and "pool" not in str(kept) and "secret" not in str(kept)
