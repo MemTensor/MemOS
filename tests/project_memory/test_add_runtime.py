@@ -290,6 +290,41 @@ def test_flush_wait_stops_at_first_ready_episode(store, project_db, monkeypatch)
     assert result["staged_remaining"] == 0
 
 
+def test_flush_bounds_staged_reads_and_leaves_concurrent_completions_for_next_snapshot(
+    store, project_db, monkeypatch
+):
+    from memos.project_memory import add_runtime
+
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    ready = {ep["id"] for ep in store.read_staged("test")}
+    reads = []
+    read_staged = store.read_staged
+
+    def read(*args, **kwargs):
+        rows = read_staged(*args, **kwargs)
+        reads.append([ep["id"] for ep in rows])
+        return rows
+
+    write = hub.write.side_effect
+
+    def finish_during_first_batch(scope, prompt, inputs):
+        if scope == "episode.formation" and len(reads) == 1:
+            _add(runtime, "late", "Allow a separate admin pool.", run=False)
+            runtime.acceptance.close_open("test")
+            _drain(runtime)
+        return write(scope, prompt, inputs)
+
+    monkeypatch.setattr(store, "read_staged", read)
+    hub.write.side_effect = finish_during_first_batch
+    result = runtime.flush("test")
+    assert list(map(len, reads)) == [1, 1]
+    assert set(result["formation"]["moved"]) == ready
+    assert result["staged_remaining"] == 1
+    assert runtime.flush("test")["staged_remaining"] == 0
+
+
 @pytest.mark.parametrize("keep_first_page", [False, True])
 def test_flush_visits_each_ready_episode_once_across_pages(store, project_db, keep_first_page):
     hub = _staging_hub()
