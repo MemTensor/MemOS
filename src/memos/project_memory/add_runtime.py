@@ -47,7 +47,7 @@ from .judge import ModelError
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from memos.project_dbs.base import BaseProjectDB
 
@@ -334,17 +334,9 @@ class EpisodeAddRuntime:
             if results and not force:
                 return results[-1]
 
-            # Take one snapshot. Unclustered Episodes stay staged and must not
-            # starve older pages or be submitted to the model twice in this flush.
             space = self.store.read_space(space_id)
             if space:
-                staged = self.store.read_staged(
-                    space_id, limit=None if force else FORMATION_BATCH_SIZE
-                )
-                if resumed:
-                    staged = [ep for ep in staged if ep["id"] not in resumed]
-                for start in range(0, len(staged), FORMATION_BATCH_SIZE):
-                    page = staged[start : start + FORMATION_BATCH_SIZE]
+                for page in self._formation_batches(space_id, resumed, force=force):
                     result = self._form_batch(space, page, force=force)
                     results.append(result)
                     if not result["ran"]:
@@ -360,6 +352,22 @@ class EpisodeAddRuntime:
         finally:
             planning.release()
         return _formation_result(results) if results else {**outcome, "reason": "NO_STAGED"}
+
+    def _formation_batches(
+        self, space_id: str, resumed: set[str], *, force: bool
+    ) -> Iterator[list[dict]]:
+        if not force:
+            if staged := self.store.read_staged(space_id, limit=FORMATION_BATCH_SIZE):
+                yield staged
+            return
+        # Snapshot IDs once. Moving a page changes offsets, and unclustered
+        # Episodes stay at the front. Never hold a transaction across model calls.
+        ids = [eid for eid in self.store.staged_episode_ids(space_id) if eid not in resumed]
+        for start in range(0, len(ids), FORMATION_BATCH_SIZE):
+            page = ids[start : start + FORMATION_BATCH_SIZE]
+            staged = self.store.read_staged(space_id, limit=len(page), episode_ids=page)
+            if staged:
+                yield staged
 
     def _form_batch(self, space: dict, staged: list[dict], *, force: bool) -> dict[str, Any]:
         space_id = space["id"]
