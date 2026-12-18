@@ -38,17 +38,26 @@ def prepare_timeline(
     if not text or any(statement_key(row) == text for row in decisions):
         return False
     refs = _timeline_refs(draft)
+    previous = None
     for row in topic.get("timeline") or []:
         if row.get("derived_from"):
             continue
-        if refs and _timeline_refs(row) == refs:
+        if (
+            refs
+            and _timeline_refs(row) == refs
+            and row.get("conversation_id") in (None, episode.get("conversation_id"))
+        ):
             return False
-        if row.get("episode_id") == episode["id"] and statement_key(row) == text:
-            return False
+        if row.get("episode_id") == episode["id"]:
+            previous = row
+    if previous and statement_key(previous) == text:
+        return False
     item = {
         "id": stable_entry_id("timeline", f"{topic['id']}:{draft['draft_id']}"),
         "content": draft["content"],
         "episode_id": episode["id"],
+        "conversation_id": episode.get("conversation_id"),
+        "message_seq": draft.get("message_seq"),
         "time": draft["chat_time"],
         "user_ids": draft["authors"],
         "source_refs": draft["source_refs"],

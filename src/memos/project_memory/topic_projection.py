@@ -6,6 +6,7 @@ from typing import Any
 from memos.project_dbs.evidence import source_records
 
 from .add_entry_fields import experience_retired, experience_status
+from .add_evidence import timeline_order
 from .index import Decision, Entry, Experience, Topic
 from .types import time_key
 
@@ -99,7 +100,7 @@ def topic_snapshot(row: dict) -> Topic:
     ]
     timeline = [
         projected
-        for item in sorted(row["timeline"] or [], key=lambda item: time_key(item.get("time")))
+        for item in sorted(row["timeline"] or [], key=timeline_order)
         if (projected := entry_snapshot("timeline", item)) is not None
     ]
     return Topic.model_validate(

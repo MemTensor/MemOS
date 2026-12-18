@@ -298,3 +298,19 @@ def test_a_tool_reply_without_output_is_accepted():
 def test_a_message_without_text_or_calls_is_still_rejected(role):
     with pytest.raises(AddRequestError, match="message content cannot be empty"):
         _normalize([{"role": "user", "content": "Start"}, {"role": role, "content": ""}])
+
+
+def test_partially_timed_batch_keeps_the_member_before_their_reply():
+    now = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+    (messages,) = normalize_turns(
+        [
+            {"role": "user", "content": "Check the rollout."},
+            {"role": "assistant", "content": "Paused.", "chat_time": "2026-12-10T09:10:00Z"},
+            {"role": "user", "content": "Resume it.", "chat_time": "2026-12-10T09:20:00Z"},
+            {"role": "assistant", "content": "Resumed."},
+        ],
+        "task",
+        now,
+    )
+    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant"]
+    assert messages[0]["chat_time"] == messages[-1]["chat_time"] == now

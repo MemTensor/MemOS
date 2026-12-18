@@ -606,9 +606,21 @@ _RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="
 
 # Topic order of get/memory: latest conversation first, stable for paging.
 TOPIC_ORDER = "t.last_chat_time DESC, t.id"
+
+
+def _timeline_position(alias: str) -> str:
+    """Break chat-time ties before paging. JSON numbers preserve numeric source order."""
+    extra = f"{alias}.extra"
+    return f"""CASE WHEN {alias}.entry_type = 'timeline' AND {extra}->>'message_seq' IS NOT NULL
+        THEN jsonb_build_array({extra}->>'conversation_id', {extra}->'message_seq',
+                               {extra}#>'{{source_refs,0,source_path}}',
+                               {extra}#>'{{source_refs,0,start}}') END"""
+
+
 # Entry order of get/memory (list_entries, and the list_topics preview pick): latest
 # chat_time first, stable for paging.
-RECENT_ORDER = "e.chat_time DESC, e.id"
+RECENT_ORDER = f"e.chat_time DESC, {_timeline_position('e')} NULLS FIRST, e.id"
+CHRONOLOGICAL_ORDER = f"e.chat_time, {_timeline_position('e')} NULLS FIRST, e.id"
 
 
 def filters_sql(
@@ -683,8 +695,8 @@ CURRENT_SCHEMA = "SELECT current_schema()"
 def _visible_progress(schema: str, alias: str = "e") -> str:
     """Exclude legacy Decision mirrors before counting, ranking or loading Topic facts.
 
-    Match the complete statement, never substrings. Repeated progress is scoped to
-    one Episode so a later release of the same service can be reported again.
+    A sourced report can recur after a reversal. Only collapse the same evidence,
+    retaining the old text fallback when neither row has source coordinates.
     """
     table = f"{schema}.project_entries" if schema else "project_entries"
 
@@ -705,6 +717,7 @@ def _visible_progress(schema: str, alias: str = "e") -> str:
                   prior.entry_type = 'timeline'
                   AND NULLIF(prior.extra->>'derived_from', '') IS NULL
                   AND NULLIF(prior.extra->>'episode_id', '') = {alias}.extra->>'episode_id'
+                  AND (prior.extra->'source_refs') IS NOT DISTINCT FROM ({alias}.extra->'source_refs')
                   AND (prior.chat_time, prior.id) < ({alias}.chat_time, {alias}.id)))
               AND {statement("prior")} = {statement(alias)}
         )"""
@@ -716,7 +729,7 @@ def add_entries(restrict_ids: bool) -> str:
     WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
       AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
       AND {_visible_progress("")}
-    {entry_filter} ORDER BY e.chat_time, e.id COLLATE "C" """
+    {entry_filter} ORDER BY {CHRONOLOGICAL_ORDER} COLLATE "C" """
 
 
 MARK_TOPICS = """UPDATE topics SET extra = extra || %s::jsonb
@@ -1486,7 +1499,8 @@ def topics_by_id(schema: str) -> str:
 
 def topic_entries(schema: str) -> str:
     return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
-    WHERE e.topic_ids && %s AND e.status = %s AND {_visible_progress(schema)} ORDER BY e.chat_time, e.id"""
+    WHERE e.topic_ids && %s AND e.status = %s AND {_visible_progress(schema)}
+    ORDER BY {CHRONOLOGICAL_ORDER}"""
 
 
 def _entry_visible(schema: str, alias: str) -> str:
@@ -1558,6 +1572,10 @@ _ANY_TERMS = "replace(plainto_tsquery(%s::regconfig, %s)::text, ' & ', ' | ')::t
 
 
 _QUERY_TERMS = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
+
+
+EXPORT_SNAPSHOT = "SELECT pg_export_snapshot()"
+IMPORT_SNAPSHOT = "SET TRANSACTION SNAPSHOT %s"
 
 
 def _ranking(alias: str, query: str | list[float]) -> tuple[str, str, str, str]:
@@ -1632,6 +1650,8 @@ def search_entries(
     # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
     matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
             COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
+            CASE WHEN x.entry_type = 'timeline' THEN x.chat_time END AS report_time,
+            {_timeline_position("x")} AS source_position,
             {measure} AS measure
         FROM {schema}.project_entries x
         LEFT JOIN LATERAL unnest({_public_ids(schema, "x")}) AS owned(topic_id) ON true{joins}{terms}
@@ -1643,12 +1663,15 @@ def search_entries(
     # FALSE for a topic without conversations and NULL otherwise, so those topics come first.
     current = f""" (SELECT %s = ANY(t.conversation_ids) FROM {schema}.topics t
         WHERE t.id = ranked.topic_id) DESC NULLS LAST,"""
+    # Preserve relevance. At the per-topic cutoff, prefer recent progress among
+    # equal scores, and use source position when a report contains multiple changes.
+    ties = "report_time DESC NULLS LAST, source_position NULLS FIRST, id"
     statement = f"""SELECT topic_id, id, measure FROM (
             SELECT scored.*, row_number() OVER (
-                PARTITION BY topic_id ORDER BY measure {order}, id) AS position
+                PARTITION BY topic_id ORDER BY measure {order}, {ties}) AS position
             FROM ({best}) scored) ranked
         WHERE position <= %s
-        ORDER BY measure {order},{current} id, space_id LIMIT %s"""
+        ORDER BY measure {order},{current} {ties}, space_id LIMIT %s"""
     return statement, [*params, per_topic, conversation_id, top_k]
 
 

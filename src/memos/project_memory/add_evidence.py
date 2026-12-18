@@ -17,7 +17,7 @@ import re
 
 from typing import Any
 
-from .types import stable_uuid
+from .types import stable_uuid, time_key
 
 
 _FILE = re.compile(
@@ -153,6 +153,23 @@ def _tool_action(name: str) -> str:
 def statement_key(row: dict) -> str:
     """Full statement identity shared by extraction and merge. See SQL _visible_progress."""
     return "".join(str(row.get("content") or "").split()).rstrip("。.!！")
+
+
+def timeline_order(row: dict) -> tuple:
+    """Order progress by report time, then source position. Old rows retain stable ties."""
+    reported = time_key(row.get("time") or row.get("chat_time"))
+    seq = row.get("message_seq")
+    if seq is None:
+        return (reported,)
+    refs = row.get("source_refs") or []
+    ref = refs[0] if refs else {}
+    return (
+        reported,
+        row.get("conversation_id") or "",
+        seq,
+        ref.get("source_path") or "",
+        ref.get("start") or 0,
+    )
 
 
 def message_witnesses(messages: list[dict]) -> dict[str, dict]:
