@@ -18,6 +18,7 @@ from memos.project_memory.add_evidence import text_at
 from memos.project_memory.config import all_decisions
 from memos.project_memory.decision_evidence import supporting_quotes
 from memos.project_memory.decision_prompts import GATE_QUESTIONS
+from memos.project_memory.extract.timeline_checks import quote_context
 from memos.project_memory.judge import answered_yes, noul
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
@@ -35,10 +36,10 @@ TIMELINE_SCOPE = "episode.gate.timeline"
 
 # Only chatter, thanks, acknowledgement and sign-off: nothing worth recording.
 CHATTER_QUESTION = (
-    "这段对话是否只有寒暄、致谢、确认收到或结束语，没有成员确定的结论、做法、"
-    "可复用的经验或可核对的进展？"
+    "Does this conversation consist solely of greetings, thanks, acknowledgements or farewells, "
+    "with no member conclusions, agreed practices, reusable lessons or verifiable progress?"
 )
-# A personal taste or a one-off pick is not something the team follows.
+
 PREFERENCE_QUESTION = (
     "`drafts` 里 id 为 `{draft_id}` 的草稿，是说话者个人的偏好、喜好或一次性的主观选择"
     "（如“我想…”“我喜欢…”“希望…”“这次先用…”），而不是团队要长期遵守的做法、规则或取值吗？"
@@ -220,22 +221,38 @@ def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
 
 
 # A progress entry is a change someone made, not a fact the Agent read.
-TIMELINE_QUESTION = """只看 drafts 中 id 为 `{draft_id}` 的候选。content 是否遵循用户输入的语种（参照 user_language_sample，忽略技术标识符，quote 可用不同语种），并按“对象 + 动作（+ 对象）”的自然语序陈述了 quote 能证明的已发生的交付或任务变化？
-初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。若只是决定、采纳、否决方案、替代旧值或复述规则，没有独立执行结果，答 no。相同对象有独立交付证据时可记交付。只有时间、代码、命令、日志、解析结果、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。证据不足答 unsure。"""
+TIMELINE_QUESTION = """Consider only draft `{draft_id}` in drafts. Does content use the
+language of the user's input as shown by the wording and grammar of user_language_sample?
+Ignore the language of quote, technical identifiers and proper names. Shared characters
+alone do not establish a language match. Answer no if the prose is in the wrong language.
+Does it naturally describe an actual change to a
+deliverable or task in object + action form, supported by quote?
+Check before_quote and after_quote for omitted conditions. Context may qualify the quote
+but cannot replace evidence. A rule, hypothetical result or reached threshold alone does
+not prove execution. A conditional decision to pause cannot establish an actual pause.
+A completed first draft, formal review, PR submission or effective partial pause may qualify.
+Answer no for decisions, adoptions, rejected proposals, superseded values or restated rules
+without independent execution evidence.
+A separate delivery on the same object may qualify. Answer no if the claim overstates a partial result
+or only reports a time, code, command, log, parsed data, plan, observation or routine operation.
+Answer unsure if evidence is insufficient."""
 
 
 def timeline_state(drafts: list[dict], samples: dict[str, str] | None = None) -> dict[str, Any]:
-    return {
-        "drafts": [
+    rows = []
+    for draft in drafts:
+        before, after = quote_context(draft)
+        rows.append(
             {
                 "id": draft["draft_id"],
                 "user_language_sample": (samples or {}).get(draft["draft_id"], ""),
                 "content": (draft.get("content") or "")[:400],
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
+                "before_quote": before,
+                "after_quote": after,
             }
-            for draft in drafts
-        ]
-    }
+        )
+    return {"drafts": rows}
 
 
 def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
@@ -250,4 +267,4 @@ def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
 def drop_timeline(answers: dict[str, Answer], draft: dict) -> bool:
     """An uncertain verdict is insufficient evidence of progress."""
     answer = answers.get(f"state_change:{draft['draft_id']}")
-    return answer is not None and not answer.is_yes
+    return answer is None or not answer.is_yes

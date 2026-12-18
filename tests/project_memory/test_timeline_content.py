@@ -84,16 +84,36 @@ def test_user_language_wins_and_quote_stays_verbatim(request_text, quote, conten
     assert len(writer.inputs(timeline.SCOPE)) == 2
     assert "validation_errors" in writer.inputs(timeline.SCOPE)[1]
     for prompt in [timeline.prompt({}), gates.TIMELINE_QUESTION]:
-        assert "用户输入的语种" in prompt
-        assert "对象 + 动作" in prompt
+        assert "language of the user's input" in prompt
+        assert "object + action" in prompt
 
 
 def test_code_only_request_uses_previous_member_language():
     prior = [row("before", "user", "请修复导出。", turn_id="first")]
-    quote = "Export was fixed."
-    writer = Writer(_output(quote, quote), _output("导出已修复。", quote))
+    quote = "导出已修复。"
+    writer = Writer(_output(quote, quote))
     result = _extract(writer, "```python\nprint(1)\n```", quote, prior)
-    assert result["drafts"][0]["content"] == "导出已修复。"
+    assert result["drafts"][0]["content"] == quote
+    assert writer.inputs(timeline.SCOPE)[0]["language_samples"]["result"] == "请修复导出。"
+
+
+def test_product_name_in_request_does_not_override_model_language_verdict():
+    request = "Please release the 云舟 service."
+    quote = "The service was released."
+    writer = Writer(_output(quote, quote))
+    samples = []
+
+    def judge(scope, state, questions):
+        if scope == gates.CHATTER_SCOPE:
+            return {}
+        if scope == gates.TIMELINE_SCOPE:
+            samples.append(state["drafts"][0]["user_language_sample"])
+        return {key: Answer(key, "yes") for key in questions}
+
+    writer.judge = judge
+    result = _extract(writer, request, quote)
+    assert samples == [request]
+    assert result["drafts"][0]["content"] == quote
 
 
 @pytest.mark.parametrize("broken", ["The service was restored.", '{"status":"ok"}'])
@@ -102,7 +122,7 @@ def test_repair_cannot_change_language_or_copy_raw_output(broken):
 
     class Repair:
         def write(self, scope, prompt, inputs):
-            assert "用户输入的语种" in prompt
+            assert "language of the user's input" in prompt
             return {"draft": {"content": broken}}
 
     assert repair_draft(Repair(), draft, "retry") == draft
@@ -190,6 +210,112 @@ def test_same_subject_can_reach_multiple_stages():
         }
     )
     assert len(_extract(writer, "请跟进评审。", quote)["drafts"]) == 2
+
+
+_RULE = "发布负责人正式决定连续三次校验失败暂停发布。"
+_PAUSED = "发布因连续三次校验失败已暂停。"
+
+
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+@pytest.mark.parametrize("quote", [_RULE, "连续三次校验失败暂停发布", "暂停发布"])
+def test_rule_survives_even_when_both_timeline_models_invent_an_outcome(monkeypatch, mode, quote):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    message = _RULE + "另行确认每日三份报表。"
+    output = _output(_PAUSED, quote)
+    output["drafts"].append(
+        {"kind": "decision", "message_id": "result", "quote": _RULE, "content": _RULE}
+    )
+    writer = Writer(output)
+
+    def judge(scope, state, questions):
+        return {
+            key: Answer(
+                key,
+                "yes" if key.startswith(("state_change:", "statement:", "authorize:")) else "no",
+            )
+            for key in questions
+        }
+
+    writer.judge = judge
+    result = extract_episode(writer, {"id": "ep"}, [row("result", "user", message)])
+    assert [(d["kind"], d["content"]) for d in result["drafts"]] == [("decision", _RULE)]
+    assert writer.inputs(timeline.SCOPE)[1]["validation_errors"]["drafts"][0]["reason"] == (
+        "timeline_conditional_rule"
+    )
+
+
+@pytest.mark.parametrize(
+    ("message", "quote", "content"),
+    [
+        (_RULE + "另行确认每日三份报表。", _RULE + "另行确认每日三份报表。", _PAUSED),
+        ("若发布已暂停，请通知负责人。", "发布已暂停", "发布已暂停。"),
+        ("若连续三次校验失败，则暂停发布。", "暂停发布", _PAUSED),
+        ("连续三次校验失败时暂停发布。", "连续三次校验失败时暂停发布", _PAUSED),
+        ("如果监控告警，立即回滚服务。报表已完成。", "立即回滚服务", "服务已回滚。"),
+        ("已决定若主库超时就切换备用库。", "已决定若主库超时就切换备用库。", "已切换备用库。"),
+        (_RULE + "报表已完成。", _RULE + "报表已完成。", _PAUSED),
+        (_RULE + "已连续三次校验失败。", _RULE + "已连续三次校验失败。", _PAUSED),
+        (
+            "负责人已正式决定连续三次校验失败暂停发布。",
+            "负责人已正式决定连续三次校验失败暂停发布。",
+            _PAUSED,
+        ),
+        ("连续三次校验失败暂停发布。", "暂停发布", _PAUSED),
+        ("Pause rollout if validation fails.", "Pause rollout", "Rollout was paused."),
+    ],
+)
+def test_conditional_evidence_is_rejected_without_a_judge(message, quote, content):
+    writer = Writer(_output(content, quote))
+    result = extract_episode(writer, {"id": "ep"}, [row("result", "user", message)])
+    assert result["drafts"] == []
+    assert result["draft_notes"][0]["reason"] == "timeline_conditional_rule"
+
+
+@pytest.mark.parametrize(
+    ("message", "quote"),
+    [
+        (_PAUSED, _PAUSED),
+        ("由于连续三次校验失败，发布已暂停。", "发布已暂停"),
+        ("发布已暂停，报表按要求提交。", "发布已暂停"),
+        (_RULE + _PAUSED, _PAUSED),
+        ("连续三次校验失败，已按规定暂停发布。", "连续三次校验失败，已按规定暂停发布。"),
+        ("若校验失败则暂停发布，本次发布已暂停。", "本次发布已暂停。"),
+        ("发布已暂停，若校验恢复再重启。", "发布已暂停"),
+        ("交付版本已满足验收要求。", "交付版本已满足验收要求。"),
+        ("按要求完成回归验证。", "按要求完成回归验证。"),
+        ("发布按约定暂停了。", "发布按约定暂停了。"),
+        ("发布负责人决定连续三次失败则暂停，现已暂停发布。", "现已暂停发布。"),
+        ("The release was paused after three failures.", "The release was paused"),
+    ],
+)
+def test_actual_result_is_kept_even_next_to_a_condition(message, quote):
+    writer = Writer(_output(quote, quote))
+    result = extract_episode(writer, {"id": "ep"}, [row("result", "user", message)])
+    assert [d["quote"] for d in result["drafts"]] == [quote]
+
+
+def test_missing_timeline_verdict_is_not_proof():
+    writer = Writer(_output(_PAUSED, _PAUSED))
+    writer.judge = lambda scope, state, questions: {}
+    assert not _extract(writer, "请检查发布。", _PAUSED)["drafts"]
+
+
+def test_repair_cannot_turn_a_conditional_clause_into_an_event():
+    draft = dict(
+        _output("发布闸门已配置。", "暂停发布")["drafts"][0],
+        draft_id="d",
+        message_text=_RULE,
+        source_refs=[{"start": _RULE.index("暂停发布"), "end": len(_RULE) - 1}],
+    )
+
+    class Repair:
+        def write(self, scope, prompt, inputs):
+            return {"draft": {"content": _PAUSED}}
+
+        def judge(self, scope, state, questions):
+            return {k: Answer(k, "yes") for k in questions}
+
+    assert repair_draft(Repair(), draft, "retry") == draft
 
 
 def test_repeated_state_after_an_intervening_change_survives_extraction_and_merge():

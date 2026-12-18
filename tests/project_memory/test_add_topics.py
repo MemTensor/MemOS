@@ -159,6 +159,15 @@ def test_s3_does_not_wait_for_prior_entries_or_form_pending_episodes(add_store, 
     assert len(runtime.form_due_spaces()) == 1
     (topic,) = add_store.read_topics(space)
     assert topic["topic_summary"] == "Connection pool"
+    calls = {call.args[0]: call.args[2] for call in hub.write.call_args_list}
+    samples = {
+        ep["id"]: ep["user_language_sample"] for ep in calls["episode.formation"]["episodes"]
+    }
+    assert samples == {
+        first: "Pool size is 8 connections.",
+        second: "Keep the pool at 8 per worker.",
+    }
+    assert calls["episode.metadata"]["user_language_sample"] == samples[second]
     assert add_store.read_space(space)["formation_version"] == 1
     assert all(add_store.load_episode(e)["topic_ids"] == [topic["id"]] for e in (first, second))
 

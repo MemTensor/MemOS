@@ -89,7 +89,7 @@ def _tool_lines(messages: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def turn_skeleton(messages: list[dict[str, Any]]) -> str:
+def turn_skeleton(messages: list[dict[str, Any]], *, for_prompt: bool = False) -> str:
     """The member's words, the tool calls and the Agent's replies, each section when present."""
     member = "\n".join(
         message["content"].strip()
@@ -102,13 +102,17 @@ def turn_skeleton(messages: list[dict[str, Any]]) -> str:
         if message["role"] == "assistant" and (message.get("content") or "").strip()
     )
     tools = _tool_lines(messages)
+    # Only localize the generated labels. Keep stored skeletons and source text intact.
+    member_label, tool_label, agent_label = (
+        ("Member: ", "Tools: ", "Agent: ") if for_prompt else ("成员：", "工具：", "Agent：")
+    )
     sections = []
     if member:
-        sections.append(f"成员：{member}")
+        sections.append(member_label + member)
     if tools:
-        sections.append("工具：" + "\n".join(tools))
+        sections.append(tool_label + "\n".join(tools))
     if agent:
-        sections.append(f"Agent：{agent}")
+        sections.append(agent_label + agent)
     return "\n".join(sections)
 
 

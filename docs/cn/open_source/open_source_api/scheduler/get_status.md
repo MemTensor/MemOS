@@ -41,6 +41,21 @@ desc: 监控 MemOS 异步任务的生命周期，提供包括任务进度、队�
 * `completed`: 记忆已成功持久化并完成向量索引同步。
 * `failed`: 任务失败。
 
+#### 项目记忆评测进度
+
+`GET /product/scheduler/eval_status?task_id=...` 只查询项目记忆。启用项目记忆插件后，在评测服务启动前设置 `PROJECT_MEMORY_ENABLE_EVAL_STATUS=true`。默认不注册此路由。网关需限制评测方访问并校验 Task 所属项目。缺少或传入空白 `task_id` 返回 422，找不到项目任务时返回 404。
+
+原 `/status` 的项目状态会将仍在收集消息的 Episode 和已处理完的 Episode 都映射为 `completed`。评测请按下表从上到下取首个匹配的 `data[0].status`，同一 Task 包含多个 Space 或 Episode 时也适用。
+
+| 条件 | 状态 | 评测操作 |
+| --- | --- | --- |
+| 任一 Episode 处于阶段 1–4 | `running` | 继续轮询 |
+| 仍有 Episode 处于阶段 0 | `episode_open` | 等待关段，继续轮询 |
+| 所有 Episode 均已结束，至少一个处于阶段 6 | `failed` | 停止轮询，记录失败 |
+| 所有 Episode 均为阶段 5 | `completed` | 停止轮询，项目 Add 处理成功 |
+
+`data[0].episodes` 逐段提供 `episode_id`、`stage` 和 `stage_name`，例如 `{"episode_id":"ep1","stage":0,"stage_name":"EPISODE_OPEN"}`。查询不会触发关段。轮询应设置超时。完成时可能没有新 Topic，也可能仍有后台 Formation 待执行。
+
 ### 2.2 用户队列指标 (`/task_queue_status`)
 用于监控指定用户在 Redis 中的任务积压情况。
 

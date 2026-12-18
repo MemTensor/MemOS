@@ -461,7 +461,7 @@ def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experien
     assert (
         "stated rationale in content" if mode == "all" else "把原因随结论写进 content"
     ) in prompt
-    assert "已撤回" in prompt
+    assert "withdrawn" in prompt
     assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in prompt
 
 
@@ -614,9 +614,9 @@ def test_retries_invalid_summary_and_keeps_verified_drafts(summary, reason):
 def test_extraction_summary_leads_with_every_requested_deliverable():
     from memos.project_memory.add_extraction import _EXTRACT
 
-    assert "开头先写成员本段要交付的具体对象" in _EXTRACT
-    assert "逐项点名" in _EXTRACT
-    assert "保留原文标识符" in _EXTRACT
+    assert "Start with the requested deliverable" in _EXTRACT
+    assert "Name every independent requirement" in _EXTRACT
+    assert "retain original identifiers" in _EXTRACT
 
 
 @pytest.mark.parametrize(
@@ -704,7 +704,7 @@ def test_extraction_prompt_splits_only_independent_matters_and_keeps_reports(dec
     assert ("Split only independent matters" if mode == "all" else "只拆分相互独立的事项") in prompt
     assert "independently changeable" not in decision.prompt({})
     assert "能各自改动" not in decision.prompt({})
-    assert "“会先…”“将…”“准备…”都不记" in prompt
+    assert "Exclude plans such as" in prompt
 
 
 @pytest.mark.parametrize(
@@ -878,9 +878,9 @@ def test_extraction_prompt_states_the_v3_review_rules(decision_instructions):
     )
     for phrase in (
         *(english if mode == "all" else legacy),
-        "描述代码或产出已经具备的行为",
-        "保留路径、文件名和格式",
-        "等 dry-run 报告",
+        "descriptions of existing behavior",
+        "preserve paths, filenames and formats",
+        "wait for the dry-run report",
         "agent_citations",
     ):
         assert phrase in prompt
@@ -1062,7 +1062,7 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
     for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
         assert value in prompt
     assert f"content 最多 {LIMITS.experience} 字" in prompt
-    assert f"content 字数上限：timeline {LIMITS.timeline} 字" in prompt
+    assert f"Content limit for timeline is {LIMITS.timeline} units" in prompt
     if mode == "all":
         assert f"Limit content to {LIMITS.decision} words" in prompt
     else:
@@ -1600,13 +1600,13 @@ def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
     from memos.project_memory.extract import gates, timeline
 
     prompt = timeline.prompt({"timeline_limit": "73"})
-    assert "timeline 73 字" in prompt
-    assert "本窗口明确报告的结果" in prompt
-    assert "之后的合并另算一次" in prompt
-    assert "不要把工具名当作完成证据" in prompt
-    assert "是验证结果的主要来源" not in prompt
+    assert "timeline is 73 units" in prompt
+    assert "results explicitly reported in this window" in prompt
+    assert "a later merge counts separately" in prompt
+    assert "Tool names cannot prove completion" in prompt
+    assert "primary source of validation" not in prompt
     question = gates.timeline_questions([{"draft_id": "t1"}])["state_change:t1"]["question"]
-    assert "`t1`" in question and "局部结果扩大到全局" in question
+    assert "`t1`" in question and "overstates a partial result" in question
 
 
 @pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
@@ -1632,7 +1632,7 @@ def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind, mode, mon
         return
     assert "已提交" in quote and "发布 20%" in content
     if kind == "timeline":
-        assert "提交与合并" in quote and "不同验证范围" in content
+        assert "submission and merge" in quote and "different verification scope" in content
     else:
         assert quote == soft._QUOTE_QUESTION.format(quote="已提交")
         assert content == soft._CONTENT_QUESTION.format(missing="20%", content="发布 20%")

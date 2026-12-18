@@ -142,6 +142,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "closed_at": _parsed(close.get("at")),
         "extracted_at": _parsed(extract.get("at")),
         "extract_status": extract.get("status"),
+        "user_language_sample": extract.get("user_language_sample") or "",
         "anchors": anchors,
         "anchor_keys": anchor_keys(anchors),
         "draft_notes": extract.get("draft_notes") or [],
@@ -381,11 +382,19 @@ class PostgresAddStore:
             cursor.execute(sql.UNFINISHED_EPISODES, (space_id,))
             return [row["episode_id"] for row in cursor.fetchall()]
 
-    def read_staged(self, space_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def staged_episode_ids(self, space_id: str) -> list[str]:
+        """Snapshot only IDs in read_staged order, without retaining drafts or raw content."""
+        with self.transaction(readonly=True) as cursor:
+            cursor.execute(sql.STAGED_EPISODE_IDS, (space_id,))
+            return [row["id"] for row in cursor.fetchall()]
+
+    def read_staged(
+        self, space_id: str, limit: int = 50, *, episode_ids: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Staged Episodes, latest conversation time first, with their Turn count and where
         their predecessor went."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(sql.READ_STAGED, (space_id, limit))
+            cursor.execute(sql.READ_STAGED, (space_id, episode_ids, episode_ids, limit))
             rows = cursor.fetchall()
         staged = []
         for row in rows:
