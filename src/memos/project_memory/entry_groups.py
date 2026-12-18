@@ -125,6 +125,7 @@ def apply_groups(
     if not batch.get("screened") and changed and not batch.get("candidates"):
         dirty.update(rows.keys() - snapshot.keys())
     affected = set()
+    destinations = {**replays, **batch.get("joins", {})}
     for group in decision_groups(batch):
         incoming = sorted(group.intersection(rows))
         if not group.isdisjoint(dirty):
@@ -132,13 +133,7 @@ def apply_groups(
                 {
                     "entry_type": "decision",
                     # Draft receipts point to the root of a confirmation.
-                    "entry_ids": sorted(
-                        group.intersection(
-                            set(incoming)
-                            | set(batch.get("joins", {}).values())
-                            | set(replays.values())
-                        )
-                    ),
+                    "entry_ids": sorted({destinations.get(key, key) for key in incoming}),
                     "reason": "version_conflict",
                     "roots": sorted(
                         {snapshot[k][1] or k for k in group.intersection(snapshot)}

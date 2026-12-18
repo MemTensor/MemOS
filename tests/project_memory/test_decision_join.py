@@ -239,3 +239,32 @@ def test_reject_ambiguous_legacy_and_mixed_responses():
         with pytest.raises(ModelError):
             judge_batch(hub, [db.event("d0", 1)], [db.event("d1", 2)])
         assert hub.write.call_count == 2
+
+
+def test_concurrent_join_conflict_names_only_the_persisted_target(setup, monkeypatch):
+    from memos.project_memory.entry_groups import refresh_candidates
+    from memos.project_memory.entry_progress import _failed_drafts
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
+    store, _, _, _, space, _ = setup
+    seed = db.prepare(store, member(store, space, "root", 1, RULE), db.active)
+    db.commit(store, seed)
+    target = seed["draft_entries"]["root"]["entries"]
+    hub = Mock()
+    hub.write.return_value = {"actions": [join("d1", "d0")]}
+
+    def prepare(user):
+        plan = member(store, space, user, 2, "Confirmed. " + RULE)
+        changes = index_changeset(prepare_merge(hub, plan, store=store), embed, 3)
+        refresh_candidates(store, changes)
+        return changes
+
+    first, second = prepare("first"), prepare("second")
+    db.commit(store, first)
+    failures = db.commit(store, second)["entries_failed"]
+    assert failures[0]["entry_ids"] == target
+    assert _failed_drafts(second, failures) == [
+        {"draft_id": "second", "kind": "decision", "reason": "version_conflict"}
+    ]
