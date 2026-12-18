@@ -16,7 +16,7 @@ from memos.project_dbs.evidence import source_records
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_entry_fields import experience_retired
-from .add_evidence import anchor_keys
+from .add_evidence import anchor_keys, timeline_order
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
 from .config import ENTRY_TYPE_NAMES, all_decisions, enabled_entry_types
 from .decision_status import plan_status
@@ -150,7 +150,7 @@ def _apply_drafts(
             # A type switched off is not merged, so nothing of it is committed either.
             if draft["kind"] in enabled and not draft.get("committed")
         ),
-        key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
+        key=lambda pair: (timeline_order(pair[1]), pair[0]["id"], pair[1]["draft_id"]),
     )
     # Use all the input decisions, including later statements, already committed drafts
     # and the decisions handled outside this loop in Space-wide mode.
@@ -181,6 +181,8 @@ def _apply_drafts(
             "episode_id": episode["id"],
             "entries": sorted(touched),
         }
+    if topic.get("timeline"):
+        topic["timeline"].sort(key=timeline_order)
     return [draft for _, draft in ordered], written
 
 

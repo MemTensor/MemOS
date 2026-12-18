@@ -631,6 +631,11 @@ def _draft(
         "authors": [str(author)],
         "author_name": member.get("role_name") or str(author),
         "chat_time": jsonable(row.get("chat_time")),
+        **(
+            {"message_seq": row["message_seq"]}
+            if kind == "timeline" and "message_seq" in row
+            else {}
+        ),
         "evidence": evidence,
         "key_values": list(dict.fromkeys(values)),
         "anchor_ids": [str(a.get("anchor_id") or a["observation_id"]) for a in anchors],
@@ -867,10 +872,12 @@ def _verify_drafts(
     return list(valid.values()), notes
 
 
-def _turn_order(message: dict) -> float:
-    """Stored message order when the row carries it, the chat time for rows that do not."""
-    seq = message.get("message_seq")
-    return float(seq) if seq is not None else time_key(message.get("chat_time"))
+def _turn_order(messages: list[dict]) -> tuple[float, int]:
+    """Reorder whole turns for late uploads, never split a request from its replies."""
+    first = min(
+        (time_key(m["chat_time"]) for m in messages if m.get("chat_time")), default=float("-inf")
+    )
+    return first, messages[0].get("message_seq") or 0
 
 
 def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[dict]]:
@@ -883,7 +890,7 @@ def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[d
             key=lambda pair: pair[0].get("turn_id") or pair[0]["message_id"],
         )
     ]
-    turns.sort(key=lambda turn: _turn_order(turn[0][0]))
+    turns.sort(key=lambda turn: _turn_order([message for message, _ in turn]))
     limit = max(256, budget * 2)
     windows: list[list[dict]] = []
     window: list[dict] = []

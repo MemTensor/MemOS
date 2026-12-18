@@ -241,12 +241,14 @@ def normalize_turns(
 ) -> list[list[dict[str, Any]]]:
     """Normalize one request into one Turn while retaining the original message boundaries.
 
-    Sort by chat_time with input order as the tie-breaker. Tool calls stay on the message that
-    supplied them, and each tool reply keeps the caller's tool_call_id.
+    Sort fully timed requests by chat_time with input order as the tie-breaker.
+    Preserve whole turns when only some messages have timestamps. Tool calls stay
+    on the message that supplied them, and replies keep the caller's tool_call_id.
     """
     if not isinstance(raw_messages, list):
         raise AddRequestError("INVALID_PARAM", "messages must be a list")
     messages: list[dict[str, Any]] = []
+    missing_times: set[str] = set()
     message_ids: set[str] = set()
     reply_names = {}
     for position, raw in enumerate(raw_messages):
@@ -267,6 +269,8 @@ def normalize_turns(
                 "MESSAGE_ID_CONFLICT", "message IDs must be unique in a request", 409
             )
         message_ids.add(message_id)
+        if raw.get("chat_time") in (None, ""):
+            missing_times.add(message_id)
         texts, attachments = _message_parts(raw.get("content"))
         text = "\n".join(texts)
         message = {
@@ -309,7 +313,22 @@ def normalize_turns(
         messages.append(message)
     if not any(message["role"] != "system" for message in messages):
         raise AddRequestError("INVALID_PARAM", "messages must include project trajectory content")
-    messages.sort(key=lambda message: message["chat_time"])
+    if not missing_times:
+        messages.sort(key=lambda message: message["chat_time"])
+    elif len(missing_times) < len(messages):
+        # A missing timestamp is stored as acceptance time. Sorting it independently
+        # could move a user behind their own historical reply or split a tool exchange.
+        turns = []
+        for message in messages:
+            if not turns or message["role"] == "user":
+                turns.append([])
+            turns[-1].append(message)
+        turns.sort(
+            key=lambda turn: min(
+                (m["chat_time"] for m in turn if m["message_id"] not in missing_times), default=now
+            )
+        )
+        messages = [message for turn in turns for message in turn]
     if reply_names:
         _strip_tool_replies(messages, reply_names, prior_tools)
     return [messages]
