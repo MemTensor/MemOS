@@ -34,6 +34,7 @@ class FormationRun:
                 return None, "FORMATION_REJECTED"
             data = owner["organize_result"]
             self.hot = (data.get("s4_hot") or {}).get("keys", [])
+            self.hot_until = (data.get("s4_hot") or {}).get("until")
             plan = data.get("formation_plan")
             if not plan or plan["attachment"] != self.attachment:
                 return None, "FORMATION_CONFLICT"

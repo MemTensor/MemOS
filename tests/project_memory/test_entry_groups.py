@@ -95,3 +95,31 @@ def test_stale_deletion_and_opposition_do_not_split_or_revive():
         frozenset(["obsolete", "opposed"]),
         frozenset(["remove"]),
     }
+
+
+def test_contended_family_does_not_delay_independent_retry():
+    from memos.project_memory.entry_hot import carry_deferred, counts, defer_groups, registration
+
+    changes = {
+        "draft_entries": {
+            k: {"kind": "decision", "episode_id": "ep", "entries": [k]} for k in "abc"
+        }
+    }
+    failures = [
+        {"entry_type": "decision", "entry_ids": ids, "roots": [root], "reason": "version_conflict"}
+        for ids, root in [(["a", "b"], "one"), (["c"], "two")]
+    ]
+    hot = registration(changes, failures, 1000)
+    plan = {"staging_episode": {"drafts": [{"draft_id": k} for k in "abc"]}}
+    deferred = defer_groups(plan, hot, {"decision:one"})
+    assert [d.get("committed", False) for d in plan["staging_episode"]["drafts"]] == [
+        True,
+        True,
+        False,
+    ]
+    retry = {"draft_entries": {}}
+    carry_deferred(retry, deferred)
+    assert set(retry["draft_entries"]) == {"a", "b"}
+    later = retry["deferred_failures"]
+    assert counts({"counts": {"a": 2, "b": 2}}, later, [], 0) == {"a": 2, "b": 2}
+    assert registration(retry, later, 1100)["keys"] == ["decision:one"]

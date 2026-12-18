@@ -355,7 +355,10 @@ def _write_topics(
         ],
         updates=[_update(cursor, committed, edit, lanes=lanes) for edit in updates],
     )
-    failures: list[dict] = list(changeset.get("model_failures", ()))
+    failures: list[dict] = [
+        *changeset.get("model_failures", ()),
+        *changeset.get("deferred_failures", ()),
+    ]
     if lanes:
         failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates))
         _file_staged_decisions(cursor, changeset, scoped, change_set)
@@ -861,13 +864,15 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
 
 
 def _partial(cursor, plan, changes, failures, owner, field, now=None):
-    from .entry_hot import targets
+    from .entry_hot import registration
     from .entry_progress import advance_plan
 
     remaining = advance_plan(plan, changes, failures)
     payload = {field: remaining}
     if field == "formation_plan":
-        payload["s4_hot"] = {"keys": targets(failures), "until": now.timestamp() + 1200}
+        payload["s4_hot"] = registration(
+            changes, failures, changes.get("hot_until") or now.timestamp() + 1200
+        )
     cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
     return {
         "topic_ids": [],
