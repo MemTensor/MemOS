@@ -732,6 +732,41 @@ def test_lifespan_reuses_the_shared_database(service):
         assert app.state.project_retrieval.store.db is service.store.db
 
 
+def test_parallel_episode_reads_share_a_snapshot(service, monkeypatch):
+    """A commit between text and vector SQL must not change the second read's view."""
+    from threading import Barrier, Event
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
+    store = service.store
+    text = store.db.search_episodes_by_fulltext
+    vector = store.db.search_episodes_by_embedding
+    started = Barrier(2, timeout=2)
+    committed = Event()
+    backends = set()
+
+    def lexical(cur, *args, **kwargs):
+        backends.add(cur.connection.get_backend_pid())
+        started.wait()
+        hits = text(cur, *args, **kwargs)
+        with sql(store) as writer:
+            writer.execute("UPDATE episodes SET episode_summary='changed' WHERE id='ep'")
+        committed.set()
+        return hits
+
+    def semantic(cur, *args, **kwargs):
+        backends.add(cur.connection.get_backend_pid())
+        started.wait()
+        assert committed.wait(2)
+        return vector(cur, *args, **kwargs)
+
+    monkeypatch.setattr(store.db, "search_episodes_by_fulltext", lexical)
+    monkeypatch.setattr(store.db, "search_episodes_by_embedding", semantic)
+    (hit,) = store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
+    assert len(backends) == 2
+    assert hit["relativity"] == 1.0
+    assert hit["content"] == "release summary"
+
+
 def test_project_search_latency(client, service):
     """In-process HTTP p95 for 10,000 topic headers with a deterministic query vector."""
     with sql(service.store) as cur:
