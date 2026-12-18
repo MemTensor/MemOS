@@ -156,6 +156,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "staged_reason": staged.get("reason"),
         "staged_at": _parsed(staged.get("at")),
         "staged_attempts": int(staged.get("attempts") or 0),
+        "awaiting_formation": bool(staged.get("awaiting_formation")),
         "moved_to_topic_id": staged.get("moved_to"),
     }
 

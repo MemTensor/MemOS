@@ -247,6 +247,30 @@ def _settled_runtime(store, project_db, hub, **settings):
     return runtime
 
 
+def test_formation_counts_s4_completions_during_planning_in_next_batch(store, project_db):
+    hub = _staging_hub(cluster=False)
+    runtime = _settled_runtime(store, project_db, hub, formation_count=2)
+    write = hub.write.side_effect
+    batches = []
+
+    def interleave(scope, prompt, inputs):
+        if scope == "episode.formation":
+            batches.append(len(inputs["episodes"]))
+            if len(batches) == 1:
+                for user in ("carol", "dan"):
+                    _add(runtime, user, "Use a 30 second pool timeout.", run=False)
+                runtime.acceptance.close_open("test")
+                _drain(runtime)
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = interleave
+    assert runtime.form_space("test")["ran"]
+    assert store.staged_count("test") == 4
+    assert runtime.form_space("test")["ran"]
+    assert batches == [2, 4]
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
+
+
 def test_forced_flush_does_not_age_unclustered_episodes(store, project_db):
     runtime = _settled_runtime(store, project_db, _staging_hub(cluster=False))
     for _ in range(4):

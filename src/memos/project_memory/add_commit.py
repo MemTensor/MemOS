@@ -648,6 +648,9 @@ def _finalize_episode(
             "reason": stage["reason"],
             "at": now.isoformat(),
             "attempts": update.get("attempts", 0),
+            # A concurrent Formation can advance the Space clock past this S4 commit.
+            # Only _write_staged_updates for a batch containing this Episode clears it.
+            "awaiting_formation": not update,
             "moved_to": None,
         }
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
@@ -703,7 +706,7 @@ def _receipt_moved(
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
-    """A new Formation version; Episodes staged at or before `now` are no longer counted."""
+    """Advance the Formation version and the interval clock for this Space."""
     cursor.execute(sql.ADVANCE_FORMATION, (now, space))
 
 
