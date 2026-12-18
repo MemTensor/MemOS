@@ -20,6 +20,12 @@ from typing import Any
 
 RETRY_SECONDS = 600
 
+_LANGUAGE = (
+    "Infer the language only from the user's wording and grammar. Ignore the assistant "
+    "digest, instructions, examples, code and labels. Shared characters alone do not "
+    "identify a language. Before returning, silently check and correct all generated prose."
+)
+
 GRANULARITY = (
     "A gold_work is one concrete, independently deliverable piece of work (a feature, API, "
     "config option, rule, release step or document). Two Turns belong to different works "
@@ -158,6 +164,9 @@ def propose_prompt(task: str, turns: list[dict[str, Any]], groups: dict[str, Any
         "'<task-prefix>-<work-slug>' reusing the existing prefix style), new_work_why for new "
         "slugs, memory_worthy, and a one-sentence reason. Keep labels consistent across the "
         "trajectories: the same work in two trajectories gets the same label.",
+        "Write reason and new_work_why in the language of the user's input for each Turn. "
+        "For mixed text follow the main USER request. Preserve JSON keys and slugs.",
+        _LANGUAGE,
         'Reply with JSON only: {"labels": [{"turn_id": "...", "gold_work": "...", '
         '"new_work_why": "...", "memory_worthy": true, "reason": "..."}]}',
     ]
@@ -186,6 +195,10 @@ def conflicts_prompt(task: str, turns: list[dict[str, Any]]) -> str:
         "different API shape or names, opposite rule). A later Turn that only adds detail, "
         "fixes the assistant's implementation, or restates the same requirement is NOT a "
         "conflict. Quote each Turn verbatim and briefly.",
+        "Write item and why in the language of the user's input for each conflict. If the "
+        "language varies, follow the latest relevant user request. Preserve all identifiers, "
+        "JSON keys and verbatim statements in their original form.",
+        _LANGUAGE,
         'Reply with JSON only: {"conflicts": [{"gold_work": "...", "item": "...", '
         '"turn_ids": ["..."], "statements": {"turn_id": "quote"}, "why": "..."}]}',
     ]

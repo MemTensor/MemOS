@@ -277,6 +277,44 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
     assert job.drafts[0].model_dump(mode="json")["content"] == "新"
 
 
+def test_timeline_repair_and_judge_receive_the_users_original_request():
+    from memos.project_memory.judge import Answer
+
+    draft = {
+        "kind": "timeline",
+        "draft_id": "d",
+        "content": "Chart created.",
+        "quote": "The latency chart was created.",
+        "source_refs": [{"message_id": "answer"}],
+    }
+    episode = {"id": "episode", "drafts": [draft], "user_language_sample": "Now publish it."}
+    data = {
+        "topic_plan": {"staging_episode": episode},
+        "retry": {"round": 1, "drafts": [{"draft_id": "d", "reason": "unsupported"}]},
+    }
+    hub = RepairHub({"draft": {"content": draft["quote"]}})
+    hub.judge = Mock(
+        side_effect=lambda scope, state, questions: {key: Answer(key, "yes") for key in questions}
+    )
+    step = _step(ExtractStep, hub)
+    request = "Draw a latency chart."
+    step.store.load_episode.return_value = {
+        "messages": [
+            {"role": "user", "turn_id": "1", "message_id": "ask", "content": request},
+            {
+                "role": "assistant",
+                "turn_id": "1",
+                "message_id": "answer",
+                "content": draft["quote"],
+            },
+            {"role": "user", "turn_id": "2", "message_id": "next", "content": "Now publish it."},
+        ]
+    }
+    step.work(_job(organize_result=JsonPart.model_validate(data)))
+    assert hub.calls[0][1]["user_language_sample"] == request
+    assert hub.judge.call_args.args[1]["drafts"][0]["user_language_sample"] == request
+
+
 def test_experience_repair_only_accepts_extracted_card_fields():
     card = {"task": "导出", "problem": "超时", "apply_steps": "1. 分批导出"}
     draft = {"kind": "experience", "content": "分批导出", "quote": "分批导出", "card": card}
@@ -298,12 +336,36 @@ def test_same_decision_draft_on_two_topics_retains_each_operation(monkeypatch):
     second = deepcopy(plan["assignments"][0])
     second["topic"]["id"] = "second"
     plan["assignments"].append(second)
+    plan["entry_routes"] = {"draft": ["topic", "second"]}
     written = prepare_merge(None, plan)["draft_entries"]
     first, last = written["draft"]["entries"]
     _mark_committed(plan, {"draft"}, written, {first})
     one, two = [a["episodes"][0]["drafts"][0] for a in plan["assignments"]]
     assert one["retry_entry_ids"] == [first] and one["committed_entry_ids"] == [last]
     assert two["committed"]
+
+
+def test_pre_routing_retry_does_not_lose_the_second_decision_write(monkeypatch):
+    from copy import deepcopy
+
+    from memos.project_dbs.postgres_writer import stable_entry_id
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_add_merge import plan_for
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    plan = plan_for({"kind": "decision", "content": "Use eight slots"})
+    first = plan["assignments"][0]
+    second = deepcopy(first)
+    second["topic"]["id"] = "second"
+    plan["assignments"].append(second)
+    # This job started before entry_routes existed. S4 already wrote the first copy.
+    first["episodes"][0]["drafts"][0]["committed"] = True
+    pending = stable_entry_id("decision", "second:draft")
+    second["episodes"][0]["drafts"][0].update(
+        committed=False, committed_entry_ids=[stable_entry_id("decision", "topic:draft")]
+    )
+    written = prepare_merge(None, plan)["draft_entries"]
+    assert written["draft"]["owners"] == {"second": [pending]}
 
 
 def test_unknown_write_failure_cannot_end_successfully(monkeypatch):

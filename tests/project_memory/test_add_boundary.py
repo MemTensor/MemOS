@@ -159,12 +159,14 @@ def test_boundary_prompts_use_the_available_evidence_for_each_direction():
     judge_switch(judge, TURNS[:1], PREVIOUS_TURN)
     judge_continuation(judge, TURNS[:1], PREVIOUS)
     _, switch, questions = judge.calls[0]
-    assert "Agent 主动提出" in switch["rule"]
-    assert "独立验收" in switch["rule"]
+    assert "unsolicited Agent suggestion" in switch["rule"]
+    assert "independent acceptance" in switch["rule"]
     question = questions["t0"]["instructions"]
-    assert "等于 0" in question and "换题答 yes" in question
+    assert "equals 0" in question and "yes for a switch" in question
     _, continuation, questions = judge.calls[1]
     assert continuation["rule"] == switch["rule"]
     assert set(continuation["previous"]) == {"summary", "topic_name"}
     question = questions["continues"]["instructions"]
-    assert "延续答 yes" in question and "summary" in question and "末轮" not in question
+    assert (
+        "yes for continuation" in question and "summary" in question and "last turn" not in question
+    )

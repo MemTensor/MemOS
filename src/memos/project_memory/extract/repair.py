@@ -36,17 +36,22 @@ _EDITABLE = (
 )
 
 
-def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
+def repair_draft(
+    hub: ModelHub | None, draft: dict, reason: str, *, user_language_sample: str = ""
+) -> dict:
     """One draft with the problem behind `reason` fixed; the draft itself when it cannot be."""
     if hub is None:
         return draft
     prompt = REPAIR if draft.get("kind") == "decision" and all_decisions() else DRAFT_REPAIR
+    inputs = {"draft": draft, "reason": reason}
+    if prompt == DRAFT_REPAIR and user_language_sample:
+        inputs["user_language_sample"] = user_language_sample
     if draft.get("kind") == timeline.KIND:
         prompt = prompt.replace(
-            "## 规则",
-            "## 规则\n" + timeline.CONTENT_RULE + "\n沿用原 content 的语种，quote 保持原文。",
+            "## Rules",
+            "## Rules\n" + timeline.CONTENT_RULE + "\nKeep the original quote.",
         )
-    reply = hub.write("draft.repair", prompt, {"draft": draft, "reason": reason})
+    reply = hub.write("draft.repair", prompt, inputs)
     fixed = reply.get("draft") if isinstance(reply, dict) else None
     if not isinstance(fixed, dict):
         return draft
@@ -71,7 +76,7 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
         return draft
     if draft.get("kind") == timeline.KIND:
         original = draft["content"]
-        if quote != draft["quote"] or timeline_checks.invalid_content(content, original, quote):
+        if quote != draft["quote"] or timeline_checks.invalid_content(repaired):
             return draft
         if content != original:
             judge = getattr(hub, "judge", None)
@@ -79,7 +84,9 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
                 return draft
             answers = judge(
                 gates.TIMELINE_SCOPE,
-                gates.timeline_state([repaired], {draft["draft_id"]: original}),
+                gates.timeline_state(
+                    [repaired], {draft["draft_id"]: user_language_sample or original}
+                ),
                 gates.timeline_questions([repaired]),
             )
             if gates.drop_timeline(answers, repaired):

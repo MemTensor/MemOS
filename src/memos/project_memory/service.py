@@ -9,7 +9,7 @@ from memos.project_dbs.exceptions import SpaceNotFoundError
 from memos.project_dbs.item import AddStage, add_status
 
 from .add_metrics import task_metrics
-from .types import Space
+from .types import EvalEpisodeStatus, EvalTaskStatus, Space
 
 
 if TYPE_CHECKING:
@@ -84,6 +84,18 @@ class ProjectMemoryService:
         return None
 
     # ═════════════════════════════════ 任务状态 ════════════════════════════════
+
+    def eval_task_status(self, task_id: str) -> EvalTaskStatus:
+        """Read all stages in one snapshot without the Add receipt or usage calculations."""
+        jobs = self.project_db.get_task_jobs(task_id)
+        if not jobs:
+            raise LookupError(f"Task {task_id} not found")
+        return EvalTaskStatus(
+            task_id=task_id,
+            episodes=[
+                EvalEpisodeStatus(episode_id=job.episode_id, stage=job.stage) for job in jobs
+            ],
+        )
 
     def task_status(self, task_id: str) -> dict[str, Any] | None:
         """get/status: the project-memory status of a Task; None when it is unknown.
