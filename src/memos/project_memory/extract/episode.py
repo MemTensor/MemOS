@@ -20,11 +20,13 @@ from memos.project_memory.add_evidence import (
     anchor_keys,
     collect_anchors,
     statement_key,
+    timeline_order,
     unwitnessed_tokens,
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions, enabled_entry_types
 from memos.project_memory.judge import ModelError
+from memos.project_memory.types import time_key
 
 from . import decision, experience, gates, reading, summary, timeline, timeline_checks
 from .common import (
@@ -298,12 +300,16 @@ def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tup
 
 def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
     """De-duplicate the complete Episode before repeated reports can qualify a new Topic."""
-    seen = {statement_key(d) for d in drafts if d["kind"] == "decision"}
+    decisions = {statement_key(d) for d in drafts if d["kind"] == "decision"}
+    # Model output and concurrent window completion need not follow the sources.
+    progress = iter(sorted((d for d in drafts if d["kind"] == "timeline"), key=timeline_order))
+    previous = None
     kept = []
     for draft in drafts:
         if draft["kind"] == "timeline":
+            draft = next(progress)
             key = statement_key(draft)
-            if key in seen:
+            if key in decisions or key == previous:
                 notes.append(
                     {
                         "kind": "timeline",
@@ -313,7 +319,7 @@ def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
                     }
                 )
                 continue
-            seen.add(key)
+            previous = key
         kept.append(draft)
     return kept
 
@@ -440,6 +446,18 @@ def extract_episode(
     if not messages or all(_GREETING.fullmatch(m.get("content") or "") for m in messages):
         return result
 
+    # Previous is linked by upload sequence. A completely newer Episode cannot
+    # supply context, evidence or a running summary for a historical backfill.
+    previous = episode.get("previous") or {}
+    latest = max(time_key(m.get("chat_time")) for m in messages)
+    previous_start = min(
+        (time_key(m.get("chat_time")) for m in previous_messages),
+        default=time_key(previous.get("first_chat_time")),
+    )
+    if latest != float("-inf") and previous_start > latest:
+        previous_messages = []
+        previous = {}
+
     # The Agent's notes are a separate input only while experience is extracted at all.
     agent_notes = experience_notes(messages) if "experience" in enabled else []
     prior = _input_rows(previous_messages, [])
@@ -450,7 +468,7 @@ def extract_episode(
         _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})
     )
     previous_summary = cut_at_sentence(
-        str((episode.get("previous") or {}).get("episode_summary") or ""),
+        str(previous.get("episode_summary") or ""),
         LIMITS.episode_summary,
     )[0]
     base_inputs: dict[str, Any] = {}

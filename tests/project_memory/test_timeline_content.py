@@ -190,3 +190,82 @@ def test_same_subject_can_reach_multiple_stages():
         }
     )
     assert len(_extract(writer, "请跟进评审。", quote)["drafts"]) == 2
+
+
+def test_repeated_state_after_an_intervening_change_survives_extraction_and_merge():
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_add_merge import plan_for
+
+    events = ["发布任务已暂停。", "发布任务已恢复。", "发布任务已暂停。", "发布任务已暂停。"]
+    messages = [row("u", "user", "请汇报进度。", message_seq=1)]
+    drafts = []
+    for i, text in enumerate(events, 2):
+        messages.append(row(str(i), "assistant", text, message_seq=i))
+        drafts.append({"kind": "timeline", "message_id": str(i), "content": text, "quote": text})
+    writer = Writer({"episode_summary": "发布任务已暂停。", "drafts": drafts[::-1]})
+    result = extract_episode(writer, {"id": "episode"}, messages, entry_types={"timeline"})
+    assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["2", "3", "4"]
+    plan = plan_for({})
+    plan["assignments"][0]["episodes"][0]["drafts"] = result["drafts"]
+    topic = prepare_merge(writer, plan)["topics"][0]["topic"]
+    assert [r["content"] for r in topic["timeline"]] == events[:3]
+    assert [r["message_seq"] for r in topic["timeline"]] == [2, 3, 4]
+
+
+def test_late_turns_reach_timeline_in_chat_order_with_message_times():
+    messages = [
+        row(
+            "u2", "user", "跟进发布", turn_id="u2", message_seq=1, chat_time="2026-12-10T10:00:00Z"
+        ),
+        row(
+            "r2",
+            "assistant",
+            "服务已恢复。",
+            turn_id="u2",
+            message_seq=2,
+            chat_time="2026-12-10T10:10:00Z",
+        ),
+        row(
+            "u1", "user", "发布进度", turn_id="u1", message_seq=3, chat_time="2026-12-10T09:00:00Z"
+        ),
+        row(
+            "r1",
+            "assistant",
+            "服务已暂停。",
+            turn_id="u1",
+            message_seq=4,
+            chat_time="2026-12-10T09:15:00Z",
+        ),
+    ]
+    writer = Writer({"episode_summary": "发布进度", "drafts": []})
+    extract_episode(writer, {"id": "ep"}, messages, entry_types={"timeline"})
+    (inputs,) = writer.inputs(timeline.SCOPE)
+    assert [r["id"] for r in inputs["episode"]] == ["u1", "r1", "u2", "r2"]
+    assert inputs["episode"][1]["chat_time"] == messages[3]["chat_time"]
+    assert messages[0]["message_seq"] == 1
+
+
+@pytest.mark.parametrize(
+    "text", ["下载链接延长至 48 小时的方案不采用。", "The 48-hour proposal was rejected."]
+)
+def test_rejected_proposal_alone_is_not_a_delivery(text):
+    result = _extract(Writer(_output(text, text)), "请跟进。" if "方案" in text else "Check.", text)
+    assert not result["drafts"]
+    assert result["draft_notes"][0]["reason"] == "timeline_repeats_decision"
+
+
+def test_backfilled_episode_does_not_use_a_newer_episode_as_its_past():
+    writer = Writer({"episode_summary": "服务已暂停。", "drafts": []})
+    previous = row("future", "user", "服务已恢复。", chat_time="2026-12-01T10:00:00Z")
+    messages = [row("old", "user", "服务已暂停。", chat_time="2026-12-01T09:00:00Z")]
+    extract_episode(
+        writer,
+        {"id": "older", "previous": {"episode_summary": "服务已恢复。"}},
+        messages,
+        [previous],
+        entry_types={"timeline"},
+    )
+    for scope in ("episode.summary", timeline.SCOPE):
+        (inputs,) = writer.inputs(scope)
+        assert not inputs.get("prior")
+        assert not inputs.get("previous_summary")

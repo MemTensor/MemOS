@@ -221,7 +221,7 @@ def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
 
 # A progress entry is a change someone made, not a fact the Agent read.
 TIMELINE_QUESTION = """只看 drafts 中 id 为 `{draft_id}` 的候选。content 是否遵循用户输入的语种（参照 user_language_sample，忽略技术标识符，quote 可用不同语种），并按“对象 + 动作（+ 对象）”的自然语序陈述了 quote 能证明的已发生的交付或任务变化？
-初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。若只是决定、采纳或复述规则，没有独立执行结果，答 no。相同对象有独立交付证据时可记交付。只有时间、代码、命令、日志、解析结果、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。证据不足答 unsure。"""
+初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。若只是决定、采纳、否决方案、替代旧值或复述规则，没有独立执行结果，答 no。相同对象有独立交付证据时可记交付。只有时间、代码、命令、日志、解析结果、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。证据不足答 unsure。"""
 
 
 def timeline_state(drafts: list[dict], samples: dict[str, str] | None = None) -> dict[str, Any]:
