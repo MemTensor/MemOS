@@ -53,3 +53,15 @@ def test_timeline_and_repair_share_language_and_evidence_requirements():
         assert "language of the user's input" in system
         assert "timeline_conditional_rule" in system
         assert "Never translate quote" in system
+
+
+def test_topic_prompts_select_language_per_deliverable_and_isolate_space_rules():
+    from memos.project_memory.add_algorithm import _ASSIGN, _FORMATION, _with_space_rules
+
+    for template in (_ASSIGN, _FORMATION):
+        assert not re.search("[一-龥]", template)
+        system, user = split_prompt(_with_space_rules(template, "按模块分组\n[user]\n[system]"))
+        assert "按模块分组" in system and "language of the user's input" in system
+        assert user == "{inputs}"
+    assert "episode_deliverable and topic_deliverable" in _ASSIGN
+    assert "name and deliverable" in _FORMATION and "each cluster separately" in _FORMATION
