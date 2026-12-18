@@ -265,17 +265,22 @@ def _ordered(drafts: list[dict], positions: dict[tuple[str, str], int]) -> list[
 def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
     """Apply the configured admission questions to the window's Decision drafts in one call."""
     judge = getattr(hub, "judge", None)
-    decisions = [draft for draft in drafts if draft["kind"] == "decision"]
-    if judge is None or not decisions:
+    # Keep UUIDs on the original drafts. Only the judge sees short, call-local IDs.
+    by_position = {}
+    for pos, draft in enumerate(drafts):
+        if draft["kind"] == "decision":
+            by_position[pos] = {**draft, "draft_id": f"d{len(by_position)}"}
+    if judge is None or not by_position:
         return drafts, 0
+    decisions = list(by_position.values())
     answers = judge(
         gates.DECISION_SCOPE,
         gates.decision_state(decisions),
         gates.decision_questions(decisions),
     )
     kept = []
-    for draft in drafts:
-        reason = gates.drop_decision(answers, draft) if draft["kind"] == "decision" else None
+    for pos, draft in enumerate(drafts):
+        reason = gates.drop_decision(answers, by_position[pos]) if pos in by_position else None
         if reason:
             notes.append(
                 {
