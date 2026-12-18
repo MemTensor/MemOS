@@ -16,6 +16,8 @@ from memos.project_memory.decision_prompts import REPAIR
 from memos.project_memory.prompts import DRAFT_REPAIR
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
+from . import gates, timeline, timeline_checks
+
 
 if TYPE_CHECKING:
     from memos.project_memory.judge import ModelHub
@@ -39,6 +41,11 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
     if hub is None:
         return draft
     prompt = REPAIR if draft.get("kind") == "decision" and all_decisions() else DRAFT_REPAIR
+    if draft.get("kind") == timeline.KIND:
+        prompt = prompt.replace(
+            "## 规则",
+            "## 规则\n" + timeline.CONTENT_RULE + "\n沿用原 content 的语种，quote 保持原文。",
+        )
     reply = hub.write("draft.repair", prompt, {"draft": draft, "reason": reason})
     fixed = reply.get("draft") if isinstance(reply, dict) else None
     if not isinstance(fixed, dict):
@@ -62,4 +69,19 @@ def repair_draft(hub: ModelHub | None, draft: dict, reason: str) -> dict:
         return draft
     if not isinstance(quote, str) or not quote.strip():
         return draft
+    if draft.get("kind") == timeline.KIND:
+        original = draft["content"]
+        if quote != draft["quote"] or timeline_checks.invalid_content(content, original, quote):
+            return draft
+        if content != original:
+            judge = getattr(hub, "judge", None)
+            if judge is None:
+                return draft
+            answers = judge(
+                gates.TIMELINE_SCOPE,
+                gates.timeline_state([repaired], {draft["draft_id"]: original}),
+                gates.timeline_questions([repaired]),
+            )
+            if gates.drop_timeline(answers, repaired):
+                return draft
     return repaired

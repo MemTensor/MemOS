@@ -128,7 +128,7 @@ def test_truncation_preserves_original_and_revalidates_anchor_source():
     ]
     writer = Writer({"episode_summary": "", "drafts": []})
     result = extract_episode(writer, {"id": "episode"}, messages, input_budget=300)
-    serialized = json.dumps(writer.calls[0][1])
+    serialized = json.dumps(writer.inputs("episode.extract.experience")[0])
     assert "src/cache.py" in serialized
     assert len(serialized) < 1500
     assert result["input_truncations"]
@@ -241,16 +241,21 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
             "quote": "把连接池设成 8 个连接",
         }],
     }  # fmt: skip
-    judge = SoftJudge(
-        output,
-        {
-            "episode.quote.semantic.decision": {
+
+    def decide(scope, state, questions):
+        if scope == "episode.quote.semantic.decision":
+            return {
                 "same": Answer("same", "yes"),
                 "field": Answer("field", "/content"),
             }
-        },
-    )
+        if scope == "episode.gate.decision":
+            return {
+                k: Answer(k, "yes" if k.startswith(("statement:", "authorize:")) else "no")
+                for k in questions
+            }
+        return {}
 
+    judge = GateJudge(output, decide)
     (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
 
     assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
@@ -260,7 +265,8 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
     assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
 
 
-def test_a_missing_value_the_model_confirms_is_not_replaced():
+def test_a_missing_value_the_model_confirms_is_not_replaced(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
     output = {
         "episode_summary": "超时时间",
@@ -299,7 +305,8 @@ def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
     assert draft["card"]["validation_witnessed"] is True
 
 
-def test_unwitnessed_value_falls_back_to_the_source_words():
+def test_unwitnessed_value_falls_back_to_the_source_words(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     writer = Writer(
         {
             "episode_summary": "调整池容量",
@@ -353,7 +360,8 @@ def test_adoption_requires_a_prior_assistant_proposal(role):
     assert result["dropped_drafts"] == 1
 
 
-def test_extraction_prompt_preserves_the_source_numeral_and_unit():
+def test_extraction_prompt_preserves_the_source_numeral_and_unit(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     quote = "重试次数限制为三次"
     current = row("member", "user", quote)
     later = row("assistant", "assistant", "限制为 3 次", chat_time="2026-11-19T09:01:00+08:00")
@@ -730,8 +738,10 @@ def test_experience_validation_is_witnessed_by_the_whole_episode(validation, wit
     assert draft["card"]["validation_witnessed"] is witnessed
 
 
-def test_example_value_from_the_same_turn_reply_keeps_the_decision():
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_example_value_from_the_same_turn_reply_keeps_the_decision(monkeypatch, mode):
     """v3 t_ledger_loc: the member names the rule, the Agent gives the example file name."""
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     member = row("ask", "user", "月报结果写到 reports 目录下，按月份命名。", role_id="lin")
     reply = row("reply", "assistant", "月报结果写到 reports/ 下，文件名按月份，比如 2026-10.txt。")
     output = {
@@ -750,7 +760,12 @@ def test_example_value_from_the_same_turn_reply_keeps_the_decision():
         ],
     }
     (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
-    assert "2026-10.txt" in draft["content"]
+    if mode == "legacy":
+        assert "2026-10.txt" in draft["content"]
+    else:
+        # A later example is not part of the member's original naming requirement.
+        assert draft["content"] == member["content"]
+        assert not draft["agent_citations"]
     assert draft["source_refs"][0]["message_id"] == "ask"
 
 
@@ -905,7 +920,7 @@ def test_parsed_attachment_text_is_extraction_input_and_a_citable_source():
     }
     writer = Writer(output)
     result = extract_episode(writer, {"id": "episode"}, [member])
-    (sent,) = writer.calls[0][1]["episode"]
+    (sent,) = writer.inputs("episode.extract.experience")[0]["episode"]
     assert sent["attachments"] == [
         {
             "source_path": "/attachments/0/text",
@@ -924,13 +939,13 @@ def test_unparsed_attachments_are_not_sent_and_long_ones_are_trimmed_first():
     pending = _with_attachment("not yet", status="pending")
     writer = Writer({"episode_summary": "", "drafts": []})
     extract_episode(writer, {"id": "episode"}, [pending])
-    assert "attachments" not in writer.calls[0][1]["episode"][0]
+    assert "attachments" not in writer.inputs("episode.extract.experience")[0]["episode"][0]
 
     long = _with_attachment("段落。" * 3000)
     reply = row("reply", "assistant", "收到，按规范改。")
     writer = Writer({"episode_summary": "", "drafts": []})
     result = extract_episode(writer, {"id": "episode"}, [long, reply], input_budget=1000)
-    member, agent = writer.calls[0][1]["episode"]
+    member, agent = writer.inputs("episode.extract.experience")[0]["episode"]
     assert len(member["attachments"][0]["text"]) < 3000
     assert agent["content"] == "收到，按规范改。"  # the attachment gave way before the reply
     assert member["content"] == "按附件里的规范做。"
@@ -965,6 +980,26 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     assert result["episode_summary"] == "先按 x 做，再看后续"
     assert result["windows_done"] == 2
     assert result["carry"] == {"unresolved": ["是否采用 x"]}
+
+
+def test_four_messages_split_between_turns_before_trimming_and_resume_with_carry():
+    messages = [
+        row(str(i), role, "正文" * 90, turn_id=f"t{i // 2}", message_seq=i)
+        for i, role in enumerate(["user", "assistant"] * 2)
+    ]
+    writer = Writer({"episode_summary": "正文", "carry": {"unresolved": ["正文"]}, "drafts": []})
+    states = []
+    result = extract_episode(
+        writer, {"id": "e"}, messages, input_budget=300, on_window=states.append
+    )
+    summaries = writer.inputs("episode.summary")
+    assert [[r["id"] for r in s["episode"]] for s in summaries] == [["0", "1"], ["2", "3"]]
+    assert not result["input_truncations"]
+    checkpoint = next(s for s in states if s["windows_done"] == 1)
+    resumed = Writer({"episode_summary": "正文", "drafts": []})
+    extract_episode(resumed, {"id": "e"}, messages, input_budget=300, checkpoint=checkpoint)
+    assert resumed.inputs("episode.summary") == [summaries[1]]
+    assert summaries[1]["window"]["carry"] == {"unresolved": ["正文"]}
 
 
 def test_an_episode_without_messages_has_no_window():
@@ -1364,7 +1399,66 @@ def test_a_question_is_not_kept_as_a_settled_statement():
     assert [note["reason"] for note in result["draft_notes"]] == ["not_a_decision_statement"]
 
 
-def test_a_conclusion_the_member_did_not_authorize_is_dropped():
+@pytest.mark.parametrize("value", ["30 seconds", "30000ms", "3.5%"])
+def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    first = row("m1", "user", f"All APIs use {value}.", turn_id="t1")
+    final = row(
+        "m2",
+        "user",
+        "支付 API 超时时间改为 60 秒。",
+        turn_id="t2",
+        chat_time="2026-11-19T09:01:00+08:00",
+    )
+    content = f"Payment APIs use 60 seconds. Other APIs keep {value}."
+    group = {
+        "kind": "decision",
+        "message_id": "m2",
+        "rules": [
+            {
+                "content": content,
+                "quote": final["content"],
+                "context": [{"message_id": "m1", "quote": first["content"]}],
+            }
+        ],
+    }
+
+    def decide(scope, state, questions):
+        if scope != "episode.gate.decision":
+            return {}
+        return {k: Answer(k, "yes" if k.startswith("statement:") else "no") for k in questions}
+
+    judge = GateJudge({"episode_summary": "API timeouts", "drafts": [group]}, decide)
+    result = extract_episode(judge, {"id": "e"}, [first, final], entry_types=["decision"])
+    (draft,) = result["drafts"]
+    assert draft["content"] == content
+    assert draft["quote"] == final["content"]
+    assert all(scope != "episode.content.witnessed.decision" for scope, *_ in judge.asked)
+    ((state, gate),) = [
+        (state, q) for scope, state, q in judge.asked if scope == "episode.gate.decision"
+    ]
+    assert state["drafts"][0]["supporting_sources"][0]["quote"] == first["content"]
+    assert {key.split(":")[0] for key in gate} == {"statement", "temporary", "preference"}
+
+
+@pytest.mark.parametrize("identifier", ["PG17", "src/cache.py"])
+def test_space_decision_still_checks_identifiers(monkeypatch, identifier):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    quote = "Set the timeout to 30 seconds."
+    item = {
+        "kind": "decision",
+        "message_id": "m",
+        "quote": quote,
+        "content": f"Set the {identifier} timeout to 30 seconds.",
+    }
+    writer = Writer({"episode_summary": quote, "drafts": [item]})
+    result = extract_episode(writer, {"id": "e"}, [row("m", "user", quote)])
+    assert result["drafts"][0]["content"] == quote
+    assert result["draft_notes"][0]["unwitnessed"] == [identifier]
+
+
+def test_a_conclusion_the_member_did_not_authorize_is_dropped(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     # The member asks for an unrelated cleanup; the conclusion only appears in the Agent reply.
     member = row(
         "ask", "user", "探针相关的删除吧，然后原来的两个目录移动到对的地方。", role_id="alice"
@@ -1516,9 +1610,12 @@ def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
 
 
 @pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
-def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind, mode, monkeypatch):
+    from memos.project_memory import decision_prompts
     from memos.project_memory.extract import soft
 
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     questions = {}
 
     def judge(scope, state, specs):
@@ -1529,6 +1626,10 @@ def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
     soft.content_witnessed(judge, "发布 20%", "测试 20%", ["20%"], kind)
     quote = questions["same"]["question"]
     content = questions["faithful"]["question"]
+    if kind == "decision" and mode == "all":
+        assert quote == decision_prompts.SAME_QUOTE
+        assert content == decision_prompts.SUPPORTED_VALUES.format(missing="20%")
+        return
     assert "已提交" in quote and "发布 20%" in content
     if kind == "timeline":
         assert "提交与合并" in quote and "不同验证范围" in content
@@ -1598,3 +1699,137 @@ def test_why_uses_only_verified_context_in_the_existing_experience_gate(verdict)
     (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
     assert draft["card"]["why"] == (raw["card"]["why"] if verdict == "yes" else None)
     assert sum(scope == "episode.gate.experience" for scope, _, _ in hub.asked) == 1
+
+
+def test_shortened_experience_quotes_restore_only_the_main_quote():
+    output = _experience_output()
+    draft = output["drafts"][0]
+    draft["quote"] = "检查 [a]+ …[省略]… (完成)."
+    short = "run [ok] …[省略]… 12 passed"
+    draft["card"].update(validation=short, status="verified")
+    messages = _experience_rows()
+    messages[1]["content"] = "前缀检查 [a]+\n" + "甲" * 2000 + "\n(完成).后缀"
+    messages[2]["content"] = "run [ok]\n" + "a" * 2000 + "\n12 passed"
+    hub = GateJudge(output, lambda *_: {})
+    result = extract_episode(
+        hub, {"id": "e"}, messages, input_budget=350, entry_types={"experience"}
+    )
+    (saved,) = result["drafts"]
+    assert saved["quote"] == messages[1]["content"][2:-2]
+    ref = saved["source_refs"][0]
+    assert messages[1]["content"][ref["start"] : ref["end"]] == saved["quote"]
+    assert saved["card"]["validation"] == short
+    assert saved["card"]["validation_witnessed"]
+    assert not any(
+        scope.startswith(("episode.quote", "episode.experience.validation"))
+        for scope, *_ in hub.asked
+    )
+
+
+def test_gate_includes_original_source_when_why_is_absent():
+    output = _experience_output()
+    output["drafts"][0]["context"] = [{"message_id": "ask", "quote": "先查连接池"}]
+    messages = _experience_rows()
+    messages[1]["content"] += "x" * 900
+    hub = GateJudge(output, lambda *_: {})
+    extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})
+    (gate,) = [(s, q) for scope, s, q in hub.asked if scope == "episode.gate.experience"]
+    (item,) = gate[0]["drafts"]
+    assert item["message"] == messages[1]["content"][:800]
+    assert item["context"] == ["先查连接池"]
+    assert item["quote"] == output["drafts"][0]["quote"]
+    assert len(gate[1]) == 1
+    assert "尚未验证" in next(iter(gate[1].values()))["question"]
+
+
+@pytest.mark.parametrize("role", ["tool", "assistant", "user"])
+def test_user_confirmation_requires_member_source(role):
+    output = _experience_output()
+    output["drafts"][0]["card"].update(
+        signal="user", validation="我确认修复有效", status="verified"
+    )
+    messages = [*_experience_rows(), row("confirmation", role, "我确认修复有效")]
+    hub = GateJudge(output, lambda *_: {})
+    (draft,) = extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})["drafts"]
+    assert draft["card"]["validation_witnessed"] is (role == "user")
+    assert not any(s == "episode.experience.validation" for s, *_ in hub.asked)
+
+
+def test_omission_match_requires_one_pair_in_a_single_clipped_field():
+    from memos.project_memory.add_evidence import omitted_spans
+
+    quote = "a+ …[省略]… c?"
+    assert omitted_spans("xa+\n.b\nc?y", quote) == [(1, 9)]
+    for text in ("a+ b c? c?", "a+ a+ b c?", "aaa b c?", "c? b a+"):
+        assert len(omitted_spans(text, quote)) != 1
+    assert not omitted_spans("a+b c?", "…[省略]… c?")
+    assert not omitted_spans("a+b c?", "a+ …[省略]…")
+
+
+def test_validation_does_not_join_messages_or_guess_between_clipped_sources():
+    from memos.project_memory.extract.common import _witness_validations
+
+    ms = [
+        row("l", "tool", "left"),
+        row("r", "tool", "right"),
+        row("a", "tool", "start 1 end"),
+        row("b", "tool", "start 2 end"),
+    ]
+    cards = [
+        {"kind": "experience", "draft_id": str(i), "card": {"validation": s, "signal": "test"}}
+        for i, s in enumerate(["left right", "start …[省略]… end", "start 1 end"])
+    ]
+    _witness_validations(cards, ms, truncated={"a", "b"})
+    assert [d["card"]["validation_witnessed"] for d in cards] == [False, False, True]
+    _witness_validations(cards, ms, truncated=set())
+    assert not cards[1]["card"]["validation_witnessed"]
+
+
+def test_validation_fallback_uses_late_evidence_and_one_shared_budget():
+    from memos.project_memory.extract.common import _witness_validations
+
+    left = "passed test_connection_one"
+    right = "passed test_connection_two"
+    messages = [
+        row("head", "assistant", "early context " + "x" * 8000),
+        row("one", "tool", "first result " + left + " " + "y" * 8000),
+        row("two", "tool", "second result " + right + " " + "z" * 8000),
+    ]
+    cards = [
+        {
+            "kind": "experience",
+            "draft_id": str(i),
+            "card": {"validation": v, "signal": "test", "apply_steps": "check pool"},
+        }
+        for i, v in enumerate(
+            [left, left + " …[省略]… " + right, "no match", "second result " + right + " extra"]
+        )
+    ]
+    calls = []
+
+    def judge(scope, state, questions):
+        calls.append((scope, state, questions))
+        return {k: Answer(k, "yes") for k in questions}
+
+    _witness_validations(cards, messages, judge)
+    (call,) = calls
+    assert call[0] == "episode.experience.validation"
+    assert set(call[2]) == {"witnessed:1", "witnessed:2", "witnessed:3"}
+    snippets = call[1]["episode"]
+    assert sum(len(s["text"]) for s in snippets) <= 6000
+    text = " ".join(s["text"] for s in snippets)
+    assert left in text and right in text and "early context" in text
+    assert text.count(right) == 1
+    assert "check pool" in str(call)
+    assert all(d["card"]["validation_witnessed"] for d in cards)
+
+
+def test_validation_context_preserves_distant_hits_in_one_tool_result():
+    from memos.project_memory.extract.soft import _validation_context
+
+    left, right = "run integration suite", "integration suite passed"
+    sources = [("a", "tool", left + "x" * 12000 + right)]
+    excerpts = _validation_context({"d": {"validation": f"{left} …[省略]… {right}!"}}, sources)
+    text = " ".join(item["text"] for item in excerpts)
+    assert left in text and right in text
+    assert len(text) <= 6001

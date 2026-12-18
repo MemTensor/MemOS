@@ -34,6 +34,7 @@ from memos.project_dbs.exceptions import VersionConflictError as StorageVersionC
 from memos.project_dbs.item import AddOutcome, TopicChangeSet, TopicUpdate
 from memos.project_dbs.postgres_writer import (
     experience_content,
+    refresh_topic_ranks,
     write_change_set,
     write_unfiled_entries,
 )
@@ -42,13 +43,15 @@ from .add_evidence import message_witnesses, text_at
 from .add_layout import aware_time, current_schema, load_space_topics, mark_topics, vector_values
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
-from .add_merge import VersionConflictError
+from .add_merge import VersionConflictError, metadata_basis
 from .add_store import (
     PERSISTENT_KEYS,
     json_value,
     load_episode,
     read_space,
 )
+from .config import all_decisions
+from .decision_evidence import assistant_precedes, member_support
 from .decision_status import apply_status
 from .types import time_key
 
@@ -78,54 +81,48 @@ _MEMBER_ROLES = {"user", "member"}
 _AGENT_ROLES = {"assistant", "agent"}
 
 
-def _assistant_precedes(proposal: dict, authorization: dict) -> bool:
-    # message_seq orders the whole conversation, across Episodes.
-    return (
-        proposal["role"] in _AGENT_ROLES
-        and proposal["message_seq"] < authorization["message_seq"]
-        and proposal["chat_time"] <= authorization["chat_time"]
-        and proposal["accept_time"] <= authorization["accept_time"]
-    )
-
-
 def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict]) -> bool:
     cited = [c for c in draft.get("agent_citations") or [] if isinstance(c, dict)]
+    found = False
     for evidence in draft.get("evidence") or []:
         ref = evidence.get("ref") or {}
-        if evidence.get("kind") == "assistant_proposal" and ref in (
-            draft.get("context_refs") or []
-        ):
-            proposal = rows.get(ref.get("message_id"))
-            if (
-                ref.get("source_path") == "/content"
-                and proposal is not None
-                and _assistant_precedes(proposal, authorization)
-                and _quote_matches(proposal, ref, evidence.get("quote"))
+        if evidence.get("kind") == "assistant_proposal":
+            if ref.get("source_path") != "/content" or ref not in (draft.get("context_refs") or []):
+                return False
+        elif evidence.get("kind") == "agent_citation":
+            if not any(
+                c.get("ref") == ref and c.get("quote") == evidence.get("quote") for c in cited
             ):
-                return True
-        elif evidence.get("kind") == "agent_citation" and any(
-            other.get("ref") == ref and other.get("quote") == evidence.get("quote")
-            for other in cited
+                return False
+        else:
+            continue
+        proposal = rows.get(ref.get("message_id"))
+        if (
+            proposal is None
+            or not assistant_precedes(proposal, authorization)
+            or not _quote_matches(proposal, ref, evidence.get("quote"))
         ):
-            # The member's judgment cites the Agent proposal as an explicit Agent citation
-            # instead of repeating it in context.
-            proposal = rows.get(ref.get("message_id"))
-            if (
-                proposal is not None
-                and proposal["role"] in _AGENT_ROLES
-                and _quote_matches(proposal, ref, evidence.get("quote"))
-            ):
-                return True
-    return False
+            return False
+        found = True
+    return found
 
 
 def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
-    """The Episode's messages (and its predecessor's for adopted drafts) with their owner."""
+    """Load messages and their owners for both primary and supporting quotes."""
     episodes = [episode]
     previous = episode.get("previous_episode_id")
-    adopted = any(d.get("origin") == "adopted" for d in episode["drafts"])
-    if previous and adopted and (prior := load_episode(cursor, previous)):
-        episodes.append(prior)
+    needs_prior = any(
+        d.get("origin") == "adopted"
+        or any(s["episode_id"] == previous for s in d.get("supporting_sources", []))
+        for d in episode["drafts"]
+    )
+    if previous and needs_prior and (prior := load_episode(cursor, previous)):
+        if (
+            prior["space_id"] != episode["space_id"]
+            or prior["conversation_key"] != episode["conversation_key"]
+        ):
+            raise DraftWitnessError("Decision context belongs to another Space or conversation")
+        episodes.insert(0, prior)
     rows = {}
     for item in episodes:
         for message in item["messages"]:
@@ -157,6 +154,22 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                     raise DraftWitnessError(
                         "Decision authorization must be a member's original statement"
                     )
+                for source in draft.get("supporting_sources", []):
+                    context = source.get("ref") or {}
+                    earlier = rows.get(context.get("message_id"))
+                    if (
+                        not earlier
+                        or context not in draft.get("context_refs", [])
+                        or source
+                        != member_support(
+                            earlier,
+                            row,
+                            context,
+                            earlier["witness_episode_id"],
+                            episode.get("conversation_id"),
+                        )
+                    ):
+                        raise DraftWitnessError("Decision support differs from its member message")
             if draft.get("origin") == "adopted" and (
                 row["role"] not in _MEMBER_ROLES
                 or ref not in (draft.get("authorizing_evidence_refs") or [])
@@ -174,6 +187,10 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                 row is None
                 or row["witness_episode_id"] != episode["id"]
                 or row["role"] not in _AGENT_ROLES
+                or (
+                    (draft.get("origin") == "adopted" or all_decisions())
+                    and not all(assistant_precedes(row, rows[r["message_id"]]) for r in refs)
+                )
                 or not _quote_matches(row, ref, citation.get("quote") or "")
             ):
                 raise DraftWitnessError("Agent citation must quote an Agent message in its Episode")
@@ -231,7 +248,7 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         if entry.entry_type == "decision"
     }
     cursor.execute(sql.LOCK_STAGED_DECISIONS, (batch.space_id, moved))
-    renamed: dict[str, str] = {}
+    renamed: set[str] = set()
     destinations: dict[str, str] = {}
     for row in cursor.fetchall():
         eid = row["episode_id"]
@@ -257,14 +274,14 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         if row["version"] != entry.version or own in renamed:
             raise VersionConflictError("A staged Decision changed before Formation")
         entry.id = row["id"]
-        renamed[own] = entry.id
+        renamed.add(own)
         destinations[entry.id] = topic_id
     if destinations:
-        _bind_staged_decisions(cursor, batch, destinations, renamed)
+        _bind_staged_decisions(cursor, batch, destinations)
 
 
 def _bind_staged_decisions(
-    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str], renamed: dict[str, str]
+    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str]
 ) -> None:
     # The lane writer updates these locked rows in place, retaining creation times.
     # S4 rebuilds the provisional history and conflicts from the original drafts.
@@ -272,13 +289,6 @@ def _bind_staged_decisions(
         sql.BIND_STAGED_DECISIONS,
         (list(destinations), list(destinations.values()), batch.space_id),
     )
-    for update in batch.updates:
-        for entry in update.upsert_entries:
-            if (
-                entry.entry_type == "timeline"
-                and (key := getattr(entry.extra, "derived_from", None)) in renamed
-            ):
-                entry.extra.derived_from = renamed[key]
 
 
 def _write_topics(
@@ -362,7 +372,11 @@ def _write_topics(
                 marks["topic_embedding_model_id"] = model
         mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
     if batch := changeset.get("decision_batch"):
-        apply_status(cursor, space, batch, ids, scoped)
+        # The ordinary writer ranked its Topics before the Space-wide changes.
+        # A replacement may also retire an entry in a different Topic.
+        affected = apply_status(cursor, space, batch, ids, scoped)
+        if affected:
+            refresh_topic_ranks(cursor, sorted(affected), current_schema(cursor))
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -419,6 +433,10 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise VersionConflictError("The target Topic no longer exists")
     if not lanes and base["version"] != edit["expected_version"]:
         raise VersionConflictError("A target Topic changed while preparing this Episode")
+    # Both Add paths hold the Space lock. A changed overview must be regenerated
+    # outside the transaction; unrelated entry writes do not invalidate this proposal.
+    if "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
+        raise VersionConflictError("Topic overview changed before commit")
     vectors = edit.get("item_embeddings")
     if lanes and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
         # Unknown model vectors cannot be published under the previous model name.

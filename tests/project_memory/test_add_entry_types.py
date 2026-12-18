@@ -204,9 +204,6 @@ def test_merge_skips_a_disabled_type(disabled):
     assert contents["decision"] == ([] if disabled == "decision" else ["池大小设为 16"])
     expected_timeline = []
     if disabled != "timeline":
-        if disabled != "decision":
-            # The decision write records the new conclusion as progress on the Topic.
-            expected_timeline.append("User 新增结论「池大小设为 16」")
         expected_timeline.append("已把池大小调为 16")
     assert contents["timeline"] == expected_timeline
     assert contents["experience"] == (["旧"] if disabled == "experience" else ["旧", "按压测定"])
@@ -289,7 +286,12 @@ def test_summary_input_uses_only_enabled_types(disabled):
     writer = MetadataWriter()
     topic_metadata(writer, topic, episodes, entry_types=ALL - {disabled})
     (inputs,) = writer.inputs
-    facts = "\n".join([*inputs["current_facts"], *inputs["new_facts"]])
+    facts = "\n".join(
+        [
+            *inputs["episode_summaries"],
+            *(text for group in inputs["evidence"].values() for text in group),
+        ]
+    )
     words = {"decision": ("决策甲", "草稿决策"), "experience": ("经验乙", "草稿经验"),
              "timeline": ("进展丙", "草稿进展")}  # fmt: skip
     for kind, (current, drafted) in words.items():

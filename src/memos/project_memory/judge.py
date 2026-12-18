@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 import requests
 
+from memos.context.context import model_log_context
 from memos.llms.usage import CHAT, expect_usage
 
 from .config import all_decisions, decision_partial_enabled, decision_selection_enabled, jev_configs
@@ -62,6 +63,7 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.assign.batch": "topic",
     "episode.formation.gate": "topic",
     "dec.select": "merge.decision",
+    "dec.retained": "merge.decision",
     "dec.explicit_change": "merge.decision",
     "dec.same_object": "merge.decision",
     "dec.relevant": "merge.decision",
@@ -233,12 +235,15 @@ class LLMBackend:
         strict = scope == "dec.select" or (
             scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
         )
-        # dec.select also validates the whole graph and retries there, once.
+        # dec.select validates the historical matches and handles its own retry.
         attempts = 1 if scope == "dec.select" else self.retries + 1
         for _ in range(attempts):
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
-                with expect_usage(CHAT, model if isinstance(model, str) else None):
+                with (
+                    model_log_context(scope=scope),
+                    expect_usage(CHAT, model if isinstance(model, str) else None),
+                ):
                     raw = self.llm.generate(messages)
                 if strict:
                     return _decision_json(raw)

@@ -1,4 +1,4 @@
-"""抽取的编排：每个窗口对启用的每一类各调一次，再写这一窗口的摘要。
+"""抽取的编排：Decision、Timeline 独立分窗，Experience 与摘要共用完整窗口。
 
 三类条目各有自己的提示词、输出字段与补写轮次（`_EXTRACTION_ATTEMPTS`）：某一类被退回时只重问这一类，
 另外两类已经通过的草稿不受影响。窗口的进度按「窗口 + 类型」记进 checkpoint，中断后不用重问。
@@ -15,12 +15,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
-from memos.project_memory.add_evidence import anchor_keys, collect_anchors, unwitnessed_tokens
+from memos.project_memory._experience_language import episode_language
+from memos.project_memory.add_evidence import (
+    anchor_keys,
+    collect_anchors,
+    statement_key,
+    unwitnessed_tokens,
+)
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions, enabled_entry_types
 from memos.project_memory.judge import ModelError
 
-from . import decision, experience, gates, summary, timeline
+from . import decision, experience, gates, reading, summary, timeline, timeline_checks
 from .common import (
     _EXTRACTION_ATTEMPTS,
     _GREETING,
@@ -143,10 +149,23 @@ def _kind(
     kind: str,
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
+    experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
     """One entry type of one window, retried on its own while everything was dropped."""
     spec = KINDS[kind]
-    prompt = spec.prompt(_LIMITS)
+    prompt = (
+        experience.prompt(_LIMITS, experience_lang)
+        if kind == experience.KIND
+        else spec.prompt(_LIMITS)
+    )
+    if kind == timeline.KIND:
+        languages = timeline_checks.language_samples(verify["messages"])
+        samples = {
+            row["id"]: languages[row["id"]]
+            for row in model_inputs["episode"]
+            if languages.get(row["id"])
+        }
+        model_inputs = {**model_inputs, "language_samples": samples}
     drafts: list[dict] = []
     notes: list[dict] = []
     dropped = 0
@@ -177,6 +196,8 @@ def _kind(
         if kind == decision.KIND and all_decisions():
             raw = decision.expand_rules(raw)
         drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
+        if kind == timeline.KIND:
+            drafts = _gate_timelines(hub, drafts, notes, samples)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
         # nor is it fed back.
         foreign = sum(
@@ -198,15 +219,15 @@ def _kind_task(
     kind: str,
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
+    experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
     """One kind of a window, with its own follow-up check: decision and timeline drafts pass
     their gate, and both read only what members and the Agent said."""
-    drafts, notes, dropped = _kind(hub, kind, _for_kind(model_inputs, kind), verify)
+    drafts, notes, dropped = _kind(
+        hub, kind, _for_kind(model_inputs, kind), verify, experience_lang
+    )
     if kind == "decision":
         drafts, rejected = _gate_decisions(hub, drafts, notes)
-        dropped += rejected
-    elif kind == "timeline":
-        drafts, rejected = _gate_timelines(hub, drafts, notes)
         dropped += rejected
     return drafts, notes, dropped
 
@@ -231,19 +252,18 @@ def _for_kind(model_inputs: dict[str, Any], kind: str) -> dict[str, Any]:
     }
 
 
-def _ordered(drafts: list[dict]) -> list[dict]:
-    """Kind order, stable inside a kind: concurrent calls finish in any order."""
-    return sorted(drafts, key=lambda draft: _KIND_POSITION.get(draft.get("kind"), len(_KIND_ORDER)))
+def _ordered(drafts: list[dict], positions: dict[tuple[str, str], int]) -> list[dict]:
+    """Concurrent tasks can share a kind. Restore window order, keeping ties stable."""
+
+    def order(draft: dict) -> tuple[int, int]:
+        kind = draft["kind"]
+        return _KIND_POSITION[kind], positions.get((kind, draft["source_refs"][0]["message_id"]), 0)
+
+    return sorted(drafts, key=order)
 
 
 def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
-    """Drop decision drafts that are a personal pick, not a settled statement, or not
-    authorized by the member's own words.
-
-    The questions go out once for the window's drafts, each seeing its own draft in the state.
-    A hub without the judge protocol (a test double) keeps every draft; an answer the backend
-    did not give keeps it too, but an `unsure` authorization drops it: a conclusion written
-    only by the Agent must not become a team decision on a guess."""
+    """Apply the configured admission questions to the window's Decision drafts in one call."""
     judge = getattr(hub, "judge", None)
     decisions = [draft for draft in drafts if draft["kind"] == "decision"]
     if judge is None or not decisions:
@@ -271,35 +291,66 @@ def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tup
     return kept, len(drafts) - len(kept)
 
 
-def _gate_timelines(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
-    """Drop timeline drafts that report no state change this Episode caused.
-
-    An explicit no drops the entry; an answer the backend did not give keeps it, and `unsure`
-    keeps it too: a real modification is worth recording even when the judge is not sure."""
-    judge = getattr(hub, "judge", None)
-    timelines = [draft for draft in drafts if draft["kind"] == "timeline"]
-    if judge is None or not timelines:
-        return drafts, 0
-    answers = judge(
-        gates.TIMELINE_SCOPE,
-        gates.timeline_state(timelines),
-        gates.timeline_questions(timelines),
-    )
+def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
+    """De-duplicate the complete Episode before repeated reports can qualify a new Topic."""
+    seen = {statement_key(d) for d in drafts if d["kind"] == "decision"}
     kept = []
     for draft in drafts:
-        if draft["kind"] == "timeline" and gates.drop_timeline(answers, draft):
+        if draft["kind"] == "timeline":
+            key = statement_key(draft)
+            if key in seen:
+                notes.append(
+                    {
+                        "kind": "timeline",
+                        "reason": "duplicate_statement",
+                        "message_id": draft["source_refs"][0]["message_id"],
+                        "content": draft["content"],
+                    }
+                )
+                continue
+            seen.add(key)
+        kept.append(draft)
+    return kept
+
+
+def _gate_timelines(
+    hub: ModelHub, drafts: list[dict], notes: list[dict], samples: dict[str, str]
+) -> list[dict]:
+    """Validate the final text before leaving the Timeline retry loop."""
+    languages = {d["draft_id"]: samples.get(d["source_refs"][0]["message_id"], "") for d in drafts}
+    reasons = {
+        d["draft_id"]: timeline_checks.invalid_content(
+            d["content"], languages[d["draft_id"]], d["quote"]
+        )
+        for d in drafts
+    }
+    candidates = [d for d in drafts if not reasons[d["draft_id"]]]
+    judge = getattr(hub, "judge", None)
+    if judge is not None and candidates:
+        answers = judge(
+            gates.TIMELINE_SCOPE,
+            gates.timeline_state(candidates, languages),
+            gates.timeline_questions(candidates),
+        )
+        for draft in candidates:
+            if gates.drop_timeline(answers, draft):
+                reasons[draft["draft_id"]] = "not_a_state_change"
+    kept = []
+    for draft in drafts:
+        reason = reasons[draft["draft_id"]]
+        if reason:
             notes.append(
                 {
                     "kind": draft["kind"],
-                    "reason": "not_a_state_change",
+                    "reason": reason,
                     "message_id": draft["source_refs"][0]["message_id"],
                     "quote": draft.get("quote"),
                     "content": draft.get("content"),
                 }
             )
-            continue
-        kept.append(draft)
-    return kept, len(drafts) - len(kept)
+        else:
+            kept.append(draft)
+    return kept
 
 
 def _gate_experiences(
@@ -388,6 +439,7 @@ def extract_episode(
     agent_notes = experience_notes(messages) if "experience" in enabled else []
     prior = _input_rows(previous_messages, [])
     current = _input_rows(messages, anchors, agent_notes)
+    experience_lang = episode_language(current) if experience.KIND in enabled else "en"
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
         _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})
@@ -419,6 +471,16 @@ def extract_episode(
     done = int(saved.get("windows_done") or 0)
     partial = saved.get("window") or {}
     kinds = [kind for kind in _KIND_ORDER if kind in enabled]
+    # A pre-upgrade checkpoint must finish on its original shared boundaries.
+    legacy = "reading" not in saved and bool(done or partial)
+    schedule = (
+        {}
+        if legacy
+        else reading.schedule(kinds, windows, messages, previous_messages, input_budget)
+    )
+    progress = saved.get("reading") or {}
+    quiet = set(progress.get("quiet", []))
+    clipped = {k: list(v) for k, v in progress.get("clipped", {}).items()}
     verify = {
         "episode": episode,
         "messages": messages,
@@ -426,11 +488,17 @@ def extract_episode(
         "anchors": anchors,
         "agent_notes": agent_notes,
         "aliases": aliases,
+        "truncations": truncations,
         "judge": getattr(hub, "judge", None),
     }
 
     def state() -> dict[str, Any]:
         return {
+            **(
+                {}
+                if legacy
+                else {"reading": {"quiet": sorted(quiet), "clipped": jsonable(clipped)}}
+            ),
             "windows_done": done,
             "carry": carry,
             "episode_summary": summary_text,
@@ -500,32 +568,35 @@ def extract_episode(
                 if summary_text:
                     model_inputs["running_summary"] = summary_text
 
-            # A window of chatter pays nothing: no summary, no kind. Marking it finished keeps a
-            # retry from asking again, and its carry passes to the next window unchanged.
-            if not (finished >= set(kinds) and summary_done) and gates.chatter(
-                getattr(hub, "judge", None), window
-            ):
-                logger.info("Project Episode window %d is chatter: nothing extracted", index)
-                done = index
-                partial = {}
-                save_window(
-                    index,
-                    window_drafts,
-                    window_notes,
-                    window_dropped,
-                    window_summary,
-                    window_carry,
-                    set(kinds),
-                    True,
+            # One existing chatter verdict per full window. A reading task may span
+            # several such windows, or share its end window with another reading task.
+            if not held and gates.chatter(getattr(hub, "judge", None), window):
+                quiet.add(index)
+            jobs = []
+            if index not in quiet:
+                jobs.extend(
+                    (kind, kind, model_inputs, verify)
+                    for kind in kinds
+                    if legacy or kind == experience.KIND
                 )
-                continue
+            else:
+                summary_done = True
+            positions = {}
+            for task in schedule.get(index, []):
+                for row in task.window.rows:
+                    positions[task.kind, row["id"]] = task.number
+                if task.coverage <= quiet or task.key in finished:
+                    continue
+                inputs = task.inputs(choices, previous_summary)
+                visible = {row["id"] for row in task.window.rows}
+                lane = {**verify, "window_ids": visible, "truncations": task.window.clipped}
+                previous_clips = clipped.get(task.kind, [])
+                clipped[task.kind] = list(dict.fromkeys([*previous_clips, *task.window.clipped]))
+                jobs.append((task.key, task.kind, inputs, lane))
 
-            # The summary and every unfinished kind of this window go out together: none of
-            # them reads another's output. Each task runs in a copy of the caller's context so
-            # the usage meter opened by Add sees these calls.
             futures: dict[Any, str] = {}
-            for kind in kinds:
-                if kind in finished:
+            for key, kind, inputs, evidence in jobs:
+                if key in finished:
                     continue
                 futures[
                     pool.submit(
@@ -533,11 +604,16 @@ def extract_episode(
                         _kind_task,
                         hub,
                         kind,
-                        model_inputs,
-                        verify,
+                        inputs,
+                        evidence,
+                        experience_lang,
                     )
-                ] = kind
-            summary_error: dict | None = None
+                ] = key
+            # An empty summary is valid until another task supplies drafts. Preserve
+            # the result across retries, and only repair it once the drafts are known.
+            summary_error = None
+            if summary_done and not window_summary and index not in quiet:
+                summary_error = {"reason": "summary_empty"}
             if not summary_done:
                 futures[
                     pool.submit(
@@ -561,13 +637,16 @@ def extract_episode(
                     continue
                 if key == "summary":
                     window_summary, window_carry, summary_error = outcome
+                    summary_done = (
+                        summary_error is None or summary_error["reason"] == "summary_empty"
+                    )
                     continue
                 kind_drafts, kind_notes, kind_dropped = outcome
                 window_drafts.extend(kind_drafts)
                 window_notes.extend(kind_notes)
                 window_dropped += kind_dropped
                 finished.add(key)
-                window_drafts = _ordered(window_drafts)
+                window_drafts = _ordered(window_drafts, positions)
                 save_window(
                     index,
                     window_drafts,
@@ -646,15 +725,20 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    _witness_validations(drafts, messages, getattr(hub, "judge", None))
+    _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=set(truncations))
     drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
+    distinct = _distinct_progress(drafts, notes)
+    dropped += len(drafts) - len(distinct)
+    drafts = distinct
     result.update(
         episode_summary=summary_text if drafts else "",
         drafts=drafts,
         dropped_drafts=dropped,
         draft_notes=notes,
-        input_truncations=truncations,
+        input_truncations=list(
+            dict.fromkeys([*truncations, *(mid for ids in clipped.values() for mid in ids)])
+        ),
         windows_done=len(windows),
         carry=carry,
     )

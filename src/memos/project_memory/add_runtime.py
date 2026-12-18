@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from memos.context.context import model_log_context
 from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
 
@@ -141,6 +142,7 @@ class EpisodeAddRuntime:
         return embed
 
     # ---------- requests ----------
+    @model_log_context(scene="add")
     def accept(self, request: Any) -> dict[str, Any]:
         """Accept an Add request. Project memory is always asynchronous: async_mode and mode are
         ignored and the task is reported running; get/status follows it."""
@@ -223,7 +225,8 @@ class EpisodeAddRuntime:
             except Exception as exc:
                 logger.warning("Project Add timer will retry (%s)", type(exc).__name__)
             try:
-                self.vectors.backfill()
+                with model_log_context(scene="backfill"):
+                    self.vectors.backfill()
             except Exception as exc:
                 logger.warning("Project row vectors will retry (%s)", type(exc).__name__)
             self._stopped.wait(self.settings.scan_seconds)
@@ -284,6 +287,7 @@ class EpisodeAddRuntime:
         with self._guard:
             return self._formation_locks.setdefault(space_id, threading.Lock())
 
+    @model_log_context(scene="formation")
     def form_space(self, space_id: str, *, force: bool = False) -> dict[str, Any]:
         """Run one Formation over a Space's staged Episodes without a new Episode to carry it.
 
@@ -348,6 +352,7 @@ class EpisodeAddRuntime:
         for _ in range(3):
             if plan.get("attachment"):
                 plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
+                plan = attach_metadata(self.hub, plan)
             changeset = index_changeset(
                 prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
                 self.embedder,

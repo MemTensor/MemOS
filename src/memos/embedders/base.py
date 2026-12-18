@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar, cast
 
 from memos.configs.embedder import BaseEmbedderConfig
+from memos.context.context import get_model_log_fields
 from memos.log import get_logger, text_hash
 
 
@@ -52,6 +53,9 @@ def log_embedding_call(func: EmbeddingCallable) -> EmbeddingCallable:
                 elapsed_ms,
                 status,
             )
+            for key, value in get_model_log_fields().items():
+                log_message += f" {key}=%s"
+                log_values += (value,)
             if error_type is None:
                 logger.info(log_message, *log_values)
             else:

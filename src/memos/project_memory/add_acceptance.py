@@ -32,6 +32,7 @@ from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, Message, add_status
 from memos.project_dbs.postgres import insert_message_rows, lock_add_key
+from memos.utils import timed_stage
 
 from .add_boundary import CloseRules
 from .add_chunks import ChunkSettings
@@ -198,7 +199,16 @@ class AddAcceptance:
                 conversation_key,
                 now,
             )
-            messages = normalize_turns(request.messages, task_id, now)[0]
+
+            def prior_tools(ids: list[str]) -> dict[str, str]:
+                cursor.execute(
+                    sql.PRIOR_TOOL_NAMES, (project_id, conversation_key, ctx.agent_id, ids)
+                )
+                return {row["tool_call_id"]: row["tool_name"] for row in cursor.fetchall()}
+
+            messages = normalize_turns(
+                request.messages, task_id, now, prior_tools=prior_tools if conversation_id else None
+            )[0]
             turns, rows, batch_start = self._store_messages(cursor, ctx, messages)
             closed = []
             for space in scopes:
@@ -535,6 +545,13 @@ def _closed_event(cursor: Any, episode_id: str, reason: str, now: datetime) -> N
         now,
         stage=stage_name(SEGMENT),
         detail={"reason": reason},
+    )
+    timed_stage.emit_now(
+        "project_add",
+        stage_name(OPEN),
+        event="episode_closed",
+        episode_id=episode_id,
+        close_reason=reason,
     )
 
 
