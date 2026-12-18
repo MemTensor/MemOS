@@ -245,7 +245,10 @@ def test_formation_archives_episodes_without_an_enabled_decision_or_experience(m
 
     class NoClusters:
         def write(self, scope, *_args):
-            return {"clusters": []}
+            return {
+                "clusters": [],
+                "remain_staged": [{"episode_id": staged["id"], "reason": "ambiguous"}],
+            }
 
     def status(types):
         monkeypatch.setattr(config, "ENTRY_TYPES", frozenset(types))

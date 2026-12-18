@@ -70,9 +70,7 @@ def plan_for(current, candidates, output):
         Writer([{"attachments": output}]),
         current,
         candidates,
-        [],
-        {"staged_since_last_formation": 0, "last_formation_at": NOW},
-        now=NOW,
+        {},
     )
 
 

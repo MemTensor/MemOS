@@ -50,9 +50,7 @@ class TopicStep(AddStep):
                 self.ctx.hub,
                 episode,
                 recall_candidates(episode, topics, ranked, degraded=degraded),
-                None,
                 space,
-                now=self.ctx.clock(),
             )
         except JevCircuitOpenError as exc:
             raise RetryLaterError(
