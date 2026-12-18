@@ -29,7 +29,7 @@ from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.entry_checkpoint import online
-from memos.project_memory.entry_hot import acquire, counts, targets
+from memos.project_memory.entry_hot import acquire, carry_deferred, counts, registration
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 
@@ -58,8 +58,15 @@ class EntryStep(AddStep):
         if not plan:
             raise EpisodeFenceError("The Episode has no entry plan")
         hot = episode.get("organize_result", {}).get("s4_hot") or {}
+        deferred = []
         if hot.get("keys") and not acquire(
-            self.store, job.space_id, job.episode_id, job.lease_token, hot["keys"]
+            self.store,
+            job.space_id,
+            job.episode_id,
+            job.lease_token,
+            hot["keys"],
+            plan=plan,
+            deferred=deferred,
         ):
             raise RetryLaterError(
                 timedelta(seconds=random.uniform(1, 5)),
@@ -67,7 +74,9 @@ class EntryStep(AddStep):
                 reason="VERSION_CONFLICT",
             )
         with online(self.store, job, plan):
-            return self._prepare(job, plan)
+            result = self._prepare(job, plan)
+            carry_deferred(result.data["changeset"], deferred)
+            return result
 
     def _prepare(self, job: AddJob, plan: dict) -> AddResult:
         plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
@@ -141,10 +150,13 @@ class EntryStep(AddStep):
                     {
                         "retry": retry,
                         "topic_plan": plan,
-                        "s4_hot": {
-                            "keys": targets(failures),
-                            "until": self.ctx.clock().timestamp() + 1200,
-                        },
+                        "s4_hot": registration(
+                            result.data["changeset"],
+                            failures,
+                            (data.get("s4_hot") or {}).get(
+                                "until", self.ctx.clock().timestamp() + 1200
+                            ),
+                        ),
                         "entries_failed": failures,
                         "s4_checkpoint": data.get("s4_checkpoint", {}),
                         "s4_expirations": data.get("s4_expirations", 0),

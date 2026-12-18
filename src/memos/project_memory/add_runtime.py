@@ -41,7 +41,7 @@ from .add_vectors import SourceVectors
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
-from .entry_hot import acquire
+from .entry_hot import acquire, carry_deferred
 from .formation_run import FormationPlanning, FormationRun
 from .judge import ModelError
 
@@ -390,16 +390,32 @@ class EpisodeAddRuntime:
             plan, reason = run.claim(force)
             if reason:
                 return {**outcome, "reason": reason}
-            terminal = False
+            terminal = deferred_only = False
+            deferred = []
             try:
-                if not acquire(self.store, run.space, run.owner, run.token, run.hot):
+                if not acquire(
+                    self.store,
+                    run.space,
+                    run.owner,
+                    run.token,
+                    run.hot,
+                    plan=plan,
+                    deferred=deferred,
+                ):
                     run.release("VERSION_CONFLICT", deferred=True)
                     return {**outcome, "reason": "FORMATION_RUNNING"}
                 with checkpoints(run.state["records"], run.persist):
                     changeset = guarded(lambda: self._prepare_formation(plan), lambda: None, 120)
                 changeset["formation_token"] = run.token
+                changeset["hot_until"] = run.hot_until
+                carry_deferred(changeset, deferred)
                 committed = commit_formation(self.store, changeset)
                 if committed.get("remaining_plan"):
+                    deferred_only = bool(
+                        deferred
+                        and not committed.get("pending_overviews")
+                        and all(f.get("deferred") for f in committed["entries_failed"])
+                    )
                     reason = (
                         "MODEL_CALL_FAILED"
                         if committed.get("metadata_failed") or changeset.get("model_failures")
@@ -420,7 +436,7 @@ class EpisodeAddRuntime:
                 logger.warning("Formation preparation failed (%s)", type(exc).__name__)
                 reason = "PREPARE_FAILED"
             if reason:
-                run.release(reason, terminal=terminal)
+                run.release(reason, terminal=terminal, deferred=deferred_only)
                 logger.warning(
                     "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
                 )
