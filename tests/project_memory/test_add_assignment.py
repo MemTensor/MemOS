@@ -942,6 +942,8 @@ def test_jev_assigns_multiple_topics_in_one_full_context_request():
     assert state["evidence"][0]["quote"] == "ship all"
     assert state["candidates"][0]["description"] == "full detail"
     assert "全量发布" in state["rules"] and "同一具体决策事项" in state["rules"]
+    assert "reference_quote" not in state["rules"]
+    assert "recall.channels" in questions["t0"]["criteria"]["explicit_reference"]
 
 
 @pytest.mark.parametrize(
