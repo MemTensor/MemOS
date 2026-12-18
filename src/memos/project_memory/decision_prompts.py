@@ -180,7 +180,8 @@ An earlier new decision in this batch can be the predecessor.
   changes. Revoke the restriction only when the member explicitly lifts it.
 - In inherit_from list only quotes supporting terms that still apply. Use the
   archived predecessor ID for its primary quote (e.g. "d0") and the exact ref
-  of each continuing supporting quote (e.g. "d0.s1"). Include all needed earlier
+  of each continuing supporting quote (e.g. "d0.s1"). Each supporting quote
+  travels with its primary amendment for context. Include all needed earlier
   sources, even across successive edits. For example, if d0 adds an editor and
   d0.s1 establishes the original access list, a change only to duration still needs
   ["d0","d0.s1"]. Use [] if no earlier terms survive.

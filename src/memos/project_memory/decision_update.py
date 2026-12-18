@@ -56,8 +56,9 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
         for label, row in prior.items():
             if label in pending and time_key(row["chat_time"]) >= time_key(known[key]["chat_time"]):
                 continue
-            if row.get("quote"):
-                evidence[label] = (label, 0)
+            if not row.get("quote"):
+                continue
+            evidence[label] = (label, 0)
             for i, _ in enumerate(row.get("supporting_sources", []), 1):
                 evidence[f"{label}.s{i}"] = (label, i)
         if any(ref not in evidence for ref in refs):
@@ -73,7 +74,14 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
         if unwitnessed_tokens(text, witness, check_numbers=False):
             raise ModelError("dec.status updated_content contains unsupported identifiers")
         item["updated_content"] = text.strip()
-        item["inherit_from"] = [evidence[ref] for ref in refs]
+        # A supporting span can describe a superseded restriction. Keep the
+        # primary amendment it qualifies so the old quote cannot stand alone.
+        selected = {}
+        for ref in refs:
+            parent, index = evidence[ref]
+            selected[parent, 0] = None
+            selected[parent, index] = None
+        item["inherit_from"] = list(selected)
 
 
 def attach_sources(cur: Any, space: str, pending: dict, changes: dict, active: set) -> None:
