@@ -14,9 +14,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from memos.project_dbs.evidence import source_records, source_user_ids
+from memos.project_dbs.item import AddStage
 
 
 # ── memory_type ────────────────────────────────────────────────────────────
@@ -682,3 +683,32 @@ class ProjectTaskStatus(BaseModel):
     task_id: str
     status: Literal["running", "completed", "failed"]
     memory_views: ProjectMemoryViews
+
+
+class EvalEpisodeStatus(BaseModel):
+    episode_id: str
+    stage: AddStage
+
+    @computed_field
+    @property
+    def stage_name(self) -> str:
+        return self.stage.name
+
+
+class EvalTaskStatus(BaseModel):
+    """Project-only polling. Terminal statuses require every Episode to have settled."""
+
+    task_id: str
+    episodes: list[EvalEpisodeStatus] = Field(min_length=1)
+
+    @computed_field
+    @property
+    def status(self) -> Literal["episode_open", "running", "completed", "failed"]:
+        stages = {episode.stage for episode in self.episodes}
+        if stages - {AddStage.EPISODE_OPEN, AddStage.DONE, AddStage.FAILED}:
+            return "running"
+        if AddStage.EPISODE_OPEN in stages:
+            return "episode_open"
+        if AddStage.FAILED in stages:
+            return "failed"
+        return "completed"
