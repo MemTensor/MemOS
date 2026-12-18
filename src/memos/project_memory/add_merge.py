@@ -337,11 +337,12 @@ def prepare_merge(
             batch = None
         if batch:
             out["decision_batch"] = batch
+            destinations = {**batch.get("joined_replays", {}), **batch.get("joins", {})}
             for key, row in batch["rows"].items():
                 out["draft_entries"][row["draft_id"]] = {
                     "kind": "decision",
                     "episode_id": row["episode_id"],
-                    "entries": [key],
+                    "entries": [destinations.get(key, key)],
                 }
             out["kind"] = "modify"
     # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their

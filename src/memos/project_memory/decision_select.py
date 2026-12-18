@@ -17,6 +17,7 @@ _SELECTION = {
     "incomplete": "A necessary target or evidence is missing.",
 }
 _RELATIONS = {
+    "join": ("possible_join", "Confirm the same requirement without changing it"),
     "update": ("possible_update", "Revise a value or condition"),
     "replace": ("possible_replace", "Supersede an entire Decision"),
     "partial": ("possible_partial_replace", "Affect only part of the content or scope"),
@@ -39,7 +40,9 @@ def selection_prompt(state: dict) -> tuple[str, str]:
 For each incoming Decision compare it only with its own historical candidate IDs.
 Never compare incoming Decisions to each other. Their relationships are judged later.
 Select a historical target only if the new statement could change what that specific clause
-requires, displace it, dispute it, resolve an objection or restate the same requirement.
+requires, displace it, dispute it, resolve an objection or confirm the same requirement.
+Use join for an explicit confirmation of the whole decision, even with different wording.
+Do not use join for questions, matching values in other scopes or mere reports.
 Compare the actor, condition, object and action. Consider a narrower override of a general
 requirement. Use unclear only when the affected requirement is identifiable but intent is uncertain.
 Merely applying a standing practice to a new task leaves that practice untouched. Shared people,

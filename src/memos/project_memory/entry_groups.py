@@ -44,6 +44,8 @@ def decision_groups(batch: dict) -> Iterator[set[str]]:
             [
                 key,
                 extra.get("scope_from"),
+                batch.get("joins", {}).get(key),
+                batch.get("joined_replays", {}).get(key),
                 *extra.get("supersedes", []),
                 *batch.get("matches", {}).get(key, []),
             ]
@@ -96,7 +98,12 @@ def apply_groups(
             # Another commit after the last read. No query or model work under the lock.
             dirty.update(rows.keys() - snapshot.keys())
         selected = list(snapshot) + batch.get("refreshed", [])
-    prior = _read(cur, space, list(rows), lock=True, selected=selected)
+    from .decision_join import joined_replays
+
+    replays = batch.get("joined_replays", {})
+    actual = joined_replays(cur, space, rows)
+    dirty.update(key for key in rows if replays.get(key) != actual.get(key))
+    prior = _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selected)
     current = _snapshot(prior)
     changed = {k for k in snapshot.keys() | current.keys() if snapshot.get(k) != current.get(k)}
     changed.update(
@@ -124,7 +131,14 @@ def apply_groups(
             failures.append(
                 {
                     "entry_type": "decision",
-                    "entry_ids": incoming,
+                    # Draft receipts point to the root of a confirmation.
+                    "entry_ids": sorted(
+                        group.intersection(
+                            set(incoming)
+                            | set(batch.get("joins", {}).values())
+                            | set(replays.values())
+                        )
+                    ),
                     "reason": "version_conflict",
                     "roots": sorted(
                         {snapshot[k][1] or k for k in group.intersection(snapshot)}
@@ -136,7 +150,7 @@ def apply_groups(
             continue
         part = {
             field: {k: v for k, v in batch.get(field, {}).items() if k in group}
-            for field in ("rows", "snapshot", "updates", "retained")
+            for field in ("rows", "snapshot", "updates", "retained", "joins", "joined_replays")
         }
         cur.execute(sql.savepoint("decision_group"))
         affected.update(

@@ -1041,6 +1041,17 @@ FROM project_entries WHERE space_id=%s AND entry_type='decision'
 
 EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
 
+# Joined statement IDs have no entry of their own. Resolve them even after a replacement.
+JOINED_DECISION_IDS = """SELECT id, extra->'joined_drafts' AS joined
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+AND extra->'joined_drafts' ?| %s::text[]"""
+
+APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET
+user_ids=%s, topic_ids=%s, extra=extra || %s::jsonb, version=version+1,
+update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0
+AND parent_decision_id IS NULL"""
+
 DECISION_TEXT_ROOTS = """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
 SELECT COALESCE(parent_decision_id,id) AS root
 FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
