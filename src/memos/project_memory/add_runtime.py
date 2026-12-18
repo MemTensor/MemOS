@@ -30,7 +30,7 @@ from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
-from .add_attachment import attach_formation, pending_formation_plans, refresh_topic_plan
+from .add_attachment import pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
@@ -350,7 +350,7 @@ class EpisodeAddRuntime:
                 if plan["formation"] is None:
                     raise ModelError("Formation unavailable")
                 if plan["assignments"]:
-                    plan = attach_formation(self.store, plan)
+                    plan = intake.attach(plan)
                 success = True
             except (ModelError, TimeoutError):
                 self._back_off(space_id)
