@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { installAdapter, uninstallAdapter } from '../../src/adapters/installer.ts';
@@ -15,7 +15,76 @@ async function fixture(t: test.TestContext) {
 const user = (uuid: string, promptId = uuid) => ({ type: 'user', sessionId: 'engine-session', uuid, promptId,
   timestamp: new Date().toISOString(), message: { role: 'user', content: 'same input' } });
 
-test('QwenWork requires an explicit personal target, accepts host layouts without scanning accounts, and rejects disabled hooks', async t => {
+test('QwenWork creates the documented Skill directory on first install and keeps it on update', async t => {
+  const home = await fixture(t), sdk = join(home, '.qwenworkcn');
+  const entry = join(sdk, 'skills/memos-memory/SKILL.md');
+  const first = await installAdapter('qwenwork-cn', { home });
+  assert.ok(first.files.includes(entry));
+  assert.equal(first.files.filter(file => file.endsWith('/SKILL.md')).length, 4);
+  assert.ok(await readFile(entry, 'utf8'));
+  assert.ok(await readFile(join(sdk, 'mcp.json'), 'utf8'));
+  await mkdir(join(sdk, 'v2/7/identities', 'a'.repeat(16), 'skills'), { recursive: true });
+  assert.ok((await installAdapter('qwenwork-cn', { home })).files.includes(entry));
+});
+
+test('QwenWork keeps using the existing default when identity storage contains only unrelated account data', async t => {
+  const home = await fixture(t), sdk = join(home, '.qwenworkcn');
+  const account = join(sdk, 'identity-data/v1', 'a'.repeat(64));
+  await mkdir(join(account, 'openyida/auth'), { recursive: true });
+  await assert.rejects(installAdapter('qwenwork-cn', { home }), /personal Skill directory/);
+  await mkdir(join(sdk, 'skills'), { recursive: true });
+  const first = await installAdapter('qwenwork-cn', { home });
+  assert.equal(first.files.filter(file => file.endsWith('/SKILL.md')).length, 4);
+  assert.ok(first.files.includes(join(sdk, 'skills/memos-memory/SKILL.md')));
+  assert.ok(first.files.includes(join(sdk, 'mcp.json')));
+  assert.deepEqual((await installAdapter('qwenwork-cn', { home })).files, first.files);
+  await uninstallAdapter('qwenwork-cn', { home });
+  assert.deepEqual((await installAdapter('qwenwork-cn', { home })).files, first.files);
+  await assert.rejects(readFile(join(account, 'mcp.json')), { code: 'ENOENT' });
+});
+
+test('QwenWork refuses an ambiguous account Skill link even alongside unrelated account data', async t => {
+  const home = await fixture(t), sdk = join(home, '.qwenworkcn');
+  await mkdir(join(sdk, 'skills'), { recursive: true });
+  await mkdir(join(sdk, 'identity-data/v1', 'a'.repeat(64), 'openyida'), { recursive: true });
+  const account = join(sdk, 'identity-data/v1', 'b'.repeat(64));
+  await mkdir(account);
+  await symlink(join(home, 'missing'), join(account, 'skills'), 'dir');
+  await assert.rejects(installAdapter('qwenwork-cn', { home }), /personal Skill directory/);
+  await assert.rejects(readFile(join(sdk, 'settings.json')), { code: 'ENOENT' });
+});
+
+test('QwenWork uses an identity-scoped runtime home and never guesses from old account folders', async t => {
+  const home = await fixture(t), sdk = join(home, '.qwenworkcn');
+  const previous = process.env.QWEN_HOME;
+  t.after(() => { if (previous === undefined) delete process.env.QWEN_HOME; else process.env.QWEN_HOME = previous; });
+  await mkdir(join(sdk, 'skills'), { recursive: true });
+  for (const path of ['v2/7/identities/' + 'a'.repeat(16), 'identity-data/v1/' + 'b'.repeat(64), 'identities/' + 'c'.repeat(64)]) {
+    const identity = join(sdk, path);
+    await mkdir(join(identity, 'skills'), { recursive: true });
+    process.env.QWEN_HOME = join(home, '.qwen');
+    await assert.rejects(installAdapter('qwenwork-cn', { home }), /personal Skill directory/);
+    await assert.rejects(readFile(join(sdk, 'skills/memos-memory/SKILL.md')), { code: 'ENOENT' });
+    process.env.QWEN_HOME = join(identity, '.harness/flash-cli/config/session/home');
+    const result = await installAdapter('qwenwork-cn', { home });
+    assert.ok(result.files.includes(join(identity, 'skills/memos-memory/SKILL.md')));
+    assert.ok(await readFile(join(identity, 'mcp.json'), 'utf8'));
+    delete process.env.QWEN_HOME;
+    assert.ok((await installAdapter('qwenwork-cn', { home })).files.includes(join(identity, 'skills/memos-memory/SKILL.md')));
+    await uninstallAdapter('qwenwork-cn', { home });
+    await rm(identity, { recursive: true, force: true });
+  }
+});
+
+test('QwenWork automatic installation rejects a redirected Skill directory outside its SDK', async t => {
+  const home = await fixture(t), sdk = join(home, '.qwenworkcn');
+  await mkdir(sdk);
+  await symlink(home, join(sdk, 'skills'), 'dir');
+  await assert.rejects(installAdapter('qwenwork-cn', { home }), /Skill directory/);
+  await assert.rejects(readFile(join(home, 'memos-memory/SKILL.md')), { code: 'ENOENT' });
+});
+
+test('QwenWork accepts explicit host layouts without scanning accounts and rejects disabled hooks', async t => {
   const home = await fixture(t), sdk = join(home, '.qwenworkcn');
   const personal = join(sdk, 'v2/7/identities', '0000000000000001', 'skills');
   await mkdir(join(sdk, 'identities', 'a'.repeat(64)), { recursive: true });
@@ -74,8 +143,14 @@ test('QwenWork live capture deduplicates callbacks, separates submissions and ig
   await hook('Stop', { stop_hook_active: true, last_assistant_message: 'finished' });
   await hook('Stop', { stop_hook_active: true, last_assistant_message: 'finished' });
   assert.equal(service.store.rows('SELECT * FROM turns').length, 2);
-  const traces = service.store.rows('SELECT t.nativeKey, r.message FROM traces r JOIN turns t ON t.id=r.conversationId');
+  const traces = service.store.rows('SELECT t.nativeKey, r.message, r.raw FROM traces r JOIN turns t ON t.id=r.conversationId');
   assert.equal(traces.length, 5);
+  for (const trace of traces) {
+    const uuid = JSON.parse(String(trace.raw)).uuid;
+    const source = rows.find(row => row.uuid === uuid);
+    assert.ok(source, uuid);
+    assert.equal(JSON.parse(String(trace.message)).chat_time, source.timestamp, uuid);
+  }
   assert.equal(traces.filter(row => row.nativeKey === 'qwenwork-cn:user:u2').length, 2);
   assert.equal(service.store.rows('SELECT * FROM create_contexts WHERE current=1').length, 0);
   assert.equal(service.store.rows('SELECT * FROM turns WHERE completedAt IS NULL').length, 0);

@@ -796,6 +796,17 @@ test('MCP and bound CLI agree on ownership, HTTP and business failures without l
     }
 });
 
+test('CLI and MCP retry the search only and preserve the last cloud error', async t => {
+    const f = await fixture(t);
+    f.mode('reject-503');
+    for (const result of [await f.cli('search', 'question'), await f.call('search_project_memory', { query: 'question' })]) {
+        assert.equal(result.error.httpStatus, 503);
+        assert.equal(result.error.businessCode, 123);
+        assert.match(result.error.message, /Memory ID does not exist/);
+    }
+    assert.equal(f.calls.filter(c => c.path.endsWith('/search/memory')).length, 6);
+});
+
 test('bound CLI personal reads remain separate and project failures retain metadata on both clients', async t => {
     const f = await fixture(t);
     f.mode('personal-detail');

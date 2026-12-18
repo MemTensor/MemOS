@@ -10,6 +10,7 @@ import { createLocalServer } from '../../src/server/http.ts';
 import { request, createServer, type Server } from 'node:http';
 import { PluginService as ProductionPluginService } from '../../src/server/service.ts';
 import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
+import { defaultAdapterIds } from '../../src/adapters/registry.ts';
 
 // http
 {
@@ -25,7 +26,7 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
    });
    const address = server.address();
    assert.ok(address && typeof address !== 'string');
-   return { service, base: `http://127.0.0.1:${address.port}` };
+   return { service, dir, base: `http://127.0.0.1:${address.port}` };
   }
 
   test('local API exposes config safely, creates projects, and rejects cross-origin mutations',async t=>{
@@ -39,6 +40,23 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
    assert.equal((await fetch(base+'/')).status,200);
    const translations=await fetch(base+'/i18n.js');assert.equal(translations.status,200);assert.match(translations.headers.get('content-type')??'',/javascript/);
    assert.equal((await fetch(base+'/unknown.js')).status,404);
+  });
+
+  test('Viewer can request only default integrations without narrowing the full adapter list', async t => {
+   const { base, dir } = await fixture(t);
+   const { PATH, HOME } = process.env;
+   t.after(() => {
+    if (PATH === undefined) delete process.env.PATH; else process.env.PATH = PATH;
+    if (HOME === undefined) delete process.env.HOME; else process.env.HOME = HOME;
+   });
+   process.env.HOME = process.env.PATH = dir;
+   const ids = async (query: string) => {
+    const agents = await (await fetch(base + '/api/adapters' + query)).json() as { id: string }[];
+    return agents.map(agent => agent.id);
+   };
+   const all = await ids('');
+   assert.ok(all.includes('qwen-code'));
+   assert.deepEqual(await ids('?defaultsOnly=1'), all.filter(id => defaultAdapterIds.includes(id)));
   });
 
   test('unsupported client protocols are rejected before business execution', async t => {
@@ -181,38 +199,26 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       assert.equal((await post('/api/events')).status, 200);
   });
 
-  test('sixteen business requests including a reserved hook slot leave GET health responsive and recover after drain', async t => {
+  test('twenty in-flight searches leave business, hook and health endpoints available', async t => {
       const { service, base, post } = await fixture(t);
       let release!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
-      let started!: () => void;
-      const allStarted = new Promise<void>(resolve => { started = resolve; });
       let requests = 0;
       t.mock.method(service, 'search', async () => {
-          if (++requests === 15) started();
+          requests++;
           await held;
           return {};
       });
-      let gotEvent!: () => void;
-      const eventStarted = new Promise<void>(resolve => { gotEvent = resolve; });
-      t.mock.method(service, 'event', async () => { gotEvent(); await held; return {}; });
-      const pending = Array.from({ length: 15 }, () => post('/api/search', JSON.stringify({context:'fixture-context',query:'held request'})));
+      const pending = Array.from({ length: 20 }, () => post('/api/search', JSON.stringify({context:'fixture-context',query:'held request'})));
       try {
-          await Promise.race([allStarted, ...pending]);
-          assert.equal(requests, 15);
-          const extra = await fetch(base + '/api/config');
-          assert.equal(extra.status, 503);
-          assert.ok(Number(extra.headers.get('retry-after')) > 0);
-          const hook = post('/api/events');
-          pending.push(hook);
-          await Promise.race([eventStarted, hook.then(response => assert.equal(response.status, 200))]);
-          assert.equal((await fetch(base + '/api/activation')).status, 503);
+          await t.waitFor(() => assert.equal(requests, 20));
+          assert.equal((await fetch(base + '/api/config')).status, 200);
+          assert.equal((await fetch(base + '/api/activation')).status, 200);
           assert.equal((await fetch(base + '/api/health')).status, 200);
       } finally {
           release();
           await Promise.all(pending);
       }
-      assert.equal((await fetch(base + '/api/config')).status, 200);
   });
 }
 

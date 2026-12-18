@@ -1,5 +1,5 @@
 import { codexNativeIdentity } from '../adapters/codex-cli/identity.ts';
-import { doubaoToolIdentity } from '../adapters/doubao-work/identity.ts';
+import { primeMcpIdentity } from '../adapters/prime-agent/mcp.ts';
 import { qwenMcpIdentity } from '../adapters/qwen-code/identity.ts';
 import { serviceRequest } from '../adapters/_shared/client.ts';
 import { object, textField } from '../adapters/_shared/transcript.ts';
@@ -37,12 +37,12 @@ export async function resolveMcpContext(metadata:unknown,agentType='codex-cli',e
         identity={agentType,context:meta.context,
             ...(typeof nativeSessionId==='string'?{nativeSessionId}:{}),
             ...(typeof nativeTurnId==='string'?{nativeTurnId}:{})};
+    } else if (agentType==='prime-agent' && env.RLM_SESSION_ID) {
+        const prime=await primeMcpIdentity(env,meta,request);
+        if (!prime) return '';
+        identity=prime;
     } else if (typeof nativeSessionId==='string'&&typeof nativeTurnId==='string') {
         identity={agentType,nativeSessionId,nativeTurnId};
-    } else if (agentType==='doubao-work') {
-        const native=doubaoToolIdentity(env);
-        if(!native||'error' in native)return '';
-        identity=native;
     } else {
         const toolCallId=textField(meta,'claudecode/toolUseId','toolCallId','tool_use_id');
         if(!nativeSessionId||!toolCallId)return '';

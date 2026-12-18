@@ -1,7 +1,7 @@
 import { rememberHistoryDownload } from '../storage/history-downloads.ts';
 import type { PluginService } from './service.ts';
 import { contextScope, isProjectId, projectAccess } from './memory-access.ts';
-import { operationFailure } from '../cloud/errors.ts';
+import { failure, operationFailure, ReadFailure } from '../cloud/errors.ts';
 export { contextScope } from './memory-access.ts';
 import { taskStatus } from './task-status.ts';
 import { listMemory } from './list.ts';
@@ -88,8 +88,17 @@ export async function personalMemory(service: PluginService, body: Record<string
         if (['add', 'feedback', 'chat'].includes(body.command) && defaults.app_id) input.app_id ??= defaults.app_id;
     }
     const revision = service.config.revision;
+    const beforeRetry = async () => {
+        if (!identity) return;
+        if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
+        const current = await service.projectContext(body.context);
+        if (!current) throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
+        if (service.store.revokedSession(current.agentType, current.nativeSessionId)
+            || service.store.revokedProject(current.agentType, current.cwd) || contextScope(service, current)?.spaceIds.length)
+            throw new ReadFailure(failure('NOT_BOUND', 'Project bindings changed'));
+    };
     const result = body.command === 'space list' && !Object.keys(input).length
-        ? await service.spaceAccess.refresh(identity ? async () => !!await service.projectContext(body.context) : undefined) : await service.personal.execute(body.command, input);
+        ? await service.spaceAccess.refresh(identity ? async () => !!await service.projectContext(body.context) : undefined) : await service.personal.execute(body.command, input, { beforeRetry });
     if (identity && !await service.projectContext(body.context)) {
         const failure = personalFailure(isPersonalMutation(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
         if (['add', 'feedback'].includes(body.command)) failure.data = result.data;

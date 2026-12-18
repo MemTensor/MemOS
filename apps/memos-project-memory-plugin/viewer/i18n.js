@@ -16,6 +16,7 @@ const english = {
   "接入已生效": "Integration active",
   "MemOS Hook 已启用并受信任。": "MemOS hooks are enabled and trusted.",
   "待授权": "Authorization required",
+  "正在检查授权…": "Checking authorization…",
   "授权待核验": "Authorization unverified",
   "重新检查授权": "Recheck authorization",
   "请在 Codex Desktop 的 Settings → Hooks 或输入框的 Review hooks 中审核并信任 MemOS；CLI 使用 /hooks。完成后点击“重新检查授权”。": "Review and trust MemOS in Codex Desktop under Settings → Hooks or Review hooks in the composer; use /hooks in the CLI. Then select Recheck authorization.",
@@ -25,7 +26,6 @@ const english = {
   "在 Codex Desktop 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS；CLI 使用 /hooks。": "Trust and enable MemOS in Codex Desktop under Settings → Hooks or Review hooks; use /hooks in the CLI.",
   "等待入队": "Waiting to enqueue",
   "等待入队：{0} 批次": "Waiting to enqueue: {0} batches",
-  "本地数据库及 WAL 已达 2 GiB": "Local database and WAL have reached 2 GiB",
   "存储容量不足，已暂停新增采集": "Storage limit reached. New capture is paused.",
   "已过期": "Expired",
   "等待重试：{0} 批次": "Waiting to retry: {0} batches",
@@ -237,8 +237,9 @@ const english = {
   "{0} 接入正在{1}…": "{0} integration: {1} in progress…",
   "千问办公个人 Skill 目录": "QwenWork personal Skill directory",
   "填写千问办公当前账号的目录绝对路径": "Enter the absolute directory path for the current QwenWork account",
-  "当前版本需手动指定一次宿主提供的路径；目录尚不存在也可安装，后续更新自动沿用。": "This version requires the host-provided path once. The directory does not need to exist; updates reuse the recorded path.",
-  "请指定千问办公当前账号的个人 Skill 目录。目录可以尚不存在，无需先安装其他 Skill。": "Specify the personal Skill directory for the current QwenWork account. It does not need to exist; no other Skill installation is required.",
+  "手动指定 Skill 目录（可选）": "Override Skill directory (optional)",
+  "默认自动识别。仅在无法识别隔离账号时填写，后续更新沿用安装目录。": "Detected automatically. Specify a path only if the isolated account cannot be identified. Updates reuse the installation directory.",
+  "无法识别千问办公当前账号，请在 Viewer 中手动指定个人 Skill 目录。": "Cannot identify the current QwenWork account. Specify its personal Skill directory in Viewer.",
   "个人 Skill 目录必须是千问办公提供的绝对路径。": "The personal Skill directory must be an absolute path provided by QwenWork.",
   "个人 Skill 目录不符合当前千问办公的账号目录格式，请从千问办公确认目标路径。": "The personal Skill directory does not match the account layout in this QwenWork version. Confirm the target path in QwenWork.",
   "更新接入必须沿用原 Skill 目录；切换账号目录请先卸载原接入，再重新安装。": "Updates must retain the original Skill directory. Uninstall the integration before installing for another account directory.",
@@ -402,6 +403,12 @@ const english = {
   "编辑自定义 Domain": "Edit custom Domain",
   "编辑": "Edit",
   "绑定关系": "Bindings",
+  "筛选绑定关系": "Filter bindings",
+  "项目路径关键字": "Project path keyword",
+  "输入项目路径关键字": "Enter part of the project path",
+  "确定": "Apply",
+  "重置": "Reset",
+  "没有匹配的绑定关系": "No matching bindings",
   "确认新建 Space": "Confirm Space Creation",
   "取消": "Cancel",
   "自定义 Domain": "Custom Domain",
@@ -608,7 +615,7 @@ const errorTemplates = [
 export function errorText(message) {
   if (isLocalized(message) || typeof message !== 'string') return message;
   if (Object.hasOwn(english, message)) return t(message);
-  for (const source of ['云端正在创建 Space，请稍后重试。', '云端 Space 创建结果未确认。请核对账户以免重复，可重试创建或绑定已有 Space。', '云端 Space 创建失败，请稍后重试，也可绑定已有 Space。']) {
+  for (const source of ['无法识别千问办公当前账号，请在 Viewer 中手动指定个人 Skill 目录。', '云端正在创建 Space，请稍后重试。', '云端 Space 创建结果未确认。请核对账户以免重复，可重试创建或绑定已有 Space。', '云端 Space 创建失败，请稍后重试，也可绑定已有 Space。']) {
     const prefix = english[source];
     if (message === prefix) return t(source);
     if (message.startsWith(prefix + ' ')) return joinText([t(source), message.slice(prefix.length + 1)], ' ');

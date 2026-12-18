@@ -153,21 +153,37 @@ function decodeWire(wire: Buffer) {
   if (header >= 0 && header <= 23) return deserialize(wire.subarray(header)) as unknown;
 }
 
-function replies(value: Buffer, turn: DoubaoTurn, found: Set<string>) {
+function finalText(record: Record<string, unknown>, turn: DoubaoTurn) {
+  if (record.conversation_id !== turn.sessionId || record.reply_id !== turn.questionId
+    || record.message_id !== turn.answerId || !Array.isArray(record.content_blocks_v2)) return;
+  const last = object(record.content_blocks_v2.at(-1)), text = object(object(last.content).text_block).text;
+  if (last.is_finish === true && typeof text === 'string' && text.trim()) return text;
+}
+
+function replies(value: Buffer, turn: DoubaoTurn, found: Set<string>, snapshots: Set<string>) {
   const wire = cacheWire(value);
   if (!wire.includes(Buffer.from(turn.answerId)) && !wire.includes(Buffer.from(turn.answerId, 'utf16le'))) return;
-  const stack: unknown[] = [decodeWire(wire)], seen = new Set<object>();
+  const root = decodeWire(wire);
+  // 2.41 removes completed tasks from the next snapshot of this same key.
+  // Trust status 4 only at this exact host path and with the paired question.
+  const tasks = object(object(object(root).state).mainTaskDataMap);
+  for (const task of Object.values(tasks)) {
+    const sent = object(object(object(object(task).sentMessages)[turn.questionId]).extra);
+    const answer = object(object(object(object(task).receivedMessages)[turn.answerId]).extra);
+    if (sent.message_id !== turn.questionId || sent.conversation_id !== turn.sessionId
+      || answer.status !== 4 || object(answer.ext).finish_reason_chat !== undefined) continue;
+    const text = finalText(answer,turn);
+    if (text) snapshots.add(text);
+  }
+  const stack: unknown[] = [root], seen = new Set<object>();
   while (stack.length) {
     const node = stack.pop();
     if (!node || typeof node !== 'object' || seen.has(node) || ArrayBuffer.isView(node)) continue;
     seen.add(node);
     const record = object(node);
     if ('message_id' in record || 'content_blocks_v2' in record) {
-      if (record.conversation_id === turn.sessionId && record.reply_id === turn.questionId && record.message_id === turn.answerId
-        && object(record.ext).finish_reason_chat === 'succeed:completion' && Array.isArray(record.content_blocks_v2)) {
-        const last = object(record.content_blocks_v2.at(-1)), text = object(object(last.content).text_block).text;
-        if (last.is_finish === true && typeof text === 'string' && text.trim()) found.add(text);
-      }
+      const text = finalText(record,turn);
+      if (text && object(record.ext).finish_reason_chat === 'succeed:completion') found.add(text);
       continue; // Never descend into message bodies, tool outputs or quoted replies.
     }
     for (const [key, child] of Object.entries(node)) {
@@ -192,18 +208,32 @@ async function readCache(directory: string, collect: Visit) {
 export async function cachedDoubaoReply(directory: string, turn: DoubaoTurn): Promise<string | null | undefined> {
   try {
     const latest = new Map<string, { sequence: bigint; texts: Set<string> }>();
+    const snapshots = new Map<string, {sequence: bigint; text: string}[]>();
+    const deleted = new Map<string,bigint>();
     const collect: Visit = (key, sequence, value) => {
       // The observed IndexedDB key prefix encodes a one-byte database and
       // object-store ID followed by the object-store data index (1).
       if (key.length < 5 || key[0] !== 0 || key[3] !== 1) return;
       const id = key.toString('hex'), prior = latest.get(id);
-      if (prior && sequence < prior.sequence) return;
       const texts = prior?.sequence === sequence ? prior.texts : new Set<string>();
-      if (value?.length) replies(value, turn, texts);
-      latest.set(id, { sequence, texts });
+      if (!value) {
+        if (sequence > (deleted.get(id) ?? -1n)) deleted.set(id,sequence);
+      } else {
+        const matches = new Set<string>();
+        replies(value, turn, texts, matches);
+        if (matches.size) {
+          const versions = snapshots.get(id) ?? [];
+          for (const text of matches) versions.push({sequence,text});
+          snapshots.set(id,versions);
+        }
+      }
+      if (!prior || sequence > prior.sequence) latest.set(id, { sequence, texts });
     };
     await readCache(directory, collect);
     const found = new Set([...latest.values()].flatMap(item => [...item.texts]));
+    for (const [id,versions] of snapshots) {
+      for (const {sequence,text} of versions) if (sequence > (deleted.get(id) ?? -1n)) found.add(text);
+    }
     if (found.size > 1) return null; // contradictory successful replies for one answer
     return [...found][0];
   } catch { return undefined; } // cache rotation, partial writes or unfamiliar encoding

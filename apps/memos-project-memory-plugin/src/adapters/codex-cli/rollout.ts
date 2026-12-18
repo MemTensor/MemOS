@@ -18,6 +18,22 @@ const controlEvents = new Set(['token_count', 'thread_settings_applied', 'agent_
 function initialState(sourcePath = ''): CodexParserState {
     return { snapshot: { nativeSessionId: '', cwd: '', sourceKind: 'unknown', sourcePath, turns: [], gaps: [] }, pending: [], lineNumber: 0 };
 }
+// Late events can revise turn ownership, child status and message timestamps.
+// Raw payloads, message content and tool calls are only read or replaced on append.
+function copyForAppend(parser: CodexParserState): CodexParserState {
+    const { snapshot } = parser;
+    return {
+        ...parser, pending: structuredClone(parser.pending),
+        snapshot: {
+            ...snapshot, gaps: [...snapshot.gaps],
+            turns: snapshot.turns.map(turn => ({
+                ...turn, gaps: [...turn.gaps],
+                expectedChildren: turn.expectedChildren.map(child => ({ ...child })),
+                records: turn.records.map(record => ({ ...record, message: { ...record.message } })),
+            })),
+        },
+    };
+}
 function addGap(state: CodexParserState, reason: string, turn?: CodexTurn): void {
     const gaps = turn?.gaps ?? state.snapshot.gaps;
     if (!gaps.includes(reason)) gaps.push(reason);
@@ -377,7 +393,7 @@ export async function readCodexRollout(path: string, previous?: CodexReaderState
         if (reusable && previous && stat.size === previous.observedSize) {
             return { snapshot: unchangedSnapshot ?? snapshotOf(previous.parser, previous.byteOffset < stat.size), state: previous, changed: false };
         }
-        const parser = reusable && previous ? structuredClone(previous.parser) : initialState(path);
+        const parser = reusable && previous ? copyForAppend(previous.parser) : initialState(path);
         let byteOffset = reusable && previous ? previous.byteOffset : 0;
         const appended = await bytes(handle, byteOffset, stat.size - byteOffset);
         const newline = appended.lastIndexOf(10);

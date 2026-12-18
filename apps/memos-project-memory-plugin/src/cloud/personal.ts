@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Configuration } from '../config/config.ts';
 import { cloudHeaders } from './protocol.ts';
 import { operationFailure, type ErrorDetail } from './errors.ts';
-import { redactCloudText, uploadLimitError, type CloudFailure } from './client.ts';
+import { redactCloudText, retryAfter, searchWithRetry, uploadLimitError, type CloudFailure, type SearchBudget } from './client.ts';
 import { cloudMessages } from './message-ids.ts';
 
 export const defaultMessageLimit = 20;
@@ -250,7 +250,6 @@ function failure(message: string, status = 'UNAVAILABLE'): PersonalResult {
 export class PersonalCloud {
     config: Configuration;
     private lifetime = new AbortController();
-    private active = 0;
     private report?: (failure: CloudFailure) => void;
     constructor(config: Configuration, report?: (failure: CloudFailure) => void) {
         this.config = config;
@@ -258,7 +257,7 @@ export class PersonalCloud {
     }
     close() { this.lifetime.abort(); }
 
-    private async send(op: Operation, timeout = 15_000): Promise<unknown> {
+    private async send(op: Operation, signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15_000)])): Promise<unknown> {
         const config = this.config.value;
         const { apiKey, baseUrl } = config;
         const secret = apiKey.trim();
@@ -272,17 +271,16 @@ export class PersonalCloud {
         const prefix = base.pathname.replace(/\/+$/, '');
         if (prefix.endsWith('/v1') && path.startsWith('/v1/')) path = path.slice(3);
         const url = new URL(base.origin + prefix + path);
-        if (this.active >= 4) throw new Error('Cloud service is busy; retry later');
         const method = op.method ?? 'POST';
         const endpoint = method === 'GET' && path.includes('/get/memory/') ? 'get/memory' : path.replace(/^\//, '');
         let httpStatus: number | null = null, businessCode: string | number | null = null;
         let kind: CloudFailure['kind'] = 'network';
-        this.active++;
+        let retryAfterMs: number | undefined;
         try {
-            const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeout)]);
             const response = await fetch(url, {method, headers: cloudHeaders(config),
                 ...(op.body ? {body:JSON.stringify(op.body)} : {}), redirect:'error', signal});
             httpStatus = response.status;
+            retryAfterMs = retryAfter(response);
             const raw = await response.text();
             kind = response.ok ? 'response' : 'http';
             let result: unknown;
@@ -317,17 +315,21 @@ export class PersonalCloud {
             const message = redactCloudText(limitError ?? (error instanceof Error ? error.message : 'Cloud request failed'), secret);
             // Do not persist a personal response body or a detail ID from the URL.
             this.report?.({endpoint, method, kind, message, httpStatus, businessCode, responseBody:null, context:{}});
-            throw Object.assign(new Error(message), {kind,httpStatus,businessCode,uncertain});
-        } finally { this.active--; }
+            throw Object.assign(new Error(message), {kind,httpStatus,businessCode,uncertain,retryAfterMs});
+        }
     }
 
-    async execute(command: string, input: Input): Promise<PersonalResult> {
+    async execute(command: string, input: Input, budget: SearchBudget = {}): Promise<PersonalResult> {
         let op: Operation;
         try { op = operation(command,input); }
         catch (error) { return failure(redactCloudText(error instanceof Error ? error.message : 'Invalid input',this.config.value.apiKey), 'INVALID_INPUT'); }
         const secret = this.config.value.apiKey;
         try {
-            const data = await this.send(op);
+            const revision = this.config.revision;
+            const data = command === 'search' ? await searchWithRetry(budget, this.lifetime.signal, signal => {
+                if (revision !== this.config.revision) throw new Error('Cloud connection changed during the request');
+                return this.send(op, signal);
+            }) : await this.send(op);
             const envelope = record(data) ? data : {};
             const payload = record(envelope.data) ? envelope.data : {};
             if (command === 'messages' && !sourceMessages(record(envelope.data) ? envelope.data : envelope,
@@ -349,7 +351,7 @@ export class PersonalCloud {
             {path:'/v1/ping/',method:'GET'}, {path:'/ping',method:'GET'},
             {path:'/search/memory',body:{query:'ping',user_id:userId,memory_limit_number:1}},
         ] satisfies Operation[]) {
-            try { return {ok:true,status:'CONNECTED',data:await this.send(op,5000),error:null}; }
+            try { return {ok:true,status:'CONNECTED',data:await this.send(op, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5000)])),error:null}; }
             catch (error) {
                 last = operationFailure(error, redactCloudText(error instanceof Error ? error.message : 'Cloud connection verification failed',this.config.value.apiKey));
                 if (['UNAUTHENTICATED','FORBIDDEN'].includes(last.status)) break;

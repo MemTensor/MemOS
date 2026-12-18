@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { readCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
 import { PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
@@ -360,4 +361,129 @@ test('late root attribution also migrates safely when the reader checkpoint must
     assert.equal(reopened.store.row("SELECT captureStatus FROM codex_rounds WHERE rootTurnId='actual-root'")!.captureStatus, 'complete');
     assert.deepEqual(reopened.store.rows('SELECT id,sourceId FROM traces ORDER BY id'), identities);
   } finally { await reopened.stop(); }
+});
+
+test('old unresolved receipts wait for regular polling, but a fresh Hook wakes the reader immediately', async t => {
+  const { service, sources, project } = await fixture(t);
+  t.mock.timers.enable({apis:['Date'], now:Date.UTC(2026,1,1)});
+  const path = join(sources,'rollout-notices.jsonl');
+  await writeFile(path,jsonl([meta('notices',project), ...turn('first',1)]));
+  const capture = service.codex;
+  await capture.flush(true);
+  const notify = (nativeTurnId:string) => capture.enqueue({agentType:'codex-cli',nativeSessionId:'notices',
+    nativeTurnId,cwd:project,event:'trace-available',raw:{transcript_path:path,hook_event_name:'PostToolUse'}});
+  const status = (id:string) => service.store.row('SELECT status FROM codex_receipts WHERE id=?',id)?.status;
+  const old = notify('delayed');
+  await capture.flush();
+  assert.equal(status(old),'pending');
+  assert.ok(service.store.row('SELECT error FROM codex_receipts WHERE id=?',old)?.error);
+  await appendFile(path,jsonl(turn('second',10)));
+  await capture.flush();
+  assert.equal(service.store.rows('SELECT id FROM traces').length,2);
+  const fresh = notify('second');
+  await capture.flush();
+  assert.equal(status(fresh),'processed');
+  assert.equal(status(old),'pending');
+  await appendFile(path,jsonl(turn('delayed',20)));
+  t.mock.timers.tick(2000);
+  await capture.flush();
+  assert.equal(status(old),'processed');
+  assert.equal(service.store.rows('SELECT id FROM traces').length,6);
+});
+
+test('background polling throttles only titles, leaving explicit refresh and capture immediate', async t => {
+  const { service } = await fixture(t);
+  t.mock.timers.enable({apis:['Date'], now:Date.UTC(2026,1,1)});
+  const titles = t.mock.method(service,'refreshSessionTitles',async () => {});
+  const reads = t.mock.method(service.codex,'flush',async () => false);
+  await service['capture']();
+  t.mock.timers.tick(29_999);
+  await service['capture']();
+  assert.equal(reads.mock.callCount(),2);
+  assert.equal(titles.mock.callCount(),1);
+  await service.captureCodex();
+  assert.equal(titles.mock.callCount(),2);
+  t.mock.timers.tick(1);
+  await service['capture']();
+  assert.equal(titles.mock.callCount(),3);
+});
+
+test('Codex reuses directory ownership only during selection and filters all records at the current window', async t => {
+  const { service, sources, project } = await fixture(t);
+  const { store, codex } = service;
+  const start = row('event_msg',{},10).timestamp;
+  store.db.prepare('UPDATE capture_windows SET startedAt=?').run(start);
+  for (let i=0;i<4;i++) {
+    const id = 'same-dir-' + i;
+    await writeFile(join(sources,'rollout-' + id + '.jsonl'), jsonl([meta(id,project), ...turn(id+'-old',1), ...turn(id+'-at',9),
+      ...Array.from({length:12},(_,j)=>turn(id+'-new-'+j,20+j*4)).flat()]));
+  }
+  const resolve = t.mock.method(store.memory,'resolve');
+  const get = t.mock.method(store.memory,'get');
+  const plan = await codex.plan(true);
+  assert.equal(plan?.changedSnapshots.length,4);
+  for (const source of plan!.changedSnapshots) {
+    assert.equal(source.turns.length,13);
+    assert.equal(source.turns[0]!.records[0]!.message.chat_time,start);
+    assert.ok(source.turns.every(item=>item.records.every(record=>record.message.chat_time! >= start)));
+  }
+  // One directory lookup during selection and a fresh check before and after each file read.
+  assert.ok(resolve.mock.callCount() <= 1+4*2);
+  assert.ok(get.mock.callCount() < 30);
+  const scope = store.memory.resolve('codex-cli',project)!;
+  store.unbind(scope.id,'A');
+  assert.equal(await codex.plan(true),undefined);
+});
+
+test('incremental parsing keeps pending input and late turn corrections isolated from earlier checkpoints', async t => {
+  const { sources, project } = await fixture(t);
+  const path = join(sources, 'rollout-isolation.jsonl');
+  const prompt = row('response_item', { type: 'message', id: 'prompt', role: 'user', content: 'question' }, 1);
+  await writeFile(path, jsonl([meta('isolation', project), prompt]));
+  const pending = await readCodexRollout(path);
+  const answer = { type: 'message', id: 'answer', role: 'assistant', content: 'answer' };
+  await appendFile(path, jsonl([
+    row('event_msg', { type: 'task_started', turn_id: 'local' }, 2),
+    row('response_item', { type: 'function_call', name: 'spawn_agent', call_id: 'child', arguments: '{}' }, 3),
+    { type: 'response_item', payload: answer, ordinal: 4 },
+  ]));
+  const prior = await readCodexRollout(path, pending.state);
+  assert.equal(pending.state.parser.pending.length, 1);
+  assert.equal(pending.state.parser.snapshot.turns.length, 0);
+  assert.equal(prior.state.parser.pending.length, 0);
+  const saved = structuredClone(prior.state);
+  const mirror = row('event_msg', { type: 'item_completed', item: { ...answer, type: 'AgentMessage' } }, 5);
+  await appendFile(path, jsonl([
+    mirror,
+    row('response_item', { type: 'function_call_output', call_id: 'child', output: '{"agent_id":"worker"}' }, 6),
+    row('event_msg', { type: 'task_complete', turn_id: 'local', root_turn_id: 'root' }, 7),
+  ]) + 'invalid-json\n');
+  const next = await readCodexRollout(path, prior.state);
+  assert.deepEqual(prior.state, saved);
+  const old = prior.state.parser.snapshot.turns[0]!, updated = next.state.parser.snapshot.turns[0]!;
+  assert.equal(old.expectedChildren[0]!.status, 'pending');
+  assert.equal(updated.expectedChildren[0]!.agentId, 'worker');
+  assert.equal(old.records[2]!.message.chat_time, undefined);
+  assert.equal(updated.records[2]!.message.chat_time, mirror.timestamp);
+  assert.ok(updated.records.every(record => record.rootTurnId === 'root'));
+  assert.deepEqual(updated.gaps, ['invalid_json:9']);
+  assert.equal(updated.records[0]!.message.chat_time, prompt.timestamp);
+  assert.equal(updated.records[1]!.message.tool_calls, old.records[1]!.message.tool_calls);
+});
+
+test('an append skips serializing unchanged turns and still detects a correction to an earlier answer', async t => {
+  const { service, sources, project } = await fixture(t);
+  const path = join(sources, 'rollout-compare.jsonl');
+  await writeFile(path, jsonl([meta('compare', project), ...turn('stable', 1), ...turn('revised', 5)]));
+  await service.codex.flush(true);
+  await appendFile(path, jsonl([
+    row('response_item', { type: 'message', id: 'revised-a', role: 'assistant', content: 'corrected' }, 9),
+    ...turn('new', 10),
+  ]));
+  const stringify = t.mock.method(JSON, 'stringify');
+  const plan = await service.codex.plan(true);
+  stringify.mock.restore();
+  assert.deepEqual(plan?.changedSnapshots[0]?.turns.map(item => item.nativeTurnId), ['revised', 'new']);
+  assert.equal(plan?.changedSnapshots[0]?.turns[0]?.records[1]?.message.content, 'corrected');
+  assert.ok(!stringify.mock.calls.some(call => call.arguments[0]?.nativeTurnId === 'stable'));
 });

@@ -494,7 +494,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       return { project_detail_list: { topics: [], decisions: [], experiences: [], timelines: [], episodes: [], messages: [] } };
   }
 
-  test('a saturated cloud leaves deliveries unclaimed and rechecks binding before sending', async t => {
+  test('pending searches do not block uploads, and unbound deliveries are skipped', async t => {
       const home = directory(t);
       const service = new PluginService(home, { home, codexRoots: [] });
       t.after(() => service.stop());
@@ -504,27 +504,29 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       await service.event({ ...event, event: 'turn-start', records: [{ sourceId: 'source', raw: { role: 'user', content: 'text', timestamp: new Date().toISOString() } }] });
       await service.event({ ...event, event: 'turn-end' });
 
-      const release = deferred(), waiting = deferred();
-      const nextRelease = service.cloud.nextRelease.bind(service.cloud);
-      t.mock.method(service.cloud, 'nextRelease', () => { waiting.resolve(); return nextRelease(); });
+      const release = deferred();
       let uploads = 0;
       t.mock.method(globalThis, 'fetch', async (url: string) => {
-          if (url.endsWith('add/message')) uploads++;
+          if (url.endsWith('add/message')) {
+              uploads++;
+              return Response.json({ code: 0, data: { success: true, task_id: 'receipt' } });
+          }
           await release.promise;
           return Response.json({ code: 0, data: searchData() });
       });
-      const reads = Array.from({ length: 4 }, () => service.cloud.call('search/memory', {}));
+      const reads = Array.from({ length: 5 }, () => service.cloud.call('search/memory', {}));
       const flushing = service.sync();
       try {
-          await waiting.promise;
-          const row = service.store.row('SELECT status,attempts FROM batch_deliveries')!;
-          assert.equal(row.status, 'pending');
-          assert.equal(row.attempts, 0);
-          service.store.unbind(project.scopeId, 'A');
+          await t.waitFor(() => assert.equal(uploads, 1));
       } finally {
           release.resolve();
           await Promise.all([...reads, flushing]);
       }
-      assert.equal(uploads, 0);
+      const next = { ...event, turnKey: 'next' };
+      await service.event({ ...next, event: 'turn-start', records: [{ sourceId: 'next', raw: { role: 'user', content: 'next', timestamp: new Date().toISOString() } }] });
+      await service.event({ ...next, event: 'turn-end' });
+      service.store.unbind(project.scopeId, 'A');
+      await service.sync();
+      assert.equal(uploads, 1);
   });
 }

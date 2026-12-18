@@ -95,7 +95,8 @@ test('every registered agent goes through single-body SQLite storage and restore
         store.bindProject(agent,cwd,'space','http://fixture',agent);
         const session = store.registerSession({agentType:agent,nativeSessionId:'native-'+agent,cwd});
         store.startTurn(session.id,'t');
-        const time = new Date().toISOString();
+        // Rapid binds can advance the monotonic binding clock beyond the wall clock.
+        const time = String(store.row('SELECT boundAt FROM bindings WHERE objectId=?',session.objectId)!.boundAt);
         const message = {role:'assistant',content:'one body for '+agent,chat_time:time};
         const input = {sourceId:'m',nativeTurnId:'t',raw:{type:'message',id:'source',message},message};
         assert.equal(store.capture(session.id,[input]),1,agent);

@@ -35,6 +35,7 @@ export async function prepareNative(profile:AdapterProfile,options:Options):Prom
  const writes=profile.kind==='native-skill'
   ? await skillBundle(skillRoot(previous,join(options.home,profile.skillPath)))
   : await extensionFiles(profile,options,suffix,dshHome,previous);
+ if(profile.id==='doubao-work') (await import('../doubao-work/install.ts')).prepareDoubaoSkills(writes,options.executable??process.execPath);
  const instructions=[...(profile.limitations??[]),'Restart the Agent to load the MemOS integration and project memory Skills.'];
  const manifest:Manifest={installed:true,files:writes.map(item=>({path:item.path,hash:hash(item.text)}))};
  const configs:InstallPlan['configs']=[];

@@ -423,6 +423,40 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(uninstall!.disabled, false);
   });
 
+  test('Agent cards are usable before Codex authorization and ignore stale responses', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const list = h.node('#agent-list');
+    const render = async (backgroundAuthorization = false) => {
+      const done = h.app.renderAgents({ backgroundAuthorization });
+      h.requests.at(-1)!.finish([{ id: 'codex-cli', installed: true }, { id: 'qwenwork-cn', installed: false }]);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(h.requests.at(-1)!.path, '/api/adapters/codex-cli/authorization');
+      assert.equal(list.children.length, 2);
+      assert.match(list.text, /正在检查授权/);
+      assert.doesNotMatch(list.text, /接入已生效|待授权/);
+      return { done, auth: h.requests.at(-1)! };
+    };
+    const first = await render(true);
+    await first.done; // Page refresh finishes while the authorization request is still pending.
+    const latest = await render();
+    const input = list.querySelector('input')!;
+    input.value = 'custom-directory';
+    latest.auth.finish({status: 'pending'});
+    await latest.done;
+    first.auth.finish({status: 'active'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(list.text, /待授权/);
+    assert.doesNotMatch(list.text, /接入已生效/);
+    assert.equal(list.querySelector('input'), input);
+    assert.equal(input.value, 'custom-directory');
+    const away = await render();
+    h.app.setPage('sessions');
+    away.auth.finish({status: 'active'});
+    await away.done;
+    assert.doesNotMatch(list.text, /接入已生效/);
+  });
+
   test('Agent installation shows pending and failure at its own card, then changes state after a successful retry', async () => {
     const h = await harness();
     h.app.setPage('agents'); h.app.agentReload();
@@ -431,7 +465,8 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const card = h.node('#agent-list').children[0]!;
     const directory = card.querySelector('input');
     assert.ok(directory, 'first installation must accept the host-provided directory before it exists');
-    directory.value = '/fixtures/agent-home/.qwenworkcn/identities/' + 'a'.repeat(64) + '/skills';
+    assert.doesNotMatch(card.text, /需手动指定/);
+    directory.value = '  ';
     const install = card.querySelector('button')!;
     const pending = install.click();
     assert.equal(install.disabled, true);
@@ -440,13 +475,13 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(notice.hidden, false);
     assert.match(notice.text, /正在安装/);
     assert.equal(h.requests.at(-1)!.path, '/api/adapters/qwenwork-cn/install');
-    assert.equal(JSON.parse(h.requests.at(-1)!.options.body).skillDirectory, directory.value);
-    h.requests.at(-1)!.finish({ error: '请指定千问办公当前账号的个人 Skill 目录。' }, 400);
+    assert.deepEqual(JSON.parse(h.requests.at(-1)!.options.body), {});
+    h.requests.at(-1)!.finish({ error: 'Cannot identify the current QwenWork account. Specify its personal Skill directory in Viewer.' }, 400);
     await pending;
     assert.equal(install.disabled, false);
     assert.match(notice.text, /失败.*指定/);
     assert.match(notice.className, /error/);
-    assert.ok(directory.value.endsWith('/skills'));
+    assert.equal(directory.value, '  ');
     directory.value = '/fixtures/agent-home/.qwenworkcn/identities/' + 'b'.repeat(64) + '/skills';
     const retry = install.click();
     assert.match(notice.text, /正在安装/);

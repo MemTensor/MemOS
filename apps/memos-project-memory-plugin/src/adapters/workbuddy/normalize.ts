@@ -33,6 +33,10 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
         let content = message.content;
         if (message.role !== 'tool') {
             let unwrapped = false;
+            if (unwrap && Array.isArray(content)) {
+                const split = splitUserContent(content);
+                if (split) { content = split; unwrapped = true; }
+            }
             const clean = (text: string) => {
                 if (!unwrap || unwrapped) return text;
                 const body = userText(text);
@@ -64,6 +68,26 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
         }
     }
     return { ...record, sourceId, message, nativeTurnId };
+}
+
+/** WorkBuddy may put each reminder and the query in separate input_text blocks. */
+function splitUserContent(blocks: unknown[]): unknown[] | undefined {
+    let index = 0;
+    for (const value of blocks) {
+        const block = object(value);
+        if (block.type !== 'input_text' || typeof block.text !== 'string') return;
+        const text = block.text.trim();
+        if (/^<system-reminder data-role="(?:user-context|current-context|additional-data)">/.test(text)
+            && text.indexOf('</system-reminder>') === text.length - '</system-reminder>'.length) {
+            index++;
+            continue;
+        }
+        if (index && text.startsWith('<user_query>') && text.endsWith('</user_query>')) {
+            const body = text.slice('<user_query>'.length, -'</user_query>'.length);
+            return [{ ...block, text: body }, ...blocks.slice(index + 1)];
+        }
+        return;
+    }
 }
 
 /** Only the complete native prefix is a host envelope; the user query is opaque. */

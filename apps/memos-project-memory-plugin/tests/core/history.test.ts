@@ -174,12 +174,16 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.deepEqual(result.records.map(record=>[record.nativeSessionId,store.row("SELECT json_extract(message,'$.chat_time') AS time FROM traces WHERE sourceId=?",record.sourceId)?.time]),[
           ['parent',stamp(2)],['parent',stamp(3)],['parent',stamp(4)],['child',stamp(5)],['child',stamp(6)],['parent',stamp(8)]]);
       assert.ok(result.records.every(record => store.row('SELECT isLive FROM traces WHERE sourceId=?',record.sourceId)?.isLive === 0));
-      t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-01T00:00:00Z')});
+      t.mock.timers.enable({apis:['Date'],now:Date.now()});
       const expired = result.records[0]!;
       store.db.prepare('UPDATE traces SET createdAt=?,isLive=1 WHERE sourceId=?').run('2025-01-01T00:00:00.000Z',expired.sourceId);
       assert.equal(store.expireLiveTraces(new Deliveries(store)),1);
       const retained = await history.materializeSelected(scopeId,selected.turns,stamp(10));
       assert.deepEqual(retained,{records:result.records.slice(1),skipped:0});
+      assert.equal(store.row('SELECT id FROM traces WHERE sourceId=?',expired.sourceId),undefined);
+      const replay = await history.materializeSelected(scopeId,selected.turns,stamp(10),undefined,undefined,true);
+      assert.deepEqual(replay.records.map(record=>record.sourceId),result.records.map(record=>record.sourceId));
+      assert.equal(replay.records[0]?.replay?.message?.chat_time,stamp(2));
       assert.equal(store.row('SELECT id FROM traces WHERE sourceId=?',expired.sourceId),undefined);
 
   });
@@ -202,11 +206,20 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           {id:'a',type:'message',role:'assistant',sessionId,generation_id,timestamp:time,status:'completed',content:'expired reply'},
       ].map(row=>JSON.stringify(row)).join('\n'));
       t.mock.timers.enable({apis:['Date'],now:Date.parse('2025-05-01T00:00:00.000Z')});
+      store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
+      const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records,true)]
+          .filter(id=>typeof id==='string').flatMap(id=>store.batch(id)!.messages.map(message=>message.content));
+      assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:t:answer'}]),['expired reply']);
+      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'hook'});
       const selected = await history.selectTurns(scopeId,time,time,1);
       assert.equal(selected.turns.length,1);
       assert.equal(store.expireLiveTraces(deliveries),1);
       const result = await history.materializeSelected(scopeId,selected.turns,time);
       assert.deepEqual(result,{records:[{nativeSessionId:'s',sourceId:'workbuddy:s:t:user'}],skipped:0});
+      const replay = await history.materializeSelected(scopeId,selected.turns,time,undefined,undefined,true);
+      assert.deepEqual(queue('S',replay.records),['prompt']);
+      store.bind(scopeId,'other','http://fixture');
+      assert.deepEqual(queue('other',replay.records),['prompt','expired reply']);
       assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:t:user']);
   });
 
@@ -259,7 +272,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
 
 // auto-history-service
 {
-  async function fixture(t: TestContext) {
+  async function fixture(t: TestContext, daysAgo = 1) {
       const dir = await mkdtemp(join(tmpdir(), 'pm-automatic-'));
       const roots = join(dir, 'logs'), root = join(dir, 'project'), data = join(dir, 'data');
       await mkdir(roots); await mkdir(root);
@@ -285,7 +298,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       }
       mockCloud();
       const time = (hour:number, second = 0) => {
-          const d=new Date(); d.setUTCDate(d.getUTCDate()-1); d.setUTCHours(hour,0,second,0); return d.toISOString();
+          const d=new Date(); d.setUTCDate(d.getUTCDate()-daysAgo); d.setUTCHours(hour,0,second,0); return d.toISOString();
       };
       for (const [id,hours] of [['A',[9,11]],['B',[10]]] as const) {
           const rows: object[] = [{type:'session_meta',timestamp:time(hours[0]),payload:{id,cwd:root,source:'cli'}}];
@@ -302,6 +315,37 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           bind: (id:string) => service.bindProject({root,agentType:'codex-cli',spaceId:id}),
           failNext(){failOnce=true;},async reopen(){await service.stop();service=open();mockCloud();}};
   }
+
+  test('expired native history survives restart for a new Space only, without restoring traces or retaining accepted bodies',async t=>{
+      const f=await fixture(t,14);
+      f.service.configure({historyLookback:{count:30,unit:'days'}});
+      accountSpaces(f.service,'one','two');
+      const {scopeId}=await f.bind('one');
+      await f.service.sync();
+      const original=f.sent.flatMap(batch=>batch.messages);
+      assert.equal(original.length,6);
+      assert.equal(original[0].chat_time,f.time(9,2));
+      assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,6);
+      f.service.store.db.prepare('UPDATE traces SET createdAt=?').run(new Date(Date.now()-8*86400000).toISOString());
+      await f.service.sync();
+      assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,0);
+      assert.equal(f.service.store.row("SELECT 1 FROM batches WHERE messages<>'[]'"),undefined);
+      await f.reopen();
+      accountSpaces(f.service,'one','two');
+      await f.bind('two');
+      await f.service.sync();
+      assert.deepEqual(f.sent.filter(batch=>batch.space==='two').flatMap(batch=>batch.messages),original);
+      for (const space of ['one','two']) {
+          f.service.unbind(scopeId,space);
+          await f.bind(space);
+          await f.service.sync();
+          assert.equal(f.sent.filter(batch=>batch.space===space).flatMap(batch=>batch.messages).length,6);
+      }
+      assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,0);
+      assert.equal(f.service.store.row("SELECT 1 FROM batches WHERE messages<>'[]'"),undefined);
+      assert.equal(f.service.store.row('SELECT 1 FROM auto_history_records'),undefined);
+      assert.deepEqual(f.service.store.rows('PRAGMA foreign_key_check'),[]);
+  });
 
   test('a job registration error rolls the binding back',async t=>{
       const f=await fixture(t);

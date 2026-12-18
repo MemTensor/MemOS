@@ -23,8 +23,12 @@ test('MCP installation targets each Agent’s own configuration, never the Codex
   assert.ok(p.configs.some(file=>file.text.includes(profile.id)),profile.id);
  }
 });
-test('unverified destination is an explicit installation error, not a capability skip',async()=>{
- await assert.rejects(prepareMcpInstallation(plan('doubao-work'),options('/tmp/not-written')),/destination.*requires/);
+test('Doubao skips MCP installation even when an old manifest has connector metadata',async()=>{
+ const p=plan('doubao-work');
+ p.previous.mcpConfig={path:'legacy'};
+ await prepareMcpInstallation(p,options('/tmp/not-written'));
+ assert.equal(p.configs.length,0);
+ assert.deepEqual(p.manifest,{});
 });
 test('Grok rejects existing quoted, dotted and inline TOML registrations before writing',async t=>{
  const home=await mkdtemp('/tmp/memos-grok-mcp-');t.after(()=>rm(home,{recursive:true,force:true}));
@@ -56,7 +60,9 @@ test('each complete installation persists its own MCP owner and reports unavaila
   const result=await installAdapter(profile.id,{home,cwd:home,...(skillDirectory?{skillDirectory}:{})});
   const record=JSON.parse(await readFile(join(home,'.memos-project-memory/adapters',profile.id+'.json'),'utf8'));
   if(profile.id==='doubao-work'){
-   assert.equal((result.mcp as any).status,'failed');assert.match(record.mcp.error,/destination/);continue;
+   assert.equal(result.mcp,undefined);
+   assert.equal(record.mcpConfig,undefined);
+   assert.equal(record.mcp,undefined);continue;
   }
   assert.equal((result.mcp as any).status,'configured',profile.id);
   const config=record.mcpConfig??record.codexConfig;

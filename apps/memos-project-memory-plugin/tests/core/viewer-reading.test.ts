@@ -49,6 +49,22 @@ test('Viewer reads saved titles while background title discovery is unfinished',
     assert.equal(index.sessions[0].title, 'Refreshed title');
 });
 
+test('compact turn pages are opt-in and use the same session visibility check', async t => {
+    const { service, session, base } = await fixture(t);
+    const message = { role: 'user', content: 'question', chat_time: new Date().toISOString() };
+    service.store.db.prepare('INSERT INTO traces(sessionId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?)')
+        .run(session.id, 'first', '{}', JSON.stringify(message), message.chat_time);
+    const url = base + '/api/sessions/' + session.id + '?unit=turn&size=10';
+    const full = await (await fetch(url)).json() as any;
+    assert.deepEqual(full.traces[0].message, message);
+    assert.ok(full.batches && full.recalls && full.turns);
+    const compact = await (await fetch(url + '&view=compact')).json() as any;
+    assert.deepEqual(compact.groups[0].traces[0].message, full.traces[0].message);
+    assert.deepEqual(Object.keys(compact).sort(), ['groups', 'page', 'session', 'size', 'total']);
+    t.mock.method(service, 'visibleSession', () => false);
+    assert.equal((await fetch(url + '&view=compact')).status, 404);
+});
+
 test('Viewer list queries run off the service thread, share concurrent reads, and read fresh data next time', async t => {
     const { service, session, project } = await fixture(t);
     const expected = service.store.orderedSessions();

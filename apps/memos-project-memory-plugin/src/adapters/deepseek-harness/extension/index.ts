@@ -1,20 +1,30 @@
 import { captureEvent } from '../../_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
-import type { AgentEvent } from '../../types.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { CreateIdentity } from '../../_shared/create-context.ts';
+import type { AgentEvent, TraceInput } from '../../types.ts';
 import { userInputText } from '../../_shared/user-input.ts';
 import { normalizeTaskTrace } from '../../_shared/task-trace.ts';
+import { commandArgs } from '../../_shared/shell-command.ts';
 import { DshToolCalls } from '../tool-calls.ts';
 import { Bridge, message, sendEvent, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
 
 import { withMemoryGuidance } from '../../_shared/memory-guidance.ts';
 import { nativeMemos, memosToolDescription, memosToolSchema } from '../../_shared/native-memos-tool.ts';
-import { serviceRequest } from '../../_shared/client.ts';
+import { serviceRequest, serviceRetryDelay } from '../../_shared/client.ts';
 import type { CliResult, Request } from '../../../cli/run.ts';
 
 export const name = 'memos-project-memory';
 export const inject = ['sessions', 'systemPrompt', 'tools'];
 
 interface Context {
+  inject?(keys: string[], setup: (scope: {
+    on: Context['on'];
+    shellEnv: { register(contributor: {
+      name: string; variables: Record<string, { description: string }>;
+      resolve(exec: Data): NodeJS.ProcessEnv;
+    }): void };
+  }) => void): unknown;
   on(name: string, handler: (...args: any[]) => unknown): () => void;
   effect(setup: () => (() => unknown)): unknown;
   systemPrompt: {
@@ -36,6 +46,7 @@ interface SessionState {
   session: Data;
   bridge?: Bridge;
   turnKey?: string;
+  pendingUser?: TraceInput;
   pending: Promise<void>;
   text: string;
   prepared: boolean;
@@ -62,9 +73,12 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     }
     return state;
   };
+  const createContext = send.createContext;
   const bridgeFor = (state: SessionState) => {
     if (!state.bridge) {
       state.bridge = new Bridge('deepseek-harness', state.session.header.cwd, Object.assign((event:AgentEvent) => {
+        // Once admitted, the bridge owns delivery retries for this record.
+        if (state.pendingUser && event.records?.some(row => row.sourceId === state.pendingUser?.sourceId)) state.pendingUser = undefined;
         // DSH owns naming and renames. Read its latest logged title, including
         // sessions that were already loaded when this extension attached.
         if (event.event !== 'turn-start' && !(event.event === 'trace-available' && !event.records)) return send(event);
@@ -72,7 +86,19 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
         const title = latest?.data?.title;
         if (typeof title !== 'string' || !title.trim()) return send(event);
         return send({ ...event, title, ...(Number.isSafeInteger(latest.seq) && latest.seq >= 0 ? { titleRevision: latest.seq } : {}) });
-      }, {activation:send.activation,createContext:send.createContext,delivered:send.delivered}));
+      }, {
+        activation: send.activation, delivered: send.delivered,
+        createContext: createContext && (async (identity: CreateIdentity) => {
+          try { return await createContext(identity); }
+          catch (error) {
+            const wait = serviceRetryDelay(error);
+            if (identity.event !== 'turn-start' || wait === undefined) throw error;
+            // A queued follow-up can inherit a failed probe from the preceding turn.
+            await delay(wait);
+            return createContext(identity);
+          }
+        }),
+      }));
       if (state.turnKey) state.bridge.turns.set(state.session.id, state.turnKey);
     }
     return state.bridge;
@@ -106,6 +132,36 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     return active && step && step.agent === exec.agent && step.toolSet === exec.toolSet ? step[field] : '';
   };
   ctx.on('memos/mcp-context', (exec: Data) => toolContext(exec, 'mcpContext'));
+  // Cordis scopes both registrations to the optional shell service's lifetime.
+  ctx.inject?.(['shellEnv'], scope => {
+    const calls = new Map<symbol, string>();
+    scope.shellEnv.register({
+      name, variables: { DSH_MEMOS_CALL_ID: { description: 'One-use MemOS command receipt.' } },
+      resolve(exec) {
+        const id = calls.get(exec.token);
+        return id && toolContext(exec) ? { DSH_MEMOS_CALL_ID: id } : {};
+      },
+    });
+    scope.on('tools/execute', async (exec: Data, next: () => Promise<unknown>) => {
+      if (exec.name !== 'bash' || typeof exec.token !== 'symbol' || !toolContext(exec)) return next();
+      const command = exec.arguments?.command;
+      const args = typeof command === 'string' && commandArgs(command);
+      const sessionId = exec.agent.session.id, turnId = sessions.get(sessionId)?.turnKey;
+      if (!args || !turnId || args.includes('--help') || args.includes('-h')) return next();
+      const call = { agentType: 'deepseek-harness', sessionId, callId: randomUUID() };
+      const sendCall: Request = request ?? ((path, body) => serviceRequest(path, body, undefined, {},
+        // A cancelled Bash call still needs to retire its unused receipt.
+        path === '/api/shell-call/end' ? { deadlineAt: Date.now() + 1000 } : { signal: exec.signal }));
+      const receipt = await sendCall<{registered: boolean}>('/api/shell-call', { ...call, turnId, args }).catch(() => undefined);
+      if (!receipt?.registered) return next();
+      calls.set(exec.token, call.callId);
+      try { return await next(); }
+      finally {
+        calls.delete(exec.token);
+        await sendCall('/api/shell-call/end', call).catch(() => {});
+      }
+    });
+  });
   const removeTool = ctx.tools.register({
     name: 'memos', description: memosToolDescription, parameters: memosToolSchema,
     output: {
@@ -162,13 +218,24 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     if (!record && event.type !== 'turn/end') return;
     const state = known ?? get(session);
     queue(state, async () => {
-      if (!await bridgeFor(state).active(session.id)) {
-        if (!record) { await bridgeFor(state).dispatch(session.id, 'turn-end'); state.text = ''; }
+      const bridge = bridgeFor(state);
+      // Only the host event has the authoritative user timestamp. Keep at most
+      // this turn's event until activation succeeds or explicitly denies capture.
+      if (record?.message?.role === 'user' && state.turnKey && record.message.id === state.turnKey) state.pendingUser = record;
+      if (!await bridge.active(session.id)) {
+        state.pendingUser = undefined;
+        if (!record) { await bridge.dispatch(session.id, 'turn-end'); state.text = ''; }
         return;
       }
-      if (!record) { await bridgeFor(state).dispatch(session.id, 'turn-end'); return; }
+      if (state.pendingUser) {
+        const user = state.pendingUser;
+        const result = await bridge.trace(session.id, user.raw, user.sourceId, user.message, state.turnKey);
+        if (result.retrieval?.status !== 'UNAVAILABLE') state.pendingUser = undefined;
+        if (record === user) return;
+      }
+      if (!record) { await bridge.dispatch(session.id, 'turn-end'); return; }
       const [unique] = state.toolCalls.filter([{ ...record, nativeSessionId: session.id, nativeTurnId: state.turnKey }]);
-      if (unique) await bridgeFor(state).trace(session.id, unique.raw, unique.sourceId, unique.message);
+      if (unique) await bridge.trace(session.id, unique.raw, unique.sourceId, unique.message);
     });
   });
   ctx.on('agent/pre-step', async (payload: Data, next: () => Promise<Data>) => {
@@ -196,7 +263,10 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
       }
       return next();
     };
-    if (input?.id && state.turnKey !== input.id) state.toolCalls.clear();
+    if (input?.id && state.turnKey !== input.id) {
+      state.toolCalls.clear();
+      state.pendingUser = undefined;
+    }
     if (input && (state.turnKey !== input.id || !state.prepared)) {
       state.text = unavailable;
       try {

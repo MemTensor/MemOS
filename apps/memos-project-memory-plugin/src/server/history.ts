@@ -131,13 +131,14 @@ export class HistoryService {
                 .map(record => ({...record, sourceId:String(record.sourceId), ...readTrace(record)})));
         return {key:String(row.nativeKey), completedAt:String(row.completedAt), localId:id, records:records as TraceInput[]};
     }
-    private evidence(agentType: string, sessionId: string, turn: SessionTurn, cutoff: string, localManifest = false) {
+    private evidence(agentType: string, sessionId: string, turn: SessionTurn, cutoff: string, includeExpired = false) {
         const records: HistoryRecord[] = [];
         const digest = createHash('sha256'), seen = new Set<string>();
         let invalid = !!turn.missingCompletionTime || !Number.isFinite(Date.parse(turn.completedAt));
         // Without a native file, individual fingerprints let a frozen manifest validate surviving
-        // records after retention removes one message. Only local turns with expirable rows need them.
-        const local = turn.localId && (localManifest || turn.records.some(record => object(record).isLive === 1))
+        // records after retention removes one message, regardless of how it was collected.
+        const expired = new Map<string,TraceInput>();
+        const local = turn.localId
             ? [] as [string, string, string][] : undefined;
         let first: string | undefined;
         for (const record of turn.records) {
@@ -147,13 +148,16 @@ export class HistoryService {
             const nativeSessionId = textField(object(record),'originSessionId') ?? sessionId;
             const encoded = JSON.stringify([record.sourceId,message]);
             digest.update(encoded);
-            if (this.store.isExpiredRecord(agentType, nativeSessionId, record)) continue;
+            if (this.store.isExpiredRecord(agentType, nativeSessionId, record)) {
+                if (!includeExpired || turn.localId) continue;
+                expired.set(record.sourceId,record);
+            }
             local?.push([nativeSessionId,record.sourceId,createHash('sha256').update(encoded).digest('hex')]);
             if (typeof message.chat_time !== 'string' || !Number.isFinite(Date.parse(message.chat_time)) || Date.parse(message.chat_time) > Date.parse(cutoff)) invalid = true;
             else first ??= message.chat_time;
             records.push({nativeSessionId,sourceId:record.sourceId});
         }
-        return {records,digest:digest.digest('hex'),local,invalid,first};
+        return {records,digest:digest.digest('hex'),local,invalid,first,expired};
     }
     async selectTurns(scopeId: string, from: string, cutoff: string, limit: number, assertActive?: () => void): Promise<{turns:SelectedHistoryTurn[]; skipped:number}> {
         assertActive?.();
@@ -187,7 +191,7 @@ export class HistoryService {
                 UNION SELECT nativeTurnId FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND state<>'ready'`,
                 scope.agentType,sessionId,scope.agentType,sessionId).map(row=>row.nativeTurnId));
             const consider = (turn:SessionTurn, list:typeof native) => {
-                const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff);
+                const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,true);
                 if (!evidence.records.length) return;
                 if (excluded.has(turn.key)) return;
                 if (evidence.invalid) { skipped++; return; }
@@ -262,7 +266,7 @@ export class HistoryService {
         return native;
     }
     async materializeSelected(scopeId: string, selected: SelectedHistoryTurn[], cutoff: string, assertActive?: () => void,
-        readSources?: () => ReturnType<HistoryService['readSelectedSources']>) {
+        readSources?: () => ReturnType<HistoryService['readSelectedSources']>, includeExpired = false) {
         assertActive?.();
         const records: HistoryRecord[] = [];
         if (!selected.length) return {records,skipped:0};
@@ -282,7 +286,7 @@ export class HistoryService {
             if (index % 64 === 0) { await new Promise<void>(resolve=>setImmediate(resolve)); assertActive?.(); this.active(scopeId,scope); }
             const turn = item.localId ? this.storedTurn(scope,sessionId,item.localId) : native.turns.get(item.turnKey);
             if (!turn || turn.key!==item.turnKey || turn.completedAt!==item.completedAt || Date.parse(turn.completedAt)>Date.parse(cutoff)) continue;
-            const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,Array.isArray(item.digest));
+            const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,includeExpired);
             if (evidence.invalid || !evidence.records.length) continue;
             if (typeof item.digest === 'string') {
                 if (evidence.digest !== item.digest) continue;
@@ -328,9 +332,23 @@ export class HistoryService {
                         this.store.db.exec('ROLLBACK'); skipped++; continue;
                     }
                     this.store.db.exec('COMMIT');
-                    evidence.records = evidence.records.filter(record => allowed.has(JSON.stringify(record)));
+                    evidence.records = evidence.records.filter(record => evidence.expired.has(record.sourceId) || allowed.has(JSON.stringify(record)));
                 }
                 catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+            }
+            // Only a revalidated native turn may supply expired content. Keep it out of traces and checkpoints.
+            if (evidence.expired.size) {
+                const owner = this.store.row(`SELECT u.id FROM turns u JOIN sessions s ON s.id=u.sessionId
+                    WHERE s.objectId=? AND s.nativeSessionId=? AND u.nativeKey=turn_key(?)`,scopeId,sessionId,turn.key);
+                if (!owner) { skipped++; continue; }
+                for (const record of evidence.records) {
+                    const input = evidence.expired.get(record.sourceId);
+                    if (!input) continue;
+                    const replay = stripImages(normalizeTaskTrace(scope.agentType,input));
+                    if (!replay?.message || !hasTaskContent(replay.message)) continue;
+                    const {message:_duplicate,...raw} = object(replay.raw);
+                    record.replay = {...replay,raw,conversationId:String(owner.id)};
+                }
             }
             if (!turn.localId && scope.agentType === 'codex-cli') {
                 const round = this.store.row(`SELECT r.conversationId FROM codex_rounds r JOIN sessions s ON s.id=r.ownerSessionId
@@ -342,10 +360,16 @@ export class HistoryService {
                 const ids = new Set(evidence.records.filter(record=>!this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)).map(record=>record.sourceId));
                 if (ordered.invalid || ordered.records.length!==ids.size || ordered.records.some(record=>!ids.has(record.sourceId))
                     || current.records.some(record=>ids.has(record.sourceId) && record.message?.chat_time !== originals.get(record.sourceId))) { skipped++; continue; }
-                for (const record of ordered.records) records.push(record);
+                if (evidence.expired.size) {
+                    const byId = new Map(evidence.records.map(record=>[record.sourceId,record]));
+                    const merged = this.store.codex.orderedRoundRecords(String(round!.conversationId),turn.records
+                        .filter(input=>byId.has(input.sourceId) && input.message)
+                        .map(input=>({...input,rootTurnId:turn.key,message:input.message!})));
+                    for (const row of merged) records.push(byId.get(String(row.sourceId))!);
+                } else for (const record of ordered.records) records.push(record);
             } else for (const record of evidence.records) records.push(record);
         }
-        return {records:records.filter(record=>!this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)),skipped};
+        return {records:records.filter(record=>record.replay || !this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)),skipped};
     }
     private importTurns(scope: MemoryScope, source: Source, turns: HistoricalTurn[], allowed: Set<string>) {
         const session = this.store.registerSession({ agentType: scope.agentType, nativeSessionId: source.nativeSessionId, cwd: source.cwd });

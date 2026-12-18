@@ -1,6 +1,7 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packageModule } from '../runtime/paths.ts';
+import { primeMcpServer } from '../adapters/prime-agent/install.ts';
 import { prepareCodexMcp } from '../adapters/codex-cli/config.ts';
 import { prepareJsonMcp, prepareBlockMcp, assertMcpTomlAvailable } from './config.ts';
 import { readText, skillRoot, type InstallPlan } from '../adapters/_shared/install-files.ts';
@@ -37,6 +38,7 @@ const jsonTargets: Record<string, { path: string; keys: string[] }> = {
 };
 
 export async function prepareMcpInstallation(plan: InstallPlan, options: Options) {
+    if (plan.id === 'doubao-work') return;
     for (const field of ['codexConfig', 'mcpConfig']) if (plan.previous[field]) plan.manifest![field] = plan.previous[field];
     if (!USE_MCP) return;
     const args = [options.entry, '--agent', plan.id];
@@ -81,7 +83,7 @@ export async function prepareMcpInstallation(plan: InstallPlan, options: Options
     } else {
         const target = jsonTargets[plan.id];
         if (!target) throw new McpConfigurationUnavailable(`MCP configuration destination for ${plan.id} still requires host-specific verification`);
-        const entry = plan.id === 'pi' ? {...server,enabled:false} : plan.id === 'copilot-cli' ? { ...server, type: 'local', tools: ['*'] } : plan.id === 'prime-agent' ? {...server,type:'stdio'} : server;
+        const entry = plan.id === 'pi' ? {...server,enabled:false} : plan.id === 'copilot-cli' ? { ...server, type: 'local', tools: ['*'] } : plan.id === 'prime-agent' ? primeMcpServer(server) : server;
         await prepareJsonMcp(plan, options.path(target.path), target.keys, entry);
     }
     plan.manifest!.mcp = { status: 'configured' };

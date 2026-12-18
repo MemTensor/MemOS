@@ -25,7 +25,7 @@ export async function hostShellHook(agentType: string, name: string, input: unkn
         return;
     }
     if (event !== 'pretooluse' || typeof command !== 'string') return;
-    const args = commandArgs(command);
+    const args = adapter.parseCommand ? await adapter.parseCommand(command) : commandArgs(command);
     if (!args || !(adapter.accepts?.(tool) ?? Object.keys(tool).every(key => allowedFields.has(key)))) return;
     let registered = false;
     if (turnId && sessionId !== turnId && !raw.agent_id && !raw.agentId && (!raw.rootConversationId || raw.rootConversationId === sessionId)) {
@@ -40,9 +40,22 @@ export async function hostShellHook(agentType: string, name: string, input: unkn
 }
 
 export async function hostShellCommand(args: string[], env: NodeJS.ProcessEnv, request: Request = local): Promise<CliResult | undefined> {
-    if (env.MEMOS_PM_TOOL_CALL === undefined) return;
     const fail = (): CliResult => ({ ok: false, status: 'CONTEXT_MISSING', data: null,
         error: { message: 'This command lacks a valid matching host tool call' } });
+    async function redeem(agentType: string, sessionId: string, callId: string): Promise<CliResult> {
+        try {
+            const result = await request<{ context?: string }>('/api/shell-context', { agentType, sessionId, callId, args });
+            return result.context ? await nativeMemos(args, result.context, request, 'shell') : fail();
+        } catch {
+            return { ok: false, status: 'UNAVAILABLE', data: null, error: { message: 'MemOS execution context is unavailable' } };
+        }
+    }
+    if (env.DSH_MEMOS_CALL_ID !== undefined) {
+        if (!env.DSH_MEMOS_CALL_ID.trim() || env.DSH_SHELL !== '1' || !env.DSH_SESSION_ID?.trim() ||
+            routingEnvironmentKeys.some(key => key !== 'DSH_SESSION_ID' && env[key] !== undefined)) return fail();
+        return redeem('deepseek-harness', env.DSH_SESSION_ID, env.DSH_MEMOS_CALL_ID);
+    }
+    if (env.MEMOS_PM_TOOL_CALL === undefined) return;
     let identity: Record<string, unknown>;
     try { identity = object(JSON.parse(env.MEMOS_PM_TOOL_CALL)); } catch { return fail(); }
     const { agentType, callId } = identity;
@@ -52,10 +65,5 @@ export async function hostShellCommand(args: string[], env: NodeJS.ProcessEnv, r
     const sessionId = adapter.boundSession ? adapter.boundSession(env) : identity.sessionId;
     if (typeof sessionId !== 'string' || !sessionId.trim() || routingEnvironmentKeys.some(key =>
         key !== 'MEMOS_PM_TOOL_CALL' && !(adapter.boundSession && key === 'MEMOS_PM_BIND_SESSION') && env[key] !== undefined)) return fail();
-    try {
-        const result = await request<{ context?: string }>('/api/shell-context', { agentType, sessionId, callId, args });
-        return result.context ? await nativeMemos(args, result.context, request, 'shell') : fail();
-    } catch {
-        return { ok: false, status: 'UNAVAILABLE', data: null, error: { message: 'MemOS execution context is unavailable' } };
-    }
+    return redeem(agentType, sessionId, callId);
 }

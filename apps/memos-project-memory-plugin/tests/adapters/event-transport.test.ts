@@ -146,9 +146,14 @@ test('each registered agent rejects swapped channels, foreign owners and the pre
         if (agentType === 'doubao-work') t.mock.method(service.doubao,'bindContext',async()=>cli);
         if (agentType === 'codex-cli') t.mock.method(service,'codexToolContext' as any,async()=>({context:cli}));
         const token = (await service.bindMcpContext(native)).context;
-        assert.ok(token && token!==cli);
-        assert.equal((await service.bindContext({...owner,context:token})).context,'');
-        assert.equal((await service.bindMcpContext({...owner,context:token})).context,token);
+        if (agentType === 'doubao-work') {
+            assert.equal(token,'');
+            assert.equal((await service.bindContext(native)).context,cli);
+        } else {
+            assert.ok(token && token!==cli);
+            assert.equal((await service.bindContext({...owner,context:token})).context,'');
+            assert.equal((await service.bindMcpContext({...owner,context:token})).context,token);
+        }
         assert.equal((await service.bindContext({...owner,context:cli})).context,cli);
         for(const conflict of [{nativeSessionId:'wrong'},{nativeTurnId:'wrong'},{agentType:'wrong'}]){
             assert.equal((await service.bindContext({...owner,...conflict,context:cli})).context,'');
@@ -157,7 +162,7 @@ test('each registered agent rejects swapped channels, foreign owners and the pre
         const next = service.store.creation.observe({...identity,nativeTurnId:'two'}).createContext;
         assert.ok(next && next!==cli);
         assert.equal((await service.bindContext({context:cli})).code,'CONTEXT_EXPIRED');
-        assert.equal((await service.bindMcpContext({context:token})).code,'CONTEXT_EXPIRED');
+        if (agentType !== 'doubao-work') assert.equal((await service.bindMcpContext({context:token})).code,'CONTEXT_EXPIRED');
         service.store.creation.observe({...identity,event:'turn-end',nativeTurnId:'two'});
         assert.equal(await service.projectContext(next),undefined);
     });

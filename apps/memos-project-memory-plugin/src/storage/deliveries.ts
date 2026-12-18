@@ -1,26 +1,26 @@
 import { readTrace } from './trace-content.ts';
-import { projectUploadCalls } from './upload-filter.ts';
+import { projectUploadCalls, sourceMessageId } from './upload-filter.ts';
 import { internalId } from './internal-ids.ts';
 import { connectionError } from '../config/config.ts';
 import { messageRequest, uploadBudget } from '../cloud/upload.ts';
-import { independentCalls, type UploadBudget, splitUploadRows, pendingUploadRows, restoreUploadFragments, uploadFragment } from '../cloud/upload-capacity.ts';
+import { matchingReceipt, receiptRange, independentCalls, type UploadBudget, splitUploadRows, pendingUploadRows, restoreUploadFragments, uploadFragment } from '../cloud/upload-capacity.ts';
 import { uploadMessages } from '../adapters/_shared/message-content.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { object } from '../adapters/_shared/transcript.ts';
-import type { Message } from '../adapters/types.ts';
+import type { Message, TraceInput } from '../adapters/types.ts';
 import type { Store, Batch } from './store.ts';
 import { isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 
 type Row = Record<string, any>;
 const oversizedCall = 'OVERSIZED_CALL_SKIPPED';
-const retentionMs = 7 * 24 * 60 * 60 * 1000;
+export const retentionMs = 7 * 24 * 60 * 60 * 1000;
 export function retryDelay(attempts: number, retryAfterMs = 0): number {
     return Math.max([5000, 15000, 30000, 60000, 300000, 900000][Math.min(Math.max(attempts - 1, 0), 5)]!, retryAfterMs);
 }
-export type HistoryRecord = { nativeSessionId: string; sourceId: string };
+export type HistoryRecord = { nativeSessionId: string; sourceId: string; replay?: TraceInput & {conversationId:string} };
 
 // Match a destination's existing receipts in their original layout, including
 // partial uploads. Never reintroduce content removed by the current upload filter.
@@ -82,6 +82,18 @@ CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
                 .run(batch.id, baseUrl, spaceId, 'live', batch.status, batch.attempts, batch.taskId, batch.processingStatus, batch.error, this.store.binding(batch.objectId)!.connectionId);
         }
         this.migrateSchedule();
+        // Keep the original per-Space status authoritative, even for late acknowledgements.
+        store.db.exec(`CREATE TABLE IF NOT EXISTS history_receipts(
+            batchId TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE, turnId TEXT NOT NULL,
+            sourceKey TEXT NOT NULL, digest TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, temporary INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS receipt_source ON history_receipts(sourceKey,batchId);
+            CREATE INDEX IF NOT EXISTS receipt_batch ON history_receipts(batchId);
+            CREATE TRIGGER IF NOT EXISTS release_history_body AFTER UPDATE OF status ON batch_deliveries
+            WHEN NEW.kind='history' AND NEW.status IN ('accepted','completed','processing-failed','cancelled','failed','skipped','expired')
+                AND EXISTS(SELECT 1 FROM history_receipts WHERE batchId=NEW.batchId AND temporary=1)
+            BEGIN UPDATE batches SET messages='[]' WHERE id=NEW.batchId; END`);
+        if (!store.rows('PRAGMA table_info(history_receipts)').some(column=>column.name==='targets'))
+            store.db.exec('ALTER TABLE history_receipts ADD COLUMN targets TEXT');
         store.admitsSnapshot = (targets, bytes, replacing) => this.canQueue(targets, bytes, replacing);
 
         // A process may have exited after cloud acceptance but before saving its receipt.
@@ -139,11 +151,26 @@ CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
         this.store.db.exec('CREATE INDEX IF NOT EXISTS delivery_task ON batch_deliveries(taskId) WHERE taskId IS NOT NULL');
         this.store.db.exec('CREATE INDEX IF NOT EXISTS delivery_due ON batch_deliveries(status,nextRunAt,enqueuedAt); CREATE INDEX IF NOT EXISTS delivery_expiry ON batch_deliveries(status,enqueuedAt)');
     }
+    private rememberReceipt(batchId: string, row: Row, message: Message, targets: string | null = null) {
+        const {key,start,end} = receiptRange(message);
+        this.store.db.prepare('INSERT INTO history_receipts(batchId,turnId,sourceKey,digest,start,end,temporary,targets) VALUES(?,?,?,?,?,?,?,?)')
+            .run(batchId,row.conversationId,row.replayKey ?? sourceMessageId(row),key,start,end,row.replayKey ? 1 : 0,targets);
+    }
+    expireHistoryBodies(cutoff: number) {
+        // Also scrub blocked/uncertain snapshots without releasing the reservation.
+        this.store.db.prepare(`UPDATE batches SET messages='[]' WHERE messages<>'[]' AND id IN (
+            SELECT d.batchId FROM batch_deliveries d WHERE d.status IN ('pending','sending','blocked') AND d.enqueuedAt<=?
+            AND EXISTS(SELECT 1 FROM history_receipts r WHERE r.batchId=d.batchId AND r.temporary=1))`).run(cutoff);
+    }
     private sourceRows(batch: Batch): Row[] {
         return this.store.rows(`SELECT t.*,s.nativeSessionId,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.sourceOrdinal FROM traces t JOIN sessions s ON s.id=t.sessionId
 LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE t.sessionId=? AND (t.batchId=? OR t.conversationId=? OR EXISTS(SELECT 1 FROM batch_traces bt WHERE bt.batchId=? AND bt.traceId=t.id)
 OR t.conversationId IN (SELECT related.conversationId FROM traces related WHERE related.batchId=? OR EXISTS(SELECT 1 FROM batch_traces bt WHERE bt.batchId=? AND bt.traceId=related.id)))
 ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$.chat_time') END,t.createdAt),m.sourceOrdinal,t.id`, batch.sessionId, batch.id, batch.conversationId, batch.id, batch.id, batch.id) as Row[];
+    }
+    private replayRows(batch: Batch): Row[] {
+        return this.store.rows(`SELECT turnId AS conversationId,sourceKey AS replayKey,? AS sessionId
+            FROM history_receipts WHERE batchId=? AND temporary=1 ORDER BY rowid`,batch.sessionId,batch.id);
     }
     private rowsForBatch(batch: Batch): Row[] {
         const rows = this.sourceRows(batch).filter(row => !isTraceControl({ sourceId: String(row.sourceId), raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) }));
@@ -159,6 +186,10 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     }
     /** Resolve a frozen body against the original source before applying today's capacity. */
     private frozenRows(batch: Batch, rows: Row[]): (Row & {message: Message})[] {
+        if (rows[0]?.replayKey) {
+            if (rows.length !== batch.messages.length) throw new Error('批次原始轨迹缺失或已排除');
+            return batch.messages.map((message,index) => ({...rows[index],message}));
+        }
         const sources = this.store.uploadTraces(batch.sessionId, rows.map((row): Row => ({
             ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId,
         }))).flatMap(row => receiptLayout(row,batch.messages));
@@ -249,13 +280,31 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     }
     /** A trace and its destination identify the reservation, independent of batch layout. */
     private pendingRow(row: Row, connectionId: string, spaceId: string, mode: 'live' | 'history' | 'automatic') {
-        const rows = this.store.rows(`SELECT b.messages,d.acceptanceUnknown,d.status FROM batch_traces t
+        const rows = row.replayKey ? this.store.rows(`SELECT t.digest,t.start,t.end,d.acceptanceUnknown,d.status
+            FROM history_receipts t JOIN batch_deliveries d ON d.batchId=t.batchId JOIN batches b ON b.id=t.batchId
+            WHERE t.sourceKey=? AND b.sessionId=? AND d.connectionId=? AND d.spaceId=?
+            AND (t.targets IS NULL OR EXISTS(SELECT 1 FROM json_each(t.targets) WHERE value=json_array(d.connectionId,d.spaceId)))
+            AND (d.status IN ('accepted','completed','processing-failed','pending','sending') OR d.acceptanceUnknown=1)`,
+            row.replayKey,row.sessionId,connectionId,spaceId) : this.store.rows(`SELECT b.messages,d.acceptanceUnknown,d.status FROM batch_traces t
             JOIN batch_deliveries d ON d.batchId=t.batchId JOIN batches b ON b.id=t.batchId
             WHERE t.traceId=? AND b.sessionId=? AND d.connectionId=? AND d.spaceId=?
               AND (d.status IN ('accepted','completed','processing-failed','pending','sending')
                 OR d.acceptanceUnknown=1 OR (d.status='expired' AND ?='live'))`,Number(row.id),row.sessionId,connectionId,spaceId,mode);
         const held = mode === 'history' && rows.some(item => item.acceptanceUnknown && item.status !== 'sending');
-        const receipts = rows.flatMap(item => held && item.acceptanceUnknown ? [] : JSON.parse(String(item.messages))) as Message[];
+        const projections = new Map<string,Message>();
+        if (row.replayKey && rows.length) {
+            const original = readTrace(row).raw.message as Message | undefined;
+            const legacy = original && Array.isArray(original.content) ? uploadMessages({...original,id:original.id ?? row.message.id},true) : [];
+            for (const part of new Set<Message>([row.message,...independentCalls(row.message),...legacy]))
+                projections.set(receiptRange(part).key,part);
+        }
+        const receipts = rows.flatMap(item => {
+            if (held && item.acceptanceUnknown) return [];
+            if (!row.replayKey) return JSON.parse(String(item.messages)) as Message[];
+            const part = projections.get(String(item.digest)) ?? (row.workBuddyAlias ? row.message : undefined);
+            const matched = part && matchingReceipt(part,Number(item.start),Number(item.end));
+            return matched ? [matched] : [];
+        });
         const missing = this.uncovered(row,receipts);
         if (held && missing.length) throw new Error('此 Space 已有上传结果待核对的轨迹；已停止自动重试并保留原快照');
         return missing;
@@ -423,7 +472,10 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             .run(batchId, sessionId, scopeId, payload, error ? 'blocked' : 'pending', error, new Date().toISOString());
         else this.store.db.prepare('UPDATE batches SET messages=?,status=?,error=? WHERE id=? AND attempts=0 AND uploaded=0')
             .run(payload, error ? 'blocked' : 'pending', error, batchId);
-        for (const row of rows) this.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batchId, Number(row.id));
+        for (const row of rows) {
+            if (row.replayKey) this.rememberReceipt(batchId,row,row.message);
+            else this.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batchId, Number(row.id));
+        }
         this.store.db.prepare('INSERT OR IGNORE INTO batch_deliveries(batchId,baseUrl,spaceId,kind,status,error,connectionId,enqueuedAt,nextRunAt) VALUES(?,?,?,?,?,?,?,?,?)')
             .run(batchId, baseUrl, spaceId, kind, error ? 'blocked' : 'pending', error, this.store.memory.get(scopeId)!.connectionId, Date.now(), Date.now());
         return batchId;
@@ -467,7 +519,16 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             return messages;
         };
         for (const record of catalog) {
-            const row = trace.get(sessionId, record.sourceId) as Row | undefined;
+            let row = trace.get(sessionId, record.sourceId) as Row | undefined;
+            if (!row && record.replay && this.store.isExpiredRecord(agentType,record.nativeSessionId,record.replay)) {
+                row = {...record.replay,sessionId,sourceId:record.sourceId,raw:readTrace({...record.replay}).raw};
+                if (agentType === 'codex-cli') row.canonicalSourceId = record.sourceId.slice('codex:v2:'.length);
+                // A WorkBuddy native final may match a deleted Stop reply only by the existing
+                // turn + compact body marker. Transport IDs and their timestamps can differ.
+                row.workBuddyAlias = agentType === 'workbuddy' && !this.store.isExpiredSource(agentType,record.nativeSessionId,record.sourceId);
+                const sourceId = row.workBuddyAlias ? 'workbuddy:'+nativeSessionId+':'+row.nativeTurnId+':answer' : row.canonicalSourceId ?? row.sourceId;
+                row.replayKey = sourceMessageId({...row,sourceId});
+            }
             if (!row && this.store.isExpiredSource(agentType, record.nativeSessionId, record.sourceId)) continue;
             if (!row || !row.conversationId || (record.nativeSessionId !== nativeSessionId && record.nativeSessionId !== row.originSessionId))
                 throw new Error('所选历史消息的会话或轮次已变化');
@@ -475,7 +536,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 yield project();
                 turn = [];
             }
-            turn.push({ ...row, nativeSessionId, sourceId: this.store.nativeSourceId(String(row.canonicalSourceId ?? row.sourceId)), message: JSON.parse(row.message) });
+            turn.push({ ...row, nativeSessionId, sourceId: this.store.nativeSourceId(String(row.canonicalSourceId ?? row.sourceId)), message: row.replayKey ? row.message : JSON.parse(row.message) });
         }
         if (turn.length) yield project();
     }
@@ -498,14 +559,18 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             }
             firstGroup = false;
             if (!validBinding()) return;
-            const pending = this.projectCalls(projected, budget).flatMap(remaining);
-            for (const part of splitUploadRows(pending, budget)) {
-                if (!validBinding()) return;
-                if (batch.length && budget.tokens([...batch, ...part].map(row => row.message)) > budget.limit) {
-                    yield* this.queueHistoryPart(scopeId, sessionId, scope.baseUrl, spaceId, batch, validBinding, remaining);
-                    batch = [];
+            const pending: (Row & {message:Message})[] = this.projectCalls(projected, budget).flatMap(remaining);
+            // A temporary body must be independently disposable on acceptance or unbind.
+            for (let start = 0, end = 0; start < pending.length; start = end) {
+                while (end < pending.length && !!pending[end]!.replayKey === !!pending[start]!.replayKey) end++;
+                for (const part of splitUploadRows(pending.slice(start,end), budget)) {
+                    if (!validBinding()) return;
+                    if (batch.length && (!!batch[0]!.replayKey !== !!part[0]!.replayKey || budget.tokens([...batch, ...part].map(row => row.message)) > budget.limit)) {
+                        yield* this.queueHistoryPart(scopeId, sessionId, scope.baseUrl, spaceId, batch, validBinding, remaining);
+                        batch = [];
+                    }
+                    batch.push(...part);
                 }
-                batch.push(...part);
             }
         }
         if (batch.length && validBinding()) yield* this.queueHistoryPart(scopeId, sessionId, scope.baseUrl, spaceId, batch, validBinding, remaining);
@@ -516,7 +581,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             if (!validBinding()) return;
             // Live deliveries can cover buffered rows while a preceding history batch is in flight.
             const exists = this.store.db.prepare('SELECT 1 FROM traces WHERE id=?');
-            rows = rows.flatMap(row => exists.get(Number(row.id)) ? remaining(row) : []);
+            rows = rows.flatMap(row => row.replayKey || exists.get(Number(row.id)) ? remaining(row) : []);
             if (rows.length && this.budget(sessionId,spaceId).tokens(rows.map(row=>row.message)) > this.store.uploadMaxTokens) {
                 for (const part of splitUploadRows(rows as (Row & {message:Message})[],this.budget(sessionId,spaceId)))
                     yield* this.queueHistoryPart(scopeId, sessionId, baseUrl, spaceId, part, validBinding, remaining);
@@ -552,8 +617,13 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 batch.id, batch.sessionId, batch.id, batch.conversationId);
             const surviving = new Set(linked.map(link => Number(link.traceId)).filter(traceId => !expired.has(traceId)));
             const retained: Message[] = [];
-            if (surviving.size) {
-                if (batch.status === 'deferred') continue;
+            // Freeze only destinations that could have received this version of a shared body.
+            const deliveries = this.store.rows('SELECT * FROM batch_deliveries WHERE batchId=?', batch.id);
+            const covered = deliveries.filter(d=>d.acceptanceUnknown || ['accepted','completed','processing-failed','sending'].includes(String(d.status)));
+            const reserved = covered.length > 0;
+            const targets = covered.length === deliveries.length ? null : JSON.stringify(covered.map(d=>[d.connectionId,d.spaceId]));
+            if (surviving.size || reserved) {
+                if (batch.status === 'deferred' && !batch.messages.length) continue;
                 const sources = this.sourceRows(batch);
                 const selected = new Set(linked.map(link => Number(link.traceId)));
                 const projected = this.store.uploadTraces(batch.sessionId, sources.map((source): Row => ({
@@ -562,12 +632,18 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 // A split history batch can contain only some projections of a
                 // surviving trace. Preserve the occurrences and order actually sent.
                 for (const [index, message] of this.matchMessages(projected, batch.messages, true)) {
-                    if (surviving.has(Number(projected[index]!.id))) retained.push(message);
+                    const source = projected[index]!;
+                    if (surviving.has(Number(source.id))) retained.push(message);
+                    else if (reserved && source.conversationId && source.sourceId) {
+                        // Matching normalizes field order and legacy IDs. Hash the equivalent projection,
+                        // never a corrected body that differs from what the destination received.
+                        const exact = !uploadFragment(message) && this.matchMessages([source],[message]).size;
+                        this.rememberReceipt(batch.id,source,exact ? source.message : message,targets);
+                    }
                 }
                 if (retained.length && retained.length === batch.messages.flatMap(message => uploadMessages(message)).length) continue;
             }
             this.store.db.prepare('UPDATE batches SET messages=? WHERE id=?').run(JSON.stringify(retained), batch.id);
-            const deliveries = this.store.rows('SELECT * FROM batch_deliveries WHERE batchId=?', batch.id);
             for (const delivery of deliveries) {
                 // A request already attempted must never retry with a different body.
                 // Keep its certainty flag and accept late receipts on this same row.
@@ -625,7 +701,9 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                     || scope.connectionId !== connectionId || !this.store.memory.configured(session.agentType))
                     throw new Error('当前连接、Agent 或项目状态不允许重传');
                 const batch = this.store.batch(batchId)!;
-                const rows = this.rowsForBatch(batch);
+                const replay = this.replayRows(batch);
+                const rows = replay.length ? replay : this.rowsForBatch(batch);
+                if (replay.length && Number(current.enqueuedAt) + retentionMs <= Date.now()) throw new Error('批次原始轨迹已过期');
                 const frozen = this.frozenRows(batch,rows);
                 if (!frozen.length || frozen.some(row => this.store.creation.turnExcluded(session.id,String(row.conversationId))))
                     throw new Error('批次原始轨迹缺失或已排除');
@@ -653,7 +731,10 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     private queueParts(current: Row, parts: Row[][]) {
         const bytes = parts.reduce((sum, part) => sum + Buffer.byteLength(JSON.stringify(part.map(row => row.message))), 0);
         if (!this.canQueue(parts.length,bytes)) return false;
-        for (const part of parts) this.queue(String(current.objectId), String(current.sessionId), String(current.baseUrl), String(current.spaceId), part, String(current.kind));
+        for (const part of parts) {
+            const id = this.queue(String(current.objectId), String(current.sessionId), String(current.baseUrl), String(current.spaceId), part, String(current.kind));
+            if (id && part[0]?.replayKey) this.store.db.prepare('UPDATE batch_deliveries SET enqueuedAt=? WHERE batchId=?').run(current.enqueuedAt,id);
+        }
         return true;
     }
     expire() {
@@ -716,14 +797,15 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
             && this.store.row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_history_jobs'")
             && this.store.row('SELECT cutoff FROM auto_history_jobs WHERE batchId=?',current.batchId);
         // Automatic snapshots index exactly the selected source traces when they are written.
-        const rows = automatic ? this.store.rows(`SELECT DISTINCT t.sessionId,t.conversationId FROM batch_traces bt
+        const replay = current.kind === 'history' ? this.replayRows(batch) : [];
+        const rows = replay.length ? replay : automatic ? this.store.rows(`SELECT DISTINCT t.sessionId,t.conversationId FROM batch_traces bt
             JOIN traces t ON t.id=bt.traceId WHERE bt.batchId=?`,batch.id) : this.rowsForBatch(batch);
         if (current.kind === 'live' && this.overlapsUploadPause(batch, rows)) {
             this.update(current, { status: 'cancelled' });
             return undefined;
         }
         const keep = !current.attempts && this.rejectedResults(batch, current);
-        const retained = keep && this.frozenRows(batch, automatic ? this.rowsForBatch(batch) : rows).filter(keep);
+        const retained = keep && this.frozenRows(batch, automatic && !replay.length ? this.rowsForBatch(batch) : rows).filter(keep);
         const discarded = retained && retained.length < batch.messages.length;
         const budget = this.budget(batch.sessionId, String(current.spaceId), current.userId ?? config?.userId);
         if (discarded || budget.tokens(batch.messages) > budget.limit) {
@@ -733,7 +815,7 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
             }
             // The automatic job owns the ordered manifest and can regenerate this unsent
             // batch in source order, including recovered per-message times.
-            if (automatic && !discarded) {
+            if (automatic && !discarded && !replay.length) {
                 this.update(current, {status:'cancelled',error:null});
                 return undefined;
             }

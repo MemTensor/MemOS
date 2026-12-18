@@ -13,7 +13,7 @@ import { DoubaoHost } from '../../src/adapters/doubao-work/host.ts';
 import { ack, metadata, lifecycle, logName, line } from '../helpers/doubao-log.ts';
 import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 
-const cliEntry = fileURLToPath(new URL('../../src/cli/index.ts', import.meta.url));
+const cliEntry = fileURLToPath(new URL('../../src/adapters/doubao-work/cli.ts', import.meta.url));
 async function invoke(url: string, dataDir: string, sid: string, aid: string, args: string[], extra: NodeJS.ProcessEnv = {}) {
   try {
     const result = await promisify(execFile)(process.execPath, [cliEntry, ...args], {cwd:'/', env:{
@@ -97,7 +97,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   assert.equal(installed.status,200);
   const {files} = await installed.json() as {files:string[]};
   const skill = await readFile(files.find(path => path.endsWith('/memos-memory/SKILL.md'))!,'utf8');
-  assert.match(skill, /^`{3}sh\nmemos search '[^'\n]+'\n`{3}$/m);
+  assert.match(skill, /doubao-work\/cli\.ts/);
   for (const [root,spaceId] of [[a,'alpha'],[a,'alpha-copy'],[b,'beta']]) {
     await service.bindProject({agentType:'doubao-work',root,spaceId});
   }
@@ -150,6 +150,10 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   assert.equal((await query('100','305','new command')).status,'FOUND');
   assert.equal(searches.length,5);
 
+  assert.equal((await query('','','missing identity')).status,'CONTEXT_MISSING');
+  assert.equal((await invoke(url,dataDir,'100','305',['mcp'])).status,'INVALID_INPUT');
+  assert.deepEqual(await service.bindMcpContext({agentType:'doubao-work',nativeSessionId:'100',answerId:'305'}),{context:''});
+
   const assistant = (content:string) => ({role:'assistant',content});
   await writeTranscript(home,'100',[[time,'A first'],[next,'A second']],[
     {role:'assistant',tool_calls:[{id:'tool-a',type:'function',function:{name:'Bash',arguments:{command:'pwd'}}}]},
@@ -193,4 +197,27 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   await service.changeAdapter('doubao-work',true);
   assert.equal((await query('104','308','after uninstall')).status,'CONTEXT_MISSING');
   assert.equal(uploads.length,5);
+});
+
+test('macOS captures a delayed desktop journal without any host watch notifications', {skip:process.platform!=='darwin'},async t=>{
+  const home=await mkdtemp(join(tmpdir(),'doubao-silent-')),root=join(home,'project');
+  t.mock.method(DoubaoHost.prototype,'watch',()=>()=>{});
+  const service=new PluginService(join(home,'data'),{home,codexRoots:[]});
+  t.after(async()=>{await service.stop();await rm(home,{recursive:true,force:true});});
+  service.configure({baseUrl:'http://127.0.0.1:1',authMode:'none'});
+  accountSpaces(service,'demo');
+  await service.changeAdapter('doubao-work',false);
+  await service.bindProject({agentType:'doubao-work',root,spaceId:'demo'});
+  const dir=new DoubaoHost(home).directory;
+  await mkdir(dir,{recursive:true});
+  const start=Date.now()+10,end=start+1600;
+  const workspace=line({type:'event',eventName:'general_agent_task_param_workspace_changed',meta:{chatId:'100',resWorkspace:root}});
+  await writeTranscript(home,'100',[[start+1100,'silent']], [{role:'assistant',content:'done'}]);
+  await writeFile(join(dir,logName(end)),workspace+ack('100','201',1)+lifecycle('100','201','301',false,{query_send_timestamp:start})
+    +lifecycle('100','201','301',true,{},end));
+  await t.waitFor(()=>assert.equal(service.store.batches().length,1),{timeout:8500});
+  const rows=service.store.batches()[0].messages;
+  assert.deepEqual(rows.map(m=>[m.content,m.chat_time]),[['silent',new Date(start).toISOString()],['done',new Date(end).toISOString()]]);
+  await service.doubao.configure();
+  assert.equal(service.store.batches().length,1);
 });

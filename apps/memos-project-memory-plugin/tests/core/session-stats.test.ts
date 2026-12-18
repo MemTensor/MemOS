@@ -143,3 +143,33 @@ test('session lists do not load ordered round details or query projects once per
     });
     assert.deepEqual(store.orderedSessions(), expected);
 });
+
+test('session index gets the latest timestamp from the covering index even after a backfill', t => {
+    const { store, prior } = fixture(t);
+    store.db.exec("UPDATE traces SET createdAt='2028-01-01T00:00:00.000Z' WHERE sourceId='user-first'");
+    const expected = prior();
+    const calls = t.mock.method(store, 'rows');
+    assert.deepEqual(store.orderedSessions(), expected);
+    const [sql, ...args] = calls.mock.calls[0]!.arguments;
+    const plan = store.rows('EXPLAIN QUERY PLAN ' + sql, ...args);
+    assert.ok(plan.some(row => String(row.detail).includes('COVERING INDEX trace_session_created')));
+});
+
+test('Viewer pages retain visible messages and ordering without loading upload batches or recalls', t => {
+    const { store, sessions } = fixture(t);
+    for (const key of ['normal', 'user', 'empty', 'controls']) {
+        const id = sessions.get(key)!.id;
+        for (const page of [1, 2, 5]) {
+            const full = store.sessionDetail(id, page, 1, 'turn');
+            const rows = t.mock.method(store, 'rows');
+            const view = store.viewerSessionDetail(id, page, 1);
+            rows.mock.restore();
+            assert.ok(rows.mock.calls.every(call => !/FROM (batches|recalls|turns)\b/i.test(call.arguments[0])));
+            assert.deepEqual(Object.keys(view).sort(), ['groups', 'page', 'session', 'size', 'total']);
+            assert.deepEqual([view.session.id, view.page, view.size, view.total], [id, page, 1, full.total]);
+            assert.deepEqual(view.groups.map(group => group.traces.map(trace => trace.message)),
+                full.groups!.map(group => group.traces.map(trace => trace.message)));
+            for (const group of view.groups) for (const trace of group.traces) assert.ok(!('raw' in trace));
+        }
+    }
+});
