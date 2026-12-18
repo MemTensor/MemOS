@@ -1,0 +1,25 @@
+name: "Remind maintainers about inactive issues and PRs"
+
+on:
+  schedule:
+    - cron: '0 2 * * *' # Runs every day at 2 AM UTC
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          stale-issue-message: 'This issue has had no activity for 30 days. It will stay open for review.'
+          stale-pr-message: 'This PR has had no activity for 30 days. It will stay open for review.'
+          days-before-stale: 30
+          days-before-close: -1  # Leave closure decisions to maintainers for both issues and PRs.
+          stale-issue-label: 'status:stale'
+          stale-pr-label: 'status:stale'
+          exempt-issue-labels: 'status:do not close'
+          exempt-pr-labels: 'status:do not close'
+          remove-stale-when-updated: true
