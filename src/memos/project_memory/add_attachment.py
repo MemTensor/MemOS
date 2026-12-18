@@ -186,7 +186,10 @@ def _attach_recall(
                 did = draft["draft_id"]
                 if draft.get("committed") or did in processed:
                     continue
-                if draft["kind"] == "experience":
+                if draft["kind"] == "decision" and draft.get("retry_entry_ids"):
+                    cur.execute(sql.retry_decisions(schema), (space, draft["retry_entry_ids"]))
+                    rows = cur.fetchall()
+                elif draft["kind"] == "experience":
                     processed.add(did)
                     if retry_ids := draft.get("retry_entry_ids"):
                         # A changed rank must not orphan a failed cross-Topic update.

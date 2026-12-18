@@ -160,14 +160,20 @@ class ExtractStep(AddStep):
             for draft in episode.get("drafts") or []:
                 draft_id = draft.get("draft_id")
                 if draft_id in reasons and draft_id not in repaired:
-                    repaired[draft_id] = repair_draft(self.ctx.hub, draft, reasons[draft_id])
+                    reason = reasons[draft_id]
+                    repaired[draft_id] = (
+                        draft
+                        if reason in {"version_conflict", "entry_not_in_topic"}
+                        else repair_draft(self.ctx.hub, draft, reason)
+                    )
         for episode in plan_episodes(plan):
             drafts = []
             for draft in episode.get("drafts") or []:
                 draft_id = draft.get("draft_id")
-                draft = repaired.get(draft_id, draft)
-                # Only the repaired ones are merged again; the rest already committed.
-                draft["committed"] = draft_id not in repaired
+                if draft_id in repaired and not draft.get("committed"):
+                    draft = {**repaired[draft_id], "committed": False}
+                else:
+                    draft["committed"] = True
                 drafts.append(draft)
             episode["drafts"] = drafts
         data["topic_plan"] = plan
@@ -182,8 +188,7 @@ class ExtractStep(AddStep):
             "repaired": sorted(repaired),
         }
         set_organize_result(job, jsonable(data))
-        # S3 sees the stored plan and hands the job straight to S4.
-        return AddResult(target=AddStage.ORGANIZE_TOPICS)
+        return AddResult(target=AddStage.ORGANIZE_ENTRIES if plan else AddStage.ORGANIZE_TOPICS)
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if result.data.get("summary") is None:

@@ -202,7 +202,16 @@ def _race(monkeypatch, project_db, ctx):
         return result
 
     monkeypatch.setattr(entries_module.EntryStep, "work", racing_work)
-    drain(project_db, [EntryStep(project_db, ctx)])
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_queue import Worker
+
+    step = EntryStep(project_db, ctx)
+    lease = timedelta(minutes=5)
+    Worker(project_db, step, 1, lease).run_job(
+        project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    )
     return runs
 
 
@@ -236,10 +245,9 @@ def test_a_changed_entry_row_is_merged_again(add_store, project_db, space, monke
     (decision,) = before["decisions"]
     runs = _race(monkeypatch, project_db, ctx)
     late = runs[0][0]  # read first, wrote last: the decision row it reaffirmed had moved on
-    # The conflict takes that one entry back to S2; the other Episode committed and no stage
-    # retry follows in place.
+    # Only the changed entry returns to the S4 merge.
     episode = add_store.load_episode(late)
-    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (2, "pending", 0)
+    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (4, "pending", 0)
     retry = episode["organize_result"]["retry"]
     assert retry["round"] == 1
     assert [(row["kind"], row["reason"]) for row in retry["drafts"]] == [
@@ -394,11 +402,11 @@ def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
     assert all(add_store.load_episode(eid)["topic_plan"]["staging_episode"] for eid in ids)
     runs = _race(monkeypatch, project_db, ctx)
     late = add_store.load_episode(runs[0][0])
-    assert late["stage"] == 2
+    assert late["stage"] == 4
     assert late["organize_result"]["retry"]["drafts"][0]["kind"] == "decision"
     drain(project_db, _all_steps(project_db, add_store, hub))
     assert all(add_store.load_episode(eid)["outcome"] == "staged" for eid in ids)
-    assert len([c for c in hub.write.call_args_list if c.args[0] == "draft.repair"]) == 1
+    assert len([c for c in hub.write.call_args_list if c.args[0] == "draft.repair"]) == 0
     (topic,) = add_store.read_topics(space)
     (decision,) = topic["decisions"]
     assert decision["id"] == before["decisions"][0]["id"]

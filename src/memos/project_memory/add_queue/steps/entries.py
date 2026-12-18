@@ -28,12 +28,11 @@ from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 
-from .common import AddResult, AddStep, organize_result, plan_episodes
+from .common import AddResult, AddStep, organize_result, plan_episodes, stage_error
 from .topics import commit_key
 
 
-# Entry-level retries share one count with the whole-commit version conflicts (S4's own
-# attempts); the third round that still fails drops those entries with a warning.
+# Persist the count across S2 repairs. The third failure is terminal.
 MAX_ENTRY_RETRIES = 3
 
 
@@ -65,12 +64,23 @@ def _mark_committed(
     failed_entries: set[str] | None = None,
 ) -> dict:
     """Mark every plan draft except the failed ones as committed (S2 only repairs those)."""
-    for episode in plan_episodes(plan):
+    for topic, episode in [
+        (a["topic"]["id"] if "topic" in a else None, ep)
+        for a in plan.get("assignments", [])
+        for ep in a["episodes"]
+    ] or [(None, e) for e in plan_episodes(plan)]:
         for draft in episode.get("drafts") or []:
             did = draft.get("draft_id")
             draft["committed"] = did not in failed_ids
             item = (written or {}).get(did, {})
-            if not draft["committed"] and item.get("kind") == "experience":
+            if not draft["committed"] and item.get("entries"):
+                # A shared draft may have a distinct operation on each Topic.
+                owners = item.get("owners", {})
+                if owners:
+                    local = set(owners.get(topic, item["entries"]))
+                    if not local.intersection(failed_entries or ()):
+                        draft["committed"] = True
+                        continue
                 entries = set(item["entries"])
                 failed = entries.intersection(failed_entries or ())
                 committed = set(draft.get("committed_entry_ids", ()))
@@ -121,43 +131,27 @@ class EntryStep(AddStep):
         retry = data.get("retry") or {}
         round_ = int(retry.get("round") or 0) + 1
         drafts = _failed_drafts(result.data["changeset"], failures)
-        if round_ > MAX_ENTRY_RETRIES or not drafts:
-            # The retries are used up (or there is no draft to repair): the entries are
-            # dropped, and the job ends with the entries that were committed.
-            warnings = [
-                *(data.get("warnings") or []),
-                *(f"ENTRY_DROPPED:{item['kind']}:{item['reason']}" for item in drafts),
-            ]
-            cur.execute(
-                sql.COMPLETE_ENTRY_RETRY,
-                (json_value({"warnings": list(dict.fromkeys(warnings))}), job.episode_id),
-            )
+        failed = {eid for failure in failures for eid in failure.get("entry_ids", ())}
+        written = result.data["changeset"].get("draft_entries", {})
+        mapped = {eid for item in written.values() for eid in item["entries"]}
+        if not drafts or failed - mapped or round_ >= MAX_ENTRY_RETRIES:
+            reason = "VERSION_CONFLICT" if drafts and not failed - mapped else "PREPARE_FAILED"
+            result.error = stage_error(job, reason, "项目记忆整理失败")
             return
-        # The committed entries stand; the failed drafts go back to S2 for a targeted repair
-        # and S3 hands them to S4 again. advance_job already moved the job to DONE, so the
-        # stage is moved back here (and the attempted round is kept in organize_result.retry).
         plan = _mark_committed(
-            data.get("topic_plan") or {},
-            {d["draft_id"] for d in drafts},
-            result.data["changeset"].get("draft_entries"),
-            {eid for failure in failures for eid in failure.get("entry_ids") or []},
+            data.get("topic_plan") or {}, {d["draft_id"] for d in drafts}, written, failed
         )
+        target = AddStage.ORGANIZE_ENTRIES
+        if any(d["reason"] not in {"version_conflict", "entry_not_in_topic"} for d in drafts):
+            target = AddStage.EXTRACT
+        retry = {"round": round_, "drafts": drafts, "at": self.ctx.clock().isoformat()}
         cur.execute(
             sql.RETRY_ENTRIES,
             (
-                int(AddStage.EXTRACT),
-                json_value(
-                    {
-                        "retry": {
-                            "round": round_,
-                            "drafts": drafts,
-                            "at": self.ctx.clock().isoformat(),
-                        },
-                        "topic_plan": plan,
-                    }
-                ),
+                int(target),
+                json_value({"retry": retry, "topic_plan": plan}),
                 job.episode_id,
                 int(AddStage.DONE),
             ),
         )
-        result.target = AddStage.EXTRACT
+        result.target = target
