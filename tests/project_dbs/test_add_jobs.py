@@ -621,12 +621,29 @@ def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
             pg_db.advance_job(cur, job, AddStage.DONE)
 
 
-@pytest.mark.parametrize("operation", ["renew", "advance", "retry", "fail"])
+@pytest.mark.parametrize("operation", ["renew", "advance", "retry", "fail", "checkpoint", "hot"])
 def test_s4_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
     """An unchanged row locked FOR UPDATE does not trigger PostgreSQL predicate rechecks."""
     eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    from memos.project_memory import entry_checkpoint, entry_hot
+    from memos.project_memory.add_store import PostgresAddStore
+
+    store = PostgresAddStore({"embedding_dimension": 8}, pool=pg_db.pool)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs
+               SET organize_result='{"s4_hot":{"keys":["decision:x"]}}' WHERE episode_id=%s""",
+            (eid,),
+        )
     job = claim(pg_db, AddStage.ORGANIZE_ENTRIES, timedelta(seconds=0.6))
+
+    def checkpoint():
+        with entry_checkpoint.online(store, job, {}):
+            entry_checkpoint.memo("test", {}, lambda: {"done": True})
+
     action = {
+        "checkpoint": checkpoint,
+        "hot": lambda: entry_hot.acquire(store, space, eid, job.lease_token, ["decision:x"]),
         "renew": lambda: pg_db.renew_entry_job(job, LEASE),
         "advance": lambda: pg_db.advance_job(None, job, AddStage.DONE),
         "retry": lambda: pg_db.retry_job(job, timedelta(), {"reason": "VERSION_CONFLICT"}),

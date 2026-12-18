@@ -99,6 +99,7 @@ def acquire(
         if not scope:
             raise LeaseLostError("Missing coordination Space")
         now = scope["commit_clock"].timestamp()
+        cur.execute(sql.lock_add_job(), (owner,))
         cur.execute(sql.HOT_WAITERS, (space,))
         waiters = cur.fetchall()
         ours = next((r for r in waiters if r["episode_id"] == owner), None)
