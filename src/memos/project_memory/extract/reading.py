@@ -19,6 +19,7 @@ from .common import (
     _json_size,
     _member_excerpt,
     _turn_order,
+    jsonable,
 )
 from .excerpts import _blocks
 
@@ -46,7 +47,7 @@ def reading_turns(messages: list[dict]) -> list[list[dict]]:
                 row["speaker"] = msg["role_name"]
             rows.append(row)
         if rows:
-            turns.append((_turn_order(source[0]), rows))
+            turns.append((_turn_order(source), rows))
     turns.sort(key=lambda pair: pair[0])
     return [rows for _, rows in turns]
 
@@ -263,6 +264,18 @@ def plan(kind: str, messages: list[dict], previous: list[dict], budget: int) -> 
         prior = _context(history, limit - _json_size([[], rows]), kind)
         windows.append(ReadingWindow(rows, prior, clipped))
         history = rows
+    # Timestamps are context. Never evict evidence or change checkpoint windows for them.
+    if kind == "timeline":
+        times = {
+            str(m["message_id"]): jsonable(m["chat_time"]) for m in messages if m.get("chat_time")
+        }
+        for window in windows:
+            current = [
+                dict(row, chat_time=times[row["id"]]) if row["id"] in times else row
+                for row in window.rows
+            ]
+            if _json_size([window.prior, current]) <= limit:
+                window.rows = current
     return windows
 
 

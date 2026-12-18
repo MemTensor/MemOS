@@ -20,7 +20,10 @@ CONTENT_RULE = """- Write content in the language of the user's input for the co
   serve as content or establish completion.
 - Leave decisions and their adoption, revision or restatement to decision. Require a separate
   execution result. Conditions, hypothetical outcomes and even a reached threshold cannot
-  establish that an action occurred.
+  establish that an action occurred. Rejecting a proposal or superseding an old value
+  alone is not a delivery. Record specification finalization without repeating its rules.
+  "Download links now expire after two hours" changes a rule. "The two-hour expiry
+  configuration was deployed to production" reports execution.
   For "We decided to pause releases after three consecutive validation failures", return no
   drafts. Never drop the decision verb to turn a rule into a result. If the release is also
   reported paused, quote only that result. For timeline_conditional_rule, return an empty
@@ -48,6 +51,8 @@ a change. Members may directly announce a state that takes effect immediately.
 
 For repeated reports of the same change, keep the strongest evidence. Record distinct
 milestones as soon as supported. Two reports of a submission count once, a later merge counts separately.
+If a state recurs after a reversal, record each transition with its own source message.
+For example, a pause, a resumption and another pause are three changes.
 If one sentence reports independent results, emit a draft for each object and state.
 Use distinct contiguous passages from the same message where possible.
 Keep partial percentages and actions as stated. Never infer completion or causality from proximity.
@@ -91,6 +96,8 @@ Troubleshooting lessons belong to experience. Timeline records verifiable change
 by members or Agents. A long Episode may span multiple windows, each extracted separately.
 - episode contains ordered messages with id, role, content and optionally speaker, tools, paths
   and attachments (source_path, name, text for image descriptions or parsed files).
+  chat_time is the original report time. A late upload of an older report must not
+  override newer progress. Do not infer an event time that was never stated.
   Only user/member and assistant/agent messages are visible. Never assume access to tool results.
   Tool names cannot prove completion.
 - language_samples maps message ids to user prose for language selection only.

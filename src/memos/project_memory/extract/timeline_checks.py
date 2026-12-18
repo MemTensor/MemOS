@@ -16,6 +16,11 @@ _CODE = re.compile(
     re.IGNORECASE,
 )
 _NON_PROSE = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`]*`|https?://\S+", re.S)
+_REJECTED_PROPOSAL = re.compile(
+    r"^[^，,。.!！;；]*(?:(?:方案|提案|建议)(?:已被|被|已)?(?:不予采纳|不采纳|不采用|否决|拒绝)"
+    r"|\b(?:proposal|suggestion) (?:was |is |has been )?(?:rejected|declined|not adopted))$",
+    re.I,
+)
 
 
 def _artifact(text: str) -> bool:
@@ -106,6 +111,8 @@ def invalid_content(draft: dict) -> str | None:
         return "timeline_not_a_report"
     if _artifact(text) or re.fullmatch(r".+[,，]\s*\d{1,2}:\d\d", text):
         return "timeline_not_a_sentence"
+    if _REJECTED_PROPOSAL.fullmatch(text.rstrip("。.!！")):
+        return "timeline_repeats_decision"
     if re.search(r"^(?:.{0,15}已)?(?:决定|决议|敲定|确定采用)|^(?:we )?decided to\b", text, re.I):
         return "timeline_repeats_decision"
     if _conditional_only(draft):
