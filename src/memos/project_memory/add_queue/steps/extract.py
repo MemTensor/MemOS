@@ -21,6 +21,7 @@ from memos.project_memory.add_extraction import extract_episode, jsonable
 from memos.project_memory.add_index import summary_vector
 from memos.project_memory.add_layout import vector_values
 from memos.project_memory.extract.repair import repair_draft
+from memos.project_memory.extract.timeline_checks import language_samples, latest_user_sample
 from memos.project_memory.judge import ModelError
 
 from .common import (
@@ -138,6 +139,9 @@ class ExtractStep(AddStep):
             if result["windows_done"]
             else None
         )
+        # Staged Episodes have no messages when they later reach Formation.
+        if result["drafts"] and (sample := latest_user_sample(episode["messages"])):
+            data["extract"]["user_language_sample"] = sample
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))
         job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
@@ -159,14 +163,23 @@ class ExtractStep(AddStep):
         plan = data.get("topic_plan") or {}
         repaired: dict[str, dict] = {}
         for episode in plan_episodes(plan):
+            samples = None
             for draft in episode.get("drafts") or []:
                 draft_id = draft.get("draft_id")
                 if draft_id in reasons and draft_id not in repaired:
                     reason = reasons[draft_id]
-                    repaired[draft_id] = (
-                        draft
-                        if reason in {"version_conflict", "entry_not_in_topic"}
-                        else repair_draft(self.ctx.hub, draft, reason)
+                    if reason in {"version_conflict", "entry_not_in_topic"}:
+                        repaired[draft_id] = draft
+                        continue
+                    sample = episode.get("user_language_sample") or ""
+                    if draft.get("kind") == "timeline" and draft.get("source_refs"):
+                        # An earlier Turn may have a different request from the last one.
+                        if samples is None:
+                            source = self.store.load_episode(episode["id"])
+                            samples = language_samples(source["messages"]) if source else {}
+                        sample = samples.get(draft["source_refs"][0]["message_id"], "")
+                    repaired[draft_id] = repair_draft(
+                        self.ctx.hub, draft, reason, user_language_sample=sample
                     )
         if not reasons or repaired.keys() != reasons.keys():
             return AddResult(

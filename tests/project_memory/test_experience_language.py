@@ -189,7 +189,9 @@ def test_adoption_uses_the_original_proposal_across_windows(quote):
         hub, {"id": "ep"}, messages, input_budget=300, entry_types={"experience"}
     )
     assert result["windows_done"] == 2
-    assert "连续短引文" in summary.prompt({})
+    carry_prompt = " ".join(summary.prompt({}).split())
+    assert "short, contiguous verbatim quote" in carry_prompt
+    assert "original message ID" in carry_prompt
     assert "原消息 ID" in _extraction_prompts(hub)[1]
     second = hub.inputs(experience.SCOPE)[1]
     assert second["window"]["carry"] == carry
