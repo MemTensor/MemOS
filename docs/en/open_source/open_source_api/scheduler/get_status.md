@@ -41,6 +41,21 @@ Use this endpoint to track the current execution stage of a specific asynchronou
 * `completed`: Memory has been persisted and vector indexes have been synchronized.
 * `failed`: The task failed.
 
+#### Project memory evaluation
+
+Use `GET /product/scheduler/eval_status?task_id=...` to poll only the project memory part of an Add task. Enable the project memory plugin and set `PROJECT_MEMORY_ENABLE_EVAL_STATUS=true` before starting the evaluation server. This route is disabled by default. The gateway must restrict access to evaluators and verify project ownership. A missing or blank task ID returns 422. An unknown project task returns 404.
+
+The existing `/status` maps both open and finished project Episodes to `completed`. For evaluation, read `data[0].status` from `/eval_status`. The first matching row applies across all Episodes and Spaces of the task.
+
+| Condition | Status | Action |
+| --- | --- | --- |
+| Any Episode at stage 1–4 | `running` | Keep polling |
+| Any remaining Episode at stage 0 | `episode_open` | Wait for closure and keep polling |
+| All Episodes finished with at least one at stage 6 | `failed` | Stop and record failure |
+| All Episodes at stage 5 | `completed` | Stop. Project Add processing succeeded |
+
+Each item in `data[0].episodes` includes the Episode ID and internal stage, for example `{"episode_id":"ep1","stage":0,"stage_name":"EPISODE_OPEN"}`. Set a polling timeout. The query leaves open Episodes untouched. A completed task may produce no new Topics or still have background Formation pending.
+
 ### 2.2 User Queue Metrics (`/task_queue_status`)
 
 Use this endpoint to monitor the Redis task backlog for a specific user.
