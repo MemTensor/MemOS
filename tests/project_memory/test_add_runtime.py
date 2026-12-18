@@ -838,3 +838,91 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     record_property("runs", runs)
     record_property("seconds", time.monotonic() - started)
     assert calls["dec.status"] == 20 and runs == 80
+
+
+def test_formation_expired_planner_cannot_publish_after_takeover(store, project_db):
+    from memos.project_memory.formation_run import FormationPlanning
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    staged = store.read_staged("test")
+    other = FormationPlanning(store, "test", staged, store.read_space("test")["formation_version"])
+    write = hub.write.side_effect
+
+    def take_over(scope, prompt, inputs):
+        if scope == "episode.formation":
+            assert other.claim(force=True) == "FORMATION_RUNNING"
+            with store.transaction() as cur:
+                cur.execute(
+                    """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                       '{formation_planning,until}', '0') WHERE episode_id=%s""",
+                    (other.owner,),
+                )
+            assert other.claim(force=False) is None
+            assert other.failures == 1
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = take_over
+    result = runtime.flush("test")["formation"]
+    assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
+    assert store.read_topics("test") == []
+    assert store.staged_count("test") == 2
+    current = store.load_episode(other.owner)["organize_result"]
+    assert current["formation_planning"]["token"] == other.token
+    other.finish(False)
+    hub.write.side_effect = write
+    assert runtime.flush("test")["formation"]["ran"]
+
+
+def test_formation_expirations_preserve_checkpoint_and_online_receipt(
+    store, project_db, monkeypatch
+):
+    from memos.project_dbs.exceptions import LeaseLostError
+    from memos.project_memory import add_runtime
+    from memos.project_memory.formation_run import FormationRun
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    with monkeypatch.context() as m:
+        m.setattr(runtime, "_complete_formation", lambda plan, **kw: {"ran": False})
+        runtime.flush("test")
+    (plan,) = add_runtime.pending_formation_plans(store, "test")
+    owner = plan["attachment"]["owner"]
+
+    def receipt():
+        with store.transaction(readonly=True) as cur:
+            cur.execute(
+                """SELECT stage, error, attempt, lease_until, lease_token, topic_ids
+                   FROM add_jobs WHERE episode_id=%s""",
+                (owner,),
+            )
+            return cur.fetchone()
+
+    initial = receipt()
+    assert initial["stage"] == 5 and initial["lease_token"] is None
+    run = FormationRun(store, plan)
+    assert run.claim(False)[1] is None
+    run.persist({"checked": True})
+    for failures in range(1, 4):
+        new = FormationRun(store, plan)
+        assert new.claim(True)[1] == "FORMATION_RUNNING"
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                   '{formation_run,until}', '0') WHERE episode_id=%s""",
+                (owner,),
+            )
+        _, reason = new.claim(False)
+        assert reason == ("PREPARE_FAILED" if failures == 3 else None)
+        assert new.state["failures"] == failures and new.state["records"] == {"checked": True}
+        with pytest.raises(LeaseLostError):
+            run.persist({"late": True})
+        with pytest.raises(LeaseLostError):
+            run.release("MODEL_CALL_FAILED")
+        assert receipt() == initial
+        run = new
+    assert runtime.form_space("test")["reason"] == "PREPARE_FAILED"
+    assert store.staged_count("test") == 2
+    assert runtime.flush("test")["formation"]["ran"]
+    assert store.staged_count("test") == 0
+    assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 1
