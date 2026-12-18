@@ -841,3 +841,73 @@ def test_twenty_hot_claims_use_accept_order_and_release(setup):
             cur.execute(
                 "UPDATE add_jobs SET stage=5,organize_result='{}' WHERE episode_id=%s", (eid,)
             )
+
+
+def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, record_property):
+    import os
+    import threading
+    import time
+
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_extraction import jsonable
+    from memos.project_memory.add_queue import Worker
+    from memos.project_memory.add_store import PostgresAddStore, json_value
+    from tests.project_memory import test_add_runtime as queue
+    from tests.project_memory.helpers import drain, project_db_on
+
+    base, _, _, _, space, _ = setup
+    dsn = os.environ["PG_TEST_DSN"]
+    project = project_db_on(dsn, base.schema_name, maxconn=32)
+    try:
+        store = PostgresAddStore(
+            {"dsn": dsn, "schema_name": base.schema_name, "embedding_dimension": 3},
+            pool=project.pool,
+        )
+        commit(store, prepare(store, stage(store, space, "seed", 1, "pool"), active))
+        for n in range(20):
+            eid = f"e{n:02}"
+            plan = stage(store, space, eid, 2, f"pool size {n}")
+            with store.transaction() as cur:
+                cur.execute(
+                    "UPDATE add_jobs SET organize_result=organize_result || %s WHERE episode_id=%s",
+                    (json_value({"topic_plan": jsonable(plan)}), eid),
+                )
+        barrier = threading.Barrier(20)
+        hub = Mock()
+
+        def answer(scope, prompt, inputs):
+            assert scope == "dec.status"
+            (old,) = inputs["existing_decisions"]
+            (new,) = inputs["new_decisions"]
+            if old["content"] == "pool":
+                barrier.wait(timeout=15)
+            return {"updates": [change(old["id"], 1, new["id"]), change(new["id"], 0)]}
+
+        hub.write.side_effect = answer
+        runtime = queue._runtime(store, project, hub)
+        stage4 = next(step for step in runtime.steps if step.stage == AddStage.ORGANIZE_ENTRIES)
+        lease = timedelta(seconds=600)
+        workers = [Worker(project, stage4, 1, lease) for _ in range(20)]
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            futures = [
+                pool.submit(worker.run_job, project.claim_job(stage4.stage, lease))
+                for worker in workers
+            ]
+            for future in futures:
+                future.result()
+        runs = drain(project, [stage4])
+        record_property("seconds", time.monotonic() - started)
+        record_property("calls", hub.write.call_count)
+        record_property("retry_runs", runs)
+        with store.transaction() as cur:
+            cur.execute("SELECT stage, error FROM add_jobs WHERE stage<>5")
+            assert not cur.fetchall()
+            cur.execute("SELECT status,count(*) AS n FROM project_entries GROUP BY status")
+            assert {r["status"]: r["n"] for r in cur.fetchall()} == {0: 1, 1: 20}
+        assert hub.write.call_count == 39 and runs == 19
+    finally:
+        project.close()
