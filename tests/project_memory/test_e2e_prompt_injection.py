@@ -166,7 +166,6 @@ class RecordingHub:
             return decision_gate(questions)
         keep = {
             "episode.boundary",
-            "episode.formation.gate",
             "episode.gate.timeline",
             "episode.gate.experience",
             "dec.relevant",

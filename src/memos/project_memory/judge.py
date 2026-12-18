@@ -60,8 +60,6 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.content.witnessed.experience": "gate.experience",
     "episode.experience.validation": "gate.experience",
     "episode.assign": "topic",
-    "episode.assign.batch": "topic",
-    "episode.formation.gate": "topic",
     "dec.select": "merge.decision",
     "dec.retained": "merge.decision",
     "dec.explicit_change": "merge.decision",
@@ -240,7 +238,11 @@ class LLMBackend:
             scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
         )
         # dec.select validates the historical matches and handles its own retry.
-        attempts = 1 if scope in {"dec.select", "episode.assign"} else self.retries + 1
+        attempts = (
+            1
+            if scope in {"dec.select", "episode.assign", "episode.formation"}
+            else self.retries + 1
+        )
         for _ in range(attempts):
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.

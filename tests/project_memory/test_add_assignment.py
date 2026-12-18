@@ -4,7 +4,6 @@ import pytest
 
 from memos.project_memory.add_algorithm import (
     _ASSIGN,
-    _ASSIGN_BATCH,
     organize_episode,
     recall_candidates,
 )
@@ -15,8 +14,8 @@ from memos.project_memory.judge import Answer, ModelError
 NOW = datetime(2026, 11, 19, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("prompt", [_ASSIGN, _ASSIGN_BATCH], ids=["direct", "batch"])
-def test_assignment_prompt_compares_decision_subjects_across_implementations(prompt):
+def test_assignment_prompt_compares_decision_subjects_across_implementations():
+    prompt = _ASSIGN
     assert "同一具体决策事项" in prompt
     assert "即使方案可独立实施" in prompt
     assert "一项都不推进就" in prompt
@@ -231,22 +230,6 @@ def test_formation_checks_evidence_and_transfers_prior_episodes():
     assert plan["formation"] == {"version": 4, "consumed": 3}
 
 
-def staged_choice(eid, target):
-    return {
-        "episode_id": eid,
-        "attachments": [
-            {
-                "topic_id": target,
-                "relationship": "same_work",
-                "same_deliverable": True,
-                "positive_basis": "same_goal",
-                "independently_deliverable": False,
-                "affects_existing_decisions": True,
-            }
-        ],
-    }
-
-
 def test_formation_clusters_every_staged_episode_with_its_own_candidates():
     current = episode("new")
     candidates = [topic("project-topic", "project"), topic("other-topic", "other")]
@@ -298,78 +281,31 @@ def test_invalid_formation_reply_preserves_the_staging_plan(reply):
         now=NOW,
         all_topics=candidates,
     )
-    attempts = 1 if isinstance(reply, ModelError) else 2
-    assert [scope for scope, _ in writer.calls] == ["episode.formation"] * attempts
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     assert plan["staging"]["episode_id"] == "new"
     assert plan["warnings"] == ["FORMATION_MODEL_UNAVAILABLE"]
     assert plan["assignments"] == plan["staged_updates"] == []
     assert plan["formation"] is None
 
 
-def test_a_failed_attach_round_discards_the_whole_plan():
-    candidate = topic("existing", "project")
-    formation = {
-        "clusters": [
-            {
-                "episode_ids": ["new"],
-                "name": "Cache deployment",
-                "independently_deliverable": True,
-                "affects_existing_decisions": False,
-            },
-            {
-                "episode_ids": ["old"],
-                "name": "Cache rollout",
-                "independently_deliverable": False,
-                "affects_existing_decisions": True,
-            },
-        ]
-    }
-    writer = Writer([formation, ModelError("attach backend unavailable")])
-    plan = organize_episode(
-        writer,
-        episode("new"),
-        [],
-        [episode("old")],
-        {"staged_since_last_formation": 9},
-        now=NOW,
-        all_topics=[candidate],
-    )
-    assert [scope for scope, _ in writer.calls] == ["episode.formation", "episode.assign.batch"]
-    assert plan["staging"]["episode_id"] == "new"
-    assert plan["warnings"] == ["FORMATION_MODEL_UNAVAILABLE"]
-    assert plan["assignments"] == plan["staged_updates"] == []
-    assert plan["formation"] is None
+def test_rejected_cluster_does_not_discard_other_assignments_or_trigger_another_call():
+    from memos.project_memory.add_algorithm import organize_staged
 
-
-def test_attach_after_rejection_uses_the_same_evidence_guards():
-    old = episode("old", anchor_keys=["path:README.md"])
-    candidate = topic("existing", "project", anchor_keys=["path:README.md"])
-    weak_choice = staged_choice("old", "existing")
-    weak_choice["attachments"][0]["positive_basis"] = "shared_anchor"
-    formation = {
-        "clusters": [
-            {
-                "episode_ids": ["old"],
-                "name": "Cache rollout",
-                "independently_deliverable": False,
-                "affects_existing_decisions": True,
-            },
-        ]
-    }
-    writer = Writer([formation, {"assignments": [weak_choice]}])
-    plan = organize_episode(
+    reply = formation_reply(["new"])
+    reply["clusters"].append({"episode_ids": ["old"], "independently_deliverable": False})
+    writer = Writer([reply])
+    writer.judge = lambda *args: pytest.fail("Formation must not use a judge")
+    plan = organize_staged(
         writer,
-        episode("new"),
-        [],
-        [old],
-        {"staged_since_last_formation": 9},
+        [episode("new"), episode("old")],
+        {"id": "space"},
+        [topic("existing", "project")],
         now=NOW,
-        all_topics=[candidate],
     )
-    assert [scope for scope, _ in writer.calls] == ["episode.formation", "episode.assign.batch"]
-    assert plan["assignments"] == []
-    updates = {row["episode_id"]: row for row in plan["staged_updates"]}
-    assert updates["old"]["status"] == "active"
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
+    assert len(plan["assignments"]) == 1
+    assert plan["formation"]["rejected"] == [{"episode_ids": ["old"], "reason": "not_independent"}]
+    assert [u["status"] for u in plan["staged_updates"]] == ["moved", "active"]
 
 
 def test_formation_keeps_bounded_context_across_the_space():
@@ -556,8 +492,8 @@ def test_formation_prompt_offers_attaching_to_existing_topics():
     assert "无法独立交付的组保留在默认主题" not in _FORMATION
 
 
-@pytest.mark.parametrize("prompt", [_ASSIGN, _ASSIGN_BATCH], ids=["direct", "batch"])
-def test_assignment_prompt_requires_the_same_deliverable(prompt):
+def test_assignment_prompt_requires_the_same_deliverable():
+    prompt = _ASSIGN
     assert "same_deliverable" in prompt
     assert "episode_deliverable" in prompt
     assert "连续的请求常常已转到下一项工作" in prompt
@@ -689,7 +625,7 @@ def test_assignment_and_formation_read_verified_source_quotes():
     assert len(quoted_views) == 5
     # Single user: a decision's legacy conflict rows are no evidence for assignment.
     assert [q["quote"] for q in quoted_views[0]["decision_quotes"]] == ["Expose `--safe`."]
-    for prompt in (_ASSIGN, _ASSIGN_BATCH, _FORMATION):
+    for prompt in (_ASSIGN, _FORMATION):
         assert "先读这些原文再判断交付对象" in prompt
 
 
@@ -757,7 +693,7 @@ def test_formation_attach_needs_the_same_deliverable_judgment():
 def test_assignment_prompts_treat_carrying_out_a_rule_as_the_same_work():
     from memos.project_memory.add_algorithm import _FORMATION
 
-    for prompt in (_ASSIGN, _ASSIGN_BATCH, _FORMATION):
+    for prompt in (_ASSIGN, _FORMATION):
         assert "按候选已有的规则或决定去落实的回报" in prompt
 
 
@@ -823,8 +759,8 @@ def test_unlinked_episodes_join_on_a_stated_deliverable_from_their_own_text(deli
         ]
 
 
-@pytest.mark.parametrize("prompt", [_ASSIGN, _ASSIGN_BATCH], ids=["direct", "batch"])
-def test_assignment_compares_the_episode_with_the_topic_deliverable(prompt):
+def test_assignment_compares_the_episode_with_the_topic_deliverable():
+    prompt = _ASSIGN
     assert "候选 Topic 的 deliverable 字段是它的交付对象" in prompt
     assert "同一份报表的时区、输出目录、取整、去重和金额来源" in prompt
     assert "sqlite-utils 的导入检查点和 validate 命令的退出码" in prompt
@@ -876,7 +812,7 @@ def test_formation_warns_about_a_stance_in_the_name_without_rejecting():
     assert "FORMATION_STANCE_NAME:Cache 部署暂缓" in plan["warnings"]
 
 
-def _rejected_formation(reason, fallback=()):
+def _rejected_formation(reason):
     """The carrier and one staged Episode both recall `existing`; Formation turns them down."""
     existing = topic("ledger", "project", name="Cache rollout", deliverable="Cache rollout")
     drafts = None
@@ -890,80 +826,20 @@ def _rejected_formation(reason, fallback=()):
         reply["clusters"][0]["independently_deliverable"] = False
     elif reason == "invalid_name":
         reply["clusters"][0]["name"] = "2026-11 cache"
-    writer = Writer([{"attachments": []}, reply, {"assignments": list(fallback)}])
+    writer = Writer([{"attachments": []}, reply])
     plan = _formation_plan(
         writer, new, [old], recall_candidates(new, [existing]), all_topics=[existing]
     )
     return writer, plan
 
 
-@pytest.mark.parametrize("reason", ["not_independent", "insufficient_evidence"])
-def test_rejected_formation_attaches_in_one_batched_round(reason):
-    writer, plan = _rejected_formation(
-        reason, [staged_choice("new", "ledger"), {"episode_id": "old", "attachments": []}]
-    )
-    assert plan["formation"]["rejected"] == [{"episode_ids": ["new", "old"], "reason": reason}]
-    assert [scope for scope, _ in writer.calls] == [
-        "episode.assign",
-        "episode.formation",
-        "episode.assign.batch",
-    ]
-    batch = writer.calls[2][1]["episodes"]
-    assert [(row["episode_id"], row["formation_rejected"]) for row in batch] == [
-        ("new", reason),
-        ("old", reason),
-    ]
-    (assignment,) = plan["assignments"]
-    assert assignment["topic"]["id"] == "ledger"
-    assert [row["id"] for row in assignment["episodes"]] == ["new"]
-    updates = {u["episode_id"]: u for u in plan["staged_updates"]}
-    assert updates["new"]["status"] == "moved" and "reason" not in updates["new"]
-    assert updates["old"]["status"] == "active"
-    assert updates["old"]["reason"] == f"FORMATION_{reason.upper()}"
-
-
-def test_rejected_formation_stays_staged_when_the_attach_round_picks_no_topic():
-    writer, plan = _rejected_formation(
-        "not_independent",
-        [{"episode_id": "new", "attachments": []}, {"episode_id": "old", "attachments": []}],
-    )
-    assert plan["assignments"] == []
-    assert plan["staging"]["reason"] == "FORMATION_NOT_INDEPENDENT"
-    (update,) = plan["staged_updates"]
-    assert update["episode_id"] == "old"
-    assert (update["status"], update["attempts"]) == ("active", 1)
-    assert update["reason"] == "FORMATION_NOT_INDEPENDENT"
-
-
-def test_attach_after_rejection_still_passes_the_assignment_guards():
-    independent = {
-        **{k: v for k, v in staged_choice("new", "ledger").items() if k != "episode_id"},
-        "attachments": [
-            {
-                **staged_choice("new", "ledger")["attachments"][0],
-                "independently_deliverable": True,
-                "affects_existing_decisions": False,
-            }
-        ],
-    }
-    _, plan = _rejected_formation(
-        "not_independent",
-        [independent, {"episode_id": "old", "attachments": []}],
-    )
-    assert plan["assignments"] == []
-
-
-@pytest.mark.parametrize("reason", ["invalid_name"])
-def test_a_bad_name_is_not_retried(reason):
+@pytest.mark.parametrize("reason", ["not_independent", "insufficient_evidence", "invalid_name"])
+def test_rejected_formation_records_reason_without_reassigning(reason):
     writer, plan = _rejected_formation(reason)
-    assert plan["formation"]["rejected"][0]["reason"] == reason
+    assert plan["formation"]["rejected"] == [{"episode_ids": ["new", "old"], "reason": reason}]
     assert [scope for scope, _ in writer.calls] == ["episode.assign", "episode.formation"]
-    assert plan["staging"]["reason"] == f"FORMATION_{reason.upper()}"
-
-
-def test_assign_prompt_handles_a_formation_rejection():
-    assert "输入含 formation_rejected 时" in _ASSIGN
-    assert "按交付对象挑出它推进的候选 Topic" in _ASSIGN
+    assert plan["assignments"] == []
+    assert plan["staged_updates"][0]["reason"] == f"FORMATION_{reason.upper()}"
 
 
 def _assigned_plan(writer, ep, candidates, space):
@@ -1012,7 +888,7 @@ def test_without_space_instructions_the_assignment_prompt_is_unchanged():
     assert writer.prompts == [_ASSIGN]
 
 
-def test_space_instructions_reach_formation_and_the_attach_batch():
+def test_space_instructions_reach_formation():
     old = episode("old", staged_at=NOW - timedelta(hours=3))
     candidate = topic("existing", "project")
     formation = {
@@ -1025,8 +901,7 @@ def test_space_instructions_reach_formation_and_the_attach_batch():
             }
         ]
     }
-    choice = staged_choice("old", "existing")
-    writer = Writer([formation, {"assignments": [choice]}])
+    writer = Writer([formation])
     organize_episode(
         writer,
         episode("new"),
@@ -1039,7 +914,7 @@ def test_space_instructions_reach_formation_and_the_attach_batch():
         now=NOW,
         all_topics=[candidate],
     )
-    assert [scope for scope, _ in writer.calls] == ["episode.formation", "episode.assign.batch"]
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     for prompt in writer.prompts:
         assert "按模块划分主题" in prompt
         assert "空间整理规范" in prompt
@@ -1107,11 +982,6 @@ def test_assignment_matches_long_rules_against_the_episode():
     prompt = writer.prompts[0]
     assert "导出模块的失败重试与结果落盘" in prompt
     assert "账单按自然月出账" not in prompt
-
-
-def _jev(writer, decide):
-    writer.judge = decide
-    return writer
 
 
 def test_jev_assigns_multiple_topics_in_one_full_context_request():
@@ -1204,47 +1074,6 @@ def test_assignment_without_topic_backend_calls_full_llm_once_even_on_failure():
     assert len(llm.calls) == 2
 
 
-def test_a_formation_gate_no_skips_the_clustering_round():
-    new = episode("new")
-    old = episode("old", staged_at=NOW - timedelta(hours=3))
-    asked = []
-
-    def decide(scope, state, questions):
-        asked.append(scope)
-        return {"new_work": Answer("new_work", "no")} if scope == "episode.formation.gate" else {}
-
-    writer = _jev(Writer([]), decide)
-    plan = organize_episode(
-        writer, new, [], [old], {"staged_since_last_formation": 9}, now=NOW, all_topics=[]
-    )
-
-    assert "episode.formation" not in asked
-    assert writer.calls == []
-    assert plan["formation"]["rejected"] == [
-        {"episode_ids": ["new", "old"], "reason": "not_new_work"}
-    ]
-    assert plan["formation"]["consumed"] == 9
-    assert plan["staging"]["reason"] == "FORMATION_NOT_NEW_WORK"
-
-
-def test_an_unsure_formation_gate_still_forms():
-    new = episode("new")
-    old = episode("old", staged_at=NOW - timedelta(hours=3))
-    writer = _jev(
-        Writer([formation_reply(["new", "old"])]),
-        lambda scope, state, questions: {"new_work": Answer("new_work", "unsure")}
-        if scope == "episode.formation.gate"
-        else {},
-    )
-
-    plan = organize_episode(
-        writer, new, [], [old], {"staged_since_last_formation": 9}, now=NOW, all_topics=[]
-    )
-
-    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
-    assert plan["assignments"]
-
-
 def test_formation_prompt_distinguishes_new_work_and_uses_configured_name_limit(monkeypatch):
     from memos.project_memory import add_algorithm
     from memos.project_memory.add_limits import LengthSettings
@@ -1257,4 +1086,3 @@ def test_formation_prompt_distinguishes_new_work_and_uses_configured_name_limit(
     assert "名称不参与分组判断" in prompt
     assert "work_evidence_sufficient 为 false 时不单独建题" in prompt
     assert "省略该组" in prompt
-    assert "只有每一项都明确没有新工作才答 no" in add_algorithm._FORMATION_GATE_QUESTION

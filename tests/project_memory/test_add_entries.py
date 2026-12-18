@@ -155,7 +155,6 @@ def _lane_hub():
     # question stays "no".
     keep = {
         "episode.boundary",
-        "episode.formation.gate",
         "episode.gate.timeline",
         "episode.gate.experience",
         "dec.relevant",
