@@ -1537,6 +1537,14 @@ def delete_topics(schema: str) -> str:
 
 # ---------- Full-text and vector search ----------
 
+ENTRY_PAIR_SIMILARITIES = """WITH candidates AS MATERIALIZED (
+    SELECT id, space_id, embedding FROM project_entries
+    WHERE space_id = ANY(%s) AND id = ANY(%s)
+      AND status = 0 AND embedding IS NOT NULL
+)
+SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine
+FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id"""
+
 
 _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
                    "previous_episode_id", "topic_ids", "episode_summary", "content",
