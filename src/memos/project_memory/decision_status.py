@@ -1,6 +1,6 @@
 """Decision mode A. Select affected history, then judge the entire incoming batch together.
 
-Body, original speaker and chat time belong to the first statement. Confirmations
+Replacement text can inherit terms and evidence from a retired statement. Confirmations
 append members and evidence without changing the active statement's identity.
 """
 
@@ -21,6 +21,7 @@ from .decision_prompts import RETAINED_SCOPE, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import select_decisions
+from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub, answered_yes, noul
 from .types import time_key
@@ -81,7 +82,9 @@ def judge_batch(
             # Publish only the successful attempt. A rejected plan must not leave
             # derived rows in the caller's output, even if the next reply differs.
             parts = {} if retained is not None else None
-            changes = _validated_status(result, old, new, known, pending, pairs, parts)
+            changes = _validated_status(
+                result, old, new, known, pending, pairs, parts, history_matches
+            )
             for key in disputed_splits:
                 if changes.get(key, {}).get("status") == ARCHIVED and not any(
                     p["old_id"] == key for p in (parts or {}).values()
@@ -177,7 +180,16 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         raise ModelError("dec.status use only actions and optional partial_replacements")
 
     actions = {}
-    fields = {"id", "action", "target_id", "reason", "scope_from", "scope_quote"}
+    fields = {
+        "id",
+        "action",
+        "target_id",
+        "reason",
+        "scope_from",
+        "scope_quote",
+        "updated_content",
+        "inherit_from",
+    }
     for item in result["actions"]:
         if not isinstance(item, dict) or item.keys() - fields:
             raise ModelError("dec.status invalid action fields")
@@ -197,10 +209,16 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     return actions
 
 
-def _validated_status(result, old, new, known, pending, pairs, retained) -> dict:
+def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
     changes = {}
     joins = {}
     for key, item in _actions_by_id(result, known, pending).items():
+        if {"updated_content", "inherit_from"} & item.keys() and (
+            item["action"] != "active" or {"scope_from", "scope_quote"} & item.keys()
+        ):
+            raise ModelError(
+                "dec.status only use updated_content and inherit_from on an active replacement"
+            )
         if item["action"] == "join":
             if "scope_from" in item or "scope_quote" in item:
                 raise ModelError(f"dec.status join cannot change scope for {key}")
@@ -306,6 +324,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained) -> dict
             prior.get("effective_time") or prior["chat_time"]
         ) > time_key(known[target].get("effective_time") or known[target]["chat_time"]):
             raise ModelError("dec.status an older event cannot retire a newer one")
+    validate_updates(changes, known, pending, replacements, matches or {})
     if retained is not None:
         retained.update(parts)
     return {**changes, **{key: {"join": target} for key, target in joins.items()}}
@@ -499,6 +518,8 @@ def plan_status(
     by_label = {v: k for k, v in labels.items()}
     for r in old + new:
         r["id"] = labels[r["id"]]
+        for index, source in enumerate(r.get("supporting_sources", []), 1):
+            source["ref"] = f"{r['id']}.s{index}"
         r["parent_decision_id"] = labels.get(r["parent_decision_id"])
     retained = {} if decision_partial_enabled() else None
     if use_judge:
@@ -535,6 +556,17 @@ def plan_status(
         if change["status"] == ARCHIVED and change["target_id"] in new_ids:
             successor = rows[by_label[change["target_id"]]]
             successor["extra"].setdefault("supersedes", []).append(by_label[label])
+        if "updated_content" in change:
+            key = by_label[label]
+            row = rows[key]
+            updates[key]["inherit_from"] = [
+                [by_label[source], index] for source, index in change["inherit_from"]
+            ]
+            updates[key]["updated_content"] = change["updated_content"]
+            row["extra"]["draft_content"] = row["content"]
+            if row["content"] != change["updated_content"]:
+                row["content"] = change["updated_content"]
+                row.pop("embedding", None)
         if change.get("scope_omitted") and label in new_ids:
             rows[by_label[label]]["extra"]["scope_omitted"] = True
         if "scope_from" in change:
@@ -582,6 +614,25 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
     for key, r in rows.items():
         ep = scoped.get(r["episode_id"])
         quote = r["extra"].get("scope_quote")
+        draft_content = r["extra"].get("draft_content", r["content"])
+        change = changes.get(key, {})
+        rewritten = (
+            "draft_content" in r["extra"] or "updated_content" in change or "inherit_from" in change
+        )
+        if rewritten and (
+            quote is not None
+            or key not in incoming_ids
+            or "draft_content" not in r["extra"]
+            or change.get("status") != ACTIVE
+            or change.get("updated_content") != r["content"]
+            or not any(
+                (source in active or source in incoming_ids)
+                and changes.get(source, {}).get("target_id") == key
+                and changes[source]["status"] == ARCHIVED
+                for source in r["extra"].get("supersedes", [])
+            )
+        ):
+            raise VersionConflictError("dec.status replacement lost its witness")
         if quote is not None or "scope_from" in r["extra"]:
             source = r["extra"].get("scope_from")
             if (
@@ -592,7 +643,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
         if not ep or not any(
             d["draft_id"] == r["draft_id"]
             and d["kind"] == "decision"
-            and _scoped(d["content"], quote) == r["content"]
+            and _scoped(d["content"], quote) == draft_content
             and (d.get("message_text") or d["quote"]) == r["source_message"]
             and d.get("author_role") == r["author_role"]
             and r["extra"].get("sources")
@@ -634,6 +685,7 @@ def apply_status(cur: Any, space: str, batch: dict, ids: dict, scoped: dict) -> 
                 "target_id": None,
                 "reason": changes[row["extra"]["retained_from"]]["reason"],
             }
+    attach_sources(cur, space, pending, changes, active)
     if joins := batch.get("joins"):
         affected.update(apply_joins(cur, space, joins, pending, active, changes))
     # Insert active parents first, including those targeted by an existing conflict.
