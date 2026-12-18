@@ -885,6 +885,13 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             completed = data.get("formation_entry_receipt") or {}
             if completed.get("key") == attachment["key"]:
                 return completed["result"]
+            if data.get("formation_run"):
+                token = changeset.get("formation_token")
+                cursor.execute(
+                    sql.FORMATION_HELD, (attachment["owner"], space, attachment["key"], token)
+                )
+                if not cursor.fetchone():
+                    raise VersionConflictError("Formation lost ownership")
             scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
         else:
             if scope["formation_version"] != formation["version"]:

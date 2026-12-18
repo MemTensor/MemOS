@@ -856,7 +856,13 @@ ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version +
 WHERE id = %s"""
 
 
-FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan')
+FORMATION_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
+AND organize_result->'formation_plan'->'attachment'->>'key'=%s
+AND organize_result->'formation_run'->>'token'=%s
+AND (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())
+FOR UPDATE"""
+
+FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan' - 'formation_run')
        || %s::jsonb WHERE episode_id = %s"""
 
 
