@@ -697,13 +697,13 @@ def test_same_turn_agent_reply_witnesses_a_normalized_value(context, kept):
     assert writer.calls
 
 
-def test_extraction_prompt_splits_rules_and_keeps_completion_reports(decision_instructions):
+def test_extraction_prompt_splits_only_independent_matters_and_keeps_reports(decision_instructions):
+    from memos.project_memory.extract import decision
+
     mode, prompt = decision_instructions
-    assert (
-        "Split independently changeable requirements"
-        if mode == "all"
-        else "每条单独输出一个 decision"
-    ) in prompt
+    assert ("Split only independent matters" if mode == "all" else "只拆分相互独立的事项") in prompt
+    assert "independently changeable" not in decision.prompt({})
+    assert "能各自改动" not in decision.prompt({})
     assert "“会先…”“将…”“准备…”都不记" in prompt
 
 

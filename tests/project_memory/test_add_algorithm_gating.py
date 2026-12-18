@@ -70,9 +70,7 @@ def plan_for(current, candidates, output):
         Writer([{"attachments": output}]),
         current,
         candidates,
-        [],
-        {"staged_since_last_formation": 0, "last_formation_at": NOW},
-        now=NOW,
+        {},
     )
 
 
@@ -174,3 +172,13 @@ def test_rollback_switch_restores_unconditional_predecessor_inheritance(monkeypa
     current = episode("new", previous={"result": {"topic_ids": ["prior"]}})
     ranked = recall_candidates(current, [topic("prior")])
     assert ranked[0]["recall"]["inherited"] is True
+
+
+def test_pending_topic_cannot_be_inherited_from_failed_s4():
+    prior = {"outcome": "failed", "result": {"topic_ids": ["pending"]}}
+    candidates = recall_candidates(
+        episode("next", previous=prior),
+        [topic("pending", created_by_episode_id="prior", committed_at=None)],
+        ranked=[(1.0, topic("pending"))],
+    )
+    assert not candidates

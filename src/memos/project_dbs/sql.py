@@ -659,8 +659,21 @@ def decision_children(schema: str) -> str:
     ORDER BY e.chat_time, e.id """
 
 
+# Old, non-Add Topic rows have no publication marker. Hide only Add reservations.
+_PENDING = "(t.extra ? 'created_by_episode_id' AND t.extra->>'committed_at' IS NULL)"
+
+
+def _public_ids(schema: str, alias: str) -> str:
+    return f"""ARRAY(SELECT member FROM unnest({alias}.topic_ids) AS member
+       WHERE NOT EXISTS (SELECT 1 FROM {schema}.topics t WHERE t.id=member AND {_PENDING}))"""
+
+
+def _public_entry(schema: str) -> str:
+    return _ENTRY_COLS.replace("e.topic_ids", _public_ids(schema, "e") + " AS topic_ids")
+
+
 def entries_by_id(schema: str) -> str:
-    return f"SELECT {_ENTRY_COLS} FROM {schema}.project_entries e WHERE e.id = ANY(%s)"
+    return f"SELECT {_public_entry(schema)} FROM {schema}.project_entries e WHERE e.id = ANY(%s)"
 
 
 # ---------- Add Topic snapshots and candidate ranking ----------
@@ -869,7 +882,13 @@ ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version +
 WHERE id = %s"""
 
 
-FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan')
+FORMATION_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
+AND organize_result->'formation_plan'->'attachment'->>'key'=%s
+AND organize_result->'formation_run'->>'token'=%s
+AND (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())
+FOR UPDATE"""
+
+FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan' - 'formation_run' - 's4_hot')
        || %s::jsonb WHERE episode_id = %s"""
 
 
@@ -1012,6 +1031,11 @@ def recalled_topics(schema: str) -> str:
     WHERE id = ANY(%s::text[])"""
 
 
+def retry_decisions(schema: str) -> str:
+    return f"""SELECT id, topic_ids FROM {schema}.project_entries
+    WHERE space_id=%s AND entry_type='decision' AND status=0 AND id=ANY(%s::text[])"""
+
+
 def retry_experiences(schema: str) -> str:
     return f"""SELECT id, topic_ids FROM {schema}.project_entries
     WHERE space_id = %s AND entry_type = 'experience'
@@ -1022,7 +1046,7 @@ def retry_experiences(schema: str) -> str:
 
 
 DECISION_STATUS_GUARD = """SELECT count(*) FILTER (WHERE status IN (0,2)) AS eligible,
-  md5(string_agg(json_build_array(id,status,parent_decision_id,version)::text,
+  md5(string_agg(json_build_array(id,status,parent_decision_id,version,topic_ids)::text,
                  ',' ORDER BY id)) AS fingerprint,
   array_agg(id ORDER BY id) FILTER (WHERE id=ANY(%s::text[])) AS replay
 FROM project_entries WHERE space_id=%s AND entry_type='decision'
@@ -1085,7 +1109,8 @@ BIND_DECISION_TOPICS = """WITH RECURSIVE lineage(id, space_id, extra) AS (
     JOIN project_entries child ON child.id=link.id AND child.space_id=parent.space_id
         AND child.entry_type='decision' AND child.extra->>'retained_from'=parent.id
 )
-UPDATE project_entries SET topic_ids=ARRAY(
+UPDATE project_entries SET extra=CASE WHEN cardinality(topic_ids)=0
+    THEN extra || '{"staged_before_binding":true}'::jsonb ELSE extra END, topic_ids=ARRAY(
     SELECT DISTINCT unnest(topic_ids || %s::text[])), version=version+1,
     update_time=clock_timestamp()
 WHERE id IN (SELECT id FROM lineage) AND NOT topic_ids @> %s::text[]"""
@@ -1448,11 +1473,13 @@ def entry_page(
     if entry_type == "timeline":
         where += " AND " + _visible_progress(schema)
     where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
-    return _page(_ENTRY_COLS, f"{schema}.project_entries e WHERE {where}", RECENT_ORDER, params)
+    return _page(
+        _public_entry(schema), f"{schema}.project_entries e WHERE {where}", RECENT_ORDER, params
+    )
 
 
 def preview_entries(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM (
+    return f"""SELECT {_public_entry(schema)} FROM (
         SELECT e.*, owned.topic_id AS owner_topic_id,
                row_number() OVER (
                    PARTITION BY owned.topic_id, e.entry_type
@@ -1467,11 +1494,11 @@ def preview_entries(schema: str) -> str:
 
 def topics_by_id(schema: str) -> str:
     return f"""SELECT {_TOPIC_COLS} FROM {schema}.topics t
-    WHERE t.id = ANY(%s)"""
+    WHERE t.id = ANY(%s) AND NOT {_PENDING}"""
 
 
 def topic_entries(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
     WHERE e.topic_ids && %s AND e.status = %s AND {_visible_progress(schema)}
     ORDER BY {CHRONOLOGICAL_ORDER}"""
 
@@ -1479,13 +1506,16 @@ def topic_entries(schema: str) -> str:
 def _entry_visible(schema: str, alias: str) -> str:
     # Earlier Space clears could leave rows with no Topic. Check storage time,
     # since a later Add may legitimately replay a message from before the clear.
-    return f"""{_visible_progress(schema, alias)} AND (cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
+    return f"""{_visible_progress(schema, alias)}
+        AND (cardinality({alias}.topic_ids)=0 OR cardinality({_public_ids(schema, alias)})>0
+             OR {alias}.extra->>'staged_before_binding'='true')
+        AND (cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
         SELECT 1 FROM {schema}.spaces s WHERE s.id = {alias}.space_id
           AND s.clear_time >= {alias}.create_time))"""
 
 
 def get_entry(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
     WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
                   FROM {schema}.project_entries c
                   WHERE c.id = %s
@@ -1494,7 +1524,7 @@ def get_entry(schema: str) -> str:
 
 
 def get_merged_decision(schema: str) -> str:
-    return f"""SELECT {_ENTRY_COLS} FROM {schema}.project_entries e
+    return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
     WHERE e.entry_type = 'decision' AND e.status = %s
       AND e.extra->'merged_decision_ids' ? %s
       AND {_entry_visible(schema, "e")}
@@ -1521,6 +1551,14 @@ def delete_topics(schema: str) -> str:
 
 # ---------- Full-text and vector search ----------
 
+ENTRY_PAIR_SIMILARITIES = """WITH candidates AS MATERIALIZED (
+    SELECT id, space_id, embedding FROM project_entries
+    WHERE space_id = ANY(%s) AND id = ANY(%s)
+      AND status = 0 AND embedding IS NOT NULL
+)
+SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine
+FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id"""
+
 
 _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
                    "previous_episode_id", "topic_ids", "episode_summary", "content",
@@ -1538,13 +1576,6 @@ _QUERY_TERMS = f" CROSS JOIN (SELECT {_ANY_TERMS}) AS q(value)"
 
 EXPORT_SNAPSHOT = "SELECT pg_export_snapshot()"
 IMPORT_SNAPSHOT = "SET TRANSACTION SNAPSHOT %s"
-ENTRY_SIMILARITIES = """WITH candidates AS MATERIALIZED (
-    SELECT id, space_id, embedding FROM project_entries
-    WHERE space_id = ANY(%s) AND id = ANY(%s)
-      AND status = 0 AND embedding IS NOT NULL
-)
-SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine
-FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id"""
 
 
 def _ranking(alias: str, query: str | list[float]) -> tuple[str, str, str, str]:
@@ -1581,7 +1612,7 @@ def search_topics(
     statement = f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
            %s = ANY(t.conversation_ids) AS in_conversation
     FROM {schema}.topics t{terms}
-    WHERE {where} AND {match}
+    WHERE {where} AND {match} AND NOT {_PENDING}
     ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
     LIMIT %s"""
     return statement, [*params, top_k]
@@ -1609,7 +1640,7 @@ def search_entries(
         where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
     if topic_ids is not None:
         # An entry may belong to several Topics: any of the requested ones qualifies.
-        where += " AND x.topic_ids && %s"
+        where += f" AND {_public_ids(schema, 'x')} && %s"
         params.append(list(topic_ids))
     if entry_types is not None:
         where += " AND x.entry_type = ANY(%s)"
@@ -1623,7 +1654,7 @@ def search_entries(
             {_timeline_position("x")} AS source_position,
             {measure} AS measure
         FROM {schema}.project_entries x
-        LEFT JOIN LATERAL unnest(x.topic_ids) AS owned(topic_id) ON true{joins}{terms}
+        LEFT JOIN LATERAL unnest({_public_ids(schema, "x")}) AS owned(topic_id) ON true{joins}{terms}
         WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
           AND {where} AND {condition}"""
     best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
@@ -1915,7 +1946,11 @@ JOB_FIELDS = tuple(AddJob.model_fields)
 
 
 def task_jobs(schema: str) -> str:
-    return f"""SELECT {", ".join(JOB_FIELDS)} FROM {schema}.add_jobs
+    fields = ", ".join(
+        _public_ids(schema, "j") + " AS topic_ids" if name == "topic_ids" else name
+        for name in JOB_FIELDS
+    )
+    return f"""SELECT {fields} FROM {schema}.add_jobs j
     WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id"""
 
 
@@ -1923,10 +1958,16 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # The stage is a literal, not a parameter, so the plan uses the partial claim index.
     # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
     # only that it failed), so later Episodes of its conversation wait on it at the failed
-    # stage and above. An expired lease is claimed again without counting as a failure;
+    # stage and above, except that a terminal S4 no longer blocks its successor.
     # SKIP LOCKED keeps claims apart. user_inflight_limit caps how many jobs one user
     # holds at once, so a bulk import cannot occupy every thread.
     gate = ""
+    expiration = ""
+    if stage == AddStage.ORGANIZE_ENTRIES:
+        expiration = """organize_result = CASE WHEN j.lease_until IS NULL THEN j.organize_result
+            ELSE COALESCE(j.organize_result,'{}'::jsonb) || jsonb_build_object(
+                's4_expirations',COALESCE((j.organize_result->>'s4_expirations')::int,0)+1)
+            END,"""
     if stage != AddStage.EXTRACT:
         # The previous Episode is the one episodes.previous_episode_id names.
         gate = f"""JOIN {schema}.episodes e ON e.id = j.episode_id
@@ -1934,7 +1975,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
             WHERE (p.episode_id IS NULL
                    OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
                    OR (p.stage = {int(AddStage.FAILED)}
-                       AND COALESCE(p.failed_stage, 0) > {int(stage)}))
+                       AND COALESCE(p.failed_stage, 0) > {min(int(stage), 3)}))
               AND"""
     busy_cte = ""
     busy_filter = ""
@@ -1955,7 +1996,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
         ORDER BY j.accept_time, j.episode_id
         LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
     UPDATE {schema}.add_jobs j
-    SET lease_token = %(token)s, lease_until = now() + %(lease)s, update_time = now(),
+    SET {expiration} lease_token = %(token)s, lease_until = now() + %(lease)s, update_time = now(),
         stage_events = j.stage_events || jsonb_build_object(
             'event', 'claimed', 'at', clock_timestamp(),
             'stage', %(label)s::text, 'attempt', j.attempt,
@@ -1966,7 +2007,29 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
 
 
 _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
-    AND lease_until > now()"""
+    AND lease_until > CASE WHEN stage=4 THEN clock_timestamp() ELSE now() END"""
+
+
+def renew_entry_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs SET lease_until=clock_timestamp()+%s
+        WHERE episode_id=%s AND stage=%s AND lease_token=%s AND lease_until>clock_timestamp()"""
+
+
+def job_event(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs SET stage_events = stage_events || jsonb_build_object(
+         'event',%s::text,'at',clock_timestamp(),'stage',%s::text,'attempt',%s::int,'detail',%s::jsonb)
+         WHERE episode_id=%s"""
+
+
+def expire_entry_job(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs
+        SET stage=6, failed_stage=4, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
+            error=jsonb_build_object('code',50001,'reason','PREPARE_FAILED','message','项目记忆整理失败',
+               'origin',jsonb_build_object('stage','organize_entries','episode_id',episode_id)),
+            stage_events=(stage_events - -1) || jsonb_build_object('event','finished',
+               'stage','failed','at',clock_timestamp(),'attempt',attempt,
+               'detail',jsonb_build_object('outcome','failed','reason','LEASE_EXPIRED'))
+        WHERE episode_id=%s AND stage=4 AND lease_token=%s"""
 
 
 def advance_job(schema: str) -> str:
@@ -1997,7 +2060,8 @@ def retry_job(schema: str) -> str:
                      THEN {int(AddStage.FAILED)} ELSE stage END,
         failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
                             ELSE failed_stage END,
-        error = %s, drafts = %s, organize_result = %s,
+        error = %s, drafts = %s, organize_result = CASE WHEN stage=4 AND
+            (organize_result ? 's4_checkpoint' OR organize_result ? 's4_hot') THEN organize_result ELSE %s::jsonb END,
         lease_token = NULL, lease_until = NULL,
         next_retry_time = now() + %s, update_time = now()
     {_HELD_JOB}"""
@@ -2032,8 +2096,9 @@ def close_jobs(schema: str, chosen: str) -> str:
     FROM due WHERE j.episode_id = due.episode_id RETURNING j.episode_id"""
 
 
-def lock_split_job(schema: str) -> str:
-    return f"SELECT 1 FROM {schema}.add_jobs WHERE episode_id = %s FOR UPDATE"
+def lock_add_job(schema: str = "") -> str:
+    prefix = f"{schema}." if schema else ""
+    return f"SELECT 1 FROM {prefix}add_jobs WHERE episode_id = %s FOR UPDATE"
 
 
 def shrink_episode(schema: str) -> str:
@@ -2059,3 +2124,35 @@ def insert_split_jobs(schema: str) -> str:
 def relink_episodes(schema: str) -> str:
     return f"""UPDATE {schema}.episodes SET previous_episode_id = %s
         WHERE previous_episode_id = %s AND NOT (id = ANY(%s))"""
+
+
+# Called under the Add Space lock, before any member of an operation is changed.
+LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version
+FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
+
+SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
+WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
+
+# Order under the same short Space gate used for commits. No advisory/session lock.
+HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
+    CASE WHEN stage=4 AND lease_until>clock_timestamp() THEN lease_token
+         WHEN stage=5 AND (organize_result->'formation_run'->>'until')::float8 >
+             extract(epoch from clock_timestamp()) THEN organize_result->'formation_run'->>'token'
+    END AS token
+FROM add_jobs WHERE space_id=%s AND organize_result ? 's4_hot'
+AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
+    AND coalesce((organize_result->'formation_run'->>'failures')::int,0)<3))
+ORDER BY accept_time,episode_id"""
+
+HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
+WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_timestamp())
+ OR (stage=5 AND organize_result->'formation_run'->>'token'=%s AND
+ (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())))"""
+
+PLANNING_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
+AND organize_result->'formation_planning'->>'token'=%s
+AND (organize_result->'formation_planning'->>'until')::float8 > extract(epoch from clock_timestamp())"""
+
+FINISH_PLANNING = """UPDATE add_jobs SET organize_result=(organize_result-'formation_planning')
+    || %s::jsonb WHERE episode_id=%s AND organize_result->'formation_planning'->>'token'=%s
+AND (organize_result->'formation_planning'->>'until')::float8 > extract(epoch from clock_timestamp())"""

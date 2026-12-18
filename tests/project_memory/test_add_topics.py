@@ -8,6 +8,7 @@ import pytest
 
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import (
+    EntryStep,
     ExtractStep,
     SegmentStep,
     StepContext,
@@ -86,8 +87,6 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
             return decision_gate(questions)
         if scope == "episode.boundary":
             return {q: Answer(q, continues) for q in questions}
-        if scope == "episode.formation.gate":
-            return {q: Answer(q, "yes") for q in questions}
         if scope in _MERGE_SCOPES:
             return {q: Answer(q, "yes") for q in questions}
         return {q: Answer(q, "no") for q in questions}
@@ -116,7 +115,20 @@ def test_an_unassigned_episode_is_staged(add_store, project_db, space):
     hub = hub_for()
     acceptance = AddAcceptance(add_store, db=project_db)
     episode_id = _add(acceptance, "t1", "Pool size is 8 connections.")
-    drain(project_db, _steps(project_db, add_store, hub))
+    steps = _steps(project_db, add_store, hub)
+    drain(project_db, steps)
+    pending = add_store.load_episode(episode_id)
+    assert (pending["stage"], pending["outcome"]) == (4, "pending")
+    plan = pending["topic_plan"]
+    assert plan["assignments"] == []
+    assert plan["staging_episode"]["id"] == episode_id
+    assert "messages" not in plan["staging_episode"]
+    assert not add_store.read_staged("s")
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT count(*) AS n FROM project_entries")
+        assert cur.fetchone()["n"] == 0
+    assert acceptance.status("t1", "member")["status"] == "running"
+    drain(project_db, [EntryStep(project_db, steps[-1].ctx)])
     episode = add_store.load_episode(episode_id)
     assert (episode["stage"], episode["outcome"], episode["topic_ids"]) == (5, "staged", [])
     assert episode["staged_status"] == "active" and episode["staged_reason"]
@@ -126,40 +138,29 @@ def test_an_unassigned_episode_is_staged(add_store, project_db, space):
     assert acceptance.status("t1", "member")["status"] == "completed"
 
 
-def test_formation_attaches_new_topics_in_the_space(add_store, project_db, space):
-    hub = hub_for()
-    acceptance = AddAcceptance(add_store, db=project_db)
-    steps = _steps(project_db, add_store, hub, formation_count=2)
-    first = _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
-    drain(project_db, steps)
-    second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
-    drain(project_db, steps)
-    # The second Episode carries the plan assigning both Episodes to one new Topic.
-    (topic,) = add_store.read_topics("s")
-    assert (topic["space_id"], topic["topic_name"]) == ("s", "Connection pool sizing")
-    carrier = add_store.load_episode(second)
-    assert (carrier["stage"], carrier["outcome"], carrier["topic_ids"]) == (
-        4,
-        "pending",
-        [topic["id"]],
+def test_s3_does_not_wait_for_prior_entries_or_form_pending_episodes(add_store, project_db, space):
+    from tests.project_memory.test_add_entries import _merge_hub
+    from tests.project_memory.test_add_runtime import _runtime
+
+    hub = _merge_hub()
+    runtime = _runtime(add_store, project_db, hub, formation_count=2)
+    acceptance = runtime.acceptance
+    first = _add(acceptance, "t1", "Pool size is 8 connections.")
+    second = _add(acceptance, "t2", "Keep the pool at 8 per worker.")
+    drain(project_db, runtime.steps[:3])
+    assert [add_store.load_episode(e)["stage"] for e in (first, second)] == [4, 4]
+    assert runtime.form_due_spaces() == []
+    assert not any(
+        c.args[0].startswith(("episode.formation", "dec.")) for c in hub.write.call_args_list
     )
-    attached = carrier["topic_plan"]
-    assert [a["topic"]["id"] for a in attached["assignments"]] == [topic["id"]]
-    assert attached["attachment"]["created_topic_ids"] == [topic["id"]]
-    assert {episode["id"] for episode in attached["assignments"][0]["episodes"]} == {first, second}
-    moved = add_store.load_episode(first)
-    # A moved Episode earns its receipt with its entries: the carrier's S4 writes both, so
-    # until that commit it stays staged, pointing at the Topic it was moved into.
-    assert (moved["outcome"], moved["topic_ids"], moved["staged_status"]) == (
-        "staged", [], "moved"
-    )  # fmt: skip
-    # S3 generated the summary and description into the plan; S4 commits them.
-    assert attached["assignments"][0]["metadata"] == {
-        "topic_summary": "Connection pool",
-        "topic_description": "Connection pool sizing",
-    }
-    assert topic["topic_summary"] == ""
-    assert add_store.read_space("s")["formation_version"] == 1
+    drain(project_db, runtime.steps[3:])
+    assert add_store.staged_count(space) == 2
+    assert not add_store.read_topics(space)
+    assert len(runtime.form_due_spaces()) == 1
+    (topic,) = add_store.read_topics(space)
+    assert topic["topic_summary"] == "Connection pool"
+    assert add_store.read_space(space)["formation_version"] == 1
+    assert all(add_store.load_episode(e)["topic_ids"] == [topic["id"]] for e in (first, second))
 
 
 def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, space, monkeypatch):
@@ -175,6 +176,7 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     hub = hub_for(continues="no")
     acceptance = AddAcceptance(add_store, db=project_db)
     steps = _steps(project_db, add_store, hub)
+    steps.append(EntryStep(project_db, steps[-1].ctx))
     _add(acceptance, "one", "We use the old API.")
     drain(project_db, steps)
     _add(acceptance, "two", "We ship on Friday.")
@@ -194,23 +196,22 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     assert seen[2]["outcome"] == "staged"
 
 
-def test_formation_can_repair_duplicate_episode_ids_before_assigning():
+def test_formation_duplicate_ids_preserve_staged_rows_without_repair():
+    from datetime import datetime, timezone
     from unittest.mock import Mock
 
-    from memos.project_memory.add_algorithm import _formation_topics
+    from memos.project_memory.add_algorithm import organize_staged
 
     hub = Mock()
     duplicate = {"episode_ids": ["episode"]}
-    hub.write.side_effect = [{"clusters": [duplicate, duplicate]}, {"clusters": []}]
-    result = _formation_topics(
+    hub.write.return_value = {"clusters": [duplicate, duplicate]}
+    plan = organize_staged(
         hub,
         [{"id": "episode", "space_id": "space", "episode_summary": "Cache release notes"}],
-        {},
         {"id": "space"},
+        [],
+        now=datetime.now(timezone.utc),
     )
-    assert result == []
-    assert hub.write.call_count == 2
-    assert (
-        hub.write.call_args.args[2]["validation_error"]
-        == "Formation assigns an Episode more than once"
-    )
+    assert plan["formation"] is None and not plan["staged_updates"]
+    hub.write.assert_called_once()
+    hub.judge.assert_not_called()

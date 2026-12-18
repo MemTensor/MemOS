@@ -3,7 +3,7 @@
 A Worker claims a job of its stage, calls run(job), then in one write transaction advances
 the job and calls save(tx, job, result). Rules for a step:
 
-- run reads (storage methods with cur=None) and calls models; it writes nothing.
+- run reads and calls models. S4 can persist lease-fenced coordination and checkpoints.
 - Fields that go to add_jobs (user_id, task_ids, drafts, organize_result, topic_ids) are set
   on the given job itself; episode_id, stage and lease_token stay as claimed. The outcome is
   not stored: it is derived from the stage, drafts and topic_ids (item.add_outcome).

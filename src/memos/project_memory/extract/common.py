@@ -972,8 +972,8 @@ COMMON_RULE = """## 核验
 - 只有成员能授权 decision；Agent 自己的说法最多作为 timeline 或 experience。
 - 消息的 attachments 是图片描述或文件解析文本：引用其中内容时 source_path 写该项给出的
   /attachments/<i>/text，quote 取自该文本。
-- 同一内容不要重复输出；一句话里有几条能各自改动的规则时，每条单独输出一条草稿。
 """
+_SPLIT_RULE = "- 同一内容不要重复输出；一句话里有几条能各自改动的规则时，每条单独输出一条草稿。\n"
 # Decisions and experiences cite the code locations they rest on (Copilot-style citations).
 CITATION_RULE = """## citations
 可附 citations 数组：从 anchors 里选这条结论所依据的代码位置，填它们的 id（如 a1）；
@@ -1002,6 +1002,7 @@ def frame(kind: str, label: str, parts: list[str]) -> str:
             INPUT_RULE,
             DRAFT_RULE,
             COMMON_RULE,
+            "- 同一内容不要重复输出。\n" if kind == "decision" else _SPLIT_RULE,
             TAIL,
         ]
     )
