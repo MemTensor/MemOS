@@ -53,6 +53,7 @@ from .add_store import (
 from .config import all_decisions
 from .decision_evidence import assistant_precedes, member_support
 from .decision_status import apply_status
+from .entry_groups import fence_lanes
 from .types import time_key
 
 
@@ -356,6 +357,7 @@ def _write_topics(
     )
     failures: list[dict] = []
     if lanes:
+        failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates))
         _file_staged_decisions(cursor, changeset, scoped, change_set)
     try:
         results = write_change_set(
@@ -378,7 +380,11 @@ def _write_topics(
     for edit in unfiled:
         # A staged Episode's entries: first-class rows with an empty topic_ids, written now so
         # the conclusions and lessons are readable and recallable before Formation.
-        create = build_create(edit["topic"], vectors=edit.get("item_embeddings"))
+        blocked_rows = {k for f in failures for k in f["entry_ids"]}
+        topic = {**edit["topic"]}
+        for field in ("experiences", "decisions"):
+            topic[field] = [r for r in topic.get(field, []) if r["id"] not in blocked_rows]
+        create = build_create(topic, vectors=edit.get("item_embeddings"))
         write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
     if batch := changeset.get("decision_batch"):
         # The ordinary writer ranked its Topics before the Space-wide changes.
@@ -407,6 +413,10 @@ def _write_topics(
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
             marks["deliverable"] = edit["topic"].get("deliverable")
+        if failures and edit.get("item_embeddings"):
+            edit["item_embeddings"] = {
+                k: v for k, v in edit["item_embeddings"].items() if k not in failed_ids
+            }
         if lanes and edit["expected_version"] is not None:
             marks["embedding_model_id"] = _entry_vector_model(
                 cursor, edit, committed[edit["topic"]["id"]]

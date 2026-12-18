@@ -94,7 +94,11 @@ class EntryStep(AddStep):
             result.error = stage_error(job, reason, "项目记忆整理失败")
             return
         plan = receipt.get("remaining_plan") or _mark_committed(
-            data.get("topic_plan") or {}, {d["draft_id"] for d in drafts}, written, failed
+            data.get("topic_plan") or {},
+            {d["draft_id"] for d in drafts},
+            written,
+            failed,
+            {k for f in failures for k in f.get("required", [])},
         )
         target = AddStage.ORGANIZE_ENTRIES
         if any(d["reason"] not in {"version_conflict", "entry_not_in_topic"} for d in drafts):

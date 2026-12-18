@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from . import decision
-from .judge import ModelError, noul
+from .judge import noul
 from .merge_common import (
     _iso_utc,
     _submitters,
@@ -205,8 +205,10 @@ def _prepare_decision(
     if item.get("retry_entry_ids"):
         pending = set(item["retry_entry_ids"]) - set(item.get("committed_entry_ids", ()))
         candidates = {k: v for k, v in candidates.items() if k in pending}
-        if not candidates:
-            raise ModelError("Decision retry target no longer available")
+        if not candidates or set(item.get("required_entry_ids", ())) - candidates.keys():
+            from .add_merge import VersionConflictError
+
+            raise VersionConflictError("Decision retry target no longer available")
     prior = _relevant_decisions(hub, draft, list(candidates.values()))
     kept = {candidate.id for candidate in prior}
     candidates = {key: value for key, value in candidates.items() if key in kept}

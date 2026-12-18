@@ -481,6 +481,10 @@ def prepare_experiences(
             for k in ids
             if k in rows and not experience_retired(rows[k])
         ]
+        if set(draft.get("required_entry_ids", ())) - {c.id for c in candidates}:
+            from .add_merge import VersionConflictError
+
+            raise VersionConflictError("Experience retry target is no longer active")
         updates = _prepare_experience(
             hub, ep, draft, scope, rows, candidates, [ep, *(snapshots[t] for t in scope)], warnings
         )

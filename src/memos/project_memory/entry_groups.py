@@ -146,3 +146,81 @@ def apply_groups(
         )
         cur.execute(sql.release("decision_group"))
     return affected
+
+
+def fence_lanes(cur: Any, changes: dict, edits: list[dict], updates: list) -> list[dict]:
+    """Lock all targets in order. Reject the full component before any of its writes.
+
+    Stable inserts and deletes participate in the same fence as overwrites. A
+    deleted update target must never fall through to the writer's insert branch.
+    """
+    bases = {edit["topic"]["id"]: edit.get("basis") or {} for edit in edits}
+    operations = {}
+    unsafe = set()
+    fields = {"decisions": "decision", "experiences": "experience", "timeline": "timeline"}
+    for update in updates:
+        tid = update.topic_id
+        baseline = {
+            row["id"]: (kind, row)
+            for field, kind in fields.items()
+            for row in bases[tid].get(field, [])
+        }
+        for key in [
+            *[e.id for e in update.upsert_entries if e.id and e.entry_type != "timeline"],
+            *update.delete_entry_ids,
+        ]:
+            if key in operations:
+                unsafe.add(key)
+            operations[key] = (tid, baseline.get(key))
+    if not operations:
+        return []
+    cur.execute(sql.LOCK_ENTRY_DEPENDENCIES, (sorted(operations),))
+    held = {r["id"]: r for r in cur.fetchall()}
+    for key, (tid, expected) in operations.items():
+        row = held.get(key)
+        if expected is None:
+            if row:
+                unsafe.add(key)
+            continue
+        kind, item = expected
+        if (
+            not row
+            or row["space_id"] != changes["space_id"]
+            or row["entry_type"] != kind
+            or row["version"] != item.get("row_version", 1)
+            or row["status"] != int(bool(item.get("archived")))
+            or tid not in row["topic_ids"]
+            or (item.get("topic_ids") and set(item["topic_ids"]) != set(row["topic_ids"]))
+        ):
+            unsafe.add(key)
+    if not unsafe:
+        return []
+    edges = [[key] for key in operations]
+    for item in changes.get("draft_entries", {}).values():
+        if item["kind"] == "experience":
+            edges.append(item["entries"])
+        elif item["kind"] == "decision":
+            edges.extend(item.get("owners", {}).values() or [item["entries"]])
+    failures = []
+    for group in components(edges):
+        if group.isdisjoint(unsafe):
+            continue
+        roots = sorted(group & unsafe)
+        tid, expected = operations[roots[0]]
+        failures.append(
+            {
+                "entry_ids": sorted(group),
+                "reason": "version_conflict",
+                "entry_type": expected[0]
+                if expected
+                else held.get(roots[0], {}).get("entry_type", "entry"),
+                "topic_id": tid,
+                "roots": roots,
+                "required": sorted(k for k in group if k in operations and operations[k][1]),
+            }
+        )
+        unsafe.update(group)
+    for update in updates:
+        update.upsert_entries = [e for e in update.upsert_entries if e.id not in unsafe]
+        update.delete_entry_ids = [k for k in update.delete_entry_ids if k not in unsafe]
+    return failures

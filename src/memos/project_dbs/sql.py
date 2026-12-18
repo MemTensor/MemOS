@@ -2051,3 +2051,8 @@ def insert_split_jobs(schema: str) -> str:
 def relink_episodes(schema: str) -> str:
     return f"""UPDATE {schema}.episodes SET previous_episode_id = %s
         WHERE previous_episode_id = %s AND NOT (id = ANY(%s))"""
+
+
+# Called under the Add Space lock, before any member of an operation is changed.
+LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version
+FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
