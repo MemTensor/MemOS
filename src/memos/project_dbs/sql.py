@@ -2065,8 +2065,9 @@ def close_jobs(schema: str, chosen: str) -> str:
     FROM due WHERE j.episode_id = due.episode_id RETURNING j.episode_id"""
 
 
-def lock_split_job(schema: str) -> str:
-    return f"SELECT 1 FROM {schema}.add_jobs WHERE episode_id = %s FOR UPDATE"
+def lock_add_job(schema: str = "") -> str:
+    prefix = f"{schema}." if schema else ""
+    return f"SELECT 1 FROM {prefix}add_jobs WHERE episode_id = %s FOR UPDATE"
 
 
 def shrink_episode(schema: str) -> str:
