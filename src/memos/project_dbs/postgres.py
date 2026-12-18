@@ -1176,6 +1176,7 @@ class PostgresProjectDB(BaseProjectDB):
         error: dict[str, Any] | None,
         *,
         count_attempt: bool = True,
+        entry_run: dict | None = None,
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
         with self._tx() as cur:
@@ -1197,6 +1198,25 @@ class PostgresProjectDB(BaseProjectDB):
                     delay,
                 ),
             )
+
+            if entry_run is not None and error:
+                final = job.attempt + 1 >= MAX_JOB_ATTEMPTS
+                info = {
+                    **entry_run,
+                    "applied": True,
+                    "label": "organize_entries",
+                    "token": job.lease_token,
+                    "reason": error["reason"],
+                    "outcome": "failed" if final else None,
+                    "next_stage": "failed" if final else "retry_wait",
+                }
+                for name, stage in [("stage_done", "organize_entries"), ("finished", "failed")]:
+                    cur.execute(
+                        sql.job_event(self.schema),
+                        (name, stage, job.attempt, json_value(info), job.episode_id),
+                    )
+                    if not final:
+                        break
 
     def _close_jobs(self, cur: Any, chosen: str, params: list[Any]) -> list[str]:
         # SKIP LOCKED: an Episode that acceptance is appending to is closed on a later call.

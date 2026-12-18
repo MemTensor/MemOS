@@ -381,3 +381,37 @@ def test_the_plugin_runs_add_on_the_queue_without_redis(monkeypatch):
         assert plugin._runtime is None
     finally:
         reset_project_hooks()
+
+
+def test_entry_worker_renews_until_commit(pg_db, space):  # noqa: F811
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    lease = timedelta(seconds=0.25)
+    job = pg_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    step = Mock(stage=job.stage)
+
+    def slow(job):
+        time.sleep(0.45)
+        return StepResult(target=AddStage.DONE)
+
+    step.run.side_effect = slow
+    Worker(pg_db, step, 1, lease).run_job(job)
+    assert job_row(pg_db, eid)[0] == 5
+
+
+def test_entry_timeout_records_failure_only_under_lease(pg_db, space, monkeypatch):  # noqa: F811
+    from memos.project_memory import entry_budget
+
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    job = pg_db.claim_job(AddStage.ORGANIZE_ENTRIES, LEASE)
+    monkeypatch.setattr(entry_budget, "MAX_SECONDS", 0.05)
+    step = Mock(stage=job.stage)
+    release = threading.Event()
+    step.run.side_effect = lambda _: release.wait(1)
+    try:
+        Worker(pg_db, step, 1, LEASE).run_job(job)
+    finally:
+        release.set()
+    assert job_row(pg_db, eid)[5]["reason"] == "MODEL_CALL_FAILED"
+    assert not step.save.called
+    events = pg_db.get_task_jobs("t")[0].stage_events
+    assert events[-1].model_dump()["detail"]["applied"] is True

@@ -34,6 +34,7 @@ from memos.llms.usage import CHAT, expect_usage
 
 from .config import all_decisions, decision_partial_enabled, decision_selection_enabled, jev_configs
 from .decision_prompts import CHECK, CHECK_SCOPES
+from .entry_budget import remaining
 from .prompts import JUDGE_LLM
 
 
@@ -244,7 +245,10 @@ class LLMBackend:
             if scope in {"dec.select", "episode.assign", "episode.formation"}
             else self.retries + 1
         )
+        if remaining() is not None:
+            attempts = 1
         for _ in range(attempts):
+            remaining()
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
                 with (
@@ -329,7 +333,12 @@ class JevBackend:
         if self.model:
             body["model"] = self.model
         try:
-            response = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
+            response = requests.post(
+                self.url,
+                json=body,
+                headers=headers,
+                timeout=min(self.timeout, remaining() or self.timeout),
+            )
             response.raise_for_status()
             if scope in {"dec.select", "episode.assign"}:
                 payload = response.json(
@@ -534,6 +543,7 @@ class ModelHub:
     ) -> dict[str, Answer]:
         """Answer every question through the scope's Jev group, falling back when it cannot."""
         # The routing hint is ours, not the backend's; scopes predating SCOPE_GROUP still carry it.
+        remaining()
         asked = {
             q: {key: value for key, value in spec.items() if key != "route"}
             for q, spec in questions.items()
