@@ -49,7 +49,7 @@ logger = get_logger(__name__)
 # The Worker marks a job failed at its third failure in one stage (MAX_JOB_ATTEMPTS).
 LAST_ATTEMPT = 2
 TERMINAL_ERRORS = (EpisodeFenceError, DraftWitnessError)
-_ERROR_CODES = {"SPACE_CLEARED": 40902, "INVALID_EVIDENCE": 42201}
+_ERROR_CODES = {"VERSION_CONFLICT": 40901, "SPACE_CLEARED": 40902, "INVALID_EVIDENCE": 42201}
 
 
 def _utcnow() -> datetime:
@@ -157,7 +157,14 @@ class AddStep(BaseStep):
             except TERMINAL_ERRORS as exc:
                 result = self._terminal(job, exc)
             except Exception as exc:
-                self._record_failure(job, started, meter.summary(), exc)
+                if job.stage == AddStage.ORGANIZE_ENTRIES:
+                    exc.entry_run = {
+                        "run_ms": round((time.perf_counter() - started) * 1000),
+                        "usage": meter.summary(),
+                        "error": type(exc).__name__,
+                    }
+                else:
+                    self._record_failure(job, started, meter.summary(), exc)
                 raise
         result.run_ms = round((time.perf_counter() - started) * 1000)
         result.usage = meter.summary()

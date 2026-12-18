@@ -1939,6 +1939,12 @@ def renew_entry_job(schema: str) -> str:
         WHERE episode_id=%s AND stage=%s AND lease_token=%s AND lease_until>clock_timestamp()"""
 
 
+def job_event(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs SET stage_events = stage_events || jsonb_build_object(
+         'event',%s::text,'at',clock_timestamp(),'stage',%s::text,'attempt',%s::int,'detail',%s::jsonb)
+         WHERE episode_id=%s"""
+
+
 def expire_entry_job(schema: str) -> str:
     return f"""UPDATE {schema}.add_jobs
         SET stage=6, failed_stage=4, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
