@@ -66,7 +66,7 @@ def test_split_progress_per_draft_in_existing_overview_calls():
         "导出已上线",
         "搜索已暂停",
     ]
-    assert "同一事件" in writer.prompts[0] and "timeline_matches" in writer.prompts[0]
+    assert "same event" in writer.prompts[0] and "timeline_matches" in writer.prompts[0]
 
 
 @pytest.mark.parametrize(

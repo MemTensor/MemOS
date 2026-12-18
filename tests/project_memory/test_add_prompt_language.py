@@ -65,3 +65,22 @@ def test_topic_prompts_select_language_per_deliverable_and_isolate_space_rules()
         assert user == "{inputs}"
     assert "episode_deliverable and topic_deliverable" in _ASSIGN
     assert "name and deliverable" in _FORMATION and "each cluster separately" in _FORMATION
+
+
+@pytest.mark.parametrize("timeline", [False, True])
+@pytest.mark.parametrize("entries", [False, True])
+def test_metadata_language_survives_every_routing_variant(timeline, entries):
+    from memos.project_memory.add_merge import _METADATA, _metadata_output
+
+    material = {}
+    if timeline:
+        material["pending_timeline"] = []
+    if entries:
+        material["pending_entries"] = []
+    template = _METADATA + _metadata_output(material)
+    assert not re.search("[一-龥]", template)
+    system, user = split_prompt(template)
+    assert "language of the user's input" in system
+    assert ("timeline_matches" in system) == timeline
+    assert ("entry_matches" in system) == entries
+    assert user == "{inputs}"
