@@ -12,6 +12,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
+from . import entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
@@ -58,6 +59,69 @@ def judge_batch(
     history_matches: dict[str, list[dict]] | None = None,
     retained: dict | None = None,
 ) -> dict[str, dict]:
+    if not entry_checkpoint.active():
+        return _judge(hub, old, new, history_matches=history_matches, retained=retained)
+    # Carry the surviving statements (including objections) forward in time.
+    # Nothing becomes durable as an entry until every segment has validated.
+    live = {r["id"]: r for r in old}
+    updates = {}
+    parts = {}
+    for segment in entry_checkpoint.windows(new):
+        matches = None
+        history = list(live.values())
+        if history_matches is not None:
+            carried = [k for k in live if k in updates and live[k]["status"] == ACTIVE]
+            matches = {
+                r["id"]: [
+                    *[v for v in history_matches.get(r["id"], []) if v["id"] in live],
+                    *[{"id": k} for k in carried],
+                ]
+                for r in segment
+            }
+            roots = {v["id"] for values in matches.values() for v in values}
+            history = [r for r in history if r["id"] in roots or r["parent_decision_id"] in roots]
+
+        def compute(history=history, segment=segment, matches=matches):
+            split = {} if retained is not None else None
+            judged = _judge(hub, history, segment, history_matches=matches, retained=split)
+            return {"updates": judged, "parts": split or {}}
+
+        value = entry_checkpoint.memo(
+            "dec.status", [history, segment, matches, retained is not None], compute
+        )
+        if parts.keys() & value["parts"].keys():
+            raise ModelError("dec.status duplicate split reference across batches")
+        parts.update(value["parts"])
+        live.update({r["id"]: r for r in segment})
+        updates.update(value["updates"])
+        for key, c in value["updates"].items():
+            if c["status"] == ARCHIVED:
+                live.pop(key, None)
+            else:
+                live[key] = {
+                    **live[key],
+                    "status": c["status"],
+                    "parent_decision_id": c.get("target_id"),
+                }
+    # Collapse supersession chains so every newly written child points at a final parent.
+    for change in updates.values():
+        target = change.get("target_id")
+        while target in updates and updates[target]["status"] == ARCHIVED:
+            target = updates[target]["target_id"]
+            change["target_id"] = target
+    if retained is not None:
+        retained.update(parts)
+    return updates
+
+
+def _judge(
+    hub: ModelHub,
+    old: list[dict],
+    new: list[dict],
+    *,
+    history_matches: dict[str, list[dict]] | None = None,
+    retained: dict | None = None,
+) -> dict[str, dict]:
     """Validate the complete result before it can reach a write transaction."""
     if not new:
         return {}
@@ -90,7 +154,11 @@ def judge_batch(
                 retained.update(parts)
             return changes
         except ModelError as exc:
-            if attempt or (history_matches is None and retained is None):
+            if (
+                entry_checkpoint.active()
+                or attempt
+                or (history_matches is None and retained is None)
+            ):
                 raise
             # A retry cannot turn a rejected split into a silent full retirement.
             splits = result.get("partial_replacements") if isinstance(result, dict) else None
@@ -498,7 +566,8 @@ def plan_status(
             }
         )
         dependencies = {}
-        changes = _route(hub, old, new, links, retained, dependencies)
+        with entry_checkpoint.decision_versions(labels, snapshot):
+            changes = _route(hub, old, new, links, retained, dependencies)
         extra.update(
             screened=True,
             matches={
@@ -509,7 +578,8 @@ def plan_status(
         for r in new:
             rows[by_label[r["id"]]]["extra"]["status_route"] = "review"
     else:
-        changes = judge_batch(hub, old, new, retained=retained)
+        with entry_checkpoint.decision_versions(labels, snapshot):
+            changes = judge_batch(hub, old, new, retained=retained)
     if retained:
         extra["retained"] = materialize_retained(space, retained, by_label, snapshot, rows)
     updates = {

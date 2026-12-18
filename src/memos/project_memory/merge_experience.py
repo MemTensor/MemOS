@@ -6,6 +6,7 @@ import contextvars
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 from memos.project_dbs.postgres_writer import stable_entry_id
@@ -19,6 +20,7 @@ from .add_entry_fields import (
     experience_version,
 )
 from .config import experience_prefilter_enabled
+from .entry_checkpoint import active, memo
 from .entry_recall import DEFAULT_LIMIT
 from .judge import ModelError, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
@@ -231,6 +233,12 @@ def _merge_batch(
     hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str
 ) -> list[dict]:
     ids = {candidate.id for candidate in batch}
+    if active():
+        return memo(
+            "exp.merge",
+            [asdict(card), [asdict(c) for c in batch], lang],
+            lambda: _validate_batch(experience.merge(hub, card, batch, lang=lang), ids),
+        )
     try:
         return _validate_batch(experience.merge(hub, card, batch, lang=lang), ids)
     except ModelError:

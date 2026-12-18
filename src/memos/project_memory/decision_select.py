@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 
+from .entry_checkpoint import active, memo, windows
 from .judge import ModelError, ModelHub
 
 
@@ -179,6 +180,24 @@ def select_decisions(
             "incoming": drafts,
         }
 
+    if active():
+        matches = {}
+        for rows in windows(incoming):
+            state = evidence(rows)
+
+            def select(state=state):
+                matched, overflow = _ask(hub, state)
+                if overflow:
+                    raise SelectionPendingError("dec.select overflow")
+                return matched
+
+            matches.update(memo("dec.select", state, select))
+        roots = {item["id"] for targets in matches.values() for item in targets}
+        return [
+            r
+            for r in old
+            if r["id"] in roots or (r["status"] == 2 and r["parent_decision_id"] in roots)
+        ], matches
     state = evidence(incoming)
     try:
         matches, overflow = _ask(hub, state)

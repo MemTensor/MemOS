@@ -1989,7 +1989,8 @@ def retry_job(schema: str) -> str:
                      THEN {int(AddStage.FAILED)} ELSE stage END,
         failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
                             ELSE failed_stage END,
-        error = %s, drafts = %s, organize_result = %s,
+        error = %s, drafts = %s, organize_result = CASE WHEN stage=4 AND
+            organize_result ? 's4_checkpoint' THEN organize_result ELSE %s::jsonb END,
         lease_token = NULL, lease_until = NULL,
         next_retry_time = now() + %s, update_time = now()
     {_HELD_JOB}"""
@@ -2056,3 +2057,6 @@ def relink_episodes(schema: str) -> str:
 # Called under the Add Space lock, before any member of an operation is changed.
 LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version
 FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
+
+SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
+WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
