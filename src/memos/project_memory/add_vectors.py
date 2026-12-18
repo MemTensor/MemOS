@@ -94,11 +94,12 @@ class SourceVectors:
     def _turn_text(self, messages: list[dict]) -> str:
         """The text a Turn's vector is made from: a model summary in `summary` mode, else the
         rule skeleton (the default). A failed summary falls back to the skeleton."""
-        skeleton = turn_skeleton(messages)
         if embed_mode(self.mode) == "summary" and self.hub is not None:
             try:
                 result = self.hub.write(
-                    "turn.summary", _TURN_SUMMARY_PROMPT, placeholders={"{turn}": skeleton}
+                    "turn.summary",
+                    _TURN_SUMMARY_PROMPT,
+                    placeholders={"{turn}": turn_skeleton(messages, for_prompt=True)},
                 )
                 text = str(result.get("turn_summary") or result.get("summary") or "").strip()
                 if text:
@@ -107,7 +108,7 @@ class SourceVectors:
                 logger.warning(
                     "Project turn summary failed (%s); using the skeleton", type(exc).__name__
                 )
-        return skeleton[:EMBED_CHARS]
+        return turn_skeleton(messages)[:EMBED_CHARS]
 
     # ---------- background ----------
     def backfill(self, limit: int = 100) -> int:
