@@ -110,6 +110,8 @@ def index_changeset(
     batch = out.get("decision_batch")
     if batch:
         for key, row in batch["rows"].items():
+            if key in batch.get("joins", {}) or key in batch.get("joined_replays", {}):
+                continue
             if key not in batch["snapshot"] and not row.get("embedding"):
                 texts.append(row["content"])
                 destinations.append((row, "embedding"))
