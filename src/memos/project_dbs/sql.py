@@ -2105,3 +2105,6 @@ HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
 WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_timestamp())
  OR (stage=5 AND organize_result->'formation_run'->>'token'=%s AND
  (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())))"""
+
+FINISH_PLANNING = """UPDATE add_jobs SET organize_result=(organize_result-'formation_planning')
+    || %s::jsonb WHERE episode_id=%s AND organize_result->'formation_planning'->>'token'=%s"""
