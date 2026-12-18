@@ -14,7 +14,7 @@ import pytest
 
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 from memos.project_memory.store import RetrievalStore, Scope
 from memos.project_memory.views import budget
 from tests.project_memory.helpers import (
@@ -785,6 +785,9 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
 
 def test_extraction_first_parses_attachments_still_pending(store, project_db):
     hub = model_hub()
+    hub.judge.side_effect = lambda scope, state, questions: {
+        key: Answer(key, "yes" if scope == "episode.gate.timeline" else "no") for key in questions
+    }
     episodes = []
 
     def write(scope, _prompt, inputs):
@@ -801,7 +804,7 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
                         "kind": "timeline",
                         "content": "Reviewed a p95 latency chart.",
                         "message_id": message["id"],
-                        "quote": "p95 latency chart",
+                        "quote": "Reviewed a p95 latency chart.",
                         "source_path": "/attachments/0/text",
                     }
                 ],
@@ -812,7 +815,7 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
     runtime = EpisodeAddRuntime(
         store, hub, project_db, RuntimeSettings(),
         queue_settings=QueueSettings(worker=False),
-        image_parser=lambda url, context: "A p95 latency chart",
+        image_parser=lambda url, context: "Reviewed a p95 latency chart.",
     )  # fmt: skip
     runtime.attachments.submit = lambda *args: None  # the background parse never ran
     runtime.accept(_image_request())
@@ -822,7 +825,11 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
     # The description parsed at the start of S2 is extraction input and a citable source.
     (sent,) = episodes[0]["episode"]
     assert sent["attachments"] == [
-        {"source_path": "/attachments/0/text", "name": "image", "text": "A p95 latency chart"}
+        {
+            "source_path": "/attachments/0/text",
+            "name": "image",
+            "text": "Reviewed a p95 latency chart.",
+        }
     ]
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT drafts FROM add_jobs")
