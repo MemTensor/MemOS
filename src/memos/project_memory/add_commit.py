@@ -405,6 +405,14 @@ def _write_topics(
         if failed_ids.intersection(item["entries"])
     }
     for edit in edits:
+        tid = edit["topic"]["id"]
+        base = committed.get(tid, {})
+        if (
+            base.get("created_by_episode_id")
+            and not base.get("committed_at")
+            and tid not in (changeset.get("attachment") or {}).get("created_topic_ids", [])
+        ):
+            blocked.add(tid)
         if failed_episodes.intersection(edit["episode_ids"]):
             blocked.add(edit["topic"]["id"])
         vector = edit.get("embedding")
@@ -431,6 +439,7 @@ def _write_topics(
             committed=edit["topic"]["id"] not in blocked
             and edit["topic"]["id"] not in changeset.get("recalled_topic_ids", []),
         )
+    changeset["blocked_topics"] = sorted(blocked)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -851,15 +860,14 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     return receipt
 
 
-def _partial(cursor, plan, changes, failures, owner, field):
+def _partial(cursor, plan, changes, failures, owner, field, now=None):
     from .entry_hot import targets
     from .entry_progress import advance_plan
 
     remaining = advance_plan(plan, changes, failures)
     payload = {field: remaining}
     if field == "formation_plan":
-        cursor.execute("SELECT extract(epoch from clock_timestamp())::float8 AS now")
-        payload["s4_hot"] = {"keys": targets(failures), "until": cursor.fetchone()["now"] + 1200}
+        payload["s4_hot"] = {"keys": targets(failures), "until": now.timestamp() + 1200}
     cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
     return {
         "topic_ids": [],
@@ -915,6 +923,18 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             # Detached Formation has no repair job. Its existing retry loop must re-read
             # stale rows before any temporary cards or receipts are removed.
             if failures or changeset.get("pending_overviews"):
+                blocked = set(changeset["blocked_topics"])
+                destinations = {}
+                for edit in changeset["topics"]:
+                    tid = edit["topic"]["id"]
+                    if tid not in changeset.get("recalled_topic_ids", []):
+                        for eid in edit["episode_ids"]:
+                            destinations.setdefault(eid, set()).add(tid)
+                for eid, topics in destinations.items():
+                    if visible := sorted(topics - blocked):
+                        cursor.execute(sql.RECEIPT_MOVED, (visible, now, [eid]))
+                        if not topics.intersection(blocked):
+                            _drop_unfiled_entries(cursor, [eid])
                 return _partial(
                     cursor,
                     data["formation_plan"],
@@ -922,6 +942,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     failures,
                     attachment["owner"],
                     "formation_plan",
+                    now,
                 )
             _receipt_moved(cursor, changeset, ids, now, skip=None)
         else:
