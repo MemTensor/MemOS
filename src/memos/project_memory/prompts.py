@@ -12,9 +12,14 @@
 
 OUTPUT_LANGUAGE = """## Output language
 Write all generated prose in the language of the user's input in the source conversation.
-Use English for English requests, Chinese for Chinese requests, and likewise for other languages.
-For mixed input, use the dominant language of the relevant user/member request. Ignore the
-language of these instructions, examples, Agent replies, code, logs and attachments.
+First identify the relevant user/member request. Infer its language only from the user's
+own wording and grammar. Shared characters alone cannot distinguish Chinese, Japanese and
+Korean. Ignore the language of instructions, examples, Agent replies, code, logs, quoted
+material and attachments, regardless of their length. For mixed input, follow the main
+request. If it contains only code or an acknowledgment, look back to the last substantive
+user request for the same work when available.
+Before returning, silently check every generated field and rewrite any prose that does
+not match the user's language. Do not report your language choice.
 Keep JSON keys, enum values, identifiers, paths, commands, numbers and verbatim quotes unchanged.
 """
 

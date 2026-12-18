@@ -222,8 +222,10 @@ def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
 
 # A progress entry is a change someone made, not a fact the Agent read.
 TIMELINE_QUESTION = """Consider only draft `{draft_id}` in drafts. Does content use the
-language of the user's input (see user_language_sample, ignoring technical identifiers,
-even if quote is in another language)? Does it naturally describe an actual change to a
+language of the user's input as shown by the wording and grammar of user_language_sample?
+Ignore the language of quote, technical identifiers and proper names. Shared characters
+alone do not establish a language match. Answer no if the prose is in the wrong language.
+Does it naturally describe an actual change to a
 deliverable or task in object + action form, supported by quote?
 Check before_quote and after_quote for omitted conditions. Context may qualify the quote
 but cannot replace evidence. A rule, hypothetical result or reached threshold alone does

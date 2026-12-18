@@ -90,10 +90,30 @@ def test_user_language_wins_and_quote_stays_verbatim(request_text, quote, conten
 
 def test_code_only_request_uses_previous_member_language():
     prior = [row("before", "user", "请修复导出。", turn_id="first")]
-    quote = "Export was fixed."
-    writer = Writer(_output(quote, quote), _output("导出已修复。", quote))
+    quote = "导出已修复。"
+    writer = Writer(_output(quote, quote))
     result = _extract(writer, "```python\nprint(1)\n```", quote, prior)
-    assert result["drafts"][0]["content"] == "导出已修复。"
+    assert result["drafts"][0]["content"] == quote
+    assert writer.inputs(timeline.SCOPE)[0]["language_samples"]["result"] == "请修复导出。"
+
+
+def test_product_name_in_request_does_not_override_model_language_verdict():
+    request = "Please release the 云舟 service."
+    quote = "The service was released."
+    writer = Writer(_output(quote, quote))
+    samples = []
+
+    def judge(scope, state, questions):
+        if scope == gates.CHATTER_SCOPE:
+            return {}
+        if scope == gates.TIMELINE_SCOPE:
+            samples.append(state["drafts"][0]["user_language_sample"])
+        return {key: Answer(key, "yes") for key in questions}
+
+    writer.judge = judge
+    result = _extract(writer, request, quote)
+    assert samples == [request]
+    assert result["drafts"][0]["content"] == quote
 
 
 @pytest.mark.parametrize("broken", ["The service was restored.", '{"status":"ok"}'])
