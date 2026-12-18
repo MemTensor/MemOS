@@ -87,13 +87,8 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     ],
                 },
             )
-        if scope in {"episode.assign", "episode.assign.batch"}:
-            rows = inputs.get("episodes")
-            if rows is None:
-                return {"action": "stage"}
-            return {
-                "assignments": [{"episode_id": r["episode_id"], "action": "stage"} for r in rows]
-            }
+        if scope == "episode.assign":
+            return {"attachments": []}
         if scope == "episode.formation":
             if formation_error:
                 raise ModelError("Formation down")

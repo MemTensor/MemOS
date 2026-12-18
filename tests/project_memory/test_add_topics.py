@@ -87,8 +87,6 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
             return decision_gate(questions)
         if scope == "episode.boundary":
             return {q: Answer(q, continues) for q in questions}
-        if scope == "episode.formation.gate":
-            return {q: Answer(q, "yes") for q in questions}
         if scope in _MERGE_SCOPES:
             return {q: Answer(q, "yes") for q in questions}
         return {q: Answer(q, "no") for q in questions}
@@ -198,23 +196,22 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     assert seen[2]["outcome"] == "staged"
 
 
-def test_formation_can_repair_duplicate_episode_ids_before_assigning():
+def test_formation_duplicate_ids_preserve_staged_rows_without_repair():
+    from datetime import datetime, timezone
     from unittest.mock import Mock
 
-    from memos.project_memory.add_algorithm import _formation_topics
+    from memos.project_memory.add_algorithm import organize_staged
 
     hub = Mock()
     duplicate = {"episode_ids": ["episode"]}
-    hub.write.side_effect = [{"clusters": [duplicate, duplicate]}, {"clusters": []}]
-    result = _formation_topics(
+    hub.write.return_value = {"clusters": [duplicate, duplicate]}
+    plan = organize_staged(
         hub,
         [{"id": "episode", "space_id": "space", "episode_summary": "Cache release notes"}],
-        {},
         {"id": "space"},
+        [],
+        now=datetime.now(timezone.utc),
     )
-    assert result == []
-    assert hub.write.call_count == 2
-    assert (
-        hub.write.call_args.args[2]["validation_error"]
-        == "Formation assigns an Episode more than once"
-    )
+    assert plan["formation"] is None and not plan["staged_updates"]
+    hub.write.assert_called_once()
+    hub.judge.assert_not_called()
