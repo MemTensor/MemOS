@@ -265,17 +265,26 @@ def _search_entry(entry, topic, score: float) -> dict:
     if isinstance(entry, Decision):
         if all_decisions():
             data.update(status=0, chat_time=entry.chat_time.isoformat())
+            if len(entry.user_ids) > 1 and any(
+                getattr(s, "type", None) == "confirmation" for s in extra.sources
+            ):
+                data["speaker"] = ", ".join(extra.user_labels.get(u, u) for u in entry.user_ids)
         if entry.history:
             data["history"] = [
                 {
                     **_search_statement(card, card.source),
+                    **(
+                        {"speaker": ", ".join(card.user_ids)}
+                        if card.confirmations and all_decisions()
+                        else {}
+                    ),
                     **(
                         {"id": card.id, "chat_time": card.chat_time.isoformat()}
                         if all_decisions()
                         else {}
                     ),
                     "reason": card.reason or None,
-                    "sources": [_search_source(card.source)] if card.source else [],
+                    "sources": [_search_source(s) for s in card.member_sources],
                     "change_sources": [_search_source(card.change_source)]
                     if card.change_source
                     else [],

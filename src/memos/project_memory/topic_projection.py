@@ -18,7 +18,7 @@ def _statement(item: dict, *keys: str) -> dict:
     data = {
         "content": item.get("content") or "",
         "time": _iso(item.get("time")),
-        # The current decision lists its sources; a child row carries one.
+        # Confirmed decisions can keep multiple sources after archival.
         "sources": source_records(item) or source_records(item, "source"),
         "user_ids": list(item.get("user_ids") or []),
     }
