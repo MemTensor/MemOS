@@ -24,7 +24,13 @@ from .judge import ModelError, fill
 from .merge_common import _extend, _identity
 from .merge_decision import _prepare_decision
 from .merge_experience import prepare_experiences
-from .merge_timeline import prepare_timeline
+from .merge_timeline import (
+    prepare_timeline,
+    routed_assignments,
+    timeline_candidates,
+    timeline_routes,
+    timeline_scores,
+)
 from .types import as_list, time_key
 
 
@@ -70,7 +76,7 @@ def unfiled_topic_snapshot(space_id: str) -> dict:
 
 
 _METADATA = """[系统]
-一个或多个 Episode 刚归入这个主题，输出更新后的 JSON {"summary": ..., "description": ...}。
+一个或多个 Episode 刚归入这个主题，更新 summary 和 description，按末尾指定的 JSON 格式输出。
 读者先看摘要判断是否相关，再看描述接手工作。两个字段分别回答不同问题。
 summary 不超过 {summary_limit} 字，description 不超过 {description_limit} 字。字数按一个汉字或一个英文单词计一字。
 不为用满字数补细节。
@@ -108,7 +114,9 @@ summary 和 description 都必须遵循用户输入的语种。根据本主题�
 删除与摘要同义的开头或结尾，即使换了措辞也不保留。已发布就不用回顾开发、联调、验收过程。只有影响当前状态的原因、范围和仍有效的计划才保留。
 只写材料支持的范围。提议不等于决定，明确撤销并选定新方案不代表已经部署，局部通过不代表全部完成。没有明确进展、原因或计划就省略相应内容。
 两字段都不要搬运决策、经验或轨迹的明细，包括配置值、接口参数、错误码、路径、命令、单项测试记录和调试方法。保留识别工作本身所必需的名称。
-## 输出
+"""
+
+_METADATA_OUTPUT = """## 输出
 只输出这一个 JSON，不要解释，不要用代码块包裹：
 {"summary": "<工作和目的>", "description": "<必要背景、整体做法和当前状态>"}
 [用户]
@@ -273,7 +281,7 @@ def prepare_merge(
     # project_entries, with an empty topic_ids: the conclusions and lessons are readable and
     # recallable before Formation finds them a home. The Episode itself stays staged, and no
     # Topic row is created for these entries.
-    assignments = list(plan["assignments"])
+    assignments = routed_assignments(plan)
     staging_episode = plan.get("staging_episode")
     if staging_episode is not None:
         assignments.append(
@@ -344,7 +352,12 @@ def prepare_merge(
         }
         snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
         drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall, out["warnings"])
-        out["draft_entries"].update(written)
+        for did, item in written.items():
+            if item["kind"] == "timeline" and did in out["draft_entries"]:
+                # One shared milestone has a stable entry id per Topic. Keep all for retries.
+                out["draft_entries"][did]["entries"].extend(item["entries"])
+            else:
+                out["draft_entries"][did] = item
         for tid, snap in recalled_topics.items():
             if snap != snapshot_before[tid]:
                 revised.setdefault(tid, set()).update(episode_ids)
@@ -470,7 +483,12 @@ def _entries(topic: dict, kind: str, field: str, enabled: frozenset[str]) -> lis
 
 
 def _metadata_inputs(
-    topic: dict, episodes: list[dict], enabled: frozenset[str], limit: int
+    topic: dict,
+    episodes: list[dict],
+    enabled: frozenset[str],
+    limit: int,
+    *,
+    pending: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Reserve context for the newest Episode and the prior overview before supporting details."""
     remaining = limit
@@ -523,6 +541,13 @@ def _metadata_inputs(
                 result.append(text)
         return result
 
+    pending_ids = {d["draft_id"] for d in pending or []}
+    if pending:
+        inputs["pending_timeline"] = [
+            {"n": n, "content": take(d["content"]), "quote": take(d.get("quote"))}
+            for n, d in enumerate(pending, 1)
+            if remaining
+        ]
     decisions = recent("decision", "decisions")
     inputs["evidence"] = {
         "timeline": collect(row.get("content") for row in recent("timeline", "timeline")[:5]),
@@ -531,7 +556,7 @@ def _metadata_inputs(
             draft.get("content")
             for ep in ordered
             for draft in ep.get("drafts") or []
-            if draft.get("kind") in enabled
+            if draft.get("kind") in enabled and draft.get("draft_id") not in pending_ids
         ),
         "experiences": collect(
             (row.get("card") or {}).get("apply_steps")
@@ -591,6 +616,7 @@ def _metadata_error(out: Any, inputs: dict) -> str | None:
         inputs["previous_summary"],
         inputs["previous_description"],
         *inputs["episode_summaries"],
+        *(row["content"] for row in inputs.get("pending_timeline", [])),
         *(
             text
             for group, items in inputs["evidence"].items()
@@ -615,6 +641,20 @@ def _fallback(topic: dict) -> dict[str, str]:
     return {"summary": summary, "description": description}
 
 
+_TIMELINE_OUTPUT = """## 逐条判断新增进展
+pending_timeline 是这个 Episode 同时涉及多项工作时的进展。只判断每条进展本身与当前主题的关系。
+按 content 识别发生变化的对象，按 quote 核验，不能把整段的归属套给每条进展。
+confidence 为 0 到 1 的数：明确改变本主题交付或验收状态才可达 0.90，间接关联或拿不准低于 0.5，无关为 0。
+同一会话、同文件、同批发布、互为依赖或被顺带提及都不证明状态同时改变。无关进展不得写入概览。
+通常只归一个主题。仅当同一事件直接改变多个交付对象的状态时，joint_object 才逐字摘录 quote 中出现在 content 且指向当前主题的最短对象名称，否则留空。
+例如“导出已上线，搜索暂停”是两个独立事件，不能共享。“导出和搜索联合验收通过”是同一事件，导出主题摘“导出”，搜索主题摘“搜索”。
+## 输出
+只输出一个 JSON，timeline_matches 对每个 n 回答一次，禁止添加输入以外的编号：
+{"summary":"<工作和目的>","description":"<背景、做法和现状>","timeline_matches":[{"n":1,"confidence":0.95,"joint_object":""}]}
+[用户]
+{inputs}"""
+
+
 def topic_metadata(
     hub: ModelHub,
     topic: dict,
@@ -622,15 +662,19 @@ def topic_metadata(
     limits: LengthSettings = LIMITS,
     *,
     entry_types: Iterable[str] | None = None,
+    pending: list[dict] | None = None,
+    scores: dict[str, tuple[float, str]] | None = None,
 ) -> tuple[dict[str, str], str | None]:
     """Summary and description of `topic` once `episodes` are attached, before their drafts
     are merged; returns them with a METADATA_* warning when a fallback was used.
 
     A valid but oversized answer gets one compression attempt. Invalid output
     gets corrective feedback. Never use the entry list as a fallback overview.
+    For multi-Topic Episodes, collect scores from the first usable reply. Missing scores
+    never trigger a retry and the compression pass cannot change a scored assignment.
     """
     enabled = enabled_entry_types(entry_types)
-    material = _metadata_inputs(topic, episodes, enabled, limits.metadata_input)
+    material = _metadata_inputs(topic, episodes, enabled, limits.metadata_input, pending=pending)
     drafted = sum(
         draft.get("kind") in {"decision", "experience"} & enabled
         for episode in episodes
@@ -641,7 +685,7 @@ def topic_metadata(
         "description": limits.description(_active_entries(topic, enabled) + drafted),
     }
     prompt = fill(
-        _METADATA,
+        _METADATA + (_TIMELINE_OUTPUT if pending else _METADATA_OUTPUT),
         {
             "{summary_limit}": str(room["summary"]),
             "{description_limit}": str(room["description"]),
@@ -661,6 +705,12 @@ def topic_metadata(
             continue
         if error := _metadata_error(metadata, material):
             continue
+        if pending and scores is not None and not scores:
+            shown = material["pending_timeline"]
+            rows = [
+                {**row, "draft_id": d["draft_id"]} for row, d in zip(shown, pending, strict=False)
+            ]
+            scores.update(timeline_scores(rows, metadata.get("timeline_matches")))
         usable = {key: metadata[key].strip() for key in room}
         if all(count_units(usable[key]) <= room[key] for key in room):
             break
@@ -693,15 +743,31 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
         return plan
     out = deepcopy(plan)
     warnings = out.setdefault("warnings", [])
-    for assignment in out["assignments"]:
+    candidates = {}
+    if "timeline_routes" not in out and "timeline" in enabled_entry_types():
+        candidates = timeline_candidates(out["assignments"])
+    scores = {}
+    groups = routed_assignments(out) if "timeline_routes" in out else out["assignments"]
+    for assignment, group in zip(out["assignments"], groups, strict=True):
         topic = assignment["topic"]
         basis = metadata_basis(topic)
         if assignment.get("metadata") and assignment.get("metadata_basis") == basis:
             continue
         assignment["metadata_basis"] = basis
-        assignment["metadata"], warning = topic_metadata(hub, topic, assignment["episodes"], limits)
+        pending = [
+            draft
+            for ep in assignment["episodes"]
+            for draft in ep.get("drafts", [])
+            if draft.get("draft_id") in candidates
+        ]
+        scores[topic["id"]] = {}
+        assignment["metadata"], warning = topic_metadata(
+            hub, topic, group["episodes"], limits, pending=pending, scores=scores[topic["id"]]
+        )
         if "topic_updates" in out:
             out["topic_updates"][topic["id"]] = assignment["metadata"].copy()
         if warning and warning not in warnings:
             warnings.append(warning)
+    if candidates:
+        out["timeline_routes"] = timeline_routes(out["assignments"], scores)
     return out
