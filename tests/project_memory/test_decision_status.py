@@ -911,3 +911,58 @@ def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, rec
         assert hub.write.call_count == 39 and runs == 19
     finally:
         project.close()
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_extraction import jsonable
+    from memos.project_memory.add_queue import Worker
+    from memos.project_memory.add_store import json_value
+    from tests.project_memory import test_add_runtime as queue
+
+    store, _, _, _, space, project = setup
+    plan = stage(store, space, "batch", 1, "pool")
+    ep = plan["staging_episode"]
+    ep["drafts"] = [{**ep["drafts"][0], "draft_id": str(i)} for i in range(19)]
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET drafts=%s,organize_result=organize_result || %s WHERE episode_id='batch'",
+            (json_value(ep["drafts"]), json_value({"topic_plan": jsonable(plan)})),
+        )
+    calls = []
+
+    def write(scope, prompt, inputs):
+        assert scope == "dec.status"
+        rows = inputs["new_decisions"]
+        calls.append(len(rows))
+        if len(calls) > 1 and (not recover or len(calls) == 2):
+            raise ModelError("private-model-payload")
+        return {"updates": [change(row["id"], 0) for row in rows]}
+
+    for i in range(2 if recover else 3):
+        hub = Mock()
+        hub.write.side_effect = write
+        runtime = queue._runtime(store, project, hub)
+        step = next(s for s in runtime.steps if s.stage == AddStage.ORGANIZE_ENTRIES)
+        lease = timedelta(seconds=600)
+        with store.transaction() as cur:
+            cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id='batch'")
+        job = project.claim_job(step.stage, lease)
+        Worker(project, step, 1, lease).run_job(job)
+        if i == 0:
+            saved = store.load_episode("batch")
+            assert saved["stage"] == 4 and saved["organize_result"]["s4_checkpoint"]["records"]
+    result = store.load_episode("batch")
+    assert result["stage"] == (5 if recover else 6)
+    assert "private-model-payload" not in str(result)
+    if recover:
+        assert "s4_checkpoint" not in result["organize_result"]
+    else:
+        assert result["error"]["reason"] == "MODEL_CALL_FAILED"
+    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7])
+    with store.transaction() as cur:
+        cur.execute("SELECT count(*) AS n FROM project_entries")
+        assert cur.fetchone()["n"] == (19 if recover else 0)
