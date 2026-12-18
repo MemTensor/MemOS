@@ -298,6 +298,7 @@ def test_same_decision_draft_on_two_topics_retains_each_operation(monkeypatch):
     second = deepcopy(plan["assignments"][0])
     second["topic"]["id"] = "second"
     plan["assignments"].append(second)
+    plan["entry_routes"] = {"draft": ["topic", "second"]}
     written = prepare_merge(None, plan)["draft_entries"]
     first, last = written["draft"]["entries"]
     _mark_committed(plan, {"draft"}, written, {first})
