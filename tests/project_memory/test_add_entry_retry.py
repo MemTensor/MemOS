@@ -307,6 +307,29 @@ def test_same_decision_draft_on_two_topics_retains_each_operation(monkeypatch):
     assert two["committed"]
 
 
+def test_pre_routing_retry_does_not_lose_the_second_decision_write(monkeypatch):
+    from copy import deepcopy
+
+    from memos.project_dbs.postgres_writer import stable_entry_id
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_add_merge import plan_for
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    plan = plan_for({"kind": "decision", "content": "Use eight slots"})
+    first = plan["assignments"][0]
+    second = deepcopy(first)
+    second["topic"]["id"] = "second"
+    plan["assignments"].append(second)
+    # This job started before entry_routes existed. S4 already wrote the first copy.
+    first["episodes"][0]["drafts"][0]["committed"] = True
+    pending = stable_entry_id("decision", "second:draft")
+    second["episodes"][0]["drafts"][0].update(
+        committed=False, committed_entry_ids=[stable_entry_id("decision", "topic:draft")]
+    )
+    written = prepare_merge(None, plan)["draft_entries"]
+    assert written["draft"]["owners"] == {"second": [pending]}
+
+
 def test_unknown_write_failure_cannot_end_successfully(monkeypatch):
     monkeypatch.setattr(
         entries_module,

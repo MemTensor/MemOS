@@ -27,13 +27,24 @@ def entry_candidates(assignments: list[dict], enabled: frozenset[str] | None = N
     if len(assignments) < 2:
         return {}
     candidates: _Candidates = {}
+    already_written = set()
     for group in assignments:
         for episode in group["episodes"]:
             for draft in episode.get("drafts", []):
-                if draft.get("draft_id") and (enabled is None or draft["kind"] in enabled):
-                    _, topics = candidates.setdefault(draft["draft_id"], (draft, []))
-                    topics.append(group["topic"])
-    return {did: item for did, item in candidates.items() if len(item[1]) > 1}
+                did = draft.get("draft_id")
+                if not did or (enabled is not None and draft["kind"] not in enabled):
+                    continue
+                # Pre-upgrade retries can have one committed copy and one pending
+                # operation. Leave their destinations to S4's per-copy progress.
+                if draft.get("committed") or draft.get("committed_entry_ids"):
+                    already_written.add(did)
+                _, topics = candidates.setdefault(did, (draft, []))
+                topics.append(group["topic"])
+    return {
+        did: item
+        for did, item in candidates.items()
+        if len(item[1]) > 1 and did not in already_written
+    }
 
 
 def entry_scores(rows: list[dict], matches: object) -> dict[str, tuple[float, str]]:
