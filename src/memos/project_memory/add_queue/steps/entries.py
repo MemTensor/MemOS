@@ -1,12 +1,10 @@
 """S4 writes all drafts, including unfiled entries with empty topic_ids.
 
-S3 attached the Episode (and any staged Episodes its Formation moved) to Topics and stored the
-plan in organize_result.topic_plan, with the summary and description S3 generated for each
-Topic. S4 reloads the Topics' current entries (`refresh_topic_plan`), merges the Drafts with the
-decision / experience models (`prepare_merge`), embeds the projection and the Topic header
-(`index_changeset`) and commits it with `commit_changeset` in the stage transaction: the
-entries, the summary and description, the receipt (the Topic ids make the derived outcome
-committed; without them the Episode stays staged), and the receipts of the moved Episodes.
+S3 stores either existing Topic assignments with generated metadata or an unfiled
+Episode in organize_result.topic_plan. S4 refreshes entries, recalls related entries
+across the Space, prepares merges and indexes, then writes the entries and receipt
+in one transaction. Only after S4 finishes can background Formation read a staged
+Episode. A job may therefore complete with an empty list of Topic ids.
 
 The commit goes through the writer's entry lanes: other Episodes committing to the same Topic
 in the meantime (new timeline, experiences or decisions, its sources and anchors) are no

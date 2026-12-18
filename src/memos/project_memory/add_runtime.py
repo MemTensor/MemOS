@@ -3,9 +3,9 @@
 Acceptance (`add_acceptance`) stores the messages and opens or closes Episodes; closed
 Episodes wait in `add_jobs` at stage 1 and the Add queue (`add_queue`, one Worker per stage)
 claims and runs them stage by stage: S1 segment, S2 extract, S3 topics, S4 entries. The timer
-closes due Episodes (`close_due_episodes`) and runs Formation for quiet Spaces whose staged
-Episodes waited past the interval; `flush` closes a Space's open Episodes now, waits for
-in-flight stages and forces Formation (dev and eval).
+closes due Episodes (`close_due_episodes`) and scans for Spaces whose completed staged
+Episodes reach the count or time threshold. `flush` closes a Space's open Episodes now,
+waits for in-flight stages and forces Formation (dev and eval).
 
 The queue and the timer run only in processes with
 PROJECT_MEMORY_ADD_WORKER on (the default). Quiet-Space Formation runs one at a time per Space
@@ -246,7 +246,7 @@ class EpisodeAddRuntime:
 
     # ---------- quiet-Space Formation ----------
     def form_due_spaces(self) -> list[dict[str, Any]]:
-        """Run Formation for quiet Spaces whose staged Episodes waited past the interval."""
+        """Resume interrupted Formation and run batches due by count or elapsed time."""
         results = []
         # An interrupted Formation may have attached its last staged Episode already.
         pending_spaces = [plan["space_id"] for plan in pending_formation_plans(self.store)]
