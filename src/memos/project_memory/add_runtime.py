@@ -363,6 +363,9 @@ class EpisodeAddRuntime:
                 if not plan.get("attachment"):
                     raise
             else:
+                if committed.get("remaining_plan"):
+                    plan = committed["remaining_plan"]
+                    continue
                 return {
                     **outcome,
                     "ran": True,
