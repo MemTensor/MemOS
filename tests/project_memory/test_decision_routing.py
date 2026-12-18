@@ -6,7 +6,7 @@ import pytest
 
 from memos.project_memory import decision_status as status
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import prepare_merge
+from memos.project_memory.add_merge import VersionConflictError, prepare_merge
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_decision_status as db
 
@@ -17,17 +17,9 @@ NEW = "Payment APIs now use a timeout of 60 seconds."
 REST = "All APIs except payment APIs use a timeout of 30 seconds."
 
 
-def _group(old, new):
-    return {
-        "old_ids": [old],
-        "new_ids": [new],
-        "matches": [{"new_id": new, "old": [{"id": old}], "related_new": []}],
-    }
-
-
 def _partial(old, new):
     return {
-        "updates": [db.change(old, 1, new), db.change(new, 0)],
+        "actions": [db.change(old, "archived", new), db.change(new, "active")],
         "partial_replacements": [
             {
                 "old_id": old,
@@ -49,22 +41,26 @@ def _event(key, day, content):
     return dict(db.event(key, day), quote=content, content=content)
 
 
-def test_reject_cross_group_updates_and_unlinked_pairs():
+def test_reject_history_selected_only_for_a_different_draft():
     hub = Mock()
     hub.write.return_value = {
-        "updates": [db.change("a", 1, "y"), db.change("x", 0), db.change("y", 0)]
+        "actions": [
+            db.change("a", "archived", "y"),
+            db.change("x", "active"),
+            db.change("y", "active"),
+        ]
     }
     old = [db.event(i, 1) for i in "ab"]
     new = [db.event(i, 2) for i in "xy"]
     with pytest.raises(ModelError, match="unselected"):
-        status.judge_batch(hub, old, new, groups=[_group("a", "x"), _group("b", "y")])
+        status.judge_batch(hub, old, new, history_matches={"x": [{"id": "a"}], "y": [{"id": "b"}]})
 
 
 def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
     hub = Mock()
     hub.judge.return_value = {"a": Answer("a", "yes")}
     response = _partial("a", "x")
-    response["updates"].append(db.change("conflict", 2, "R1"))
+    response["actions"].append(db.change("conflict", "conflict", "R1"))
     hub.write.return_value = response
     conflict = dict(db.event("conflict", 1, 2), parent_decision_id="a")
     old = [_event("a", 1, OLD), conflict]
@@ -77,20 +73,71 @@ def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
         status.judge_batch(hub, old, new, retained={})
 
 
-def test_batch_splitting_preserves_whole_groups_and_scopes_refs(monkeypatch):
-    old = [_event(i, 1, OLD) for i in "ab"]
-    new = [_event(i, 2, NEW) for i in "xyz"]
+def test_no_history_still_judges_every_incoming_decision_together():
     hub = Mock()
-    hub.judge.return_value = {k: Answer(k, "yes") for k in "ab"}
-    groups = [_group("a", "x"), _group("b", "y")]
-    monkeypatch.setattr(status, "select_decisions", lambda *_: (["z"], groups))
-    monkeypatch.setattr(status, "_REVIEW_CHARS", 1)
-    hub.write.side_effect = [_partial("a", "x"), _partial("b", "y")]
+    new = [_event("d0", 1, OLD), _event("d1", 2, NEW)]
+    hub.write.return_value = _partial("d0", "d1")
+    hub.judge.return_value = {"d0": Answer("d0", "yes")}
     parts = {}
-    changes, direct = status._route(hub, old, new, None, parts)
-    assert set(changes) == set("abxyz")
-    assert direct == {"z"} and len(parts) == 2
-    assert [call.args[2]["groups"] for call in hub.write.call_args_list] == [[g] for g in groups]
+    changes = status._route(hub, [], new, None, parts)
+    assert changes["d0"]["status"] == 1 and changes["d1"]["status"] == 0
+    assert parts["R1"]["content"] == REST
+    hub.write.assert_called_once()
+    scope, _, payload = hub.write.call_args.args
+    assert scope == "dec.status" and payload["new_decisions"] == new
+    assert payload["existing_decisions"] == []
+    assert [call.args[0] for call in hub.judge.call_args_list] == ["dec.retained"]
+
+
+def test_selected_history_and_all_new_share_one_status_call():
+    hub = Mock()
+    old = [_event("a", 1, "Keep audit logs."), _event("b", 1, "Publish on Friday.")]
+    new = [_event("x", 2, OLD), _event("y", 3, NEW), _event("z", 4, "Keep logs for one year.")]
+    hub.judge.side_effect = [
+        {
+            "x": Answer("x", "none"),
+            "x:b": Answer("x:b", "none"),
+            "z": Answer("z", "matched"),
+            "z:a": Answer("z:a", "update:a.c1"),
+        },
+        {"x": Answer("x", "yes")},
+    ]
+    response = _partial("x", "y")
+    response["actions"].extend(
+        [
+            db.change("a", "archived", "z"),
+            dict(
+                db.change("z", "active"),
+                updated_content="Keep audit logs for one year.",
+                inherit_from=["a"],
+            ),
+        ]
+    )
+    hub.write.return_value = response
+    parts = {}
+    changes = status._route(hub, old, new, {"x": ["b"], "y": [], "z": ["a"]}, parts)
+    assert set(changes) == set("axyz") and parts["R1"]["content"] == REST
+    scope, state, questions = hub.judge.call_args_list[0].args
+    assert scope == "dec.select" and set(questions) == {"x", "x:b", "z", "z:a"}
+    assert [row["id"] for row in state["incoming"]] == ["x", "z"]
+    hub.write.assert_called_once()
+    scope, prompt, payload = hub.write.call_args.args
+    assert scope == "dec.status" and payload["new_decisions"] == new
+    assert payload["existing_decisions"] == [old[0]]
+    assert set(payload["history_matches"]) == {"z"}
+    assert "related_new" not in prompt and "across groups" not in prompt
+
+
+def test_no_historical_match_does_not_skip_status():
+    hub = Mock()
+    hub.judge.return_value = {"x": Answer("x", "none"), "x:a": Answer("x:a", "none")}
+    hub.write.return_value = {"actions": [db.change("x", "active")]}
+    new = [_event("x", 2, NEW)]
+    status._route(hub, [_event("a", 1, "Keep logs.")], new, None, None)
+    hub.judge.assert_called_once()
+    hub.write.assert_called_once()
+    _, _, payload = hub.write.call_args.args
+    assert payload["existing_decisions"] == [] and payload["new_decisions"] == new
 
 
 def test_late_event_cannot_restore_previously_retired_scope():
@@ -98,13 +145,13 @@ def test_late_event_cannot_restore_previously_retired_scope():
     old = dict(db.event("a", 1), effective_time=db.event("", 3)["chat_time"])
     hub.write.return_value = {
         "partial_replacements": [],
-        "updates": [db.change("a", 1, "x"), db.change("x", 0)],
+        "actions": [db.change("a", "archived", "x"), db.change("x", "active")],
     }
     with pytest.raises(ModelError, match="older event"):
         status.judge_batch(hub, [old], [db.event("x", 2)], retained={})
 
 
-def test_real_store_select_skip_then_partial_and_replay(setup, monkeypatch):
+def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup, monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "8")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "true")
@@ -117,11 +164,8 @@ def test_real_store_select_skip_then_partial_and_replay(setup, monkeypatch):
             return {"d0": Answer("d0", "yes")}
         assert scope == "dec.select"
         (draft,) = state["incoming"]
-        if not state["history"]:
-            assert draft["candidates"] == []
-            return {"d0": Answer("", "independent")}
         assert draft["candidates"] == ["d0"]
-        return {"d1": Answer("", "review"), "d1:d0": Answer("", "partial:d0.c1")}
+        return {"d1": Answer("", "matched"), "d1:d0": Answer("", "partial:d0.c1")}
 
     def embed(texts):
         return [[1.0, 0.0, 0.0] for _ in texts]
@@ -130,16 +174,21 @@ def test_real_store_select_skip_then_partial_and_replay(setup, monkeypatch):
         return index_changeset(prepare_merge(hub, plan, store=store, embedder=embed), embed, 3)
 
     hub.judge.side_effect = screen
+    hub.write.return_value = {"actions": [db.change("d0", "active")]}
     first = prepare(db.stage(store, space, "first", 1, OLD))
-    hub.write.assert_not_called()
+    hub.judge.assert_not_called()
+    hub.write.assert_called_once()
+    assert hub.write.call_args.args[0] == "dec.status"
+    assert next(iter(first["decision_batch"]["rows"].values()))["extra"]["status_route"] == "review"
     db.commit(store, first)
+    hub.reset_mock()
     hub.write.return_value = _partial("d0", "d1")
     plan = db.stage(store, space, "second", 2, NEW)
     changes = prepare(plan)
     hub.write.assert_called_once()
     _, prompt, payload = hub.write.call_args.args
     assert "partial_replacements" in prompt
-    assert payload["groups"][0]["matches"][0]["old"][0]["relation"] == "possible_partial_replace"
+    assert payload["history_matches"]["d1"][0]["relation"] == "possible_partial_replace"
     db.commit(store, changes)
     with store.transaction(readonly=True) as cur:
         saved = status._read(cur, space, list(first["decision_batch"]["rows"]))
@@ -157,7 +206,7 @@ def test_real_store_select_skip_then_partial_and_replay(setup, monkeypatch):
 def test_invalid_partial_plan_retries_once_without_committing_partial_state():
     hub = Mock()
     hub.judge.return_value = {"a": Answer("a", "yes")}
-    incomplete = {"updates": [db.change("a", 1, "x"), db.change("x", 0)]}
+    incomplete = {"actions": [db.change("a", "archived", "x"), db.change("x", "active")]}
     hub.write.side_effect = [incomplete, _partial("a", "x")]
     parts = {}
     status.judge_batch(hub, [_event("a", 1, OLD)], [_event("x", 2, NEW)], retained=parts)
@@ -176,8 +225,7 @@ def test_evidence_deduplication_is_lossless():
         assert compact["sources"][record["source_ref"]] == original["source_message"]
 
 
-@pytest.mark.parametrize("select", [False, True])
-def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, select):
+def _same_batch_plan(setup, monkeypatch, select, old, new):
     from copy import deepcopy
 
     from memos.project_memory.add_store import json_value
@@ -187,15 +235,15 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
     store, _, _, tenant, space, _ = setup
-    plan = db.stage(store, space, "both", 1, OLD)
+    plan = db.stage(store, space, "both", 1, old)
     ep = plan.pop("staging_episode")
     first = ep["drafts"][0]
     second = deepcopy(first)
-    second.update(draft_id="later", quote=NEW, content=NEW, chat_time=db.event("x", 2)["chat_time"])
-    second["source_refs"][0].update(message_id="later", end=len(NEW))
+    second.update(draft_id="later", quote=new, content=new, chat_time=db.event("x", 2)["chat_time"])
+    second["source_refs"][0].update(message_id="later", end=len(new))
     ep["drafts"].append(second)
     with store.transaction() as cur:
-        insert_message(cur, tenant, "both", "later", 2, "user", NEW)
+        insert_message(cur, tenant, "both", "later", 2, "user", new)
         cur.execute("UPDATE episodes SET message_seq_end=2 WHERE id='both'")
         cur.execute(
             "UPDATE add_jobs SET drafts=%s WHERE episode_id='both'", (json_value(ep["drafts"]),)
@@ -207,19 +255,72 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
         "space_id": space,
         "version": None,
         "topic_name": "API",
-        "topic_summary": OLD,
+        "topic_summary": old,
         "topic_description": "",
     }
     plan["assignments"] = [{"topic": topic, "episodes": [ep]}]
+    return store, plan
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_same_batch_scope_is_verified_and_persists_once(setup, monkeypatch, select):
+    subject = "During peak hours, payment APIs"
+    old = subject + " time out after 30 seconds."
+    new = "Change it to 60 seconds."
+    store, plan = _same_batch_plan(setup, monkeypatch, select, old, new)
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            db.change("d0", "archived", "d1"),
+            dict(db.change("d1", "active"), scope_from="d0", scope_quote=subject),
+        ],
+        "partial_replacements": [],
+    }
+    changes = prepare_merge(hub, plan, store=store)
+    target = next(r for r in changes["decision_batch"]["rows"].values() if r["quote"] == new)
+    assert target["extra"]["scope_quote"] == subject
+    target["extra"]["scope_quote"] = "Every night"
+    target["content"] = "[Scope: Every night] " + new
+    with pytest.raises(VersionConflictError, match="inherited scope"):
+        db.commit(store, changes)
+    changes = prepare_merge(hub, plan, store=store)
+    db.commit(store, changes)
+    db.commit(store, changes)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT * FROM project_entries WHERE entry_type='decision' ORDER BY chat_time")
+        first, second = cur.fetchall()
+    assert first["status"] == 1 and first["parent_decision_id"] == second["id"]
+    assert second["status"] == 0 and second["content"] == f"[Scope: {subject}] {new}"
+    assert second["extra"]["scope_from"] == first["id"]
+    assert second["extra"]["sources"][0]["quote"] == new
+
+
+@pytest.mark.parametrize("case", ["same_time", "invented", "unrelated"])
+def test_same_batch_scope_requires_earlier_replaced_source(case):
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            db.change("a", "active") if case == "unrelated" else db.change("a", "archived", "b"),
+            dict(
+                db.change("b", "active"),
+                scope_from="a",
+                scope_quote="missing" if case == "invented" else "APIs",
+            ),
+        ]
+    }
+    new = [_event("a", 1, OLD), _event("b", 1 if case == "same_time" else 2, NEW)]
+    changes = status.judge_batch(hub, [], new)
+    assert changes["b"]["scope_omitted"] is True
+
+
+@pytest.mark.parametrize("select", [False, True])
+def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, select):
+    store, plan = _same_batch_plan(setup, monkeypatch, select, OLD, NEW)
     hub = Mock()
 
     def review(scope, state, questions):
-        if scope == "dec.retained":
-            return {"d0": Answer("d0", "yes")}
-        assert scope == "dec.select"
-        return {
-            k: Answer(k, v) for k, v in {"d0": "review", "d1": "review", "d0:d1": "link"}.items()
-        }
+        assert scope == "dec.retained"
+        return {"d0": Answer("d0", "yes")}
 
     hub.judge.side_effect = review
     hub.write.return_value = _partial("d0", "d1")

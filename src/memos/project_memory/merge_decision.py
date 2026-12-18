@@ -12,17 +12,13 @@ from typing import TYPE_CHECKING, Any
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from . import decision
-from .add_limits import LIMITS, count_units, cut_at_sentence
 from .judge import noul
 from .merge_common import (
-    _extend,
     _iso_utc,
     _submitters,
-    _timeline_sources,
     _with_source,
     citation_keys,
     draft_source,
-    normalized_text,
     rejected_keys,
 )
 from .types import Decision, DecisionDraft, Episode
@@ -61,72 +57,6 @@ def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
 
 
 _REPLACED_DECISION_KEYS = {"history", "conflicts", "sources", "content", "time"}
-
-
-def _revision_text(name: str, old: str, new: str, limit: int | None = None) -> str:
-    """「name 将结论从「old」改为「new」」within the timeline limit, shortening both sides alike."""
-    limit = LIMITS.timeline if limit is None else limit
-    text = f"{name} 将结论从「{old}」改为「{new}」"
-    if count_units(text) <= limit:
-        return text
-    room = max((limit - count_units(f"{name} 将结论从「」改为「」")) // 2, 1)
-    old, new = (cut_at_sentence(side, room)[0] for side in (old, new))
-    return cut_at_sentence(f"{name} 将结论从「{old}」改为「{new}」", limit)[0]
-
-
-def _addition_text(name: str, content: str, limit: int | None = None) -> str:
-    """「name 新增结论「content」」within the timeline limit."""
-    limit = LIMITS.timeline if limit is None else limit
-    text = f"{name} 新增结论「{content}」"
-    if count_units(text) <= limit:
-        return text
-    room = max(limit - count_units(f"{name} 新增结论「」"), 1)
-    return cut_at_sentence(f"{name} 新增结论「{cut_at_sentence(content, room)[0]}」", limit)[0]
-
-
-def _progress_record(
-    topic_id: str,
-    item: dict,
-    episode: dict,
-    plan: Any,
-    *,
-    content: str,
-    decision_id: str,
-    text: str,
-) -> dict:
-    """The timeline entry of one decision change; `derived_from` ties it to the decision row."""
-    return {
-        "id": stable_entry_id("timeline", f"{topic_id}:{item['draft_id']}:{plan.action}"),
-        "content": text,
-        "episode_id": episode["id"],
-        "time": item.get("chat_time"),
-        "user_ids": item["authors"],
-        "source_refs": item["source_refs"],
-        "sources": _timeline_sources(item, episode),
-        "derived_from": decision_id,
-        "derived_content": content,
-    }
-
-
-def _already_recorded(snapshot: dict, decision_id: str, content: str) -> bool:
-    """This decision change already has its timeline entry (a re-merge under another draft)."""
-    text = normalized_text(content)
-    return any(
-        row.get("derived_from") == decision_id
-        and normalized_text(row.get("derived_content")) == text
-        for row in snapshot.get("timeline") or []
-    )
-
-
-def _covered_by_timeline(snapshot: dict, episode_id: str, content: str) -> bool:
-    """An Agent report of this Episode already states the conclusion: no record is synthesized."""
-    text = normalized_text(content)
-    return bool(text) and any(
-        row.get("episode_id") == episode_id
-        and not row.get("derived_from")
-        and text in normalized_text(row.get("content"))
-        for row in snapshot.get("timeline") or []
-    )
 
 
 _SAME_OBJECT = (
@@ -206,12 +136,10 @@ def _add_decision(
     item: dict,
     topic_id: str,
     draft: Any,
-    plan: Any,
     *,
-    timeline: bool,
     touched: set[str] | None,
 ) -> None:
-    """Write the draft as a new conclusion of the Topic, with its progress record."""
+    """Write the draft as a new conclusion of the Topic, preserving its evidence."""
     conversation = episode.get("conversation_id") or ""
     memory = decision.new_decision(
         draft,
@@ -220,7 +148,7 @@ def _add_decision(
     )
     memory.id = stable_entry_id("decision", f"{topic_id}:{item['draft_id']}")
     # Multiple rejected revisions can fall back to the same draft. Preserve the first
-    # addition and its progress record while still processing other revision targets.
+    # addition while still processing other revision targets.
     if any(row["id"] == memory.id for row in snapshot["decisions"]):
         return
     snapshot["decisions"].append(
@@ -234,23 +162,6 @@ def _add_decision(
     )
     if touched is not None:
         touched.add(memory.id)
-    if (
-        timeline
-        and not _already_recorded(snapshot, memory.id, memory.content)
-        and not _covered_by_timeline(snapshot, episode["id"], memory.content)
-    ):
-        record = _progress_record(
-            topic_id,
-            item,
-            episode,
-            plan,
-            content=memory.content,
-            decision_id=memory.id,
-            text=_addition_text(draft.name, memory.content),
-        )
-        snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
-        if touched is not None:
-            touched.add(record["id"])
 
 
 def _prepare_decision(
@@ -259,7 +170,6 @@ def _prepare_decision(
     episode: dict,
     item: dict,
     *,
-    timeline: bool = True,
     recalled: list[tuple[str, dict, dict]] | None = None,
     touched: set[str] | None = None,
     warnings: list[str] | None = None,
@@ -292,6 +202,13 @@ def _prepare_decision(
             homes[row["id"]] = home
     # Only conclusions about the same matter are worth comparing; an explicit no drops one
     # before the comparison, so a sibling rule is never mistaken for a revision.
+    if item.get("retry_entry_ids"):
+        pending = set(item["retry_entry_ids"]) - set(item.get("committed_entry_ids", ()))
+        candidates = {k: v for k, v in candidates.items() if k in pending}
+        if not candidates or set(item.get("required_entry_ids", ())) - candidates.keys():
+            from .add_merge import VersionConflictError
+
+            raise VersionConflictError("Decision retry target no longer available")
     prior = _relevant_decisions(hub, draft, list(candidates.values()))
     kept = {candidate.id for candidate in prior}
     candidates = {key: value for key, value in candidates.items() if key in kept}
@@ -299,7 +216,6 @@ def _prepare_decision(
     rows = _decision_rows(hub, draft, prior, snapshot["topic_name"])
     judge = getattr(hub, "judge", None)
     plans = []
-    add_plan = None
     seen: set[str] = set()
     for row in rows:
         plan = decision.decide(draft, row, candidates, judge=judge)
@@ -315,7 +231,6 @@ def _prepare_decision(
                 guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
             )
         if plan.action == decision.OP_ADD or not plan.decision_id:
-            add_plan = add_plan or plan
             continue
         if plan.decision_id in seen:
             continue
@@ -328,8 +243,6 @@ def _prepare_decision(
             item,
             topic_id,
             draft,
-            add_plan or decision.Plan(action=decision.OP_ADD),
-            timeline=timeline,
             touched=touched,
         )
         return
@@ -346,7 +259,6 @@ def _prepare_decision(
             topic_id,
             draft,
             plan,
-            timeline=timeline,
             touched=touched,
             warnings=warnings,
         )
@@ -388,7 +300,6 @@ def _apply_plan(
     draft: Any,
     plan: Any,
     *,
-    timeline: bool,
     touched: set[str] | None,
     warnings: list[str] | None,
 ) -> None:
@@ -419,8 +330,6 @@ def _apply_plan(
             item,
             topic_id,
             draft,
-            decision.Plan(action=decision.OP_ADD, reason=plan.reason),
-            timeline=timeline,
             touched=touched,
         )
         return
@@ -451,24 +360,6 @@ def _apply_plan(
                 or source.quote != statement["quote"]
             ]
             sources = _with_source(adopted_sources, statement)
-        if (
-            timeline
-            and memory.content != target.content
-            and not _already_recorded(snapshot, memory.id, memory.content)
-            and not _covered_by_timeline(snapshot, episode["id"], memory.content)
-        ):
-            record = _progress_record(
-                topic_id,
-                item,
-                episode,
-                plan,
-                content=memory.content,
-                decision_id=memory.id,
-                text=_revision_text(draft.name, target.content, memory.content),
-            )
-            snapshot["timeline"] = _extend(snapshot.get("timeline") or [], [record], "timeline")
-            if touched is not None:
-                touched.add(record["id"])
     revised = {
         **{key: value for key, value in stored.items() if key not in _REPLACED_DECISION_KEYS},
         "id": memory.id,

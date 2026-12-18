@@ -4,8 +4,8 @@ Each step implements `work(job)` (reads and model calls, no business writes) and
 `write(cur, tx, job, result)` (business writes in the stage transaction). `AddStep` wraps them
 into the `run` / `save` contract of `BaseStep`:
 
-- run meters the model usage and run time of `work`; a failure is recorded in the event log
-  (claimed + stage_done, and finished when it is the third) before the Worker counts it;
+- run meters model usage and work time. For S4 the Worker appends failure events
+  in the same transaction as the guarded retry or terminal state change.
 - save runs `write` with a dictionary cursor on the stage transaction (`add_cursor`) inside a
   savepoint, then records claimed, finished (at DONE) and stage_done events;
 - an error that no retry can fix (`TERMINAL_ERRORS`: the Space was cleared or removed, a Draft
@@ -49,7 +49,7 @@ logger = get_logger(__name__)
 # The Worker marks a job failed at its third failure in one stage (MAX_JOB_ATTEMPTS).
 LAST_ATTEMPT = 2
 TERMINAL_ERRORS = (EpisodeFenceError, DraftWitnessError)
-_ERROR_CODES = {"SPACE_CLEARED": 40902, "INVALID_EVIDENCE": 42201}
+_ERROR_CODES = {"VERSION_CONFLICT": 40901, "SPACE_CLEARED": 40902, "INVALID_EVIDENCE": 42201}
 
 
 def _utcnow() -> datetime:
@@ -75,8 +75,6 @@ class StepContext:
     embedder: Callable[[list[str]], list[list[float]]] | None = None
     embedding_model_id: str | None = None
     input_budget: int = 12_000
-    formation_count: int = 10
-    formation_interval: int = 7200
     clock: Callable[[], datetime] = _utcnow
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
@@ -104,6 +102,13 @@ def organize_result(job: AddJob) -> dict[str, Any]:
 
 def set_organize_result(job: AddJob, data: dict[str, Any]) -> None:
     job.organize_result = JsonPart.model_validate(data)
+
+
+def plan_episodes(plan: dict) -> list[dict]:
+    """Include every copy of a draft, including the unfiled S4 plan."""
+    if staged := plan.get("staging_episode"):
+        return [staged]
+    return [ep for a in plan.get("assignments") or [] for ep in a["episodes"]]
 
 
 def last_attempt(job: AddJob) -> bool:
@@ -153,7 +158,14 @@ class AddStep(BaseStep):
             except TERMINAL_ERRORS as exc:
                 result = self._terminal(job, exc)
             except Exception as exc:
-                self._record_failure(job, started, meter.summary(), exc)
+                if job.stage == AddStage.ORGANIZE_ENTRIES:
+                    exc.entry_run = {
+                        "run_ms": round((time.perf_counter() - started) * 1000),
+                        "usage": meter.summary(),
+                        "error": type(exc).__name__,
+                    }
+                else:
+                    self._record_failure(job, started, meter.summary(), exc)
                 raise
         result.run_ms = round((time.perf_counter() - started) * 1000)
         result.usage = meter.summary()
@@ -240,23 +252,22 @@ class AddStep(BaseStep):
         # fields the step wrote (see add_outcome); an unfinished one is pending.
         end = AddStage.FAILED if failed else AddStage.DONE
         outcome = add_outcome(end, job.topic_ids, job.drafts) if done else AddOutcome.PENDING
-        reason = (result.error or {}).get("reason")
-        logger.info(
-            "Project Add stage episode=%s stage=%s attempt=%s run_ms=%d next=%s outcome=%s "
-            "calls=%d total_tokens=%d",
-            job.episode_id,
-            stage_name(job.stage),
-            job.attempt,
-            result.run_ms,
-            stage_name(end if done else result.target),
-            outcome.value,
-            sum(row["calls"] for row in result.usage),
-            sum(row["total_tokens"] for row in result.usage),
-        )
+        reason = (result.error or {}).get("reason") or result.data.get("retry_reason")
+        next_stage = stage_name(end if done else result.target)
+        result.log_fields = {
+            "attempt": job.attempt,
+            "run_ms": result.run_ms,
+            "next_stage": next_stage,
+            "outcome": outcome.value,
+            "calls": sum(row["calls"] for row in result.usage),
+            "total_tokens": sum(row["total_tokens"] for row in result.usage),
+        }
+        if reason:
+            result.log_fields["reason"] = reason
         self._events(
             cur,
             job,
-            next_stage=stage_name(end if done else result.target),
+            next_stage=next_stage,
             outcome=outcome.value if done else None,
             run_ms=result.run_ms,
             usage=result.usage,

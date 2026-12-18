@@ -7,18 +7,20 @@ import json
 import re
 
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfoNotFoundError
 
 from memos.exceptions import MemOSError
 
+from .add_injection import is_memory_tool, strip_injection
 from .views import default_timezone
 
 
-_INJECTION_TAG = re.compile(
-    r"<(memos_context|project_index)\b[^>]*>|</(memos_context|project_index)>", re.IGNORECASE
-)
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
 # RFC 3339 date-time (ISO 8601 profile): date, `T` / `t` / space, time to seconds, an optional
 # fraction of any precision (milli-, micro-, nanoseconds; beyond microseconds is truncated),
 # `Z`, ±hh:mm or ±hhmm; without an offset the time is naive (PROJECT_MEMORY_NAIVE_TZ).
@@ -35,27 +37,6 @@ class AddRequestError(MemOSError):
         super().__init__(detail)
         self.reason = reason
         self.status_code = status_code
-
-
-def strip_injection(text: str) -> str:
-    """Remove only closed, marked injection blocks, preserving adjacent original text."""
-    stacks: dict[str, list[int]] = {}
-    spans: list[tuple[int, int]] = []
-    for match in _INJECTION_TAG.finditer(text):
-        name = (match[1] or match[2]).lower()
-        stack = stacks.setdefault(name, [])
-        if match[1]:
-            stack.append(match.start())
-        elif stack:
-            spans.append((stack.pop(), match.end()))
-    pieces = []
-    end = 0
-    for start, stop in sorted(spans):
-        if start >= end:
-            pieces.append(text[end:start])
-        end = max(end, stop)
-    pieces.append(text[end:])
-    return "".join(pieces)
 
 
 _BASE64_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
@@ -106,10 +87,10 @@ def _attachment(index: int, part: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _message_parts(value: Any) -> tuple[str, list[dict[str, Any]]]:
-    """The text parts joined with newlines, and the image and file parts as attachments."""
+def _message_parts(value: Any) -> tuple[list[str], list[dict[str, Any]]]:
+    """The text parts in order, and the image and file parts as attachments."""
     if isinstance(value, str):
-        return value, []
+        return [value], []
     parts = [value] if isinstance(value, dict) else value if isinstance(value, list) else []
     texts, attachments = [], []
     for index, part in enumerate(parts):
@@ -119,7 +100,7 @@ def _message_parts(value: Any) -> tuple[str, list[dict[str, Any]]]:
             texts.append(part["text"])
         elif (item := _attachment(index, part)) is not None:
             attachments.append(item)
-    return "\n".join(texts), attachments
+    return texts, attachments
 
 
 def attachment_refs(attachments: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -224,16 +205,52 @@ def _raw_part(value: Any) -> bool:
     return isinstance(value, dict) and "role" not in value and isinstance(value.get("type"), str)
 
 
-def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list[dict[str, Any]]]:
+def _strip_tool_replies(
+    messages: list[dict[str, Any]],
+    reply_names: dict[str, Any],
+    prior_tools: Callable[[list[str]], dict[str, str]] | None,
+) -> None:
+    # Match against prior calls in the same order as the row writer. A standalone
+    # reply may carry its tool name directly. An empty reply produces no text row.
+    calls: dict[str, str] = {}
+    unmatched = []
+    for message in messages:
+        if message["role"] == "tool":
+            call_id = message["tool_call_id"]
+            name = calls.get(call_id, reply_names[message["message_id"]])
+            if is_memory_tool(name):
+                message["content"] = ""
+            elif not name and message["content"]:
+                unmatched.append(message)
+        if message["role"] == "assistant":
+            for call in message["tool_calls"] or []:
+                calls[call["id"]] = call["function"]["name"]
+    if unmatched and prior_tools is not None:
+        earlier = prior_tools(sorted({m["tool_call_id"] for m in unmatched}))
+        for message in unmatched:
+            if is_memory_tool(earlier.get(message["tool_call_id"])):
+                message["content"] = ""
+
+
+def normalize_turns(
+    raw_messages: Any,
+    task_id: str,
+    now: datetime,
+    *,
+    prior_tools: Callable[[list[str]], dict[str, str]] | None = None,
+) -> list[list[dict[str, Any]]]:
     """Normalize one request into one Turn while retaining the original message boundaries.
 
-    Sort by chat_time with input order as the tie-breaker. Tool calls stay on the message that
-    supplied them, and each tool reply keeps the caller's tool_call_id.
+    Sort fully timed requests by chat_time with input order as the tie-breaker.
+    Preserve whole turns when only some messages have timestamps. Tool calls stay
+    on the message that supplied them, and replies keep the caller's tool_call_id.
     """
     if not isinstance(raw_messages, list):
         raise AddRequestError("INVALID_PARAM", "messages must be a list")
     messages: list[dict[str, Any]] = []
+    missing_times: set[str] = set()
     message_ids: set[str] = set()
+    reply_names = {}
     for position, raw in enumerate(raw_messages):
         if _raw_part(raw):
             continue
@@ -252,7 +269,10 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
                 "MESSAGE_ID_CONFLICT", "message IDs must be unique in a request", 409
             )
         message_ids.add(message_id)
-        text, attachments = _message_parts(raw.get("content"))
+        if raw.get("chat_time") in (None, ""):
+            missing_times.add(message_id)
+        texts, attachments = _message_parts(raw.get("content"))
+        text = "\n".join(texts)
         message = {
             "message_id": message_id,
             "role": role,
@@ -262,8 +282,10 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
             "attachments": attachments,
             "chat_time": parse_chat_time(raw.get("chat_time"), now),
         }
-        if role == "tool" and not message["tool_call_id"]:
-            raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
+        if role == "tool":
+            if not isinstance(message["tool_call_id"], str) or not message["tool_call_id"]:
+                raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
+            reply_names[message_id] = raw.get("name") or raw.get("tool_name")
         if (
             role != "tool"
             and not message["content"]
@@ -274,7 +296,12 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
             # succeed without printing anything, and an empty output is still a valid reply.
             raise AddRequestError("INVALID_PARAM", "message content cannot be empty")
         message["tool_calls"] = _tool_calls(message["tool_calls"], position)
-        message["content"] = strip_injection(message["content"])
+        output = role == "tool" or (role == "assistant" and text.startswith("[输出]"))
+        if len(texts) > 1 and "team_memory" in text.lower() and "</team_memory" not in text.lower():
+            # An unclosed injection in one text part cannot consume its siblings.
+            message["content"] = "\n".join(strip_injection(t, output=output) for t in texts)
+        else:
+            message["content"] = strip_injection(text, output=output)
         for field in ("message_id", "tool_call_id", "attachments"):
             _reject_nul(message[field], field, position)
         if role != "tool":
@@ -286,7 +313,25 @@ def normalize_turns(raw_messages: Any, task_id: str, now: datetime) -> list[list
         messages.append(message)
     if not any(message["role"] != "system" for message in messages):
         raise AddRequestError("INVALID_PARAM", "messages must include project trajectory content")
-    return [sorted(messages, key=lambda message: message["chat_time"])]
+    if not missing_times:
+        messages.sort(key=lambda message: message["chat_time"])
+    elif len(missing_times) < len(messages):
+        # A missing timestamp is stored as acceptance time. Sorting it independently
+        # could move a user behind their own historical reply or split a tool exchange.
+        turns = []
+        for message in messages:
+            if not turns or message["role"] == "user":
+                turns.append([])
+            turns[-1].append(message)
+        turns.sort(
+            key=lambda turn: min(
+                (m["chat_time"] for m in turn if m["message_id"] not in missing_times), default=now
+            )
+        )
+        messages = [message for turn in turns for message in turn]
+    if reply_names:
+        _strip_tool_replies(messages, reply_names, prior_tools)
+    return [messages]
 
 
 def turn_source(turn: list[dict[str, Any]]) -> dict[str, Any]:

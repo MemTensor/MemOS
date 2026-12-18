@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from memos.project_memory import decision_status
+from memos.project_memory import decision_prompts, decision_status
 from memos.project_memory.extract import (
     decision,
     experience,
@@ -30,10 +30,12 @@ def check_english(text):
     assert not re.search(r"[\u3400-\u9fff]", text)
 
 
-def test_decision_templates_preserve_source_and_time():
+@pytest.mark.parametrize("partial", ["true", "false"])
+def test_decision_templates_preserve_source_and_time(monkeypatch, partial):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", partial)
     llm = Mock()
     llm.generate.return_value = '{"drafts":[]}'
-    source = "At the next review use a signed record. [用户] 这是原始证据。"
+    source = "Use signed records for reviews. 支付 API 超时统一设为 60 秒。"
     inputs = {"episode": [{"id": "m", "role": "user", "content": source}]}
     prompt = decision.prompt({"decision_limit": "137"})
     LLMBackend(llm).generate(decision.SCOPE, prompt, inputs)
@@ -42,6 +44,10 @@ def test_decision_templates_preserve_source_and_time():
     assert json.loads(user["content"]) == inputs
     check_english(prompt)
     text = system["content"]
+    assert "in English" not in text
+    assert "same language as the input text" in text
+    assert "each rule" in text
+    assert "surrounding messages" not in text
     for term in (
         "137",
         "verbatim",
@@ -122,7 +128,7 @@ def test_category_preserves_storage_contract_and_source(category, stored):
 
 def test_status_contract_and_scope_label():
     hub = Mock()
-    hub.write.return_value = {"updates": [{"id": "n", "status": 0, "reason": "Approved"}]}
+    hub.write.return_value = {"actions": [{"id": "n", "action": "active", "reason": "Approved"}]}
     decision_status.judge_batch(hub, [], [{"id": "n"}])
     _, prompt, _ = hub.write.call_args.args
     check_english(prompt)
@@ -133,42 +139,78 @@ def test_status_contract_and_scope_label():
         "active",
         "conflict",
         "target_id",
-        "scope_from",
-        "scope_quote",
+        "updated_content",
+        "inherit_from",
         "parent_decision_id",
         "existing_decisions",
         "new_decisions",
     ):
         assert field in system
     assert "unchanged" in system.lower()
-    assert "English" in system
+    assert '"actions"' in system and '"action":"join"' in system
+    assert '"updates"' not in system and '"joins"' not in system
+    assert "language of the corresponding decision" in system
     assert decision_status._scoped("Use the new form.", "Recurring requests").isascii()
     assert decision_status._scoped("Use the new form.", None) == "Use the new form."
 
 
+def test_partial_update_keeps_the_original_decision_language():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [{"id": "n", "action": "active", "reason": "已确认"}],
+        "partial_replacements": [],
+    }
+    decision_status.judge_batch(hub, [], [{"id": "n"}], retained={})
+    _, prompt, _ = hub.write.call_args.args
+    check_english(prompt)
+    assert "retained content in the language of the original decision" in prompt
+    assert "in the source language" in prompt
+
+
 def test_status_example_is_valid_and_carries_only_the_missing_condition():
     prompt = decision_status.PROMPT
-    example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"updates":') :])
-    archived, active = example["updates"]
+    example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"actions":') :])
+    archived, active = example["actions"]
     hub = Mock()
     hub.write.return_value = example
     old = {
         "id": archived["id"],
-        "content": "During peak hours, use route A.",
+        "content": "Only staff may publish. Guests excluded. Approval lasts one day.",
+        "quote": "Only staff may publish. Guests excluded. Approval lasts one day.",
         "chat_time": "2025-01-01",
         "status": 0,
         "parent_decision_id": None,
     }
-    new = {"id": active["id"], "content": "Switch to route B.", "chat_time": "2025-01-02"}
+    new = {"id": active["id"], "content": "Also allow auditors.", "chat_time": "2025-01-02"}
     decision = decision_status.judge_batch(hub, [old], [new])[new["id"]]
-    assert decision.get("scope_from") == old["id"]
-    assert decision.get("scope_quote") == "During peak hours"
+    assert active["inherit_from"] == [old["id"]]
+    assert decision["inherit_from"] == [(old["id"], 0)]
+    assert "only staff and auditors" in decision["updated_content"]
+    assert "Guests remain excluded" in decision["updated_content"]
+    assert "one day" in decision["updated_content"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("screened", [False, True])
+def test_action_examples_share_one_contract(partial, screened):
+    prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
+    examples = [
+        json.JSONDecoder().raw_decode(prompt[m.start() :])[0]
+        for m in re.finditer(r'\{"actions":', prompt)
+    ]
+    assert len(examples) == (3 if partial else 2)
+    for example in examples:
+        assert ("partial_replacements" in example) == partial
+        actions = example["actions"]
+        assert len({item["id"] for item in actions}) == len(actions)
+        assert all(item["action"] in {"active", "archived", "conflict", "join"} for item in actions)
+    assert examples[1]["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}]
 
 
 def test_decision_checks_use_english_and_preserve_question_ids():
     draft = {"draft_id": "x"}
     questions = gates.decision_questions([draft])
-    assert set(questions) == {"temporary:x", "preference:x", "statement:x", "authorize:x"}
+    assert set(questions) == {"temporary:x", "preference:x", "statement:x"}
     calls = []
 
     def judge(scope, state, questions):
@@ -179,7 +221,7 @@ def test_decision_checks_use_english_and_preserve_question_ids():
     soft.quote_meaning(
         judge, {"message_id": "m", "content": "Use the new form."}, "Use the form", kind="decision"
     )
-    soft.content_witnessed(judge, "Use 14 days", "Use two weeks", ["14"], "decision")
+    soft.content_witnessed(judge, "Use PG17", "Use PG16", ["PG17"], "decision")
     assert len(calls) == 3
     llm = Mock()
     llm.generate.return_value = '{"answers":{}}'
@@ -196,8 +238,12 @@ def test_decision_checks_use_english_and_preserve_question_ids():
 def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
     hub = Mock()
     hub.write.return_value = {}
-    repair.repair_draft(hub, {"kind": "decision"}, "quote_not_found")
-    check_english(hub.write.call_args.args[1])
+    draft = {"kind": "decision", "quote": "支付 API 超时改为 60 秒。"}
+    repair.repair_draft(hub, draft, "quote_not_found")
+    _, prompt, inputs = hub.write.call_args.args
+    check_english(prompt)
+    assert "same language as the input text" in prompt
+    assert inputs["draft"]["quote"] == draft["quote"]
     repair.repair_draft(hub, {"kind": "experience"}, "quote_not_found")
     assert hub.write.call_args.args[1] == repair.DRAFT_REPAIR
     other = [spec.prompt({}) for spec in (experience, timeline, summary)]
@@ -213,3 +259,12 @@ def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
     assert decision.prompt({}) == decision._PROMPT.replace("{decision_limit}", "")
     repair.repair_draft(hub, {"kind": "decision"}, "quote_not_found")
     assert hub.write.call_args.args[1] == repair.DRAFT_REPAIR
+
+
+def test_exclusions_and_rejected_alternatives_have_distinct_roles():
+    prompt = decision_prompts.EXTRACT
+    assert "explicit exclusions" in prompt
+    assert "unadopted alternative" in prompt
+    assert "unadopted alternative" in decision_prompts.GATE_QUESTIONS["statement"]
+    assert "unadopted alternative" in decision_prompts.STATUS
+    assert "overrides earlier terms" in decision_prompts.GATE_QUESTIONS["statement"]

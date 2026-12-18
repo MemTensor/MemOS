@@ -16,6 +16,7 @@ from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
 from tests.project_memory.helpers import decision_gate, drain, extract_reply, model_hub
+from tests.project_memory.test_add_runtime import _runtime
 from tests.project_memory.test_add_topics import _add, hub_for
 
 
@@ -51,7 +52,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     hub = _merge_hub()
     embed = Mock(side_effect=lambda texts: [[1, 0, 0] for _ in texts])
     acceptance = AddAcceptance(add_store, db=project_db)
-    steps = _all_steps(project_db, add_store, hub, formation_count=2, embedder=embed,
+    steps = _all_steps(project_db, add_store, hub, embedder=embed,
                        embedding_model_id="m")  # fmt: skip
     first = _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
     drain(project_db, steps)
@@ -59,6 +60,11 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
 
+    assert acceptance.status("t2", "member")["memory_views"]["project"]["memory_ids"] == []
+    runtime = _runtime(add_store, project_db, hub, formation_count=2)
+    runtime.embedder = embed
+    runtime.embedding_model_id = "m"
+    assert runtime.form_space("s")["ran"]
     (topic,) = add_store.read_topics("s")
     assert sorted(d["content"] for d in topic["decisions"]) == [
         "Keep the pool at 8 per worker.",
@@ -91,7 +97,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
             ("claimed", "extract", None),
             ("claimed", "organize_topics", None),
             ("claimed", "organize_entries", None),
-            ("finished", "done", "committed"),
+            ("finished", "done", "staged"),
         ]
 
 
@@ -149,7 +155,6 @@ def _lane_hub():
     # question stays "no".
     keep = {
         "episode.boundary",
-        "episode.formation.gate",
         "episode.gate.timeline",
         "episode.gate.experience",
         "dec.relevant",
@@ -170,11 +175,12 @@ def _two_attached(add_store, project_db, hub, first, second):
     """A Topic from a seed Episode, then two Episodes of other conversations attached to it and
     waiting for S4; returns the step context, their ids and the Topic as it is now."""
     acceptance = AddAcceptance(add_store, db=project_db)
-    ctx = StepContext(add_store, hub, formation_count=1)
+    ctx = StepContext(add_store, hub)
     steps = [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
              TopicStep(project_db, ctx), EntryStep(project_db, ctx)]  # fmt: skip
     _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
     drain(project_db, steps)
+    assert _runtime(add_store, project_db, hub, formation_count=1).form_space("s")["ran"]
     ids = [_add(acceptance, "t1", first, conversation="a"),
            _add(acceptance, "t2", second, conversation="b")]  # fmt: skip
     drain(project_db, steps[:3])
@@ -196,7 +202,16 @@ def _race(monkeypatch, project_db, ctx):
         return result
 
     monkeypatch.setattr(entries_module.EntryStep, "work", racing_work)
-    drain(project_db, [EntryStep(project_db, ctx)])
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_queue import Worker
+
+    step = EntryStep(project_db, ctx)
+    lease = timedelta(minutes=5)
+    Worker(project_db, step, 1, lease).run_job(
+        project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    )
     return runs
 
 
@@ -218,11 +233,7 @@ def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space
             ("decision", "experience", "timeline"), "committed"
         )
     (topic,) = add_store.read_topics("s")
-    # Both Episodes' timelines landed, and the seed's new conclusion carries its own record
-    # (a decision write appends one timeline row, so the Topic shows where the rule came from).
-    assert sorted(t["content"] for t in topic["timeline"]) == sorted(
-        [first, second, "member 新增结论「Pool size is 8 connections.」"]
-    )
+    assert sorted(t["content"] for t in topic["timeline"]) == sorted([first, second])
     assert sorted(e["card"]["apply_steps"] for e in topic["experiences"]) == sorted([first, second])
     assert topic["version"] == before["version"]  # entries never move the Topic version
     assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged
@@ -234,10 +245,9 @@ def test_a_changed_entry_row_is_merged_again(add_store, project_db, space, monke
     (decision,) = before["decisions"]
     runs = _race(monkeypatch, project_db, ctx)
     late = runs[0][0]  # read first, wrote last: the decision row it reaffirmed had moved on
-    # The conflict takes that one entry back to S2; the other Episode committed and no stage
-    # retry follows in place.
+    # Only the changed entry returns to the S4 merge.
     episode = add_store.load_episode(late)
-    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (2, "pending", 0)
+    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (4, "pending", 0)
     retry = episode["organize_result"]["retry"]
     assert retry["round"] == 1
     assert [(row["kind"], row["reason"]) for row in retry["drafts"]] == [
@@ -263,8 +273,8 @@ def test_a_disabled_type_is_a_skipped_lane(add_store, project_db, space, monkeyp
     monkeypatch.setattr(config, "ENTRY_TYPES", frozenset({"decision", "timeline"}))
     acceptance = AddAcceptance(add_store, db=project_db)
     episode_id = _add(acceptance, "t0", "Pool size is 8 connections.")
-    drain(project_db, _all_steps(project_db, add_store, _lane_hub(), formation_count=1))
-    assert add_store.load_episode(episode_id)["outcome"] == "committed"
+    drain(project_db, _all_steps(project_db, add_store, _lane_hub()))
+    assert add_store.load_episode(episode_id)["outcome"] == "staged"
     assert _lanes(add_store, episode_id) == {
         "decision": "committed",
         "experience": "skipped",
@@ -273,9 +283,12 @@ def test_a_disabled_type_is_a_skipped_lane(add_store, project_db, space, monkeyp
 
 
 def test_a_deleted_topic_ends_the_job_failed_at_once(add_store, project_db, space):
-    hub = _merge_hub()
+    hub = _lane_hub()
     acceptance = AddAcceptance(add_store, db=project_db)
-    ctx = StepContext(add_store, hub, formation_count=1)
+    _add(acceptance, "seed", "Pool size is 8 connections.", conversation="seed")
+    drain(project_db, _all_steps(project_db, add_store, hub))
+    assert _runtime(add_store, project_db, hub, formation_count=1).form_space("s")["ran"]
+    ctx = StepContext(add_store, hub)
     episode_id = _add(acceptance, "t1", "Pool size is 8 connections.")
     drain(project_db, [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
                        TopicStep(project_db, ctx)])  # fmt: skip
@@ -331,6 +344,21 @@ def test_shared_experience_insert_and_repeated_updates(add_store, space):
             assert row["version"] == n + 1
             assert len(row["extra"]["sources"]) == n + 1
 
+    # Unfiled S4 can revise the shared card without claiming either of its Topics.
+    plan.pop("attachment")
+    ep["drafts"][0].update(draft_id="unfiled", quote="pool")
+    plan.update(assignments=[], staging_episode=ep, episode_id=ep["id"])
+    changes = prepare_merge(hub, refresh_topic_plan(add_store, plan))
+    assert changes["merged_draft_ids"] == ["unfiled"]
+    assert not changes["linked_topic_ids"]
+    with add_store.transaction() as cur:
+        _, _, failures = _write_topics(cur, changes, {}, "2026-12-10T00:00:00Z", "unfiled")
+        assert not failures
+        cur.execute("SELECT topic_ids,version FROM project_entries WHERE entry_type='experience'")
+        (shared,) = cur.fetchall()
+        assert set(shared["topic_ids"]) == {"A", "B"}
+        assert shared["version"] == 4
+
 
 def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
     from memos.project_memory.entry_recall import recall_entries
@@ -354,3 +382,76 @@ def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
                 experience_scope=group,
             )
             assert len(rows) == 12 and all(row["id"].startswith(prefix) for row in rows)
+
+
+def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
+    add_store, project_db, space, monkeypatch
+):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    hub = _lane_hub()
+    write = hub.write.side_effect
+
+    def unassigned(scope, prompt, inputs):
+        if scope == "episode.assign":
+            return {"attachments": []}
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = unassigned
+    text = "Pool size is 8 connections."
+    ctx, ids, before = _two_attached(add_store, project_db, hub, text, text)
+    assert all(add_store.load_episode(eid)["topic_plan"]["staging_episode"] for eid in ids)
+    runs = _race(monkeypatch, project_db, ctx)
+    late = add_store.load_episode(runs[0][0])
+    assert late["stage"] == 4
+    assert late["organize_result"]["retry"]["drafts"][0]["kind"] == "decision"
+    drain(project_db, _all_steps(project_db, add_store, hub))
+    assert all(add_store.load_episode(eid)["outcome"] == "staged" for eid in ids)
+    assert len([c for c in hub.write.call_args_list if c.args[0] == "draft.repair"]) == 0
+    (topic,) = add_store.read_topics(space)
+    (decision,) = topic["decisions"]
+    assert decision["id"] == before["decisions"][0]["id"]
+    assert sorted(s["message_id"] for s in decision["sources"]) == ["t0", "t1", "t2"]
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT count(*) AS n FROM project_entries WHERE entry_type='decision'")
+        assert cur.fetchone()["n"] == 1
+    calls = sum(c.args[0] == "dec.update" for c in hub.write.call_args_list)
+    assert _runtime(add_store, project_db, hub, formation_count=2).form_space(space)["ran"]
+    assert sum(c.args[0] == "dec.update" for c in hub.write.call_args_list) == calls
+
+
+def test_partial_staging_repair_preserves_completed_drafts():
+    plan = {
+        "assignments": [],
+        "staging_episode": {"drafts": [{"draft_id": "ok"}, {"draft_id": "partial"}]},
+    }
+    entries_module._mark_committed(
+        plan, {"partial"}, {"partial": {"kind": "experience", "entries": ["a", "b"]}}, {"b"}
+    )
+    ok, partial = plan["staging_episode"]["drafts"]
+    assert ok["committed"] and not partial["committed"]
+    assert partial["committed_entry_ids"] == ["a"]
+    assert partial["retry_entry_ids"] == ["b"]
+
+
+def test_concurrent_same_experience_refreshes_only_new_candidate(
+    add_store, project_db, space, monkeypatch
+):
+    text = "Raised the pool after timeouts."
+    ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
+    runs = _race(monkeypatch, project_db, ctx)
+    late = add_store.load_episode(runs[0][0])
+    assert late["stage"] == 4
+    assert [item["kind"] for item in late["organize_result"]["retry"]["drafts"]] == ["experience"]
+    plan = late["topic_plan"]
+    drafts = plan["assignments"][0]["episodes"][0]["drafts"]
+    exp = next(d for d in drafts if d["kind"] == "experience")
+    assert not exp["committed"] and "retry_entry_ids" not in exp
+    assert all(d["committed"] for d in drafts if d["kind"] == "timeline")
+    assert len(add_store.read_topics(space)[0]["experiences"]) == 1
+    from tests.project_memory.test_experience_batches import Hub, action
+
+    hub = Hub(lambda ids: [action(ids[0])])
+    drain(project_db, [EntryStep(project_db, StepContext(add_store, hub))])
+    assert add_store.load_episode(runs[0][0])["stage"] == 5
+    (card,) = add_store.read_topics(space)[0]["experiences"]
+    assert len(card["sources"]) == 2 and hub.batches == [[card["id"]]]

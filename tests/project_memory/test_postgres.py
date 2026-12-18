@@ -732,6 +732,41 @@ def test_lifespan_reuses_the_shared_database(service):
         assert app.state.project_retrieval.store.db is service.store.db
 
 
+def test_parallel_episode_reads_share_a_snapshot(service, monkeypatch):
+    """A commit between text and vector SQL must not change the second read's view."""
+    from threading import Barrier, Event
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
+    store = service.store
+    text = store.db.search_episodes_by_fulltext
+    vector = store.db.search_episodes_by_embedding
+    started = Barrier(2, timeout=2)
+    committed = Event()
+    backends = set()
+
+    def lexical(cur, *args, **kwargs):
+        backends.add(cur.connection.get_backend_pid())
+        started.wait()
+        hits = text(cur, *args, **kwargs)
+        with sql(store) as writer:
+            writer.execute("UPDATE episodes SET episode_summary='changed' WHERE id='ep'")
+        committed.set()
+        return hits
+
+    def semantic(cur, *args, **kwargs):
+        backends.add(cur.connection.get_backend_pid())
+        started.wait()
+        assert committed.wait(2)
+        return vector(cur, *args, **kwargs)
+
+    monkeypatch.setattr(store.db, "search_episodes_by_fulltext", lexical)
+    monkeypatch.setattr(store.db, "search_episodes_by_embedding", semantic)
+    (hit,) = store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
+    assert len(backends) == 2
+    assert hit["relativity"] == 1.0
+    assert hit["content"] == "release summary"
+
+
 def test_project_search_latency(client, service):
     """In-process HTTP p95 for 10,000 topic headers with a deterministic query vector."""
     with sql(service.store) as cur:
@@ -859,7 +894,7 @@ def test_project_tool_input_survives_api_validation():
 def test_topic_preview_caps_each_type_and_paginates_entries(client, service):
     with sql(service.store) as cur:
         cur.execute("""INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,update_time,extra)
-                       SELECT kind||n, ARRAY['topic_db'], 'A', kind, 'entry '||n, now()+n*interval '1 day',
+                       SELECT kind||n, ARRAY['topic_db'], 'A', kind, kind||' entry '||n, now()+n*interval '1 day',
                               now()+(8-n)*interval '1 day',
                               CASE WHEN kind='experience' THEN (SELECT extra FROM project_entries WHERE id='exp-1') ELSE '{}'::jsonb END
                        FROM unnest(ARRAY['decision','experience','timeline']) kind,generate_series(1,7) n;
@@ -1080,3 +1115,150 @@ def test_topic_and_decision_detail_return_stored_update_time(client, service):
         assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
             "2021-05-04T01:02:03.654321Z"
         )
+
+
+def test_timeline_hides_synthetic_and_repeated_facts_before_ranking(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET extra='{"episode_id":"ep"}' WHERE id='event-1';
+            INSERT INTO project_entries(id, topic_ids, space_id, entry_type, content, chat_time, extra, embedding)
+            VALUES ('derived', '{topic_db}', 'A', 'timeline', 'User 新增结论「release now」',
+                    now(), '{"derived_from":"decision-1"}', '[1,0,0]'),
+                   ('copy', '{topic_db}', 'A', 'timeline', 'release   now。',
+                    now(), '{}', '[1,0,0]'),
+                   ('repeat', '{topic_db}', 'A', 'timeline', 'release complete.',
+                    now()+interval '1 hour', '{"episode_id":"ep"}', '[1,0,0]');
+        """)
+    topic = get(client, "topic_db").json()["data"]
+    preview = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"][
+        "topic_detail_list"
+    ][0]
+    page = client.post(
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "timeline", "size": 1}
+    ).json()["data"]
+    ranked = search(client).json()["data"]["project_mem"]
+    for items in (
+        topic["timeline"],
+        preview["timeline"],
+        page["entry_detail_list"],
+        ranked["timelines"],
+    ):
+        assert [item["id"] for item in items] == ["event-1"]
+    assert page["total"] == 1
+    assert topic["decisions"][0]["id"] == "decision-1"
+    for hidden in ("derived", "copy", "repeat"):
+        assert get(client, hidden).json()["data"] == {}
+    with sql(service.store) as cur:
+        cur.execute("SELECT count(*) FROM project_entries WHERE entry_type='timeline'")
+        assert cur.fetchone()[0] == 4
+
+
+def test_timeline_search_projects_source_time_without_changing_entry_shape(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET create_time='2026-12-12T12:00:00Z',
+                chat_time='2026-12-01T08:00:00+08:00'
+            WHERE id IN ('event-1', 'decision-1');
+        """)
+    project = search(client).json()["data"]["project_mem"]
+    (event,) = project["timelines"]
+    assert event["content"] == "release complete"
+    assert "chat_time" not in event
+    assert datetime.fromisoformat(event["create_time"]) == datetime.fromisoformat(
+        "2026-12-01T00:00:00Z"
+    )
+    assert datetime.fromisoformat(project["decisions"][0]["create_time"]) == datetime.fromisoformat(
+        "2026-12-12T12:00:00Z"
+    )
+    assert get(client, "event-1").json()["data"]["time"] == event["create_time"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+@pytest.mark.parametrize("filed", [True, False])
+def test_current_decision_survives_higher_scoring_reports(
+    client, service, monkeypatch, mode, filed
+):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    with sql(service.store) as cur:
+        cur.execute(
+            """
+            INSERT INTO project_entries(id, topic_ids, space_id, entry_type, content, chat_time)
+            SELECT 'event-' || n, %s, 'A', 'timeline',
+                   'export export export link 24 hours ' || n, now()
+            FROM generate_series(2, 8) n;
+            INSERT INTO project_entries(id, topic_ids, space_id, entry_type, content, chat_time)
+            VALUES ('rule', %s, 'A','decision','export link valid for 2 hours',now()),
+                   ('other', %s, 'A','decision','unrelated rule',now());
+        """,
+            ([["topic_db"] if filed else []] * 3),
+        )
+    project = search(client, "export", memory_limit_number=1, relativity=0.4).json()["data"][
+        "project_mem"
+    ]
+    assert [d["id"] for d in project["decisions"]] == ["rule"]
+    if filed:
+        assert len(project["timelines"]) == 5
+        assert project["decisions"][0]["relativity"] < project["timelines"][0]["relativity"]
+    assert not search(client, "export", memory_limit_number=1, relativity=0.6).json()["data"][
+        "project_mem"
+    ]["decisions"]
+    strong = search(client, "export", memory_limit_number=6, relativity=0.6).json()["data"][
+        "project_mem"
+    ]
+    assert len(strong["timelines"]) == 6
+
+
+def test_distinct_repeated_milestones_keep_source_order_across_reads(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET chat_time='2020-01-01Z' WHERE id='event-1';
+            INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
+            SELECT id, '{topic_db}', 'A', 'timeline', txt, '2026-12-01Z',
+                jsonb_build_object('episode_id','ep', 'conversation_id','session',
+                    'message_seq', seq, 'source_refs', jsonb_build_array(
+                    jsonb_build_object('message_id', 'm'||seq, 'source_path','/content',
+                                       'start',pos, 'end',pos+10)))
+            FROM (VALUES ('z-first','rollout paused',2,0),
+                         ('b-second','rollout resumed',2,18),
+                         ('a-third','rollout paused',10,0)) AS v(id,txt,seq,pos)
+        """)
+    expected = ["z-first", "b-second", "a-third"]
+    detail = get(client, "topic_db").json()["data"]
+    assert [r["id"] for r in detail["timeline"]] == ["event-1", *expected]
+    preview = client.post("/product/get_memory", json={"space_id": "A"}).json()["data"]
+    assert [r["id"] for r in preview["topic_detail_list"][0]["timeline"]] == [*expected, "event-1"]
+    for page, expected_id in enumerate(expected, start=1):
+        result = client.post(
+            "/product/get_memory",
+            json={"topic_id": "topic_db", "type": "timeline", "size": 1, "page": page},
+        ).json()["data"]
+        assert result["total"] == 4
+        assert result["entry_detail_list"][0]["id"] == expected_id
+    hits = search(client, "rollout").json()["data"]["project_mem"]["timelines"]
+    assert [r["id"] for r in hits] == expected
+
+
+def test_report_score_ties_do_not_hide_latest_change_at_topic_limit(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time)
+            SELECT 'milestone-'||n, '{topic_db}', 'A', 'timeline', 'rollout step '||n,
+                   '2026-12-01Z'::timestamptz + n * interval '1 day'
+            FROM generate_series(1, 7) n
+        """)
+    hits = search(client, "rollout").json()["data"]["project_mem"]["timelines"]
+    assert len(hits) == 6
+    assert {r["id"] for r in hits} == {f"milestone-{n}" for n in range(2, 8)}
+
+
+def test_legacy_timeline_ties_keep_id_order_without_source_positions(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
+            VALUES ('old-1','{topic_db}','A','timeline','deploy paused','2020-01-01Z',
+                    '{"conversation_id":"z"}'),
+                   ('old-2','{topic_db}','A','timeline','deploy resumed','2020-01-01Z',
+                    '{"conversation_id":"a"}')
+        """)
+    timeline = get(client, "topic_db").json()["data"]["timeline"]
+    assert [r["id"] for r in timeline if r["id"].startswith("old-")] == ["old-1", "old-2"]

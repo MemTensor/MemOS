@@ -10,11 +10,13 @@
 
 判定归属由 `SCOPE_GROUP` 决定：scope 在表里就用对应的 Jev 分组，不在表里就走大模型并告警一次，
 所以新判定题不会悄悄开始用 Jev。分组可以声明 `unsure` 回退（`GROUP_FALLBACK`）：这类题只为省
-调用，Jev 不可用时不再花一次大模型。`write()` 只做生成，固定走大模型。
+调用，Jev 不可用时不再花一次大模型。Topic 归属只在没有配置 Jev 时调用大模型，
+已配置的 Jev 失败后由任务重试。`write()` 只做生成，固定走大模型。
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -22,16 +24,19 @@ import re
 import time
 
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any, Protocol
 
 import requests
 
+from memos.context.context import model_log_context
 from memos.llms.usage import CHAT, expect_usage
 
-from .config import all_decisions, decision_partial_enabled, decision_selection_enabled, jev_configs
+from .config import all_decisions, jev_configs
 from .decision_prompts import CHECK, CHECK_SCOPES
+from .entry_budget import remaining
 from .prompts import JUDGE_LLM
 
 
@@ -59,8 +64,6 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.content.witnessed.experience": "gate.experience",
     "episode.experience.validation": "gate.experience",
     "episode.assign": "topic",
-    "episode.assign.batch": "topic",
-    "episode.formation.gate": "topic",
     "dec.select": "merge.decision",
     "dec.retained": "merge.decision",
     "dec.explicit_change": "merge.decision",
@@ -106,6 +109,10 @@ def answered_yes(answers: Mapping[str, Answer], key: str, *, default: bool) -> b
 
 class ModelError(RuntimeError):
     """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
+
+
+class JevCircuitOpenError(ModelError):
+    """A configured Topic judge is cooling down. Requeue without spending an attempt."""
 
 
 class Backend(Protocol):
@@ -217,6 +224,31 @@ def normalize_noul(v: Any) -> str:
 # ── 后端 ───────────────────────────────────────────────────────────────────
 
 
+def _generate(llm: Any, messages: list, seconds: float | None) -> str:
+    if seconds is None:
+        return llm.generate(messages)
+    # MemOS OpenAI adapters build a fixed request body. Scope SDK options to
+    # a private wrapper so concurrent non-entry calls keep their own policy.
+    if type(llm).__module__ in {"memos.llms.openai", "memos.llms.openai_new"}:
+        llm = copy(llm)
+        for name in ("client", "backup_client"):
+            client = getattr(llm, name, None)
+            if client is not None and hasattr(client, "with_options"):
+                timeout = getattr(client, "timeout", None)
+                read = getattr(timeout, "read", timeout)
+                limit = (
+                    min(seconds, read) if isinstance(read, float | int) and read > 0 else seconds
+                )
+                setattr(llm, name, client.with_options(timeout=limit, max_retries=0))
+        return llm.generate(messages)
+    try:
+        inspect.signature(llm.generate).bind(messages, timeout=seconds)
+    except (TypeError, ValueError):
+        # The outer watchdog still fences a synchronous adapter with no timeout argument.
+        return llm.generate(messages)
+    return llm.generate(messages, timeout=seconds)
+
+
 class LLMBackend:
     """用 MemOS 已配置的大模型答判别题、做生成。"""
 
@@ -231,27 +263,43 @@ class LLMBackend:
         messages.append({"role": "user", "content": user})
         last: Exception | None = None
         model = getattr(getattr(self.llm, "config", None), "model_name_or_path", None)
-        strict = scope == "dec.select" or (
-            scope == "dec.status" and (decision_selection_enabled() or decision_partial_enabled())
+        strict = scope in {"dec.select", "dec.status"}
+        # dec.select handles its own retry. Topic retries belong to the job or background scan.
+        attempts = (
+            1
+            if scope in {"dec.select", "episode.assign", "episode.formation"}
+            else self.retries + 1
         )
-        # dec.select also validates the whole graph and retries there, once.
-        attempts = 1 if scope == "dec.select" else self.retries + 1
+        bounded = remaining() is not None
+        if bounded:
+            strict = strict or scope in {"dec.status", "dec.update", "episode.metadata"}
+            attempts = 1
         for _ in range(attempts):
+            remaining()
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
-                with expect_usage(CHAT, model if isinstance(model, str) else None):
-                    raw = self.llm.generate(messages)
+                with (
+                    model_log_context(scope=scope),
+                    expect_usage(CHAT, model if isinstance(model, str) else None),
+                ):
+                    raw = _generate(self.llm, messages, remaining())
                 if strict:
                     return _decision_json(raw)
                 if scope == "exp.merge":
-                    result = json.loads(_FENCE.sub("", raw.strip()))
+                    result = json.loads(
+                        _FENCE.sub("", raw.strip()),
+                        object_pairs_hook=_unique_fields,
+                        parse_constant=_invalid_number,
+                    )
                     if not isinstance(result, list) or not result:
                         raise ModelError("exp.merge requires a non-empty array")
                     return result
                 return parse_json(raw)
             except Exception as e:
                 last = e
-                logger.warning("[ProjectMemory] %s 调用失败，重试：%s", scope, e)
+                logger.warning(
+                    "[ProjectMemory] %s 调用失败：%s", scope, type(e).__name__ if bounded else e
+                )
         raise ModelError(f"{scope}: {last}")
 
     def answer(
@@ -318,9 +366,14 @@ class JevBackend:
         if self.model:
             body["model"] = self.model
         try:
-            response = requests.post(self.url, json=body, headers=headers, timeout=self.timeout)
+            response = requests.post(
+                self.url,
+                json=body,
+                headers=headers,
+                timeout=min(self.timeout, remaining() or self.timeout),
+            )
             response.raise_for_status()
-            if scope == "dec.select":
+            if scope in {"dec.select", "episode.assign"}:
                 payload = response.json(
                     object_pairs_hook=_unique_fields, parse_constant=_invalid_number
                 )
@@ -330,15 +383,24 @@ class JevBackend:
             raise ModelError(f"Jev 判定失败（{scope}）：{exc}") from exc
         if not isinstance(payload, dict):
             raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
-        if scope == "dec.select":
+        if scope in {"dec.select", "episode.assign"}:
             answers = payload.get("answers", payload)
             if not isinstance(answers, dict):
-                raise ModelError("dec.select expects an answer map")
+                raise ModelError(f"{scope} expects an answer map")
+            if scope == "episode.assign" and answers.keys() != questions.keys():
+                raise ModelError("episode.assign requires exactly the requested Topics")
             for key in questions:
                 answer = answers.get(key)
                 choice = answer.get("choice") if isinstance(answer, dict) else answer
                 if choice is not None and not isinstance(choice, str):
-                    raise ModelError("dec.select expects a string choice")
+                    raise ModelError(f"{scope} expects a string choice")
+                if (
+                    scope == "episode.assign"
+                    and isinstance(answer, dict)
+                    and "confidence" in answer
+                    and _confidence(answer["confidence"]) is None
+                ):
+                    raise ModelError("episode.assign invalid confidence")
         return to_answers(payload, questions)
 
     def generate(self, scope, prompt, inputs, placeholders=None):
@@ -494,6 +556,10 @@ class ModelHub:
             return self._single_jev
         return self.jev_backends.get(group) if group else None
 
+    @property
+    def has_topic_jev(self) -> bool:
+        return self._backend_for("topic") is not None
+
     def _fallback(
         self, group: str | None, scope: str, state: dict[str, Any], asked: dict[str, Any]
     ) -> dict[str, Answer]:
@@ -510,6 +576,7 @@ class ModelHub:
     ) -> dict[str, Answer]:
         """Answer every question through the scope's Jev group, falling back when it cannot."""
         # The routing hint is ours, not the backend's; scopes predating SCOPE_GROUP still carry it.
+        remaining()
         asked = {
             q: {key: value for key, value in spec.items() if key != "route"}
             for q, spec in questions.items()
@@ -520,10 +587,23 @@ class ModelHub:
             return self._require(self.llm_backend).answer(scope, state, asked)
         backend = self._backend_for(group)
         if backend is None or self._breakers.open(group):
+            if scope == "episode.assign" and backend is not None:
+                raise JevCircuitOpenError("Topic Jev is cooling down")
             return self._fallback(group, scope, state, asked)
         started = time.monotonic()
         try:
             answers = backend.answer(scope, state, asked)
+            if scope == "episode.assign" and (
+                not isinstance(answers, dict)
+                or answers.keys() != asked.keys()
+                or any(
+                    not isinstance(a, Answer)
+                    or not isinstance(a.value, str)
+                    or a.value not in asked[k]["criteria"]
+                    for k, a in answers.items()
+                )
+            ):
+                raise ModelError("episode.assign requires one valid choice per Topic")
         except ModelError as exc:
             self._breakers.record(group, False)
             logger.info(
@@ -533,11 +613,13 @@ class ModelHub:
                 getattr(backend, "model", "") or "",
                 int((time.monotonic() - started) * 1000),
             )
+            if scope == "episode.assign":
+                raise
             logger.warning(
                 "[ProjectMemory] %s 的 Jev 判定失败，按 %s 回退：%s",
                 scope,
                 _fallback_name(group),
-                exc,
+                type(exc).__name__ if remaining() is not None else exc,
             )
             return self._fallback(group, scope, state, asked)
         self._breakers.record(group, True)

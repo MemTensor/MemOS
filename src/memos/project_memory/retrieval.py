@@ -6,12 +6,13 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from threading import BoundedSemaphore
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
 from memos.project_memory.config import all_decisions
 from memos.project_memory.index import Vector, reciprocal_rank, terms
-from memos.project_memory.store import Hit, Scope
+from memos.project_memory.store import Hit, PendingEmbedding, Scope
 from memos.project_memory.types import time_key
 from memos.project_memory.views import budget
 
@@ -105,6 +106,56 @@ def chronological_decisions(hits: list[dict]) -> list[dict]:
     return sorted(rows.values(), key=lambda r: (time_key(r["chat_time"]), r["id"]))
 
 
+def _discount_echoes(project, selected, limit, threshold, query):
+    """Keep original evidence when it adds context beyond delivered decisions."""
+    delivered = {
+        row["id"]
+        for row in sorted(project["decisions"], key=lambda r: -r["relativity"])[:limit]
+        if row["status"] == 0
+    }
+    messages, episodes = {}, {}
+    for root in selected:
+        for hit in (root, *root.entries):
+            decision = hit.decision
+            if not decision or decision.id not in delivered or decision.conflicts:
+                continue
+            for source in decision.extra.sources:
+                if source.conversation_id and source.message_id and source.quote:
+                    key = source.conversation_id, source.message_id
+                    messages.setdefault(key, set()).add(
+                        (source.quote.strip(), decision.content.strip())
+                    )
+                if source.episode_id:
+                    key = decision.space_id, source.episode_id
+                    episodes.setdefault(key, set()).add(
+                        (decision.content.strip(), decision.content.strip())
+                    )
+
+    def keep(row, statements):
+        text = row["content"].strip()
+        if not statements or not text or (query and query.casefold() in text.casefold()):
+            return True
+        if any(text == original == conclusion for original, conclusion in statements):
+            return False
+        # Never truncate or rewrite evidence. A partial quote or summary can
+        # include an independent requirement, exception or change of scope.
+        covered = {w for original, _ in statements for w in terms(original)}
+        words = set(terms(text))
+        if words:
+            fraction = len(words & covered) / len(words)
+            row["relativity"] = max(threshold, row["relativity"] * (1 - 0.2 * fraction**2))
+        return True
+
+    project["messages"] = [
+        row
+        for row in project["messages"]
+        if keep(row, messages.get((row.get("conversation_id"), row["message_id"])))
+    ]
+    project["episodes"] = [
+        row for row in project["episodes"] if keep(row, episodes.get((row["space_id"], row["id"])))
+    ]
+
+
 class ProjectRetrieval:
     def __init__(
         self,
@@ -118,6 +169,7 @@ class ProjectRetrieval:
 
     def close(self) -> None:
         self.providers.shutdown(wait=False, cancel_futures=True)
+        self.store.close()
 
     async def _provider_call(self, call: Callable, *args):
         # A timed-out synchronous provider may keep running. Reserve its slot until
@@ -144,32 +196,38 @@ class ProjectRetrieval:
         threshold: float = 0.45,
         filters: list["TopicFilter"] | None = None,
     ) -> dict:
-        deadline = asyncio.get_running_loop().time() + budget(0.46)
+        deadline = monotonic() + budget(0.46)
         # Scope errors fail the entire request, including mixed searches.
         scope = await asyncio.wait_for(asyncio.to_thread(self.store.validate, scope), budget(0.25))
         lanes = {}
         project_ready = Future()
         accepted_project = None
 
-        async def embedding() -> Vector | None:
-            if self.embed:
-                try:
+        # Leave the end of the channel budget for fusion, detail reads and projection.
+        deadline = min(deadline, monotonic() + budget(0.30))
+        shared_vector = PendingEmbedding(read_deadline=deadline - budget(0.02), future=Future())
+
+        async def embedding() -> None:
+            try:
+                if self.embed:
                     result = await asyncio.wait_for(
-                        self._provider_call(self.embed, query), budget(0.23)
+                        self._provider_call(self.embed, query),
+                        min(budget(0.23), shared_vector.read_deadline - monotonic()),
                     )
                     result.sql_value()
-                    return result
-                except Exception as exc:
-                    logger.warning("Project query embedding unavailable (%s)", type(exc).__name__)
-            return None
+                    shared_vector.future.set_result(result)
+            except Exception as exc:
+                logger.warning("Project query embedding unavailable (%s)", type(exc).__name__)
+            finally:
+                if not shared_vector.future.done():
+                    shared_vector.future.set_result(None)
 
         async def recall_project() -> None:
-            vector = await shared_vector
             hits, _ = await asyncio.to_thread(
                 self.store.recall,
                 scope,
                 query,
-                vector,
+                shared_vector,
                 session,
                 limit,
                 threshold,
@@ -182,18 +240,28 @@ class ProjectRetrieval:
         episodes = []
 
         async def recall_evidence() -> None:
-            vector = await shared_vector
             evidence.extend(
                 await asyncio.to_thread(
-                    self.store.search_messages, scope, query, vector, limit, threshold, filters
+                    self.store.search_messages,
+                    scope,
+                    query,
+                    shared_vector,
+                    limit,
+                    threshold,
+                    filters,
                 )
             )
 
         async def recall_episodes() -> None:
-            vector = await shared_vector
             episodes.extend(
                 await asyncio.to_thread(
-                    self.store.search_episodes, scope, query, vector, limit, threshold, filters
+                    self.store.search_episodes,
+                    scope,
+                    query,
+                    shared_vector,
+                    limit,
+                    threshold,
+                    filters,
                 )
             )
 
@@ -208,9 +276,7 @@ class ProjectRetrieval:
 
         async def run(channel: str, call: Callable) -> None:
             try:
-                await asyncio.wait_for(
-                    call(), min(budget(0.30), deadline - asyncio.get_running_loop().time())
-                )
+                await asyncio.wait_for(call(), deadline - monotonic())
             except Exception as exc:
                 if channel == "project" and not project_ready.done():
                     project_ready.set_result([])
@@ -218,9 +284,9 @@ class ProjectRetrieval:
                     "Project search channel %s unavailable (%s)", channel, type(exc).__name__
                 )
 
-        shared_vector = asyncio.create_task(embedding())
         calls = []
         if "project" in views:
+            calls.append(embedding())
             calls.append(run("project", recall_project))
             calls.append(run("evidence", recall_evidence))
             calls.append(run("episodes", recall_episodes))
@@ -264,4 +330,8 @@ class ProjectRetrieval:
             rows.sort(key=lambda row: -row["relativity"])
         if all_decisions() and project["decisions"]:
             project["decisions"] = chronological_decisions(project["decisions"])
+            if len(scope.spaces or ()) == 1 and views == ["project"]:
+                _discount_echoes(project, selected, limit, threshold, query)
+                for group in ("messages", "episodes"):
+                    project[group].sort(key=lambda row: -row["relativity"])
         return data
