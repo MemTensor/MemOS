@@ -1,0 +1,125 @@
+"""Route each verified draft within the Topics selected for its Episode."""
+
+from __future__ import annotations
+
+from .add_algorithm import _terms
+
+
+def entry_text(draft: dict) -> str:
+    """Use the scope of a lesson, even when its short content only describes the fix."""
+    content = draft.get("content") or ""
+    if draft.get("kind") != "experience":
+        return content
+    card = draft.get("card") or {}
+    fields = [card.get(k) for k in ("task", "problem", "apply_conditions")]
+    return "\n".join(dict.fromkeys([content, *(v for v in fields if isinstance(v, str) and v)]))
+
+
+# Only a directly shared entry can be replicated. Scores alone never authorize fan-out.
+_SHARED_CONFIDENCE = 0.90
+
+
+_Candidates = dict[str, tuple[dict, list[dict]]]
+
+
+def entry_candidates(assignments: list[dict], enabled: frozenset[str] | None = None) -> _Candidates:
+    """Index only drafts that would otherwise be copied to several Topics."""
+    if len(assignments) < 2:
+        return {}
+    candidates: _Candidates = {}
+    for group in assignments:
+        for episode in group["episodes"]:
+            for draft in episode.get("drafts", []):
+                if draft.get("draft_id") and (enabled is None or draft["kind"] in enabled):
+                    _, topics = candidates.setdefault(draft["draft_id"], (draft, []))
+                    topics.append(group["topic"])
+    return {did: item for did, item in candidates.items() if len(item[1]) > 1}
+
+
+def entry_scores(rows: list[dict], matches: object) -> dict[str, tuple[float, str]]:
+    """Validate local indices and require a literal, draft-specific witness for sharing."""
+    if not isinstance(matches, list):
+        return {}
+    scores = {}
+    seen = set()
+    for match in matches:
+        if not isinstance(match, dict):
+            continue
+        n = match.get("n")
+        if type(n) is not int or not 1 <= n <= len(rows):
+            continue
+        draft = rows[n - 1]
+        did = draft["draft_id"]
+        if n in seen:
+            scores.pop(did, None)
+            continue
+        seen.add(n)
+        score = match.get("confidence")
+        if type(score) not in (float, int) or not 0 <= score <= 1:
+            continue
+        witness = match.get("joint_object", "")
+        if not isinstance(witness, str):
+            continue
+        witness = witness.strip()
+        if witness and (len(witness) < 2 or witness not in draft["quote"]):
+            continue
+        scores[did] = (float(score), witness.casefold())
+    return scores
+
+
+def choose_routes(
+    candidates: _Candidates, scores: dict[str, dict[str, tuple[float, str]]]
+) -> dict[str, list[str]]:
+    """Keep one destination unless the best match and each extra have distinct evidence."""
+    routes = {}
+    for did, (draft, topics) in candidates.items():
+        text = _terms(entry_text(draft))
+        ranked = []
+        for topic in topics:
+            tid = topic["id"]
+            confidence, witness = scores.get(tid, {}).get(did, (0, ""))
+            identity = _terms(
+                " ".join(topic.get(k) or "" for k in ("topic_name", "deliverable", "topic_summary"))
+            )
+            # A quote may contain several independent statements. Require support
+            # in the individual draft and in the selected Topic as well.
+            if witness and not (_terms(witness) & identity & text):
+                confidence, witness = 0, ""
+            if confidence < _SHARED_CONFIDENCE:
+                witness = ""
+            ranked.append((confidence, len(identity & text), tid, witness))
+        # Stable ties prefer the original assignment order. Older plans have no scores.
+        ranked.sort(key=lambda row: row[:2], reverse=True)
+        _, _, primary, proof = ranked[0]
+        routes[did] = [primary]
+        if proof:
+            used = [proof]
+            for _, _, tid, witness in ranked[1:]:
+                if witness and all(witness not in old and old not in witness for old in used):
+                    routes[did].append(tid)
+                    used.append(witness)
+    return routes
+
+
+def routed_assignments(plan: dict) -> list[dict]:
+    """Project the S4 view without changing the complete drafts used for S3 validation."""
+    groups = plan["assignments"]
+    routes = {**plan.get("timeline_routes", {}), **plan.get("entry_routes", {})}
+    # Pre-routing plans use the same single-Topic fallback as missing model scores.
+    missing = {did: item for did, item in entry_candidates(groups).items() if did not in routes}
+    routes.update(choose_routes(missing, {}))
+    if not routes:
+        return list(groups)
+    result = []
+    for group in groups:
+        tid = group["topic"]["id"]
+        episodes = []
+        for ep in group["episodes"]:
+            drafts = [
+                d
+                for d in ep["drafts"]
+                if d.get("draft_id") not in routes or tid in routes[d["draft_id"]]
+            ]
+            episodes.append({**ep, "drafts": drafts})
+        result.append({**group, "episodes": episodes})
+    return result

@@ -324,6 +324,7 @@ def test_shared_experience_insert_and_repeated_updates(add_store, space):
             )
     hub = Hub(lambda ids: [action(ids[0])])
     for n in range(3):
+        plan["entry_routes"] = {f"d{n}": ["A", "B"]}
         for a in plan["assignments"]:
             ep = a["episodes"][0]
             ep["space_id"] = space

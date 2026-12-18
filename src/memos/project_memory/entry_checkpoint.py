@@ -85,7 +85,14 @@ def online(store: Any, job: Any, plan: dict) -> Iterator[None]:
         return
     state = job.organize_result.model_dump(mode="json") if job.organize_result else {}
     saved = state.get("s4_checkpoint") or {}
-    identity = digest([job.episode_id, plan.get("attachment"), plan.get("timeline_routes")])
+    identity = digest(
+        [
+            job.episode_id,
+            plan.get("attachment"),
+            plan.get("timeline_routes"),
+            plan.get("entry_routes"),
+        ]
+    )
     records = saved.get("records", {}) if saved.get("plan") == identity else {}
 
     def persist(delta):
