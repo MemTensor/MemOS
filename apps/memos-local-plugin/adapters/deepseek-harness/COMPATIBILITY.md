@@ -4,11 +4,33 @@ Validated on 2026-10-29, macOS arm64, Node.js 25.1.0, npm 11.6.2,
 pnpm 10.21.0. Scope: the local plugin; the Cloud plugin is separate.
 Related: MemOS issue #2520 and PR #2541.
 
+## DSH 0.3.0-rc.4 validation — 2026-12-18
+
+All six optional service peers admit rc.4. The fixture uses Cordis 4.2.1
+and the rc.4 V4 codec. The package tests still exclude rc.5 and stable 0.3.0.
+All 14 published host fixtures passed type checking, compilation and the
+74 adapter tests.
+
+On macOS arm64, the standalone npm CLI rejected management of the Desktop
+profile. The signed rc.4 Desktop application's bundled CLI installed the
+local tarball in an isolated profile. Both native probes passed. Viewer
+health and the ChatGPT sign-in status endpoints for both model slots
+returned HTTP 200. The account was signed out throughout.
+
+A loopback provider returned HTTP 400 on the first main request. The
+resulting trace had no assistant answer, a summary identical to the user's
+input and a 1,536-byte MiniLM vector. A second launch and fresh session
+asked for the saved project code. With only the filter response delayed by
+2.4 s, recall kept the single candidate in 2,447 ms. The MemOS event and
+outgoing model request both contained the code. With automatic recall
+disabled, a separate `memos_search` returned the code in 2,270 ms under
+the same delay. SQLite integrity passed.
+
 ## DSH 0.3.0-rc.3 validation — 2026-12-17
 
-The six optional service peers now explicitly include 0.3.0-rc.1 through
+At this revision the six optional service peers included 0.3.0-rc.1 through
 rc.3. The rc.3 fixture uses Cordis 4.2.1 and the rc.3 V4 session codec.
-The package tests reject rc.4 and stable 0.3.0 until validated.
+At that point the package tests excluded rc.4 and stable 0.3.0.
 
 On macOS arm64, the signed rc.3 Desktop build and its bundled CLI were
 tested with isolated, initialized profiles and a populated pnpm store.

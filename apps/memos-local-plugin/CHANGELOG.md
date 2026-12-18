@@ -5,13 +5,16 @@ for the full per-commit history use `git log` or the GitHub releases page.
 
 ## Index
 
+- Unreleased — Sign in with ChatGPT in the Viewer and select models for
+  summarization and skill evolution (#2617, #2708).
+
 - Unreleased — Compare pre-MMR relevance when the recall filter times out
   or fails. Preserve diversity order and avoid injecting unanswered questions
   in place of matching facts. Keep user-supplied facts eligible when a
   request to remember them follows without punctuation and the assistant
   did not reply.
 
-- Unreleased — Support DSH `0.3.0-rc.1` through `0.3.0-rc.3`. Automatic recall
+- Unreleased — Support DSH `0.3.0-rc.1` through `0.3.0-rc.4`. Automatic recall
   follows the current step's selected model after a switch and preserves
   request-series boundaries when adding memory context.
 

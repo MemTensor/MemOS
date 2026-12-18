@@ -11,7 +11,7 @@ modifying the DSH repository.
 > is pinned to `0.2.1-rc.3`. The compatibility matrix compiles, builds, and tests
 > this adapter against the published `0.1.0-rc.6`, `0.1.7-rc.2`, `0.2.0-rc.2`,
 > `0.2.1-rc.2`, `0.2.1-rc.3`, `0.2.2-rc.1` through `0.2.2-rc.5`,
-> and `0.3.0-rc.1` through `0.3.0-rc.3` releases.
+> and `0.3.0-rc.1` through `0.3.0-rc.4` releases.
 > Validate the packaged Desktop/Web/CLI release as well as these API checks.
 
 ## How it works
@@ -117,7 +117,7 @@ the MemOS JSON-RPC bridge or a sidecar daemon.
 Prerequisites:
 
 - Node.js `>=22` in the actual host runtime, also satisfying the selected DSH
-  release's engine constraint. DSH `0.3.0-rc.1` through `0.3.0-rc.3` require
+  release's engine constraint. DSH `0.3.0-rc.1` through `0.3.0-rc.4` require
   `^24.22.3 || >=26.13.1` for the CLI. Desktop uses its bundled runtime.
 - A working DSH installation. The recommended one-command installer prepares
   an isolated `pnpm@11.7.0` for the install when pnpm is absent. Lower-level
@@ -176,13 +176,19 @@ npm pack
 dsh plugin --profile web add /absolute/path/to/memtensor-memos-local-plugin-<version>.tgz
 ```
 
-For Desktop 0.3.0-rc.3, open the app once to initialize its profile and
-fully quit it. With the matching `dsh` CLI on `PATH`, use the installer from
-the same checkout with the tarball you just built. A direct `dsh plugin add`
-on a fresh profile can stop at pnpm's build-script review before DSH checks
-version compatibility.
+For Desktop 0.3.0-rc.3 and rc.4, open the app once to initialize its profile
+and fully quit it. Use the CLI bundled with Desktop. The standalone npm CLI
+can report that the desktop profile is managed exclusively by Electron even
+when its version matches. A direct `dsh plugin add` on a fresh profile can
+also stop at pnpm's build-script review before DSH checks compatibility.
+
+On macOS, adjust the app path if needed and run the installer from the
+checkout that produced the tarball.
 
 ```bash
+export PATH="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin:$PATH"
+command -v dsh
+dsh --version
 bash install.sh --agent dsh --profile desktop --version "/absolute/path/to/memtensor-memos-local-plugin-<version>.tgz"
 ```
 
@@ -639,7 +645,7 @@ npm run test:dsh-compat
 # Or select a specific published API stack:
 npm run test:dsh-compat -- 0.2.1-rc.3
 npm run test:dsh-compat -- 0.2.2-rc.5
-npm run test:dsh-compat -- 0.3.0-rc.1 0.3.0-rc.2 0.3.0-rc.3
+npm run test:dsh-compat -- 0.3.0-rc.1 0.3.0-rc.2 0.3.0-rc.3 0.3.0-rc.4
 ```
 
 The script needs npm registry access. It installs each real host peer graph in
@@ -656,13 +662,13 @@ The six optional DSH service peers intentionally declare separate prerelease
 lines:
 
 ```text
->=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.4 || 0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3
+>=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.4 || 0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4
 ```
 
 npm semver only admits a prerelease when a comparator explicitly names its
 `major.minor.patch` tuple. Simply changing `<0.2.0` to `<0.3.0` would still
 exclude `0.2.1-rc.3`. The matrix pins Cordis `4.1.0` for the five 0.2.2
-candidates and `4.2.1` for `0.3.0-rc.1` through `0.3.0-rc.3`. Each fixture uses
+candidates and `4.2.1` for `0.3.0-rc.1` through `0.3.0-rc.4`. Each fixture uses
 its host's matching V3-to-V4 codec and checks the Cordis peer ranges.
 Other 0.3 previews and stable releases remain outside the declared range.
 Earlier fixtures retain their original host dependencies.

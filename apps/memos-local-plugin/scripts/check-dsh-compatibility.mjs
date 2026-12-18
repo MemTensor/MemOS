@@ -19,6 +19,7 @@ const hostOverrides = {
   "0.3.0-rc.1": { cordis: "4.2.1" },
   "0.3.0-rc.2": { cordis: "4.2.1" },
   "0.3.0-rc.3": { cordis: "4.2.1" },
+  "0.3.0-rc.4": { cordis: "4.2.1" },
 };
 const versions = process.argv.slice(2);
 if (!versions.length) versions.push(

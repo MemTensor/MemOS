@@ -15,7 +15,7 @@ describe("DeepSeek Harness bundle package", () => {
   it.each([
     "0.1.0-rc.6", "0.1.7-rc.2", "0.2.0-rc.2", "0.2.1-rc.2", "0.2.1-rc.3",
     "0.2.2-rc.1", "0.2.2-rc.2", "0.2.2-rc.3", "0.2.2-rc.4", "0.2.2-rc.5",
-    "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3",
+    "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4",
   ])(
     "admits the supported host %s without a version exemption",
     async (version) => {
@@ -28,7 +28,7 @@ describe("DeepSeek Harness bundle package", () => {
     },
   );
 
-  it.each(["0.1.0-rc.5", "0.2.2-rc.6", "0.2.2", "0.3.0-alpha.1", "0.3.0-rc.4", "0.3.0"])(
+  it.each(["0.1.0-rc.5", "0.2.2-rc.6", "0.2.2", "0.3.0-alpha.1", "0.3.0-rc.5", "0.3.0"])(
     "does not admit the unvalidated host %s",
     async (version) => {
       const pkg = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
