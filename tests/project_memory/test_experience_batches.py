@@ -573,3 +573,99 @@ def test_s4_keeps_only_witnessed_nonblank_evidence_without_expanding_it(result):
     else:
         assert (saved["exp_status"], saved["signal"]) == ("candidate", "none")
         assert not saved["card"].get("validation")
+
+
+def _entry_correction(quote):
+    plan = _experience_plan(quote)
+    assignment = plan["assignments"][0]
+    draft = assignment["episodes"][0]["drafts"][0]
+    draft["source_refs"][0]["end"] = len(quote)
+    draft["card"] = {
+        "task": "定位配置入口",
+        "problem": "从哪里读取配置",
+        "apply_steps": "1. 查看 loader.py",
+        "apply_conditions": None,
+        "failed_attempt": None,
+        "why": None,
+        "validation": None,
+    }
+    old = assignment["topic"]["experiences"][0]
+    old["card"] = {**draft["card"], "apply_steps": "1. 查看 settings.py"}
+    return plan, {**action(old["id"], "refute"), "card": draft["card"]}
+
+
+def test_candidate_correction_uses_redacted_quote_only_for_matching_batches():
+    from unittest.mock import Mock
+
+    plan, correction = _entry_correction(
+        "入口是 loader.py，之前的 settings.py 有误。 token=example"
+    )
+    old = plan["assignments"][0]["topic"]["experiences"]
+    for i in range(11):
+        status = "verified" if i % 2 else "failed_attempt"
+        old.append({**old[0], "id": str(i), "exp_status": status})
+    hub = Hub(lambda ids: [correction] if "card" in ids else [action(None, "add")])
+    hub.write = Mock(wraps=hub.write)
+    hub.judge = Mock(wraps=hub.judge)
+    changes = prepare_merge(hub, plan)
+    assert hub.write.call_count == 2
+    for call in hub.write.call_args_list:
+        payload = call.args[3]
+        new = json.loads(payload["{{new_card}}"])
+        batch = json.loads(payload["{{candidates}}"])
+        if any(item["id"] == "card" for item in batch):
+            assert new["quote"] == "入口是 loader.py，之前的 settings.py 有误。 [REDACTED:secret]"
+        else:
+            assert "quote" not in new
+    for call in hub.judge.call_args_list:
+        assert "quote" not in call.args[1]["new"]
+    saved = changes["topics"][0]["topic"]["experiences"][0]
+    assert saved["id"] == "card" and saved["version"] == 2
+    assert saved["sources"][-1]["action"] == "refute"
+    assert saved["history"][-1]["card"]["apply_steps"] == "1. 查看 settings.py"
+    assert saved["card"]["apply_steps"] == "1. 查看 loader.py"
+    assert "quote" not in saved["card"]
+    assert saved["exp_status"] == "candidate" and saved["signal"] == "none"
+    assert saved["card"]["validation"] is None and saved["card"]["failed_attempt"] is None
+
+
+@pytest.mark.parametrize("status", ["verified", "failed_attempt"])
+def test_quote_exception_is_per_target_in_mixed_batch(status):
+    plan, correction = _entry_correction("旧入口有误，应查 loader.py。")
+    old = plan["assignments"][0]["topic"]["experiences"]
+    old.append({**old[0], "id": "protected", "exp_status": status})
+    hub = Hub(lambda ids: [correction, {**correction, "target_id": "protected"}])
+    changes = prepare_merge(hub, plan)
+    updated, protected, separate = changes["topics"][0]["topic"]["experiences"]
+    assert updated["version"] == 2
+    assert protected["version"] == 1 and protected["card"] == old[1]["card"]
+    assert separate["exp_status"] == "candidate"
+
+
+@pytest.mark.parametrize("case", ["blank", "untraceable", "rejected", "oversized"])
+def test_candidate_correction_keeps_existing_protections(case):
+    plan, correction = _entry_correction(" " if case == "blank" else "请改查 loader.py。")
+    hub = Hub(lambda ids: [correction])
+    if case == "untraceable":
+        plan["assignments"][0]["episodes"][0]["drafts"][0]["source_refs"][0]["end"] = 0
+    if case == "rejected":
+        hub.judge = lambda scope, state, questions: {"keep": SimpleNamespace(value="no")}
+    if case == "oversized":
+        correction["card"]["apply_steps"] = "\n".join(f"{i}. check" for i in range(1, 10))
+    result = prepare_merge(hub, plan)
+    original, separate = result["topics"][0]["topic"]["experiences"]
+    assert original["version"] == 1 and original["card"]["apply_steps"] == "1. 查看 settings.py"
+    assert separate["exp_status"] == "candidate"
+    if case == "rejected":
+        assert "GATE_REJECTED:draft" in result["warnings"]
+
+
+def test_project_fact_supplement_keeps_existing_entry_point():
+    plan, reply = _entry_correction("settings.py 负责加载项目配置。")
+    reply["action"] = "update"
+    reply["card"]["apply_steps"] = "1. 查看 settings.py 中的项目配置加载逻辑"
+    changes = prepare_merge(Hub(lambda ids: [reply]), plan)
+    (updated,) = changes["topics"][0]["topic"]["experiences"]
+    assert updated["sources"][-1]["action"] == "update"
+    assert updated["card"]["apply_steps"] == reply["card"]["apply_steps"]
+    assert updated["exp_status"] == "candidate"

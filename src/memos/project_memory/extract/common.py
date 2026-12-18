@@ -58,6 +58,7 @@ _EXPERIENCE_NOTE = re.compile(r"<experience_note>(.*?)</experience_note>", re.I 
 _ROLE_MEMBER = {"user", "member"}
 _ROLE_AGENT = {"assistant", "agent"}
 _OMITTED = f" {OMISSION} "
+_EXPERIENCE_TOOL_CHARS = 512
 _EXTRACTION_ATTEMPTS = 3
 # A member's machine home in an extracted value; the quote keeps the original absolute path.
 _HOME_PATH = re.compile(r"(?<![\w:/])/(?:Users|home)/[^/\s]+/")
@@ -209,7 +210,36 @@ def _attachment_inputs(row: dict) -> list[dict]:
     return items
 
 
-def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
+def _protected_content(original: str, base: str, remaining: int) -> tuple[str, int]:
+    """Fit the longest head/tail excerpt, charging only the extra serialized characters."""
+
+    def cost(text: str) -> int:
+        return len(json.dumps(text, ensure_ascii=False))
+
+    base_cost = cost(base)
+    high = min(_EXPERIENCE_TOOL_CHARS, len(original))
+    # Removing the omission marker can make the full text cheaper than a shorter excerpt.
+    target = _shorten(original, high)
+    delta = cost(target) - base_cost
+    if delta <= remaining:
+        return target, max(0, delta)
+
+    # Below full length the marker stays fixed and escaped size is monotone.
+    low = len(base)
+    while low + 1 < high:
+        mid = (low + high) // 2
+        if cost(_shorten(original, mid)) - base_cost <= remaining:
+            low = mid
+        else:
+            high = mid
+    text = _shorten(original, low)
+    return text, cost(text) - base_cost
+
+
+def _bounded_input(
+    prior: list[dict], current: list[dict], budget: int, experience_extra_budget: int
+) -> tuple[list[str], list[dict], dict[str, list[str]]]:
+    """Bound ordinary inputs in place and return their cuts, the experience rows and their cuts."""
     # Character budget accounts for JSON overhead and is conservative for CJK.
     limit = max(256, budget * 2)
     removed: list[str] = []
@@ -218,7 +248,9 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
         return len(json.dumps([prior, current], ensure_ascii=False, separators=(",", ":")))
 
     if size() <= limit:
-        return removed
+        return removed, current, {}
+    originals: dict[str, str] = {}
+    clipped: dict[str, list[str]] = {}
 
     def attached(rows: list[dict]) -> list[tuple[dict, dict, str]]:
         return [(row, item, "text") for row in rows for item in row.get("attachments", [])]
@@ -245,6 +277,17 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
         truncated = _shorten(body, max(keep, len(body) - excess))
         if truncated != body:
             holder[key] = truncated
+            path = "/content" if holder is row else holder["source_path"]
+            clipped.setdefault(row["id"], []).append(path)
+            if (
+                experience_extra_budget > 0
+                and holder is row
+                and row["role"] in _ROLE_AGENT
+                and row.get("tools")
+                and len(truncated) < _EXPERIENCE_TOOL_CHARS
+                and body.strip()
+            ):
+                originals[row["id"]] = body
             if row["id"] not in removed:
                 removed.append(row["id"])
     while size() > limit and (prior or len(current) > 1):
@@ -258,7 +301,30 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
             row["content"] = ""
         if row["id"] not in removed:
             removed.append(row["id"])
-    return removed
+    # Only surviving fields can supply a marked excerpt. Never bring back dropped rows,
+    # attachments or raw content that was stripped while assembling the input.
+    experience = current.copy()
+    remaining = experience_extra_budget * 2
+    cuts: dict[str, list[str]] = {}
+    for index in reversed(range(len(current))):
+        row = current[index]
+        mid = row["id"]
+        if mid not in clipped:
+            continue
+        paths = clipped[mid]
+        base = row["content"]
+        if remaining > 0 and mid in originals and row.get("tools"):
+            text, used = _protected_content(originals[mid], base, remaining)
+            if text != base:
+                experience[index] = {**row, "content": text}
+                remaining -= used
+            if text == originals[mid]:
+                paths.remove("/content")
+        if not row.get("attachments"):
+            paths = ["/content"] if base and "/content" in paths else []
+        if paths:
+            cuts[mid] = paths
+    return removed, experience, cuts
 
 
 def _origin_task(row: dict) -> str:
@@ -529,7 +595,7 @@ def _witness_validations(
     messages: list[dict],
     judge: Any | None = None,
     *,
-    truncated: set[str] | None = None,
+    truncated: dict[str, list[str]] | None = None,
 ) -> None:
     """Check each result in its own source. Only unmatched claims go to the judge."""
     pending = {}
@@ -544,12 +610,17 @@ def _witness_validations(
         return
     # Neither a tool invocation nor the Agent's self-authored note is an execution result.
     sources = []
+    clipped_sources = []
     for row in messages:
         mid = str(row["message_id"])
         body = _EXPERIENCE_NOTE.sub(" ", row.get("content") or "")
-        for text in [body, *(item["text"] for item in _attachment_inputs(row))]:
+        fields = [("/content", body)]
+        fields.extend((item["source_path"], item["text"]) for item in _attachment_inputs(row))
+        for path, text in fields:
             if text.strip():
                 sources.append((mid, row["role"], text))
+                if truncated and path in truncated.get(mid, ()):
+                    clipped_sources.append((row["role"], text))
     normalized = [" ".join(text.split()) for _, _, text in sources]
     for draft in checks:
         card = draft["card"]
@@ -559,12 +630,7 @@ def _witness_validations(
             role for (_, role, _), text in zip(sources, normalized, strict=True) if needle in text
         ]
         if not roles and OMISSION in quote:
-            roles = [
-                role
-                for mid, role, text in sources
-                if truncated and mid in truncated
-                for _ in omitted_spans(text, quote)
-            ]
+            roles = [role for role, text in clipped_sources for _ in omitted_spans(text, quote)]
             if len(roles) != 1:
                 roles = []
         if roles:
@@ -636,7 +702,7 @@ def _verify_drafts(
     agent_notes: list[dict] | None = None,
     aliases: dict[str, str] | None = None,
     judge: Any | None = None,
-    truncations: list[str] | None = None,
+    truncations: dict[str, list[str]] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     by_id = {str(row["message_id"]): row for row in messages}
     witnesses = message_witnesses(messages)
@@ -689,7 +755,7 @@ def _verify_drafts(
             resolvable,
             judge,
             episode_messages=by_id,
-            clipped=mid in (truncations or ()),
+            clipped=item.get("source_path", "/content") in (truncations or {}).get(mid, ()),
         )
         if draft:
             valid[draft["draft_id"]] = draft

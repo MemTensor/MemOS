@@ -355,6 +355,7 @@ def extract_episode(
     previous_messages: list[dict] | None = None,
     *,
     input_budget: int = 12000,
+    experience_extra_budget: int = 2_048,
     entry_types: Iterable[str] | None = None,
     checkpoint: dict[str, Any] | None = None,
     on_window: Callable[[dict[str, Any]], None] | None = None,
@@ -426,6 +427,7 @@ def extract_episode(
     summary_text = str(saved.get("episode_summary") or "")
     carry: Any = saved.get("carry")
     truncations: list[str] = list(saved.get("input_truncations") or [])
+    experience_cuts = dict(saved.get("experience_truncations") or {})
     done = int(saved.get("windows_done") or 0)
     partial = saved.get("window") or {}
     kinds = [kind for kind in _KIND_ORDER if kind in enabled]
@@ -436,7 +438,7 @@ def extract_episode(
         "anchors": anchors,
         "agent_notes": agent_notes,
         "aliases": aliases,
-        "truncations": truncations,
+        "truncations": experience_cuts,
         "judge": getattr(hub, "judge", None),
     }
 
@@ -448,6 +450,7 @@ def extract_episode(
             "drafts": jsonable(drafts),
             "draft_notes": jsonable(notes),
             "input_truncations": list(truncations),
+            "experience_truncations": experience_cuts.copy(),
             "dropped_drafts": dropped,
         }
 
@@ -497,7 +500,13 @@ def extract_episode(
             summary_done = bool(held.get("summary_done"))
 
             window_prior = prior if index == 1 else []
-            for message_id in _bounded_input(window_prior, window, input_budget):
+            removed, experience_window, cuts = _bounded_input(
+                window_prior,
+                window,
+                input_budget,
+                experience_extra_budget if experience.KIND in enabled else 0,
+            )
+            for message_id in removed:
                 if message_id not in truncations:
                     truncations.append(message_id)
             model_inputs = {**base_inputs, "prior": window_prior, "episode": window}
@@ -531,6 +540,10 @@ def extract_episode(
                 )
                 continue
 
+            # Only windows seen by the experience writer can supply shortened quotations.
+            if experience.KIND in enabled:
+                experience_cuts.update(cuts)
+
             # The summary and every unfinished kind of this window go out together: none of
             # them reads another's output. Each task runs in a copy of the caller's context so
             # the usage meter opened by Add sees these calls.
@@ -538,13 +551,16 @@ def extract_episode(
             for kind in kinds:
                 if kind in finished:
                     continue
+                inputs = model_inputs
+                if kind == experience.KIND:
+                    inputs = {**model_inputs, "episode": experience_window}
                 futures[
                     pool.submit(
                         contextvars.copy_context().run,
                         _kind_task,
                         hub,
                         kind,
-                        model_inputs,
+                        inputs,
                         verify,
                         experience_lang,
                     )
@@ -658,7 +674,7 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=set(truncations))
+    _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=experience_cuts)
     drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
     result.update(

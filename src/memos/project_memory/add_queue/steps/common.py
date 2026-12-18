@@ -80,6 +80,7 @@ class StepContext:
     clock: Callable[[], datetime] = _utcnow
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
+    experience_extra_budget: int = 2_048
 
     @property
     def dim(self) -> int:

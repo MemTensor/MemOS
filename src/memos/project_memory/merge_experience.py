@@ -228,23 +228,29 @@ def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> l
 
 
 def _merge_batch(
-    hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str
+    hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str, quote: str | None
 ) -> list[dict]:
     ids = {candidate.id for candidate in batch}
     try:
-        return _validate_batch(experience.merge(hub, card, batch, lang=lang), ids)
+        return _validate_batch(experience.merge(hub, card, batch, lang=lang, quote=quote), ids)
     except ModelError:
-        return _validate_batch(experience.merge(hub, card, batch, lang=lang), ids, retry=True)
+        return _validate_batch(
+            experience.merge(hub, card, batch, lang=lang, quote=quote), ids, retry=True
+        )
 
 
 def _merge_replies(
-    hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
+    hub: ModelHub,
+    card: ExperienceCard,
+    candidates: list[ExperienceCard],
+    *,
+    quote: str | None = None,
 ) -> list[dict]:
     if not candidates:
         return [{"action": EXP_ADD}]
     lang = experience.card_language(card)
     if len(candidates) <= _BATCH_SIZE:
-        return _merge_batch(hub, card, candidates, lang)
+        return _merge_batch(hub, card, candidates, lang, quote)
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
         futures = [
             pool.submit(
@@ -254,6 +260,7 @@ def _merge_replies(
                 card,
                 candidates[i : i + _BATCH_SIZE],
                 lang,
+                quote,
             )
             for i in range(0, len(candidates), _BATCH_SIZE)
         ]
@@ -302,7 +309,25 @@ def _prepare_experience(
     )
     if experience_prefilter_enabled():
         candidates = _relevant_cards(hub, card, candidates)
-    replies = _merge_replies(hub, card, candidates)
+    reference = draft["source_refs"][0]
+    source_quote = draft.get("quote") or ""
+    redacted = experience.redact(source_quote)
+    # S2 resolves the quote to an original span. Check its coordinates before
+    # allowing the redacted text to support a correction, never as validation.
+    start = reference.get("start")
+    quote = None
+    if (
+        status == EXP_CANDIDATE
+        and redacted
+        and redacted.replace("[REDACTED:secret]", "").strip()
+        and reference.get("message_id")
+        and reference.get("source_path")
+        and isinstance(start, int)
+        and start >= 0
+        and reference.get("end") == start + len(source_quote)
+    ):
+        quote = redacted
+    replies = _merge_replies(hub, card, candidates, quote=quote)
     by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
     # A plain add reports a miss in one batch. An evidence veto requires a separate
@@ -319,7 +344,7 @@ def _prepare_experience(
             merged = {
                 key: experience.redact(val) for key, val in merged.items() if isinstance(val, str)
             }
-        action, guard_reason = experience.guard(action, card, target, merged)
+        action, guard_reason = experience.guard(action, card, target, merged, quote=quote)
         if action == EXP_ADD and target is not None:
             # A blocked edit is not a claim that the target is wrong.
             blocked = guard_reason
@@ -334,12 +359,11 @@ def _prepare_experience(
     missed = not operations and not draft.get("committed_entry_ids")
     if missed or (separate and not any(op[0] == "add_opposed" for op in operations)):
         operations.append((EXP_ADD, None, None, blocked))
-    reference = draft["source_refs"][0]
     author = draft["authors"][0]
     evidence = {
         "message_id": reference["message_id"],
         "chat_time": draft["chat_time"],
-        "content": experience.redact(draft["quote"]),
+        "content": redacted,
         "user_ids": _submitters(draft, reference["message_id"]),
         "role": "assistant" if draft.get("origin") == "delegated" else "user",
     }
@@ -357,7 +381,7 @@ def _prepare_experience(
             Msg(
                 id=reference["message_id"],
                 role=ROLE_MEMBER,
-                text=draft["quote"],
+                text=source_quote,
                 chat_time=draft["chat_time"],
                 user_id=author,
             ),

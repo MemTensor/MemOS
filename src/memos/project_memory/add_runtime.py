@@ -59,6 +59,7 @@ class RuntimeSettings:
     formation_count: int = 10
     formation_interval: int = 7200
     input_budget: int = 12_000
+    experience_extra_budget: int = 2_048
 
     @classmethod
     def from_env(cls) -> RuntimeSettings:
@@ -109,6 +110,7 @@ class EpisodeAddRuntime:
             embedder=self.embedder,
             embedding_model_id=embedding_model_id,
             input_budget=self.settings.input_budget,
+            experience_extra_budget=self.settings.experience_extra_budget,
             formation_count=self.settings.formation_count,
             formation_interval=self.settings.formation_interval,
             clock=lambda: self.now(),
