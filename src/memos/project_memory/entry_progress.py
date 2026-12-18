@@ -31,6 +31,7 @@ def _mark_committed(
     failed_ids: set[str],
     written: dict | None = None,
     failed_entries: set[str] | None = None,
+    required: set[str] | None = None,
 ) -> dict:
     """Mark every plan draft except the failed ones as committed (S2 only repairs those)."""
     for topic, episode in [
@@ -55,6 +56,7 @@ def _mark_committed(
                 committed = set(draft.get("committed_entry_ids", ()))
                 draft["committed_entry_ids"] = sorted(committed | (entries - failed))
                 draft["retry_entry_ids"] = sorted(failed)
+                draft["required_entry_ids"] = sorted(failed & (required or set()))
     return plan
 
 
@@ -66,7 +68,13 @@ def advance_plan(plan: dict, changes: dict, failures: list[dict]) -> dict:
         from .add_commit import EpisodeFenceError
 
         raise EpisodeFenceError("Missing source for failed entry")
-    _mark_committed(plan, {d["draft_id"] for d in drafts}, written, failed)
+    _mark_committed(
+        plan,
+        {d["draft_id"] for d in drafts},
+        written,
+        failed,
+        {k for f in failures for k in f.get("required", [])},
+    )
     for a in plan.get("assignments", []):
         a["overview_done"] = a["topic"]["id"] not in changes.get("pending_overviews", [])
         a.pop("metadata", None)

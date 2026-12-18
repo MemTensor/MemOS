@@ -47,3 +47,51 @@ def test_only_changed_family_is_retried(monkeypatch):
     entry_groups.apply_groups(Mock(), "s", batch, {}, {}, failed)
     assert applied == ["a", "c"]
     assert failed[0]["entry_ids"] == ["b"]
+
+
+def test_stale_deletion_and_opposition_do_not_split_or_revive():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from memos.project_memory.entry_groups import fence_lanes
+
+    cur = Mock()
+    cur.fetchall.return_value = [
+        {
+            "id": k,
+            "topic_ids": ["t"],
+            "space_id": "s",
+            "version": 2,
+            "status": 0,
+            "entry_type": "experience",
+        }
+        for k in ["obsolete", "remove"]
+    ]
+    update = SimpleNamespace(
+        topic_id="t",
+        delete_entry_ids=["remove"],
+        upsert_entries=[
+            SimpleNamespace(id=k, entry_type="experience")
+            for k in ("gone", "obsolete", "opposed", "independent")
+        ],
+    )
+    edits = [
+        {
+            "topic": {"id": "t"},
+            "basis": {
+                "experiences": [{"id": k, "row_version": 1} for k in ["gone", "obsolete", "remove"]]
+            },
+        }
+    ]
+    changes = {
+        "space_id": "s",
+        "draft_entries": {"d": {"kind": "experience", "entries": ["obsolete", "opposed"]}},
+    }
+    failures = fence_lanes(cur, changes, edits, [update])
+    assert [e.id for e in update.upsert_entries] == ["independent"]
+    assert not update.delete_entry_ids
+    assert {frozenset(f["entry_ids"]) for f in failures} == {
+        frozenset(["gone"]),
+        frozenset(["obsolete", "opposed"]),
+        frozenset(["remove"]),
+    }
