@@ -32,3 +32,24 @@ def test_judge_instructions_are_english_and_keep_fixed_answers():
     system, user = split_prompt(JUDGE_LLM)
     assert all(token in system for token in ("noul", "yes", "no", "unsure", "choice", "criteria"))
     assert "{state}" in user and "{questions}" in user
+
+
+def test_timeline_and_repair_share_language_and_evidence_requirements():
+    from memos.project_memory.extract import timeline
+    from memos.project_memory.extract.repair import repair_draft
+
+    class Capture:
+        def write(self, scope, prompt, inputs):
+            assert scope == "draft.repair"
+            self.prompt = prompt
+            return {}
+
+    hub = Capture()
+    repair_draft(hub, {"kind": "timeline"}, "quote_not_found")
+    for template in (timeline.prompt({"timeline_limit": "90"}), hub.prompt):
+        assert not re.search("[一-龥]", template)
+        system, user = split_prompt(template)
+        assert user == "{inputs}"
+        assert "language of the user's input" in system
+        assert "timeline_conditional_rule" in system
+        assert "Never translate quote" in system

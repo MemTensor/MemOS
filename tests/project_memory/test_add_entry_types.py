@@ -46,7 +46,7 @@ def test_entry_types_are_read_once_and_overridable(monkeypatch):
 
 # ---------- extraction ----------
 _DECISION_RULE = "decision 只记范围内的规则"
-_TIMELINE_RULE = "timeline 只记这一段里重要的状态变化"
+_TIMELINE_RULE = "Record only significant state changes"
 _EXPERIENCE_RULE = "从本窗口的 episode 中抽取可复用的 experience 草稿"
 _RULES = {"decision": _DECISION_RULE, "timeline": _TIMELINE_RULE, "experience": _EXPERIENCE_RULE}
 
@@ -58,11 +58,14 @@ def test_the_prompt_only_asks_for_enabled_types(disabled):
     for kind, rule in _RULES.items():
         assert (rule in prompt) == (kind in enabled)
     lines = prompt.splitlines()
-    limits = [line for line in lines if line.startswith("content 字数上限")]
-    kinds = [line for line in lines if line.startswith("kind 是")]
+    limits = [line for line in lines if line.startswith(("content 字数上限", "Content limit for"))]
+    kinds = [line for line in lines if line.startswith(("kind 是", "kind is"))]
     shared = enabled - {"experience"}
     assert len(limits) == len(kinds) == len(shared)
-    assert all(any(line.startswith(f"kind 是 {kind}") for line in kinds) for kind in shared)
+    assert all(
+        any(line.startswith((f"kind 是 {kind}", f"kind is {kind}")) for line in kinds)
+        for kind in shared
+    )
     assert ("content 最多" in prompt) == ("experience" in enabled)
     assert all(disabled not in line for line in limits + kinds)
 

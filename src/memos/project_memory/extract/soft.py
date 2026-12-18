@@ -29,17 +29,24 @@ _QUOTE_SCOPE = "episode.quote.semantic"
 _CONTENT_SCOPE = "episode.content.witnessed"
 _VALIDATION_SCOPE = "episode.experience.validation"
 
-_QUOTE_QUESTION = """材料里给出的消息是否在表达下面这句引文的意思？措辞、标点、语序可以不同，
-说的是同一件事就算。引文：{quote}"""
+_QUOTE_QUESTION = """Does the supplied message express the meaning of the following quote?
+Allow differences in wording, punctuation and word order if the substance is the same.
+Quote: {quote}"""
 
-_CONTENT_QUESTION = """结论里出现了见证材料没有直接写出的取值：{missing}。
-见证材料是否支持这些取值？同一取值的不同写法算支持，例如 500ms 与 500 ms、1.0 与 1、全角与半角标点。
-结论：{content}"""
+_CONTENT_QUESTION = """The conclusion includes values absent from the literal evidence: {missing}.
+Does the evidence support them? Accept equivalent forms such as 500ms and 500 ms, 1.0 and 1,
+or full-width and half-width punctuation.
+Conclusion: {content}"""
 
-_TIMELINE_QUOTE_QUESTION = """消息与引文是否报告同一对象、同一阶段和相同范围的结果？只允许不改变事实的表述差异。计划与完成、提交与合并、局部与全部不等价。引文：{quote}"""
+_TIMELINE_QUOTE_QUESTION = """Do the message and quote report the same result for the same
+object, stage and scope? Allow wording differences only if facts are preserved. Distinguish
+plans and completion, submission and merge, partial and full results.
+Quote: {quote}"""
 
-_TIMELINE_CONTENT_QUESTION = """结论中需要核对的取值为 {missing}。见证材料是否支持这些值属于该对象的这次结果？只接受相同含义的写法差异。别的对象、历史值、计划值或不同验证范围不能作为依据。
-结论：{content}"""
+_TIMELINE_CONTENT_QUESTION = """Does the evidence support these values for this object's
+specific result: {missing}? Accept equivalent wording only. Exclude other objects,
+historical or planned values and results with a different verification scope.
+Conclusion: {content}"""
 
 _VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{validation}
 请核对本条做法、适用条件和实际结果。只有对应的执行结果或明确确认才能作证。
@@ -82,7 +89,7 @@ def quote_meaning(
             "type": "choice",
             "question": decision_prompts.QUOTE_FIELD
             if decision
-            else "这句引文出自材料的哪个字段？",
+            else "Which field in the material contains the quote?",
             "criteria": {pointer: text[:200] for pointer, text in fields},
         },
     }
@@ -155,7 +162,7 @@ def content_witnessed(
             "faithful": noul(
                 decision_prompts.SUPPORTED_VALUES.format(missing=", ".join(missing or []))
                 if kind == "decision" and all_decisions()
-                else question.format(missing="、".join(missing or []), content=content[:800])
+                else question.format(missing=", ".join(missing or []), content=content[:800])
             )
         },
     )
