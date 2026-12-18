@@ -48,6 +48,8 @@ def plan_with(*ids):
     b["topic"]["id"] = "B"
     b["topic"]["experiences"] = b["topic"]["experiences"][:1]
     plan["assignments"].append(b)
+    # These S4 tests exercise an explicitly shared experience selected by S3.
+    plan["entry_routes"] = {"draft": ["A", "B"]}
     return plan
 
 

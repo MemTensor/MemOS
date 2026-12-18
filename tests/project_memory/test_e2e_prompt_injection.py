@@ -205,12 +205,12 @@ def _check(hub, expected_scopes):
     problems = []
     for rec in writes:
         scope, prompt = rec["scope"], rec["prompt"]
-        if prompt.count("[用户]") > 1:
-            problems.append(f"{scope}: 多个 [用户] 标记")
+        if max(prompt.count("[用户]"), prompt.count("[user]")) > 1:
+            problems.append(f"{scope}: 多个 user 标记")
         expected_sys, expected_user = _expected(rec)
         if (rec["system"], rec["user"]) != (expected_sys, expected_user):
             problems.append(f"{scope}: 实际发送内容与渲染结果不一致")
-        if prompt.lstrip().startswith("[系统]") and not expected_sys:
+        if prompt.lstrip().startswith(("[系统]", "[system]")) and not expected_sys:
             problems.append(f"{scope}: system 段为空")
         if not expected_user:
             problems.append(f"{scope}: user 段为空")

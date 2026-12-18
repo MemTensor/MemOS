@@ -28,7 +28,7 @@ from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
 from .config import all_decisions, experience_topic_mode
 from .entry_recall import recall_entries
-from .merge_timeline import routed_assignments
+from .entry_routing import routed_assignments
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -108,6 +108,7 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
     `recall_topics`, so S4 can revise an entry that belongs to another Topic.
     """
     out = deepcopy(plan)
+    out["assignments"] = routed_assignments(out)
     ids = [assignment["topic"]["id"] for assignment in out["assignments"]]
     # The temporary group participates in Space recall, never in Topic loading or binding.
     staged = out.get("staging_episode")
@@ -174,7 +175,7 @@ def _attach_recall(
         topic_id = assignment["topic"]["id"]
         recalled: dict[str, list[str]] = {}
         for episode in assignment["episodes"]:
-            # An Episode may be filed under several Topics; its entries live under all of them.
+            # Decision recall uses this draft's assigned Topics, plus Space-wide hits.
             scope = (
                 list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
                 if topic_id
@@ -224,7 +225,7 @@ def _attach_recall(
                         schema=schema,
                         space_id=space,
                         draft=draft,
-                        topic_ids=scope,
+                        topic_ids=plan.get("entry_routes", {}).get(did, scope),
                         episode=episode,
                         query_vector=vectors.get(did),
                     )
@@ -322,7 +323,7 @@ def _plan_view(plan: dict) -> None:
     created = set((plan.get("attachment") or {}).get("created_topic_ids") or [])
     groups: list[dict] = []
     updates: dict[str, dict] = {}
-    for assignment in routed_assignments(plan):
+    for assignment in plan["assignments"]:
         topic = assignment["topic"]
         topic_id = topic["id"]
         episodes = assignment["episodes"]
@@ -398,6 +399,12 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
         return out
     ids, created = _attach_topics(cur, out, episodes)
+    # Validate complete drafts first. Persist only the selected copies so partial retries
+    # cannot recover a draft from an unrelated Topic.
+    out["assignments"] = routed_assignments(out)
+    for field in ("timeline_routes", "entry_routes"):
+        if field in out:
+            out[field] = {did: [ids[t] for t in targets] for did, targets in out[field].items()}
     _bind(cur, out, ids, created, carrier_id)
     out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
     _plan_view(out)
