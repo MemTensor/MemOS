@@ -137,6 +137,11 @@ def _decision_item(entry: Decision) -> dict:
                 "user_ids": list(card.user_ids),
                 "reason": card.reason or "",
                 "source": _card_source(card.source),
+                **(
+                    {"sources": [_card_source(s) for s in card.member_sources]}
+                    if card.confirmations
+                    else {}
+                ),
                 "change_source": _card_source(card.change_source),
             }
             for seq, card in enumerate(entry.history, 1)

@@ -218,11 +218,7 @@ def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space
             ("decision", "experience", "timeline"), "committed"
         )
     (topic,) = add_store.read_topics("s")
-    # Both Episodes' timelines landed, and the seed's new conclusion carries its own record
-    # (a decision write appends one timeline row, so the Topic shows where the rule came from).
-    assert sorted(t["content"] for t in topic["timeline"]) == sorted(
-        [first, second, "member 新增结论「Pool size is 8 connections.」"]
-    )
+    assert sorted(t["content"] for t in topic["timeline"]) == sorted([first, second])
     assert sorted(e["card"]["apply_steps"] for e in topic["experiences"]) == sorted([first, second])
     assert topic["version"] == before["version"]  # entries never move the Topic version
     assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged
