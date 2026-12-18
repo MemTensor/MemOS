@@ -34,7 +34,7 @@ from .merge_common import _extend, _identity
 from .merge_decision import _prepare_decision
 from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
-from .prompts import OUTPUT_LANGUAGE
+from .prompts import TOPIC_LANGUAGE
 from .types import as_list, time_key
 
 
@@ -87,9 +87,9 @@ Use at most {summary_limit} units for summary and at most {description_limit} un
 Each Chinese character or English word counts as one unit. Never add detail just to fill space.
 
 """
-    + OUTPUT_LANGUAGE
-    + """Apply this to both summary and description. Use the language of the user request reflected
-in the latest relevant Episode summary. Ignore product names and quotations when choosing it.
+    + TOPIC_LANGUAGE
+    + """Apply this to both summary and description. The sample comes from the latest relevant
+Episode with user prose. Ignore product names and quotations when choosing the language.
 If the language changes, rewrite still-valid text in the user's current language. This overrides
 verbatim reuse. If uncertain, retain the language of the existing overview. Preserve proper names.
 
@@ -588,6 +588,11 @@ def _metadata_inputs(
         "previous_summary": take(topic.get("topic_summary")),
         "previous_description": take(topic.get("topic_description")),
     }
+    sample = next(
+        (ep["user_language_sample"] for ep in ordered if ep.get("user_language_sample")), ""
+    )
+    if excerpt := take(sample):
+        inputs["user_language_sample"] = excerpt
     if topic.get("deliverable"):
         inputs["deliverable"] = topic["deliverable"]
     for ep in ordered[1:]:
