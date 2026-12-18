@@ -202,6 +202,13 @@ def _prepare_decision(
             homes[row["id"]] = home
     # Only conclusions about the same matter are worth comparing; an explicit no drops one
     # before the comparison, so a sibling rule is never mistaken for a revision.
+    if item.get("retry_entry_ids"):
+        pending = set(item["retry_entry_ids"]) - set(item.get("committed_entry_ids", ()))
+        candidates = {k: v for k, v in candidates.items() if k in pending}
+        if not candidates or set(item.get("required_entry_ids", ())) - candidates.keys():
+            from .add_merge import VersionConflictError
+
+            raise VersionConflictError("Decision retry target no longer available")
     prior = _relevant_decisions(hub, draft, list(candidates.values()))
     kept = {candidate.id for candidate in prior}
     candidates = {key: value for key, value in candidates.items() if key in kept}

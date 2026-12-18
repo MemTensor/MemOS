@@ -1,7 +1,7 @@
 """PostgreSQL writes of one prepared Episode result and its read projection.
 
-New plans arrive with Stage 3's durable Topic assignments. Stage 4 publishes their Entry
-changes and receipt together, preserving independently written Topic metadata.
+Stage 4 publishes Entry changes and the receipt together for assigned and unfiled
+Episodes, preserving independently written Topic metadata.
 `commit_changeset` runs in the caller's stage transaction, after the queue's advance_job
 checked the job's lease; stored ownership, the Space clear time and source witnesses fence it.
 Attached plans commit through the writer's entry lanes (design figure 15): no topics.version
@@ -53,6 +53,7 @@ from .add_store import (
 from .config import all_decisions
 from .decision_evidence import assistant_precedes, member_support
 from .decision_status import apply_status
+from .entry_groups import fence_lanes
 from .types import time_key
 
 
@@ -239,7 +240,7 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         for u in changes["staged_updates"]
         if u["status"] == "moved" and u["episode_id"] in scoped
     ]
-    if not moved or changes.get("decision_batch"):
+    if not moved or changes.get("decision_batch") or all_decisions():
         return
     decisions = {
         entry.id: (update.topic_id, entry)
@@ -316,7 +317,52 @@ def _write_topics(
     creates = [edit for edit in edits if edit["expected_version"] is None]
     # Attached plans commit their entries by lanes, without the Topic version fence, and the
     # summary and description S3 put in the plan.
-    lanes = bool(changeset.get("attachment"))
+    lanes = bool(changeset.get("attachment") or unfiled)
+    if lanes:
+        for edit in updates:
+            tid = edit["topic"]["id"]
+            base = committed.get(tid)
+            if not base:
+                raise EpisodeFenceError("Missing attached Topic")
+            # A recalled Topic can carry a new vector without proposing any header text.
+            # Never install that vector after a concurrent edit to any of its inputs.
+            old = edit.get("basis") or edit["topic"]
+            renamed = old.get("topic_name") != base.get("topic_name")
+            if "metadata_basis" not in edit and (
+                renamed or metadata_basis(old) != metadata_basis(base)
+            ):
+                edit.pop("embedding", None)
+                edit["overview_done"] = True
+                continue
+            stale = "metadata_basis" in edit and (
+                renamed or edit["metadata_basis"] != metadata_basis(base)
+            )
+            if (
+                base.get("extra", {}).get("topic_embedding_model_id")
+                or base.get("embedding_model_id")
+            ) and not edit.get("embedding_model_id"):
+                edit.pop("embedding", None)
+            if "metadata_basis" in edit and "EMBEDDING_UNAVAILABLE" in changeset.get(
+                "warnings", []
+            ):
+                edit["metadata_failed"] = True
+            missing = (
+                base.get("embedding")
+                and not edit.get("embedding")
+                and metadata_basis(base) != metadata_basis(edit["topic"])
+            )
+            if stale or missing or edit.get("metadata_failed"):
+                changeset.setdefault("pending_overviews", []).append(tid)
+                edit.pop("embedding", None)
+                edit["overview_done"] = True
+    if unfiled:
+        for edit in edits:
+            if (
+                edit["topic"]["id"] not in changeset["recalled_topic_ids"]
+                or edit["episode_ids"] != [changeset["episode_id"]]
+                or edit["expected_version"] is None
+            ):
+                raise EpisodeFenceError("Unfiled draft exceeds its recalled Topics")
     change_set = TopicChangeSet(
         space_id=space,
         accept_time=aware_time(accept_time),
@@ -330,8 +376,12 @@ def _write_topics(
         ],
         updates=[_update(cursor, committed, edit, lanes=lanes) for edit in updates],
     )
-    failures: list[dict] = []
+    failures: list[dict] = [
+        *changeset.get("model_failures", ()),
+        *changeset.get("deferred_failures", ()),
+    ]
     if lanes:
+        failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates, committed))
         _file_staged_decisions(cursor, changeset, scoped, change_set)
     try:
         results = write_change_set(
@@ -354,15 +404,51 @@ def _write_topics(
     for edit in unfiled:
         # A staged Episode's entries: first-class rows with an empty topic_ids, written now so
         # the conclusions and lessons are readable and recallable before Formation.
-        create = build_create(edit["topic"], vectors=edit.get("item_embeddings"))
+        blocked_rows = {k for f in failures for k in f["entry_ids"]}
+        topic = {**edit["topic"]}
+        for field in ("experiences", "decisions"):
+            topic[field] = [r for r in topic.get(field, []) if r["id"] not in blocked_rows]
+        create = build_create(topic, vectors=edit.get("item_embeddings"))
         write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
+    if batch := changeset.get("decision_batch"):
+        # The ordinary writer ranked its Topics before the Space-wide changes.
+        # A replacement may also retire an entry in a different Topic.
+        if batch.get("grouped"):
+            from .entry_groups import apply_groups
+
+            affected = apply_groups(cursor, space, batch, ids, scoped, failures)
+        else:
+            affected = apply_status(cursor, space, batch, ids, scoped)
+        if affected:
+            refresh_topic_ranks(cursor, sorted(affected), current_schema(cursor))
+    blocked = set(changeset.get("pending_overviews", []))
+    failed_ids = {key for f in failures for key in f["entry_ids"]}
+    failed_episodes = {
+        item.get("episode_id")
+        for item in changeset.get("draft_entries", {}).values()
+        if failed_ids.intersection(item["entries"])
+    }
     for edit in edits:
+        tid = edit["topic"]["id"]
+        base = committed.get(tid, {})
+        if (
+            base.get("created_by_episode_id")
+            and not base.get("committed_at")
+            and tid not in (changeset.get("attachment") or {}).get("created_topic_ids", [])
+        ):
+            blocked.add(tid)
+        if failed_episodes.intersection(edit["episode_ids"]):
+            blocked.add(edit["topic"]["id"])
         vector = edit.get("embedding")
         model = edit.get("embedding_model_id") if vector is not None else None
         marks = {"last_commit_key": key, "embedding_model_id": model}
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
             marks["deliverable"] = edit["topic"].get("deliverable")
+        if failures and edit.get("item_embeddings"):
+            edit["item_embeddings"] = {
+                k: v for k, v in edit["item_embeddings"].items() if k not in failed_ids
+            }
         if lanes and edit["expected_version"] is not None:
             marks["embedding_model_id"] = _entry_vector_model(
                 cursor, edit, committed[edit["topic"]["id"]]
@@ -370,13 +456,14 @@ def _write_topics(
             if vector is not None:
                 # The header vector was written with the entries, under the same model.
                 marks["topic_embedding_model_id"] = model
-        mark_topics(cursor, [ids[edit["topic"]["id"]]], marks)
-    if batch := changeset.get("decision_batch"):
-        # The ordinary writer ranked its Topics before the Space-wide changes.
-        # A replacement may also retire an entry in a different Topic.
-        affected = apply_status(cursor, space, batch, ids, scoped)
-        if affected:
-            refresh_topic_ranks(cursor, sorted(affected), current_schema(cursor))
+        mark_topics(
+            cursor,
+            [ids[edit["topic"]["id"]]],
+            marks,
+            committed=edit["topic"]["id"] not in blocked
+            and edit["topic"]["id"] not in changeset.get("recalled_topic_ids", []),
+        )
+    changeset["blocked_topics"] = sorted(blocked)
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -435,7 +522,7 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise VersionConflictError("A target Topic changed while preparing this Episode")
     # Both Add paths hold the Space lock. A changed overview must be regenerated
     # outside the transaction; unrelated entry writes do not invalidate this proposal.
-    if "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
+    if not lanes and "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
         raise VersionConflictError("Topic overview changed before commit")
     vectors = edit.get("item_embeddings")
     if lanes and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
@@ -450,6 +537,8 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         embedding=edit.get("embedding"),
         keep_new_ids=lanes,
     )
+    if lanes and edit.get("overview_done"):
+        update.topic_summary = update.topic_description = update.embedding = None
     if lanes and not vectors:
         _retain_vectors(cursor, update)
     return update
@@ -623,8 +712,13 @@ def _finalize_episode(
         "created_topic_ids": [ids[t] for t in changes["created_topic_ids"] if t in ids] or created,
         "warnings": list(dict.fromkeys([*episode.get("warnings", []), *changes["warnings"]])),
     }
+    if not linked and changes.get("staging"):
+        merged = set(episode["result"].get("merged_draft_ids", []))
+        merged.update(changes.get("merged_draft_ids", []))
+        if merged:
+            receipt["merged_draft_ids"] = sorted(merged)
     persist: dict[str, Any] = {"receipt": receipt}
-    if changes.get("lanes") and linked:
+    if changes.get("lanes"):
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
         persist["lanes"] = changes["lanes"]
     stage = changes["staging"]
@@ -635,6 +729,9 @@ def _finalize_episode(
             "reason": stage["reason"],
             "at": now.isoformat(),
             "attempts": update.get("attempts", 0),
+            # A concurrent Formation can advance the Space clock past this S4 commit.
+            # Only _write_staged_updates for a batch containing this Episode clears it.
+            "awaiting_formation": not update,
             "moved_to": None,
         }
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
@@ -690,7 +787,7 @@ def _receipt_moved(
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
-    """A new Formation version; Episodes staged at or before `now` are no longer counted."""
+    """Advance the Formation version and the interval clock for this Space."""
     cursor.execute(sql.ADVANCE_FORMATION, (now, space))
 
 
@@ -760,12 +857,23 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         _fence(scope, row["accept_time"])
         _assert_witnesses(cursor, row)
     ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
+    if attached and changeset.get("pending_overviews"):
+        return _partial(
+            cursor, current["topic_plan"], changeset, failures, episode_id, "topic_plan"
+        )
     if attached:
         _receipt_moved(cursor, changeset, ids, now, skip=current["id"], failures=failures)
     else:
         _write_staged_updates(cursor, changeset, scoped, ids, now, skip=current["id"])
         if formation:
             _advance_formation(cursor, space, now)
+    if failures and changeset.get("merged_draft_ids"):
+        failed_ids = {eid for failure in failures for eid in failure.get("entry_ids", [])}
+        changeset["merged_draft_ids"] = [
+            did
+            for did in changeset["merged_draft_ids"]
+            if failed_ids.isdisjoint(changeset["draft_entries"][did]["entries"])
+        ]
     receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
     if failures:
         # The failed entries go back to the merge (Stage 2), with the rest already committed.
@@ -774,6 +882,26 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
             sql.MERGE_ORGANIZE_RESULT, (json_value({"entries_failed": failures}), episode_id)
         )
     return receipt
+
+
+def _partial(cursor, plan, changes, failures, owner, field, now=None):
+    from .entry_hot import registration
+    from .entry_progress import advance_plan
+
+    remaining = advance_plan(plan, changes, failures)
+    payload = {field: remaining}
+    if field == "formation_plan":
+        payload["s4_hot"] = registration(
+            changes, failures, changes.get("hot_until") or now.timestamp() + 1200
+        )
+    cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
+    return {
+        "topic_ids": [],
+        "entries_failed": failures,
+        "remaining_plan": remaining,
+        "pending_overviews": changes.get("pending_overviews", []),
+        "metadata_failed": any(e.get("metadata_failed") for e in changes["topics"]),
+    }
 
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
@@ -796,6 +924,13 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             completed = data.get("formation_entry_receipt") or {}
             if completed.get("key") == attachment["key"]:
                 return completed["result"]
+            if data.get("formation_run"):
+                token = changeset.get("formation_token")
+                cursor.execute(
+                    sql.FORMATION_HELD, (attachment["owner"], space, attachment["key"], token)
+                )
+                if not cursor.fetchone():
+                    raise VersionConflictError("Formation lost ownership")
             scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
         else:
             if scope["formation_version"] != formation["version"]:
@@ -813,8 +948,28 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         if attachment:
             # Detached Formation has no repair job. Its existing retry loop must re-read
             # stale rows before any temporary cards or receipts are removed.
-            if failures:
-                raise VersionConflictError("An entry changed during Formation")
+            if failures or changeset.get("pending_overviews"):
+                blocked = set(changeset["blocked_topics"])
+                destinations = {}
+                for edit in changeset["topics"]:
+                    tid = edit["topic"]["id"]
+                    if tid not in changeset.get("recalled_topic_ids", []):
+                        for eid in edit["episode_ids"]:
+                            destinations.setdefault(eid, set()).add(tid)
+                for eid, topics in destinations.items():
+                    if visible := sorted(topics - blocked):
+                        cursor.execute(sql.RECEIPT_MOVED, (visible, now, [eid]))
+                        if not topics.intersection(blocked):
+                            _drop_unfiled_entries(cursor, [eid])
+                return _partial(
+                    cursor,
+                    data["formation_plan"],
+                    changeset,
+                    failures,
+                    attachment["owner"],
+                    "formation_plan",
+                    now,
+                )
             _receipt_moved(cursor, changeset, ids, now, skip=None)
         else:
             _write_staged_updates(cursor, changeset, scoped, ids, now)

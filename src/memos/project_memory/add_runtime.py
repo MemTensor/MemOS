@@ -3,9 +3,9 @@
 Acceptance (`add_acceptance`) stores the messages and opens or closes Episodes; closed
 Episodes wait in `add_jobs` at stage 1 and the Add queue (`add_queue`, one Worker per stage)
 claims and runs them stage by stage: S1 segment, S2 extract, S3 topics, S4 entries. The timer
-closes due Episodes (`close_due_episodes`) and runs Formation for quiet Spaces whose staged
-Episodes waited past the interval; `flush` closes a Space's open Episodes now, waits for
-in-flight stages and forces Formation (dev and eval).
+closes due Episodes (`close_due_episodes`) and scans for Spaces whose completed staged
+Episodes reach the count or time threshold. `flush` closes a Space's open Episodes now,
+waits for in-flight stages and forces Formation (dev and eval).
 
 The queue and the timer run only in processes with
 PROJECT_MEMORY_ADD_WORKER on (the default). Quiet-Space Formation runs one at a time per Space
@@ -26,10 +26,11 @@ from typing import TYPE_CHECKING, Any
 from memos.context.context import model_log_context
 from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
+from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import formation_due, organize_staged
-from .add_attachment import attach_formation, pending_formation_plans, refresh_topic_plan
+from .add_attachment import pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
@@ -37,6 +38,12 @@ from .add_merge import VersionConflictError, attach_metadata, prepare_merge
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_vectors import SourceVectors
+from .entry_budget import guarded
+from .entry_checkpoint import checkpoints
+from .entry_groups import refresh_candidates
+from .entry_hot import acquire, carry_deferred
+from .formation_run import FormationPlanning, FormationRun
+from .judge import ModelError
 
 
 if TYPE_CHECKING:
@@ -110,8 +117,6 @@ class EpisodeAddRuntime:
             embedder=self.embedder,
             embedding_model_id=embedding_model_id,
             input_budget=self.settings.input_budget,
-            formation_count=self.settings.formation_count,
-            formation_interval=self.settings.formation_interval,
             clock=lambda: self.now(),
             attachments=self.attachments,
         )
@@ -248,7 +253,7 @@ class EpisodeAddRuntime:
 
     # ---------- quiet-Space Formation ----------
     def form_due_spaces(self) -> list[dict[str, Any]]:
-        """Run Formation for quiet Spaces whose staged Episodes waited past the interval."""
+        """Resume interrupted Formation and run batches due by count or elapsed time."""
         results = []
         # An interrupted Formation may have attached its last staged Episode already.
         pending_spaces = [plan["space_id"] for plan in pending_formation_plans(self.store)]
@@ -305,7 +310,7 @@ class EpisodeAddRuntime:
             pending = pending_formation_plans(self.store, space_id)
             if pending:
                 for plan in pending:
-                    result = self._complete_formation(plan)
+                    result = self._complete_formation(plan, force=force)
                     if not result["ran"]:
                         break
                 return result
@@ -322,21 +327,38 @@ class EpisodeAddRuntime:
                 formation_interval=self.settings.formation_interval,
             ):
                 return {**outcome, "reason": "NOT_DUE"}
-            plan = organize_staged(
-                self.hub,
-                staged,
-                space,
-                self.store.read_topics(space_id),
-                now=now,
-                count_attempt=not force,
-            )
-            if plan["formation"] is None:
+            intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
+            if reason := intake.claim(force):
+                return {**outcome, "reason": reason}
+
+            def prepare():
+                proposal = organize_staged(
+                    self.hub,
+                    staged,
+                    space,
+                    self.store.read_topics(space_id),
+                    now=now,
+                    count_attempt=not force,
+                )
+                if proposal["assignments"]:
+                    proposal = attach_metadata(self.hub, proposal)
+                return proposal
+
+            success = False
+            try:
+                plan = guarded(prepare, lambda: None, 120)
+                if plan["formation"] is None:
+                    raise ModelError("Formation unavailable")
+                if plan["assignments"]:
+                    plan = intake.attach(plan)
+                success = True
+            except (ModelError, TimeoutError):
                 self._back_off(space_id)
+                logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
                 return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
-            if plan["assignments"]:
-                # The summary and description of each Topic, committed with the entries.
-                plan = attach_formation(self.store, attach_metadata(self.hub, plan))
-            return self._complete_formation(plan)
+            finally:
+                intake.finish(success)
+            return self._complete_formation(plan, force=force)
         except VersionConflictError:
             self._back_off(space_id, self.settings.scan_seconds * 5)
             return {**outcome, "reason": "FORMATION_CONFLICT"}
@@ -346,33 +368,86 @@ class EpisodeAddRuntime:
         finally:
             planning.release()
 
-    def _complete_formation(self, plan: dict) -> dict[str, Any]:
-        """Commit a Formation's Entries, resuming persisted assignments after a restart."""
+    def _prepare_formation(self, plan: dict) -> dict:
+        if plan.get("attachment"):
+            plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
+            plan = attach_metadata(self.hub, plan)
+        changeset = index_changeset(
+            prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
+            self.embedder,
+            self.store.dim,
+            model_id=self.embedding_model_id,
+        )
+        refresh_candidates(self.store, changeset)
+        return changeset
+
+    def _complete_formation(self, plan: dict, *, force: bool = False) -> dict[str, Any]:
         outcome = {"space_id": plan["space_id"], "ran": False}
-        for _ in range(3):
-            if plan.get("attachment"):
-                plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
-                plan = attach_metadata(self.hub, plan)
-            changeset = index_changeset(
-                prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
-                self.embedder,
-                self.store.dim,
-                model_id=self.embedding_model_id,
-            )
+        if not plan.get("attachment"):
+            committed = commit_formation(self.store, self._prepare_formation(plan))
+        else:
+            run = FormationRun(self.store, plan)
+            plan, reason = run.claim(force)
+            if reason:
+                return {**outcome, "reason": reason}
+            terminal = deferred_only = False
+            deferred = []
             try:
+                if not acquire(
+                    self.store,
+                    run.space,
+                    run.owner,
+                    run.token,
+                    run.hot,
+                    plan=plan,
+                    deferred=deferred,
+                ):
+                    run.release("VERSION_CONFLICT", deferred=True)
+                    return {**outcome, "reason": "FORMATION_RUNNING"}
+                with checkpoints(run.state["records"], run.persist):
+                    changeset = guarded(lambda: self._prepare_formation(plan), lambda: None, 120)
+                changeset["formation_token"] = run.token
+                changeset["hot_until"] = run.hot_until
+                carry_deferred(changeset, deferred)
                 committed = commit_formation(self.store, changeset)
+                if committed.get("remaining_plan"):
+                    deferred_only = bool(
+                        deferred
+                        and not committed.get("pending_overviews")
+                        and all(f.get("deferred") for f in committed["entries_failed"])
+                    )
+                    reason = (
+                        "MODEL_CALL_FAILED"
+                        if committed.get("metadata_failed") or changeset.get("model_failures")
+                        else "VERSION_CONFLICT"
+                    )
+            except LeaseLostError:
+                return {**outcome, "reason": "FORMATION_CONFLICT"}
             except VersionConflictError:
-                if not plan.get("attachment"):
-                    raise
-            else:
-                return {
-                    **outcome,
-                    "ran": True,
-                    **committed,
-                    "staged": len(plan["staged_updates"]),
-                    "rejected": plan["formation"].get("rejected", []),
-                }
-        raise VersionConflictError("Repeated concurrent Formation changes")
+                reason = "VERSION_CONFLICT"
+            except (EpisodeFenceError, DraftWitnessError):
+                reason = "FORMATION_REJECTED"
+                terminal = True
+            except (ModelError, TimeoutError):
+                reason = "MODEL_CALL_FAILED"
+            except (ConnectionError, ProjectDBError):
+                reason = "STORE_UNAVAILABLE"
+            except Exception as exc:
+                logger.warning("Formation preparation failed (%s)", type(exc).__name__)
+                reason = "PREPARE_FAILED"
+            if reason:
+                run.release(reason, terminal=terminal, deferred=deferred_only)
+                logger.warning(
+                    "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
+                )
+                return {**outcome, "reason": reason}
+        return {
+            **outcome,
+            "ran": True,
+            **committed,
+            "staged": len(plan["staged_updates"]),
+            "rejected": plan["formation"].get("rejected", []),
+        }
 
     def flush(
         self, space_id: str, conversation_id: str | None = None, *, wait_seconds: float = 0.0

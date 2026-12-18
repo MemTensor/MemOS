@@ -817,7 +817,10 @@ class RetrievalStore:
             return
         try:
             with self.db.savepoint(cur, budget(25)), self._evidence_cursor(cur) as evidence:
-                evidence.execute(sql.ENTRY_SIMILARITIES, (spaces, ids))
+                evidence.execute(
+                    sql.ENTRY_PAIR_SIMILARITIES,
+                    (spaces, ids),
+                )
                 similarities = {
                     tuple(sorted((pair["lhs"], pair["rhs"]))): pair["cosine"]
                     for pair in evidence
