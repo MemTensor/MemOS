@@ -143,6 +143,7 @@ class Worker:
                 "project_add",
                 stage_name(job.stage),
                 event="lease_lost",
+                applied=False,
                 episode_id=job.episode_id,
                 attempt=job.attempt,
             )
@@ -206,6 +207,7 @@ class Worker:
                 "project_add",
                 stage_name(job.stage),
                 event="lease_lost",
+                applied=False,
                 episode_id=job.episode_id,
                 attempt=job.attempt,
             )

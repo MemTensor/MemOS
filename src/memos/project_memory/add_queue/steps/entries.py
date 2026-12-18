@@ -113,14 +113,18 @@ class EntryStep(AddStep):
         failed = {eid for failure in failures for eid in failure.get("entry_ids", ())}
         written = result.data["changeset"].get("draft_entries", {})
         mapped = {eid for item in written.values() for eid in item["entries"]}
-        if (failures and not drafts) or failed - mapped or round_ >= MAX_ENTRY_RETRIES:
-            reason = "VERSION_CONFLICT" if drafts and not failed - mapped else "PREPARE_FAILED"
-            if pending:
-                reason = (
-                    "MODEL_CALL_FAILED" if receipt.get("metadata_failed") else "VERSION_CONFLICT"
-                )
-            if any(f.get("reason") == "model_call_failed" for f in failures):
-                reason = "MODEL_CALL_FAILED"
+        invalid = bool((failures and not drafts) or failed - mapped)
+        if invalid:
+            reason = "PREPARE_FAILED"
+        elif receipt.get("metadata_failed") or any(
+            f.get("reason") == "model_call_failed" for f in failures
+        ):
+            reason = "MODEL_CALL_FAILED"
+        elif all(f.get("reason") in {"version_conflict", "entry_not_in_topic"} for f in failures):
+            reason = "VERSION_CONFLICT"
+        else:
+            reason = "PREPARE_FAILED"
+        if invalid or round_ >= MAX_ENTRY_RETRIES:
             result.error = stage_error(job, reason, "项目记忆整理失败")
             return
         plan = receipt.get("remaining_plan") or _mark_committed(
@@ -136,7 +140,9 @@ class EntryStep(AddStep):
             for d in drafts
         ):
             target = AddStage.EXTRACT
+        result.data["retry_reason"] = reason
         retry = {
+            "reason": reason,
             "counts": attempts,
             "round": round_,
             "drafts": drafts,
