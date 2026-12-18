@@ -10,8 +10,8 @@ committed; without them the Episode stays staged), and the receipts of the moved
 
 The commit goes through the writer's entry lanes: other Episodes committing to the same Topic
 in the meantime (new timeline, experiences or decisions, its sources and anchors) are no
-conflict, and topics.version is not checked. Only an experience or decision row this merge
-replaces that changed since the read is a VersionConflictError: the stage fails and the job is
+conflict, and topics.version is not checked. A changed overview invalidates the generated text
+and raises VersionConflictError: the stage fails and the job is
 claimed again, which merges against the fresh rows (the third failure marks it failed). New
 entries have stable ids, so the retry writes the same rows. organize_result.lanes records
 which entry types were committed or skipped. A Topic deleted in the meantime ends the job
@@ -98,10 +98,8 @@ class EntryStep(AddStep):
         plan = episode["topic_plan"]
         if not plan:
             raise EpisodeFenceError("The Episode has no attached Topics")
-        if any("metadata" not in assignment for assignment in plan["assignments"]):
-            # A plan S3 stored before it generated the summary (an earlier release).
-            plan = attach_metadata(self.ctx.hub, plan)
         plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
+        plan = attach_metadata(self.ctx.hub, plan)
         changeset = index_changeset(
             prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),
             self.ctx.embedder,

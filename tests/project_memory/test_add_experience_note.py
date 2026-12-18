@@ -50,7 +50,7 @@ class Writer:
 
     @property
     def inputs(self):
-        """The extraction inputs; every kind and the summary see the same ones."""
+        """Extraction inputs by scope."""
         return [inputs for scope, inputs in self.calls if scope.startswith("episode.extract.")]
 
 
@@ -72,7 +72,7 @@ def test_only_assistant_notes_count():
 def test_notes_are_a_separate_input_and_not_fed_twice():
     writer = Writer([])
     extract_episode(writer, {"id": "ep"}, MESSAGES)
-    inputs = writer.inputs[0]
+    inputs = dict(writer.calls)["episode.extract.experience"]
     assert [(n["id"], n["message_id"], n["text"]) for n in inputs["experience_notes"]] == [
         ("n1", "reply", NOTE),
         ("n2", "reply", "重启前先 drain 队列"),
@@ -85,13 +85,14 @@ def test_notes_are_a_separate_input_and_not_fed_twice():
     assert any("experience_notes" in p and "<experience_note>" in p for p in writer.prompts)
 
 
-def test_without_experience_the_notes_stay_in_the_text():
+def test_without_experience_only_summary_retains_note_text():
     writer = Writer([])
     extract_episode(writer, {"id": "ep"}, MESSAGES, entry_types={"timeline"})
     inputs = writer.inputs[0]
     assert "experience_notes" not in inputs
     reply = next(row for row in inputs["episode"] if row["id"] == "reply")
-    assert NOTE in reply["content"]
+    assert NOTE not in reply["content"]
+    assert NOTE in dict(writer.calls)["episode.summary"]["episode"][1]["content"]
 
 
 def _experience(**extra):

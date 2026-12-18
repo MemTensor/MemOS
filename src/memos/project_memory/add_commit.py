@@ -43,7 +43,7 @@ from .add_evidence import message_witnesses, text_at
 from .add_layout import aware_time, current_schema, load_space_topics, mark_topics, vector_values
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
-from .add_merge import VersionConflictError
+from .add_merge import VersionConflictError, metadata_basis
 from .add_store import (
     PERSISTENT_KEYS,
     json_value,
@@ -248,7 +248,7 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         if entry.entry_type == "decision"
     }
     cursor.execute(sql.LOCK_STAGED_DECISIONS, (batch.space_id, moved))
-    renamed: dict[str, str] = {}
+    renamed: set[str] = set()
     destinations: dict[str, str] = {}
     for row in cursor.fetchall():
         eid = row["episode_id"]
@@ -274,14 +274,14 @@ def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: Topi
         if row["version"] != entry.version or own in renamed:
             raise VersionConflictError("A staged Decision changed before Formation")
         entry.id = row["id"]
-        renamed[own] = entry.id
+        renamed.add(own)
         destinations[entry.id] = topic_id
     if destinations:
-        _bind_staged_decisions(cursor, batch, destinations, renamed)
+        _bind_staged_decisions(cursor, batch, destinations)
 
 
 def _bind_staged_decisions(
-    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str], renamed: dict[str, str]
+    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str]
 ) -> None:
     # The lane writer updates these locked rows in place, retaining creation times.
     # S4 rebuilds the provisional history and conflicts from the original drafts.
@@ -289,13 +289,6 @@ def _bind_staged_decisions(
         sql.BIND_STAGED_DECISIONS,
         (list(destinations), list(destinations.values()), batch.space_id),
     )
-    for update in batch.updates:
-        for entry in update.upsert_entries:
-            if (
-                entry.entry_type == "timeline"
-                and (key := getattr(entry.extra, "derived_from", None)) in renamed
-            ):
-                entry.extra.derived_from = renamed[key]
 
 
 def _write_topics(
@@ -440,6 +433,10 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise VersionConflictError("The target Topic no longer exists")
     if not lanes and base["version"] != edit["expected_version"]:
         raise VersionConflictError("A target Topic changed while preparing this Episode")
+    # Both Add paths hold the Space lock. A changed overview must be regenerated
+    # outside the transaction; unrelated entry writes do not invalidate this proposal.
+    if "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
+        raise VersionConflictError("Topic overview changed before commit")
     vectors = edit.get("item_embeddings")
     if lanes and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
         # Unknown model vectors cannot be published under the previous model name.

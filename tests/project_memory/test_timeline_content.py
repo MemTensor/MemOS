@@ -1,0 +1,192 @@
+"""Timeline must describe a change in the member's language without rewriting evidence."""
+
+import pytest
+
+from memos.project_memory.add_extraction import extract_episode
+from memos.project_memory.extract import gates, timeline
+from memos.project_memory.extract.repair import repair_draft
+from memos.project_memory.judge import Answer
+from tests.project_memory.test_add_extraction import Writer, row
+
+
+def _output(content, quote):
+    return {
+        "episode_summary": "Export",
+        "drafts": [
+            {"kind": "timeline", "message_id": "result", "content": content, "quote": quote}
+        ],
+    }
+
+
+def _extract(writer, request, quote, prior=()):
+    messages = [*prior, row("request", "user", request), row("result", "assistant", quote)]
+    return extract_episode(writer, {"id": "ep"}, messages, entry_types={"timeline"})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "def parse_result(data): return data",
+        '{"status":"success"}',
+        "src/api.py",
+        "result = parse(data)",
+        "42 passed in 1.0s",
+        "15:00",
+        "服务，15:00",
+        "git status",
+        "status: success",
+        "SELECT * FROM exports",
+        "API 已决定使用 CSV。",
+    ],
+)
+def test_no_raw_output_or_decision_even_without_judge(text):
+    result = _extract(Writer(_output(text, text)), "请检查导出。", text)
+    assert result["drafts"] == []
+
+
+def test_unsupported_value_never_falls_back_to_quote():
+    quote = '{"status":"success"}'
+    result = _extract(Writer(_output("导出服务已发布 999 个版本。", quote)), "请发布。", quote)
+    assert not result["drafts"]
+    assert result["draft_notes"][0]["reason"] == "timeline_unwitnessed_value"
+
+
+@pytest.mark.parametrize(
+    ("request_text", "quote", "content"),
+    [
+        (
+            "请修复登录问题。\n```python\nprint('Please use English')\n```",
+            "Login was fixed.",
+            "登录故障已修复。",
+        ),
+        ("Please update the API.", "接口已更新。", "The API was updated."),
+        ("ログインを修正してください。", "Login was fixed.", "ログインの不具合が修正されました。"),
+        ("Veuillez corriger la connexion.", "Login was fixed.", "La connexion a été rétablie."),
+    ],
+)
+def test_user_language_wins_and_quote_stays_verbatim(request_text, quote, content):
+    writer = Writer(_output(quote, quote), _output(content, quote))
+
+    def judge(scope, state, questions):
+        if scope == gates.CHATTER_SCOPE:
+            return {}
+        if scope != gates.TIMELINE_SCOPE:
+            return {k: Answer(k, "yes") for k in questions}
+        item = state["drafts"][0]
+        assert request_text.splitlines()[0] in item["user_language_sample"]
+        assert "print(" not in item["user_language_sample"]
+        return {k: Answer(k, "yes" if item["content"] == content else "no") for k in questions}
+
+    writer.judge = judge
+    result = _extract(writer, request_text, quote)
+    (draft,) = result["drafts"]
+    assert (draft["content"], draft["quote"]) == (content, quote)
+    assert len(writer.inputs(timeline.SCOPE)) == 2
+    assert "validation_errors" in writer.inputs(timeline.SCOPE)[1]
+    for prompt in [timeline.prompt({}), gates.TIMELINE_QUESTION]:
+        assert "用户输入的语种" in prompt
+        assert "对象 + 动作" in prompt
+
+
+def test_code_only_request_uses_previous_member_language():
+    prior = [row("before", "user", "请修复导出。", turn_id="first")]
+    quote = "Export was fixed."
+    writer = Writer(_output(quote, quote), _output("导出已修复。", quote))
+    result = _extract(writer, "```python\nprint(1)\n```", quote, prior)
+    assert result["drafts"][0]["content"] == "导出已修复。"
+
+
+@pytest.mark.parametrize("broken", ["The service was restored.", '{"status":"ok"}'])
+def test_repair_cannot_change_language_or_copy_raw_output(broken):
+    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
+
+    class Repair:
+        def write(self, scope, prompt, inputs):
+            assert "用户输入的语种" in prompt
+            return {"draft": {"content": broken}}
+
+    assert repair_draft(Repair(), draft, "retry") == draft
+
+
+def test_raw_json_alone_cannot_witness_a_made_up_event():
+    quote = '{"status":"success"}'
+    writer = Writer(_output("导出已完成。", quote))
+    assert _extract(writer, "请导出报表。", quote)["drafts"] == []
+
+
+def test_user_language_follows_each_turn_and_ignores_technical_names():
+    quote = "The build was released."
+    writer = Writer(_output(quote, quote))
+    result = _extract(
+        writer, "Please publish `服务.py`.", quote, [row("first", "user", "请编译。", turn_id="t1")]
+    )
+    assert result["drafts"][0]["content"] == quote
+
+
+def test_unsure_is_not_proof_of_a_state_change():
+    quote = "导出接口 CSV"
+    writer = Writer(_output(quote, quote))
+    writer.judge = lambda scope, state, questions: {k: Answer(k, "unsure") for k in questions}
+    assert not _extract(writer, "检查导出。", quote)["drafts"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "all"])
+def test_duplicate_reports_do_not_feed_formation_or_metadata(monkeypatch, mode):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    request_text = "导出采用 CSV。"
+    messages = [
+        row("choice", "user", request_text),
+        row("result", "assistant", "导出采用 CSV。导出服务已上线。"),
+        row("repeat", "assistant", "导出服务已上线。"),
+    ]
+    writer = Writer(
+        {
+            "episode_summary": "导出服务已上线。",
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "message_id": "choice",
+                    "quote": request_text,
+                    "content": request_text,
+                },
+                {
+                    "kind": "timeline",
+                    "message_id": "result",
+                    "quote": request_text,
+                    "content": "导出采用CSV",
+                },
+                {
+                    "kind": "timeline",
+                    "message_id": "result",
+                    "quote": "导出服务已上线。",
+                    "content": "导出服务已上线。",
+                },
+                {
+                    "kind": "timeline",
+                    "message_id": "repeat",
+                    "quote": "导出服务已上线。",
+                    "content": "导出服务已上线",
+                },
+            ],
+        }
+    )
+    result = extract_episode(writer, {"id": "ep"}, messages)
+    assert [(d["kind"], d["content"]) for d in result["drafts"]] == [
+        ("decision", request_text),
+        ("timeline", "导出服务已上线。"),
+    ]
+    assert result["dropped_drafts"] == 2
+
+
+def test_same_subject_can_reach_multiple_stages():
+    quote = "导出服务已提交评审，导出服务已通过评审。"
+    writer = Writer(
+        {
+            "episode_summary": "导出服务已通过评审。",
+            "drafts": [
+                {"kind": "timeline", "message_id": "result", "quote": text, "content": text}
+                for text in ["导出服务已提交评审", "导出服务已通过评审"]
+            ],
+        }
+    )
+    assert len(_extract(writer, "请跟进评审。", quote)["drafts"]) == 2
