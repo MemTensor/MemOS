@@ -18,6 +18,7 @@ from memos.project_memory.add_evidence import text_at
 from memos.project_memory.config import all_decisions
 from memos.project_memory.decision_evidence import supporting_quotes
 from memos.project_memory.decision_prompts import GATE_QUESTIONS
+from memos.project_memory.extract.timeline_checks import quote_context
 from memos.project_memory.judge import answered_yes, noul
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
@@ -221,21 +222,25 @@ def keeps_experience(answers: dict[str, Answer], draft: dict) -> bool:
 
 # A progress entry is a change someone made, not a fact the Agent read.
 TIMELINE_QUESTION = """只看 drafts 中 id 为 `{draft_id}` 的候选。content 是否遵循用户输入的语种（参照 user_language_sample，忽略技术标识符，quote 可用不同语种），并按“对象 + 动作（+ 对象）”的自然语序陈述了 quote 能证明的已发生的交付或任务变化？
+结合引文前后的 before_quote、after_quote 检查引文有无省略条件。仅约定触发条件、假设结果、达到阈值但未报告执行，均不能证明动作发生。不要把“决定满足条件就暂停”写成“已暂停”。上下文只能限定引文，不能替代结果证据。
 初稿完成、正式评审、PR 提交、明确生效的局部暂停都可成立。若只是决定、采纳或复述规则，没有独立执行结果，答 no。相同对象有独立交付证据时可记交付。只有时间、代码、命令、日志、解析结果、计划、阅读发现、例行操作或把局部结果扩大到全局时答 no。证据不足答 unsure。"""
 
 
 def timeline_state(drafts: list[dict], samples: dict[str, str] | None = None) -> dict[str, Any]:
-    return {
-        "drafts": [
+    rows = []
+    for draft in drafts:
+        before, after = quote_context(draft)
+        rows.append(
             {
                 "id": draft["draft_id"],
                 "user_language_sample": (samples or {}).get(draft["draft_id"], ""),
                 "content": (draft.get("content") or "")[:400],
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
+                "before_quote": before,
+                "after_quote": after,
             }
-            for draft in drafts
-        ]
-    }
+        )
+    return {"drafts": rows}
 
 
 def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
@@ -250,4 +255,4 @@ def timeline_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
 def drop_timeline(answers: dict[str, Answer], draft: dict) -> bool:
     """An uncertain verdict is insufficient evidence of progress."""
     answer = answers.get(f"state_change:{draft['draft_id']}")
-    return answer is not None and not answer.is_yes
+    return answer is None or not answer.is_yes
