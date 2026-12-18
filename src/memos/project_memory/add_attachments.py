@@ -101,10 +101,11 @@ def vision_image_parser(llm: Any) -> ImageParse:
             "Use English if the request is empty."
         )
         check = (
-            "Check each item before returning. Write summary, key, value and every tag in the "
-            "user's language. Tags are ordinary words, not fixed enum values. Translate generic "
-            "tags such as image and icon into that language even for purely visual items. "
-            "Keep memory_type in English and preserve technical names such as PNG."
+            "Check each item against the wording of the User request above. "
+            "For an English request, write in English. For a Chinese request, write in Chinese. "
+            "For any other request, use its own language. Apply this to summary, key, value "
+            "and every tag. Include a nonempty tags array in every item, with natural keywords in that same language. "
+            "Only memory_type has fixed English values. Preserve technical names such as PNG."
         )
         items = parser.parse_fine(
             {"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
