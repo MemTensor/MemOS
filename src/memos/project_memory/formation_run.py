@@ -57,6 +57,7 @@ class FormationRun:
             return plan, None
 
     def _check(self, cur: Any) -> None:
+        cur.execute(sql.lock_add_job(), (self.owner,))
         cur.execute(
             sql.FORMATION_HELD, (self.owner, self.space, self.attachment["key"], self.token)
         )

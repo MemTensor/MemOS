@@ -91,6 +91,7 @@ def online(store: Any, job: Any, plan: dict) -> Iterator[None]:
     def persist(delta):
         records.update(delta)
         with store.transaction() as cur:
+            cur.execute(sql.lock_add_job(), (job.episode_id,))
             cur.execute(
                 sql.SAVE_ENTRY_CHECKPOINT,
                 (
