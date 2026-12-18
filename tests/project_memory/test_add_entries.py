@@ -337,6 +337,21 @@ def test_shared_experience_insert_and_repeated_updates(add_store, space):
             assert row["version"] == n + 1
             assert len(row["extra"]["sources"]) == n + 1
 
+    # Unfiled S4 can revise the shared card without claiming either of its Topics.
+    plan.pop("attachment")
+    ep["drafts"][0].update(draft_id="unfiled", quote="pool")
+    plan.update(assignments=[], staging_episode=ep, episode_id=ep["id"])
+    changes = prepare_merge(hub, refresh_topic_plan(add_store, plan))
+    assert changes["merged_draft_ids"] == ["unfiled"]
+    assert not changes["linked_topic_ids"]
+    with add_store.transaction() as cur:
+        _, _, failures = _write_topics(cur, changes, {}, "2026-12-10T00:00:00Z", "unfiled")
+        assert not failures
+        cur.execute("SELECT topic_ids,version FROM project_entries WHERE entry_type='experience'")
+        (shared,) = cur.fetchall()
+        assert set(shared["topic_ids"]) == {"A", "B"}
+        assert shared["version"] == 4
+
 
 def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
     from memos.project_memory.entry_recall import recall_entries
@@ -360,3 +375,52 @@ def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
                 experience_scope=group,
             )
             assert len(rows) == 12 and all(row["id"].startswith(prefix) for row in rows)
+
+
+def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
+    add_store, project_db, space, monkeypatch
+):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+    hub = _lane_hub()
+    write = hub.write.side_effect
+
+    def unassigned(scope, prompt, inputs):
+        if scope == "episode.assign":
+            return {"attachments": []}
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = unassigned
+    text = "Pool size is 8 connections."
+    ctx, ids, before = _two_attached(add_store, project_db, hub, text, text)
+    assert all(add_store.load_episode(eid)["topic_plan"]["staging_episode"] for eid in ids)
+    runs = _race(monkeypatch, project_db, ctx)
+    late = add_store.load_episode(runs[0][0])
+    assert late["stage"] == 2
+    assert late["organize_result"]["retry"]["drafts"][0]["kind"] == "decision"
+    drain(project_db, _all_steps(project_db, add_store, hub))
+    assert all(add_store.load_episode(eid)["outcome"] == "staged" for eid in ids)
+    assert len([c for c in hub.write.call_args_list if c.args[0] == "draft.repair"]) == 1
+    (topic,) = add_store.read_topics(space)
+    (decision,) = topic["decisions"]
+    assert decision["id"] == before["decisions"][0]["id"]
+    assert sorted(s["message_id"] for s in decision["sources"]) == ["t0", "t1", "t2"]
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT count(*) AS n FROM project_entries WHERE entry_type='decision'")
+        assert cur.fetchone()["n"] == 1
+    calls = sum(c.args[0] == "dec.update" for c in hub.write.call_args_list)
+    assert _runtime(add_store, project_db, hub, formation_count=2).form_space(space)["ran"]
+    assert sum(c.args[0] == "dec.update" for c in hub.write.call_args_list) == calls
+
+
+def test_partial_staging_repair_preserves_completed_drafts():
+    plan = {
+        "assignments": [],
+        "staging_episode": {"drafts": [{"draft_id": "ok"}, {"draft_id": "partial"}]},
+    }
+    entries_module._mark_committed(
+        plan, {"partial"}, {"partial": {"kind": "experience", "entries": ["a", "b"]}}, {"b"}
+    )
+    ok, partial = plan["staging_episode"]["drafts"]
+    assert ok["committed"] and not partial["committed"]
+    assert partial["committed_entry_ids"] == ["a"]
+    assert partial["retry_entry_ids"] == ["b"]

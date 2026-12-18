@@ -108,6 +108,10 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
     """
     out = deepcopy(plan)
     ids = [assignment["topic"]["id"] for assignment in out["assignments"]]
+    # The temporary group participates in Space recall, never in Topic loading or binding.
+    staged = out.get("staging_episode")
+    if staged:
+        out["assignments"] = [{"topic": {"id": None}, "episodes": [staged]}]
     queries = _recall_queries(out)
     vectors: dict[str, list[float]] = {}
     if embedder is not None and queries:
@@ -118,6 +122,8 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
         if fresh.keys() != set(ids):
             raise EpisodeFenceError("An attached Topic no longer exists in this Space")
         _attach_recall(cur, out, fresh, queries, vectors)
+    if staged:
+        out["staging_recall"] = out["assignments"].pop().get("recall", {})
     for assignment in out["assignments"]:
         assignment["topic"] = fresh[assignment["topic"]["id"]]
     return out
@@ -156,7 +162,9 @@ def _attach_recall(
         for episode in assignment["episodes"]:
             for draft in episode.get("drafts") or []:
                 if draft["kind"] == "experience" and not draft.get("committed"):
-                    assigned.setdefault(draft["draft_id"], []).append(assignment["topic"]["id"])
+                    targets = assigned.setdefault(draft["draft_id"], [])
+                    if tid := assignment["topic"]["id"]:
+                        targets.append(tid)
     if assigned:
         plan["experience_mode"] = experience_topic_mode()
     processed = set()
@@ -166,7 +174,11 @@ def _attach_recall(
         recalled: dict[str, list[str]] = {}
         for episode in assignment["episodes"]:
             # An Episode may be filed under several Topics; its entries live under all of them.
-            scope = list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
+            scope = (
+                list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
+                if topic_id
+                else []
+            )
             for draft in episode.get("drafts") or []:
                 if not _needs_recall(draft.get("kind")):
                     continue
@@ -185,7 +197,7 @@ def _attach_recall(
                     else:
                         groups = (
                             ["assigned", "other"]
-                            if plan["experience_mode"] == "recall"
+                            if assigned[did] and plan["experience_mode"] == "recall"
                             else ["other"]
                         )
                         rows = [
