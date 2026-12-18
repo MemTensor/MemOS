@@ -619,3 +619,45 @@ def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
         cur.execute("SELECT pg_sleep(0.05)")
         with pytest.raises(LeaseLostError):
             pg_db.advance_job(cur, job, AddStage.DONE)
+
+
+@pytest.mark.parametrize("operation", ["renew", "advance", "retry", "fail"])
+def test_s4_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
+    """An unchanged row locked FOR UPDATE does not trigger PostgreSQL predicate rechecks."""
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    job = claim(pg_db, AddStage.ORGANIZE_ENTRIES, timedelta(seconds=0.6))
+    action = {
+        "renew": lambda: pg_db.renew_entry_job(job, LEASE),
+        "advance": lambda: pg_db.advance_job(None, job, AddStage.DONE),
+        "retry": lambda: pg_db.retry_job(job, timedelta(), {"reason": "VERSION_CONFLICT"}),
+        "fail": lambda: pg_db.fail_job(job, {"reason": "MODEL_CALL_FAILED"}),
+    }[operation]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with pg_db._tx() as cur:
+            cur.execute(
+                "SELECT lease_until FROM project_memory.add_jobs WHERE episode_id=%s FOR UPDATE",
+                (eid,),
+            )
+            until = cur.fetchone()[0]
+            future = executor.submit(action)
+            # Confirm the other connection has reached the row before its lease expires.
+            while True:
+                cur.execute(
+                    """SELECT clock_timestamp() < %s, EXISTS(
+                        SELECT FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))""",
+                    (until,),
+                )
+                live, blocked = cur.fetchone()
+                assert live
+                if blocked:
+                    break
+                cur.execute("SELECT pg_stat_clear_snapshot(),pg_sleep(0.005)")
+            cur.execute(
+                "SELECT pg_sleep(extract(epoch from %s - clock_timestamp()) + 0.02)", (until,)
+            )
+        with pytest.raises(LeaseLostError):
+            future.result(timeout=3)
+    assert job_row(pg_db, eid)[2:6] == (0, job.lease_token, True, None)
+    next_job = claim(pg_db, job.stage)
+    assert next_job.lease_token != job.lease_token
+    assert next_job.organize_result.s4_expirations == 1
