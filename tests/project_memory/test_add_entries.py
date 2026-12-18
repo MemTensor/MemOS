@@ -16,6 +16,7 @@ from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
 from tests.project_memory.helpers import decision_gate, drain, extract_reply, model_hub
+from tests.project_memory.test_add_runtime import _runtime
 from tests.project_memory.test_add_topics import _add, hub_for
 
 
@@ -59,6 +60,11 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
 
+    assert acceptance.status("t2", "member")["memory_views"]["project"]["memory_ids"] == []
+    runtime = _runtime(add_store, project_db, hub, formation_count=2)
+    runtime.embedder = embed
+    runtime.embedding_model_id = "m"
+    assert runtime.form_space("s")["ran"]
     (topic,) = add_store.read_topics("s")
     assert sorted(d["content"] for d in topic["decisions"]) == [
         "Keep the pool at 8 per worker.",
@@ -91,7 +97,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
             ("claimed", "extract", None),
             ("claimed", "organize_topics", None),
             ("claimed", "organize_entries", None),
-            ("finished", "done", "committed"),
+            ("finished", "done", "staged"),
         ]
 
 
@@ -175,6 +181,7 @@ def _two_attached(add_store, project_db, hub, first, second):
              TopicStep(project_db, ctx), EntryStep(project_db, ctx)]  # fmt: skip
     _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
     drain(project_db, steps)
+    assert _runtime(add_store, project_db, hub, formation_count=1).form_space("s")["ran"]
     ids = [_add(acceptance, "t1", first, conversation="a"),
            _add(acceptance, "t2", second, conversation="b")]  # fmt: skip
     drain(project_db, steps[:3])
@@ -260,7 +267,7 @@ def test_a_disabled_type_is_a_skipped_lane(add_store, project_db, space, monkeyp
     acceptance = AddAcceptance(add_store, db=project_db)
     episode_id = _add(acceptance, "t0", "Pool size is 8 connections.")
     drain(project_db, _all_steps(project_db, add_store, _lane_hub(), formation_count=1))
-    assert add_store.load_episode(episode_id)["outcome"] == "committed"
+    assert add_store.load_episode(episode_id)["outcome"] == "staged"
     assert _lanes(add_store, episode_id) == {
         "decision": "committed",
         "experience": "skipped",
@@ -269,9 +276,12 @@ def test_a_disabled_type_is_a_skipped_lane(add_store, project_db, space, monkeyp
 
 
 def test_a_deleted_topic_ends_the_job_failed_at_once(add_store, project_db, space):
-    hub = _merge_hub()
+    hub = _lane_hub()
     acceptance = AddAcceptance(add_store, db=project_db)
-    ctx = StepContext(add_store, hub, formation_count=1)
+    _add(acceptance, "seed", "Pool size is 8 connections.", conversation="seed")
+    drain(project_db, _all_steps(project_db, add_store, hub))
+    assert _runtime(add_store, project_db, hub, formation_count=1).form_space("s")["ran"]
+    ctx = StepContext(add_store, hub)
     episode_id = _add(acceptance, "t1", "Pool size is 8 connections.")
     drain(project_db, [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
                        TopicStep(project_db, ctx)])  # fmt: skip

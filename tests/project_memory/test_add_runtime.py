@@ -308,10 +308,10 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
 
 
-@pytest.mark.parametrize("inline", [False, True])
-def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch, inline):
+@pytest.mark.parametrize("by_count", [False, True])
+def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch, by_count):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    runtime = _runtime(store, project_db, _staging_hub(), formation_count=2 if inline else 10)
+    runtime = _runtime(store, project_db, _staging_hub(), formation_count=2 if by_count else 10)
     reader = RetrievalStore(project_db)
     scope = Scope(None, ("test",))
 
@@ -336,7 +336,7 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
     key = original["id"]
     created = project_db.get_entry(key).create_time
     assert reader.get(scope, key)["content"] == original["content"]
-    if not inline:
+    if not by_count:
         # An in-flight Episode from before the writer recorded the draft's ID.
         with store.transaction() as cur:
             cur.execute(
@@ -344,7 +344,9 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
                 (key,),
             )
     add("bob", "Use a 30 second pool timeout.")
-    if not inline:
+    if by_count:
+        assert runtime.form_due_spaces()
+    else:
         assert runtime.flush("test")["formation"]["ran"]
     (topic,) = store.read_topics("test")
     assert len(topic["decisions"]) == 2
@@ -428,6 +430,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
         _drain(worker)
         assert worker.status(task, user)["status"] == "completed"
         if worker is seed:
+            assert seed.form_due_spaces()
             (topic_before,) = store.read_topics("test")
     (old,) = store.read_staged("test")
     with store.transaction(readonly=True) as cur:
@@ -439,6 +442,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                                    "content": "The release announcement is approved."}])
     )  # fmt: skip
     _drain(runtime)
+    assert runtime.form_due_spaces()
 
     (topic_after,) = store.read_topics("test")
     assert topic_after["id"] == topic_before["id"]
@@ -494,23 +498,49 @@ def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, p
     Topic shows them only when S4 commits them together with the entries."""
     hub = _staging_hub()
     runtime = _runtime(store, project_db, hub, formation_count=1)
+    _add(runtime, "seed", "Use eight pool connections.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.form_due_spaces()
+    (seed,) = store.read_topics("test")
+    base = hub.write.side_effect
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.assign":
+            return {
+                "attachments": [
+                    {
+                        "topic_id": seed["id"],
+                        "same_deliverable": True,
+                        "relationship": "same_work",
+                        "independently_deliverable": False,
+                        "affects_existing_decisions": True,
+                        "positive_basis": "same_goal",
+                    }
+                ]
+            }
+        if scope == "episode.metadata":
+            return {"summary": "Updated pool", "description": "Updated sizing"}
+        return base(scope, prompt, inputs)
+
+    hub.write.side_effect = write
     task = _add(runtime, "alice", "Limit per-worker connections to eight.", run=False)["task_id"]
     runtime.flush("test")
     s1, s2, s3, s4 = runtime.steps
     drain(project_db, [s1, s2, s3])
     (topic,) = store.read_topics("test")
-    assert (topic["topic_summary"], topic["decisions"]) == ("", [])
+    assert topic["topic_summary"] == "Connection pool" and len(topic["decisions"]) == 1
     carriers = [
         ep for eid in store.unfinished_episode_ids("test")
         if (ep := store.load_episode(eid))["topic_plan"]
     ]  # fmt: skip
     (assignment,) = carriers[0]["topic_plan"]["assignments"]
-    assert assignment["metadata"]["topic_summary"] == "Connection pool"
+    assert assignment["metadata"]["topic_summary"] == "Updated pool"
     assert runtime.status(task, "alice")["status"] == "running"
     drain(project_db, [s4])
     assert runtime.status(task, "alice")["status"] == "completed"
     (topic,) = store.read_topics("test")
-    assert topic["topic_summary"] == "Connection pool" and len(topic["decisions"]) == 1
+    assert topic["topic_summary"] == "Updated pool" and len(topic["decisions"]) == 2
 
 
 def _image_request(user="member"):

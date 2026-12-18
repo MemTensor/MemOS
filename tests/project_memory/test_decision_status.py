@@ -293,6 +293,7 @@ def test_attached_and_staged_workers_preserve_ids(setup):
         (staged,) = cur.fetchall()
         assert not staged["topic_ids"]
     add("bob", "Use a 30 second pool timeout.")
+    assert runtime.form_due_spaces()
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id,topic_ids FROM project_entries WHERE entry_type='decision'")
         stored = cur.fetchall()
@@ -749,6 +750,7 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
         )["task_id"]
         queue._drain(runtime)
         assert runtime.status(task, user)["status"] == "completed"
+    assert runtime.form_due_spaces()
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id,content,topic_ids FROM project_entries WHERE entry_type='decision'")
         rows = {r["content"]: r for r in cur.fetchall()}

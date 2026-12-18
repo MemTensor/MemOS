@@ -624,7 +624,7 @@ def _finalize_episode(
         "warnings": list(dict.fromkeys([*episode.get("warnings", []), *changes["warnings"]])),
     }
     persist: dict[str, Any] = {"receipt": receipt}
-    if changes.get("lanes") and linked:
+    if changes.get("lanes"):
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
         persist["lanes"] = changes["lanes"]
     stage = changes["staging"]
