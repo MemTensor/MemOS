@@ -21,7 +21,7 @@ If you want to connect quickly without deploying your own server, MemOS official
 
 **How to configure:**
 
-Visit [MemOS Cloud MCP Configuration Guide](https://memos-docs.openmem.net/cn/mcp_agent/mcp/guide) for detailed instructions.
+Visit [MemOS Cloud MCP Configuration Guide](https://memos.memtensor.com/docs/en/mcp_agent/mcp/guide/) for detailed instructions.
 
 Main steps:
 1. Register and get an API Key in [MemOS API Console](https://memos-dashboard.openmem.net/cn/apikeys/)
