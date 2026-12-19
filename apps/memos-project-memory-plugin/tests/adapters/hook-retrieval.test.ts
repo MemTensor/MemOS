@@ -114,6 +114,12 @@ import { createLocalServer } from '../../src/server/http.ts';
       ].map(row => JSON.stringify(row)).join('\n'));
       await processHook(agent, { session_id: 'native', cwd: home, hook_event_name: agent === 'qwenwork-cn' ? 'UserPromptSubmit' : 'PreInvocation', transcript_path: path }, { request: f.request });
       assert.equal((f.events[0] as any).userInput, '  current  ', agent);
+      const request = Object.assign(async (): Promise<EventResult> => ({
+        sessionId: 's', conversationId: 't', overview: '', context: '', retrieval: { status: 'UNAVAILABLE', content: '' },
+      }), { activation: async () => true });
+      const failed = await processHook(agent, { session_id: 'native', cwd: home,
+        hook_event_name: agent === 'qwenwork-cn' ? 'UserPromptSubmit' : 'PreInvocation', transcript_path: path }, { request });
+      assert.match(JSON.stringify(failed), /Memory retrieval is temporarily unavailable/, agent);
     }
   });
 
@@ -210,12 +216,14 @@ import { createLocalServer } from '../../src/server/http.ts';
     t.mock.method(globalThis,'fetch',async(url: string|URL|Request,init?:RequestInit)=>{
       if(!String(url).startsWith(cloud))return fetch(url,init);
       const endpoint=String(url).slice(cloud.length);requests.push(endpoint);
-      if(endpoint==='/create/space'){
-        await delay(80,undefined,{signal:init!.signal!});
-        return Response.json({code:0,data:{space_id:'new-space'}});
-      }
-      assert.equal(endpoint,'/search/memory');
-      try { await delay(600,undefined,{signal:init!.signal!}); }
+      assert.equal(endpoint,'/create/space');
+      await delay(80,undefined,{signal:init!.signal!});
+      return Response.json({code:0,data:{space_id:'new-space'}});
+    });
+    t.mock.method(service.cloud.searches,'post',async(url: string | URL, _headers: unknown, _body: unknown, signal: AbortSignal)=>{
+      assert.equal(String(url),cloud+'/search/memory');
+      requests.push('/search/memory');
+      try { await delay(600,undefined,{signal}); }
       catch(error){searchAborted=true;throw error;}
       throw new Error('retrieval must be cancelled before completing');
     });

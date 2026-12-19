@@ -14,6 +14,10 @@ Use the exact `taskId` from an accepted delivery with either `memos status` or M
 - `TASK_FAILED` with `data.data.status=failed` means the service reported a processing failure, even when the CLI exits with code 0.
 - A project query error such as `UNAVAILABLE` or `INVALID_RESPONSE` can include `data.data.accepted=true` and `data.data.status=unknown` without a cloud success code. Check the outer status first. Permission or binding failures may return `data=null`. Retain the receipt and avoid duplicate writes.
 
+### Two stages of project memory processing
+
+The first `completed` can mean the cloud accepted the upload. A later `running` means memory extraction is in progress. The next `completed` confirms extraction finished. Polling can miss a stage, so a single `completed` alone does not prove extraction finished. Keep the same task ID and do not resubmit.
+
 ## Procedure
 
 1. Keep the actual receipt, operation, and destination scope. Match multiple tasks individually; do not mix automatic-upload tasks with proactive-write tasks.

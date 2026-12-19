@@ -16,6 +16,7 @@ async function fixture(t: TestContext) {
  accountSpaces(service, 'A', 'B');
  t.after(()=>service.stop());
  const calls:any[]=[];
+ const {call, callRaw}=service.cloud;
  service.cloud.call=async<T>()=>({content:'',topic_detail_list:[]} as T);
  service.cloud.callRaw=async<T>(_endpoint:string,body:any)=>{calls.push(body);return {project_detail_list:{topics:[{id:'topic',space_id:body.space_ids[0],content:'MARKER-'+body.space_ids[0]}]}} as T;};
  const local=createLocalServer(service);local.listen(0,'127.0.0.1');await once(local,'listening');t.after(()=>new Promise<void>(done=>local.close(()=>done())));
@@ -42,7 +43,7 @@ async function fixture(t: TestContext) {
   return {agent,toolSet,signal:new AbortController().signal,callId:'same-call-id'};
  };
  const search=tools.get('mcp__memos__search_project_memory');
- return {admit,roots,search,calls,service,ctx,entry,env,tools};
+ return {admit,roots,search,calls,service,ctx,entry,env,tools,call,callRaw};
 }
 
 test('DSH carries its admitted call identity over standard MCP and isolates sessions, Agents and stale steps',async t=>{
@@ -65,7 +66,7 @@ test('DSH carries its admitted call identity over standard MCP and isolates sess
 });
 
 test('DSH runs up to 20 MCP searches and routes each reply to its own session and Space',async t=>{
- const {admit,roots,search,service}=await fixture(t);
+ const {admit,roots,search,service,callRaw}=await fixture(t);
  // Hold a full group of searches open. A 21st request must wait for a free slot.
  const users=[];
  for(let k=0;k<21;k++)users.push(await admit('parallel-'+k,roots[k%2]!,1));
@@ -73,16 +74,18 @@ test('DSH runs up to 20 MCP searches and routes each reply to its own session an
  const gate=new Promise<void>(resolve=>{release=resolve;});
  const full=new Promise<void>(resolve=>{notifyFull=resolve;});
  let active=0, peak=0, started=0;
- service.cloud.callRaw=async<T>(_endpoint:string,body:any)=>{
+ service.cloud.callRaw=callRaw;
+ t.mock.method(service.cloud.searches,'post',async (_url:unknown,_headers:unknown,raw:string)=>{
+  const body=JSON.parse(raw!);
   const query=String(body.query);
   started++;
   peak=Math.max(peak,++active);
   if(active===20)notifyFull();
   try {
    await gate;
-   return {project_detail_list:{topics:[{id:query,space_id:body.space_ids[0]},{id:'foreign',space_id:'OTHER'}]}} as T;
+   return Response.json({code:0,data:{project_detail_list:{topics:[{id:query,space_id:body.space_ids[0]},{id:'foreign',space_id:'OTHER'}]}}});
   } finally { active--; }
- };
+ });
  const requests=users.map((execution,k)=>search.execute({query:'request-'+k},execution));
  try {
   await Promise.race([full,new Promise<void>((_,reject)=>setTimeout(()=>reject(Error('searches did not overlap')),4000).unref())]);
@@ -124,4 +127,56 @@ test('DSH MCP waits for earlier reads and finishes each write before starting th
  ]);
  assert.deepEqual(results.map(r=>r.structuredContent.status),['EMPTY','ACCEPTED','ACCEPTED','EMPTY']);
  assert.deepEqual(order,['first','first done','write 1','write 1 done','write 2','write 2 done','last','last done']);
+});
+
+test('DSH independent sessions can read past a write and write past a read', async t => {
+ const {admit, roots, search, service, tools} = await fixture(t);
+ const [reader,writer,other] = await Promise.all(['reader','writer','other'].map(id=>admit(id,roots[0]!,1)));
+ let release!: () => void;
+ const gate = new Promise<void>(resolve=>{release=resolve;});
+ const calls:string[] = [];
+ service.cloud.callRaw=async<T>(_endpoint:string,body:any)=>{
+  calls.push(body.query);
+  if(body.query==='held') await gate;
+  return {project_detail_list:{topics:[]}} as T;
+ };
+ service.cloud.call=async<T>()=>{
+  calls.push('write');
+  await gate;
+  return {success:true,task_id:'receipt'} as T;
+ };
+ const jobs=[search.execute({query:'held'},reader)];
+ try {
+  await t.waitFor(()=>assert.deepEqual(calls,['held']));
+  jobs.push(tools.get('mcp__memos__add_conclusions').execute({conclusions:['one']},writer));
+  await t.waitFor(()=>assert.deepEqual(calls,['held','write']));
+  jobs.push(search.execute({query:'free'},other));
+  await t.waitFor(()=>assert.deepEqual(calls,['held','write','free']));
+ } finally {
+  release();
+  await Promise.all(jobs);
+ }
+});
+
+test('a queued MCP submission cannot follow a Space into a new binding', async t => {
+ const {admit, roots, service, tools, call} = await fixture(t);
+ const actor = await admit('queued',roots[0]!,1);
+ service.cloud.call = call;
+ const post = t.mock.method(service.cloud.writes,'post',async () => Response.json({code:0,data:{success:true,task_id:'unexpected'}}));
+ let release!: () => void;
+ const gate = new Promise<void>(resolve=>{release=resolve;});
+ const pool = service.cloud.writes;
+ const held = Array.from({length:pool.limit},()=>pool.run(new AbortController().signal,()=>gate));
+ const result = assert.rejects(tools.get('mcp__memos__add_conclusions').execute({conclusions:['queued']},actor),/NOT_BOUND|CONTEXT_MISSING|UNAVAILABLE/);
+ try {
+  await t.waitFor(()=>assert.equal(pool.backlogged,true));
+  const scope = service.store.memory.resolve('deepseek-harness',roots[0]!)!;
+  service.unbind(scope.id,'A');
+  service.store.bind(scope.id,'A',service.config.value.baseUrl);
+ } finally {
+  release();
+  await Promise.all(held);
+ }
+ await result;
+ assert.equal(post.mock.callCount(),0);
 });

@@ -111,7 +111,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   const query = (sid:string,aid:string,text:string) => invoke(url,dataDir,sid,aid,['search',text]);
   const hits = await Promise.all([query('100','301','A'),query('101','302','B'),query('102','303','also A')]);
   assert.deepEqual(hits.map(hit=>hit.status),['FOUND','FOUND','FOUND']);
-  assert.deepEqual(hits.map(hit=>hit.data.content),['项目记忆\n- [topics] alpha,alpha-copy','项目记忆\n- [topics] beta','项目记忆\n- [topics] alpha,alpha-copy']);
+  assert.deepEqual(hits.map(hit=>hit.data.content),['项目记忆\nTopics (1)\n- [topics] alpha,alpha-copy','项目记忆\nTopics (1)\n- [topics] beta','项目记忆\nTopics (1)\n- [topics] alpha,alpha-copy']);
   const byQuery = new Map(searches.map(hit=>[hit.query,hit]));
   assert.deepEqual(byQuery.get('A')!.space_ids,['alpha','alpha-copy']);
   assert.deepEqual(byQuery.get('B')!.space_ids,['beta']);
@@ -144,7 +144,7 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   // A read that was authorized before the next turn can finish only for its original caller.
   const completed = await oldResponse;
   assert.equal(completed.status,'FOUND');
-  assert.equal(completed.data.content,'项目记忆\n- [topics] alpha,alpha-copy');
+  assert.equal(completed.data.content,'项目记忆\nTopics (1)\n- [topics] alpha,alpha-copy');
   assert.equal(service.store.row("SELECT conversationId FROM recalls WHERE sessionId=? AND query='delayed'", String(stored.id))?.conversationId, stored.currentTurnId);
   assert.equal((await query('100','301','old command')).status,'CONTEXT_MISSING');
   assert.equal((await query('100','305','new command')).status,'FOUND');

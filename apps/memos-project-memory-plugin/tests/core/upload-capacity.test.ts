@@ -494,6 +494,36 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       return { project_detail_list: { topics: [], decisions: [], experiences: [], timelines: [], episodes: [], messages: [] } };
   }
 
+  test('a saturated search queue does not stall the independent uploader', async t => {
+      const home = directory(t);
+      const service = new PluginService(home, { home, codexRoots: [] });
+      t.after(() => service.stop());
+      service.configure({ apiKey: 'fixture' });
+      service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'qwen-code');
+      const event = { agentType: 'qwen-code', nativeSessionId: 'session', cwd: '/project', turnKey: 'turn' };
+      await service.event({ ...event, event: 'turn-start', records: [{ sourceId: 'source', raw: { role: 'user', content: 'text', timestamp: new Date().toISOString() } }] });
+      await service.event({ ...event, event: 'turn-end' });
+      const release = deferred(), pool = service.cloud.searches;
+      const send = t.mock.method(service.cloud.uploads, 'post', async () => Response.json({code: 0, data: {success: true, task_id: 'receipt'}}));
+      t.mock.method(pool, 'post', async () => {
+          await release.promise;
+          return Response.json({code: 0, data: searchData()});
+      });
+      const searches = Array.from({length: 21}, () => service.cloud.call('search/memory', {}));
+      const flushing = service.sync();
+      try {
+          await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+          assert.equal(pool.backlogged, true);
+          await flushing;
+          assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='sending'")!.n, 0);
+      } finally {
+          release.resolve();
+          await Promise.all([...searches, flushing]);
+      }
+      assert.equal(send.mock.callCount(), 1);
+      assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='accepted' AND taskId='receipt'")!.n, 1);
+  });
+
   test('pending searches do not block uploads, and unbound deliveries are skipped', async t => {
       const home = directory(t);
       const service = new PluginService(home, { home, codexRoots: [] });
@@ -506,11 +536,12 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
 
       const release = deferred();
       let uploads = 0;
-      t.mock.method(globalThis, 'fetch', async (url: string) => {
-          if (url.endsWith('add/message')) {
-              uploads++;
-              return Response.json({ code: 0, data: { success: true, task_id: 'receipt' } });
-          }
+      t.mock.method(service.cloud.uploads, 'post', async (url: string) => {
+          assert.ok(url.endsWith('add/message'));
+          uploads++;
+          return Response.json({ code: 0, data: { success: true, task_id: 'receipt' } });
+      });
+      t.mock.method(service.cloud.searches, 'post', async () => {
           await release.promise;
           return Response.json({ code: 0, data: searchData() });
       });

@@ -1,8 +1,9 @@
+import { MemoryPools } from './search-pool.ts';
 import { createHash } from 'node:crypto';
 import type { Configuration } from '../config/config.ts';
 import { cloudHeaders } from './protocol.ts';
 import { operationFailure, type ErrorDetail } from './errors.ts';
-import { redactCloudText, retryAfter, searchWithRetry, uploadLimitError, type CloudFailure, type SearchBudget } from './client.ts';
+import { redactCloudText, retryAfter, searchWithRetry, writeOnce, uploadLimitError, type CloudFailure, type CloudBudget } from './client.ts';
 import { cloudMessages } from './message-ids.ts';
 
 export const defaultMessageLimit = 20;
@@ -251,11 +252,15 @@ export class PersonalCloud {
     config: Configuration;
     private lifetime = new AbortController();
     private report?: (failure: CloudFailure) => void;
-    constructor(config: Configuration, report?: (failure: CloudFailure) => void) {
+    private readonly pools: MemoryPools;
+    private readonly ownsPool: boolean;
+    constructor(config: Configuration, report?: (failure: CloudFailure) => void, pools?: MemoryPools) {
+        this.pools = pools ?? new MemoryPools();
+        this.ownsPool = !pools;
         this.config = config;
         this.report = report;
     }
-    close() { this.lifetime.abort(); }
+    close() { this.lifetime.abort(); if (this.ownsPool) this.pools.close(); }
 
     private async send(op: Operation, signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15_000)])): Promise<unknown> {
         const config = this.config.value;
@@ -277,8 +282,12 @@ export class PersonalCloud {
         let kind: CloudFailure['kind'] = 'network';
         let retryAfterMs: number | undefined;
         try {
-            const response = await fetch(url, {method, headers: cloudHeaders(config),
-                ...(op.body ? {body:JSON.stringify(op.body)} : {}), redirect:'error', signal});
+            const headers = cloudHeaders(config), body = op.body ? JSON.stringify(op.body) : undefined;
+            const pool = op.path === paths.search ? this.pools.searches
+                : op.path === paths.add || op.path === paths.feedback ? this.pools.writes : undefined;
+            const response = pool
+                ? await pool.post(url, headers, body, signal)
+                : await fetch(url, {method, headers, body, redirect:'error', signal});
             httpStatus = response.status;
             retryAfterMs = retryAfter(response);
             const raw = await response.text();
@@ -308,7 +317,7 @@ export class PersonalCloud {
             }
             return result;
         } catch (error) {
-            if (error instanceof Error && ['AbortError','TimeoutError'].includes(error.name)) kind = 'timeout';
+            if ((op.path === paths.search && signal.aborted) || (error instanceof Error && ['AbortError','TimeoutError'].includes(error.name))) kind = 'timeout';
             const limitError = op.path === paths.add ? uploadLimitError(businessCode) : undefined;
             const uncertain = !!op.mutation && (!!limitError || ['network','timeout','response'].includes(kind)
                 || httpStatus !== null && httpStatus >= 500);
@@ -319,17 +328,20 @@ export class PersonalCloud {
         }
     }
 
-    async execute(command: string, input: Input, budget: SearchBudget = {}): Promise<PersonalResult> {
+    async execute(command: string, input: Input, budget: CloudBudget = {}): Promise<PersonalResult> {
         let op: Operation;
         try { op = operation(command,input); }
         catch (error) { return failure(redactCloudText(error instanceof Error ? error.message : 'Invalid input',this.config.value.apiKey), 'INVALID_INPUT'); }
         const secret = this.config.value.apiKey;
         try {
             const revision = this.config.revision;
-            const data = command === 'search' ? await searchWithRetry(budget, this.lifetime.signal, signal => {
+            const send = (signal: AbortSignal) => {
                 if (revision !== this.config.revision) throw new Error('Cloud connection changed during the request');
                 return this.send(op, signal);
-            }) : await this.send(op);
+            };
+            const data = command === 'search' ? await searchWithRetry(this.pools.searches, budget, this.lifetime.signal, send)
+                : command === 'add' || command === 'feedback' ? await writeOnce(this.pools.writes, budget, this.lifetime.signal, send)
+                : await this.send(op);
             const envelope = record(data) ? data : {};
             const payload = record(envelope.data) ? envelope.data : {};
             if (command === 'messages' && !sourceMessages(record(envelope.data) ? envelope.data : envelope,
@@ -351,8 +363,15 @@ export class PersonalCloud {
             {path:'/v1/ping/',method:'GET'}, {path:'/ping',method:'GET'},
             {path:'/search/memory',body:{query:'ping',user_id:userId,memory_limit_number:1}},
         ] satisfies Operation[]) {
-            try { return {ok:true,status:'CONNECTED',data:await this.send(op, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5000)])),error:null}; }
-            catch (error) {
+            try {
+                const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5000)]);
+                const revision = this.config.revision;
+                const data = op.path === paths.search ? await this.pools.searches.run(signal, () => {
+                    if (revision !== this.config.revision) throw new Error('Cloud connection changed during the request');
+                    return this.send(op, signal);
+                }) : await this.send(op, signal);
+                return {ok:true,status:'CONNECTED',data,error:null};
+            } catch (error) {
                 last = operationFailure(error, redactCloudText(error instanceof Error ? error.message : 'Cloud connection verification failed',this.config.value.apiKey));
                 if (['UNAUTHENTICATED','FORBIDDEN'].includes(last.status)) break;
             }

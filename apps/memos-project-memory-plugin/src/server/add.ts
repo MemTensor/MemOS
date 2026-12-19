@@ -4,6 +4,7 @@ import { isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail, ty
 import { messageRequest } from '../cloud/upload.ts';
 import { connectionError, connectionIdentity } from '../config/config.ts';
 import type { PluginService } from './service.ts';
+import { projectAccess } from './memory-access.ts';
 import { contextScope, personalMemory } from './personal.ts';
 
 type Delivery =
@@ -96,6 +97,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
     const targets = (spaceId ? [spaceId] : scope.spaceIds).map(id => ({ id, boundAt: bindingTime(id) }));
     if (targets.every(target => service.spaceAccess.blocked(target.id)))
         return fail('UNAVAILABLE', 'Space access could not be verified');
+    const { assertCurrentContext } = projectAccess(service, scope, () => service.projectContext(body.context), targets.map(t => t.id));
     const session = store.registerSession({ agentType, nativeSessionId, cwd });
     if (session.objectId !== scope.id) return fail('CONTEXT_MISSING', 'The current session project does not match the verified binding');
     // Keep the existing receipt table so pre-upgrade MCP tasks remain queryable.
@@ -120,7 +122,8 @@ export async function addMemory(service: PluginService, body: Record<string, unk
             try {
                 project?.assertBindings();
                 const receipt = await cloud.call<{ task_id: string }>('add/message', messageRequest(config.value.userId, session, id, messages),
-                    { scopeId: scope.id, projectId: scope.projectId, agentType, sessionId: session.id, conversationId: turn ? String(turn.id) : null, spaceId: id });
+                    { scopeId: scope.id, projectId: scope.projectId, agentType, sessionId: session.id, conversationId: turn ? String(turn.id) : null, spaceId: id },
+                    { beforeSend: assertCurrentContext });
                 delivery = { spaceId: id, status: 'accepted', taskId: receipt.task_id };
             } catch (error) {
                 const failure = operationFailure(error, service.error(error));

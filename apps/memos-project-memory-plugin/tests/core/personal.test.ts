@@ -66,7 +66,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       const { createContext: context } = await f.service.createContext(identity);
       const search = await f.post('/api/search', { context, query: 'fact' });
       assert.equal(search.ok, true, JSON.stringify(search));
-      assert.deepEqual(search.data, { content: '- [personal memory_id="memory"] personal fact' });
+      assert.deepEqual(search.data, { content: 'Memories (1)\n- [personal memory_id="memory"] personal fact' });
       const add = await f.post('/api/add', { context, text: 'remember' });
       assert.equal(add.ok, true, JSON.stringify(add));
       assert.equal(add.data.taskId, 'personal-task');

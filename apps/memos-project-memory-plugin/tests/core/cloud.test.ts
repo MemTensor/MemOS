@@ -37,10 +37,10 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
 
   test('search recovers on the second or third attempt, and stops at the first success', async t => {
     const { client, config } = await setup(t);
-    const personal = new PersonalCloud(config);
+    const personal = new PersonalCloud(config, undefined, client);
     t.after(() => personal.close());
     let calls = 0;
-    t.mock.method(globalThis, 'fetch', async () => {
+    t.mock.method(client.searches, 'post', async () => {
       calls++;
       if (calls === 1 || calls === 3) throw new TypeError('connection reset');
       if (calls === 4) return Response.json({ code: 503 }, { status: 503 });
@@ -75,15 +75,63 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     const { client } = await setup(t);
     let calls = 0;
     const abort = new AbortController();
-    t.mock.method(globalThis, 'fetch', async () => {
+    const limited = async () => {
       calls++;
       if (calls === 3) abort.abort();
       return Response.json({ code: 429, message: 'slow down' }, { status: 429, headers: { 'Retry-After': '5' } });
-    });
+    };
+    t.mock.method(client.writes, 'post', limited);
+    t.mock.method(client.searches, 'post', limited);
     await assert.rejects(client.call('search/memory', {}, {}, { deadlineAt: Date.now() + 1000 }), { httpStatus: 429 });
     await assert.rejects(client.call('add/message', {}), { httpStatus: 429 });
     await assert.rejects(client.call('search/memory', {}, {}, { signal: abort.signal }), { httpStatus: 429 });
     assert.equal(calls, 3);
+  });
+
+  test('two active writes share admission across personal and project callers, independent of reads and uploads', async t => {
+      const {client,config} = await setup(t);
+      const personal = new PersonalCloud(config, undefined, client);
+      t.after(() => {personal.close();client.close();});
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const post = t.mock.method(client.writes, 'post', async () => {
+          await gate;
+          return Response.json({code:0,data:{success:true,task_id:'ok'}});
+      });
+      const body = {messages:[{role:'user',content:'test'}], conversation_id:'session'};
+      const first = client.call('add/message',body);
+      const second = personal.execute('add',body);
+      try {
+          await t.waitFor(()=>assert.equal(post.mock.callCount(),2));
+          const third = client.call('add/message',body,{}, {beforeSend:async()=>{throw Error('revoked');}});
+          const denied = assert.rejects(third,/revoked/);
+          assert.equal(client.writes.backlogged,true);
+          t.mock.method(client.uploads,'post',async()=>Response.json({code:0,data:{success:true,task_id:'auto'}}));
+          t.mock.method(client.searches,'post',async()=>Response.json({code:0,data:{memory_detail_list:[],project_detail_list:{topics:[],decisions:[],experiences:[],timelines:[],episodes:[],messages:[]}}}));
+          await Promise.all([client.call('add/message',body,{batchId:'auto'}),client.call('search/memory',{})]);
+          release();
+          await denied;
+          assert.equal(post.mock.callCount(),2);
+      } finally {
+          release();
+          await Promise.all([first,second]);
+      }
+  });
+
+  test('only background batches use the single upload socket and an uncertain write is never replayed', async t => {
+    const f = await setup(t);
+    t.after(() => f.client.close());
+    const writes = t.mock.method(f.client.uploads, 'post');
+    assert.equal(f.client.uploads.limit, 1);
+    const body = { messages: [{role: 'user', content: 'test'}], conversation_id: 'session' };
+    f.respond({success: true, task_id: 'manual'});
+    await f.client.call('add/message', body);
+    assert.equal(writes.mock.callCount(), 0);
+    f.respond(null, 503, 503);
+    await assert.rejects(f.client.call('add/message', body, {batchId: 'batch'}), {uncertain: true, httpStatus: 503});
+    assert.equal(writes.mock.callCount(), 1);
+    assert.equal(f.calls.length, 2);
+    assert.deepEqual(f.calls[0]!.body, f.calls[1]!.body);
   });
 
   test('40305 leaves project and personal writes uncertain, including HTTP 429 responses', async t => {
@@ -158,8 +206,8 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       space_id: 'hidden-space', conversation_id: 'hidden-chat', metadata: { secret: 'hidden-secret' } }];
     const project = { ...empty, decisions: [{ id: 'decision-id', space_id: 'bound-space', topic_id: 'topic-id',
       conversation_id: 'project-chat', content: 'project fact' }] };
-    const personalContent = '- [personal memory_id="personal-id"] personal fact';
-    const projectContent = '- [decisions id="decision-id" space_id="bound-space" topic_id="topic-id" conversation_id="project-chat"] project fact';
+    const personalContent = 'Memories (1)\n- [personal memory_id="personal-id"] personal fact';
+    const projectContent = 'Decisions (1)\n- [decisions id="decision-id" space_id="bound-space" topic_id="topic-id" conversation_id="project-chat"] project fact';
     const cases = [
       { data: { memory_detail_list: personal, project_detail_list: project }, content: `个人记忆\n${personalContent}\n\n项目记忆\n${projectContent}` },
       { data: { memory_detail_list: personal, project_detail_list: empty }, content: `个人记忆\n${personalContent}` },
@@ -199,7 +247,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       const client = setup(t);
       t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-01T00:00:00Z') });
       let header = '23';
-      t.mock.method(globalThis, 'fetch', async () => new Response('{"code":429}', { status: 429, headers: { 'Retry-After': header } }));
+      t.mock.method(client.writes, 'post', async () => new Response('{"code":429}', { status: 429, headers: { 'Retry-After': header } }));
       const check = (delay: number | undefined) => assert.rejects(client.call('add/message', {}), (error: any) => {
           assert.equal(error.httpStatus, 429); assert.equal(error.uncertain, false); assert.equal(error.retryAfterMs, delay); return true;
       });

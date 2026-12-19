@@ -47,7 +47,7 @@ test('a submitted input searches with the current identity and injects the exist
 test('one automatic recall retries twice and retains only the last redacted error outside the prompt', async t => {
     const { service, event } = await setup(t);
     let attempts = 0;
-    t.mock.method(globalThis, 'fetch', async () => Response.json({
+    t.mock.method(service.cloud.searches, 'post', async () => Response.json({
         code: 50000 + ++attempts, message: 'temporary failure fixture-key ' + attempts
     }, { status: 503 }));
     const result = await service.event(event('one', 'question'));
@@ -65,7 +65,7 @@ test('one automatic recall retries twice and retains only the last redacted erro
 test('unbinding while retrying prevents another cloud request', async t => {
     const { service, project, event } = await setup(t);
     let attempts = 0;
-    t.mock.method(globalThis, 'fetch', async () => {
+    t.mock.method(service.cloud.searches, 'post', async () => {
         attempts++;
         service.store.unbind(project.scopeId, 'space');
         return Response.json({ code: 503 }, { status: 503 });

@@ -135,5 +135,5 @@ test('DSH system provider emits retrieval or a generic unavailable message witho
     unavailable = true;
     await handlers.get('agent/pre-step')!({ ...payload, messages: [{ ...payload.messages[0], id: 'next-user' }] }, async () => ({}));
     visible(provider.text({ agent }));
-    assert.match(provider.text({ agent }), /Memory retrieval is unavailable/);
+    assert.match(provider.text({ agent }), /Memory retrieval is temporarily unavailable/);
 });
