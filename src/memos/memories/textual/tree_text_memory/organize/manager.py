@@ -7,6 +7,7 @@ from datetime import datetime
 
 from memos.context.context import ContextThreadPoolExecutor
 from memos.embedders.factory import OllamaEmbedder
+from memos.exceptions import MemoryError as MemOSMemoryError
 from memos.graph_dbs.neo4j import Neo4jGraphDB
 from memos.llms.factory import AzureLLM, OllamaLLM, OpenAILLM
 from memos.log import get_logger
@@ -148,14 +149,17 @@ class MemoryManager:
 
         Returns:
             List of added graph memory node IDs.
+
+        Raises:
+            MemOSMemoryError: A batch write failed. Other batches may have committed.
         """
         if not memories:
             return []
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
 
-        added_ids: list[str] = []
         working_nodes: list[dict] = []
         graph_nodes: list[dict] = []
-        graph_node_ids: list[str] = []
 
         for memory in memories:
             working_id = memory.id if hasattr(memory, "id") else memory.id or str(uuid.uuid4())
@@ -210,42 +214,46 @@ class MemoryManager:
                         "metadata": metadata_dict,
                     }
                 )
-                graph_node_ids.append(graph_node_id)
-                added_ids.append(graph_node_id)
 
         def _submit_batches(nodes: list[dict], node_kind: str) -> None:
             if not nodes:
                 return
 
-            max_workers = min(8, max(1, len(nodes) // max(1, batch_size)))
+            max_workers = min(8, max(1, len(nodes) // batch_size))
             with ContextThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures: list[tuple[int, int, object]] = []
-                for batch_index, i in enumerate(range(0, len(nodes), batch_size), start=1):
-                    batch = nodes[i : i + batch_size]
-                    fut = executor.submit(
-                        self.graph_store.add_nodes_batch, batch, user_name=user_name
+                futures = [
+                    executor.submit(
+                        self.graph_store.add_nodes_batch,
+                        nodes[i : i + batch_size],
+                        user_name=user_name,
                     )
-                    futures.append((batch_index, len(batch), fut))
+                    for i in range(0, len(nodes), batch_size)
+                ]
 
-                for idx, size, fut in futures:
+                for index, future in enumerate(futures, start=1):
                     try:
-                        fut.result()
-                    except Exception as e:
-                        logger.exception(
-                            f"Batch add {node_kind} nodes error (batch {idx}, size {size}): ",
-                            exc_info=e,
-                        )
+                        future.result()
+                    except Exception as exc:
+                        for pending in futures[index:]:
+                            pending.cancel()
+                        # The API exposes the exception message. Keep driver details in the cause.
+                        raise MemOSMemoryError(
+                            f"Failed to write {node_kind} batch {index} of {len(futures)}. "
+                            "Some writes may have completed."
+                        ) from exc
 
         # TODO: working id is same with item.id, need to fix, currently stop adding WorkingMemories here.
         #  here used to be: _submit_batches(working_nodes, "WorkingMemory")
         _submit_batches(graph_nodes, "graph memory")
 
+        # Callers zip IDs with the input and may delete source memories after a successful add.
+        graph_node_ids = [node["id"] for node in graph_nodes]
         if graph_node_ids and self.is_reorganize:
             self.reorganizer.add_message(
                 QueueMessage(op="add", after_node=graph_node_ids, user_name=user_name)
             )
 
-        return added_ids
+        return graph_node_ids
 
     def _cleanup_working_memory(self, user_name: str | None = None) -> None:
         """

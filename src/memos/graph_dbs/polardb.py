@@ -3234,7 +3234,7 @@ class PolarDBGraphDB(BaseGraphDB):
         nodes: list[dict[str, Any]],
         user_name: str | None = None,
     ) -> None:
-        logger.info(f" add_nodes_batch Processing only first node (total nodes: {len(nodes)})")
+        logger.info("[add_nodes_batch] Preparing %d nodes", len(nodes))
 
         batch_start_time = time.perf_counter()
         if not nodes:
@@ -3248,7 +3248,7 @@ class PolarDBGraphDB(BaseGraphDB):
             try:
                 id = node_data["id"]
                 memory = node_data["memory"]
-                metadata = node_data.get("metadata", {})
+                metadata = dict(node_data.get("metadata", {}))
 
                 logger.debug(f"[add_nodes_batch] Processing node id: {id}")
 
@@ -3274,16 +3274,12 @@ class PolarDBGraphDB(BaseGraphDB):
                         self._get_config_value("embedding_dimension", 1024)
                     )
 
-                for field_name in ["sources", "usage"]:
-                    if properties.get(field_name):
-                        if isinstance(properties[field_name], list):
-                            for idx in range(len(properties[field_name])):
-                                if not isinstance(properties[field_name][idx], str):
-                                    properties[field_name][idx] = json.dumps(
-                                        properties[field_name][idx]
-                                    )
-                        elif isinstance(properties[field_name], str):
-                            pass
+                for field_name in ("sources", "usage"):
+                    value = properties.get(field_name)
+                    if isinstance(value, list):
+                        properties[field_name] = [
+                            item if isinstance(item, str) else json.dumps(item) for item in value
+                        ]
 
                 embedding_vector = properties.pop("embedding", [])
                 if not isinstance(embedding_vector, list):
@@ -3306,16 +3302,8 @@ class PolarDBGraphDB(BaseGraphDB):
                         "embedding_column": embedding_column,
                     }
                 )
-            except Exception as e:
-                logger.error(
-                    f"[add_nodes_batch] Failed to prepare node {node_data.get('id', 'unknown')}: {e}",
-                    exc_info=True,
-                )
-                continue
-
-        if not prepared_nodes:
-            logger.warning("[add_nodes_batch] No valid nodes to insert after preparation")
-            return
+            except Exception as exc:
+                raise self._batch_prepare_error("PolarDB", node_data) from exc
 
         nodes_by_embedding_column = {}
         for node in prepared_nodes:

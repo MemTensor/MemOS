@@ -3,6 +3,8 @@ import re
 from abc import ABC, abstractmethod
 from typing import Any, Literal
 
+from memos.exceptions import MemoryError as MemOSMemoryError
+
 
 # Pattern for valid field names: alphanumeric and underscores, must start with letter or underscore
 _VALID_FIELD_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -290,10 +292,21 @@ class BaseGraphDB(ABC):
             list[dict]: Full list of memory items under this scope.
         """
 
+    @staticmethod
+    def _batch_prepare_error(backend: str, node: object) -> MemOSMemoryError:
+        """Identify the bad row without including its memory or embedding."""
+        node_id = node.get("id") if isinstance(node, dict) else None
+        return MemOSMemoryError(
+            f"Failed to prepare {backend} memory batch for node {node_id or 'unknown'}"
+        )
+
     @abstractmethod
     def add_nodes_batch(self, nodes: list[dict[str, Any]], user_name: str | None = None) -> None:
         """
         Batch add multiple memory nodes to the graph.
+
+        A normal return acknowledges every node. Raise if preparation or storage fails
+        for any node so callers do not report unconfirmed IDs or discard source data.
 
         Args:
             nodes: List of node dictionaries, each containing:

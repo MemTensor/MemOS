@@ -38,10 +38,14 @@ def _prepare_node_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     if embedding and isinstance(embedding, list):
         metadata["embedding"] = [float(x) for x in embedding]
 
-    # serialization
-    if metadata.get("sources"):
-        for idx in range(len(metadata["sources"])):
-            metadata["sources"][idx] = json.dumps(metadata["sources"][idx])
+    # Build a new list so retrying the same input does not encode sources again.
+    sources = metadata.get("sources")
+    if sources:
+        if not isinstance(sources, list):
+            raise ValueError("Memory sources must be a list")
+        metadata["sources"] = [
+            source if isinstance(source, str) else json.dumps(source) for source in sources
+        ]
     return metadata
 
 
@@ -224,7 +228,7 @@ class Neo4jGraphDB(BaseGraphDB):
     def add_node(
         self, id: str, memory: str, metadata: dict[str, Any], user_name: str | None = None
     ) -> None:
-        logger.info(f"[add_node] metadata: {metadata},info: {metadata.get('info')}")
+        metadata = dict(metadata)
 
         user_name = user_name if user_name else self.config.user_name
         if not self.config.use_multi_db and (self.config.user_name or user_name):
@@ -254,11 +258,6 @@ class Neo4jGraphDB(BaseGraphDB):
                 n.updated_at = datetime($updated_at),
                 n += $metadata
         """
-
-        # serialization
-        if metadata.get("sources"):
-            for idx in range(len(metadata["sources"])):
-                metadata["sources"][idx] = json.dumps(metadata["sources"][idx])
 
         with self.driver.session(database=self.db_name) as session:
             session.run(
@@ -301,7 +300,7 @@ class Neo4jGraphDB(BaseGraphDB):
             try:
                 id = node_data["id"]
                 memory = node_data["memory"]
-                metadata = node_data.get("metadata", {})
+                metadata = dict(node_data.get("metadata", {}))
 
                 logger.debug(f"[add_nodes_batch] Processing node id: {id}")
 
@@ -309,11 +308,8 @@ class Neo4jGraphDB(BaseGraphDB):
                 if not self.config.use_multi_db and (self.config.user_name or effective_user_name):
                     metadata["user_name"] = effective_user_name
 
-                # Safely process metadata
-                metadata = _prepare_node_metadata(metadata)
-
-                # Flatten info fields to top level (for Neo4j flat structure)
                 metadata = _flatten_info_fields(metadata)
+                metadata = _prepare_node_metadata(metadata)
 
                 # Initialize delete_time and delete_record_id fields
                 metadata.setdefault("delete_time", "")
@@ -322,11 +318,6 @@ class Neo4jGraphDB(BaseGraphDB):
                 # Merge node and set metadata
                 created_at = metadata.pop("created_at")
                 updated_at = metadata.pop("updated_at")
-
-                # Serialization for sources
-                if metadata.get("sources"):
-                    for idx in range(len(metadata["sources"])):
-                        metadata["sources"][idx] = json.dumps(metadata["sources"][idx])
 
                 prepared_nodes.append(
                     {
@@ -337,17 +328,8 @@ class Neo4jGraphDB(BaseGraphDB):
                         "metadata": metadata,
                     }
                 )
-            except Exception as e:
-                logger.error(
-                    f"[add_nodes_batch] Failed to prepare node {node_data.get('id', 'unknown')}: {e}",
-                    exc_info=True,
-                )
-                # Continue with other nodes
-                continue
-
-        if not prepared_nodes:
-            logger.warning("[add_nodes_batch] No valid nodes to insert after preparation")
-            return
+            except Exception as exc:
+                raise self._batch_prepare_error("Neo4j", node_data) from exc
 
         # Batch insert using Neo4j UNWIND for better performance
         query = """
@@ -373,7 +355,7 @@ class Neo4jGraphDB(BaseGraphDB):
 
         try:
             with self.driver.session(database=self.db_name) as session:
-                session.run(query, nodes=nodes_data)
+                session.run(query, nodes=nodes_data).consume()
                 logger.info(f"[add_nodes_batch] Successfully inserted {len(prepared_nodes)} nodes")
         except Exception as e:
             logger.error(f"[add_nodes_batch] Failed to add nodes: {e}", exc_info=True)

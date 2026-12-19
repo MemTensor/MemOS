@@ -183,6 +183,52 @@ class TestServerRouterSearch:
 class TestServerRouterAdd:
     """Test /add endpoint input/output format."""
 
+    @pytest.mark.parametrize("async_mode", ["sync", "async"])
+    def test_partial_batch_failure_never_returns_success(self, mock_init_server, async_mode):
+        from memos.api.handlers.add_handler import AddHandler
+        from memos.api.handlers.base_handler import HandlerDependencies
+        from memos.memories.textual.item import TextualMemoryItem, TreeNodeTextualMemoryMetadata
+        from memos.memories.textual.simple_tree import SimpleTreeTextMemory
+        from memos.memories.textual.tree_text_memory.organize.manager import MemoryManager
+
+        graph = Mock()
+        graph.add_nodes_batch.side_effect = [None, TimeoutError("private driver details")]
+        tree = SimpleTreeTextMemory.__new__(SimpleTreeTextMemory)
+        tree.mode = "sync"
+        tree.memory_manager = MemoryManager(graph, Mock(), Mock())
+        reader = Mock(save_rawfile=False)
+        reader.get_memory.return_value = [
+            [
+                TextualMemoryItem(
+                    memory=f"synthetic {i}",
+                    metadata=TreeNodeTextualMemoryMetadata(memory_type="LongTermMemory"),
+                )
+                for i in range(6)
+            ]
+        ]
+        deps = HandlerDependencies(
+            naive_mem_cube=Mock(text_mem=tree),
+            mem_reader=reader,
+            mem_scheduler=Mock(),
+            feedback_server=Mock(),
+        )
+        client = TestClient(mock_init_server, raise_server_exceptions=False)
+        with patch("memos.api.routers.server_router.add_handler", AddHandler(deps)):
+            response = client.post(
+                "/product/add",
+                json={
+                    "user_id": "demo",
+                    "async_mode": async_mode,
+                    "messages": [{"role": "user", "content": "synthetic conversation"}],
+                },
+            )
+
+        assert graph.add_nodes_batch.call_count == 2
+        assert response.status_code == 500
+        assert response.json()["data"] is None
+        assert "private driver details" not in response.text
+        deps.mem_scheduler.submit_messages.assert_not_called()
+
     def test_add_valid_input_output(self, mock_handlers, client):
         """Test add endpoint with valid input returns correct output format."""
         request_data = {

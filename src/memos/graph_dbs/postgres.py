@@ -434,14 +434,8 @@ class PostgresGraphDB(BaseGraphDB):
                         user_name,
                     )
                 )
-            except Exception:
-                logger.error(
-                    "add_nodes_batch failed to prepare node %s",
-                    node.get("id", "unknown"),
-                    exc_info=True,
-                )
-        if not rows:
-            return
+            except Exception as exc:
+                raise self._batch_prepare_error("PostgreSQL", node) from exc
         memories = self._physical_table("memories", user_name)
         dim = self._vector_dim()
         values_sql = ",".join([f"(%s, %s, %s, %s::halfvec({dim}), %s, %s, %s)"] * len(rows))
