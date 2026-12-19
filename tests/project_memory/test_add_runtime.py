@@ -887,6 +887,15 @@ def test_personal_only_content_skips_the_project_path(store):
         assert cur.fetchone()["n"] == 0
 
 
+def test_experience_extra_budget_is_independent(monkeypatch):
+    assert RuntimeSettings().experience_extra_budget == 2048
+    monkeypatch.setenv("PROJECT_MEMORY_INPUT_BUDGET", "864")
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_EXTRA_BUDGET", "73")
+    runtime = EpisodeAddRuntime(Mock(), Mock(), Mock())
+    assert runtime.context.input_budget == 864
+    assert runtime.context.experience_extra_budget == 73
+
+
 def test_formation_budget_survives_restarts_and_force_can_resume(store, project_db, monkeypatch):
     from memos.project_memory import add_runtime
     from memos.project_memory.judge import ModelError

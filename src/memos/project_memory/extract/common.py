@@ -49,6 +49,7 @@ _EXPERIENCE_NOTE = re.compile(r"<experience_note>(.*?)</experience_note>", re.I 
 _ROLE_MEMBER = {"user", "member"}
 _ROLE_AGENT = {"assistant", "agent"}
 _OMITTED = f" {OMISSION} "
+_EXPERIENCE_TOOL_CHARS = 512
 _EXTRACTION_ATTEMPTS = 3
 # A member's machine home in an extracted value; the quote keeps the original absolute path.
 _HOME_PATH = re.compile(r"(?<![\w:/])/(?:Users|home)/[^/\s]+/")
@@ -335,7 +336,13 @@ def _group_ceiling(group: list[_InputText], excess: int) -> int:
     return low
 
 
-def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[str]:
+def _bounded_input(
+    prior: list[dict],
+    current: list[dict],
+    budget: int,
+    *,
+    clipped: dict[str, dict[str, str]] | None = None,
+) -> list[str]:
     """Clip input copies. Keep member rows even if their text floors and metadata exceed the budget."""
     limit = max(256, budget * 2)
     excess = _json_size([prior, current]) - limit
@@ -347,7 +354,11 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
         ceiling = _group_ceiling(group, needed)
         total = 0
         for field in group:
+            text = field.holder[field.key]
             if saved := field.clip(ceiling):
+                if clipped is not None:
+                    path = "/content" if field.key == "content" else field.holder["source_path"]
+                    clipped.setdefault(field.message_id, {}).setdefault(path, text)
                 total += saved
                 changed[field.message_id] = None
                 if total >= needed:
@@ -387,6 +398,46 @@ def _bounded_input(prior: list[dict], current: list[dict], budget: int) -> list[
             break
         excess = _drop_group(rows, roles, excess, changed)
     return list(changed)
+
+
+def _experience_window(
+    current: list[dict], clipped: dict[str, dict[str, str]], extra_budget: int
+) -> tuple[list[dict], dict[str, list[str]]]:
+    """Extend surviving tool explanations only. Track exactly the fields still shortened."""
+    rows = current.copy()
+    remaining = extra_budget * 2
+    cuts: dict[str, list[str]] = {}
+    for i in reversed(range(len(rows))):
+        row = rows[i]
+        originals = clipped.get(row["id"])
+        if not originals:
+            continue
+        paths = [
+            a["source_path"] for a in row.get("attachments", []) if a["source_path"] in originals
+        ]
+        original = originals.get("/content")
+        if original is not None:
+            base = row["content"]
+            if (
+                remaining > 0
+                and row["role"] in _ROLE_AGENT
+                and row.get("tools")
+                and len(base) < _EXPERIENCE_TOOL_CHARS
+                and original.strip()
+            ):
+                limit = min(len(original), _EXPERIENCE_TOOL_CHARS)
+                text = _shorten(original, limit)
+                available = _json_size(base) + remaining
+                if _json_size(text) > available:
+                    text = _fit_middle(original, available - 2, len(base))
+                if text != base:
+                    rows[i] = {**row, "content": text}
+                    remaining -= max(0, _json_size(text) - _json_size(base))
+            if rows[i]["content"] != original:
+                paths.append("/content")
+        if paths:
+            cuts[row["id"]] = paths
+    return rows, cuts
 
 
 def _origin_task(row: dict) -> str:
@@ -699,7 +750,7 @@ def _witness_validations(
     messages: list[dict],
     judge: Any | None = None,
     *,
-    truncated: set[str] | None = None,
+    truncated: dict[str, list[str]] | None = None,
 ) -> None:
     """Check each result in its own source. Only unmatched claims go to the judge."""
     pending = {}
@@ -714,12 +765,17 @@ def _witness_validations(
         return
     # Neither a tool invocation nor the Agent's self-authored note is an execution result.
     sources = []
+    clipped_sources = []
     for row in messages:
         mid = str(row["message_id"])
         body = _EXPERIENCE_NOTE.sub(" ", row.get("content") or "")
-        for text in [body, *(item["text"] for item in _attachment_inputs(row))]:
+        fields = [("/content", body)]
+        fields.extend((item["source_path"], item["text"]) for item in _attachment_inputs(row))
+        for path, text in fields:
             if text.strip():
                 sources.append((mid, row["role"], text))
+                if truncated and path in truncated.get(mid, ()):
+                    clipped_sources.append((row["role"], text))
     normalized = [" ".join(text.split()) for _, _, text in sources]
     for draft in checks:
         card = draft["card"]
@@ -729,12 +785,7 @@ def _witness_validations(
             role for (_, role, _), text in zip(sources, normalized, strict=True) if needle in text
         ]
         if not roles and OMISSION in quote:
-            roles = [
-                role
-                for mid, role, text in sources
-                if truncated and mid in truncated
-                for _ in omitted_spans(text, quote)
-            ]
+            roles = [role for role, text in clipped_sources for _ in omitted_spans(text, quote)]
             if len(roles) != 1:
                 roles = []
         if roles:
@@ -805,7 +856,7 @@ def _verify_drafts(
     agent_notes: list[dict] | None = None,
     aliases: dict[str, str] | None = None,
     judge: Any | None = None,
-    truncations: list[str] | None = None,
+    truncations: dict[str, list[str]] | None = None,
     window_ids: set[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     by_id = {str(row["message_id"]): row for row in messages}
@@ -865,7 +916,7 @@ def _verify_drafts(
             resolvable,
             judge,
             episode_messages=by_id,
-            clipped=mid in (truncations or ()),
+            clipped=item.get("source_path", "/content") in (truncations or {}).get(mid, ()),
         )
         if draft:
             valid[draft["draft_id"]] = draft
