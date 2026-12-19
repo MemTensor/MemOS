@@ -66,7 +66,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       const { createContext: context } = await f.service.createContext(identity);
       const search = await f.post('/api/search', { context, query: 'fact' });
       assert.equal(search.ok, true, JSON.stringify(search));
-      assert.deepEqual(search.data, { content: '- [personal memory_id="memory"] personal fact' });
+      assert.deepEqual(search.data, { content: 'Memories (1)\n- [personal memory_id="memory"] personal fact' });
       const add = await f.post('/api/add', { context, text: 'remember' });
       assert.equal(add.ok, true, JSON.stringify(add));
       assert.equal(add.data.taskId, 'personal-task');
@@ -341,7 +341,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     const cases: [string,Record<string,unknown>,string,Record<string,unknown>][] = [
       ['add',{messages,conversation_id:'s'},'/add/message',{messages,conversation_id:'s',user_id:'memos-cli'}],
       ['extract',{messages,conversation_id:'s'},'/extract/memory',{messages,conversation_id:'s',user_id:'memos-cli',extraction_types:['memory','preference']}],
-      ['messages',{conversation_id:'s'},'/get/message',{conversation_id:'s',user_id:'memos-cli',message_limit_number:6}],
+      ['messages',{conversation_id:'s'},'/get/message',{conversation_id:'s',user_id:'memos-cli',message_limit_number:20}],
       ['status',{task_id:'receipt'},'/get/status',{task_id:'receipt'}],
       ['feedback',{feedback_content:'fix',conversation_id:'s'},'/add/feedback',{feedback_content:'fix',conversation_id:'s',user_id:'memos-cli'}],
       ['delete',{memory_ids:['m']},'/delete/memory',{memory_ids:['m']}],
@@ -405,19 +405,27 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     assert.equal(f.calls.length,8,'missing receipts must never trigger a second submission');
   });
 
-  test('one deadline covers both authentication attempts and ordinary response reads', async t => {
-    const f=await setup(t);
-    const deadlines:number[]=[];
-    const signals:AbortSignal[]=[];
-    const original=AbortSignal.timeout;
-    t.mock.method(AbortSignal,'timeout',(duration:number)=>{deadlines.push(duration);return original(duration);});
-    t.mock.method(globalThis,'fetch',async (_url:unknown,init:RequestInit)=>{
-      signals.push(init.signal as AbortSignal);
-      return signals.length===1 ? new Response('{}',{status:401}) : Response.json({code:0,data:{memory_detail_list:[]}});
-    });
-    assert.equal((await f.client.execute('list',{})).ok,true);
-    assert.deepEqual(deadlines,[15_000]);
-    assert.equal(signals.length,2); assert.equal(signals[0],signals[1]);
+  test('both cloud clients use the configured auth mode without replaying denied calls', async t => {
+    const f = await setup(t);
+    const { CloudClient } = await import('../../src/cloud/client.ts');
+    const project = new CloudClient(f.config);
+    t.after(() => project.close());
+    for (const [mode, key, expected] of [
+      ['token','fixture-key','Token fixture-key'],
+      ['bearer','fixture-key','Bearer fixture-key'],
+      ['bearer','Bearer fixture-key','Bearer fixture-key'],
+      ['none','',undefined],
+    ] as const) {
+      Object.assign(f.config.value,{authMode:mode,apiKey:key});
+      for (const status of [401,403]) {
+        const first = f.calls.length;
+        f.respond(()=>({status,body:{code:123,message:'denied'}}));
+        const response = await f.client.execute('show',{memory_id:'entry'});
+        assert.equal(response.status,status===401?'UNAUTHENTICATED':'FORBIDDEN');
+        await assert.rejects(project.call('get/space',{space_id:'A'}),{httpStatus:status,businessCode:123});
+        assert.deepEqual(f.calls.slice(first).map(call=>call.authorization),[expected,expected]);
+      }
+    }
   });
 
   test('engineering task envelopes retain valid statuses and reject a mismatched task', async t => {

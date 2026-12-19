@@ -25,6 +25,15 @@ It never chooses the most recent session in a directory. Missing context fails
 closed. Project overview and memory are fetched on demand; there is no claim of
 automatic pre-prompt injection without a native lifecycle hook.
 
+## MCP
+
+Prime filters the environment of stdio servers. The installer forwards
+`RLM_SESSION_ID` and `PRIME_AGENT_SESSION_DIR` by reference. Update the
+integration and restart Prime to pick up these mappings in an existing setup.
+Each tool call without a credential resolves the active native user entry
+again, even when the kernel reuses the same MCP process. The service verifies
+that entry before issuing a turn-scoped MCP credential.
+
 ## Capture and upload
 
 `capture.ts` runs in the plugin's existing sync cycle. A native user entry owns a

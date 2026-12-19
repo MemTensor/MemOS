@@ -1,3 +1,4 @@
+import { assertMcpTomlAvailable } from '../../mcp/config.ts';
 import { readText } from '../_shared/install-files.ts';
 
 export interface CodexMcpConfig { path: string; block: string }
@@ -16,18 +17,7 @@ export function removeCodexMcp(text: string, previous?: CodexMcpConfig): string 
 /** Own only a marked table; never serialize or rewrite the user's TOML document. */
 export async function prepareCodexMcp(path: string, executable: string, entry: string, previous?: CodexMcpConfig) {
   const before = await readText(path), text = removeCodexMcp(before ?? '', previous);
-  const key = '(?:mcp_servers|"mcp_servers"|\'mcp_servers\')';
-  const server = '(?:memos|"memos"|\'memos\')';
-  const ownedTable = new RegExp(`^\\s*\\[\\s*${key}\\s*\\.\\s*${server}\\s*(?:\\]|\\.)`, 'm');
-  // An inline parent table cannot be extended safely by appending a child table.
-  const inlineParent = new RegExp(`^\\s*${key}\\s*=`, 'm');
-  const dottedServer = new RegExp(`^\\s*${key}\\s*\\.\\s*${server}\\s*(?:=|\\.)`, 'm');
-  let parent = false;
-  const parentKey = text.split(/\r?\n/).some(line => {
-    if (/^\s*\[/.test(line)) parent = new RegExp(`^\\s*\\[\\s*${key}\\s*\\]`).test(line);
-    return parent && new RegExp(`^\\s*${server}\\s*=`).test(line);
-  });
-  if (ownedTable.test(text) || inlineParent.test(text) || dottedServer.test(text) || parentKey) throw new Error('Codex MCP memos registration is not owned by MemOS or uses an unsupported inline parent.');
-  const block = `\n${start}\n[mcp_servers.memos]\ncommand = ${JSON.stringify(executable)}\nargs = [${JSON.stringify(entry)}]\n${end}\n`;
+  assertMcpTomlAvailable(text);
+  const block = `\n${start}\n[mcp_servers.memos]\ncommand = ${JSON.stringify(executable)}\nargs = [${JSON.stringify(entry)}, "--agent", "codex-cli"]\n${end}\n`;
   return { config: { path, block }, write: { path, text: text + block, before } };
 }

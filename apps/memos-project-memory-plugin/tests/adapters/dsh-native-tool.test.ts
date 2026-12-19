@@ -120,3 +120,76 @@ test('DSH exposes memos and binds search to its admitted step, including across 
   assert.equal((await execute(finalStep)).status, 'CONTEXT_MISSING');
   assert.equal(searches.length, 4);
 });
+
+test('DSH refreshes a new turn after a cached health failure and recovers its timestamped user event only while active', async t => {
+  const oldUrl = process.env.MEMOS_PM_URL;
+  process.env.MEMOS_PM_URL = 'http://127.0.0.1:1';
+  t.after(() => { if (oldUrl === undefined) delete process.env.MEMOS_PM_URL; else process.env.MEMOS_PM_URL = oldUrl; });
+  const { LOCAL_API_VERSION } = await import('../../src/runtime/revision.ts');
+  const handlers = new Map<string, (...args: any[]) => any>();
+  const events: AgentEvent[] = [];
+  const session = { id: 's', header: { cwd: '/fixture' } }, agent = { session };
+  let provider: any, failHealth = false, activation = 'active';
+  t.mock.method(globalThis, 'fetch', async (url: string, options: RequestInit) => {
+    const path = new URL(url).pathname;
+    const input = JSON.parse(String(options.body ?? '{}'));
+    if (path === '/api/health') {
+      if (failHealth) { failHealth = false; throw new Error('busy'); }
+      return Response.json({ service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION });
+    }
+    if (path === '/api/create-context') {
+      if (input.event === 'turn-end' && input.turnKey === 'u1') failHealth = true;
+      return Response.json({ createContext: 'native-' + input.turnKey, mcpContext: 'mcp-' + input.turnKey });
+    }
+    if (path === '/api/activation') {
+      if (activation === 'offline') throw new Error('offline');
+      return Response.json({ active: activation === 'active' });
+    }
+    assert.equal(path, '/api/events');
+    events.push(input);
+    return Response.json({ sessionId: 'local', conversationId: input.turnKey, overview: '', context: '' });
+  });
+  apply({ on(name, fn) { handlers.set(name, fn); return () => {}; }, effect() {},
+    systemPrompt: { context(value) { provider = value; return () => {}; } },
+    tools: { register() { return () => {}; } } });
+  const emit = (type: string, data: any, time = Date.now()) => handlers.get('session/event')!(session, { type, data, time, seq: time });
+  const flush = () => handlers.get('session/flush')!(session);
+  const user = (turn: number) => ({ id: 'u' + turn, source: {kind: 'user'}, role: 'user', content: 'question' });
+  async function start(turn: number) {
+    const toolSet = {};
+    provider.text({ agent, toolSet });
+    await handlers.get('agent/pre-step')!({ agent, turn, messages: [user(turn)] }, async () => ({}));
+    return handlers.get('memos/mcp-context')!({ agent, toolSet });
+  }
+  assert.equal(await start(1), 'mcp-u1');
+  emit('turn/end', { turn: 1 });
+  assert.equal(await start(2), 'mcp-u2');
+  assert.equal(events.filter(e => e.event === 'turn-start' && e.turnKey === 'u2').length, 1);
+  for (const turn of [3, 4, 5]) {
+    activation = 'offline';
+    await start(turn);
+    const time = Date.now() - 100;
+    emit('user/message', user(turn), time);
+    await flush();
+    if (turn === 5) {
+      // A later turn cannot inherit an event awaiting activation.
+      activation = 'active';
+      assert.equal(await start(6), 'mcp-u6');
+    } else if (turn === 4) {
+      activation = 'inactive';
+      emit('assistant/message', { message: { role: 'assistant', id: 'ignored', content: 'ignored' } });
+      await flush();
+    }
+    activation = 'active';
+    const current = turn === 5 ? 6 : turn;
+    emit('assistant/message', { message: { role: 'assistant', id: 'a' + current, content: 'answer' } });
+    emit('turn/end', { turn: current });
+    await flush();
+    const recovered = events.flatMap(e => e.records ?? []).filter(r => r.sourceId === 'message:u' + turn);
+    assert.equal(recovered.length, turn === 3 ? 1 : 0);
+    if (turn === 3) {
+      assert.equal(recovered[0].nativeTurnId, 'u3');
+      assert.equal(recovered[0].message?.chat_time, new Date(time).toISOString());
+    }
+  }
+});

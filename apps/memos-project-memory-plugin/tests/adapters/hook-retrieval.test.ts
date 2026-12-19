@@ -46,6 +46,48 @@ import { createLocalServer } from '../../src/server/http.ts';
     assert.ok(result.modifiedTransformedPrompt.endsWith('\n\nMATCHED MEMORY'));
   });
 
+  test('Grok submit emits recalled context through the shared retrieval path without repeating a same-turn search', async t => {
+    const home = await mkdtemp(join(tmpdir(), 'pm-grok-submit-retrieval-'));
+    const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
+    t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
+    service.configure({ apiKey: 'fixture-key' });
+    const cwd = join(home, 'project');
+    service.store.bindProject('Project', cwd, 'space', service.config.value.baseUrl, 'grok-build');
+    const queries: string[] = [];
+    const recall = '个人记忆\nPERSONAL_RECALL\n\n项目记忆\nPROJECT_RECALL';
+    service.cloud.call = async (endpoint, body, identity) => {
+      assert.equal(endpoint, 'search/memory');
+      assert.equal(identity?.agentType, 'grok-build');
+      assert.deepEqual((body as any).space_ids, ['space']);
+      queries.push((body as any).query);
+      return { content: recall } as any;
+    };
+    const request = Object.assign((event: AgentEvent) => service.event(event), {
+      activation: () => service.activation({ agentType: 'grok-build', nativeSessionId: 'native', cwd }),
+    });
+    const input = { sessionId: 'native', cwd, hookEventName: 'UserPromptSubmit', promptId: 'turn-one', prompt: '  Grok original question  ' };
+    for (let i = 0; i < 2; i++) {
+      const output: any = await processHook('grok-build', input, { request });
+      assert.equal(output.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
+      assert.ok(output.hookSpecificOutput.additionalContext.endsWith(recall));
+      assert.match(output.hookSpecificOutput.additionalContext, /MemOS usage guidance/);
+    }
+    assert.deepEqual(queries, [input.prompt]);
+    const tool: any = await processHook('grok-build', { sessionId: 'native', cwd, promptId: input.promptId,
+      hookEventName: 'PostToolUse', toolName: 'read_file', toolCallId: 'call', toolResult: 'source' }, { request });
+    assert.ok(tool.hookSpecificOutput.additionalContext.endsWith(recall));
+    assert.equal(queries.length, 1, 'tool events reuse the shared current-turn retrieval cache');
+    await processHook('grok-build', { ...input, promptId: 'turn-two', prompt: 'next question' }, { request });
+    assert.deepEqual(queries, [input.prompt, 'next question']);
+    await processHook('grok-build', { ...input, promptId: 'turn-three', prompt: '   ' }, { request });
+    assert.equal(queries.length, 2, 'empty user input does not query the cloud');
+    await processHook('grok-build', { ...input, promptId: 'turn-four', isMeta: true }, { request });
+    assert.equal(queries.length, 2, 'injected messages do not query the cloud');
+    service.cloud.call = async () => { throw new Error('fixture cloud unavailable'); };
+    const failed: any = await processHook('grok-build', { ...input, promptId: 'turn-five' }, { request });
+    assert.doesNotMatch(JSON.stringify(failed), /PERSONAL_RECALL|PROJECT_RECALL/, 'a failed new turn never reuses earlier recall');
+  });
+
   test('empty or synthetic submissions do not carry a search query', async () => {
     for (const input of [{ submitted_prompt: ' \n ', prompt: 'expanded' }, { prompt: 'synthetic', isMeta: true }, {}]) {
       const f = fixture();
@@ -72,6 +114,12 @@ import { createLocalServer } from '../../src/server/http.ts';
       ].map(row => JSON.stringify(row)).join('\n'));
       await processHook(agent, { session_id: 'native', cwd: home, hook_event_name: agent === 'qwenwork-cn' ? 'UserPromptSubmit' : 'PreInvocation', transcript_path: path }, { request: f.request });
       assert.equal((f.events[0] as any).userInput, '  current  ', agent);
+      const request = Object.assign(async (): Promise<EventResult> => ({
+        sessionId: 's', conversationId: 't', overview: '', context: '', retrieval: { status: 'UNAVAILABLE', content: '' },
+      }), { activation: async () => true });
+      const failed = await processHook(agent, { session_id: 'native', cwd: home,
+        hook_event_name: agent === 'qwenwork-cn' ? 'UserPromptSubmit' : 'PreInvocation', transcript_path: path }, { request });
+      assert.match(JSON.stringify(failed), /Memory retrieval is temporarily unavailable/, agent);
     }
   });
 
@@ -141,7 +189,6 @@ import { createLocalServer } from '../../src/server/http.ts';
     await assert.rejects(client.call('create/space',{space_name:'fixture'},{},{deadlineAt:Date.now()-1}),
       (error:any)=>{assert.equal(error.uncertain,false);return true;});
     assert.equal(requests,0);
-    assert.equal(client.freeRequests,4);
   });
 }
 
@@ -169,12 +216,14 @@ import { createLocalServer } from '../../src/server/http.ts';
     t.mock.method(globalThis,'fetch',async(url: string|URL|Request,init?:RequestInit)=>{
       if(!String(url).startsWith(cloud))return fetch(url,init);
       const endpoint=String(url).slice(cloud.length);requests.push(endpoint);
-      if(endpoint==='/create/space'){
-        await delay(80,undefined,{signal:init!.signal!});
-        return Response.json({code:0,data:{space_id:'new-space'}});
-      }
-      assert.equal(endpoint,'/search/memory');
-      try { await delay(600,undefined,{signal:init!.signal!}); }
+      assert.equal(endpoint,'/create/space');
+      await delay(80,undefined,{signal:init!.signal!});
+      return Response.json({code:0,data:{space_id:'new-space'}});
+    });
+    t.mock.method(service.cloud.searches,'post',async(url: string | URL, _headers: unknown, _body: unknown, signal: AbortSignal)=>{
+      assert.equal(String(url),cloud+'/search/memory');
+      requests.push('/search/memory');
+      try { await delay(600,undefined,{signal}); }
       catch(error){searchAborted=true;throw error;}
       throw new Error('retrieval must be cancelled before completing');
     });

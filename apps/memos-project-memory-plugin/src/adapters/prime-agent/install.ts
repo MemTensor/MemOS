@@ -4,6 +4,15 @@ import { primePaths } from './sessions.ts';
 import { skillBundle } from '../_shared/skill-bundle.ts';
 
 import { readText, skillRoot, digest, type InstallPlan } from '../_shared/install-files.ts';
+
+// Prime filters stdio environments. References are resolved separately by each kernel.
+export function primeMcpServer(server: { command: string; args: string[] }) {
+  return { ...server, type: 'stdio', env: {
+    RLM_SESSION_ID: { env: 'RLM_SESSION_ID' },
+    PRIME_AGENT_SESSION_DIR: { env: 'PRIME_AGENT_SESSION_DIR' },
+  } };
+}
+
 /** Native Skill installation; migrate only files owned by the old RPC installer. */
 export async function preparePrime(options: { home?: string } = {}): Promise<InstallPlan> {
   const home = options.home ?? homedir();

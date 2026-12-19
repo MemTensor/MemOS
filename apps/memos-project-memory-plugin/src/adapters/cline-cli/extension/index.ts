@@ -83,7 +83,7 @@ export function createPlugin(send?:Send) {
      const missing=()=>({ok:false,status:'CONTEXT_MISSING',data:null,error:{message:'This tool call lacks valid execution context'}});
      if(execution.sessionId!==sid||typeof execution.runId!=='string'||typeof execution.toolCallId!=='string')return missing();
      const id=callKey(sid,execution.runId,execution.toolCallId),snapshot=calls.get(id);
-     if(!snapshot||execution.agentId!==snapshot.agentId||execution.snapshot?.agentId!==snapshot.agentId
+     if(!snapshot||bridge.currentCreation(sid,snapshot.key)?.createContext!==snapshot.context||execution.agentId!==snapshot.agentId||execution.snapshot?.agentId!==snapshot.agentId
       ||execution.snapshot?.runId!==snapshot.runId
       ||execution.snapshot?.messages?.findLast(userMessage)?.id!==snapshot.key)return missing();
      if(!input||Object.keys(input).some(key=>key!=='args'))return {ok:false,status:'INVALID_INPUT',data:null,error:{message:'Only business args are supported'}};
@@ -138,7 +138,7 @@ export function createPlugin(send?:Send) {
     const {sid,bridge}=resolve(event.snapshot),key=runKey(event.snapshot,sid),runId=event.snapshot.runId,id=event.toolCall.toolCallId;
     if(typeof runId!=='string'||typeof id!=='string')return;
     const call=callKey(sid,runId,id);calls.delete(call);
-    const context=bridge.creationContexts.get(sid)?.createContext;
+    const context=bridge.currentCreation(sid,key)?.createContext;
     const agentId=event.snapshot.agentId,currentUser=event.snapshot.messages?.findLast(userMessage);
     if(key&&context&&typeof agentId==='string'&&currentUser?.id===key)calls.set(call,Object.freeze({sid,runId,agentId,key,context}));
    },

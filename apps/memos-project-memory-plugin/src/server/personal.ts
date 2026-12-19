@@ -1,6 +1,11 @@
+import { rememberHistoryDownload } from '../storage/history-downloads.ts';
 import type { PluginService } from './service.ts';
+import { contextScope, isProjectId, projectAccess } from './memory-access.ts';
+import { failure, operationFailure, ReadFailure } from '../cloud/errors.ts';
+export { contextScope } from './memory-access.ts';
+import { taskStatus } from './task-status.ts';
 import { listMemory } from './list.ts';
-import { isPersonalMutation, type PersonalResult } from '../cloud/personal.ts';
+import { defaultMessageLimit, isPersonalMutation, type PersonalResult } from '../cloud/personal.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { profiles } from '../adapters/registry.ts';
 import type { CreationContext } from '../storage/create-contexts.ts';
@@ -11,9 +16,32 @@ export function personalFailure(status: string, message: string): PersonalResult
     return { ok: false, status, data: null, error: { message } };
 }
 
-export function contextScope(service: PluginService, identity: CreationContext) {
-    const known = service.store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
-    return known ? service.store.memory.get(String(known.objectId)) : service.store.memory.resolve(identity.agentType, identity.cwd, false);
+export async function readSourceMessages(service: PluginService, input: Record<string, unknown>,
+    identity?: CreationContext, mcp = false): Promise<PersonalResult> {
+    if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+        return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
+    if (identity && (service.store.revokedSession(identity.agentType, identity.nativeSessionId) ||
+        service.store.revokedProject(identity.agentType, identity.cwd)))
+        return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
+    const revision = service.config.revision, access = service.spaceAccess.revision;
+    const targets = identity && contextScope(service, identity)?.spaceIds;
+    if (targets?.some(id => service.spaceAccess.blocked(id)))
+        return personalFailure('UNAVAILABLE', 'Space access could not be verified');
+    const result = await service.personal.execute('messages', input);
+    if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
+    if (service.config.revision !== revision || service.spaceAccess.invalidated(access, targets ?? []))
+        return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
+    if (!result.ok) return result;
+    const envelope = object(result.data);
+    const data = object(envelope.data ?? envelope);
+    const rows = data.message_detail_list ?? data.messages ?? data.message_list;
+    if (!Array.isArray(rows)) return personalFailure('INVALID_RESPONSE', 'Cloud response lacks source messages');
+    if (service.spaceAccess.containsDeniedSpace(data, rows))
+        return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
+    const response = mcp ? { ok: true, status: 'OK', error: null,
+        data: { conversation_id: input.conversation_id, messages: rows.slice(0, Number(input.message_limit_number ?? defaultMessageLimit)) } } : result;
+    if (identity) rememberHistoryDownload(service.store.db, identity, response);
+    return response;
 }
 
 export async function personalMemory(service: PluginService, body: Record<string, unknown>): Promise<PersonalResult> {
@@ -23,15 +51,29 @@ export async function personalMemory(service: PluginService, body: Record<string
     const input = { ...object(body.input) };
     let identity: CreationContext | undefined;
     if ('context' in body) {
+        if (body.command !== 'space list' && service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+            return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
         identity = await service.projectContext(body.context);
         if (!identity) return personalFailure('CONTEXT_MISSING', 'The current host identity has expired');
+        if (body.command !== 'space list' && (service.store.revokedSession(identity.agentType, identity.nativeSessionId)
+            || (['search','add','list'].includes(body.command) && service.store.revokedProject(identity.agentType, identity.cwd))))
+            return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
         if (['search', 'add'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
             return personalFailure('INVALID_INPUT', 'Use the project search or add route for a bound session');
     }
-    if (body.command === 'list') {
-        // An accepted read finishes against its initial bindings, even if the host advances meanwhile.
-        const spaceIds = [...(identity ? contextScope(service, identity)?.spaceIds ?? [] : [])];
-        return listMemory(service, input, spaceIds);
+    if (body.command === 'messages') return readSourceMessages(service, input, identity);
+    if (body.command === 'list' || body.command === 'show' || body.command === 'status') {
+        const scope = identity && contextScope(service, identity);
+        const access = scope?.spaceIds.length ? projectAccess(service, scope, () => service.projectContext(body.context)) : undefined;
+        try {
+            if (body.command === 'status') return await taskStatus(service, input, scope, access?.assertBindings);
+            access?.assertBindings();
+            if (body.command === 'list') return await listMemory(service, input, scope?.spaceIds ?? [], access?.assertBindings);
+            if (identity && typeof input.memory_id === 'string') {
+                if (access) return (await access.readOwnedMemory(input.memory_id, input)).result;
+                if (isProjectId(input.memory_id)) return personalFailure('NOT_BOUND', 'No usable project Space binding');
+            }
+        } catch (error) { return operationFailure(error, service.error(error)); }
     }
     if (['add', 'extract', 'feedback', 'chat'].includes(body.command)) {
         const defaults = service.config.value.personalDefaults ?? {};
@@ -45,11 +87,31 @@ export async function personalMemory(service: PluginService, body: Record<string
         }
         if (['add', 'feedback', 'chat'].includes(body.command) && defaults.app_id) input.app_id ??= defaults.app_id;
     }
-    const result = await service.personal.execute(body.command, input);
+    const revision = service.config.revision;
+    const beforeSend = async () => {
+        if (!identity) return;
+        if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
+        const current = await service.projectContext(body.context);
+        if (!current) throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
+        if (service.store.revokedSession(current.agentType, current.nativeSessionId)
+            || (body.command !== 'feedback' && (service.store.revokedProject(current.agentType, current.cwd) || contextScope(service, current)?.spaceIds.length)))
+            throw new ReadFailure(failure('NOT_BOUND', 'Project bindings changed'));
+    };
+    const result = body.command === 'space list' && !Object.keys(input).length
+        ? await service.spaceAccess.refresh(identity ? async () => !!await service.projectContext(body.context) : undefined) : await service.personal.execute(body.command, input, { beforeSend });
     if (identity && !await service.projectContext(body.context)) {
         const failure = personalFailure(isPersonalMutation(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
         if (['add', 'feedback'].includes(body.command)) failure.data = result.data;
         return failure;
+    }
+    if (body.command === 'space list' && result.ok) {
+        if (revision !== service.config.revision)
+            return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
+    }
+    if (body.command === 'show' && identity && result.ok) {
+        const envelope = object(result.data);
+        if (object(envelope.data ?? envelope).space_id !== undefined)
+            return personalFailure('NOT_BOUND', 'No usable project Space binding');
     }
     if (body.command === 'search' && result.ok)
         return { ...result, data: { content: personalSearchContent(result.data) } };

@@ -1,3 +1,5 @@
+import { readHostSession } from '../adapters/_shared/host-session.ts';
+import { engineTurn } from '../adapters/qwenwork-cn/engine.ts';
 import { doubaoToolIdentity } from '../adapters/doubao-work/identity.ts';
 import type { SearchResult } from '../server/service.ts';
 import type { Request } from './run.ts';
@@ -74,7 +76,11 @@ export async function cliEnvironment(env: NodeJS.ProcessEnv = process.env): Prom
     return pid <= 1 ? env : blocked();
 }
 
-export async function projectContext(request: Request, env: NodeJS.ProcessEnv): Promise<{ context: string } | { error: string }> {
+export function contextFailure(identity: { error: string; code?: string }) {
+    return { ok: false, status: 'CONTEXT_MISSING', data: null, error: { message: identity.error, code: identity.code ?? 'CONTEXT_MISSING' } } as const;
+}
+
+export async function projectContext(request: Request, env: NodeJS.ProcessEnv): Promise<{ context: string } | { error: string; code?: string }> {
     const native = doubaoToolIdentity(env);
     if (native && 'error' in native) return native;
     let context = env.MEMOS_PM_BIND_CONTEXT;
@@ -85,14 +91,16 @@ export async function projectContext(request: Request, env: NodeJS.ProcessEnv): 
         ...(env.COPILOT_AGENT_SESSION_ID ? [{ agentType: 'copilot-cli', nativeSessionId: env.COPILOT_AGENT_SESSION_ID }] : []),
     ];
     if (env.MEMOS_PM_BIND_SESSION) {
-        let identity: unknown;
-        try { identity = JSON.parse(env.MEMOS_PM_BIND_SESSION); } catch { return { error: 'Invalid current host identity' }; }
-        if (!identity || typeof identity !== 'object' || Array.isArray(identity)
-            || Object.keys(identity).sort().join(',') !== 'agentType,nativeSessionId'
-            || typeof (identity as Record<string, unknown>).agentType !== 'string'
-            || typeof (identity as Record<string, unknown>).nativeSessionId !== 'string')
-            return { error: 'Invalid current host identity' };
-        identities.push(identity as {agentType: string; nativeSessionId: string});
+        const identity = readHostSession(env.MEMOS_PM_BIND_SESSION);
+        if (!identity) return { error: 'Invalid current host identity' };
+        identities.push(identity);
+    }
+    if (env.QWEN_CODE_SESSION_ID && env.QWEN_HOME?.split(/[\\/]/).includes('.qwenworkcn')) {
+        const nativeTurnId = engineTurn({session_id:env.QWEN_CODE_SESSION_ID,prompt_id:env.QWEN_CODE_PROMPT_ID,agent_id:env.QWEN_CODE_AGENT_ID});
+        if (!nativeTurnId || identities.length || context !== undefined || env.RLM_SESSION_ID)
+            return { error: 'Missing or conflicting Qianwen Office execution identity' };
+        const result = await request<{context?: string}>('/api/bind-context', {agentType:'qwenwork-cn',nativeSessionId:env.QWEN_CODE_SESSION_ID,nativeTurnId});
+        return result.context ? {context:result.context} : {error:'Qianwen Office user turn is unavailable'};
     }
     if (env.RLM_SESSION_ID) {
         if (!context && !identities.length) {
@@ -105,24 +113,23 @@ export async function projectContext(request: Request, env: NodeJS.ProcessEnv): 
     const unique = [...new Map(identities.map(identity => [JSON.stringify([identity.agentType, identity.nativeSessionId]), identity])).values()];
     const originAgent = env.QWEN_CODE_CLI ? 'qwen-code' : undefined;
     if (unique.length > 1 || originAgent && unique.some(identity => identity.agentType !== originAgent))
-        return { error: 'This tool execution contains conflicting host identities' };
+        return { error: 'This tool execution contains conflicting host identities', code: 'CONTEXT_MISMATCH' };
     if (!context && native) {
         context = (await request<{context?: string}>('/api/bind-context', native)).context;
     }
     if (!context) return { error: 'This tool call lacks valid user-turn context; use the host-provided MemOS tool' };
-    const verified = (await request<{context?: string}>('/api/bind-context', { ...unique[0], ...(originAgent ? { agentType: originAgent } : {}), context })).context;
-    if (verified !== context) return { error: 'Tool execution context mismatches host identity or has expired' };
+    const verified = await request<{context?: string; code?: string}>('/api/bind-context', { ...unique[0], ...(originAgent ? { agentType: originAgent } : {}), context });
+    if (verified.context !== context) return { error: 'Tool execution context mismatches host identity or has expired', code: verified.code ?? 'CONTEXT_MISMATCH' };
     return { context };
 }
 
 export async function searchCurrentTurn(request: Request, env: NodeJS.ProcessEnv, query: string, options: Record<string, unknown> = {}): Promise<SearchResult> {
-    const fail = (status: SearchResult['status'], message: string): SearchResult => ({ ok: false, status, data: null, error: { message } });
     const extra = Object.keys(options).length ? { options } : {};
     if (env.RLM_SESSION_ID) {
         const { searchPrimeMemory } = await import('../adapters/prime-agent/skill.ts');
         return searchPrimeMemory(query, env, (path, body) => request(path, path === '/api/search' ? { ...(body as Record<string, unknown>), ...extra } : body));
     }
     const identity = await projectContext(request, env);
-    if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
+    if ('error' in identity) return contextFailure(identity);
     return request<SearchResult>('/api/search', { ...identity, query, ...extra });
 }

@@ -1,3 +1,4 @@
+import { encodeTraceRaw } from '../../storage/trace-content.ts';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -156,7 +157,7 @@ export class CopilotCapture {
               if (!message || previous.role !== message.role) continue;
               if (previous.id && previous.id !== message.id) throw new Error('Copilot 原生用户消息 ID 与已保存来源冲突');
               this.store.db.prepare('UPDATE traces SET message=?,raw=? WHERE id=?')
-                .run(JSON.stringify(message), JSON.stringify({ ...object(JSON.parse(String(stored.raw))), message }), Number(stored.id));
+                .run(JSON.stringify(message), encodeTraceRaw({ ...object(JSON.parse(String(stored.raw))), message }, message), Number(stored.id));
             }
             this.store.capture(String(session.id), event.records ?? []);
             this.store.finalizeTurn(String(session.id), event.turnKey, this.store.memory.recordTime(notification.raw));
@@ -183,11 +184,30 @@ type NativeRow = Record<string, unknown>;
 type Submission = { id: string; input: NativeRow; output?: NativeRow };
 interface CopilotTurn {
   key: string;
-  messageId: string;
   records: TraceInput[];
   openSteps: Set<string>;
   toolCalls: Map<string, 'pending' | 'complete'>;
   hasAnswer: boolean;
+}
+
+// Copilot 1.0.114 can keep an earlier originatingMessageId across submissions.
+// Only the verified parent chain may supply that older ID. The interaction must
+// identify the current user uniquely and never selects a different submission.
+function assistantMatcher(user: NativeRow, ancestors: NativeRow[]) {
+  const { messageId, interactionId } = object(user.data);
+  const prior = ancestors.filter(row => row.type === 'user.message' && !row.agentId && !injectedUser(row))
+    .map(row => object(row.data));
+  const uniqueInteraction = typeof interactionId === 'string' && !!interactionId.trim()
+    && !prior.some(data => data.interactionId === interactionId);
+  const priorIds = new Set(prior.filter(data => typeof data.interactionId === 'string' && data.interactionId.trim())
+    .map(data => data.messageId));
+  return (assistant: NativeRow) => {
+    const data = object(assistant.data), origin = data.originatingMessageId;
+    if (typeof messageId !== 'string' || !messageId.trim() || typeof origin !== 'string' || !origin.trim()) return false;
+    if (origin === messageId)
+      return interactionId === undefined || data.interactionId === undefined || interactionId === data.interactionId;
+    return uniqueInteraction && data.interactionId === interactionId && priorIds.has(origin);
+  };
 }
 
 function submissionRows(event: AgentEvent, name: string, timestamp: number, transcript: string): NativeRow[] {
@@ -246,6 +266,11 @@ function submissionRows(event: AgentEvent, name: string, timestamp: number, tran
   const beginIndex = rows.findIndex((row, index) => index > priorUser && index < userIndex && !row.agentId
     && row.type === 'hook.start' && object(row.data).hookType === 'userPromptTransformed');
   if (beginIndex < 0) throw new Error('Copilot 用户消息缺少对应提交记录');
+  const belongsToSubmission = assistantMatcher(rows[userIndex], rows.slice(0, userIndex));
+  for (const row of rows.slice(userIndex + 1)) {
+    if (!row.agentId && row.type === 'assistant.message' && !belongsToSubmission(row))
+      throw new Error('Copilot 回答的用户消息归属不匹配');
+  }
   return rows.slice(beginIndex);
 }
 
@@ -258,7 +283,6 @@ function beginTurn(event: AgentEvent, row: NativeRow, submission?: Submission): 
   const key = submissionKey(submission.input, submission.id);
   return {
     key,
-    messageId: data.messageId,
     records: [{
       sourceId: `hook:${event.nativeSessionId}:${key}`, nativeTurnId: key,
       raw: row, message: messageMetadata({ role: 'user', id: data.messageId, content: String(data.content) }, row),
@@ -280,7 +304,6 @@ function applyTurnEvent(turn: CopilotTurn, sessionId: string, row: NativeRow) {
     return;
   }
   if (row.type === 'assistant.message') {
-    if (data.originatingMessageId !== turn.messageId) throw new Error('Copilot 回答的用户消息归属不匹配');
     if (typeof data.content !== 'string') throw new Error('Copilot 回答正文格式无法识别');
     const calls = Array.isArray(data.toolRequests) ? data.toolRequests.map(value => {
       const call = object(value);
@@ -367,4 +390,33 @@ export async function copilotEvent(event: AgentEvent, name: string, env: NodeJS.
   const transcript = await readFile(transcriptPath(event, env), 'utf8');
   const rows = submissionRows(event, name, timestamp, transcript);
   return replaySubmission(event, rows);
+}
+
+/** Resolve one MCP call through its exact native assistant/user/submission parent chain. */
+export function copilotToolOwner(input:unknown[],nativeSessionId:string,toolCallId:string):{agentType:string;nativeSessionId:string;nativeTurnId:string}|undefined {
+ const rows=nativeRows(input.map(row=>JSON.stringify(row)).join('\n')+'\n');
+ const owners=rows.filter(row=>!row.agentId&&row.type==='assistant.message'&&Array.isArray(object(row.data).toolRequests)
+  &&(object(row.data).toolRequests as unknown[]).some(call=>object(call).toolCallId===toolCallId));
+ if(owners.length!==1)return;
+ const owner=owners[0]!,byId=new Map(rows.map(row=>[row.id,row])),chain:NativeRow[]=[],seen=new Set();
+ let current:NativeRow|undefined=owner;
+ while(current){
+  if(seen.has(current.id))return;seen.add(current.id);chain.push(current);
+  if(current.parentId===null)break;
+  if(typeof current.parentId!=='string')return;current=byId.get(current.parentId);
+ }
+ if(!current||current.type!=='session.start'||object(current.data).sessionId!==nativeSessionId)return;
+ const user=chain.find(row=>row.type==='user.message'&&!injectedUser(row)&&!row.agentId);
+ if(!user)return;
+ const preceding=chain.slice(chain.indexOf(user)+1),boundary=preceding.findIndex(row=>row.type==='user.message'&&!injectedUser(row));
+ if(!assistantMatcher(user,preceding)(owner))return;
+ const scope=boundary<0?preceding:preceding.slice(0,boundary);
+ const submissions=scope.filter(row=>!row.agentId&&object(row.data).hookType==='userPromptTransformed'&&(row.type==='hook.start'||row.type==='hook.end'));
+ // The ancestry is newest first. A single completed submission must own this user.
+ if(submissions.length!==2||submissions[0].type!=='hook.end'||submissions[1].type!=='hook.start')return;
+ const [end,start]=submissions;
+ const data=object(start?.data),submission=object(data.input);
+ if(object(end.data).hookInvocationId!==data.hookInvocationId||object(end.data).success!==true||object(object(end.data).output).decision==='block'||submission.sessionId!==nativeSessionId
+  ||typeof data.hookInvocationId!=='string'||!data.hookInvocationId)return;
+ return {agentType:'copilot-cli',nativeSessionId,nativeTurnId:submissionKey(submission,data.hookInvocationId)};
 }
