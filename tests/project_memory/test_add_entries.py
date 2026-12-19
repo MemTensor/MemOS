@@ -15,7 +15,13 @@ from memos.project_memory.add_queue.steps import (
 from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
-from tests.project_memory.helpers import decision_gate, drain, extract_reply, model_hub
+from tests.project_memory.helpers import (
+    decision_gate,
+    drain,
+    extract_reply,
+    model_hub,
+    status_reply,
+)
 from tests.project_memory.test_add_runtime import _runtime
 from tests.project_memory.test_add_topics import _add, hub_for
 
@@ -30,26 +36,8 @@ def _all_steps(project_db, store, hub, **settings):
             TopicStep(project_db, ctx), EntryStep(project_db, ctx)]  # fmt: skip
 
 
-def _merge_hub(**kwargs):
-    hub = hub_for(**kwargs)
-    write = hub.write.side_effect
-
-    def merge(scope, prompt, inputs):
-        if scope == "dec.update":
-            return {
-                "results": [
-                    {"n": row["n"], "decision_id": None, "same_as": None, "action": "add"}
-                    for row in inputs["new"]
-                ]
-            }
-        return write(scope, prompt, inputs)
-
-    hub.write.side_effect = merge
-    return hub
-
-
 def test_formation_episodes_commit_their_entries_and_receipts(add_store, project_db, space):
-    hub = _merge_hub()
+    hub = hub_for()
     embed = Mock(side_effect=lambda texts: [[1, 0, 0] for _ in texts])
     acceptance = AddAcceptance(add_store, db=project_db)
     steps = _all_steps(project_db, add_store, hub, embedder=embed,
@@ -136,9 +124,8 @@ def _lane_hub():
                                   "deliverable": "connection pool sizing",
                                   "independently_deliverable": True,
                                   "affects_existing_decisions": False}]}  # fmt: skip
-        if scope == "dec.update":
-            (row,) = inputs["decisions"]
-            return {"results": [{"n": 1, "decision_id": row["id"], "action": "reaffirm"}]}
+        if scope == "dec.status":
+            return status_reply(inputs, "join")
         if scope == "exp.merge":
             return [{"action": "add", "target_id": None, "card": None, "reason": "new"}]
         if scope == "draft.repair":
@@ -157,9 +144,6 @@ def _lane_hub():
         "episode.boundary",
         "episode.gate.timeline",
         "episode.gate.experience",
-        "dec.relevant",
-        "dec.gate",
-        "dec.same_object",
         "exp.relevant",
         "exp.gate",
     }
@@ -333,7 +317,7 @@ def test_shared_experience_insert_and_repeated_updates(add_store, space):
                 card={"task": "pool", "problem": "timeout", "apply_steps": "inspect"},
                 content="pool",
             )
-        changes = prepare_merge(hub, refresh_topic_plan(add_store, plan))
+        changes = prepare_merge(hub, refresh_topic_plan(add_store, plan), store=add_store)
         with add_store.transaction() as cur:
             _, _, failures = _write_topics(cur, changes, {}, "2026-12-10T00:00:00Z", f"commit-{n}")
             assert not failures
@@ -349,7 +333,7 @@ def test_shared_experience_insert_and_repeated_updates(add_store, space):
     plan.pop("attachment")
     ep["drafts"][0].update(draft_id="unfiled", quote="pool")
     plan.update(assignments=[], staging_episode=ep, episode_id=ep["id"])
-    changes = prepare_merge(hub, refresh_topic_plan(add_store, plan))
+    changes = prepare_merge(hub, refresh_topic_plan(add_store, plan), store=add_store)
     assert changes["merged_draft_ids"] == ["unfiled"]
     assert not changes["linked_topic_ids"]
     with add_store.transaction() as cur:
@@ -388,7 +372,6 @@ def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
 def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
     add_store, project_db, space, monkeypatch
 ):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     hub = _lane_hub()
     write = hub.write.side_effect
 
@@ -415,9 +398,9 @@ def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
     with add_store.transaction(readonly=True) as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries WHERE entry_type='decision'")
         assert cur.fetchone()["n"] == 1
-    calls = sum(c.args[0] == "dec.update" for c in hub.write.call_args_list)
+    calls = sum(c.args[0] == "dec.status" for c in hub.write.call_args_list)
     assert _runtime(add_store, project_db, hub, formation_count=2).form_space(space)["ran"]
-    assert sum(c.args[0] == "dec.update" for c in hub.write.call_args_list) == calls
+    assert sum(c.args[0] == "dec.status" for c in hub.write.call_args_list) == calls
 
 
 def test_partial_staging_repair_preserves_completed_drafts():

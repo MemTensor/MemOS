@@ -272,7 +272,9 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
             }
         )
 
-    first = prepare_merge(None, plan_for(eid, initial, "owner"))
+    from tests.project_memory.helpers import active_hub, status_reply
+
+    first = prepare_merge(active_hub(), plan_for(eid, initial, "owner"), store=store)
     commit(
         store, eid, index_changeset(first, lambda xs: [[1, 0, 0]] * len(xs), 3, model_id="legacy")
     )
@@ -286,12 +288,9 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
     with store.transaction() as cur:
         cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id=%s", (eid,))
     hub = model_hub()
-    hub.write.return_value = {
-        "results": [{"n": 1, "decision_id": did, "same_as": "current", "action": "join"}]
-    }
-    edit = prepare_merge(hub, attached)
-    # A reaffirmation updates provenance while the Decision's embedding input stays identical.
-    assert set(edit["topics"][0]["topic"]["decisions"][0]["user_ids"]) == {"owner", "reviewer"}
+    hub.write.side_effect = lambda scope, prompt, inputs: status_reply(inputs, "join")
+    edit = prepare_merge(hub, attached, store=store)
+    assert list(edit["decision_batch"]["joins"].values()) == [did]
     embed = {
         "disabled": None,
         "unavailable": Mock(side_effect=ValueError("offline")),
@@ -306,6 +305,7 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
         entries = {row["id"]: row["vector"] for row in cur.fetchall()}
         cur.execute("SELECT embedding::text AS vector, extra FROM topics WHERE id=%s", (old["id"],))
         topic = cur.fetchone()
+    assert set(store.read_topics(space)[0]["decisions"][0]["user_ids"]) == {"owner", "reviewer"}
     # Entries and the Topic header switch model only with their vectors, written together.
     entry_model = topic["extra"]["embedding_model_id"]
     overview_model = topic["extra"].get("topic_embedding_model_id", entry_model)

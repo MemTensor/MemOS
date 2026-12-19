@@ -20,9 +20,16 @@ from memos.project_memory.extract import (
 from memos.project_memory.judge import JUDGE_LLM, LLMBackend, split_prompt
 
 
-@pytest.fixture(autouse=True)
-def use_space_mode(monkeypatch):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+@pytest.mark.parametrize("mode", [None, "legacy", "all"])
+def test_decision_always_uses_space_prompt(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("PROJECT_MEMORY_DECISION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    prompt = decision.prompt({})
+    assert "same language as the input text" in prompt
+    assert '"rules"' in prompt
+    assert "authorize:d0" not in gates.decision_questions([{"draft_id": "d0"}])
 
 
 def check_english(text):
@@ -255,10 +262,10 @@ def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     assert [spec.prompt({}) for spec in (experience, timeline, summary)] == other
     backend.answer(gates.DECISION_SCOPE, {}, {})
-    assert llm.generate.call_args.args[0][0]["content"] == split_prompt(JUDGE_LLM)[0]
-    assert decision.prompt({}) == decision._PROMPT.replace("{decision_limit}", "")
+    assert llm.generate.call_args.args[0][0]["content"] == decision_prompts.CHECK
+    assert "Extract lasting project decisions" in decision.prompt({})
     repair.repair_draft(hub, {"kind": "decision"}, "quote_not_found")
-    assert hub.write.call_args.args[1] == repair.DRAFT_REPAIR
+    assert hub.write.call_args.args[1] == decision_prompts.REPAIR
 
 
 def test_exclusions_and_rejected_alternatives_have_distinct_roles():

@@ -375,8 +375,10 @@ def test_an_episode_not_filed_into_a_topic_is_still_searchable(setup):
         ],
     }
     _staged_episode(store, space, "staged", text, draft)
+    from tests.project_memory.helpers import active_hub
+
     changes = prepare_merge(
-        None,
+        active_hub(),
         {
             "episode_id": "staged",
             "space_id": space,
@@ -395,6 +397,7 @@ def test_an_episode_not_filed_into_a_topic_is_still_searchable(setup):
                 "last_chat_time": "2026-11-19T11:00:00+08:00",
             },
         },
+        store=store,
     )
     with store.transaction() as cursor:
         receipt = commit_changeset(cursor, "staged", changes, key="staged:1")

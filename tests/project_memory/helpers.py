@@ -182,11 +182,10 @@ def extract_reply(scope, reply):
     return {"drafts": [d for d in reply.get("drafts") or [] if d.get("kind") == kind]}
 
 
-def decision_gate(questions, *, statement="yes", preference="no", authorize="yes"):
+def decision_gate(questions, *, statement="yes", preference="no"):
     """Answer one `episode.gate.decision` call: three questions per decision draft.
 
-    Both modes ask about preferences and statements. Legacy also asks for authorization,
-    while all mode checks whether the instruction is temporary."""
+    Check the statement, personal preference and temporary instruction."""
     from memos.project_memory.judge import Answer
 
     def pick(key):
@@ -194,8 +193,46 @@ def decision_gate(questions, *, statement="yes", preference="no", authorize="yes
             return preference
         if key.startswith("temporary:"):
             return "no"
-        if key.startswith("authorize:"):
-            return authorize
         return statement
 
     return {key: Answer(key, pick(key)) for key in questions}
+
+
+def status_reply(inputs, action="active"):
+    """Model double for independent Decisions or confirmations of an existing Decision."""
+    old = inputs["existing_decisions"]
+    target = old[0]["id"] if old and action != "active" else None
+    return {
+        "actions": [
+            {
+                "id": row["id"],
+                "action": action if target else "active",
+                "target_id": target,
+                "reason": "confirmed",
+            }
+            for row in inputs["new_decisions"]
+        ]
+    }
+
+
+def active_hub():
+    hub = model_hub()
+    hub.write.side_effect = lambda scope, prompt, inputs: status_reply(inputs)
+    return hub
+
+
+def plan_new_entries(plan, hub=None, *, history=(), **kwargs):
+    """Exercise merge planning against a Space snapshot, without a database fixture."""
+    from unittest.mock import MagicMock
+
+    from memos.project_dbs import sql
+    from memos.project_memory.add_merge import prepare_merge
+
+    store = MagicMock()
+    cur = store.transaction.return_value.__enter__.return_value
+    cur.fetchall.side_effect = (
+        lambda: list(history)
+        if cur.execute.call_args.args[0] == sql.decision_statements(lock=False)
+        else []
+    )
+    return prepare_merge(hub or active_hub(), plan, store=store, **kwargs)

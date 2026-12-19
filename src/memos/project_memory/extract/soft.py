@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 from memos.project_memory import decision_prompts
 from memos.project_memory.add_evidence import OMISSION, field_texts, source_ref
-from memos.project_memory.config import all_decisions
 from memos.project_memory.judge import answered_yes, noul
 
 
@@ -80,7 +79,7 @@ def quote_meaning(
     if not fields:
         return None
     question = _TIMELINE_QUOTE_QUESTION if kind == "timeline" else _QUOTE_QUESTION
-    decision = kind == "decision" and all_decisions()
+    decision = kind == "decision"
     questions = {
         "same": noul(
             decision_prompts.SAME_QUOTE if decision else question.format(quote=quote[:400])
@@ -161,7 +160,7 @@ def content_witnessed(
         {
             "faithful": noul(
                 decision_prompts.SUPPORTED_VALUES.format(missing=", ".join(missing or []))
-                if kind == "decision" and all_decisions()
+                if kind == "decision"
                 else question.format(missing=", ".join(missing or []), content=content[:800])
             )
         },
