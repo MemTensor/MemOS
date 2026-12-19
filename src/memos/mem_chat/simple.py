@@ -149,7 +149,11 @@ class SimpleMemChat(BaseMemChat):
         if memories:
             memory_context = "\n\n## Memories:\n"
             for i, memory in enumerate(memories, 1):
-                memory_context += f"{i}. ({memory.metadata.memory_time}) {memory.memory}\n"
+                memory_time = getattr(memory.metadata, "memory_time", None)
+                if memory_time is None:
+                    memory_time = getattr(memory.metadata, "updated_at", None)
+                timestamp = f"({memory_time}) " if memory_time else ""
+                memory_context += f"{i}. {timestamp}{memory.memory}\n"
             return base_prompt + memory_context
 
         return base_prompt
