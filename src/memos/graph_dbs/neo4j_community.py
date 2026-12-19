@@ -126,13 +126,14 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
         effective_user_name = user_name if user_name else self.config.user_name
 
         vec_items: list[VecDBItem] = []
+        vector_updates: list[dict[str, str]] = []
         prepared_nodes: list[dict[str, Any]] = []
 
         for node_data in nodes:
             try:
                 node_id = node_data.get("id")
                 memory = node_data.get("memory")
-                metadata = node_data.get("metadata", {})
+                metadata = dict(node_data.get("metadata", {}))
 
                 if node_id is None or memory is None:
                     raise ValueError("Memory node requires id and memory")
@@ -143,6 +144,9 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                 metadata = _prepare_node_metadata(metadata)
                 metadata = _flatten_info_fields(metadata)
                 metadata = _sanitize_neo4j_metadata(metadata)
+                # Flattened metadata must not change the identity of the vector's node.
+                metadata.pop("id", None)
+                metadata.pop("memory", None)
 
                 # Initialize delete_time and delete_record_id fields
                 metadata.setdefault("delete_time", "")
@@ -151,18 +155,19 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                 embedding = metadata.pop("embedding", None)
 
                 if embedding is not None:
-                    vector_sync_status = "success"
+                    vector_sync_status = "pending"
                     vec_items.append(
                         VecDBItem(
                             id=node_id,
                             vector=embedding,
                             payload={
-                                "memory": memory,
-                                "vector_sync": vector_sync_status,
                                 **metadata,
+                                "memory": memory,
+                                "vector_sync": "success",
                             },
                         )
                     )
+                    vector_updates.append({"id": node_id, "updated_at": metadata["updated_at"]})
                 else:
                     vector_sync_status = "skipped"
 
@@ -180,7 +185,7 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                     }
                 )
             except Exception as exc:
-                raise MemOSMemoryError("Failed to prepare Neo4j Community memory batch") from exc
+                raise self._batch_prepare_error("Neo4j Community", node_data) from exc
 
         query = """
             UNWIND $nodes AS node
@@ -191,20 +196,42 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                 n += node.metadata
         """
 
-        # Check for deferred graph errors before writing vectors. A vector failure
-        # exits the transaction without committing a false vector_sync="success".
-        with (
-            self.driver.session(database=self.db_name) as session,
-            session.begin_transaction() as transaction,
-        ):
-            transaction.run(query, nodes=prepared_nodes).consume()
+        # Consume the auto-commit result before upserting vectors. A failed graph
+        # commit must never create vector hits for nodes that do not exist.
+        with self.driver.session(database=self.db_name) as session:
+            session.run(query, nodes=prepared_nodes).consume()
             if vec_items:
                 try:
                     self.vec_db.add(vec_items)
                 except Exception as exc:
+                    try:
+                        self._mark_vector_sync(
+                            session, vector_updates, effective_user_name, "failed"
+                        )
+                    except Exception:
+                        logger.exception("Failed to record vector write failure")
                     raise VectorDBError("Failed to write memory vectors") from exc
-            transaction.commit()
+                self._mark_vector_sync(session, vector_updates, effective_user_name, "success")
         logger.info("[add_nodes_batch] Successfully inserted %d nodes", len(prepared_nodes))
+
+    @staticmethod
+    def _mark_vector_sync(
+        session: Any, updates: list[dict[str, str]], user_name: str, status: str
+    ) -> None:
+        """Only finalize pending nodes for the tenant and timestamps written by this batch."""
+        summary = session.run(
+            """
+            UNWIND $updates AS row
+            MATCH (n:Memory {id: row.id, user_name: $user_name})
+            WHERE n.updated_at = datetime(row.updated_at) AND n.vector_sync = 'pending'
+            SET n.vector_sync = $status
+            """,
+            updates=updates,
+            user_name=user_name,
+            status=status,
+        ).consume()
+        if summary.counters.properties_set != len(updates):
+            raise MemOSMemoryError("Could not confirm vector sync for all memory nodes")
 
     def get_children_with_embeddings(
         self, id: str, user_name: str | None = None

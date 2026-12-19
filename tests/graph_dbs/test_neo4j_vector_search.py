@@ -333,6 +333,46 @@ def integration_db(integration_config):
     return Neo4jGraphDB(integration_config)
 
 
+def test_community_batch_commits_before_vector_write_and_can_retry(integration_db):
+    """Read from a separate session so uncommitted graph changes are not visible."""
+    from memos.exceptions import VectorDBError
+    from memos.graph_dbs.neo4j_community import Neo4jCommunityGraphDB
+
+    db = Neo4jCommunityGraphDB.__new__(Neo4jCommunityGraphDB)
+    db.config = integration_db.config
+    db.driver = integration_db.driver
+    db.db_name = integration_db.db_name
+    db.vec_db = MagicMock()
+    user = f"__test_sync_{_TEST_RUN_ID}"
+    node_id = str(uuid.uuid4())
+    node = {"id": node_id, "memory": "test", "metadata": {"embedding": [0.1, 0.2]}}
+
+    def read_status():
+        with db.driver.session(database=db.db_name) as session:
+            return session.run(
+                "MATCH (n:Memory {id: $id, user_name: $user}) RETURN n.vector_sync",
+                id=node_id,
+                user=user,
+            ).single(strict=True)[0]
+
+    def fail_vector_write(items):
+        assert read_status() == "pending"
+        raise TimeoutError("vector store unavailable")
+
+    try:
+        db.vec_db.add.side_effect = fail_vector_write
+        with pytest.raises(VectorDBError) as caught:
+            db.add_nodes_batch([node], user_name=user)
+        assert isinstance(caught.value.__cause__, TimeoutError)
+        assert read_status() == "failed"
+
+        db.vec_db.add.side_effect = None
+        db.add_nodes_batch([node], user_name=user)
+        assert read_status() == "success"
+    finally:
+        integration_db.clear(user_name=user)
+
+
 @pytest.mark.skipif(not _neo4j_configured, reason="Neo4j integration tests not enabled")
 class TestNeo4jPreFilterIntegration:
     """

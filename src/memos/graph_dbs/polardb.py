@@ -13,7 +13,6 @@ import numpy as np
 
 from memos.configs.graph_db import PolarDBGraphDBConfig
 from memos.dependency import require_python_package
-from memos.exceptions import MemoryError as MemOSMemoryError
 from memos.graph_dbs.base import BaseGraphDB
 from memos.log import get_logger
 from memos.utils import timed
@@ -3308,7 +3307,7 @@ class PolarDBGraphDB(BaseGraphDB):
                     }
                 )
             except Exception as exc:
-                raise MemOSMemoryError("Failed to prepare PolarDB memory batch") from exc
+                raise self._batch_prepare_error("PolarDB", node_data) from exc
 
         nodes_by_embedding_column = {}
         for node in prepared_nodes:

@@ -2,7 +2,7 @@
 
 import uuid
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -36,7 +36,7 @@ def test_preparation_error_aborts_entire_batch_before_io(backend):
     db = _store(backend)
     bad = _node()
     bad["metadata"]["embedding"] = ["not-a-number"]
-    with pytest.raises(MemOSMemoryError) as caught:
+    with pytest.raises(MemOSMemoryError, match=bad["id"]) as caught:
         db.add_nodes_batch([_node(), bad], user_name="demo")
 
     assert isinstance(caught.value.__cause__, ValueError)
@@ -46,9 +46,21 @@ def test_preparation_error_aborts_entire_batch_before_io(backend):
     db._get_conn.assert_not_called()
 
 
-def test_community_missing_field_does_not_silently_drop_a_node():
+@pytest.mark.parametrize(
+    "backend", [Neo4jGraphDB, Neo4jCommunityGraphDB, PolarDBGraphDB, PostgresGraphDB]
+)
+def test_missing_id_does_not_mask_preparation_error(backend):
+    db = _store(backend)
+    with pytest.raises(MemOSMemoryError, match="unknown") as caught:
+        db.add_nodes_batch([_node(), {"memory": "missing id"}], user_name="demo")
+    assert isinstance(caught.value.__cause__, KeyError | ValueError)
+    db.driver.session.assert_not_called()
+    db.vec_db.add.assert_not_called()
+
+
+def test_community_missing_memory_reports_the_node_id():
     db = _store(Neo4jCommunityGraphDB)
-    with pytest.raises(MemOSMemoryError):
+    with pytest.raises(MemOSMemoryError, match="missing-memory"):
         db.add_nodes_batch([_node(), {"id": "missing-memory"}])
     db.driver.session.assert_not_called()
     db.vec_db.add.assert_not_called()
@@ -58,44 +70,89 @@ def test_community_missing_field_does_not_silently_drop_a_node():
 def test_neo4j_surfaces_deferred_write_failure(backend):
     db = _store(backend)
     session = db.driver.session.return_value.__enter__.return_value
-    tx = session.begin_transaction.return_value.__enter__.return_value
-    writer = tx if backend is Neo4jCommunityGraphDB else session
-    writer.run.return_value.consume.side_effect = TimeoutError("deferred failure")
+    session.run.return_value.consume.side_effect = TimeoutError("deferred failure")
     with pytest.raises(TimeoutError, match="deferred failure"):
         db.add_nodes_batch([_node()])
     db.vec_db.add.assert_not_called()
-    tx.commit.assert_not_called()
+    db.vec_db.delete.assert_not_called()
 
 
-def test_community_vector_failure_prevents_graph_commit():
+@pytest.mark.parametrize("status_fails", [False, True])
+def test_community_vector_failure_is_reported_even_if_status_write_fails(status_fails):
     db = _store(Neo4jCommunityGraphDB)
     db.vec_db.add.side_effect = TimeoutError("vector write")
     session = db.driver.session.return_value.__enter__.return_value
-    transaction = session.begin_transaction.return_value
+    result = Mock()
+    result.counters.properties_set = 1
+    session.run.return_value.consume.side_effect = [
+        Mock(),
+        TimeoutError("status write") if status_fails else result,
+    ]
+    node = _node()
     with pytest.raises(VectorDBError) as caught:
-        db.add_nodes_batch([_node()])
-    assert isinstance(caught.value.__cause__, TimeoutError)
-    transaction.__enter__.return_value.commit.assert_not_called()
-    assert transaction.__exit__.call_args.args[0] is VectorDBError
+        db.add_nodes_batch([node])
+    assert caught.value.__cause__ is db.vec_db.add.side_effect
+    assert session.run.call_args_list[0].kwargs["nodes"][0]["metadata"]["vector_sync"] == "pending"
+    assert session.run.call_args.kwargs["status"] == "failed"
+    db.vec_db.delete.assert_not_called()
 
 
-@pytest.mark.parametrize("embedded", [False, True])
-def test_community_commits_graph_and_only_writes_present_vectors(embedded):
+def test_community_commits_graph_before_vectors_and_only_confirms_embedded_nodes():
     db = _store(Neo4jCommunityGraphDB)
     session = db.driver.session.return_value.__enter__.return_value
-    tx = session.begin_transaction.return_value.__enter__.return_value
     node = _node()
-    if not embedded:
-        node["metadata"].clear()
-    db.add_nodes_batch([node])
+    node["metadata"]["info"] = {"id": "other", "memory": "stale", "vector_sync": "failed"}
+    other = _node()
+    other["metadata"].clear()
+    events = []
+    result = Mock()
+    result.counters.properties_set = 1
 
-    tx.run.return_value.consume.assert_called_once()
-    tx.commit.assert_called_once()
-    metadata = tx.run.call_args.kwargs["nodes"][0]["metadata"]
-    if embedded:
-        db.vec_db.add.assert_called_once()
-        assert db.vec_db.add.call_args.args[0][0].id == node["id"]
-        assert metadata["vector_sync"] == "success"
-    else:
-        db.vec_db.add.assert_not_called()
-        assert metadata["vector_sync"] == "skipped"
+    def consume():
+        events.append("graph")
+        return result
+
+    session.run.return_value.consume.side_effect = consume
+    db.vec_db.add.side_effect = lambda items: events.append("vectors")
+    db.add_nodes_batch([node, other], user_name="tenant")
+
+    assert events == ["graph", "vectors", "graph"]
+    first, last = session.run.call_args_list
+    embedded, skipped = first.kwargs["nodes"]
+    assert "id" not in embedded["metadata"]
+    assert "memory" not in embedded["metadata"]
+    assert embedded["metadata"]["vector_sync"] == "pending"
+    assert skipped["metadata"]["vector_sync"] == "skipped"
+    (item,) = db.vec_db.add.call_args.args[0]
+    assert item.id == node["id"]
+    assert item.payload["memory"] == node["memory"]
+    assert item.payload["vector_sync"] == "success"
+    assert last.kwargs["user_name"] == "tenant"
+    assert last.kwargs["status"] == "success"
+    assert last.kwargs["updates"] == [{"id": node["id"], "updated_at": embedded["updated_at"]}]
+
+
+def test_community_without_embeddings_only_writes_graph():
+    db = _store(Neo4jCommunityGraphDB)
+    session = db.driver.session.return_value.__enter__.return_value
+    node = _node()
+    node["metadata"].clear()
+    db.add_nodes_batch([node])
+    session.run.return_value.consume.assert_called_once()
+    db.vec_db.add.assert_not_called()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_community_does_not_acknowledge_unconfirmed_vector_status(conflict):
+    db = _store(Neo4jCommunityGraphDB)
+    session = db.driver.session.return_value.__enter__.return_value
+    result = Mock()
+    result.counters.properties_set = 0
+    session.run.return_value.consume.side_effect = [
+        Mock(),
+        result if conflict else TimeoutError("status write"),
+    ]
+    with pytest.raises(MemOSMemoryError if conflict else TimeoutError):
+        db.add_nodes_batch([_node()])
+    db.vec_db.add.assert_called_once()
+    db.vec_db.delete.assert_not_called()

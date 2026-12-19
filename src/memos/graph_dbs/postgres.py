@@ -21,7 +21,6 @@ from typing import Any, Literal
 
 from memos.configs.graph_db import PostgresGraphDBConfig
 from memos.dependency import require_python_package
-from memos.exceptions import MemoryError as MemOSMemoryError
 from memos.graph_dbs.base import BaseGraphDB
 from memos.log import get_logger
 
@@ -436,7 +435,7 @@ class PostgresGraphDB(BaseGraphDB):
                     )
                 )
             except Exception as exc:
-                raise MemOSMemoryError("Failed to prepare PostgreSQL memory batch") from exc
+                raise self._batch_prepare_error("PostgreSQL", node) from exc
         memories = self._physical_table("memories", user_name)
         dim = self._vector_dim()
         values_sql = ",".join([f"(%s, %s, %s, %s::halfvec({dim}), %s, %s, %s)"] * len(rows))

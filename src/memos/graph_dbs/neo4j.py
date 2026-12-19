@@ -6,7 +6,6 @@ from typing import Any, Literal
 
 from memos.configs.graph_db import Neo4jGraphDBConfig
 from memos.dependency import require_python_package
-from memos.exceptions import MemoryError as MemOSMemoryError
 from memos.graph_dbs.base import BaseGraphDB
 from memos.log import get_logger
 
@@ -339,7 +338,7 @@ class Neo4jGraphDB(BaseGraphDB):
                     }
                 )
             except Exception as exc:
-                raise MemOSMemoryError("Failed to prepare Neo4j memory batch") from exc
+                raise self._batch_prepare_error("Neo4j", node_data) from exc
 
         # Batch insert using Neo4j UNWIND for better performance
         query = """
