@@ -136,7 +136,9 @@ redis_client = components["redis_client"]
 调度器最强大的功能是支持注册自定义的消息处理器（Handler）。你可以定义特定类型的消息（如 `MY_CUSTOM_TASK`），并编写函数来处理它。
 
 ```python
+import time
 import uuid
+
 from datetime import datetime
 
 # 1. 导入必要的类型定义和调度器实例

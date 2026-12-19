@@ -135,7 +135,9 @@ The scheduler generates structured log messages for frontend display or persiste
 The scheduler's most powerful feature is support for registering custom message handlers. You can define specific message types (e.g., `MY_CUSTOM_TASK`) and write functions to handle them.
 
 ```python
+import time
 import uuid
+
 from datetime import datetime
 
 # 1. Import necessary type definitions and scheduler instance
