@@ -56,6 +56,7 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
     def add_node(
         self, id: str, memory: str, metadata: dict[str, Any], user_name: str | None = None
     ) -> None:
+        metadata = dict(metadata)
         user_name = user_name if user_name else self.config.user_name
         if not self.config.use_multi_db and (self.config.user_name or user_name):
             metadata["user_name"] = user_name
@@ -69,10 +70,6 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
         metadata.setdefault("delete_time", "")
         metadata.setdefault("delete_record_id", "")
 
-        # serialization
-        if metadata.get("sources"):
-            for idx in range(len(metadata["sources"])):
-                metadata["sources"][idx] = json.dumps(metadata["sources"][idx])
         # Extract required fields
         embedding = metadata.pop("embedding", None)
 
@@ -123,7 +120,10 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
             logger.warning("[add_nodes_batch] Empty nodes list, skipping")
             return
 
-        effective_user_name = user_name if user_name else self.config.user_name
+        # Community nodes and sync updates must share the same tenant scope.
+        effective_user_name = user_name or self.config.user_name
+        if self.config.use_multi_db or not effective_user_name:
+            raise MemOSMemoryError("Neo4j Community requires a shared database and a user name")
 
         # Validate every row, but upsert only the last version of each ID in both stores.
         vectors: dict[str, VecDBItem] = {}
@@ -138,8 +138,7 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                 if node_id is None or memory is None:
                     raise ValueError("Memory node requires id and memory")
 
-                if not self.config.use_multi_db and (self.config.user_name or effective_user_name):
-                    metadata["user_name"] = effective_user_name
+                metadata["user_name"] = effective_user_name
 
                 metadata = _prepare_node_metadata(metadata)
                 metadata = _flatten_info_fields(metadata)

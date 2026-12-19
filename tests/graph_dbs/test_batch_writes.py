@@ -72,6 +72,31 @@ def test_community_missing_memory_reports_the_node_id():
     db.vec_db.add.assert_not_called()
 
 
+@pytest.mark.parametrize("multi_db, user", [(True, "demo"), (False, None)])
+def test_community_rejects_invalid_tenant_configuration_before_writes(multi_db, user):
+    db = _store(Neo4jCommunityGraphDB)
+    db.config.use_multi_db = multi_db
+    db.config.user_name = user
+    with pytest.raises(MemOSMemoryError, match="Neo4j Community"):
+        db.add_nodes_batch([_node()])
+    db.driver.session.assert_not_called()
+    db.vec_db.add.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", [Neo4jGraphDB, Neo4jCommunityGraphDB])
+def test_single_node_sources_round_trip_without_double_encoding(backend):
+    db = _store(backend)
+    source = {"type": "text", "content": "example"}
+    metadata = {"sources": [source, json.dumps(source)]}
+    original = deepcopy(metadata)
+    db.add_node(id="node", memory="example", metadata=metadata)
+    session = db.driver.session.return_value.__enter__.return_value
+    stored = session.run.call_args.kwargs["metadata"]
+    parsed = db._parse_node({"id": "node", "memory": "example", **stored})
+    assert parsed["metadata"]["sources"] == [source, source]
+    assert metadata == original
+
+
 @pytest.mark.parametrize("backend", [Neo4jGraphDB, Neo4jCommunityGraphDB])
 def test_neo4j_surfaces_deferred_write_failure(backend):
     db = _store(backend)
@@ -125,6 +150,7 @@ def test_community_commits_graph_before_vectors_and_only_confirms_embedded_nodes
     assert events == ["graph", "vectors", "graph"]
     first, last = session.run.call_args_list
     embedded, skipped = first.kwargs["nodes"]
+    assert embedded["metadata"]["user_name"] == last.kwargs["user_name"] == "tenant"
     assert "id" not in embedded["metadata"]
     assert "memory" not in embedded["metadata"]
     assert embedded["metadata"]["vector_sync"] == "pending"
@@ -133,7 +159,6 @@ def test_community_commits_graph_before_vectors_and_only_confirms_embedded_nodes
     assert item.id == node["id"]
     assert item.payload["memory"] == node["memory"]
     assert item.payload["vector_sync"] == "success"
-    assert last.kwargs["user_name"] == "tenant"
     assert last.kwargs["status"] == "success"
     assert last.kwargs["updates"] == [{"id": node["id"], "updated_at": embedded["updated_at"]}]
 

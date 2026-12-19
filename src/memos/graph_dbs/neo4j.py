@@ -228,7 +228,7 @@ class Neo4jGraphDB(BaseGraphDB):
     def add_node(
         self, id: str, memory: str, metadata: dict[str, Any], user_name: str | None = None
     ) -> None:
-        logger.info(f"[add_node] metadata: {metadata},info: {metadata.get('info')}")
+        metadata = dict(metadata)
 
         user_name = user_name if user_name else self.config.user_name
         if not self.config.use_multi_db and (self.config.user_name or user_name):
@@ -258,11 +258,6 @@ class Neo4jGraphDB(BaseGraphDB):
                 n.updated_at = datetime($updated_at),
                 n += $metadata
         """
-
-        # serialization
-        if metadata.get("sources"):
-            for idx in range(len(metadata["sources"])):
-                metadata["sources"][idx] = json.dumps(metadata["sources"][idx])
 
         with self.driver.session(database=self.db_name) as session:
             session.run(
