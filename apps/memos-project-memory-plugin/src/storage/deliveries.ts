@@ -15,6 +15,7 @@ import { isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 
 type Row = Record<string, any>;
+export type UploadTarget = { scopeId: string; spaceId: string };
 const oversizedCall = 'OVERSIZED_CALL_SKIPPED';
 export const retentionMs = 7 * 24 * 60 * 60 * 1000;
 export function retryDelay(attempts: number, retryAfterMs = 0): number {
@@ -763,7 +764,8 @@ JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.
 WHERE d.status=? AND d.nextRunAt<=? AND b.connectionId=d.connectionId AND (? IS NULL OR d.connectionId=?)
 AND NOT space_suspended(d.spaceId)
 AND (d.status<>'accepted' OR NULLIF(TRIM(d.taskId),'') IS NOT NULL)
-AND (d.status='accepted' OR d.enqueuedAt>?) ORDER BY CASE WHEN d.status='pending' AND d.kind='live' THEN 0 ELSE 1 END,d.nextRunAt,d.enqueuedAt,b.rowid LIMIT ?`, status, Date.now(), config ? this.store.connectionId() : null, config ? this.store.connectionId() : null, Date.now() - retentionMs, limit) as Row[];
+AND (d.status='accepted' OR d.enqueuedAt>?)
+ORDER BY CASE WHEN d.status='pending' AND d.kind='live' THEN 0 ELSE 1 END,d.nextRunAt,d.enqueuedAt,b.rowid LIMIT ?`, status, Date.now(), config ? this.store.connectionId() : null, config ? this.store.connectionId() : null, Date.now() - retentionMs, limit) as Row[];
     }
     pending() { return this.due('pending'); }
     nextPending() { return this.due('pending', 1)[0]; }
@@ -833,7 +835,7 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
                 this.store.db.prepare('UPDATE batch_deliveries SET enqueuedAt=? WHERE rowid>?').run(Number(current.enqueuedAt), lastRow);
                 this.store.db.exec('RELEASE repack');
             } catch (error) { this.store.db.exec('ROLLBACK TO repack; RELEASE repack'); throw error; }
-            const replacement = this.pending().find(row => row.objectId === current.objectId && row.spaceId === current.spaceId);
+            const replacement = this.pending().find(row => row.objectId === current.objectId && row.spaceId === current.spaceId && row.sessionId === current.sessionId);
             return replacement ? this.ready(replacement) : undefined;
         }
         const excluded = automatic

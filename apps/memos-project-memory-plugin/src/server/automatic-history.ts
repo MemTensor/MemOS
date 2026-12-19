@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 import type { CodexCaptureOptions } from './codex-capture.ts';
 import type { HistoryReadRequest } from './history-reader.ts';
 import type { Store } from '../storage/store.ts';
-import { retentionMs, type Deliveries, type HistoryRecord } from '../storage/deliveries.ts';
+import { retentionMs, type Deliveries, type HistoryRecord, type UploadTarget } from '../storage/deliveries.ts';
 import type { HistoryService, SelectedHistoryTurn } from './history.ts';
 
 interface Job {
@@ -106,7 +106,7 @@ export class AutomaticHistory {
         } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
     }
 
-    next(sendingTo?: {scopeId:string; spaceId:string}): Job | undefined {
+    next(sendingTo?: UploadTarget): Job | undefined {
         if (this.closed) return;
         const candidates = this.store.rows(`SELECT j.*, d.acceptanceUnknown,d.status deliveryStatus,d.error deliveryError
             FROM auto_history_jobs j JOIN bindings b ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff

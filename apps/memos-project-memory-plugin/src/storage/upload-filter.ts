@@ -54,6 +54,12 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): 
     }
     const replacements = new Map<number, Message>();
     for (let index = 0; index < rows.length; index++) for (const call of calls(messages[index]!)) {
+        // A file read of an oversized recall is injected context, just like its inline preview.
+        const readsFile = /(?:^|[.:/])(?:read(?:_?file)?|view(?:_?file)?|cat|exec(?:_command)?|bash|shell|terminal|run_command|run_terminal_command|execute_command)$/i.test(call.name);
+        if (readsFile && /[/\\]recall-files[/\\]+memos-recall-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.txt\b/.test(typeof call.args === 'string' ? call.args : JSON.stringify(call.args))) {
+            omitted.add(key(rows[index]!, call.id));
+            continue;
+        }
         if (!/(?:^|[.:/])exec$/.test(call.name) || omitted.has(key(rows[index]!, call.id))) continue;
         const end = results.get(key(rows[index]!, call.id));
         if (end === undefined || end <= index) continue;

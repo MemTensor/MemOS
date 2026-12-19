@@ -1,3 +1,4 @@
+import { retrievalNotice } from '../../_shared/memory-guidance.ts';
 import { randomUUID } from 'node:crypto';
 import { messageMetadata } from '../../_shared/transcript.ts';
 import { isMemoryActive, serviceRequest } from '../../_shared/client.ts';
@@ -108,7 +109,7 @@ export class Bridge {
    } else if(overview)overview.sessionId=result.sessionId;
    const previous=this.retrievals.get(session);
    if (result.retrieval && result.conversationId) this.retrievals.set(session,{conversationId:result.conversationId,
-    content:result.retrieval.content,delivered:previous?.conversationId===result.conversationId&&previous.delivered});
+    content:retrievalNotice(result.retrieval.status)||result.retrieval.content,delivered:previous?.conversationId===result.conversationId&&previous.delivered});
    else if(previous?.conversationId!==result.conversationId)this.retrievals.delete(session);
    if (result.sessionId) this.contexts.set(session,result);
    else {this.contexts.delete(session);this.retrievals.delete(session);}

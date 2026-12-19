@@ -63,14 +63,16 @@ export async function handleMcp(input: unknown, dependencies: McpDependencies = 
         return reply(toolError('MemOS is unavailable; check existing write receipts before retrying.', 'UNAVAILABLE'));
     }
 }
-// One dsh process shares a stdio connection across independent sessions.
-const maxConcurrentSearches = 20;
 
 export async function serveMcp(agentType = 'codex-cli') {
     if (agentType === 'doubao-work') throw new Error('Doubao Work supports CLI commands only.');
     const dependencies = {...defaults, context:(metadata:unknown)=>resolveMcpContext(metadata,agentType)};
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    const searches = new Set<Promise<void>>();
+    // dsh supplies an opaque, per-turn context. Order only dependent calls from that
+    // context. The shared service owns the actual cloud concurrency limits.
+    const tails = new Map<string, Promise<void>>();
+    const cancelled = new Set<unknown>();
+    const waiting = new Set<unknown>();
     const parseError: Reply = { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } };
     const dispatch = async (input: unknown) => {
         let reply: Reply | undefined;
@@ -91,25 +93,32 @@ export async function serveMcp(agentType = 'codex-cli') {
             let input: unknown;
             try { input = JSON.parse(line); }
             catch {
-                await Promise.all(searches);
                 process.stdout.write(JSON.stringify(parseError) + '\n');
                 continue;
             }
             const request = object(input);
-            // Only dsh project searches may reply out of order, correlated by JSON-RPC id.
-            // Writes and other operations wait for earlier searches and block later calls.
-            if (agentType === 'deepseek-harness' && request.method === 'tools/call'
-                && object(request.params).name === 'search_project_memory') {
-                if (searches.size >= maxConcurrentSearches) await Promise.race(searches);
-                const task = dispatch(input).finally(() => searches.delete(task));
-                searches.add(task);
-            } else {
-                await Promise.all(searches);
-                await dispatch(input);
+            const params = object(request.params);
+            if (request.method === 'notifications/cancelled' && waiting.has(params.requestId)) {
+                cancelled.add(params.requestId);
+                continue;
             }
+            const context = object(params._meta).context;
+            if (agentType !== 'deepseek-harness' || request.method !== 'tools/call' || typeof context !== 'string' || !context) {
+                await dispatch(input);
+                continue;
+            }
+            const prior = tails.get(context);
+            if (prior) waiting.add(request.id);
+            const task = (prior ?? Promise.resolve()).then(() => {
+                waiting.delete(request.id);
+                if (!cancelled.delete(request.id)) return dispatch(input);
+            }).finally(() => {
+                if (tails.get(context) === task) tails.delete(context);
+            });
+            tails.set(context, task);
         }
     } finally {
-        await Promise.all(searches);
+        await Promise.all(tails.values());
     }
 }
 if (import.meta.main) {

@@ -14,7 +14,7 @@ import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
 import { compactUploadMessage } from './message-content.ts';
 import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
-import { withMemoryGuidance } from './memory-guidance.ts';
+import { retrievalNotice, withMemoryGuidance } from './memory-guidance.ts';
 import { createIdentity, requestCreateContext, type CreateContextRequest } from './create-context.ts';
 import { userIdentity, readUserIdentity } from './user-identity.ts';
 
@@ -364,8 +364,9 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
   await request(child);
  }
  throwIfExpired(options.deadlineAt);
- const context=isStart(name)?[result.overview,result.retrieval?.content].filter(Boolean).join('\n\n'):result.context;
  const enabled=!!(result.sessionId||result.conversationId||result.overview);
+ const notice=enabled&&event.event==='turn-start'&&userInput.trim()?retrievalNotice(result.retrieval?.status):'';
+ const context=isStart(name)?[result.overview,result.retrieval?.content].filter(Boolean).join('\n\n'):notice||result.context;
  const output=hookOutput(agentType,name,{...result,context:enabled?withMemoryGuidance(context):context},input);
  if(output!==''&&options.emit){
   options.emit(output);

@@ -22,6 +22,7 @@ import { PersonalCloud } from '../cloud/personal.ts';
 import { failure, ReadFailure, isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail } from '../cloud/errors.ts';
 import { bindingSnapshot } from './memory-access.ts';
 import { contextScope, personalMemory } from './personal.ts';
+import { deliverRecall, pruneRecallFiles, recallText } from '../recall/delivery.ts';
 import { topicContent, overviewText } from '../recall/format.ts';
 import type { AgentEvent, EventResult, RetrievalStatus } from '../adapters/types.ts';
 import { CodexCapture, type CodexCaptureOptions } from './codex-capture.ts';
@@ -32,7 +33,7 @@ import { AutomaticSpace } from './automatic-space.ts';
 import { addMemory } from './add.ts';
 export type { AddResult } from './add.ts';
 import { HistoryService } from './history.ts';
-import { Deliveries, retryDelay } from '../storage/deliveries.ts';
+import { Deliveries, retryDelay, type UploadTarget } from '../storage/deliveries.ts';
 import { migrateUserId } from '../storage/user-id-migration.ts';
 import { discoverProjects, type Project } from '../adapters/projects.ts';
 import { adapterInstalled, installAdapter, listInstalledAgents, uninstallAdapter } from '../adapters/installer.ts';
@@ -80,6 +81,7 @@ interface TurnRetrieval {
     scope: string;
     pending?: Promise<void>;
     result?: NonNullable<EventResult['retrieval']>;
+    recallFile?: string;
 }
 export class PluginService {
     store: Store;
@@ -90,7 +92,8 @@ export class PluginService {
     private capturing: Promise<void> | null = null;
     private lastStorageStatus: ReturnType<Store['captureCapacity']>['status'] = 'ok';
     private uploading: Promise<void> | null = null;
-    private sendingTo?: {scopeId:string; spaceId:string};
+    private sendingTo?: UploadTarget;
+    private uploadThrottle?: { until: number; failures: number };
     private timer?: NodeJS.Timeout;
     private pruning?: Promise<void>;
     private captureTimer?: NodeJS.Timeout;
@@ -101,6 +104,7 @@ export class PluginService {
     private rerun = false;
     private stopping: Promise<void> | null = null;
     private overviewLoads = new Map<string, Promise<void>>();
+    private readonly recallDirectory: string;
     private turnRetrievals = new Map<string, TurnRetrieval>();
     private retrievalWork = new Set<Promise<void>>();
     private retrievalConnectionRevision = 0;
@@ -129,8 +133,9 @@ export class PluginService {
     private creations = new Map<string, Promise<CreateResult>>();
     constructor(dataDir: string, options: CodexCaptureOptions & { home?: string } = {}) {
         this.home = options.home;
+        this.recallDirectory = resolve(dataDir, 'recall-files');
         this.config = new Configuration(dataDir, { home: options.home }); this.store = new Store(join(dataDir, 'memory.sqlite'), this.config, options.home); this.cloud = new CloudClient(this.config, failure => this.store.cloudDiagnostics.record(failure));
-        this.personal = new PersonalCloud(this.config, failure => this.store.cloudDiagnostics.record(failure));
+        this.personal = new PersonalCloud(this.config, failure => this.store.cloudDiagnostics.record(failure), this.cloud);
         this.claude = new ClaudeCapture(this.store);
         this.cursor = new CursorCapture(this.store, options.home);
         this.copilot = new CopilotCapture(this.store);
@@ -214,7 +219,10 @@ export class PluginService {
     }
     private schedule(at?: number) {
         if (!this.background || this.closed) return;
-        at ??= this.deliveries.nextRun(this.uploading ? [] : ['pending']);
+        if (at === undefined) {
+            at = this.deliveries.nextRun(this.uploading ? [] : ['pending']);
+            if (at !== undefined && this.uploadThrottle) at = Math.max(at, this.uploadThrottle.until);
+        }
         if (at === undefined || at >= this.scheduledAt) return;
         clearTimeout(this.timer); this.scheduledAt = at;
         this.timer = setTimeout(() => {
@@ -288,6 +296,7 @@ export class PluginService {
         const previous = connectionIdentity(this.config.value);
         const result = this.config.update(value);
         if (connectionIdentity(this.config.value) !== previous) {
+            this.uploadThrottle = undefined;
             this.spaceAccess.reset();
             if (this.background && !connectionError(this.config.value)) void this.spaceAccess.refresh();
             this.retrievalConnectionRevision++;
@@ -968,10 +977,18 @@ export class PluginService {
                 const work = (async () => {
                     try {
                         const search = await this.search({ sessionId, conversationId, query: current.query, deadlineAt });
-                        current.result = deadlineAt !== undefined && Date.now() >= deadlineAt
-                            ? { status: 'UNAVAILABLE', content: '' }
-                            : { status: isCloudStatus(search.status) || search.status === 'NOT_BOUND' ? 'UNAVAILABLE' : search.status, content: search.ok ? search.data?.content ?? '' : '',
-                                ...(search.error ? { error: search.error } : {}) };
+                        if ((deadlineAt !== undefined && Date.now() >= deadlineAt) || this.turnRetrievals.get(sessionId) !== current
+                            || this.retrievalScope(sessionId, conversationId) !== scope) {
+                            current.result = { status: 'UNAVAILABLE', content: '' };
+                            return;
+                        }
+                        const delivery = await deliverRecall(this.recallDirectory, search.ok ? search.data?.content ?? '' : '');
+                        current.recallFile = delivery.file;
+                        current.result = {
+                            status: isCloudStatus(search.status) || search.status === 'NOT_BOUND' ? 'UNAVAILABLE' : search.status,
+                            content: delivery.content,
+                            ...(search.error ? { error: search.error } : {}),
+                        };
                     } catch {
                         current.result = { status: 'UNAVAILABLE', content: '' };
                     }
@@ -1004,7 +1021,8 @@ export class PluginService {
             if (this.turnRetrievals.get(sessionId) === entry) this.turnRetrievals.delete(sessionId);
             return { ...base, context: '', retrieval: { status: 'CONTEXT_MISSING', content: '' } };
         }
-        return { ...base, retrieval: entry.result, context: entry.result?.content ?? '' };
+        const context = recallText(entry.result?.content ?? '', entry.recallFile);
+        return { ...base, retrieval: entry.result && { ...entry.result, content: context }, context };
     }
     overview(session: Session): string {
         return this.store.memory.forSession(session) ? this.cachedOverview(session.objectId) ?? '' : '';
@@ -1159,7 +1177,7 @@ export class PluginService {
             throwIfExpired(input.deadlineAt);
             if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
             assertBindings();
-            const beforeRetry = async () => {
+            const beforeSend = async () => {
                 if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
                 const current = await this.searchTurn(input);
                 if (current?.sessionId !== turn.sessionId || current.conversationId !== turn.conversationId
@@ -1167,7 +1185,7 @@ export class PluginService {
                     throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
                 assertBindings();
             };
-            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: scope.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt, beforeRetry });
+            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: scope.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt, beforeSend });
             if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
             throwIfExpired(input.deadlineAt);
             assertBindings();
@@ -1190,6 +1208,7 @@ export class PluginService {
         });
         return this.syncing;
     }
+    private nextRecallCleanup = 0;
     private nextTrimCheck = 0;
     private pruneTraces() {
         return this.pruning ??= this.pruneTraceBatches().finally(() => { this.pruning = undefined; });
@@ -1201,7 +1220,11 @@ export class PluginService {
         while (!this.closed && this.store.expireLiveTraces(this.deliveries)) await yieldToIO();
         if (this.closed) return;
         this.store.pruneMetadata();
-        if (!pressure) return;
+        if (Date.now() >= this.nextRecallCleanup) {
+            this.nextRecallCleanup = Date.now() + 60 * 60 * 1000;
+            await pruneRecallFiles(this.recallDirectory);
+        }
+        if (!pressure || this.closed) return;
         this.nextTrimCheck = Date.now() + 60000;
         let average = 0;
         while (!this.closed && maxId) {
@@ -1248,43 +1271,58 @@ export class PluginService {
         this.deliveries.expire();
         if (this.config.value.paused || connectionError(this.config.value)) return;
         this.liveQueued = true;
+        // Claim only the next batch. After each receipt recheck access and prefer
+        // newly queued live turns to unsent history, including during a rebind.
         for (let sent = 0; sent < 20; sent++) {
-            if (this.spaceAccess.inFlight && !await this.spaceAccess.settle()) return;
-            if (this.closed || this.config.value.paused || connectionError(this.config.value)) return;
+            if (this.spaceAccess.inFlight && !await this.spaceAccess.settle()) break;
+            if (this.closed || this.config.value.paused || connectionError(this.config.value)) break;
             if (this.liveQueued) {
                 this.liveQueued = false;
                 this.deliveries.queueLive();
             }
+            if (this.uploadThrottle && Date.now() < this.uploadThrottle.until) break;
             const queued = this.deliveries.nextPending();
-            if (!queued) return;
+            if (!queued) break;
             const delivery = this.deliveries.ready(queued);
             if (!delivery) continue;
             const scope = this.store.memory.get(String(delivery.objectId));
             if (!scope?.spaceIds.includes(String(delivery.spaceId)) || scope.connectionId !== delivery.connectionId || scope.connectionId !== connectionIdentity(this.config.value)) continue;
-            const attempts = Number(delivery.attempts) + 1;
-            const userId = delivery.userId ?? this.config.value.userId;
-            this.deliveries.update(delivery, { status: 'sending', attempts, userId });
-            this.sendingTo = {scopeId:scope.id,spaceId:String(delivery.spaceId)};
-            try {
-                const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message',
-                    this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages)), userId),
-                    this.deliveryContext(delivery));
-                if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });
-                this.deliveries.update(delivery, { status: 'accepted', taskId: data.task_id, processingStatus: null, nextRunAt: 0, error: null });
-            } catch (error) {
-                const failure = error as { uncertain?: boolean; retryAfterMs?: number; httpStatus?: number; businessCode?: string | number };
-                const limitError = uploadLimitError(failure.businessCode);
-                if (!this.deliveries.isPending(delivery)) {
-                    if (!limitError && failure.uncertain === false) this.deliveries.recordLateRejection(delivery);
-                    continue;
-                }
-                if (limitError) {
-                    this.deliveries.update(delivery, { status: 'blocked', nextRunAt: 0, error: limitError });
-                    continue;
-                }
-                const delay = retryDelay(attempts, failure.retryAfterMs);
-                this.deliveries.update(delivery, { status: failure.uncertain ? 'blocked' : 'pending', nextRunAt: Date.now() + delay, error: this.error(error) });
-            } finally { this.sendingTo = undefined; }
+            this.sendingTo = { scopeId: scope.id, spaceId: String(delivery.spaceId) };
+            try { await this.sendDelivery(delivery); }
+            finally { this.sendingTo = undefined; }
+            await yieldToIO();
+        }
+    }
+    private async sendDelivery(delivery: Record<string, any>) {
+        const attempts = Number(delivery.attempts) + 1;
+        const userId = delivery.userId ?? this.config.value.userId;
+        this.deliveries.update(delivery, { status: 'sending', attempts, userId });
+        try {
+            const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message',
+                this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages)), userId),
+                this.deliveryContext(delivery));
+            if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });
+            this.uploadThrottle = undefined;
+            this.deliveries.update(delivery, { status: 'accepted', taskId: data.task_id, processingStatus: null, nextRunAt: 0, error: null });
+        } catch (error) {
+            const failure = error as { uncertain?: boolean; retryAfterMs?: number; httpStatus?: number; businessCode?: string | number };
+            // A rate-limited response can follow acceptance. Hold this batch for
+            // review and back off the next unsent batch, never replay this one.
+            if (String(failure.businessCode) === '40309' && delivery.connectionId === this.store.connectionId()) {
+                const failures = (this.uploadThrottle?.failures ?? 0) + 1;
+                this.uploadThrottle = { failures, until: Date.now() + retryDelay(failures, failure.retryAfterMs) };
+            }
+            const limitError = uploadLimitError(failure.businessCode);
+            if (!this.deliveries.isPending(delivery)) {
+                if (!limitError && failure.uncertain === false) this.deliveries.recordLateRejection(delivery);
+                return;
+            }
+            if (limitError) {
+                this.deliveries.update(delivery, { status: 'blocked', nextRunAt: 0, error: limitError });
+                return;
+            }
+            const delay = retryDelay(attempts, failure.retryAfterMs);
+            this.deliveries.update(delivery, { status: failure.uncertain ? 'blocked' : 'pending', nextRunAt: Date.now() + delay, error: this.error(error) });
         }
     }
 

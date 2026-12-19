@@ -9,7 +9,7 @@ import { commandArgs } from '../../_shared/shell-command.ts';
 import { DshToolCalls } from '../tool-calls.ts';
 import { Bridge, message, sendEvent, type Data, type Send } from '../../opencode-v1/extension/bridge.ts';
 
-import { withMemoryGuidance } from '../../_shared/memory-guidance.ts';
+import { retrievalNotice, withMemoryGuidance } from '../../_shared/memory-guidance.ts';
 import { nativeMemos, memosToolDescription, memosToolSchema } from '../../_shared/native-memos-tool.ts';
 import { serviceRequest, serviceRetryDelay } from '../../_shared/client.ts';
 import type { CliResult, Request } from '../../../cli/run.ts';
@@ -55,7 +55,7 @@ interface SessionState {
   toolStep?: { agent: Data; toolSet: object; turn: number; context: string; mcpContext: string };
 }
 
-const unavailable = 'Memory retrieval is unavailable for this turn.';
+const unavailable = retrievalNotice('UNAVAILABLE');
 
 /** Async identity preparation is refreshed by DSH before admitting its runtime snapshot. */
 export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEvent, request?: Request) {
@@ -276,7 +276,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
         if (!isCurrent()) return next();
         if (!result.sessionId && !result.conversationId && !result.context) {
           state.prepared = false;
-          state.text = result.retrieval?.status === 'UNAVAILABLE' ? unavailable : '';
+          state.text = retrievalNotice(result.retrieval?.status);
           return admitTools();
         }
         if (typeof result.sessionId !== 'string' || !result.sessionId.trim()
