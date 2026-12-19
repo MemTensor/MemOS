@@ -346,6 +346,7 @@ def test_community_batch_commits_before_vector_write_and_can_retry(integration_d
     user = f"__test_sync_{_TEST_RUN_ID}"
     node_id = str(uuid.uuid4())
     node = {"id": node_id, "memory": "test", "metadata": {"embedding": [0.1, 0.2]}}
+    node["metadata"]["sources"] = [{"type": "text", "content": "example"}]
 
     def read_status():
         with db.driver.session(database=db.db_name) as session:
@@ -367,8 +368,11 @@ def test_community_batch_commits_before_vector_write_and_can_retry(integration_d
         assert read_status() == "failed"
 
         db.vec_db.add.side_effect = None
-        db.add_nodes_batch([node], user_name=user)
+        db.add_nodes_batch([node, node], user_name=user)
         assert read_status() == "success"
+        (item,) = db.vec_db.add.call_args.args[0]
+        assert item.id == node_id
+        assert node["metadata"]["sources"] == [{"type": "text", "content": "example"}]
     finally:
         integration_db.clear(user_name=user)
 

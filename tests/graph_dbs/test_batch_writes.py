@@ -1,7 +1,9 @@
 """Batch writes must signal failures before callers acknowledge memory IDs."""
 
+import json
 import uuid
 
+from copy import deepcopy
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -34,11 +36,15 @@ def _node():
 )
 def test_preparation_error_aborts_entire_batch_before_io(backend):
     db = _store(backend)
+    good = _node()
+    good["metadata"].update(sources=[{"type": "text"}], usage=[{"count": 1}])
+    original = deepcopy(good)
     bad = _node()
     bad["metadata"]["embedding"] = ["not-a-number"]
     with pytest.raises(MemOSMemoryError, match=bad["id"]) as caught:
-        db.add_nodes_batch([_node(), bad], user_name="demo")
+        db.add_nodes_batch([good, bad], user_name="demo")
 
+    assert good == original
     assert isinstance(caught.value.__cause__, ValueError)
     db.driver.session.assert_not_called()
     db.vec_db.add.assert_not_called()
@@ -140,6 +146,58 @@ def test_community_without_embeddings_only_writes_graph():
     db.add_nodes_batch([node])
     session.run.return_value.consume.assert_called_once()
     db.vec_db.add.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", [Neo4jGraphDB, Neo4jCommunityGraphDB])
+def test_malformed_sources_do_not_turn_into_individual_characters(backend):
+    db = _store(backend)
+    node = _node()
+    node["metadata"]["sources"] = "not a list"
+    with pytest.raises(MemOSMemoryError, match=node["id"]):
+        db.add_nodes_batch([node])
+    db.driver.session.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", [Neo4jGraphDB, Neo4jCommunityGraphDB])
+def test_retry_encodes_sources_once_without_changing_input(backend):
+    db = _store(backend)
+    session = db.driver.session.return_value.__enter__.return_value
+    summary = Mock()
+    summary.counters.properties_set = 1
+    session.run.return_value.consume.side_effect = [TimeoutError(), summary, summary]
+    node = _node()
+    source = {"type": "text", "content": "example"}
+    node["metadata"]["sources"] = [source]
+    original = deepcopy(node)
+    with pytest.raises(TimeoutError):
+        db.add_nodes_batch([node])
+    db.add_nodes_batch([node])
+    assert node == original
+    for write in session.run.call_args_list[:2]:
+        (encoded,) = write.kwargs["nodes"][0]["metadata"]["sources"]
+        assert json.loads(encoded) == source
+
+
+@pytest.mark.parametrize("last_has_embedding", [True, False])
+def test_community_duplicate_ids_use_last_row_for_graph_and_vector(last_has_embedding):
+    db = _store(Neo4jCommunityGraphDB)
+    session = db.driver.session.return_value.__enter__.return_value
+    session.run.return_value.consume.return_value.counters.properties_set = 1
+    first, last = _node(), _node()
+    last.update(id=first["id"], memory="replacement")
+    last["metadata"] = {"embedding": [0.7, 0.8]} if last_has_embedding else {}
+    db.add_nodes_batch([first, last])
+
+    (stored,) = session.run.call_args_list[0].kwargs["nodes"]
+    assert stored["memory"] == "replacement"
+    if last_has_embedding:
+        (vector,) = db.vec_db.add.call_args.args[0]
+        assert vector.vector == [0.7, 0.8]
+        assert vector.payload["memory"] == "replacement"
+        assert len(session.run.call_args.kwargs["updates"]) == 1
+    else:
+        assert stored["metadata"]["vector_sync"] == "skipped"
+        db.vec_db.add.assert_not_called()
 
 
 @pytest.mark.parametrize("conflict", [False, True])

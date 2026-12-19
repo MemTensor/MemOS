@@ -3248,7 +3248,7 @@ class PolarDBGraphDB(BaseGraphDB):
             try:
                 id = node_data["id"]
                 memory = node_data["memory"]
-                metadata = node_data.get("metadata", {})
+                metadata = dict(node_data.get("metadata", {}))
 
                 logger.debug(f"[add_nodes_batch] Processing node id: {id}")
 
@@ -3274,16 +3274,12 @@ class PolarDBGraphDB(BaseGraphDB):
                         self._get_config_value("embedding_dimension", 1024)
                     )
 
-                for field_name in ["sources", "usage"]:
-                    if properties.get(field_name):
-                        if isinstance(properties[field_name], list):
-                            for idx in range(len(properties[field_name])):
-                                if not isinstance(properties[field_name][idx], str):
-                                    properties[field_name][idx] = json.dumps(
-                                        properties[field_name][idx]
-                                    )
-                        elif isinstance(properties[field_name], str):
-                            pass
+                for field_name in ("sources", "usage"):
+                    value = properties.get(field_name)
+                    if isinstance(value, list):
+                        properties[field_name] = [
+                            item if isinstance(item, str) else json.dumps(item) for item in value
+                        ]
 
                 embedding_vector = properties.pop("embedding", [])
                 if not isinstance(embedding_vector, list):

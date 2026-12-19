@@ -125,9 +125,9 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
 
         effective_user_name = user_name if user_name else self.config.user_name
 
-        vec_items: list[VecDBItem] = []
-        vector_updates: list[dict[str, str]] = []
-        prepared_nodes: list[dict[str, Any]] = []
+        # Validate every row, but upsert only the last version of each ID in both stores.
+        vectors: dict[str, VecDBItem] = {}
+        prepared_nodes: dict[str, dict[str, Any]] = {}
 
         for node_data in nodes:
             try:
@@ -156,34 +156,26 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
 
                 if embedding is not None:
                     vector_sync_status = "pending"
-                    vec_items.append(
-                        VecDBItem(
-                            id=node_id,
-                            vector=embedding,
-                            payload={
-                                **metadata,
-                                "memory": memory,
-                                "vector_sync": "success",
-                            },
-                        )
+                    vectors[node_id] = VecDBItem(
+                        id=node_id,
+                        vector=embedding,
+                        payload={**metadata, "memory": memory, "vector_sync": "success"},
                     )
-                    vector_updates.append({"id": node_id, "updated_at": metadata["updated_at"]})
                 else:
+                    vectors.pop(node_id, None)
                     vector_sync_status = "skipped"
 
                 created_at = metadata.pop("created_at")
                 updated_at = metadata.pop("updated_at")
                 metadata["vector_sync"] = vector_sync_status
 
-                prepared_nodes.append(
-                    {
-                        "id": node_id,
-                        "memory": memory,
-                        "created_at": created_at,
-                        "updated_at": updated_at,
-                        "metadata": metadata,
-                    }
-                )
+                prepared_nodes[node_id] = {
+                    "id": node_id,
+                    "memory": memory,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "metadata": metadata,
+                }
             except Exception as exc:
                 raise self._batch_prepare_error("Neo4j Community", node_data) from exc
 
@@ -199,10 +191,13 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
         # Consume the auto-commit result before upserting vectors. A failed graph
         # commit must never create vector hits for nodes that do not exist.
         with self.driver.session(database=self.db_name) as session:
-            session.run(query, nodes=prepared_nodes).consume()
-            if vec_items:
+            session.run(query, nodes=list(prepared_nodes.values())).consume()
+            if vectors:
+                vector_updates = [
+                    {"id": key, "updated_at": prepared_nodes[key]["updated_at"]} for key in vectors
+                ]
                 try:
-                    self.vec_db.add(vec_items)
+                    self.vec_db.add(list(vectors.values()))
                 except Exception as exc:
                     try:
                         self._mark_vector_sync(

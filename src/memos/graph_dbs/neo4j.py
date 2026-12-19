@@ -38,10 +38,14 @@ def _prepare_node_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     if embedding and isinstance(embedding, list):
         metadata["embedding"] = [float(x) for x in embedding]
 
-    # serialization
-    if metadata.get("sources"):
-        for idx in range(len(metadata["sources"])):
-            metadata["sources"][idx] = json.dumps(metadata["sources"][idx])
+    # Build a new list so retrying the same input does not encode sources again.
+    sources = metadata.get("sources")
+    if sources:
+        if not isinstance(sources, list):
+            raise ValueError("Memory sources must be a list")
+        metadata["sources"] = [
+            source if isinstance(source, str) else json.dumps(source) for source in sources
+        ]
     return metadata
 
 
@@ -301,7 +305,7 @@ class Neo4jGraphDB(BaseGraphDB):
             try:
                 id = node_data["id"]
                 memory = node_data["memory"]
-                metadata = node_data.get("metadata", {})
+                metadata = dict(node_data.get("metadata", {}))
 
                 logger.debug(f"[add_nodes_batch] Processing node id: {id}")
 
@@ -309,11 +313,8 @@ class Neo4jGraphDB(BaseGraphDB):
                 if not self.config.use_multi_db and (self.config.user_name or effective_user_name):
                     metadata["user_name"] = effective_user_name
 
-                # Safely process metadata
-                metadata = _prepare_node_metadata(metadata)
-
-                # Flatten info fields to top level (for Neo4j flat structure)
                 metadata = _flatten_info_fields(metadata)
+                metadata = _prepare_node_metadata(metadata)
 
                 # Initialize delete_time and delete_record_id fields
                 metadata.setdefault("delete_time", "")
@@ -322,11 +323,6 @@ class Neo4jGraphDB(BaseGraphDB):
                 # Merge node and set metadata
                 created_at = metadata.pop("created_at")
                 updated_at = metadata.pop("updated_at")
-
-                # Serialization for sources
-                if metadata.get("sources"):
-                    for idx in range(len(metadata["sources"])):
-                        metadata["sources"][idx] = json.dumps(metadata["sources"][idx])
 
                 prepared_nodes.append(
                     {
