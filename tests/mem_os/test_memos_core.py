@@ -1,6 +1,7 @@
 import warnings
 
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -555,6 +556,37 @@ class TestMOSMemoryOperations:
         assert len(result["text_mem"]) == 1
         assert result["text_mem"][0]["cube_id"] == "test_cube_1"
         mock_mem_cube.text_mem.get_all.assert_called_once()
+
+
+class TestMOSUpdate:
+    """Test high-level textual-memory updates."""
+
+    def test_update_forwards_new_memory_keyword(self):
+        """The high-level API must match BaseTextMemory.update()."""
+        text_mem = MagicMock()
+        mos = MOSCore.__new__(MOSCore)
+        mos.user_id = "test_user"
+        mos.user_manager = MagicMock()
+        mos.user_manager.validate_user_cube_access.return_value = True
+        mos.mem_cubes = {
+            "test_cube": SimpleNamespace(
+                config=SimpleNamespace(
+                    text_mem=SimpleNamespace(backend="general_text"),
+                ),
+                text_mem=text_mem,
+            )
+        }
+        replacement = TextualMemoryItem(
+            memory="Updated memory",
+            metadata=TextualMemoryMetadata(user_id="test_user"),
+        )
+
+        mos.update("test_cube", "memory-id", replacement)
+
+        text_mem.update.assert_called_once_with(
+            "memory-id",
+            new_memory=replacement,
+        )
 
 
 class TestMOSChat:
