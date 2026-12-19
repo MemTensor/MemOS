@@ -17,7 +17,8 @@ _PROMPT = (
 记忆的目的是让未来的 Agent 以更低的成本、更高的质量完成任务。
 对每条候选经验，比较两种情况：下次遇到同类任务时，拥有这条记忆与没有这条记忆，执行过程或结果会有什么实质性差异？
 根据原文判断这条记忆能否带来以下改善。① 【显著】减少重复探索、无效尝试或沟通成本。② 【显著】提高执行的正确性或任务完成质量。只有至少一项有明确依据，才允许抽取。
-如果有无这条记忆，未来的执行过程和结果基本相同，则不抽取。
+如果有无这条记忆，未来的执行过程和结果基本相同，则不抽取。宁缺毋滥。
+例如，预估复用这条经验能省去超过 8 次 Agent 与工具的交互，或节省超过 2,000 Token，或避免一次足以导致任务失败、结果错误或验收不通过的关键失误。
 所有类型的经验均须满足这一条件。没有符合条件的经验时，返回 {"drafts":[]}。
 用中文撰写 content 及卡片的 task、problem、apply_conditions、failed_attempt、why 和 apply_steps。quote、context 中的原话、validation 及其他逐字摘录不得翻译。命令、参数、路径和标识符遵守原有保真及脱敏规则。
 """
@@ -137,7 +138,7 @@ card 仅使用以下 9 个字段，字段名固定。不要输出由系统维护
 - 逐条核对草稿的核心内容。即使写成了操作步骤或注意事项，只要本质上是在复述团队决策（decision）或任务进展（timeline），就删除该草稿。
 - 核对 message_id、quote 和 source_path。若 message_id 不属于本 Episode，或核验后仍无法在对应消息中定位 quote，代码会丢弃整条草稿。
 - 检查 content 中的关键取值是否能在 quote、context 或同一轮后续 Agent 回复中找到依据。禁止凭常识补全。若取值缺乏依据且进一步核验仍未通过，代码会用 quote 替换整条 content。
-- 逐条核对草稿是否满足共同前置条件。删除有无这条记忆都不会带来实质性差异的独立草稿，保留理解和执行有效做法所需的步骤。核对 why 的原文依据、条件与步骤的对应关系，排除已被纠正的猜想。不要输出检查清单。
+- 逐条核对草稿是否满足共同前置条件。说不清哪条信息能省去哪段工作或避免哪个具体错误，就删除该独立草稿。保留理解和执行有效做法所需的步骤。核对 why 的原文依据、条件与步骤的对应关系，排除已被纠正的猜想。不要输出检查清单。
 - 核对 validation、signal、status 与实际改动和复验结果是否一致。已验证步骤中不得混入未执行的建议。草稿为空时，复查符合共同前置条件的项目事实、候选方案、失败反例和成员反馈。没有符合条件的经验就返回 {"drafts":[]}。删除重复草稿。
 输入含 validation_errors 时，按反馈重写被退回的草稿。
 只输出 JSON，不要解释，不要用 markdown 代码块包裹。
@@ -154,7 +155,8 @@ Extract experience drafts worth retaining long term from the episode in this win
 Memory should help future Agents complete tasks at lower cost and with better results.
 For each potential experience, compare the next similar task with and without this memory. What material difference would it make to the process or the outcome?
 Use the source to assess whether the memory would (1) SIGNIFICANTLY reduce repeated exploration, unproductive attempts or communication costs, or (2) SIGNIFICANTLY improve execution accuracy or the quality of the result. Extract only if the source clearly supports at least one of these benefits.
-If the process and outcome would be essentially the same with or without the memory, skip it.
+If the process and outcome would be essentially the same with or without the memory, skip it. Favor quality over quantity.
+For example, reusing an experience might save more than 8 interactions between the Agent and tools, save more than 2,000 tokens, or prevent a critical mistake that would cause the task to fail, produce an incorrect result or leave acceptance criteria unmet.
 Apply this requirement to every type of experience. If nothing qualifies, return {"drafts":[]}.
 Write content and the card's task, problem, apply_conditions, failed_attempt, why and apply_steps in English. Never translate quote, quotes in context, validation or any other verbatim excerpts. Preserve commands, parameters, paths and identifiers under the fidelity and redaction rules.
 ## Background
@@ -289,7 +291,7 @@ All optional fields are shown to illustrate nesting and types. In actual drafts 
 - Check the core content of each draft. Discard it if it merely restates a team decision (decision) or task progress (timeline), even when phrased as operational steps or precautions.
 - Check message_id, quote and source_path. The code discards the entire draft if the message_id is outside this Episode or quote still cannot be located in the corresponding message after verification.
 - Check key values in content against quote, context or a later Agent reply in the same Turn. Never fill gaps from general knowledge. If unsupported values still fail verification, the code replaces all of content with quote.
-- Check each draft against the requirements above. Remove standalone drafts that would make no material difference. Keep steps needed to understand and apply an effective method. Verify support for why and the mapping of conditions to steps. Exclude corrected guesses. Do not output the checklist.
+- Check each draft against the requirements above. Discard a standalone draft if you cannot identify the key information and explain what work it would save or what specific error it would prevent. Keep steps needed to understand and apply an effective method. Verify support for why and the mapping of conditions to steps. Exclude corrected guesses. Do not output the checklist.
 - Check validation, signal and status against actual changes and retest results. Keep unexecuted suggestions out of verified steps. If drafts is empty, recheck project facts, candidate proposals, failure counterexamples and member feedback against the same requirements. If nothing qualifies, return {"drafts":[]}. Remove duplicate drafts.
 When validation_errors is present, rewrite the returned drafts according to the feedback.
 Return only JSON without explanations or Markdown fences.
