@@ -122,14 +122,14 @@ def test_group_backends_are_selected_by_scope():
     merge = FakeJev({"a": NO})
     hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": segment, "merge.decision": merge})
     assert hub.judge("episode.switch", {}, {"a": {"type": "noul"}})["a"].value == YES
-    assert hub.judge("dec.same_object", {}, {"a": {"type": "noul"}})["a"].value == NO
+    assert hub.judge("dec.retained", {}, {"a": {"type": "noul"}})["a"].value == NO
     assert segment.calls[0][0] == "episode.switch"
-    assert merge.calls[0][0] == "dec.same_object"
+    assert merge.calls[0][0] == "dec.retained"
 
 
 def test_an_unconfigured_group_uses_the_llm():
     hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": FakeJev({})})
-    assert hub.judge("dec.same_object", {}, {"a": {"type": "noul"}})["a"].value == YES
+    assert hub.judge("dec.retained", {}, {"a": {"type": "noul"}})["a"].value == YES
 
 
 def test_jev_only_hub_fails_a_group_question_without_an_llm():
@@ -195,7 +195,7 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
         "怪": {"type": "choice", "criteria": {"a": {}, "b": {}}},
         "坏": {"type": "choice", "criteria": {"a": {}, "b": {}}},
     }
-    out = backend.answer("dec.same_object", {"s": 1}, questions)
+    out = backend.answer("dec.retained", {"s": 1}, questions)
     assert {k: v.value for k, v in out.items()} == {
         "高": YES,
         "低": NO,
@@ -211,7 +211,7 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
     assert out["怪"].confidence is None
     [(url, body, headers, timeout)] = recorded
     assert url == "https://jev.invalid/judge"
-    assert body["model"] == "jev-1" and body["scope"] == "dec.same_object"
+    assert body["model"] == "jev-1" and body["scope"] == "dec.retained"
     assert body["questions"] == questions
     assert headers["Authorization"] == "Bearer k"
     assert timeout == 3.0

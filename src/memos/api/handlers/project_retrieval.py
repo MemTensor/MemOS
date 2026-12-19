@@ -20,7 +20,7 @@ from memos.api.product_models import (
 from memos.exceptions import ConfigurationError
 from memos.log import get_logger
 from memos.project_memory.index import Vector
-from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval
+from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval, RetrievalTimeoutError
 from memos.project_memory.store import (
     Hit,
     MissingSpaceError,
@@ -201,9 +201,13 @@ async def search_project(
         )
     except MissingSpaceError as exc:
         raise ProjectReadError(404, "SPACE_NOT_FOUND", "Space not found") from exc
+    except (RetrievalTimeoutError, TimeoutError, asyncio.TimeoutError) as exc:
+        raise HTTPException(500, "Project retrieval timed out") from exc
     except Exception as exc:
         logger.warning("Project retrieval failed (%s)", type(exc).__name__)
         raise HTTPException(500, "Project retrieval unavailable") from exc
+    if degraded := data.pop("degraded", None):
+        return {"code": 200, "message": "Partial results", "data": data, "degraded": degraded}
     return {"code": 200, "message": "ok", "data": data}
 
 

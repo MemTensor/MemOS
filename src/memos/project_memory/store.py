@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from time import monotonic
 from types import SimpleNamespace
 
+from memos.exceptions import MemOSError
 from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
@@ -30,7 +31,6 @@ from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import add_cursor, task_at
-from memos.project_memory.config import all_decisions
 from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.topic_projection import entry_snapshot, topic_snapshot
 from memos.project_memory.types import as_list
@@ -56,12 +56,17 @@ class EvidenceUnavailableError(LookupError):
     pass
 
 
-@dataclass(frozen=True)
+class RetrievalUnavailableError(MemOSError):
+    """None of the requested reads completed successfully."""
+
+
+@dataclass
 class PendingEmbedding:
-    """One request's query vector and the cutoff for joining parallel reads."""
+    """Per-channel read status with a shared query embedding and deadline."""
 
     read_deadline: float
     future: Future[Vector | None]
+    partial: bool = False
 
 
 _QueryVector = Vector | PendingEmbedding | None
@@ -221,6 +226,21 @@ class _ParallelReads:
             for task in reads
         ]
 
+    def check_results(self, text: tuple, vectors: tuple) -> bool:
+        """An empty list is a successful read. None means a read was unavailable."""
+        vector = self.vector
+        if isinstance(vector, PendingEmbedding):
+            # A failed embedding is reported once by the caller, not as a failure
+            # of every channel that successfully fell back to full text.
+            vector = vector.future.result() if vector.future.done() else None
+        results = text + vectors if vector is not None else text
+        if all(result is None for result in results):
+            raise RetrievalUnavailableError("All channel reads failed")
+        partial = any(result is None for result in results)
+        if isinstance(self.vector, PendingEmbedding):
+            self.vector.partial = partial
+        return partial
+
 
 def _match_score(row, semantic):
     measure = row["measure"]
@@ -298,7 +318,7 @@ def _entry_candidates(db, cur, params, vector=None):
     else:
         rows = _ranked(db, cur, "entry", params)
     partial = False
-    # A full mixed bucket can hide its only matching rule even for top_k=1 in legacy mode.
+    # A full mixed bucket can hide its only matching rule even for top_k=1.
     for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
         try:
             extend(db, cur, params, rows, semantic=semantic)
@@ -420,7 +440,7 @@ def _search_statement(card, evidence=None) -> dict:
         "create_time": created.isoformat(),
         "user_ids": card.user_ids,
     }
-    if all_decisions() and evidence is not None:
+    if evidence is not None:
         name = getattr(evidence, "author_name", None)
         role = getattr(evidence, "author_role", None)
         if name:
@@ -439,26 +459,18 @@ def _search_entry(entry, topic, score: float) -> dict:
     }
     extra = entry.extra
     if isinstance(entry, Decision):
-        if all_decisions():
-            data.update(status=0, chat_time=entry.chat_time.isoformat())
-            if len(entry.user_ids) > 1 and any(
-                getattr(s, "type", None) == "confirmation" for s in extra.sources
-            ):
-                data["speaker"] = ", ".join(extra.user_labels.get(u, u) for u in entry.user_ids)
+        data.update(status=0, chat_time=entry.chat_time.isoformat())
+        if len(entry.user_ids) > 1 and any(
+            getattr(s, "type", None) == "confirmation" for s in extra.sources
+        ):
+            data["speaker"] = ", ".join(extra.user_labels.get(u, u) for u in entry.user_ids)
         if entry.history:
             data["history"] = [
                 {
                     **_search_statement(card, card.source),
-                    **(
-                        {"speaker": ", ".join(card.user_ids)}
-                        if card.confirmations and all_decisions()
-                        else {}
-                    ),
-                    **(
-                        {"id": card.id, "chat_time": card.chat_time.isoformat()}
-                        if all_decisions()
-                        else {}
-                    ),
+                    **({"speaker": ", ".join(card.user_ids)} if card.confirmations else {}),
+                    "id": card.id,
+                    "chat_time": card.chat_time.isoformat(),
                     "reason": card.reason or None,
                     "sources": [_search_source(s) for s in card.member_sources],
                     "change_sources": [_search_source(card.change_source)]
@@ -471,11 +483,8 @@ def _search_entry(entry, topic, score: float) -> dict:
             data["conflicts"] = [
                 {
                     **_search_statement(card, card.source),
-                    **(
-                        {"id": card.id, "chat_time": card.chat_time.isoformat()}
-                        if all_decisions()
-                        else {}
-                    ),
+                    "id": card.id,
+                    "chat_time": card.chat_time.isoformat(),
                     "sources": [_search_source(card.source)] if card.source else [],
                 }
                 for card in entry.conflicts
@@ -780,7 +789,7 @@ class RetrievalStore:
             "entry_candidates": max(60, limit * 12),
             "limit": limit,
             "threshold": threshold,
-            "unfiled_decision_limit": limit if all_decisions() else 0,
+            "unfiled_decision_limit": limit,
             "filters": filters,
             "query": query,
             "session": session,
@@ -801,13 +810,13 @@ class RetrievalStore:
             lexical, semantic_topics, semantic = reads.collect(
                 entries, topic_vectors, entry_vectors
             )
-            text, text_partial = lexical or ([], True)
-            vec, vec_partial = semantic or ([], True)
-            partial = topics is None or semantic_topics is None or text_partial or vec_partial
+            partial = reads.check_results((topics, lexical), (semantic_topics, semantic))
+            text, text_partial = lexical or ([], False)
+            vec, vec_partial = semantic or ([], False)
             hits = self._topics(
                 cur, params, threshold, topics or [], semantic_topics or [], text, vec
             )
-            return hits, partial
+            return hits, partial or text_partial or vec_partial
 
     def _diversify(self, cur, groups, spaces):
         # Bound the pairwise work across the entire request. Only read IDs
@@ -967,17 +976,17 @@ class RetrievalStore:
                 45,
                 semantic=True,
             )
-            lexical = (
-                reads.fulltext(
-                    lambda c: self.db.search_episodes_by_fulltext(
-                        c, spaces, query, limit, filters=filters
-                    ),
-                    100,
-                )
-                or []
+            lexical = reads.fulltext(
+                lambda c: self.db.search_episodes_by_fulltext(
+                    c, spaces, query, limit, filters=filters
+                ),
+                100,
             )
             (semantic,) = reads.collect(vectors)
-        ranked = {hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical}
+            reads.check_results((lexical,), (semantic,))
+        ranked = {
+            hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical or ()
+        }
         for hit in semantic or ():
             if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
                 ranked[hit.episode.id] = (hit.score, hit.episode)
@@ -1023,17 +1032,16 @@ class RetrievalStore:
                 45,
                 semantic=True,
             )
-            lexical = (
-                reads.fulltext(
-                    lambda c: self.db.search_message_rows_by_fulltext(
-                        c, spaces, query, top_k=top_k, filters=filters
-                    ),
-                    240,
-                )
-                or []
+            lexical = reads.fulltext(
+                lambda c: self.db.search_message_rows_by_fulltext(
+                    c, spaces, query, top_k=top_k, filters=filters
+                ),
+                240,
             )
             extra, rows, turn_rows = reads.collect(focused, messages, turns)
-            lexical.extend(extra or [])
+            text = (lexical, extra) if focused is not None else (lexical,)
+            reads.check_results(text, (rows, turn_rows))
+            lexical = (lexical or []) + (extra or [])
             semantic = (rows or []) + (turn_rows or [])
             ranked = {}
             for hits, is_lexical in ((lexical, True), (semantic, False)):

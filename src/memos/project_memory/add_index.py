@@ -129,13 +129,27 @@ def index_changeset(
                 "\n".join(topic[k] for k in ("topic_name", "topic_summary", "topic_description"))
             )
             destinations.append((edit, "embedding"))
+        # A model switch must cover current Decisions as well as the other entries.
+        # Re-filed statements may still be absent from the Topic snapshot.
+        refresh = model_id and model_id != topic.get("embedding_model_id")
+        if batch and refresh:
+            existing = {item["id"] for item in topic.get("decisions") or []}
+            for key, row in batch["rows"].items():
+                if topic["id"] not in row["topic_ids"]:
+                    continue
+                target = batch.get("joined_replays", {}).get(key, key)
+                text = batch.get("replay_text", {}).get(target)
+                if text and target not in existing:
+                    texts.append(text)
+                    destinations.append((edit["item_embeddings"], target))
+                    existing.add(target)
         for kind, field in (
             ("decision", "decisions"),
             ("experience", "experiences"),
             ("timeline", "timeline"),
         ):
-            if kind == "decision" and batch:
-                continue  # prior decision bodies and their embeddings are immutable
+            if kind == "decision" and batch and not refresh:
+                continue
             for item in topic.get(field) or []:
                 text = topic_item_content(kind, item)
                 retired = item.get("archived") or (
@@ -144,7 +158,7 @@ def index_changeset(
                 if text and not retired:
                     texts.append(text)
                     destinations.append((edit["item_embeddings"], item["id"]))
-                if kind != "decision" or retired:
+                if kind != "decision" or retired or batch:
                     continue
                 # Decision child rows are searchable too: new history rows and every conflict
                 # (conflicts are rewritten whole) carry their own vector.
