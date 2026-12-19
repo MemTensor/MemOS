@@ -10,9 +10,8 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
-from memos.project_memory.config import all_decisions
 from memos.project_memory.index import Vector, reciprocal_rank, terms
-from memos.project_memory.store import Hit, PendingEmbedding, Scope
+from memos.project_memory.store import Hit, PendingEmbedding, RetrievalUnavailableError, Scope
 from memos.project_memory.types import time_key
 from memos.project_memory.views import budget
 
@@ -31,6 +30,10 @@ PERSONAL_GROUPS = {
     "profile": "profile_mem",
     "event": "event_mem",
 }
+
+
+class RetrievalTimeoutError(RetrievalUnavailableError):
+    """All requested search channels timed out."""
 
 
 def mix(lanes: list[list[Hit]], limit: int) -> tuple[list[Hit], bool]:
@@ -205,34 +208,43 @@ class ProjectRetrieval:
 
         # Leave the end of the channel budget for fusion, detail reads and projection.
         deadline = min(deadline, monotonic() + budget(0.30))
-        shared_vector = PendingEmbedding(read_deadline=deadline - budget(0.02), future=Future())
+        read_deadline = deadline - budget(0.02)
+        shared_vector: Future[Vector | None] = Future()
+        reads = {
+            name: PendingEmbedding(read_deadline, shared_vector)
+            for name in ("project", "evidence", "episodes")
+        }
+        failures: dict[str, type[Exception]] = {}
+        degraded: set[str] = set()
 
         async def embedding() -> None:
             try:
                 if self.embed:
                     result = await asyncio.wait_for(
                         self._provider_call(self.embed, query),
-                        min(budget(0.23), shared_vector.read_deadline - monotonic()),
+                        min(budget(0.23), read_deadline - monotonic()),
                     )
                     result.sql_value()
-                    shared_vector.future.set_result(result)
+                    shared_vector.set_result(result)
             except Exception as exc:
+                degraded.add("vector")
                 logger.warning("Project query embedding unavailable (%s)", type(exc).__name__)
             finally:
-                if not shared_vector.future.done():
-                    shared_vector.future.set_result(None)
+                if not shared_vector.done():
+                    shared_vector.set_result(None)
 
         async def recall_project() -> None:
-            hits, _ = await asyncio.to_thread(
+            hits, partial = await asyncio.to_thread(
                 self.store.recall,
                 scope,
                 query,
-                shared_vector,
+                reads["project"],
                 session,
                 limit,
                 threshold,
                 filters,
             )
+            reads["project"].partial = partial
             lanes["project"] = hits
             project_ready.set_result(hits)
 
@@ -245,7 +257,7 @@ class ProjectRetrieval:
                     self.store.search_messages,
                     scope,
                     query,
-                    shared_vector,
+                    reads["evidence"],
                     limit,
                     threshold,
                     filters,
@@ -258,7 +270,7 @@ class ProjectRetrieval:
                     self.store.search_episodes,
                     scope,
                     query,
-                    shared_vector,
+                    reads["episodes"],
                     limit,
                     threshold,
                     filters,
@@ -277,22 +289,34 @@ class ProjectRetrieval:
         async def run(channel: str, call: Callable) -> None:
             try:
                 await asyncio.wait_for(call(), deadline - monotonic())
+                if channel in reads and reads[channel].partial:
+                    degraded.add(channel)
             except Exception as exc:
+                failures[channel] = type(exc)
                 if channel == "project" and not project_ready.done():
                     project_ready.set_result([])
                 logger.warning(
                     "Project search channel %s unavailable (%s)", channel, type(exc).__name__
                 )
 
-        calls = []
+        channels = []
         if "project" in views:
-            calls.append(embedding())
-            calls.append(run("project", recall_project))
-            calls.append(run("evidence", recall_evidence))
-            calls.append(run("episodes", recall_episodes))
+            channels.append(run("project", recall_project))
+            channels.append(run("evidence", recall_evidence))
+            channels.append(run("episodes", recall_episodes))
         if any(v in PERSONAL_GROUPS for v in views):
-            calls.append(run("personal", recall_personal))
+            channels.append(run("personal", recall_personal))
+        calls = [embedding(), *channels] if "project" in views else channels
         await asyncio.gather(*calls)
+        # Count completed channels, including genuine misses. Embedding is only
+        # an input to retrieval and cannot make an otherwise failed search succeed.
+        if failures and len(failures) == len(channels):
+            if all(
+                issubclass(kind, TimeoutError | asyncio.TimeoutError) for kind in failures.values()
+            ):
+                raise RetrievalTimeoutError("All search channels timed out")
+            raise RetrievalUnavailableError("All search channels failed")
+        degraded.update(failures)
         if accepted_project is not None and "project" in lanes:
             lanes["project"] = [hit for hit in lanes["project"] if hit.key in accepted_project]
         if len(lanes) > 1:
@@ -310,6 +334,8 @@ class ProjectRetrieval:
         }
         if "project" in views:
             data["project_mem"] = project
+        if degraded:
+            data["degraded"] = sorted(degraded)
         personal_buckets = {}
         for hit in selected:
             if hit.bucket is None:
@@ -328,7 +354,7 @@ class ProjectRetrieval:
                 bucket["total_nodes"] = len(bucket["memories"])
         for rows in project.values():
             rows.sort(key=lambda row: -row["relativity"])
-        if all_decisions() and project["decisions"]:
+        if project["decisions"]:
             project["decisions"] = chronological_decisions(project["decisions"])
             if len(scope.spaces or ()) == 1 and views == ["project"]:
                 _discount_echoes(project, selected, limit, threshold, query)

@@ -16,7 +16,6 @@ SETTING = "PROJECT_MEMORY_DECISION_STATUS_TOP_K"
 
 @pytest.fixture(autouse=True)
 def use_recall(monkeypatch):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     # A shared per-batch recall budget applies only when selection is disabled.
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")

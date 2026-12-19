@@ -23,6 +23,7 @@ from tests.project_memory.helpers import (
     extract_reply,
     model_hub,
     project_db_on,
+    status_reply,
 )
 
 
@@ -111,13 +112,8 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     }
                 ]
             }
-        if scope == "dec.update":
-            return {
-                "results": [
-                    {"n": row["n"], "decision_id": None, "same_as": None, "action": "add"}
-                    for row in inputs["new"]
-                ]
-            }
+        if scope == "dec.status":
+            return status_reply(inputs)
         if scope == "episode.metadata":
             return {"summary": "Connection pool", "description": "Connection pool sizing"}
         raise AssertionError(f"Unexpected model operation {scope}")
@@ -539,8 +535,7 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
 
 
 @pytest.mark.parametrize("by_count", [False, True])
-def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch, by_count):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+def test_formation_preserves_unfiled_decision_ids(store, project_db, by_count):
     runtime = _runtime(store, project_db, _staging_hub(), formation_count=2 if by_count else 10)
     reader = RetrievalStore(project_db)
     scope = Scope(None, ("test",))
@@ -564,15 +559,22 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
     (original,) = decisions()
     assert original["topic_ids"] == []
     key = original["id"]
+    if not by_count:
+        # Simulate a row staged before the switch to Space-based IDs.
+        from memos.project_dbs.postgres_writer import stable_entry_id
+        from memos.project_memory.add_merge import unfiled_topic_id
+
+        with store.transaction() as cur:
+            cur.execute("SELECT drafts FROM add_jobs WHERE drafts <> '[]'::jsonb")
+            (draft,) = cur.fetchone()["drafts"]
+            prior = stable_entry_id("decision", f"{unfiled_topic_id('test')}:{draft['draft_id']}")
+            cur.execute(
+                "UPDATE project_entries SET id=%s, extra=extra - 'decision_mode' - 'origin_draft_id' WHERE id=%s",
+                (prior, key),
+            )
+            key = prior
     created = project_db.get_entry(key).create_time
     assert reader.get(scope, key)["content"] == original["content"]
-    if not by_count:
-        # An in-flight Episode from before the writer recorded the draft's ID.
-        with store.transaction() as cur:
-            cur.execute(
-                "UPDATE project_entries SET extra = extra - 'origin_draft_id' WHERE id = %s",
-                (key,),
-            )
     add("bob", "Use a 30 second pool timeout.")
     if by_count:
         assert runtime.form_due_spaces()
@@ -586,14 +588,13 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
     assert topic["timeline"] == []
 
 
-def test_formation_combines_staged_decisions_without_losing_either_lookup(store, project_db):
+def test_formation_preserves_the_already_joined_staged_decision(store, project_db):
     hub = _staging_hub()
     base = hub.write.side_effect
 
     def join(scope, prompt, inputs):
-        if scope == "dec.update":
-            (target,) = inputs["decisions"]
-            return {"results": [{"n": 1, "decision_id": target["id"], "same_as": "current"}]}
+        if scope == "dec.status":
+            return status_reply(inputs, "join")
         return base(scope, prompt, inputs)
 
     hub.write.side_effect = join
@@ -601,7 +602,7 @@ def test_formation_combines_staged_decisions_without_losing_either_lookup(store,
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id FROM project_entries WHERE entry_type='decision' AND topic_ids='{}'")
         keys = [r["id"] for r in cur.fetchall()]
-    assert len(keys) == 2
+    assert len(keys) == 1
     assert runtime.flush("test")["formation"]["ran"]
     (topic,) = store.read_topics("test")
     (decision,) = topic["decisions"]
@@ -650,10 +651,11 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
             }
         if scope == "episode.metadata":
             return {"summary": "Connection pool", "description": "Connection pool sizing"}
-        if scope == "dec.update":
-            (target,) = inputs["decisions"]
-            return {"results": [{"n": 1, "decision_id": target["id"], "same_as": None,
-                                 "action": "conflict"}]}  # fmt: skip
+        if scope == "dec.status":
+            if inputs["new_decisions"][0]["content"] != conflict:
+                return status_reply(inputs)
+            root = next(row for row in inputs["existing_decisions"] if row["content"] == original)
+            return status_reply({**inputs, "existing_decisions": [root]}, "conflict")
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -685,7 +687,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert topic_after["id"] == topic_before["id"]
     # Entry lanes alone leave the version alone; the repeated overview bumps nothing either.
     assert topic_after["version"] == topic_before["version"]
-    (decision,) = topic_after["decisions"]
+    decision = next(row for row in topic_after["decisions"] if row["content"] == original)
     assert decision["id"] == topic_before["decisions"][0]["id"]
     assert (decision["content"], decision["user_ids"]) == (original, ["owner"])
     assert decision["sources"][0]["message_id"] == "owner"
@@ -707,27 +709,8 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]
 
-    # The same speaker can reaffirm the existing conflict without changing the main row.
-    repeat = _runtime(store, project_db, hub, formation_count=10)
-    repeat.accept(
-        SimpleNamespace(
-            user_id="member",
-            space_ids=["test"],
-            messages=[{"message_id": "again", "role": "user", "content": conflict}],
-        )
-    )
-    _drain(repeat)
-    with store.transaction(readonly=True) as cur:
-        cur.execute(
-            "SELECT id FROM project_entries WHERE entry_type='decision' AND topic_ids='{}' AND content=%s",
-            (conflict,),
-        )
-        (repeated,) = cur.fetchall()
-    assert repeat.flush("test")["formation"]["ran"]
-    for key in (staged["id"], repeated["id"]):
-        current = project_db.get_entry(key)
-        assert current is not None and current.id == decision["id"]
-        assert len(current.conflicts) == 1
+    # Formation must not run another judgment for the staged conflict.
+    assert sum(c.args[0] == "dec.status" for c in hub.write.call_args_list) == 3
 
 
 def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, project_db):
@@ -943,7 +926,6 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     from memos.project_memory.judge import Answer
     from tests.project_memory.helpers import decision_gate
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
     labels = [
