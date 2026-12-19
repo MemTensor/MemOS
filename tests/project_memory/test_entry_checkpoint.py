@@ -47,7 +47,6 @@ def test_model_failure_keeps_unrelated_timeline_and_only_retries_decision(monkey
     from memos.project_memory import add_merge
     from memos.project_memory.entry_progress import advance_plan
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setattr(add_merge, "plan_status", Mock(side_effect=ModelError("truncated")))
     decision = {"draft_id": "rule", "kind": "decision", "authors": ["member"], "content": "pool"}
     timeline = {

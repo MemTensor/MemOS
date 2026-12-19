@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from memos.project_memory.add_merge import attach_metadata, prepare_merge
+from memos.project_memory.add_merge import attach_metadata
 from tests.project_memory import test_add_store, test_add_topics
 from tests.project_memory.test_add_metadata import Writer
 from tests.project_memory.test_timeline_routing import _plan
@@ -40,8 +40,7 @@ def match(n, score, obj=""):
     return {"n": n, "confidence": score, "joint_object": obj}
 
 
-def test_route_before_legacy_decision_and_experience_merge(monkeypatch):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+def test_route_before_decision_and_experience_merge():
     plan = _mixed()
     snapshot = deepcopy(plan)
     writer = Writer(
@@ -49,9 +48,12 @@ def test_route_before_legacy_decision_and_experience_merge(monkeypatch):
         dict(_reply(match(1, 0.2), match(2, 0.97)), timeline_matches=[match(1, 0.9)]),
     )
     routed = attach_metadata(writer, plan)
-    changes = prepare_merge(None, routed)
+    from tests.project_memory.helpers import plan_new_entries
+
+    changes = plan_new_entries(routed)
     search, export = [edit["append"] for edit in changes["topics"]]
-    assert len(search["decisions"]) == 1 and not export["decisions"]
+    (decision,) = changes["decision_batch"]["rows"].values()
+    assert decision["topic_ids"] == ["search"]
     assert not search["experiences"] and export["experiences"][0]["topic_ids"] == ["export"]
     assert not search["timeline"] and len(export["timeline"]) == 1
     assert plan == snapshot and len(writer.inputs) == 2
@@ -109,11 +111,10 @@ def test_disabled_kinds_do_not_get_scored(monkeypatch):
     assert "pending_timeline" not in writer.inputs[0]
 
 
-@pytest.mark.parametrize("decision_mode", ["legacy", "all"])
 @pytest.mark.parametrize("experience_mode", ["all", "recall"])
 @pytest.mark.parametrize("joint", [False, True])
 def test_postgres_entry_membership_after_worker_restart(
-    add_store, project_db, space, monkeypatch, decision_mode, experience_mode, joint
+    add_store, project_db, space, monkeypatch, experience_mode, joint
 ):
     from memos.project_memory import add_attachment
     from memos.project_memory.add_acceptance import AddAcceptance
@@ -121,7 +122,6 @@ def test_postgres_entry_membership_after_worker_restart(
     from tests.project_memory.test_add_entries import _all_steps, _lane_hub
     from tests.project_memory.test_decision_status import change
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", decision_mode)
     monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_TOPIC_MODE", experience_mode)
     both = {"export", "search"}
     with add_store.transaction() as cur:
@@ -204,10 +204,9 @@ def test_postgres_entry_membership_after_worker_restart(
     for row in rows:
         actual.setdefault(row["entry_type"], set()).update(row["topic_ids"])
     assert actual == expected
-    assert len(rows) == (3 if joint and decision_mode == "legacy" else 2)
+    assert len(rows) == 2
     assert scopes["experience"] == expected["experience"]
-    if decision_mode == "legacy":
-        assert scopes["decision"] == expected["decision"]
+    assert not scopes.get("decision")
     assert {
         d["kind"]: set(stored["topic_plan"]["entry_routes"][d["draft_id"]])
         for d in stored["drafts"]

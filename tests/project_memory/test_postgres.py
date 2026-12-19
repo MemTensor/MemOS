@@ -218,10 +218,13 @@ def test_project_search_contract(client, service):
             UPDATE topics SET create_time='2021-05-03Z', update_time='2021-05-04Z' WHERE id='topic_db';""")
     response = search(client, "xyzzy", relativity=0)
     assert response.status_code == 200
-    assert (
-        ProjectSearchResponse.model_validate(response.json()).model_dump(exclude_unset=True)
-        == response.json()
-    )
+    projected = ProjectSearchResponse.model_validate(response.json()).model_dump(exclude_unset=True)
+    # The generic response model keeps labels in content but drops Decision-specific metadata.
+    expected = response.json()
+    for row in expected["data"]["project_mem"]["decisions"]:
+        for field in ("status", "chat_time", "change_sources", "reason"):
+            row.pop(field, None)
+    assert projected == expected
     data = response.json()["data"]
     assert set(data) == {"project_mem"}
     project = data["project_mem"]
@@ -255,12 +258,11 @@ def test_project_search_contract(client, service):
         "2021-05-03T00:00:00+00:00"
     )
     assert topic["sources"] == [{"conversation_id": "builder", "user_ids": ["author"]}]
-    (decision,) = project["decisions"]
-    assert (decision["id"], decision["topic_ids"], decision["content"]) == (
-        "decision-1",
-        ["topic_db"],
-        "release now",
-    )
+    decision, archived = project["decisions"]
+    assert (decision["id"], decision["topic_ids"]) == ("decision-1", ["topic_db"])
+    assert decision["content"].endswith(" | active] release now")
+    assert archived["id"] == "old" and archived["content"].endswith(" | archived] xyzzy")
+    assert archived["relativity"] == decision["relativity"] / 2
     assert decision["sources"] == [
         {"conversation_id": "builder", "message_id": "a", "user_ids": []}
     ]
@@ -273,13 +275,16 @@ def test_project_search_contract(client, service):
         "user_ids",
         "sources",
         "relativity",
-        "history",
+        "status",
+        "chat_time",
     }
-    assert decision["history"][0]["reason"] is None
+    assert (decision["status"], archived["status"]) == (0, 1)
+    assert set(archived) == set(decision) | {"reason", "change_sources"}
+    assert archived["reason"] is None
     assert datetime.fromisoformat(decision["create_time"]) == datetime.fromisoformat(
         "2021-05-02T00:00:00+00:00"
     )
-    assert datetime.fromisoformat(decision["history"][0]["create_time"]) == datetime.fromisoformat(
+    assert datetime.fromisoformat(archived["create_time"]) == datetime.fromisoformat(
         "2021-05-01T00:00:00+00:00"
     )
     (episode,) = project["episodes"]
@@ -391,14 +396,16 @@ def test_decision_history_and_progress_keep_per_message_members(client, service)
         """)
     topic = get(client, "topic_db").json()["data"]
     ranked = search(client, "release", relativity=0).json()["data"]["project_mem"]
+    latest, archived = ranked["decisions"]
+    assert latest["id"] == "decision-1" and archived["id"] == "old"
     for decision in (
         topic["decisions"][0],
         get(client, "decision-1").json()["data"],
-        ranked["decisions"][0],
+        latest,
     ):
         assert "source" not in decision
         assert [s["user_ids"] for s in decision["sources"]] == [["alice", "bob"], ["carol"]]
-        prior = decision["history"][0]
+        prior = archived if decision is latest else decision["history"][0]
         assert "change_source" not in prior
         assert prior["sources"][0]["user_ids"] == ["carol"]
         assert prior["change_sources"][0]["user_ids"] == ["alice", "bob"]
@@ -621,9 +628,7 @@ def test_tenant_clear_and_partial_scope(client, service):
     assert get(client, "topic_db").json()["data"] == {}
 
 
-@pytest.mark.parametrize("mode", ["legacy", "all"])
-def test_unfiled_search_hits_have_detail_without_a_topic(client, service, monkeypatch, mode):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+def test_unfiled_search_hits_have_detail_without_a_topic(client, service):
     with sql(service.store) as cur:
         cur.execute("UPDATE project_entries SET topic_ids = '{}'")
     project = search(client, "release", relativity=0).json()["data"]["project_mem"]
@@ -652,7 +657,7 @@ def test_read_and_list_contract(client, service):
         )
     project = search(client).json()["data"]["project_mem"]
     (topic,) = project["topics"]
-    (decision,) = project["decisions"]
+    decision, archived = project["decisions"]
     assert (decision["id"], topic["id"]) == ("decision-1", "topic_db")
     assert decision["topic_ids"] == [topic["id"]]
     (timeline,) = project["timelines"]
@@ -666,7 +671,7 @@ def test_read_and_list_contract(client, service):
         "sources",
         "relativity",
     }
-    assert decision["history"][0]["reason"] is None
+    assert archived["id"] == "old" and archived["reason"] is None
     detail = get(client, "topic_db").json()["data"]
     assert detail["experiences"][0]["card"]["apply_steps"] == "cache"
     listing = client.post(
@@ -1051,8 +1056,8 @@ def test_project_search_does_not_filter_entries_by_parent_topic(client, service,
     assert response.status_code == 200, response.text
     result = response.json()["data"]["project_mem"]
     assert result["topics"] == []
-    assert [row["id"] for row in result["decisions"]] == ["decision-1"]
-    assert result["decisions"][0]["history"][0]["create_time"].startswith("2019-")
+    assert [row["id"] for row in result["decisions"]] == ["decision-1", "old"]
+    assert result["decisions"][1]["create_time"].startswith("2019-")
     assert [row["id"] for row in result["experiences"]] == ["exp-1"]
     assert [row["id"] for row in result["timelines"]] == ["event-1"]
 
@@ -1173,12 +1178,8 @@ def test_timeline_search_projects_source_time_without_changing_entry_shape(clien
     assert get(client, "event-1").json()["data"]["time"] == event["create_time"]
 
 
-@pytest.mark.parametrize("mode", ["legacy", "all"])
 @pytest.mark.parametrize("filed", [True, False])
-def test_current_decision_survives_higher_scoring_reports(
-    client, service, monkeypatch, mode, filed
-):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+def test_current_decision_survives_higher_scoring_reports(client, service, filed):
     with sql(service.store) as cur:
         cur.execute(
             """

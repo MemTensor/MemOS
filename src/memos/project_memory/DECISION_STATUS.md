@@ -2,18 +2,17 @@
 
 同一条要求可能先被团队采用，随后只在部分场景里更新。Space 级判定只拆分可独立执行的事项，同一操作的条件、权限和例外写进同一条 Decision，先找出受到影响的历史记录，再决定保留哪些内容。每条记录保留原话和来源。
 
-## 如何启用
+## 配置
 
-默认使用 `PROJECT_MEMORY_DECISION_MODE=legacy`。在写入、队列处理、归类和检索进程上统一配置以下变量。现有 PostgreSQL 表可以直接使用。启用前请在独立 Space 验证，切换配置不会自动重算已有记录。
+所有写入、归类和检索统一使用 Space 级 Decision 判定（原 `all`）。旧环境变量 `PROJECT_MEMORY_DECISION_MODE` 已移除，配置为 `legacy` 也不会切换路径。部署时请统一更新服务和队列进程。沿用现有 PostgreSQL 表，不会自动重算已有记录。升级前已暂存的 Decision 在归类时按草稿 ID 和原 Episode 识别，沿用原记录。
 
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
-| `PROJECT_MEMORY_DECISION_MODE` | `legacy` | `all` 启用同一 Space 内的 Decision 状态判定 |
 | `PROJECT_MEMORY_DECISION_STATUS_TOP_K` | `0` | 正整数开启多路召回。为零时使用全部生效项和未决异议 |
 | `PROJECT_MEMORY_DECISION_SELECT` | `false` | 由 Judge 筛选相关历史，全部新 Decision 参与联合判定 |
 | `PROJECT_MEMORY_DECISION_PARTIAL` | `false` | 开启部分替代和保留项校验 |
 
-要同时使用多路召回、Judge 和部分替代，将模式设为 `all`，为召回上限指定一个正整数，并将两个布尔开关设为 `true`。单独启用 `all` 时仍会对全量历史做联合判定。
+要同时使用多路召回、Judge 和部分替代，为召回上限指定一个正整数，并将两个布尔开关设为 `true`。默认配置下仍会对全量历史做联合判定。
 
 ## 写入流程
 
@@ -82,4 +81,4 @@
 
 检索先排名主项，随后展开相关历史和未决异议，按 ID 去重并按消息时间排序。返回正文包含时间、发言人和状态。历史仅供参考，未决异议不覆盖生效项。展开后条数可能超过主项命中数。Top-K 有遗漏历史的可能，向量不可用时需关注其余召回通道的覆盖率。
 
-相关测试位于 `tests/project_memory/test_decision_*.py`。涉及 PostgreSQL 的用例需要独立测试库。除新模式外，也需验证默认模式及同批次 Experience 和 Timeline 的写入、检索。
+相关测试位于 `tests/project_memory/test_decision_*.py`。涉及 PostgreSQL 的用例需要独立测试库。验证默认配置及开启历史筛选、部分替代时的表现，同时检查同批次 Experience 和 Timeline 的写入、检索。

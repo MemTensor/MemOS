@@ -18,8 +18,6 @@ from memos.project_memory.add_layout import (
     topic_create,
     topic_update,
 )
-from memos.project_memory.decision import OP_JOIN, Plan, apply
-from memos.project_memory.types import Decision, DecisionDraft
 from tests.project_memory.helpers import add_store_on
 
 
@@ -196,20 +194,13 @@ def test_legacy_conflict_ids_survive_the_decision_rules(store):
     _write(store, creates=[topic_create(TOPIC)])
     (base,) = store.read_topics("space")
     stored = base["decisions"][0]
-    decision = Decision.from_node(stored["id"], stored["content"], {"project": stored})
-    draft = DecisionDraft(
-        message_id="m3",
-        quote="Daily is right.",
-        content="Export daily.",
-        user_id="carol",
-        name="Carol",
-        time="2026-11-19T07:00:00+00:00",
-    )
-    joined, _ = apply(decision, Plan(action=OP_JOIN), draft, "c")
-    assert joined is not None
     proposed = deepcopy(base)
-    proposed["decisions"] = [{"id": joined.id, **joined.to_project()}]
-    vectors = {child_key(joined.id, "c", 1): [0.0, 1.0, 0.0]}
+    joined = proposed["decisions"][0]
+    joined["user_ids"].append("carol")
+    joined["sources"].append(
+        {"conversation_id": "c", "message_id": "m3", "quote": "Daily is right."}
+    )
+    vectors = {child_key(joined["id"], "c", 1): [0.0, 1.0, 0.0]}
     (upsert,) = topic_update(base, proposed, vectors=vectors).upsert_entries
     assert upsert.conflicts[0].id == stored["conflicts"][0]["id"]
     _write(store, updates=[topic_update(base, proposed, vectors=vectors)])

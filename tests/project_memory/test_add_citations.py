@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode, extraction_prompt
+from tests.project_memory.helpers import plan_new_entries
 
 
 def _row(mid, role, content="", calls=None):
@@ -108,25 +109,16 @@ def test_an_experience_cites_too_and_no_citations_is_an_empty_list():
 
 # ---------- merge and storage ----------
 class MergeWriter:
-    def __init__(self, decision_action=None, experience=None):
-        self.decision_action = decision_action
+    def __init__(self, experience=None):
         self.experience = experience or [
             {"action": "add", "target_id": None, "card": None, "reason": "new"}
         ]
 
     def write(self, scope, *args):
-        if scope == "dec.update":
-            (row,) = args[1]["decisions"]
-            return {"results": [{"n": 1, "decision_id": row["id"]}]}
         return self.experience
 
     def judge(self, scope, _state, questions):
-        # The code decides the action: "revise" means the speaker asked for a change.
-        # Relevance and the merge gate always pass; only the action questions vote.
-        if scope in ("dec.relevant", "dec.gate", "exp.relevant", "exp.gate"):
-            value = "yes"
-        else:
-            value = "yes" if self.decision_action == "revise" else "no"
+        value = "yes"
         return {key: SimpleNamespace(value=value) for key in questions}
 
 
@@ -145,34 +137,25 @@ def _topic(**entries):
             "timeline": [], **entries}  # fmt: skip
 
 
-_STORED_DECISION = {
-    "id": "d1", "content": "Pool 8", "time": "2026-11-19T00:00:00Z", "user_ids": ["user"],
-    "source": {"message_id": "old", "quote": "Pool 8"}, "history": [], "conflicts": [],
-    "citations": ["o-old"],
-}  # fmt: skip
-
-
 def test_a_new_decision_keeps_its_citations():
-    from memos.project_memory.add_merge import prepare_merge
-
     plan = _plan([{"kind": "decision", "content": "Pool 8", "citations": ["o1"]}])
-    (decision,) = prepare_merge(None, plan)["topics"][0]["topic"]["decisions"]
-    assert decision["citations"] == ["o1"]
+    (decision,) = plan_new_entries(plan)["decision_batch"]["rows"].values()
+    assert decision["extra"]["citations"] == ["o1"]
 
 
-def test_reaffirming_unions_and_revising_replaces_the_citations():
-    from memos.project_memory.add_merge import prepare_merge
+def test_reaffirming_keeps_both_statements_citations():
+    from memos.project_memory.decision_join import _combine
 
-    def merged(action, content):
-        plan = _plan(
-            [{"kind": "decision", "content": content, "citations": ["o-new", "o-old"]}],
-            _topic(decisions=[dict(_STORED_DECISION)]),
-        )
-        (decision,) = prepare_merge(MergeWriter(action), plan)["topics"][0]["topic"]["decisions"]
-        return decision["citations"]
+    def decision(eid, citations):
+        plan = _plan([{"kind": "decision", "content": "Pool 8", "citations": citations}])
+        plan["assignments"][0]["episodes"][0]["id"] = eid
+        (row,) = plan_new_entries(plan)["decision_batch"]["rows"].values()
+        return row
 
-    assert merged("reaffirm", "Pool 8") == ["o-old", "o-new"]
-    assert merged("revise", "Pool 16") == ["o-new", "o-old"]
+    old = decision("first", ["o-old"])
+    new = decision("second", ["o-new", "o-old"])
+    assert _combine(old, [new])["extra"]["citations"] == ["o-old", "o-new"]
+    assert old["extra"]["citations"] == ["o-old"]
 
 
 def test_experiences_keep_and_union_their_citations():
@@ -205,8 +188,8 @@ def test_entries_store_the_anchor_keys_behind_their_citations():
         [{"kind": "decision", "content": "Pool 8", "citations": ["o1"]}],
         _topic(anchors=anchors),
     )
-    (decision,) = prepare_merge(None, plan)["topics"][0]["topic"]["decisions"]
-    assert decision["anchor_keys"] == ["anchor:pools:pool"]
+    (decision,) = plan_new_entries(plan)["decision_batch"]["rows"].values()
+    assert decision["extra"]["anchor_keys"] == ["anchor:pools:pool"]
 
     card = {"task": "pool", "problem": "timeouts", "apply_steps": "use 8"}
     draft = {"kind": "experience", "content": "use 8", "card": card, "citations": ["o2"]}
@@ -219,7 +202,18 @@ def test_committed_entries_store_citations_in_extra():
     from memos.project_memory.add_layout import entry_item, entry_model
 
     at = datetime(2026, 11, 19, tzinfo=timezone.utc)
-    decision = entry_model("decision", dict(_STORED_DECISION), at)
+    decision = entry_model(
+        "decision",
+        {
+            "id": "d1",
+            "content": "Pool 8",
+            "time": "2026-11-19T00:00:00Z",
+            "user_ids": ["user"],
+            "source": {"message_id": "old", "quote": "Pool 8"},
+            "citations": ["o-old"],
+        },
+        at,
+    )
     assert decision.extra.citations == ["o-old"]
     experience = entry_model(
         "experience",

@@ -24,7 +24,7 @@ from memos.project_memory.add_evidence import (
     unwitnessed_tokens,
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.config import all_decisions, enabled_entry_types
+from memos.project_memory.config import enabled_entry_types
 from memos.project_memory.judge import ModelError
 from memos.project_memory.types import time_key
 
@@ -196,7 +196,7 @@ def _kind(
             schema_error = True
             continue
         schema_error = False
-        if kind == decision.KIND and all_decisions():
+        if kind == decision.KIND:
             raw = decision.expand_rules(raw)
         drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
         if kind == timeline.KIND:
