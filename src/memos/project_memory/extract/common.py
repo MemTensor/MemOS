@@ -28,7 +28,6 @@ from memos.project_memory.add_evidence import (
     unwitnessed_tokens,
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.config import all_decisions
 from memos.project_memory.decision_evidence import assistant_precedes, member_support, speaker_role
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
@@ -458,7 +457,7 @@ def _context_refs(raw: Any, allowed: dict[str, dict]) -> list[dict]:
 
 
 def _agent_citation_refs(
-    raw: Any, messages: dict[str, dict], previous: dict[str, dict], authorization: dict | None
+    raw: Any, messages: dict[str, dict], previous: dict[str, dict], authorization: dict
 ) -> tuple[list[tuple[dict, str]], bool] | None:
     """Return verified Agent spans and whether any were excluded by chronology.
 
@@ -477,9 +476,7 @@ def _agent_citation_refs(
         row = messages.get(mid)
         if row is None or row.get("role") not in _ROLE_AGENT:
             return None
-        if authorization is not None and (
-            previous.get(mid) != row or not assistant_precedes(row, authorization, in_history=True)
-        ):
+        if previous.get(mid) != row or not assistant_precedes(row, authorization, in_history=True):
             excluded = True
             continue
         quote = resolve_quote(row, item.get("quote"), item.get("source_path") or "/content")
@@ -561,7 +558,7 @@ def _draft(
     # Use the original slice even when the model normalized its quote.
     text = text_at(row, field) or ""
     source_quote = text[ref["start"] : ref["end"]]
-    space_decision = kind == "decision" and all_decisions()
+    is_decision = kind == "decision"
     contexts = _context_refs(raw.get("context"), previous)
     member_sources = []
     contextual_text = []
@@ -570,7 +567,7 @@ def _draft(
         earlier = previous[context["message_id"]]
         stored = text_at(earlier, context["source_path"]) or ""
         quote = stored[context["start"] : context["end"]]
-        if space_decision and earlier["role"] in _ROLE_MEMBER:
+        if is_decision and earlier["role"] in _ROLE_MEMBER:
             same_episode = context["message_id"] in (episode_messages or {})
             episode_id = episode["id"] if same_episode else episode.get("previous_episode_id")
             source = member_support(
@@ -588,7 +585,7 @@ def _draft(
             raw.get("agent_citations"),
             episode_messages or {},
             previous,
-            row if space_decision or origin == "adopted" else None,
+            row,
         )
         if citations is None:
             return drop("agent_citation_not_found")
@@ -599,14 +596,11 @@ def _draft(
             content = source_quote
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
-    if space_decision or excluded_citation:
+    if is_decision:
         witness = [source_quote, *(s["quote"] for s in member_sources)]
         if origin == "adopted":
             witness.extend(p["quote"] for p in proposals)
         witness.extend(quote for _, quote in agent_citations)
-    elif kind == "decision":
-        # Only explicit citations count as evidence for Decision identifiers and paths.
-        witness = [raw["quote"], *contextual_text, *(quote for _, quote in agent_citations)]
     else:
         # Later Agent replies of the same Turn support a value the member said in other words
         # ("东八区" → "UTC+8", an example file name); they never authorize the draft.
@@ -615,7 +609,7 @@ def _draft(
     joined = "\n".join(witness)
     # The full-space statement gate reviews values in context. Keep the
     # independent path and identifier check, including after citation filtering.
-    missing = sorted(unwitnessed_tokens(content, joined, check_numbers=not space_decision))
+    missing = sorted(unwitnessed_tokens(content, joined, check_numbers=not is_decision))
     if missing and (
         excluded_citation or not soft.content_witnessed(judge, content, joined, missing, kind)
     ):
@@ -625,7 +619,7 @@ def _draft(
             # An unsupported proposal cannot be replaced with a bare "I agree".
             return drop("unsupported_adopted_content")
         _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
-        content = source_quote if space_decision else raw["quote"].strip()
+        content = source_quote if is_decision else raw["quote"].strip()
         member_sources = []
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
@@ -707,7 +701,7 @@ def _draft(
         elif judge is None and not any(why in excerpt for excerpt in (text, *contextual_text)):
             # Without a judge, keep only an explanation found verbatim in a verified source.
             draft["card"]["why"] = None
-    if space_decision:
+    if is_decision:
         draft["author_role"] = speaker_role(member, draft["author_name"])
         if member_sources:
             draft["supporting_sources"] = member_sources
@@ -810,7 +804,7 @@ def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
 
     Models often quote the Agent's reply ("月报用不上 export，那份拷贝不再恢复") and cite the
     member's message of the same Turn as context. The member's message is the authorization,
-    so it becomes the source. Only legacy mode can use a later reply for example values.
+    so it becomes the source. Later replies cannot supply evidence for an earlier decision.
     """
     if item.get("kind") != "decision" or row["role"] not in _ROLE_AGENT or row is member:
         return item, row

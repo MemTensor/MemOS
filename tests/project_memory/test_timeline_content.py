@@ -150,9 +150,7 @@ def test_unsure_is_not_proof_of_a_state_change():
     assert not _extract(writer, "检查导出。", quote)["drafts"]
 
 
-@pytest.mark.parametrize("mode", ["legacy", "all"])
-def test_duplicate_reports_do_not_feed_formation_or_metadata(monkeypatch, mode):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+def test_duplicate_reports_do_not_feed_formation_or_metadata():
     request_text = "导出采用 CSV。"
     messages = [
         row("choice", "user", request_text),
@@ -216,10 +214,8 @@ _RULE = "发布负责人正式决定连续三次校验失败暂停发布。"
 _PAUSED = "发布因连续三次校验失败已暂停。"
 
 
-@pytest.mark.parametrize("mode", ["legacy", "all"])
 @pytest.mark.parametrize("quote", [_RULE, "连续三次校验失败暂停发布", "暂停发布"])
-def test_rule_survives_even_when_both_timeline_models_invent_an_outcome(monkeypatch, mode, quote):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+def test_rule_survives_even_when_both_timeline_models_invent_an_outcome(quote):
     message = _RULE + "另行确认每日三份报表。"
     output = _output(_PAUSED, quote)
     output["drafts"].append(
@@ -231,7 +227,7 @@ def test_rule_survives_even_when_both_timeline_models_invent_an_outcome(monkeypa
         return {
             key: Answer(
                 key,
-                "yes" if key.startswith(("state_change:", "statement:", "authorize:")) else "no",
+                "yes" if key.startswith(("state_change:", "statement:")) else "no",
             )
             for key in questions
         }

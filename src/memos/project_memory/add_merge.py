@@ -1,6 +1,6 @@
 """Merge one Episode's drafts into a Topic snapshot, one entry type at a time.
 
-Each kind lives in its own module (`merge_decision`, `merge_experience`, `merge_timeline`) so
+Each kind lives in its own module (`decision_status`, `merge_experience`, `merge_timeline`) so
 it can be tuned apart; this module orders the drafts (chat time, Episode, draft id), hands each
 to its kind, and assembles the detached ChangeSet."""
 
@@ -19,7 +19,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys, timeline_order
 from .add_limits import LIMITS, LengthSettings, count_units, cut_at_sentence
-from .config import ENTRY_TYPE_NAMES, all_decisions, enabled_entry_types
+from .config import ENTRY_TYPE_NAMES, enabled_entry_types
 from .decision_status import plan_status
 from .entry_checkpoint import active
 from .entry_routing import (
@@ -31,7 +31,6 @@ from .entry_routing import (
 )
 from .judge import ModelError, fill
 from .merge_common import _extend, _identity
-from .merge_decision import _prepare_decision
 from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
 from .prompts import TOPIC_LANGUAGE
@@ -152,30 +151,10 @@ _KEY = re.compile(
 )
 
 
-# Keys a decision revision replaces; any other stored key (Add extras) is kept.
-
-
-# A revision needs both decisions to rule on the same object. Sibling rules of one Topic (the
-# morning and the night shift, chilled and frozen goods) look like different values of one rule
-# to dec.update; one yes/no judge question keeps them as separate decisions.
-
-
-def _apply_drafts(
-    hub: ModelHub,
-    topic: dict,
-    episodes: list[dict],
-    enabled: frozenset[str],
-    recall: dict[str, list[tuple[str, dict, dict]]] | None = None,
-    warnings: list[str] | None = None,
+def _apply_timeline(
+    topic: dict, episodes: list[dict], enabled: frozenset[str]
 ) -> tuple[list[dict], dict[str, dict]]:
-    """Merge the Episodes' drafts of the enabled types into `topic`; returns those drafts and,
-    for each, the entries it wrote (`{draft_id: {kind, entries}}`), so an entry that fails to
-    commit can send its draft back for repair.
-
-    Drafts are applied in chat-time order, so a Topic snapshot reads in the order the
-    statements were made. `recall` gives each draft the entries recalled from other Topics of
-    the Space (`(topic_id, snapshot, row)`), so a draft may revise an entry the Topic does not
-    own. A draft marked committed was written by an earlier commit and is not merged again."""
+    """Apply Timeline drafts in order, keeping all Decisions as context."""
     ordered = sorted(
         (
             (ep, draft)
@@ -187,29 +166,17 @@ def _apply_drafts(
         key=lambda pair: (timeline_order(pair[1]), pair[0]["id"], pair[1]["draft_id"]),
     )
     # Use all the input decisions, including later statements, already committed drafts
-    # and the decisions handled outside this loop in Space-wide mode.
+    # and the decisions handled by plan_status.
     decisions = [
         *topic.get("decisions", []),
         *(draft for ep in episodes for draft in ep["drafts"] if draft["kind"] == "decision"),
     ]
     written: dict[str, dict] = {}
     for episode, draft in ordered:
-        touched: set[str] = set()
-        if draft["kind"] == "decision":
-            _prepare_decision(
-                hub,
-                topic,
-                episode,
-                draft,
-                recalled=(recall or {}).get(draft["draft_id"]) or [],
-                touched=touched,
-                warnings=warnings,
-            )
-        elif draft["kind"] == "experience":
-            # Already handled once across all assignments, not once per Topic.
+        if draft["kind"] != "timeline":
             continue
-        elif draft["kind"] == "timeline":
-            prepare_timeline(topic, episode, draft, touched, decisions=decisions)
+        touched: set[str] = set()
+        prepare_timeline(topic, episode, draft, touched, decisions=decisions)
         written[draft["draft_id"]] = {
             "kind": draft["kind"],
             "episode_id": episode["id"],
@@ -218,39 +185,6 @@ def _apply_drafts(
     if topic.get("timeline"):
         topic["timeline"].sort(key=timeline_order)
     return [draft for _, draft in ordered], written
-
-
-_RECALL_FIELDS = {"decisions": "decision", "experiences": "experience"}
-
-
-def _recall_index(snapshots: dict[str, dict]) -> tuple[dict, dict[str, dict[str, dict]]]:
-    """Entry id -> its Topic snapshot, and kind -> entry id -> row, over the recalled Topics.
-
-    Recalled rows are bucketed by what they are: a decision draft only ever compares against
-    conclusions, an experience draft against cards. Mixing the two made a decision merge read
-    an experience row as a conclusion (it has no `content`) and fail the whole Episode.
-    """
-    homes: dict[str, tuple[str, dict]] = {}
-    entries: dict[str, dict[str, dict]] = {kind: {} for kind in _RECALL_FIELDS.values()}
-    for topic_id, snapshot in snapshots.items():
-        for field, kind in _RECALL_FIELDS.items():
-            for row in snapshot.get(field) or []:
-                homes[row["id"]] = (topic_id, snapshot)
-                entries[kind][row["id"]] = row
-    return homes, entries
-
-
-def _recall_rows(
-    ids: list[str],
-    kind: str,
-    homes: dict[str, tuple[str, dict]],
-    entries: dict[str, dict[str, dict]],
-) -> list[tuple[str, dict, dict]]:
-    """The recalled rows of one draft's kind, as (Topic id, snapshot, row)."""
-    rows = entries.get(kind) or {}
-    return [
-        (homes[eid][0], homes[eid][1], rows[eid]) for eid in ids if eid in rows and eid in homes
-    ]
 
 
 def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple[dict, bool]:
@@ -351,9 +285,8 @@ def prepare_merge(
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
-    if "decision" in enabled and all_decisions():
+    if "decision" in enabled:
         # A decision belongs to the Space, even before a Topic is assigned.
-        # Don't also feed it to legacy per-Topic merging.
         enabled = enabled - {"decision"}
         try:
             batch = plan_status(store, hub, out["space_id"], assignments, embedder=embedder)
@@ -378,7 +311,6 @@ def prepare_merge(
         tid: deepcopy(snap) for tid, snap in (plan.get("recall_topics") or {}).items()
     }
     recalled_basis = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
-    homes, entries = _recall_index(recalled_topics)
     revised: dict[str, set[str]] = {}
     proposals = {a["topic"]["id"]: deepcopy(a["topic"]) for a in assignments}
     if "experience" in enabled:
@@ -415,21 +347,11 @@ def prepare_merge(
             proposed.update(metadata)
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
-        kinds = {draft["draft_id"]: draft["kind"] for ep in episodes for draft in ep["drafts"]}
-        recall = {
-            draft_id: _recall_rows(ids, kinds.get(draft_id, ""), homes, entries)
-            for draft_id, ids in (assignment.get("recall") or {}).items()
-            if kinds.get(draft_id) == "decision"
-        }
-        snapshot_before = {tid: deepcopy(snap) for tid, snap in recalled_topics.items()}
-        drafts, written = _apply_drafts(hub, proposed, episodes, enabled, recall, out["warnings"])
+        drafts, written = _apply_timeline(proposed, episodes, enabled)
         for did, item in written.items():
             record = out["draft_entries"].setdefault(did, item)
             record.setdefault("owners", {})[basis["id"]] = list(item["entries"])
             record["entries"] = list(dict.fromkeys([*record["entries"], *item["entries"]]))
-        for tid, snap in recalled_topics.items():
-            if snap != snapshot_before[tid]:
-                revised.setdefault(tid, set()).update(episode_ids)
         for episode in episodes:
             # A source is the conversation, the members who spoke in the Episode and its agent.
             speakers = list(episode.get("speaker_ids") or []) or sorted(
@@ -469,7 +391,7 @@ def prepare_merge(
             proposed["first_chat_time"] = min(firsts, key=time_key)
         proposed["last_chat_time"] = max([proposed.get("last_chat_time"), *times], key=time_key)
         append = {}
-        modifies_entries = any(draft["kind"] == "decision" for draft in drafts)
+        modifies_entries = False
         for field in _TOPIC_LISTS:
             before = {_identity(row, field): row for row in basis.get(field) or []}
             after = {_identity(row, field): row for row in proposed[field]}
@@ -502,7 +424,11 @@ def prepare_merge(
             out["kind"] = "append"
     if staging_episode:
         # These drafts updated existing entries in place. Formation must not replay them.
-        existing = {key for by_kind in entries.values() for key in by_kind}
+        existing = {
+            row["id"]
+            for snapshot in recalled_basis.values()
+            for row in snapshot.get("experiences") or []
+        }
         out["merged_draft_ids"] = [
             did
             for did, item in out["draft_entries"].items()

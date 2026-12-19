@@ -10,7 +10,6 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
-from memos.project_memory.config import all_decisions
 from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.store import Hit, PendingEmbedding, Scope
 from memos.project_memory.types import time_key
@@ -328,7 +327,7 @@ class ProjectRetrieval:
                 bucket["total_nodes"] = len(bucket["memories"])
         for rows in project.values():
             rows.sort(key=lambda row: -row["relativity"])
-        if all_decisions() and project["decisions"]:
+        if project["decisions"]:
             project["decisions"] = chronological_decisions(project["decisions"])
             if len(scope.spaces or ()) == 1 and views == ["project"]:
                 _discount_echoes(project, selected, limit, threshold, query)

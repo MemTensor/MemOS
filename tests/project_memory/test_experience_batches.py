@@ -64,7 +64,8 @@ def test_only_experience_merge_parses_arrays():
     model = SimpleNamespace(generate=lambda _: json.dumps([action("X"), action("Y")]))
     llm = LLMBackend(model, retries=0)
     assert llm.generate("exp.merge", "prompt", None) == [action("X"), action("Y")]
-    assert isinstance(llm.generate("dec.update", "prompt", None), dict)
+    with pytest.raises(ModelError, match="one complete Decision JSON object"):
+        llm.generate("dec.status", "prompt", None)
 
 
 def test_parallel_batches_after_one_prefilter_and_one_write_per_shared_card():

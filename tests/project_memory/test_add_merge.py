@@ -11,9 +11,8 @@ from memos.project_memory.add_merge import (
     rebase_append_only,
     unfiled_topic_id,
 )
-from memos.project_memory.judge import ModelError
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import model_hub
+from tests.project_memory.helpers import model_hub, plan_new_entries, status_reply
 
 
 add_store = test_add_store.add_store
@@ -69,50 +68,49 @@ def plan_for(draft, topic=None):
     }
 
 
-@pytest.mark.parametrize("reason", [None, "新版接口使用独立连接池"])
-def test_existing_decision_rewrite_retains_history_and_does_not_mutate_snapshot(reason):
-    initial = {
-        "id": "same-decision",
-        "content": "池大小设为 8",
-        "time": "2026-11-19T01:00:00Z",
-        "user_ids": ["user"],
-        "sources": [],
-        "reason": "旧服务共用连接池",
-        "history": [
-            {
-                "content": "池大小设为 4",
-                "time": "2026-11-19T00:00:00Z",
-                "user_ids": ["user"],
-                "sources": [],
-                "reason": "已有变更依据",
-            }
-        ],
-        "conflicts": [],
-    }
-    data = plan_for({"kind": "decision", "content": "池大小设为 16", "reason_quote": reason})
-    data["assignments"][0]["topic"]["decisions"] = [initial]
-    frozen = deepcopy(data)
-    writer = JudgingWriter(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "same-decision", "same_as": None}]}}
+@pytest.mark.parametrize("action", ["active", "conflict", "archived", "join"])
+def test_space_decision_does_not_mutate_the_topic_snapshot(action):
+    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
+    old = dict(
+        _recalled_rule(),
+        chat_time="2026-11-19T01:00:00Z",
+        status=0,
+        version=1,
+        parent_decision_id=None,
     )
-    change = prepare_merge(writer, data)
-    proposed = change["topics"][0]["topic"]
-    assert proposed["decisions"][0]["content"] == "池大小设为 16"
-    assert proposed["decisions"][0]["history"][0]["reason"] == "已有变更依据"
-    assert proposed["decisions"][0]["history"][1]["content"] == "池大小设为 8"
-    assert proposed["decisions"][0]["history"][1]["reason"] == (reason or "")
-    assert proposed["decisions"][0]["reason"] == (reason or "")
-    assert proposed["decisions"][0]["sources"][0]["message_id"] == "message"
-    assert change["kind"] == "modify"
-    assert data == frozen
-    assert writer.calls == [
-        "dec.relevant",
-        "dec.update",
-        "dec.explicit_change",
-        "dec.same_object",
-        "dec.gate",
-    ]
-    assert proposed["timeline"] == []
+    if action == "join":
+        old["content"] = "池大小设为 16"
+    before = deepcopy(plan)
+    writer = model_hub()
+
+    def answer(scope, prompt, inputs):
+        assert scope == "dec.status"
+        assert inputs["existing_decisions"][0]["content"] == old["content"]
+        if action == "archived":
+            return {
+                "actions": [
+                    {"id": "d1", "action": "active", "reason": "updated"},
+                    {"id": "d0", "action": "archived", "target_id": "d1", "reason": "changed"},
+                ]
+            }
+        return status_reply(inputs, action)
+
+    writer.write.side_effect = answer
+    change = plan_new_entries(plan, writer, history=[old])
+    assert plan == before
+    assert change["topics"][0]["topic"]["timeline"] == []
+    batch = change["decision_batch"]
+    (key,) = batch["rows"]
+    if action == "join":
+        assert batch["joins"] == {key: old["id"]}
+        assert change["draft_entries"]["draft"]["entries"] == [old["id"]]
+    elif action == "archived":
+        assert batch["updates"][old["id"]]["target_id"] == key
+        assert batch["updates"][old["id"]]["status"] == 1
+        assert batch["updates"][key]["status"] == 0
+    else:
+        assert batch["updates"][key]["status"] == (2 if action == "conflict" else 0)
+        assert old["id"] not in batch["updates"]
 
 
 def test_merge_carries_the_metadata_written_when_the_episode_attached():
@@ -274,73 +272,34 @@ def test_experience_confidence_follows_confirm_and_update():
     assert first.history[0]["archived_memory_id"] == archived.id
 
 
-def plan_with_disagreement(draft):
-    plan = plan_for(draft)
-    plan["assignments"][0]["topic"]["decisions"] = [
-        {
-            "id": "export-cadence",
-            "content": "Export daily.",
-            "time": "2026-11-19T01:00:00Z",
-            "user_ids": ["owner"],
-            "sources": [],
-            "history": [],
-            "conflicts": [
-                {
-                    "seq": 1,
-                    "content": "Export hourly.",
-                    "time": "2026-11-19T04:00:00Z",
-                    "user_ids": ["dissenter"],
-                    "sources": [],
-                }
-            ],
-        }
-    ]
-    return plan
-
-
-@pytest.mark.parametrize(
-    "rows",
-    [
-        [],
-        [{"n": 1, "decision_id": "outside-snapshot"}],
-        [{"n": 1, "decision_id": None, "same_as": "current"}],
-        [{"n": 1, "decision_id": "export-cadence", "same_as": "c9"}],
-        [{"n": 1, "decision_id": None}] * 2,
-        [{"n": 2, "decision_id": None}],
-    ],
-)
-def test_invalid_decision_update_raises(rows):
-    plan = plan_with_disagreement({"kind": "decision", "content": "Export weekly."})
-    writer = Writer({"dec.update": {"results": rows}})
-
-    with pytest.raises(ModelError, match="Decision update"):
-        prepare_merge(writer, plan)
-
-
-def test_empty_topic_adds_decision_without_calling_matcher():
+def test_empty_topic_routes_all_new_decisions_through_one_status_call():
     plan = plan_for({"kind": "decision", "content": "Export CSV."})
-    writer = Writer()
-
-    change = prepare_merge(writer, plan)
-
-    assert [d["content"] for d in change["topics"][0]["topic"]["decisions"]] == ["Export CSV."]
-    assert writer.calls == []
+    episode = plan["assignments"][0]["episodes"][0]
+    episode["drafts"].append(dict(episode["drafts"][0], draft_id="second", content="Export JSON."))
+    writer = model_hub()
+    writer.write.side_effect = lambda scope, prompt, inputs: status_reply(inputs)
+    change = plan_new_entries(plan, writer)
+    writer.write.assert_called_once()
+    scope, _, inputs = writer.write.call_args.args
+    assert scope == "dec.status" and not inputs["existing_decisions"]
+    assert {d["content"] for d in inputs["new_decisions"]} == {"Export CSV.", "Export JSON."}
+    assert len(change["decision_batch"]["rows"]) == 2
 
 
 def test_a_new_decision_never_creates_progress():
     plan = plan_for({"kind": "decision", "content": "Export CSV."})
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     topic = change["topics"][0]["topic"]
     assert topic["timeline"] == []
-    assert len(topic["decisions"]) == 1
+    assert len(change["decision_batch"]["rows"]) == 1
 
 
 def test_a_new_decision_without_timeline_writes_no_progress():
     plan = plan_for({"kind": "decision", "content": "Export CSV."})
 
-    change = prepare_merge(Writer(), plan, entry_types={"decision"})
+    change = plan_new_entries(plan, entry_types={"decision"})
 
     assert change["topics"][0]["topic"]["timeline"] == []
 
@@ -362,7 +321,7 @@ def test_a_release_is_not_hidden_by_a_decision_with_shared_text():
         }
     )
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     topic = change["topics"][0]["topic"]
     (record,) = topic["timeline"]
@@ -387,7 +346,7 @@ def test_an_agent_report_of_other_progress_stays_in_the_timeline():
         }
     )
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     contents = [row["content"] for row in change["topics"][0]["topic"]["timeline"]]
     assert contents == ["README 已更新"]
@@ -412,208 +371,9 @@ def test_an_earlier_agent_restatement_is_not_progress():
         }
     )
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     assert change["topics"][0]["topic"]["timeline"] == []
-
-
-def test_matcher_sees_all_current_decisions_including_earlier_drafts():
-    plan = plan_with_disagreement({"kind": "decision", "content": "Export CSV."})
-    row = plan["assignments"][0]
-    source = row["topic"]["decisions"][0]
-    row["topic"]["decisions"].append({**deepcopy(source), "id": "another"})
-    drafts = row["episodes"][0]["drafts"]
-    drafts.append({**drafts[0], "draft_id": "next", "content": "Export gzip."})
-    hub = model_hub()
-    hub.write.return_value = {
-        "results": [{"n": 1, "action": "add", "decision_id": None, "same_as": None}]
-    }
-
-    changes = prepare_merge(hub, plan)
-
-    before, after = [
-        [d["id"] for d in call.args[2]["decisions"]] for call in hub.write.call_args_list
-    ]
-    assert before == ["export-cadence", "another"]
-    created = changes["topics"][0]["topic"]["decisions"][2]
-    assert after == [*before, created["id"]]
-
-
-def test_explicit_new_decision_is_allowed_when_existing_decisions_are_unrelated():
-    plan = plan_with_disagreement({"kind": "decision", "content": "Export CSV."})
-    writer = Writer(
-        {
-            "dec.update": {
-                "results": [{"n": 1, "action": "add", "decision_id": None, "same_as": None}]
-            }
-        }
-    )
-
-    change = prepare_merge(writer, plan)
-
-    assert [entry["content"] for entry in change["topics"][0]["topic"]["decisions"]] == [
-        "Export daily.",
-        "Export CSV.",
-    ]
-
-
-def statement(topic, content, hour, action, author="alice", same_as=None):
-    """One user statement merged into `topic` (None: a new Topic).
-
-    `action` picks the model row and the judge's answer: add / reaffirm / join / revise
-    (explicit change) / conflict (different view) / resolve (adopt a conflicting item)."""
-    draft = {
-        "kind": "decision",
-        "draft_id": f"{author}-{hour}",
-        "content": content,
-        "quote": content,
-        "authors": [author],
-        "author_name": author.title(),
-        "chat_time": f"2026-11-19T{hour:02}:00:00Z",
-        # Each statement is its own message; one message's clauses are sibling rules instead.
-        "source_refs": [
-            {"message_id": f"{author}-{hour}", "source_path": "/content", "start": 0, "end": 1}
-        ],
-    }
-    if topic is None:
-        writer = Writer()
-    else:
-        (existing,) = topic["decisions"]
-        row = {"n": 1, "decision_id": existing["id"]}
-        if same_as is not None:
-            row["same_as"] = same_as
-        if action == "resolve":
-            # The statement takes a conflicting conclusion as the conclusion to follow.
-            item = next(i for i, c in enumerate(existing["conflicts"], 1))
-            row["same_as"] = f"c{item}"
-            writer = JudgingWriter({"dec.update": {"results": [row]}})
-        else:
-            writer = JudgingWriter(
-                {"dec.update": {"results": [row]}},
-                change="yes" if action == "revise" else "no",
-            )
-    change = prepare_merge(writer, plan_for(draft, topic))
-    return change["topics"][0]["topic"]
-
-
-def test_reaffirming_updates_the_time_and_appends_the_source():
-    topic = statement(None, "Export daily.", 1, "add")
-    (before,) = topic["decisions"]
-    topic = statement(topic, "Export daily.", 5, "reaffirm")
-    (after,) = topic["decisions"]
-    assert (after["id"], after["content"], after["history"]) == (before["id"], "Export daily.", [])
-    assert after["time"] == "2026-11-19T05:00:00+00:00"
-    assert [s["message_id"] for s in after["sources"]] == ["alice-1", "alice-5"]
-    assert after["conflicts"] == [] and topic["timeline"] == []
-    # The same statement merged again adds no second source.
-    again = statement(topic, "Export daily.", 5, "reaffirm")
-    assert [s["message_id"] for s in again["decisions"][0]["sources"]] == ["alice-1", "alice-5"]
-
-
-def test_revising_moves_the_old_conclusion_and_its_sources_to_history():
-    topic = statement(None, "Export daily.", 1, "add")
-    topic = statement(topic, "Export daily.", 2, "reaffirm")
-    topic = statement(topic, "Export weekly.", 6, "revise")
-    (decision,) = topic["decisions"]
-    assert (decision["content"], decision["time"]) == (
-        "Export weekly.",
-        "2026-11-19T06:00:00+00:00",
-    )
-    assert [s["message_id"] for s in decision["sources"]] == ["alice-6"]
-    (old,) = decision["history"]
-    assert (old["content"], old["sources"][0]["message_id"]) == ("Export daily.", "alice-1")
-    assert old["change_sources"][0]["message_id"] == "alice-6"
-    assert decision["conflicts"] == []
-    assert topic["timeline"] == []
-
-
-def test_a_late_older_statement_keeps_the_newer_conclusion_and_goes_to_history():
-    topic = statement(None, "Export daily.", 4, "add")
-    late = statement(topic, "Export hourly.", 2, "revise")
-    (decision,) = late["decisions"]
-    assert decision["content"] == "Export daily." and decision["user_ids"] == ["alice"]
-    assert [h["content"] for h in decision["history"]] == ["Export hourly."]
-    assert late["timeline"] == topic["timeline"]
-
-
-def test_a_revision_without_timeline_records_no_progress():
-    topic = statement(None, "Export daily.", 1, "add")
-    writer = JudgingWriter({"dec.update": {"results": [
-        {"n": 1, "decision_id": topic["decisions"][0]["id"]}]}})  # fmt: skip
-    draft = {"kind": "decision", "draft_id": "d", "content": "Export weekly.",
-             "quote": "Export weekly.", "authors": ["alice"], "chat_time": "2026-11-19T06:00:00Z",
-             "source_refs": [{"message_id": "m6", "source_path": "/content", "start": 0,
-                              "end": 1}]}  # fmt: skip
-    change = prepare_merge(writer, plan_for(draft, topic), entry_types={"decision"})
-    proposed = change["topics"][0]["topic"]
-    assert proposed["decisions"][0]["content"] == "Export weekly."
-    assert proposed["timeline"] == topic["timeline"]
-
-
-def test_decision_update_shows_the_original_quotes():
-    from memos.project_memory.decision import update_inputs
-    from memos.project_memory.prompts import DECISION_UPDATE
-    from memos.project_memory.types import Decision, DecisionDraft, Source
-
-    draft = DecisionDraft(
-        message_id="m2", quote="Default to `false` in CI.", content="CI 默认 false", user_id="bob"
-    )
-    decision = Decision(
-        content="默认 true",
-        user_ids=["alice"],
-        sources=[Source("conv", "m1", "Default to `true` everywhere.")],
-    )
-    inputs = update_inputs([draft], [decision], "bail")
-    assert inputs["new"][0]["quote"] == "Default to `false` in CI."
-    (row,) = inputs["decisions"]
-    (item,) = row["items"]
-    assert (item["item"], item["text"], item["quote"]) == (
-        "current",
-        "默认 true",
-        "Default to `true` everywhere.",
-    )
-    assert item["members"] == ["alice"]
-    assert "content" not in row
-    assert "以 quote 原话为准" in DECISION_UPDATE
-
-
-def test_decision_update_keeps_parallel_variants_and_name_differences_apart():
-    from memos.project_memory.prompts import DECISION_UPDATE
-
-    assert "再加一个并列的变体" in DECISION_UPDATE
-    assert "接口名或参数名有一处不同就算不同" in DECISION_UPDATE
-
-
-def test_decision_update_shows_recent_history_only_for_matching():
-    from memos.project_memory.decision import update_inputs
-    from memos.project_memory.prompts import DECISION_UPDATE
-    from memos.project_memory.types import Decision, DecisionDraft, HistoryItem, Source
-
-    draft = DecisionDraft("m9", "q", "金额放 meta", user_id="bob")
-    decision = Decision(
-        content="金额放 meta 字段",
-        user_ids=["alice"],
-        sources=[Source("conv", "m3", "Put amounts in meta.")],
-        user_labels={"alice": "林工", "bob": "周工"},
-    )
-    decision.history = [
-        HistoryItem(i, f"旧结论 {i}", "t", ["bob"], [Source("conv", f"m{i}", f"old {i}")])
-        for i in (1, 2, 3)
-    ]
-    (row,) = update_inputs([draft], [decision], "journal")["decisions"]
-    assert row["history"] == [
-        {"text": "旧结论 2", "members": ["周工"], "quote": "old 2"},
-        {"text": "旧结论 3", "members": ["周工"], "quote": "old 3"},
-    ]
-    assert "history 只用来帮你判断新决策和这条决策是不是同一件事" in DECISION_UPDATE
-    assert "不能作为其它字段的取值来源" in DECISION_UPDATE
-
-
-def test_decision_update_says_restating_a_conclusion_is_not_changing_it():
-    from memos.project_memory.prompts import DECISION_UPDATE
-
-    assert "只是在文档、README、注释或说明里写明、引用或复述一条已有结论" in DECISION_UPDATE
-    assert "不算把它改了，填 null，按新的事处理" in DECISION_UPDATE
 
 
 def test_experience_rows_in_the_previous_shape_are_still_read():
@@ -684,160 +444,10 @@ def test_witnessed_validation_lets_an_experience_be_verified(witnessed, status):
         "validation_witnessed": witnessed,
     }
     draft = {"kind": "experience", "content": "池大小设为 16", "card": card}
-    change = prepare_merge(Writer(), plan_for(draft))
+    change = plan_new_entries(plan_for(draft))
     (experience,) = change["topics"][0]["topic"]["experiences"]
     assert experience["exp_status"] == status
     assert "validation_witnessed" not in experience["card"]
-
-
-class JudgingWriter(Writer):
-    """Writes dec.update; the judge answers the code's questions (yes by default)."""
-
-    def __init__(self, output=None, *, same="yes", change="yes"):
-        super().__init__(output)
-        self.same = same
-        self.change = change
-        self.questions = []
-
-    def judge(self, scope, state, questions):
-        self.calls.append(scope)
-        self.questions.append((state, questions))
-        value = {"dec.same_object": self.same, "dec.explicit_change": self.change}.get(scope, "yes")
-        if isinstance(value, Exception):
-            raise value
-        return {key: SimpleNamespace(value=value) for key in questions}
-
-
-def _shift_conflict(same):
-    """v3 fleet: 赵工's morning-shift rule exists; 孙工 states the night-shift departure time."""
-    stored = {
-        "id": "morning",
-        "content": "早班 6 点发车，晚到 10 分钟这班就取消。",
-        "time": "2026-10-22T01:00:00Z",
-        "user_ids": ["zhao"],
-        "sources": [{"quote": "早班 6 点发车，晚到 10 分钟这班就取消。"}],
-        "history": [],
-        "conflicts": [],
-    }
-    data = plan_for(
-        {
-            "kind": "decision",
-            "content": "夜班 22 点发车。",
-            "quote": "夜班 22 点发车。",
-            "authors": ["sun"],
-            "author_name": "孙工",
-        }
-    )
-    data["assignments"][0]["topic"]["decisions"] = [stored]
-    writer = JudgingWriter(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "morning"}]}},
-        same=same,
-        change="yes",
-    )
-    return writer, prepare_merge(writer, data)["topics"][0]["topic"]["decisions"]
-
-
-def test_a_rule_on_another_object_is_a_new_decision_not_a_revision():
-    writer, decisions = _shift_conflict("no")
-    assert writer.calls == ["dec.relevant", "dec.update", "dec.explicit_change", "dec.same_object"]
-    assert [d["content"] for d in decisions] == [
-        "早班 6 点发车，晚到 10 分钟这班就取消。",
-        "夜班 22 点发车。",
-    ]
-    assert all(not d["conflicts"] for d in decisions)
-    state, questions = next(q for q in writer.questions if "same" in q[1])
-    assert state["new"]["content"] == "夜班 22 点发车。"
-    assert state["existing"]["content"].startswith("早班 6 点发车")
-    assert "早班和夜班" in questions["same"]["instructions"]
-
-
-def test_a_later_statement_without_an_explicit_change_is_recorded_as_a_conflict():
-    stored = [{"n": 1, "decision_id": "morning"}]
-    data = plan_for({"kind": "decision", "content": "夜班 22 点发车。", "authors": ["sun"]})
-    data["assignments"][0]["topic"]["decisions"] = [
-        {
-            "id": "morning",
-            "content": "早班 6 点发车，晚到 10 分钟这班就取消。",
-            "time": "2026-10-22T01:00:00Z",
-            "user_ids": ["zhao"],
-            "sources": [{"quote": "早班 6 点发车，晚到 10 分钟这班就取消。"}],
-            "history": [],
-            "conflicts": [],
-        }
-    ]
-    writer = JudgingWriter({"dec.update": {"results": stored}}, same="unused", change="no")
-
-    decisions = prepare_merge(writer, data)["topics"][0]["topic"]["decisions"]
-
-    (decision,) = decisions
-    assert decision["content"] == "早班 6 点发车，晚到 10 分钟这班就取消。"
-    (conflict,) = decision["conflicts"]
-    assert (conflict["content"], conflict["user_ids"]) == ("夜班 22 点发车。", ["sun"])
-    assert decision["user_ids"] == ["zhao"] and decision["history"] == []
-    assert writer.calls == ["dec.relevant", "dec.update", "dec.explicit_change"]
-
-
-def test_decision_update_says_different_objects_are_different_matters():
-    from memos.project_memory.prompts import DECISION_UPDATE
-
-    assert "同一件事要求对象相同" in DECISION_UPDATE
-    assert "「早班 6 点发车」和「夜班 22 点发车」" in DECISION_UPDATE
-
-
-def test_a_disagreement_from_another_member_is_kept_as_a_conflict():
-    topic = statement(None, "Export daily.", 1, "add")
-    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
-    (decision,) = topic["decisions"]
-    assert decision["content"] == "Export daily."
-    assert decision["user_ids"] == ["alice"]
-    (conflict,) = decision["conflicts"]
-    assert (conflict["content"], conflict["user_ids"]) == ("Export hourly.", ["bob"])
-    assert conflict["sources"][0]["message_id"] == "bob-3"
-    assert topic["timeline"] == []
-
-
-def test_joining_a_conflict_preserves_the_current_conclusions_sources():
-    topic = statement(None, "Export daily.", 1, "add")
-    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
-    (before,) = topic["decisions"]
-    topic = statement(topic, "Export hourly.", 4, "join", author="carol", same_as="c1")
-    (after,) = topic["decisions"]
-
-    (conflict,) = after["conflicts"]
-    assert conflict["user_ids"] == ["bob", "carol"]
-    assert after["sources"] == before["sources"]
-
-
-def test_one_member_keeps_one_conflict_item_when_they_restate_it():
-    topic = statement(None, "Export daily.", 1, "add")
-    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
-    topic = statement(topic, "Export every hour.", 4, "conflict", author="bob")
-    (decision,) = topic["decisions"]
-    (conflict,) = decision["conflicts"]
-    assert (conflict["content"], conflict["time"]) == (
-        "Export every hour.",
-        "2026-11-19T04:00:00+00:00",
-    )
-    assert conflict["user_ids"] == ["bob"]
-
-
-def test_adopting_a_disagreement_archives_the_old_and_adopted_rows():
-    topic = statement(None, "Export daily.", 1, "add")
-    topic = statement(topic, "Export hourly.", 3, "conflict", author="bob")
-    topic = statement(topic, "Export every hour.", 7, "resolve", same_as="c1")
-    (decision,) = topic["decisions"]
-    assert decision["content"] == "Export hourly."
-    assert decision["user_ids"] == ["bob", "alice"]
-    assert decision["time"] == "2026-11-19T07:00:00+00:00"
-    assert decision["conflicts"] == []
-    # 表结构：当前行原地改写，旧的当前结论另插一行，所有冲突行（含被采纳的那一项）
-    # 原地改为 history，补 reason、change_source。
-    assert [h["content"] for h in decision["history"]] == ["Export daily.", "Export hourly."]
-    assert decision["history"][0]["source"]["message_id"] == "alice-1"
-    assert decision["history"][1]["source"]["message_id"] == "bob-3"
-    assert decision["history"][1]["change_source"]["message_id"] == "alice-7"
-    assert decision["history"][0]["reason"] == ""
-    assert decision["history"][1]["reason"] == "Alice 以这一项为准"
 
 
 def _foreign_topic(decisions=None):
@@ -871,50 +481,6 @@ def _recalled_rule():
     }
 
 
-def test_a_draft_can_revise_a_decision_recalled_from_another_topic():
-    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
-    plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
-    plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
-    writer = JudgingWriter({"dec.update": {"results": [{"n": 1, "decision_id": "pool-rule"}]}})
-
-    change = prepare_merge(writer, plan)
-
-    edits = {edit["topic"]["id"]: edit for edit in change["topics"]}
-    assert set(edits) == {"topic", "other"}
-    assert change["recalled_topic_ids"] == ["other"]
-    assert change["kind"] == "modify"
-    revised = edits["other"]["topic"]["decisions"][0]
-    assert revised["content"] == "池大小设为 16"
-    # The conclusion this Episode settled now reads under both Topics.
-    assert revised["topic_ids"] == ["other", "topic"]
-    assert edits["other"]["expected_version"] == 3
-    assert edits["other"]["episode_ids"] == ["episode"]
-    assert not edits["other"]["append"]["decisions"]  # a replaced row is not an append
-
-
-def test_a_recalled_entry_the_draft_does_not_revise_adds_no_edit():
-    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
-    plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
-    plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
-    writer = Writer({"dec.update": {"results": [{"n": 1, "decision_id": None}]}})
-
-    change = prepare_merge(writer, plan)
-
-    assert [edit["topic"]["id"] for edit in change["topics"]] == ["topic"]
-    assert change["recalled_topic_ids"] == []
-
-
-def test_the_plan_is_not_mutated_by_a_recalled_revision():
-    plan = plan_for({"kind": "decision", "content": "池大小设为 16"})
-    plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
-    plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
-    writer = JudgingWriter({"dec.update": {"results": [{"n": 1, "decision_id": "pool-rule"}]}})
-
-    prepare_merge(writer, plan)
-
-    assert plan["recall_topics"]["other"]["decisions"][0]["content"] == "池大小设为 8"
-
-
 def _recalled_card():
     return {
         "id": "lesson",
@@ -932,10 +498,10 @@ def test_a_decision_draft_does_not_read_a_recalled_experience_card():
     plan["recall_topics"] = {"other": other}
     plan["assignments"][0]["recall"] = {"draft": ["lesson"]}
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     assert change["recalled_topic_ids"] == []
-    (decision,) = change["topics"][0]["topic"]["decisions"]
+    (decision,) = change["decision_batch"]["rows"].values()
     assert decision["content"] == "池大小设为 16"
     assert not other["experiences"] or other["experiences"][0]["id"] == "lesson"
 
@@ -951,7 +517,7 @@ def test_an_experience_draft_does_not_read_a_recalled_decision():
     plan["recall_topics"] = {"other": _foreign_topic([_recalled_rule()])}
     plan["assignments"][0]["recall"] = {"draft": ["pool-rule"]}
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     assert change["recalled_topic_ids"] == []
     (experience,) = change["topics"][0]["topic"]["experiences"]
@@ -965,7 +531,7 @@ def test_a_staged_episode_writes_its_drafts_without_a_topic():
     plan["staging"] = {"episode_id": "episode", "reason": "NO_CONFIRMED_TOPIC"}
     plan["staging_episode"] = episode
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     # The Episode is not filed under a Topic and no Topic is created for its entries.
     assert "default_topic_id" not in change
@@ -974,7 +540,8 @@ def test_a_staged_episode_writes_its_drafts_without_a_topic():
     (edit,) = change["topics"]
     assert edit["topic"]["id"] == unfiled_topic_id("space")
     assert edit["topicless"] is True
-    (decision,) = edit["topic"]["decisions"]
+    (decision,) = change["decision_batch"]["rows"].values()
+    assert decision["topic_ids"] == []
     assert decision["content"] == "池大小设为 16"
     assert "draft" in change["draft_entries"]
 
@@ -982,9 +549,9 @@ def test_a_staged_episode_writes_its_drafts_without_a_topic():
 def test_the_plan_records_which_draft_wrote_which_entry():
     plan = plan_for({"kind": "decision", "content": "Export daily."})
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
-    (decision,) = change["topics"][0]["topic"]["decisions"]
+    (decision,) = change["decision_batch"]["rows"].values()
     written = change["draft_entries"]["draft"]
     assert written["kind"] == "decision"
     assert written["entries"] == [decision["id"]]
@@ -994,80 +561,10 @@ def test_a_committed_draft_is_not_merged_again():
     plan = plan_for({"kind": "decision", "content": "Export daily."})
     plan["assignments"][0]["episodes"][0]["drafts"][0]["committed"] = True
 
-    change = prepare_merge(Writer(), plan)
+    change = plan_new_entries(plan)
 
     assert change["topics"][0]["topic"]["decisions"] == []
     assert change["draft_entries"] == {}
-
-
-class InputWriter(Writer):
-    """A Writer that also keeps what each write call was given."""
-
-    def __init__(self, output=None):
-        super().__init__(output)
-        self.inputs = []
-
-    def write(self, scope, *args):
-        self.inputs.append((scope, args[-1] if args else None))
-        return super().write(scope, *args)
-
-
-def test_an_irrelevant_decision_is_not_compared_or_updated():
-    related = {
-        "id": "related",
-        "content": "池大小设为 8",
-        "time": "2026-11-19T01:00:00Z",
-        "user_ids": ["user"],
-        "sources": [],
-        "history": [],
-        "conflicts": [],
-    }
-    other = {
-        "id": "other",
-        "content": "缓存过期时间设为 5 分钟",
-        "time": "2026-11-19T01:00:00Z",
-        "user_ids": ["user"],
-        "sources": [],
-        "history": [],
-        "conflicts": [],
-    }
-    data = plan_for({"kind": "decision", "content": "池大小设为 16"})
-    data["assignments"][0]["topic"]["decisions"] = [related, other]
-    writer = InputWriter({"dec.update": {"results": [{"n": 1, "decision_id": None}]}})
-    writer.judge = lambda scope, state, questions: {
-        key: SimpleNamespace(value="no" if key == "rel:other" else "yes") for key in questions
-    }
-
-    prepare_merge(writer, data)
-
-    update = next(inputs for scope, inputs in writer.inputs if scope == "dec.update")
-    assert [row["id"] for row in update["decisions"]] == ["related"]
-
-
-def test_a_merge_gate_no_adds_the_statement_instead():
-    initial = {
-        "id": "same-decision",
-        "content": "池大小设为 8",
-        "time": "2026-11-19T01:00:00Z",
-        "user_ids": ["user"],
-        "sources": [],
-        "history": [],
-        "conflicts": [],
-    }
-    data = plan_for({"kind": "decision", "content": "池大小设为 16"})
-    data["assignments"][0]["topic"]["decisions"] = [initial]
-    writer = JudgingWriter(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "same-decision", "same_as": None}]}}
-    )
-    writer.judge = lambda scope, state, questions: {
-        key: SimpleNamespace(value="no" if scope == "dec.gate" else "yes") for key in questions
-    }
-
-    change = prepare_merge(writer, data)
-
-    decisions = change["topics"][0]["topic"]["decisions"]
-    assert [row["content"] for row in decisions] == ["池大小设为 8", "池大小设为 16"]
-    assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
 
 
 def _card_row(cid, intent, apply_steps):
@@ -1125,7 +622,7 @@ def test_experience_relevance_and_gate_helpers():
 
 def test_without_a_relevant_card_the_merge_call_is_skipped():
     data = _experience_plan()
-    writer = JudgingWriter()
+    writer = Writer()
     writer.judge = lambda scope, state, questions: {
         key: SimpleNamespace(value="no") for key in questions
     }
@@ -1138,7 +635,7 @@ def test_without_a_relevant_card_the_merge_call_is_skipped():
 
 def test_an_experience_gate_no_adds_the_card_instead():
     data = _experience_plan()
-    writer = JudgingWriter(
+    writer = Writer(
         {
             "exp.merge": [
                 {
@@ -1171,55 +668,6 @@ def test_an_experience_gate_no_adds_the_card_instead():
         "先查连接池上限",
     ]
     assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
-
-
-def _two_rules():
-    base = {
-        "time": "2026-11-19T01:00:00Z",
-        "user_ids": ["user"],
-        "sources": [],
-        "history": [],
-        "conflicts": [],
-        "topic_ids": ["topic"],
-    }
-    return [
-        {**base, "id": "pool-rule", "content": "池大小设为 8"},
-        {**base, "id": "timeout-rule", "content": "超时设为 30 秒"},
-    ]
-
-
-class TwoTargetWriter(Writer):
-    """Names one rule on the whole shortlist, then the other when asked about it alone."""
-
-    def judge(self, scope, state, questions):
-        return {key: SimpleNamespace(value="yes") for key in questions}
-
-    def write(self, scope, prompt, inputs):
-        self.calls.append(scope)
-        if scope != "dec.update":
-            return {}
-        ids = [decision["id"] for decision in inputs["decisions"]]
-        if ids == ["pool-rule", "timeout-rule"]:
-            return {"results": [{"n": 1, "decision_id": "pool-rule", "same_as": None}]}
-        if ids == ["timeout-rule"]:
-            return {"results": [{"n": 1, "decision_id": "timeout-rule", "same_as": None}]}
-        return {"results": [{"n": 1, "decision_id": None, "same_as": None}]}
-
-
-def test_one_draft_updates_every_rule_it_corrects():
-    plan = plan_for({"kind": "decision", "content": "池大小设为 16，超时设为 60 秒"})
-    plan["assignments"][0]["topic"]["decisions"] = _two_rules()
-    writer = TwoTargetWriter()
-
-    change = prepare_merge(writer, plan)
-
-    updated = {row["id"]: row["content"] for row in change["topics"][0]["topic"]["decisions"]}
-    assert updated == {
-        "pool-rule": "池大小设为 16，超时设为 60 秒",
-        "timeout-rule": "池大小设为 16，超时设为 60 秒",
-    }
-    # One call for the shortlist, one more for the rule the first call did not name.
-    assert writer.calls.count("dec.update") == 2
 
 
 class TwoCardWriter(Writer):
@@ -1255,22 +703,3 @@ def test_one_lesson_confirms_every_card_it_supports():
     # Confirming without a verified signal appends the evidence but does not raise confidence.
     assert all(card["sources"] for card in cards.values())
     assert writer.calls.count("exp.merge") == 1
-
-
-def test_one_draft_rejected_by_two_merge_checks_is_added_once():
-    plan = plan_for({"kind": "decision", "content": "池大小设为 16，超时设为 60 秒"})
-    plan["assignments"][0]["topic"]["decisions"] = _two_rules()
-    writer = TwoTargetWriter()
-    writer.judge = lambda scope, state, questions: {
-        key: SimpleNamespace(value="no" if scope == "dec.gate" else "yes") for key in questions
-    }
-
-    change = prepare_merge(writer, plan)
-    topic = change["topics"][0]["topic"]
-    assert [row["content"] for row in topic["decisions"]] == [
-        "池大小设为 8",
-        "超时设为 30 秒",
-        "池大小设为 16，超时设为 60 秒",
-    ]
-    assert topic["timeline"] == []
-    assert len(change["draft_entries"]["draft"]["entries"]) == 1

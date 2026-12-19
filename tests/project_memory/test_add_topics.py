@@ -16,14 +16,19 @@ from memos.project_memory.add_queue.steps import (
 )
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import decision_gate, drain, extract_reply, model_hub
+from tests.project_memory.helpers import (
+    decision_gate,
+    drain,
+    extract_reply,
+    model_hub,
+    status_reply,
+)
 
 
 add_store = test_add_store.add_store
 # The merge asks whether a recalled entry is about the same matter and may be kept; a double
 # that answers "no" would turn every restatement into a second conclusion.
-_MERGE_SCOPES = frozenset({"dec.relevant", "dec.gate", "dec.same_object",
-                           "exp.relevant", "exp.gate"})  # fmt: skip
+_MERGE_SCOPES = frozenset({"exp.relevant", "exp.gate"})
 
 
 @pytest.fixture
@@ -57,6 +62,8 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
                     ],
                 },
             )
+        if scope == "dec.status":
+            return status_reply(inputs)
         if scope == "episode.assign":
             if assign is None:
                 return {"attachments": []}
@@ -79,10 +86,6 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
     hub.write.side_effect = write
 
     def judge(scope, _state, questions):
-        # The statements under test are decisions, the staged Episodes are new work worth
-        # forming, and everything the merge asks about is about the same work. Every other
-        # question stays "no": a "no" on `dec.relevant` would add a second conclusion instead
-        # of reaffirming the one already stored.
         if scope == "episode.gate.decision":
             return decision_gate(questions)
         if scope == "episode.boundary":
@@ -139,10 +142,9 @@ def test_an_unassigned_episode_is_staged(add_store, project_db, space):
 
 
 def test_s3_does_not_wait_for_prior_entries_or_form_pending_episodes(add_store, project_db, space):
-    from tests.project_memory.test_add_entries import _merge_hub
     from tests.project_memory.test_add_runtime import _runtime
 
-    hub = _merge_hub()
+    hub = hub_for()
     runtime = _runtime(add_store, project_db, hub, formation_count=2)
     acceptance = runtime.acceptance
     first = _add(acceptance, "t1", "Pool size is 8 connections.")

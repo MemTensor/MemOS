@@ -152,7 +152,6 @@ def test_late_event_cannot_restore_previously_retired_scope():
 
 
 def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup, monkeypatch):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "8")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "true")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
@@ -231,7 +230,6 @@ def _same_batch_plan(setup, monkeypatch, select, old, new):
     from memos.project_memory.add_store import json_value
     from tests.project_memory.helpers import insert_message
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
     store, _, _, tenant, space, _ = setup

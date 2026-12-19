@@ -1,4 +1,4 @@
-"""Decision mode A. Select affected history, then judge the entire incoming batch together.
+"""Select affected history, then judge the entire incoming batch together.
 
 Replacement text can inherit terms and evidence from a retired statement. Confirmations
 append members and evidence without changing the active statement's identity.
@@ -25,6 +25,7 @@ from .decision_select import select_decisions
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub, answered_yes, noul
+from .merge_common import citation_keys
 from .types import time_key
 
 
@@ -509,6 +510,12 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         },
                     },
                 )
+                if citations := d.get("citations"):
+                    keys = citation_keys(citations, ep, assignment["topic"])
+                    if keys:
+                        row["extra"]["anchor_keys"] = sorted(
+                            set(row["extra"].get("anchor_keys", ())).union(keys)
+                        )
                 if with_anchors and "anchor_keys" not in row["extra"]:
                     row["extra"]["anchor_keys"] = _draft_anchor_keys(d, ep)
                 if (
@@ -584,6 +591,13 @@ def plan_status(
         prior = _read(cur, space, list(rows) + list(replays.values()), selected=selection)
     extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
+    # Formation can bind an existing Decision to a Topic using another embedding model.
+    # Its final wording may include inherited scope missing from the replayed draft.
+    replay_ids = set(rows).intersection(snapshot) | set(replays.values())
+    if replay_ids:
+        extra["replay_text"] = {
+            r["id"]: r["content"] for r in prior if r["id"] in replay_ids and r["status"] == ACTIVE
+        }
     old = [
         _statement(r)
         for r in prior

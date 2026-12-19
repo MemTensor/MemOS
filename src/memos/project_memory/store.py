@@ -30,7 +30,6 @@ from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import add_cursor, task_at
-from memos.project_memory.config import all_decisions
 from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.topic_projection import entry_snapshot, topic_snapshot
 from memos.project_memory.types import as_list
@@ -298,7 +297,7 @@ def _entry_candidates(db, cur, params, vector=None):
     else:
         rows = _ranked(db, cur, "entry", params)
     partial = False
-    # A full mixed bucket can hide its only matching rule even for top_k=1 in legacy mode.
+    # A full mixed bucket can hide its only matching rule even for top_k=1.
     for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
         try:
             extend(db, cur, params, rows, semantic=semantic)
@@ -420,7 +419,7 @@ def _search_statement(card, evidence=None) -> dict:
         "create_time": created.isoformat(),
         "user_ids": card.user_ids,
     }
-    if all_decisions() and evidence is not None:
+    if evidence is not None:
         name = getattr(evidence, "author_name", None)
         role = getattr(evidence, "author_role", None)
         if name:
@@ -439,26 +438,18 @@ def _search_entry(entry, topic, score: float) -> dict:
     }
     extra = entry.extra
     if isinstance(entry, Decision):
-        if all_decisions():
-            data.update(status=0, chat_time=entry.chat_time.isoformat())
-            if len(entry.user_ids) > 1 and any(
-                getattr(s, "type", None) == "confirmation" for s in extra.sources
-            ):
-                data["speaker"] = ", ".join(extra.user_labels.get(u, u) for u in entry.user_ids)
+        data.update(status=0, chat_time=entry.chat_time.isoformat())
+        if len(entry.user_ids) > 1 and any(
+            getattr(s, "type", None) == "confirmation" for s in extra.sources
+        ):
+            data["speaker"] = ", ".join(extra.user_labels.get(u, u) for u in entry.user_ids)
         if entry.history:
             data["history"] = [
                 {
                     **_search_statement(card, card.source),
-                    **(
-                        {"speaker": ", ".join(card.user_ids)}
-                        if card.confirmations and all_decisions()
-                        else {}
-                    ),
-                    **(
-                        {"id": card.id, "chat_time": card.chat_time.isoformat()}
-                        if all_decisions()
-                        else {}
-                    ),
+                    **({"speaker": ", ".join(card.user_ids)} if card.confirmations else {}),
+                    "id": card.id,
+                    "chat_time": card.chat_time.isoformat(),
                     "reason": card.reason or None,
                     "sources": [_search_source(s) for s in card.member_sources],
                     "change_sources": [_search_source(card.change_source)]
@@ -471,11 +462,8 @@ def _search_entry(entry, topic, score: float) -> dict:
             data["conflicts"] = [
                 {
                     **_search_statement(card, card.source),
-                    **(
-                        {"id": card.id, "chat_time": card.chat_time.isoformat()}
-                        if all_decisions()
-                        else {}
-                    ),
+                    "id": card.id,
+                    "chat_time": card.chat_time.isoformat(),
                     "sources": [_search_source(card.source)] if card.source else [],
                 }
                 for card in entry.conflicts
@@ -780,7 +768,7 @@ class RetrievalStore:
             "entry_candidates": max(60, limit * 12),
             "limit": limit,
             "threshold": threshold,
-            "unfiled_decision_limit": limit if all_decisions() else 0,
+            "unfiled_decision_limit": limit,
             "filters": filters,
             "query": query,
             "session": session,
