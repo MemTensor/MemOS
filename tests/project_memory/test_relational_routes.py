@@ -417,6 +417,38 @@ def test_scheduler_status_without_user_id_reads_the_project_task(http, monkeypat
     assert status().status_code == 422
 
 
+@pytest.fixture
+def enable_eval_status(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_ENABLE_EVAL_STATUS", "true")
+
+
+@pytest.mark.usefixtures("enable_eval_status")
+def test_eval_status_distinguishes_open_from_done_across_spaces(http):
+    spaces = [create(http, name)["space_id"] for name in ("first", "second")]
+    accepted = add(http, spaces, task_id="eval-task")
+    assert accepted.status_code == 200, accepted.text
+
+    def check(expected, stages):
+        params = {"task_id": "eval-task"}
+        response = http.client.get("/product/scheduler/eval_status", params=params)
+        assert response.status_code == 200, response.text
+        (task,) = response.json()["data"]
+        assert task["status"] == expected
+        assert sorted(ep["stage_name"] for ep in task["episodes"]) == stages
+        legacy = http.client.get("/product/scheduler/status", params=params)
+        assert legacy.json()["data"][0]["status"] == "completed"
+
+    check("episode_open", ["EPISODE_OPEN", "EPISODE_OPEN"])
+    # Simulate the two workers finishing independently, without model calls.
+    for space in spaces:
+        with http.store.transaction() as cursor:
+            cursor.execute("UPDATE add_jobs SET stage = 5 WHERE space_id = %s", (space,))
+            assert cursor.rowcount == 1
+        if space == spaces[0]:
+            check("episode_open", ["DONE", "EPISODE_OPEN"])
+    check("completed", ["DONE", "DONE"])
+
+
 def test_scheduler_status_aggregates_the_task_episodes(http):
     """A Task spread over Episodes: any Episode still running makes the Task run; otherwise a
     failed one makes it fail; memory_ids are unioned."""

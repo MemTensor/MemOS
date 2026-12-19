@@ -45,9 +45,9 @@ def test_entry_types_are_read_once_and_overridable(monkeypatch):
 
 
 # ---------- extraction ----------
-_DECISION_RULE = "decision 只记范围内的规则"
-_TIMELINE_RULE = "timeline 只记这一段里重要的状态变化"
-_EXPERIENCE_RULE = "从本窗口的 episode 中抽取可复用的 experience 草稿"
+_DECISION_RULE = "Extract lasting project decisions"
+_TIMELINE_RULE = "Record only significant state changes"
+_EXPERIENCE_RULE = "从本窗口的 episode 中抽取值得长期保留的 experience 草稿"
 _RULES = {"decision": _DECISION_RULE, "timeline": _TIMELINE_RULE, "experience": _EXPERIENCE_RULE}
 
 
@@ -58,11 +58,16 @@ def test_the_prompt_only_asks_for_enabled_types(disabled):
     for kind, rule in _RULES.items():
         assert (rule in prompt) == (kind in enabled)
     lines = prompt.splitlines()
-    limits = [line for line in lines if line.startswith("content 字数上限")]
-    kinds = [line for line in lines if line.startswith("kind 是")]
-    shared = enabled - {"experience"}
+    limits = [line for line in lines if line.startswith(("content 字数上限", "Content limit for"))]
+    kinds = [line for line in lines if line.startswith(("kind 是", "kind is"))]
+    if "decision" in enabled:
+        assert '"kind":"decision"' in prompt and "Limit content to" in prompt
+    shared = enabled - {"experience", "decision"}
     assert len(limits) == len(kinds) == len(shared)
-    assert all(any(line.startswith(f"kind 是 {kind}") for line in kinds) for kind in shared)
+    assert all(
+        any(line.startswith((f"kind 是 {kind}", f"kind is {kind}")) for line in kinds)
+        for kind in shared
+    )
     assert ("content 最多" in prompt) == ("experience" in enabled)
     assert all(disabled not in line for line in limits + kinds)
 
@@ -162,6 +167,10 @@ class MergeWriter:
 
     def write(self, scope, *_args):
         self.calls.append(scope)
+        if scope == "dec.status":
+            from tests.project_memory.helpers import status_reply
+
+            return status_reply(_args[-1])
         return (
             [{"action": "add", "target_id": None, "card": None, "reason": "new"}]
             if scope == "exp.merge"
@@ -191,13 +200,15 @@ def _merge_plan():
 
 @pytest.mark.parametrize("disabled", sorted(ALL))
 def test_merge_skips_a_disabled_type(disabled):
-    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.helpers import plan_new_entries
 
     writer = MergeWriter()
-    change = prepare_merge(writer, _merge_plan(), entry_types=ALL - {disabled})
+    change = plan_new_entries(_merge_plan(), writer, entry_types=ALL - {disabled})
     proposed = change["topics"][0]["topic"]
     contents = {
-        "decision": [d["content"] for d in proposed["decisions"]],
+        "decision": [
+            d["content"] for d in change.get("decision_batch", {}).get("rows", {}).values()
+        ],
         "timeline": [t["content"] for t in proposed["timeline"]],
         "experience": [e["card"]["apply_steps"] for e in proposed["experiences"]],
     }
@@ -245,7 +256,10 @@ def test_formation_archives_episodes_without_an_enabled_decision_or_experience(m
 
     class NoClusters:
         def write(self, scope, *_args):
-            return {"clusters": []}
+            return {
+                "clusters": [],
+                "remain_staged": [{"episode_id": staged["id"], "reason": "ambiguous"}],
+            }
 
     def status(types):
         monkeypatch.setattr(config, "ENTRY_TYPES", frozenset(types))

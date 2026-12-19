@@ -213,13 +213,6 @@ def insert_message_rows(cur: Any, rows: list[Message], schema: str = "") -> list
 MAX_JOB_ATTEMPTS = 3
 
 
-def _update_held_job(cur: Any, job: AddJob, statement: str, params: tuple) -> None:
-    """All state changes require an unexpired lease on this exact job and stage."""
-    cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
-    if cur.rowcount == 0:
-        raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
-
-
 def _job_values(job: AddJob) -> tuple:
     """user_id, task_ids, drafts, organize_result, topic_ids of a job, as written."""
     return (
@@ -1108,7 +1101,35 @@ class PostgresProjectDB(BaseProjectDB):
                 params,
             )
             row = cur.fetchone()
-        return self._job(row) if row else None
+            if not row:
+                return None
+            job = self._job(row)
+            if (
+                stage == AddStage.ORGANIZE_ENTRIES
+                and job.organize_result
+                and getattr(job.organize_result, "s4_expirations", 0) >= MAX_JOB_ATTEMPTS
+            ):
+                # Same row lock and transaction as the claim. No new worker is dispatched.
+                cur.execute(sql.expire_entry_job(self.schema), (job.episode_id, token))
+                return None
+            return job
+
+    def _update_held_job(self, cur: Any, job: AddJob, statement: str, params: tuple) -> None:
+        """All state changes require an unexpired lease on this exact job and stage."""
+        # A row lock alone does not change its tuple version. PostgreSQL may have
+        # evaluated the UPDATE predicate before waiting, while the lease was live.
+        if job.stage == AddStage.ORGANIZE_ENTRIES:
+            cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
+        cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
+        if cur.rowcount == 0:
+            raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
+
+    def renew_entry_job(self, job: AddJob, lease: timedelta) -> None:
+        """A stale token can neither resurrect an expired lease nor extend its successor."""
+        if job.stage != AddStage.ORGANIZE_ENTRIES or lease <= timedelta(0):
+            raise ValueError("An entry renewal requires S4 and a positive lease")
+        with self._tx() as cur:
+            self._update_held_job(cur, job, sql.renew_entry_job(self.schema), (lease,))
 
     def advance_job(self, cur: Any | None, job: AddJob, target_stage: AddStage) -> None:
         if AddStage(target_stage) <= job.stage:
@@ -1122,7 +1143,7 @@ class PostgresProjectDB(BaseProjectDB):
             exclusive = job.stage in (AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES)
             self._lock_space(cur, job.space_id, exclusive=exclusive)
             # Check the lease before any business write and lock the job before its Episode.
-            _update_held_job(
+            self._update_held_job(
                 cur,
                 job,
                 sql.advance_job(self.schema),
@@ -1140,7 +1161,7 @@ class PostgresProjectDB(BaseProjectDB):
             error: Error details to store.
         """
         with self._tx() as cur:
-            _update_held_job(
+            self._update_held_job(
                 cur,
                 job,
                 sql.fail_job(self.schema),
@@ -1158,19 +1179,24 @@ class PostgresProjectDB(BaseProjectDB):
         error: dict[str, Any] | None,
         *,
         count_attempt: bool = True,
+        entry_run: dict | None = None,
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
+        budget = MAX_JOB_ATTEMPTS
+        if job.stage == AddStage.ORGANIZE_ENTRIES and job.organize_result:
+            retry = job.organize_result.model_dump(mode="json").get("retry") or {}
+            budget = max(1, budget - int(retry.get("round") or 0))
         with self._tx() as cur:
-            _update_held_job(
+            self._update_held_job(
                 cur,
                 job,
                 sql.retry_job(self.schema),
                 (
                     count_attempt,
                     count_attempt,
-                    MAX_JOB_ATTEMPTS,
+                    budget,
                     count_attempt,
-                    MAX_JOB_ATTEMPTS,
+                    budget,
                     json_value(error),
                     json_value([draft.model_dump(mode="json") for draft in job.drafts]),
                     json_value(job.organize_result.model_dump(mode="json"))
@@ -1179,6 +1205,25 @@ class PostgresProjectDB(BaseProjectDB):
                     delay,
                 ),
             )
+
+            if entry_run is not None and error:
+                final = job.attempt + 1 >= budget
+                info = {
+                    **entry_run,
+                    "applied": True,
+                    "label": "organize_entries",
+                    "token": job.lease_token,
+                    "reason": error["reason"],
+                    "outcome": "failed" if final else None,
+                    "next_stage": "failed" if final else "retry_wait",
+                }
+                for name, stage in [("stage_done", "organize_entries"), ("finished", "failed")]:
+                    cur.execute(
+                        sql.job_event(self.schema),
+                        (name, stage, job.attempt, json_value(info), job.episode_id),
+                    )
+                    if not final:
+                        break
 
     def _close_jobs(self, cur: Any, chosen: str, params: list[Any]) -> list[str]:
         # SKIP LOCKED: an Episode that acceptance is appending to is closed on a later call.
@@ -1213,7 +1258,7 @@ class PostgresProjectDB(BaseProjectDB):
         with self._cursor(cur) as cur:
             self._lock_add_conversation(cur, current_episode.conversation_key)
             self._lock_space(cur, current_episode.space_id)
-            cur.execute(sql.lock_split_job(self.schema), (current_episode.id,))
+            cur.execute(sql.lock_add_job(self.schema), (current_episode.id,))
             try:
                 # 1. Shrink the current Episode (same id) to the first segment. This comes
                 # before the inserts: the new ranges overlap its old one, and the exclusion

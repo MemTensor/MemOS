@@ -327,8 +327,19 @@ class ConfigResponse(BaseResponse[None]):
     """Response model for configuration endpoint."""
 
 
+DegradedChannels = Annotated[
+    list[str] | SkipJsonSchema[None],
+    Field(
+        default_factory=lambda: None,
+        description="Unavailable or incomplete search channels. Omitted for complete results.",
+    ),
+]
+
+
 class SearchResponse(BaseResponse[dict]):
     """Response model for search operations."""
+
+    degraded: DegradedChannels
 
 
 class ChatResponse(BaseResponse[str]):
@@ -1268,6 +1279,13 @@ class ProjectSearchResponse(BaseModel):
     code: Literal[200]
     message: str
     data: ProjectSearchData
+    degraded: DegradedChannels
+
+
+class ProjectSearchErrorResponse(BaseModel):
+    code: Literal[500]
+    message: str
+    data: None
 
 
 class SearchMemoryData(ProjectSearchData):

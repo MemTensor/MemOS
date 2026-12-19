@@ -110,7 +110,7 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
     from types import SimpleNamespace
 
     from memos.project_memory.add_commit import commit_formation
-    from memos.project_memory.add_merge import VersionConflictError, attach_metadata, prepare_merge
+    from memos.project_memory.add_merge import attach_metadata, prepare_merge
     from memos.project_memory.add_queue.steps.entries import EntryStep
     from memos.project_memory.add_runtime import EpisodeAddRuntime
     from tests.project_memory.test_add_metadata import Writer
@@ -141,8 +141,17 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
             return commit_formation(store, edit)
         return commit(store, "one", edit)
 
-    with pytest.raises(VersionConflictError, match="overview"):
-        finish()
+    pending = finish()
+    assert pending["pending_overviews"] == [old["id"]]
+    (saved,) = store.read_topics("space")
+    assert saved["embedding"] == "[1,0,0]"
+    assert len(saved["timeline"]) == 1
+    assert not saved["extra"].get("committed_at")
+    if standalone:
+        (attached,) = pending_formation_plans(store)
+    else:
+        attached = store.load_episode("one")["topic_plan"]
+    assert attached["assignments"][0]["episodes"][0]["drafts"][0]["committed"]
     assert store.read_topics("space")[0]["topic_description"] == "联调通过。"
 
     runtime = EpisodeAddRuntime(
@@ -263,7 +272,9 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
             }
         )
 
-    first = prepare_merge(None, plan_for(eid, initial, "owner"))
+    from tests.project_memory.helpers import active_hub, status_reply
+
+    first = prepare_merge(active_hub(), plan_for(eid, initial, "owner"), store=store)
     commit(
         store, eid, index_changeset(first, lambda xs: [[1, 0, 0]] * len(xs), 3, model_id="legacy")
     )
@@ -277,12 +288,9 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
     with store.transaction() as cur:
         cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id=%s", (eid,))
     hub = model_hub()
-    hub.write.return_value = {
-        "results": [{"n": 1, "decision_id": did, "same_as": "current", "action": "join"}]
-    }
-    edit = prepare_merge(hub, attached)
-    # A reaffirmation updates provenance while the Decision's embedding input stays identical.
-    assert set(edit["topics"][0]["topic"]["decisions"][0]["user_ids"]) == {"owner", "reviewer"}
+    hub.write.side_effect = lambda scope, prompt, inputs: status_reply(inputs, "join")
+    edit = prepare_merge(hub, attached, store=store)
+    assert list(edit["decision_batch"]["joins"].values()) == [did]
     embed = {
         "disabled": None,
         "unavailable": Mock(side_effect=ValueError("offline")),
@@ -297,6 +305,7 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
         entries = {row["id"]: row["vector"] for row in cur.fetchall()}
         cur.execute("SELECT embedding::text AS vector, extra FROM topics WHERE id=%s", (old["id"],))
         topic = cur.fetchone()
+    assert set(store.read_topics(space)[0]["decisions"][0]["user_ids"]) == {"owner", "reviewer"}
     # Entries and the Topic header switch model only with their vectors, written together.
     entry_model = topic["extra"]["embedding_model_id"]
     overview_model = topic["extra"].get("topic_embedding_model_id", entry_model)
@@ -304,3 +313,59 @@ def test_attached_entries_keep_their_vector_provenance(setup, mode):
     assert (overview_model, topic["vector"]) == expected
     assert (entry_model, entries[did]) == expected
     assert (entry_model, entries[old["timeline"][0]["id"]]) == expected
+
+
+def test_partial_formation_hides_only_pending_topic(store):
+    from memos.project_dbs import sql
+    from memos.project_memory.add_commit import commit_formation
+    from memos.project_memory.add_merge import prepare_merge
+
+    plan = make_plan(store, "one", standalone=True)
+    other = make_plan(store, "two", standalone=True)
+    other["assignments"][0]["topic"]["id"] = "other"
+    other["staged_updates"][0]["topic_id"] = "other"
+    for key in ("assignments", "staged_updates"):
+        plan[key].extend(other[key])
+    plan = attach_formation(store, plan)
+    changes = prepare_merge(None, plan)
+    first, second = [a["topic"]["id"] for a in plan["assignments"]]
+    changes["topics"][1]["metadata_failed"] = True
+    partial = commit_formation(store, changes)
+    assert partial["pending_overviews"] == [second]
+    with store.transaction() as cur:
+        cur.execute(sql.topics_by_id(store.schema_name), ([first, second],))
+        assert [r["id"] for r in cur.fetchall()] == [first]
+        cur.execute("SELECT id FROM project_entries WHERE %s=ANY(topic_ids)", (second,))
+        key = cur.fetchone()["id"]
+        cur.execute(sql.get_entry(store.schema_name), (key, 0))
+        assert not cur.fetchall()
+    assert store.load_episode("one")["receipt_topic_ids"] == [first]
+    assert not store.load_episode("two")["receipt_topic_ids"]
+    assert pending_formation_plans(store)
+    from memos.project_memory.add_attachment import refresh_topic_plan
+
+    (plan,) = pending_formation_plans(store)
+    retry = prepare_merge(None, refresh_topic_plan(store, plan))
+    assert not retry["draft_entries"]
+    commit_formation(store, retry)
+    assert all(len(t["timeline"]) == 1 and t["committed_at"] for t in store.read_topics("space"))
+    assert not pending_formation_plans(store)
+
+
+def test_vector_without_text_proposal_cannot_overwrite_concurrent_header(store):
+    from memos.project_memory.add_index import index_changeset
+    from memos.project_memory.add_merge import prepare_merge
+
+    attached = attach(store, make_plan(store, "one"), "one")
+    change = index_changeset(
+        prepare_merge(None, attached), lambda texts: [[0, 1, 0]] * len(texts), 3, model_id="old"
+    )
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id='one'")
+        cur.execute("""UPDATE topics SET topic_description='new',embedding='[1,0,0]'::vector,
+          extra=extra || '{"topic_embedding_model_id":"current"}'""")
+    commit(store, "one", change)
+    (topic,) = store.read_topics("space")
+    assert topic["topic_description"] == "new" and topic["embedding"] == "[1,0,0]"
+    assert topic["extra"]["topic_embedding_model_id"] == "current"
+    assert len(topic["timeline"]) == 1

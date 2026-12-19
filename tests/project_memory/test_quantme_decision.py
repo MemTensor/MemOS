@@ -16,9 +16,9 @@ from memos.project_memory.add_commit import (
 )
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.judge import Answer
-from memos.project_memory.merge_decision import _prepare_decision
+from tests.project_memory.helpers import model_hub, plan_new_entries
 from tests.project_memory.test_add_extraction import Writer, row
-from tests.project_memory.test_add_merge import JudgingWriter, plan_for
+from tests.project_memory.test_add_merge import plan_for
 
 
 def _proposal_judgment_draft():
@@ -153,16 +153,30 @@ def test_content_stores_a_relative_path_while_the_quote_keeps_the_absolute_one()
     assert draft["quote"].startswith("产出写到 /Users/zhuangguomian/Documents/")
 
 
-def _stored_work_decision():
-    return {
+def _replace_path(data, users):
+    old = {
         "id": "output-dir",
         "content": "产出应写入 ~/Documents/QuantMe-work/<市场>/",
-        "time": "2026-12-09T09:28:00Z",
-        "user_ids": ["u1"],
-        "sources": [{"quote": "要怎么处理呢", "message_id": "ask"}],
-        "history": [],
-        "conflicts": [],
+        "chat_time": "2026-12-09T09:28:00Z",
+        "user_ids": users,
+        "status": 0,
+        "version": 1,
+        "parent_decision_id": None,
     }
+    writer = model_hub()
+    writer.write.return_value = {
+        "actions": [
+            {"id": "d1", "action": "active", "reason": "updated"},
+            {"id": "d0", "action": "archived", "target_id": "d1", "reason": "directory change"},
+        ]
+    }
+    batch = plan_new_entries(data, writer, history=[old])["decision_batch"]
+    (key,) = batch["rows"]
+    assert batch["updates"]["output-dir"]["target_id"] == key
+    assert batch["updates"]["output-dir"]["status"] == 1
+    assert batch["updates"][key]["status"] == 0
+    assert "QuantMe-multica" in batch["rows"][key]["content"]
+    return writer.write.call_args.args[2]["new_decisions"][0]
 
 
 def test_a_sole_supporter_changing_the_value_rewrites_instead_of_conflicting():
@@ -178,30 +192,10 @@ def test_a_sole_supporter_changing_the_value_rewrites_instead_of_conflicting():
             "chat_time": "2026-12-09T17:54:00+08:00",
         }
     )
-    data["assignments"][0]["topic"]["decisions"] = [_stored_work_decision()]
-    writer = JudgingWriter(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "output-dir", "same_as": None}]}},
-        change="no",  # the quote alone carries only the new path
-    )
-
-    change = _prepare_decision(writer, data["assignments"][0]["topic"],
-                               {"id": "episode", "space_id": "space", "conversation_id": "session"},
-                               data["assignments"][0]["episodes"][0]["drafts"][0])  # fmt: skip
-
-    assert change is None  # _prepare_decision mutates the snapshot in place
-    decision = data["assignments"][0]["topic"]["decisions"][0]
-    assert "QuantMe-multica" in decision["content"]
-    assert decision["conflicts"] == []
-    assert any("QuantMe-work" in item["content"] for item in decision["history"])
-    # The explicit-change question read the whole message, not only the quote.
-    state = next(state for state, _ in writer.questions if "message" in state.get("new", {}))
-    assert "调整现在的配置" in state["new"]["message"]
+    _replace_path(data, ["u1"])
 
 
 def test_the_explicit_change_question_sees_the_request_outside_the_quote():
-    """Two supporters, so the sole-supporter fallback does not apply: the message decides."""
-    stored = _stored_work_decision()
-    stored["user_ids"] = ["u1", "u2"]
     data = plan_for(
         {
             "kind": "decision",
@@ -213,22 +207,9 @@ def test_the_explicit_change_question_sees_the_request_outside_the_quote():
             "chat_time": "2026-12-09T17:54:00+08:00",
         }
     )
-    data["assignments"][0]["topic"]["decisions"] = [stored]
-    writer = JudgingWriter(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "output-dir", "same_as": None}]}},
-        change="yes",
-    )
-
-    _prepare_decision(
-        writer,
-        data["assignments"][0]["topic"],
-        {"id": "episode", "space_id": "space", "conversation_id": "session"},
-        data["assignments"][0]["episodes"][0]["drafts"][0],
-    )
-
-    decision = data["assignments"][0]["topic"]["decisions"][0]
-    assert "QuantMe-multica" in decision["content"]
-    assert any("QuantMe-work" in item["content"] for item in decision["history"])
+    incoming = _replace_path(data, ["u1", "u2"])
+    assert "调整现在的配置" in incoming["source_message"]
+    assert "调整现在的配置" not in incoming["quote"]
 
 
 def test_the_correction_end_to_end_replaces_the_agents_wrong_path():
@@ -286,39 +267,7 @@ def test_the_correction_end_to_end_replaces_the_agents_wrong_path():
     }
     (draft,) = extract_episode(Writer(output), {"id": "episode"}, messages)["drafts"]
 
-    topic = {
-        "id": "topic",
-        "space_id": "space",
-        "domain_id": "domain",
-        "version": 1,
-        "topic_name": "QuantMe 产出目录",
-        "topic_summary": "",
-        "topic_description": "",
-        "decisions": [
-            {
-                "id": "output-dir",
-                "content": "产出应写入 ~/Documents/QuantMe-work/<市场>/",
-                "time": "2026-12-09T09:28:00Z",
-                "user_ids": ["u1"],
-                "sources": [{"quote": "要怎么处理呢", "message_id": "m1"}],
-                "history": [],
-                "conflicts": [],
-            }
-        ],
-    }
-    writer = JudgingWriter(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "output-dir", "same_as": None}]}},
-        change="no",
-    )
-
-    _prepare_decision(
-        writer, topic, {"id": "episode", "space_id": "space", "conversation_id": "session"}, draft
-    )
-
-    decision = topic["decisions"][0]
-    assert "QuantMe-multica" in decision["content"]
-    assert decision["conflicts"] == []
-    assert any("QuantMe-work" in item["content"] for item in decision["history"])
+    _replace_path(plan_for(draft), ["u1"])
 
 
 def _committed_episode(citation_quote="方案", origin="adopted"):

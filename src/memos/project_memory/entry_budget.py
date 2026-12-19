@@ -1,0 +1,70 @@
+"""Bound one entry preparation, including synchronous providers that cannot be cancelled."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from concurrent.futures import Future
+from contextvars import ContextVar, copy_context
+from typing import TYPE_CHECKING, TypeVar
+
+from memos.project_dbs.exceptions import LeaseLostError
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+MAX_SECONDS = 1200
+T = TypeVar("T")
+_active: ContextVar[tuple[float, threading.Event] | None] = ContextVar("entry_run", default=None)
+
+
+def remaining() -> float | None:
+    """Check before each provider call, including retries and checkpoints."""
+    active = _active.get()
+    if not active:
+        return None
+    until, cancelled = active
+    if cancelled.is_set():
+        raise LeaseLostError("Entry work cancelled")
+    left = until - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Entry preparation deadline")
+    return left
+
+
+def guarded(work: Callable[[], T], renew: Callable[[], None], interval: float) -> T:
+    """Only the caller may commit. A late provider response has no write authority."""
+    deadline = time.monotonic() + MAX_SECONDS
+    cancelled = threading.Event()
+    result: Future[T] = Future()
+
+    def run() -> None:
+        _active.set((deadline, cancelled))
+        try:
+            result.set_result(work())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    context = copy_context()
+    threading.Thread(target=context.run, args=(run,), daemon=True, name="entry-prepare").start()
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Entry preparation deadline")
+            try:
+                outcome = result.result(timeout=min(left, interval))
+            except TimeoutError:
+                if result.done():
+                    return result.result()
+                if time.monotonic() < deadline:
+                    renew()
+            else:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Entry preparation deadline")
+                return outcome
+    finally:
+        cancelled.set()

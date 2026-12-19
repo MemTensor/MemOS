@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_acceptance import AddAcceptance, CloseRules
-from memos.project_memory.add_algorithm import organize_episode, recall_candidates
+from memos.project_memory.add_algorithm import organize_staged, recall_candidates
 from memos.project_memory.add_store import PostgresAddStore, json_value
 from tests.project_memory.helpers import add_store_on, project_db_on, task_status
 
@@ -162,15 +162,8 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
             ]
         }
     ]
-    plan = organize_episode(
-        writer,
-        {"id": "trigger", "space_id": "space-a", "domains": ["development"]},
-        [],
-        [staged],
-        {"id": "space-a"},
-        now=datetime.now(timezone.utc),
-        formation_count=1,
-        all_topics=topics,
+    plan = organize_staged(
+        writer, [staged], {"id": "space-a"}, topics, now=datetime.now(timezone.utc)
     )
     assert [args.args[0] for args in writer.write.call_args_list] == ["episode.formation"]
     existing = writer.write.call_args_list[0].args[2]["existing_topics"]

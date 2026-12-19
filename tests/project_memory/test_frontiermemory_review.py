@@ -66,3 +66,11 @@ def test_reviewed_rate_drops_tasks_behind_an_unreasonable_boundary():
     rates = review.reviewed_rates(scored, verdicts)
     assert rates["allow_split_or_merge_reviewed"] == {"correct": 2, "total": 4, "rate": 0.5}
     assert rates["rejected_tasks"] == ["alpha", "beta"]
+
+
+def test_review_prompt_localizes_only_the_reason():
+    for prompt in (review._MERGE, review._SPLIT):
+        assert prompt.isascii()
+        assert "language of the user" in prompt and "reason" in prompt
+        assert "wording and grammar" in prompt and "silently check" in prompt
+        assert '"reasonable"' in prompt and '"unreasonable"' in prompt

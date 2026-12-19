@@ -675,3 +675,20 @@ def test_memory_tool_result_can_arrive_in_a_later_add_in_the_same_conversation(a
     agent.info = {"related_id": "another-agent"}
     agent.messages = second.messages
     assert [m.message_id for m in accept.accept(agent).rows] == ["retrieved", "kept"]
+
+
+def test_failed_task_waits_for_active_sibling_and_keeps_success(add_store, project_db):
+    _spaces(add_store, "space-a", "space-b")
+    accept = AddAcceptance(add_store, db=project_db)
+    accept.accept(_request("multi", "m", spaces=["space-a", "space-b"]))
+    with add_store.transaction() as cur:
+        cur.execute("""UPDATE add_jobs SET stage=6,failed_stage=4,
+                      error='{"reason":"MODEL_CALL_FAILED"}' WHERE space_id='space-a'""")
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE space_id='space-b'")
+    assert task_status(add_store, project_db, "multi")["status"] == "running"
+    with add_store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=5,topic_ids='{topic_ok}' WHERE space_id='space-b'")
+    result = task_status(add_store, project_db, "multi")
+    assert result["status"] == "failed"
+    assert result["memory_views"]["project"]["memory_ids"] == ["topic_ok"]
+    assert result["memory_views"]["project"]["error"]["reason"] == "MODEL_CALL_FAILED"

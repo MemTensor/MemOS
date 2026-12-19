@@ -62,7 +62,7 @@ def test_prompt_states_the_budget_that_grows_with_the_topic_and_the_drafts():
     metadata, warning = _meta(
         writer, episodes=_episodes(drafts=[("decision", "重试上限改为 5 次")])
     )
-    assert "不超过 10 字" in writer.prompts[0] and "不超过 40 字" in writer.prompts[0]
+    assert "at most 10 units" in writer.prompts[0] and "at most 40 units" in writer.prompts[0]
     assert metadata["topic_description"] == "导出失败重试 2 次。" and warning is None
 
 
@@ -129,7 +129,7 @@ def test_a_decision_is_stated_as_its_conclusion_only():
     facts = writer.inputs[0]["evidence"]["decisions"]
     assert facts[:2] == ["月报金额改为从 amount 列读取", "月报按 UTC 统计"]
     assert not any("journal 正文" in fact for fact in facts)
-    assert "尚未定论" not in writer.prompts[0]
+    assert "undecided" not in writer.prompts[0]
 
 
 def test_the_episode_summary_and_drafts_reach_the_prompt_separately():
@@ -142,7 +142,7 @@ def test_the_episode_summary_and_drafts_reach_the_prompt_separately():
     assert inputs["episode_summaries"] == ["导出失败后按退避重试"]
     assert inputs["evidence"]["drafts"] == ["重试上限 5 次", "按 2 的幂退避"]
     assert "已上线导出重试" in inputs["evidence"]["timeline"]
-    assert "草稿不能单独证明方案已采纳" in writer.prompts[0]
+    assert "Drafts alone cannot prove adoption" in writer.prompts[0]
 
 
 def test_attach_metadata_writes_into_the_plan_and_collects_warnings():
@@ -168,12 +168,12 @@ def test_metadata_prompt_separates_goal_and_status_without_assuming_record_order
     writer = Writer({"summary": "设置重试策略", "description": "本次要求撤销固定间隔。"})
     _meta(writer, episodes=_episodes("撤销固定间隔，改用退避"))
     (prompt,) = writer.prompts
-    assert "可跨版本沿用的工作目标" in prompt
-    assert "列表位置不能证明哪条生效" in prompt
-    assert "明确撤销" in prompt and "不代表已经部署" in prompt
-    assert "只压缩超限字段" in prompt
-    assert "80 字" not in prompt and "400 字" not in prompt
-    assert "不超过 10 字" in prompt and "不超过 35 字" in prompt
+    assert "goal that holds across versions" in prompt
+    assert "List order cannot establish which conclusion is in effect" in prompt
+    assert "explicit revocation" in prompt and "does not prove deployment" in prompt
+    assert "Shorten only fields over the limit" in prompt
+    assert "80 units" not in prompt and "400 units" not in prompt
+    assert "at most 10 units" in prompt and "at most 35 units" in prompt
 
 
 def test_overview_orders_episodes_and_separates_history_from_status():
@@ -225,7 +225,9 @@ def test_corrects_status_in_summary_and_list_in_description():
     ]:
         writer = Writer(bad, good)
         out, warning = _meta(writer, episodes=_episodes("发布计划已取消。"))
-        assert writer.inputs[1]["validation_error"]
+        assert (
+            writer.inputs[1]["validation_error"].isascii() and writer.inputs[1]["validation_error"]
+        )
         assert out["topic_description"] == good["description"] and warning is None
 
 
@@ -298,8 +300,8 @@ def test_review_is_not_approval_and_assessment_is_not_implementation():
     )
     assert warning is None
     assert result["topic_description"] == "评估报告已评审。"
-    assert "保留限定交付范围的词" in writer.prompts[0]
-    assert "“已评审”仅表示做过评审，不能写成“已通过”" in writer.prompts[0]
+    assert "Keep scope qualifiers" in writer.prompts[0]
+    assert "“Reviewed” does not imply “approved”" in writer.prompts[0]
 
 
 def test_metadata_follows_user_language_even_when_the_old_overview_uses_another():
@@ -313,8 +315,8 @@ def test_metadata_follows_user_language_even_when_the_old_overview_uses_another(
     episode = _episodes("Improve exports to avoid interruptions. Testing is complete.")
     result, warning = _meta(writer, topic, episode)
     assert warning is None
-    assert "summary 和 description 都必须遵循用户输入的语种" in writer.prompts[0]
-    assert "语种变化时" in writer.prompts[0]
+    assert "Apply this to both summary and description" in writer.prompts[0]
+    assert "If the language changes" in writer.prompts[0]
     assert result["topic_summary"] == "Improve exports to avoid interruptions."
     assert result["topic_description"] == "Testing is complete."
 
@@ -328,5 +330,5 @@ def test_filter_other_deliverables_before_summarizing_or_reusing_prior_status():
     )
     writer = Writer({"summary": "迁移历史账户。", "description": "仍运行旧系统。"})
     _meta(writer, topic, _episodes("账户迁移仍运行旧系统。支付网关改造已发布。"))
-    assert "先按交付对象筛选" in writer.prompts[0]
-    assert "旧概览中的无关工作也必须删除" in writer.prompts[0]
+    assert "Filter by deliverable first" in writer.prompts[0]
+    assert "Remove unrelated work from the old overview" in writer.prompts[0]

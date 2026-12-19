@@ -54,7 +54,9 @@ def redact(s: str | None) -> str | None:
 # ── ⑨ 合并判定 + 证据护栏 ───────────────────────────────────────────────────
 
 
-def merge_payload(card: ExperienceCard, cands: list[ExperienceCard]) -> tuple[dict, list[dict]]:
+def merge_payload(
+    card: ExperienceCard, cands: list[ExperienceCard], *, quote: str | None = None
+) -> tuple[dict, list[dict]]:
     new = {
         "id": "new",
         "time": card.time,
@@ -62,6 +64,12 @@ def merge_payload(card: ExperienceCard, cands: list[ExperienceCard]) -> tuple[di
         "signal": card.signal,
         **card.card(),
     }
+    if (
+        quote
+        and card.exp_status == EXP_CANDIDATE
+        and any(c.exp_status == EXP_CANDIDATE for c in cands)
+    ):
+        new["quote"] = quote
     olds = [
         {
             "id": c.id,
@@ -78,11 +86,16 @@ def merge_payload(card: ExperienceCard, cands: list[ExperienceCard]) -> tuple[di
 
 
 def merge(
-    hub: ModelHub, card: ExperienceCard, cands: list[ExperienceCard], *, lang: str | None = None
+    hub: ModelHub,
+    card: ExperienceCard,
+    cands: list[ExperienceCard],
+    *,
+    lang: str | None = None,
+    quote: str | None = None,
 ) -> list[dict[str, Any]]:
     import json
 
-    new, olds = merge_payload(card, cands)
+    new, olds = merge_payload(card, cands, quote=quote)
     return hub.write(
         "exp.merge",
         EXP_MERGE_EN if (lang or card_language(card)) == "en" else EXP_MERGE,
@@ -103,7 +116,12 @@ def steps(apply_steps: str | None) -> list[str]:
 
 
 def guard(
-    action: str, card: ExperienceCard, target: ExperienceCard | None, merged: dict[str, Any] | None
+    action: str,
+    card: ExperienceCard,
+    target: ExperienceCard | None,
+    merged: dict[str, Any] | None,
+    *,
+    quote: str | None = None,
 ) -> tuple[str, str]:
     """§5.2 的证据护栏，从上到下取第一条。返回（动作，原因）；动作 add_opposed 表示 (add, k)。"""
     if action in (EXP_UPDATE, EXP_REFUTE, EXP_CONFIRM) and target is None:
@@ -113,7 +131,13 @@ def guard(
         if target.exp_status != EXP_VERIFIED or card.has_evidence():
             return EXP_ADD, "不符合相反关系的证据条件，另存候选"
         return "add_opposed", "没有证据的相反说法：新卡单独存为待验证"
-    if action == EXP_REFUTE and not card.has_evidence():
+    # A quote shared with the batch only supports corrections between two candidates.
+    candidate_correction = (
+        target is not None
+        and card.exp_status == target.exp_status == EXP_CANDIDATE
+        and bool(quote and quote.strip())
+    )
+    if action == EXP_REFUTE and not card.has_evidence() and not candidate_correction:
         return EXP_ADD, "refute 但新卡片没有证据"
     if action in (EXP_UPDATE, EXP_REFUTE) and merged is not None:
         n = len(steps(merged.get("apply_steps")))
