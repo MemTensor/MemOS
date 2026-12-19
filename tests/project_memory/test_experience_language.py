@@ -246,6 +246,32 @@ def test_experience_requires_a_material_benefit_before_extraction(
 
 
 @pytest.mark.parametrize(
+    ("lang", "example", "checks", "discard"),
+    [
+        (
+            "zh",
+            "例如，预估复用这条经验能省去超过 8 次 Agent 与工具的交互，或节省超过 2,000 Token，或避免",
+            "## 输出前核验",
+            "说不清哪条信息能省去哪段工作或避免哪个具体错误，就删除该独立草稿",
+        ),
+        (
+            "en",
+            "For example, reusing an experience might save more than 8 interactions between the Agent and tools, save more than 2,000 tokens, or prevent",
+            "## Checks before output",
+            "what work it would save or what specific error it would prevent",
+        ),
+    ],
+    ids=["zh", "en"],
+)
+def test_experience_prompt_gives_alternative_examples_and_rechecks_benefit(
+    lang, example, checks, discard
+):
+    system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
+    assert example in system.partition('{"drafts":[]}')[0]
+    assert discard in system.partition(checks)[2]
+
+
+@pytest.mark.parametrize(
     ("lang", "decision", "timeline", "boundary", "feedback", "exclusion", "checks", "discard"),
     [
         (
