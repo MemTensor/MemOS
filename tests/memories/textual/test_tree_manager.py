@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from memos.exceptions import MemoryError as MemOSMemoryError
 from memos.memories.textual.item import TextualMemoryItem, TreeNodeTextualMemoryMetadata
 from memos.memories.textual.tree_text_memory.organize.manager import MemoryManager
 
@@ -142,3 +143,48 @@ def test_add_returns_written_node_ids(memory_manager):
     assert isinstance(ids, list)
     assert all(isinstance(i, str) for i in ids)
     assert len(ids) > 0
+
+
+@pytest.fixture
+def two_batches():
+    return [
+        TextualMemoryItem(
+            memory=f"synthetic {i}",
+            metadata=TreeNodeTextualMemoryMetadata(memory_type="LongTermMemory"),
+        )
+        for i in range(6)
+    ]
+
+
+@pytest.mark.parametrize("failures", [{1}, {2}, {1, 2}])
+def test_batch_failure_cannot_acknowledge_ids_or_schedule_work(
+    memory_manager, two_batches, failures
+):
+    store = memory_manager.graph_store
+    memory_manager.is_reorganize = True
+    memory_manager.reorganizer = MagicMock()
+    error = TimeoutError("private driver details")
+    store.add_nodes_batch.side_effect = [error if i in failures else None for i in (1, 2)]
+
+    with pytest.raises(MemOSMemoryError) as caught:
+        memory_manager.add(two_batches, user_name="demo")
+
+    assert caught.value.__cause__ is error
+    assert "private driver details" not in str(caught.value)
+    memory_manager.reorganizer.add_message.assert_not_called()
+    store.remove_oldest_memory.assert_not_called()
+
+
+def test_successful_batches_preserve_id_order_and_reorganize_once(memory_manager, two_batches):
+    store = memory_manager.graph_store
+    memory_manager.is_reorganize = True
+    memory_manager.reorganizer = MagicMock()
+    ids = memory_manager.add(two_batches, user_name="demo")
+
+    assert ids == [item.id for item in two_batches]
+    calls = store.add_nodes_batch.call_args_list
+    assert [len(call.args[0]) for call in calls] == [5, 1]
+    assert all(call.kwargs["user_name"] == "demo" for call in calls)
+    memory_manager.reorganizer.add_message.assert_called_once()
+    assert memory_manager.reorganizer.add_message.call_args.args[0].after_node == ids
+    store.remove_oldest_memory.assert_called_once()

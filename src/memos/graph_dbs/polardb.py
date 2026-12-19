@@ -13,6 +13,7 @@ import numpy as np
 
 from memos.configs.graph_db import PolarDBGraphDBConfig
 from memos.dependency import require_python_package
+from memos.exceptions import MemoryError as MemOSMemoryError
 from memos.graph_dbs.base import BaseGraphDB
 from memos.log import get_logger
 from memos.utils import timed
@@ -3234,7 +3235,7 @@ class PolarDBGraphDB(BaseGraphDB):
         nodes: list[dict[str, Any]],
         user_name: str | None = None,
     ) -> None:
-        logger.info(f" add_nodes_batch Processing only first node (total nodes: {len(nodes)})")
+        logger.info("[add_nodes_batch] Preparing %d nodes", len(nodes))
 
         batch_start_time = time.perf_counter()
         if not nodes:
@@ -3306,16 +3307,8 @@ class PolarDBGraphDB(BaseGraphDB):
                         "embedding_column": embedding_column,
                     }
                 )
-            except Exception as e:
-                logger.error(
-                    f"[add_nodes_batch] Failed to prepare node {node_data.get('id', 'unknown')}: {e}",
-                    exc_info=True,
-                )
-                continue
-
-        if not prepared_nodes:
-            logger.warning("[add_nodes_batch] No valid nodes to insert after preparation")
-            return
+            except Exception as exc:
+                raise MemOSMemoryError("Failed to prepare PolarDB memory batch") from exc
 
         nodes_by_embedding_column = {}
         for node in prepared_nodes:

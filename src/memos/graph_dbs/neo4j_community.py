@@ -5,6 +5,8 @@ from datetime import datetime
 from typing import Any
 
 from memos.configs.graph_db import Neo4jGraphDBConfig
+from memos.exceptions import MemoryError as MemOSMemoryError
+from memos.exceptions import VectorDBError
 from memos.graph_dbs.neo4j import (
     Neo4jGraphDB,
     _flatten_info_fields,
@@ -117,7 +119,6 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
             )
 
     def add_nodes_batch(self, nodes: list[dict[str, Any]], user_name: str | None = None) -> None:
-        print("neo4j_community add_nodes_batch:")
         if not nodes:
             logger.warning("[add_nodes_batch] Empty nodes list, skipping")
             return
@@ -134,8 +135,7 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                 metadata = node_data.get("metadata", {})
 
                 if node_id is None or memory is None:
-                    logger.warning("[add_nodes_batch] Skip invalid node: missing id/memory")
-                    continue
+                    raise ValueError("Memory node requires id and memory")
 
                 if not self.config.use_multi_db and (self.config.user_name or effective_user_name):
                     metadata["user_name"] = effective_user_name
@@ -179,23 +179,8 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                         "metadata": metadata,
                     }
                 )
-            except Exception as e:
-                logger.error(
-                    f"[add_nodes_batch] Failed to prepare node {node_data.get('id', 'unknown')}: {e}",
-                    exc_info=True,
-                )
-                continue
-
-        if not prepared_nodes:
-            logger.warning("[add_nodes_batch] No valid nodes to insert after preparation")
-            return
-
-        try:
-            self.vec_db.add(vec_items)
-        except Exception as e:
-            logger.warning(f"[VecDB] batch insert failed: {e}")
-            for node in prepared_nodes:
-                node["metadata"]["vector_sync"] = "failed"
+            except Exception as exc:
+                raise MemOSMemoryError("Failed to prepare Neo4j Community memory batch") from exc
 
         query = """
             UNWIND $nodes AS node
@@ -206,24 +191,20 @@ class Neo4jCommunityGraphDB(Neo4jGraphDB):
                 n += node.metadata
         """
 
-        nodes_data = [
-            {
-                "id": node["id"],
-                "memory": node["memory"],
-                "created_at": node["created_at"],
-                "updated_at": node["updated_at"],
-                "metadata": node["metadata"],
-            }
-            for node in prepared_nodes
-        ]
-
-        try:
-            with self.driver.session(database=self.db_name) as session:
-                session.run(query, nodes=nodes_data)
-                logger.info(f"[add_nodes_batch] Successfully inserted {len(prepared_nodes)} nodes")
-        except Exception as e:
-            logger.error(f"[add_nodes_batch] Failed to add nodes: {e}", exc_info=True)
-            raise
+        # Check for deferred graph errors before writing vectors. A vector failure
+        # exits the transaction without committing a false vector_sync="success".
+        with (
+            self.driver.session(database=self.db_name) as session,
+            session.begin_transaction() as transaction,
+        ):
+            transaction.run(query, nodes=prepared_nodes).consume()
+            if vec_items:
+                try:
+                    self.vec_db.add(vec_items)
+                except Exception as exc:
+                    raise VectorDBError("Failed to write memory vectors") from exc
+            transaction.commit()
+        logger.info("[add_nodes_batch] Successfully inserted %d nodes", len(prepared_nodes))
 
     def get_children_with_embeddings(
         self, id: str, user_name: str | None = None

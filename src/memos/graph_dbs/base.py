@@ -295,6 +295,9 @@ class BaseGraphDB(ABC):
         """
         Batch add multiple memory nodes to the graph.
 
+        A normal return acknowledges every node. Raise if preparation or storage fails
+        for any node so callers do not report unconfirmed IDs or discard source data.
+
         Args:
             nodes: List of node dictionaries, each containing:
                 - id: str - Node ID

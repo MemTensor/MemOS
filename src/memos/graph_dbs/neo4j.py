@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from memos.configs.graph_db import Neo4jGraphDBConfig
 from memos.dependency import require_python_package
+from memos.exceptions import MemoryError as MemOSMemoryError
 from memos.graph_dbs.base import BaseGraphDB
 from memos.log import get_logger
 
@@ -337,17 +338,8 @@ class Neo4jGraphDB(BaseGraphDB):
                         "metadata": metadata,
                     }
                 )
-            except Exception as e:
-                logger.error(
-                    f"[add_nodes_batch] Failed to prepare node {node_data.get('id', 'unknown')}: {e}",
-                    exc_info=True,
-                )
-                # Continue with other nodes
-                continue
-
-        if not prepared_nodes:
-            logger.warning("[add_nodes_batch] No valid nodes to insert after preparation")
-            return
+            except Exception as exc:
+                raise MemOSMemoryError("Failed to prepare Neo4j memory batch") from exc
 
         # Batch insert using Neo4j UNWIND for better performance
         query = """
@@ -373,7 +365,7 @@ class Neo4jGraphDB(BaseGraphDB):
 
         try:
             with self.driver.session(database=self.db_name) as session:
-                session.run(query, nodes=nodes_data)
+                session.run(query, nodes=nodes_data).consume()
                 logger.info(f"[add_nodes_batch] Successfully inserted {len(prepared_nodes)} nodes")
         except Exception as e:
             logger.error(f"[add_nodes_batch] Failed to add nodes: {e}", exc_info=True)
