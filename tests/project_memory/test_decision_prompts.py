@@ -20,9 +20,16 @@ from memos.project_memory.extract import (
 from memos.project_memory.judge import JUDGE_LLM, LLMBackend, split_prompt
 
 
-@pytest.fixture(autouse=True)
-def use_space_mode(monkeypatch):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+@pytest.mark.parametrize("mode", [None, "legacy", "all"])
+def test_decision_always_uses_space_prompt(monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("PROJECT_MEMORY_DECISION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+    prompt = decision.prompt({})
+    assert "same language as the input text" in prompt
+    assert '"rules"' in prompt
+    assert "authorize:d0" not in gates.decision_questions([{"draft_id": "d0"}])
 
 
 def check_english(text):
@@ -139,8 +146,8 @@ def test_status_contract_and_scope_label():
         "active",
         "conflict",
         "target_id",
-        "scope_from",
-        "scope_quote",
+        "updated_content",
+        "inherit_from",
         "parent_decision_id",
         "existing_decisions",
         "new_decisions",
@@ -175,15 +182,19 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
     hub.write.return_value = example
     old = {
         "id": archived["id"],
-        "content": "During peak hours, use route A.",
+        "content": "Only staff may publish. Guests excluded. Approval lasts one day.",
+        "quote": "Only staff may publish. Guests excluded. Approval lasts one day.",
         "chat_time": "2025-01-01",
         "status": 0,
         "parent_decision_id": None,
     }
-    new = {"id": active["id"], "content": "Switch to route B.", "chat_time": "2025-01-02"}
+    new = {"id": active["id"], "content": "Also allow auditors.", "chat_time": "2025-01-02"}
     decision = decision_status.judge_batch(hub, [old], [new])[new["id"]]
-    assert decision.get("scope_from") == old["id"]
-    assert decision.get("scope_quote") == "During peak hours"
+    assert active["inherit_from"] == [old["id"]]
+    assert decision["inherit_from"] == [(old["id"], 0)]
+    assert "only staff and auditors" in decision["updated_content"]
+    assert "Guests remain excluded" in decision["updated_content"]
+    assert "one day" in decision["updated_content"]
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -251,7 +262,16 @@ def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     assert [spec.prompt({}) for spec in (experience, timeline, summary)] == other
     backend.answer(gates.DECISION_SCOPE, {}, {})
-    assert llm.generate.call_args.args[0][0]["content"] == split_prompt(JUDGE_LLM)[0]
-    assert decision.prompt({}) == decision._PROMPT.replace("{decision_limit}", "")
+    assert llm.generate.call_args.args[0][0]["content"] == decision_prompts.CHECK
+    assert "Extract lasting project decisions" in decision.prompt({})
     repair.repair_draft(hub, {"kind": "decision"}, "quote_not_found")
-    assert hub.write.call_args.args[1] == repair.DRAFT_REPAIR
+    assert hub.write.call_args.args[1] == decision_prompts.REPAIR
+
+
+def test_exclusions_and_rejected_alternatives_have_distinct_roles():
+    prompt = decision_prompts.EXTRACT
+    assert "explicit exclusions" in prompt
+    assert "unadopted alternative" in prompt
+    assert "unadopted alternative" in decision_prompts.GATE_QUESTIONS["statement"]
+    assert "unadopted alternative" in decision_prompts.STATUS
+    assert "overrides earlier terms" in decision_prompts.GATE_QUESTIONS["statement"]

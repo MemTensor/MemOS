@@ -1,4 +1,4 @@
-"""Stage 3 durably assigns Episodes before S4 merges their Entries.
+"""Persist S3 assignments and unfiled plans before S4 merges their Entries.
 
 `attach_plan` writes in the caller's transaction: S3's stage transaction for an Episode's own
 plan (the queue's lease fences it), or a transaction of its own for a quiet Space's Formation
@@ -26,8 +26,9 @@ from .add_extraction import jsonable
 from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
-from .config import all_decisions, experience_topic_mode
+from .config import experience_topic_mode
 from .entry_recall import recall_entries
+from .entry_routing import routed_assignments
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -101,13 +102,17 @@ def _snapshots(cur: Any, space: str, ids: list[str]) -> dict:
 def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | None = None) -> dict:
     """Reload the Entry baseline while keeping every Episode's durable Topic assignment.
 
-    Also recalls, for each decision or experience draft, the entries of the whole Space that
-    may be the same rule or lesson (`entry_recall`): the plan carries them as
+    Also recalls, for each experience draft, potentially related lessons in the Space (`entry_recall`): the plan carries them as
     `assignment["recall"]` (draft id -> entry ids) and the Topics they live in as
     `recall_topics`, so S4 can revise an entry that belongs to another Topic.
     """
     out = deepcopy(plan)
+    out["assignments"] = routed_assignments(out)
     ids = [assignment["topic"]["id"] for assignment in out["assignments"]]
+    # The temporary group participates in Space recall, never in Topic loading or binding.
+    staged = out.get("staging_episode")
+    if staged:
+        out["assignments"] = [{"topic": {"id": None}, "episodes": [staged]}]
     queries = _recall_queries(out)
     vectors: dict[str, list[float]] = {}
     if embedder is not None and queries:
@@ -118,13 +123,11 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
         if fresh.keys() != set(ids):
             raise EpisodeFenceError("An attached Topic no longer exists in this Space")
         _attach_recall(cur, out, fresh, queries, vectors)
+    if staged:
+        out["staging_recall"] = out["assignments"].pop().get("recall", {})
     for assignment in out["assignments"]:
         assignment["topic"] = fresh[assignment["topic"]["id"]]
     return out
-
-
-def _needs_recall(kind: str | None) -> bool:
-    return kind == "experience" or (kind == "decision" and not all_decisions())
 
 
 def _recall_queries(plan: dict) -> dict[str, str]:
@@ -135,7 +138,7 @@ def _recall_queries(plan: dict) -> dict[str, str]:
             for draft in episode.get("drafts") or []:
                 if draft.get("committed") or draft.get("retry_entry_ids"):
                     continue
-                if _needs_recall(draft.get("kind")):
+                if draft.get("kind") == "experience":
                     text = " ".join(
                         part for part in (draft.get("content"), draft.get("quote")) if part
                     )
@@ -156,62 +159,50 @@ def _attach_recall(
         for episode in assignment["episodes"]:
             for draft in episode.get("drafts") or []:
                 if draft["kind"] == "experience" and not draft.get("committed"):
-                    assigned.setdefault(draft["draft_id"], []).append(assignment["topic"]["id"])
+                    targets = assigned.setdefault(draft["draft_id"], [])
+                    if tid := assignment["topic"]["id"]:
+                        targets.append(tid)
     if assigned:
         plan["experience_mode"] = experience_topic_mode()
     processed = set()
     for assignment in plan["assignments"]:
         assignment.pop("recall", None)
-        topic_id = assignment["topic"]["id"]
         recalled: dict[str, list[str]] = {}
         for episode in assignment["episodes"]:
-            # An Episode may be filed under several Topics; its entries live under all of them.
-            scope = list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
             for draft in episode.get("drafts") or []:
-                if not _needs_recall(draft.get("kind")):
+                if draft.get("kind") != "experience":
                     continue
                 did = draft["draft_id"]
                 if draft.get("committed") or did in processed:
                     continue
-                if draft["kind"] == "experience":
-                    processed.add(did)
-                    if retry_ids := draft.get("retry_entry_ids"):
-                        # A changed rank must not orphan a failed cross-Topic update.
-                        cur.execute(
-                            sql.retry_experiences(schema),
-                            (space, retry_ids),
-                        )
-                        rows = cur.fetchall()
-                    else:
-                        groups = (
-                            ["assigned", "other"]
-                            if plan["experience_mode"] == "recall"
-                            else ["other"]
-                        )
-                        rows = [
-                            row
-                            for group in groups
-                            for row in recall_entries(
-                                cur,
-                                schema=schema,
-                                space_id=space,
-                                draft=draft,
-                                topic_ids=assigned[did],
-                                episode=episode,
-                                query_vector=vectors.get(did),
-                                experience_scope=group,
-                            )
-                        ]
-                else:
-                    rows = recall_entries(
-                        cur,
-                        schema=schema,
-                        space_id=space,
-                        draft=draft,
-                        topic_ids=scope,
-                        episode=episode,
-                        query_vector=vectors.get(did),
+                processed.add(did)
+                if retry_ids := draft.get("retry_entry_ids"):
+                    # A changed rank must not orphan a failed cross-Topic update.
+                    cur.execute(
+                        sql.retry_experiences(schema),
+                        (space, retry_ids),
                     )
+                    rows = cur.fetchall()
+                else:
+                    groups = (
+                        ["assigned", "other"]
+                        if assigned[did] and plan["experience_mode"] == "recall"
+                        else ["other"]
+                    )
+                    rows = [
+                        row
+                        for group in groups
+                        for row in recall_entries(
+                            cur,
+                            schema=schema,
+                            space_id=space,
+                            draft=draft,
+                            topic_ids=assigned[did],
+                            episode=episode,
+                            query_vector=vectors.get(did),
+                            experience_scope=group,
+                        )
+                    ]
                 recalled[draft["draft_id"]] = [row["id"] for row in rows]
                 homes.update(topic for row in rows for topic in row["topic_ids"])
         if recalled:
@@ -338,7 +329,7 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
     Without it the plan is a quiet Space's Formation, owned by its first assigned Episode."""
-    if not plan["assignments"]:
+    if not plan["assignments"] and not plan.get("staging_episode"):
         return plan
     if plan["episode_id"] != carrier_id:
         raise EpisodeFenceError("Attachment carrier differs from the organizing Episode")
@@ -374,7 +365,20 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
         _assert_witnesses(cur, ep)
+    if staged := out.get("staging_episode"):
+        if out["assignments"] or staged["id"] != carrier_id or staged["space_id"] != space:
+            raise EpisodeFenceError("Invalid unfiled Episode plan")
+        if current["drafts"] != staged["drafts"] or current["topic_ids"]:
+            raise VersionConflictError("Episode drafts or Topic assignment changed")
+        cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
+        return out
     ids, created = _attach_topics(cur, out, episodes)
+    # Validate complete drafts first. Persist only the selected copies so partial retries
+    # cannot recover a draft from an unrelated Topic.
+    out["assignments"] = routed_assignments(out)
+    for field in ("timeline_routes", "entry_routes"):
+        if field in out:
+            out[field] = {did: [ids[t] for t in targets] for did, targets in out[field].items()}
     _bind(cur, out, ids, created, carrier_id)
     out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
     _plan_view(out)

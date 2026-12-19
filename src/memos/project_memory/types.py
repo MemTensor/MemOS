@@ -14,9 +14,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from memos.project_dbs.evidence import source_records, source_user_ids
+from memos.project_dbs.item import AddStage
 
 
 # ── memory_type ────────────────────────────────────────────────────────────
@@ -326,26 +327,6 @@ class Topic:
 
 
 # ── 决策 ───────────────────────────────────────────────────────────────────
-
-
-@dataclass
-class DecisionDraft:
-    """第一次调用（判定 + 抽取）的一条输出，9 个字段 + 代码从消息元数据补的说话人与时间。"""
-
-    message_id: str
-    quote: str
-    content: str | None
-    category: str = ""
-    change_reason: str | None = None
-    sure: bool = True
-    listed: list[str] = field(default_factory=list)
-    # 代码补
-    user_id: str = ""
-    name: str = ""
-    time: str = ""
-    submitter_ids: list[str] = field(default_factory=list)
-    episode_id: str | None = None
-    message_text: str | None = None  # 引用所在消息的全文：判断是否明确要求修改时读它
 
 
 @dataclass
@@ -682,3 +663,32 @@ class ProjectTaskStatus(BaseModel):
     task_id: str
     status: Literal["running", "completed", "failed"]
     memory_views: ProjectMemoryViews
+
+
+class EvalEpisodeStatus(BaseModel):
+    episode_id: str
+    stage: AddStage
+
+    @computed_field
+    @property
+    def stage_name(self) -> str:
+        return self.stage.name
+
+
+class EvalTaskStatus(BaseModel):
+    """Project-only polling. Terminal statuses require every Episode to have settled."""
+
+    task_id: str
+    episodes: list[EvalEpisodeStatus] = Field(min_length=1)
+
+    @computed_field
+    @property
+    def status(self) -> Literal["episode_open", "running", "completed", "failed"]:
+        stages = {episode.stage for episode in self.episodes}
+        if stages - {AddStage.EPISODE_OPEN, AddStage.DONE, AddStage.FAILED}:
+            return "running"
+        if AddStage.EPISODE_OPEN in stages:
+            return "episode_open"
+        if AddStage.FAILED in stages:
+            return "failed"
+        return "completed"

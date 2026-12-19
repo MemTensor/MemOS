@@ -31,7 +31,7 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 state; status active (staged), moved (committed: episodes.topic_ids set and
                 add_jobs.topic_ids once its entries are committed), archived /
                 long_unassigned (skipped: its drafts are dropped);
-- topic_plan S3's Topic assignments (with the attachment key) that S4 merges into;
+- topic_plan S3's existing Topic assignments or an unfiled staging_episode for S4;
 - last_error    the last retryable error (PipelineError shape); add_jobs.error is the final one;
 - warnings      warnings raised before the commit (e.g. BOUNDARY_MODEL_UNAVAILABLE).
 """
@@ -109,6 +109,16 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     anchors = kept.get("anchors") or []
     receipt = kept.get("receipt") or {}
     staged = kept.get("staged") or {}
+    if row["stage"] == AddStage.DONE and receipt.get("merged_draft_ids"):
+        # Formation still sees the evidence, but a cross-Topic update already landed in S4.
+        done = set(receipt["merged_draft_ids"])
+        row = {
+            **row,
+            "drafts": [
+                {**draft, "committed": True} if draft["draft_id"] in done else draft
+                for draft in row["drafts"]
+            ],
+        }
     if row["stage"] == AddStage.EPISODE_OPEN:
         state = "open"
     elif extract.get("at"):
@@ -132,6 +142,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "closed_at": _parsed(close.get("at")),
         "extracted_at": _parsed(extract.get("at")),
         "extract_status": extract.get("status"),
+        "user_language_sample": extract.get("user_language_sample") or "",
         "anchors": anchors,
         "anchor_keys": anchor_keys(anchors),
         "draft_notes": extract.get("draft_notes") or [],
@@ -146,6 +157,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "staged_reason": staged.get("reason"),
         "staged_at": _parsed(staged.get("at")),
         "staged_attempts": int(staged.get("attempts") or 0),
+        "awaiting_formation": bool(staged.get("awaiting_formation")),
         "moved_to_topic_id": staged.get("moved_to"),
     }
 
@@ -370,11 +382,19 @@ class PostgresAddStore:
             cursor.execute(sql.UNFINISHED_EPISODES, (space_id,))
             return [row["episode_id"] for row in cursor.fetchall()]
 
-    def read_staged(self, space_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def staged_episode_ids(self, space_id: str) -> list[str]:
+        """Snapshot only IDs in read_staged order, without retaining drafts or raw content."""
+        with self.transaction(readonly=True) as cursor:
+            cursor.execute(sql.STAGED_EPISODE_IDS, (space_id,))
+            return [row["id"] for row in cursor.fetchall()]
+
+    def read_staged(
+        self, space_id: str, limit: int = 50, *, episode_ids: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         """Staged Episodes, latest conversation time first, with their Turn count and where
         their predecessor went."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(sql.READ_STAGED, (space_id, limit))
+            cursor.execute(sql.READ_STAGED, (space_id, episode_ids, episode_ids, limit))
             rows = cursor.fetchall()
         staged = []
         for row in rows:

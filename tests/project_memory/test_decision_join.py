@@ -41,11 +41,15 @@ def member(store, space, name, day, text):
     return plan
 
 
+@pytest.mark.parametrize("mode", [None, "legacy"])
 @pytest.mark.parametrize("select", [True, False])
 def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
-    setup, monkeypatch, select
+    setup, monkeypatch, select, mode
 ):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    if mode is None:
+        monkeypatch.delenv("PROJECT_MEMORY_DECISION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "8" if select else "0")
     store, _, reader, tenant, space, _ = setup
@@ -121,7 +125,12 @@ def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkey
     store, plan = _same_batch_plan(setup, monkeypatch, True, RULE, "Confirmed. " + RULE)
     hub = Mock()
     hub.write.return_value = {"actions": [db.change("d0", "active"), join("d1", "d0")]}
-    changes = index_changeset(prepare_merge(hub, plan, store=store), embed, 3)
+    from memos.project_memory.entry_checkpoint import checkpoints
+    from memos.project_memory.entry_groups import refresh_candidates
+
+    with checkpoints({}, lambda _: None):
+        changes = index_changeset(prepare_merge(hub, plan, store=store), embed, 3)
+    refresh_candidates(store, changes)
     hub.judge.assert_not_called()
     hub.write.assert_called_once()
     assert len({v["entries"][0] for v in changes["draft_entries"].values()}) == 1
@@ -234,3 +243,31 @@ def test_reject_ambiguous_legacy_and_mixed_responses():
         with pytest.raises(ModelError):
             judge_batch(hub, [db.event("d0", 1)], [db.event("d1", 2)])
         assert hub.write.call_count == 2
+
+
+def test_concurrent_join_conflict_names_only_the_persisted_target(setup, monkeypatch):
+    from memos.project_memory.entry_groups import refresh_candidates
+    from memos.project_memory.entry_progress import _failed_drafts
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
+    store, _, _, _, space, _ = setup
+    seed = db.prepare(store, member(store, space, "root", 1, RULE), db.active)
+    db.commit(store, seed)
+    target = seed["draft_entries"]["root"]["entries"]
+    hub = Mock()
+    hub.write.return_value = {"actions": [join("d1", "d0")]}
+
+    def prepare(user):
+        plan = member(store, space, user, 2, "Confirmed. " + RULE)
+        changes = index_changeset(prepare_merge(hub, plan, store=store), embed, 3)
+        refresh_candidates(store, changes)
+        return changes
+
+    first, second = prepare("first"), prepare("second")
+    db.commit(store, first)
+    failures = db.commit(store, second)["entries_failed"]
+    assert failures[0]["entry_ids"] == target
+    assert _failed_drafts(second, failures) == [
+        {"draft_id": "second", "kind": "decision", "reason": "version_conflict"}
+    ]

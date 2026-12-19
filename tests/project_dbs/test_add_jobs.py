@@ -552,3 +552,129 @@ def test_the_outcome_of_a_job_is_derived_from_its_columns(pg_db, space):
     assert [j.outcome for j in pg_db.get_task_jobs("t")] == [AddOutcome.SKIPPED]
     job = claim(pg_db, AddStage.EXTRACT)  # nothing to claim: stage 5 is not a work stage
     assert job is None
+
+
+def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    job = claim(pg_db, stage)
+    pg_db.renew_entry_job(job, LEASE)
+    for count in range(1, 4):
+        with pg_db._tx() as cur:
+            cur.execute(
+                "UPDATE project_memory.add_jobs SET lease_until=now()-interval '1s' WHERE episode_id=%s",
+                (eid,),
+            )
+        with pytest.raises(LeaseLostError):
+            pg_db.renew_entry_job(job, LEASE)
+        old = job
+        job = claim(pg_db, stage)
+        with pytest.raises(LeaseLostError):
+            pg_db.renew_entry_job(old, LEASE)
+        assert job_row(pg_db, eid)[7]["s4_expirations"] == count
+    assert job is None
+    row = job_row(pg_db, eid)
+    assert (
+        row[0] == 6
+        and row[10] == 4
+        and row[5]["reason"] == "PREPARE_FAILED"
+        and row[5]["code"] == 50001
+    )
+    second = add_job(pg_db, space, stage, previous=eid)
+    assert claim(pg_db, stage).episode_id == second
+
+
+def test_s4_final_failure_releases_successor(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    first = add_job(pg_db, space, stage)
+    second = add_job(pg_db, space, stage, previous=first)
+    for _ in range(3):
+        pg_db.fail_job(claim(pg_db, stage), {"reason": "MODEL_CALL_FAILED"})
+    assert claim(pg_db, stage).episode_id == second
+
+
+def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs SET organize_result='{"retry":{"round":2}}'
+                      WHERE episode_id=%s""",
+            (eid,),
+        )
+    job = claim(pg_db, stage)
+    pg_db.retry_job(job, timedelta(), {"reason": "MODEL_CALL_FAILED"}, entry_run={})
+    assert job_row(pg_db, eid)[0] == 6
+
+
+def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
+    stage = AddStage.ORGANIZE_ENTRIES
+    add_job(pg_db, space, stage)
+    job = claim(pg_db, stage)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET lease_until=now()+interval '30 milliseconds' WHERE episode_id=%s",
+            (job.episode_id,),
+        )
+        cur.execute("SELECT pg_sleep(0.05)")
+        with pytest.raises(LeaseLostError):
+            pg_db.advance_job(cur, job, AddStage.DONE)
+
+
+@pytest.mark.parametrize("operation", ["renew", "advance", "retry", "fail", "checkpoint", "hot"])
+def test_s4_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
+    """An unchanged row locked FOR UPDATE does not trigger PostgreSQL predicate rechecks."""
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    from memos.project_memory import entry_checkpoint, entry_hot
+    from memos.project_memory.add_store import PostgresAddStore
+
+    store = PostgresAddStore({"embedding_dimension": 8}, pool=pg_db.pool)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs
+               SET organize_result='{"s4_hot":{"keys":["decision:x"]}}' WHERE episode_id=%s""",
+            (eid,),
+        )
+    job = claim(pg_db, AddStage.ORGANIZE_ENTRIES, timedelta(seconds=0.6))
+
+    def checkpoint():
+        with entry_checkpoint.online(store, job, {}):
+            entry_checkpoint.memo("test", {}, lambda: {"done": True})
+
+    action = {
+        "checkpoint": checkpoint,
+        "hot": lambda: entry_hot.acquire(store, space, eid, job.lease_token, ["decision:x"]),
+        "renew": lambda: pg_db.renew_entry_job(job, LEASE),
+        "advance": lambda: pg_db.advance_job(None, job, AddStage.DONE),
+        "retry": lambda: pg_db.retry_job(job, timedelta(), {"reason": "VERSION_CONFLICT"}),
+        "fail": lambda: pg_db.fail_job(job, {"reason": "MODEL_CALL_FAILED"}),
+    }[operation]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with pg_db._tx() as cur:
+            cur.execute(
+                "SELECT lease_until FROM project_memory.add_jobs WHERE episode_id=%s FOR UPDATE",
+                (eid,),
+            )
+            until = cur.fetchone()[0]
+            future = executor.submit(action)
+            # Confirm the other connection has reached the row before its lease expires.
+            while True:
+                cur.execute(
+                    """SELECT clock_timestamp() < %s, EXISTS(
+                        SELECT FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))""",
+                    (until,),
+                )
+                live, blocked = cur.fetchone()
+                assert live
+                if blocked:
+                    break
+                cur.execute("SELECT pg_stat_clear_snapshot(),pg_sleep(0.005)")
+            cur.execute(
+                "SELECT pg_sleep(extract(epoch from %s - clock_timestamp()) + 0.02)", (until,)
+            )
+        with pytest.raises(LeaseLostError):
+            future.result(timeout=3)
+    assert job_row(pg_db, eid)[2:6] == (0, job.lease_token, True, None)
+    next_job = claim(pg_db, job.stage)
+    assert next_job.lease_token != job.lease_token
+    assert next_job.organize_result.s4_expirations == 1

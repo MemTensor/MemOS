@@ -9,7 +9,7 @@ import pytest
 from memos.mem_reader.read_multi_modal import detect_lang
 from memos.project_memory import prompts
 from memos.project_memory._experience_language import card_language
-from memos.project_memory.extract import experience
+from memos.project_memory.extract import experience, summary
 from memos.project_memory.extract.episode import extract_episode
 from memos.project_memory.judge import split_prompt
 from memos.project_memory.merge_experience import _merge_replies
@@ -150,3 +150,159 @@ def test_no_language_detection_for_other_memory_types():
             hub, {}, [row("m", "user", "Check the export.")], entry_types={"timeline", "decision"}
         )
     detect.assert_not_called()
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_project_facts_and_member_corrections_are_experience_only(lang):
+    prompt = experience.prompt({"experience_limit": "123"}, lang)
+    merge = prompts.EXP_MERGE if lang == "zh" else prompts.EXP_MERGE_EN
+    assert ("项目知识" if lang == "zh" else "project knowledge") in prompt
+    assert ("人类反馈" if lang == "zh" else "human feedback") in prompt
+    assert "new_card.quote" in merge
+    assert ("依赖关系" if lang == "zh" else "dependencies") in merge
+
+
+@pytest.mark.parametrize("quote", ["检查路由表。", "不存在的方案。"])
+def test_adoption_uses_the_original_proposal_across_windows(quote):
+    messages = [
+        row("m1", "user", "请定位接口。", turn_id="a"),
+        row("m2", "tool", "x" * 280, turn_id="a"),
+        row("m3", "assistant", "第一种，检查路由表。第二种，查看配置文件。", turn_id="a"),
+        row("m4", "user", "按第一个办。", turn_id="b"),
+        row("m5", "assistant", "收到。" + "y" * 240, turn_id="b"),
+    ]
+    carry = "第一种 assistant id=m3 检查路由表。第二种 assistant id=m3 查看配置文件。"
+    draft = {
+        "kind": "experience",
+        "origin": "adopted",
+        "message_id": "m4",
+        "quote": "按第一个办。",
+        "context": [{"message_id": "m3", "quote": quote}],
+        "content": "检查路由表。",
+        "card": {"task": "定位接口", "problem": "查找入口", "apply_steps": "1. 检查路由表。"},
+    }
+    hub = Writer(
+        {"episode_summary": "定位接口。", "carry": carry, "drafts": []},
+        {"episode_summary": "定位接口。", "drafts": [draft]},
+    )
+    result = extract_episode(
+        hub, {"id": "ep"}, messages, input_budget=300, entry_types={"experience"}
+    )
+    assert result["windows_done"] == 2
+    carry_prompt = " ".join(summary.prompt({}).split())
+    assert "short, contiguous verbatim quote" in carry_prompt
+    assert "original message ID" in carry_prompt
+    assert "原消息 ID" in _extraction_prompts(hub)[1]
+    second = hub.inputs(experience.SCOPE)[1]
+    assert second["window"]["carry"] == carry
+    assert "m3" not in {msg["id"] for msg in second["episode"]}
+    if quote == "检查路由表。":
+        assert result["drafts"][0]["context_refs"][0]["message_id"] == "m3"
+    else:
+        assert not result["drafts"]
+
+
+@pytest.mark.parametrize(
+    ("lang", "extract_rules", "merge_rules"),
+    [
+        ("zh", ("识别对象和选择做法", "执行计划"), ("已有的验收标准", "回退方法")),
+        (
+            "en",
+            ("identifying the object", "execution plan"),
+            ("existing acceptance criteria", "fallback procedures"),
+        ),
+    ],
+)
+def test_experience_rules_cover_branch_specific_evidence_and_merges(
+    lang, extract_rules, merge_rules
+):
+    extraction = experience.prompt({"experience_limit": "123"}, lang)
+    merge = prompts.EXP_MERGE_EN if lang == "en" else prompts.EXP_MERGE
+    assert all(rule in extraction for rule in extract_rules)
+    assert all(rule in merge for rule in merge_rules)
+
+
+@pytest.mark.parametrize(
+    ("lang", "comparison", "cost", "quality", "threshold"),
+    [
+        ("zh", "拥有这条记忆与没有这条记忆", "【显著】减少", "【显著】提高", "至少一项有明确依据"),
+        (
+            "en",
+            "with and without this memory",
+            "SIGNIFICANTLY reduce",
+            "SIGNIFICANTLY improve",
+            "at least one",
+        ),
+    ],
+)
+def test_experience_requires_a_material_benefit_before_extraction(
+    lang, comparison, cost, quality, threshold
+):
+    system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
+    instructions, empty_result, _ = system.partition('{"drafts":[]}')
+    assert empty_result
+    for rule in (comparison, cost, quality, threshold):
+        assert rule in instructions
+
+
+@pytest.mark.parametrize(
+    ("lang", "example", "checks", "discard"),
+    [
+        (
+            "zh",
+            "例如，预估复用这条经验能省去超过 8 次 Agent 与工具的交互，或节省超过 2,000 Token，或避免",
+            "## 输出前核验",
+            "说不清哪条信息能省去哪段工作或避免哪个具体错误，就删除该独立草稿",
+        ),
+        (
+            "en",
+            "For example, reusing an experience might save more than 8 interactions between the Agent and tools, save more than 2,000 tokens, or prevent",
+            "## Checks before output",
+            "what work it would save or what specific error it would prevent",
+        ),
+    ],
+    ids=["zh", "en"],
+)
+def test_experience_prompt_gives_alternative_examples_and_rechecks_benefit(
+    lang, example, checks, discard
+):
+    system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
+    assert example in system.partition('{"drafts":[]}')[0]
+    assert discard in system.partition(checks)[2]
+
+
+@pytest.mark.parametrize(
+    ("lang", "decision", "timeline", "boundary", "feedback", "exclusion", "checks", "discard"),
+    [
+        (
+            "zh",
+            "包括适用范围、例外以及后续变更、撤销或恢复",
+            "成员或 Agent 明确报告、可以核对的项目进展",
+            "先判断信息属于哪类记忆，再判断其复用价值",
+            "③ 人类反馈",
+            "团队决策（decision）或任务进展（timeline）的，一律不得抽取为经验",
+            "## 输出前核验",
+            "复述团队决策（decision）或任务进展（timeline），就删除该草稿",
+        ),
+        (
+            "en",
+            "scope, exceptions and subsequent changes, withdrawals or reinstatements",
+            "verifiable project progress explicitly reported by a member or the Agent",
+            "Identify the memory type before assessing reuse value",
+            "3. Human feedback",
+            "never extract a team decision (decision) or task progress (timeline) as an experience",
+            "## Checks before output",
+            "Discard it if it merely restates a team decision (decision) or task progress (timeline)",
+        ),
+    ],
+    ids=["zh", "en"],
+)
+def test_experience_prompt_distinguishes_team_rules_and_progress(
+    lang, decision, timeline, boundary, feedback, exclusion, checks, discard
+):
+    system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
+    assert decision in system
+    assert timeline in system
+    assert system.index("- experience") < system.index(boundary) < system.index(feedback)
+    assert system.index(feedback) < system.index(exclusion) < system.index(checks)
+    assert discard in system.split(checks)[1]

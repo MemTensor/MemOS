@@ -1,4 +1,4 @@
-"""Entry-level retry: a failed entry sends its draft back to S2, shared count, then dropped."""
+"""Storage conflicts stay in S4. Content repair returns directly from S2."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from memos.project_memory.extract.repair import repair_draft
 
 def _job(**extra):
     values = {
+        "stage": AddStage.ORGANIZE_ENTRIES,
         "episode_id": "episode",
         "drafts": [],
         "topic_ids": [],
@@ -153,7 +154,7 @@ def test_repair_keeps_the_identity_fields_the_model_tries_to_change():
     )
 
 
-def test_entry_write_moves_the_job_back_to_s2_with_the_failed_drafts(monkeypatch):
+def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch):
     changeset = {
         "draft_entries": {"d1": {"kind": "decision", "entries": ["decision_a"]}},
         "topics": [],
@@ -173,10 +174,10 @@ def test_entry_write_moves_the_job_back_to_s2_with_the_failed_drafts(monkeypatch
 
     _step(EntryStep).write(cur, None, job, result)
 
-    assert result.target == AddStage.EXTRACT
+    assert result.target == AddStage.ORGANIZE_ENTRIES
     sql, params = cur.execute.call_args.args
     assert "stage = %s" in sql and "organize_result - 'retry'" in sql
-    assert params[0] == int(AddStage.EXTRACT)
+    assert params[0] == int(AddStage.ORGANIZE_ENTRIES)
     assert params[2:] == ("episode", int(AddStage.DONE))
     payload = params[1]
     # json_value binds the payload as JSONB (psycopg2 Json wraps the plain value).
@@ -193,7 +194,7 @@ def test_entry_write_moves_the_job_back_to_s2_with_the_failed_drafts(monkeypatch
     ]
 
 
-def test_entry_write_drops_the_entries_after_the_last_round(monkeypatch):
+def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
     changeset = {"draft_entries": {"d1": {"kind": "decision", "entries": ["decision_a"]}}}
     monkeypatch.setattr(
         entries_module,
@@ -213,10 +214,16 @@ def test_entry_write_drops_the_entries_after_the_last_round(monkeypatch):
 
     _step(EntryStep).write(cur, None, job, result)
 
-    assert result.target == AddStage.DONE
-    sql, params = cur.execute.call_args.args
-    assert "organize_result - 'retry'" in sql
-    assert params[0].adapted["warnings"] == ["ENTRY_DROPPED:decision:version_conflict"]
+    assert result.error["reason"] == "VERSION_CONFLICT"
+    assert "ENTRY_DROPPED" not in str(cur.execute.call_args)
+
+
+def test_repair_mapping_keeps_decision_targets():
+    plan = {"staging_episode": {"drafts": [{"draft_id": "d1"}]}}
+    _mark_committed(plan, {"d1"}, {"d1": {"kind": "decision", "entries": ["a", "b"]}}, {"b"})
+    draft = plan["staging_episode"]["drafts"][0]
+    assert draft["retry_entry_ids"] == ["b"]
+    assert draft["committed_entry_ids"] == ["a"]
 
 
 def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
@@ -251,9 +258,7 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
                 "topic_plan": plan,
                 "retry": {
                     "round": 1,
-                    "drafts": [
-                        {"draft_id": "d1", "kind": "decision", "reason": "version_conflict"}
-                    ],
+                    "drafts": [{"draft_id": "d1", "kind": "decision", "reason": "quote_not_found"}],
                 },
             }
         ),
@@ -261,7 +266,7 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
 
     result = _step(ExtractStep, hub).work(job)
 
-    assert result.target == AddStage.ORGANIZE_TOPICS
+    assert result.target == AddStage.ORGANIZE_ENTRIES
     repaired = job.organize_result.model_dump(mode="json")
     drafts = repaired["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
     assert [(d["draft_id"], d["content"], d["committed"]) for d in drafts] == [
@@ -272,6 +277,44 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
     assert job.drafts[0].model_dump(mode="json")["content"] == "新"
 
 
+def test_timeline_repair_and_judge_receive_the_users_original_request():
+    from memos.project_memory.judge import Answer
+
+    draft = {
+        "kind": "timeline",
+        "draft_id": "d",
+        "content": "Chart created.",
+        "quote": "The latency chart was created.",
+        "source_refs": [{"message_id": "answer"}],
+    }
+    episode = {"id": "episode", "drafts": [draft], "user_language_sample": "Now publish it."}
+    data = {
+        "topic_plan": {"staging_episode": episode},
+        "retry": {"round": 1, "drafts": [{"draft_id": "d", "reason": "unsupported"}]},
+    }
+    hub = RepairHub({"draft": {"content": draft["quote"]}})
+    hub.judge = Mock(
+        side_effect=lambda scope, state, questions: {key: Answer(key, "yes") for key in questions}
+    )
+    step = _step(ExtractStep, hub)
+    request = "Draw a latency chart."
+    step.store.load_episode.return_value = {
+        "messages": [
+            {"role": "user", "turn_id": "1", "message_id": "ask", "content": request},
+            {
+                "role": "assistant",
+                "turn_id": "1",
+                "message_id": "answer",
+                "content": draft["quote"],
+            },
+            {"role": "user", "turn_id": "2", "message_id": "next", "content": "Now publish it."},
+        ]
+    }
+    step.work(_job(organize_result=JsonPart.model_validate(data)))
+    assert hub.calls[0][1]["user_language_sample"] == request
+    assert hub.judge.call_args.args[1]["drafts"][0]["user_language_sample"] == request
+
+
 def test_experience_repair_only_accepts_extracted_card_fields():
     card = {"task": "导出", "problem": "超时", "apply_steps": "1. 分批导出"}
     draft = {"kind": "experience", "content": "分批导出", "quote": "分批导出", "card": card}
@@ -280,3 +323,99 @@ def test_experience_repair_only_accepts_extracted_card_fields():
     repaired = repair_draft(hub, draft, "repair")
     assert "reason_quote" not in repaired
     assert repaired["card"] == fixed
+
+
+def test_same_decision_draft_on_two_topics_retries_one_operation():
+    from copy import deepcopy
+
+    from tests.project_memory.helpers import plan_new_entries
+    from tests.project_memory.test_add_merge import plan_for
+
+    plan = plan_for({"kind": "decision", "content": "Use eight slots"})
+    second = deepcopy(plan["assignments"][0])
+    second["topic"]["id"] = "second"
+    plan["assignments"].append(second)
+    plan["entry_routes"] = {"draft": ["topic", "second"]}
+    change = plan_new_entries(plan)
+    written = change["draft_entries"]
+    (key,) = written["draft"]["entries"]
+    assert set(change["decision_batch"]["rows"][key]["topic_ids"]) == {"topic", "second"}
+    _mark_committed(plan, {"draft"}, written, {key})
+    for assignment in plan["assignments"]:
+        draft = assignment["episodes"][0]["drafts"][0]
+        assert draft["retry_entry_ids"] == [key] and not draft["committed"]
+    assert plan_new_entries(plan)["draft_entries"] == written
+
+
+def test_pre_routing_retry_only_targets_the_pending_topic():
+    from copy import deepcopy
+
+    from memos.project_dbs.postgres_writer import stable_entry_id
+    from tests.project_memory.helpers import plan_new_entries
+    from tests.project_memory.test_add_merge import plan_for
+
+    plan = plan_for({"kind": "decision", "content": "Use eight slots"})
+    first = plan["assignments"][0]
+    second = deepcopy(first)
+    second["topic"]["id"] = "second"
+    plan["assignments"].append(second)
+    # This job started before entry_routes existed. S4 already wrote the first copy.
+    first["episodes"][0]["drafts"][0]["committed"] = True
+    second["episodes"][0]["drafts"][0].update(
+        committed=False, committed_entry_ids=[stable_entry_id("decision", "topic:draft")]
+    )
+    change = plan_new_entries(plan)
+    written = change["draft_entries"]
+    (key,) = written["draft"]["entries"]
+    assert change["decision_batch"]["rows"][key]["topic_ids"] == ["second"]
+
+
+def test_unknown_write_failure_cannot_end_successfully(monkeypatch):
+    monkeypatch.setattr(
+        entries_module,
+        "commit_changeset",
+        lambda *a, **kw: {"topic_ids": [], "entries_failed": [{"entry_ids": ["missing"]}]},
+    )
+    result = AddResult(target=AddStage.DONE, data={"changeset": {}})
+    _step(EntryStep).write(Mock(), None, _job(), result)
+    assert result.error["reason"] == "PREPARE_FAILED"
+
+
+def test_repair_of_unbound_episode_discards_stale_assignment_for_s3():
+    draft = {"draft_id": "d", "kind": "decision", "content": "before", "quote": "before"}
+    job = _job(
+        stage=AddStage.EXTRACT,
+        space_id="s",
+        drafts=[JsonPart.model_validate(draft)],
+        organize_result=JsonPart.model_validate(
+            {
+                "topic_plan": {
+                    "attachment": {"owner": "episode"},
+                    "assignments": [
+                        {
+                            "topic": {"id": "gone"},
+                            "episodes": [{"id": "episode", "drafts": [draft]}],
+                        }
+                    ],
+                },
+                "retry": {"round": 1, "drafts": [{"draft_id": "d", "reason": "quote_not_found"}]},
+            }
+        ),
+    )
+    step = _step(ExtractStep, RepairHub({"draft": {"content": "new"}}))
+    step.store.load_episode.return_value = {"id": "episode", "space_id": "s", "topic_ids": []}
+    result = step.work(job)
+    assert result.target == AddStage.ORGANIZE_TOPICS
+    assert "topic_plan" not in job.organize_result.model_dump()
+    assert job.drafts[0].content == "new"
+
+
+def test_repair_missing_source_is_not_silently_completed():
+    job = _job(
+        stage=AddStage.EXTRACT,
+        organize_result=JsonPart.model_validate(
+            {"topic_plan": {"assignments": []}, "retry": {"drafts": [{"draft_id": "missing"}]}}
+        ),
+    )
+    result = _step(ExtractStep).work(job)
+    assert result.error["reason"] == "PREPARE_FAILED"

@@ -122,14 +122,14 @@ def test_group_backends_are_selected_by_scope():
     merge = FakeJev({"a": NO})
     hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": segment, "merge.decision": merge})
     assert hub.judge("episode.switch", {}, {"a": {"type": "noul"}})["a"].value == YES
-    assert hub.judge("dec.same_object", {}, {"a": {"type": "noul"}})["a"].value == NO
+    assert hub.judge("dec.retained", {}, {"a": {"type": "noul"}})["a"].value == NO
     assert segment.calls[0][0] == "episode.switch"
-    assert merge.calls[0][0] == "dec.same_object"
+    assert merge.calls[0][0] == "dec.retained"
 
 
 def test_an_unconfigured_group_uses_the_llm():
     hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": FakeJev({})})
-    assert hub.judge("dec.same_object", {}, {"a": {"type": "noul"}})["a"].value == YES
+    assert hub.judge("dec.retained", {}, {"a": {"type": "noul"}})["a"].value == YES
 
 
 def test_jev_only_hub_fails_a_group_question_without_an_llm():
@@ -195,7 +195,7 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
         "怪": {"type": "choice", "criteria": {"a": {}, "b": {}}},
         "坏": {"type": "choice", "criteria": {"a": {}, "b": {}}},
     }
-    out = backend.answer("dec.same_object", {"s": 1}, questions)
+    out = backend.answer("dec.retained", {"s": 1}, questions)
     assert {k: v.value for k, v in out.items()} == {
         "高": YES,
         "低": NO,
@@ -211,7 +211,7 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
     assert out["怪"].confidence is None
     [(url, body, headers, timeout)] = recorded
     assert url == "https://jev.invalid/judge"
-    assert body["model"] == "jev-1" and body["scope"] == "dec.same_object"
+    assert body["model"] == "jev-1" and body["scope"] == "dec.retained"
     assert body["questions"] == questions
     assert headers["Authorization"] == "Bearer k"
     assert timeout == 3.0
@@ -311,3 +311,34 @@ def test_noul_fallback_is_chosen_by_the_caller(default):
     assert not answered_yes(answers, NO, default=default)
     assert answered_yes(answers, UNSURE, default=default) is default
     assert answered_yes(answers, "missing", default=default) is default
+
+
+@pytest.mark.parametrize(
+    ("answers", "valid"),
+    [
+        ({"a": {"choice": "reject"}, "b": {"choice": "unsure"}}, True),
+        ({"a": {"choice": "reject"}}, False),
+        ({"a": {"choice": ["reject"]}, "b": "reject"}, False),
+        ({"a": {"choice": "same_goal", "confidence": "high"}, "b": "reject"}, False),
+    ],
+)
+def test_topic_jev_http_is_one_strict_batch(monkeypatch, answers, valid):
+    from unittest.mock import Mock
+
+    from memos.project_memory import judge
+    from memos.project_memory.add_algorithm import _choose_topics
+
+    post = Mock()
+    post.return_value.json.return_value = {"answers": answers}
+    monkeypatch.setattr(judge.requests, "post", post)
+    llm = FakeLLM({"attachments": []})
+    hub = ModelHub(llm, JevBackend("https://jev.invalid/judge"))
+    topics = [{"id": key, "deliverable": "report"} for key in "ab"]
+    if not valid:
+        with pytest.raises(ModelError):
+            _choose_topics(hub, {}, topics)
+    else:
+        assert _choose_topics(hub, {}, topics) == []
+    post.assert_called_once()
+    assert set(post.call_args.kwargs["json"]["questions"]) == {"a", "b"}
+    assert not llm.calls
