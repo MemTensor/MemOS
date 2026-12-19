@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
         const known = this.store.row('SELECT cwd FROM sessions WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId);
         const parent = typeof input.parentNativeSessionId === 'string' ? this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', input.agentType, input.parentNativeSessionId) : undefined;
         this.store.db.prepare('INSERT OR IGNORE INTO create_hosts(agentType,nativeSessionId,cwd,parentNativeSessionId) VALUES(?,?,?,?)')
-            .run(input.agentType, input.nativeSessionId, String(known?.cwd ?? parent?.cwd ?? resolve(input.cwd)), input.parentNativeSessionId ?? null);
+            .run(input.agentType, input.nativeSessionId, String(parent?.cwd ?? known?.cwd ?? resolve(input.cwd)), input.parentNativeSessionId ?? null);
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId)!;
         const key = input.nativeTurnId ?? input.turnKey;
         if (input.event === 'turn-start') {

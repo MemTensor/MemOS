@@ -4,8 +4,8 @@ import fs, { mkdtemp, readFile, readdir, rm, lstat, stat, symlink, writeFile, mk
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { installAdapter, uninstallAdapter, updateInstalledAdapters, adapterInstalled, listInstalledAgents } from '../../src/adapters/installer.ts';
-import { profiles, getProfile } from '../../src/adapters/registry.ts';
+import { installAdapter, uninstallAdapter, deployAdapters, adapterInstalled, listInstalledAgents, listAgents } from '../../src/adapters/installer.ts';
+import { profiles, getProfile, defaultAdapterIds } from '../../src/adapters/registry.ts';
 import { hookEvents } from '../../src/adapters/_shared/hooks.ts';
 import { createHash } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
@@ -77,9 +77,11 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
 
 // deploy
 {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
   interface InstalledFile { path: string; hash: string }
   interface Manifest {
     installed?: boolean;
+    pluginVersion?: string;
     skillFile?: string;
     skillHash?: string;
     skillFiles?: InstalledFile[];
@@ -88,9 +90,13 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     entries?: Record<string, unknown>;
   }
 
-  async function fixture(t: test.TestContext) {
+  async function fixture(t: test.TestContext, commands = ['codex']) {
     const home = await mkdtemp(join(tmpdir(), 'pm-deploy-'));
-    t.after(() => rm(home, { recursive: true, force: true }));
+    const bin = join(home, 'bin'), previousPath = process.env.PATH;
+    await mkdir(bin);
+    for (const command of commands) await writeFile(join(bin, command), `#!/bin/sh\nprintf '%s\\n' '${command} ${command === 'dsh' ? '0.2.2-rc.4' : command === 'agent' ? '2026.12.03-a123456' : '0.149.0'}'\n`, { mode: 0o755 });
+    process.env.PATH = bin;
+    t.after(async () => { process.env.PATH = previousPath; await rm(home, { recursive: true, force: true }); });
     return { home, cwd: home };
   }
   const manifestPath = (home: string, id: string) => join(home, '.memos-project-memory/adapters', `${id}.json`);
@@ -99,7 +105,9 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     return JSON.parse(await readFile(manifestPath(home, id), 'utf8'));
   }
   async function saveManifest(home: string, id: string, manifest: Manifest) {
-    await writeFile(manifestPath(home, id), JSON.stringify(manifest, null, 2) + '\n');
+    const path = manifestPath(home, id);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify(manifest, null, 2) + '\n');
   }
   async function makeOld(home: string, id: string, suffix = '/memos-kb/SKILL.md') {
     const manifest = await readManifest(home, id);
@@ -113,34 +121,334 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     return { manifest, path: file.path, expected };
   }
 
-  test('deployment updates only recorded active adapters and never installs detected or uninstalled profiles', async t => {
+  test('deployment removes non-default integrations and reconnects an uninstalled default host', async t => {
     const options = await fixture(t);
-    await installAdapter('claude-code', options);
+    await installAdapter('qwen-code', options);
+    const nonDefault = await readManifest(options.home, 'qwen-code');
+    const config = JSON.parse(await readFile(nonDefault.configPath!, 'utf8'));
+    config.userSetting = 'keep';
+    await writeFile(nonDefault.configPath!, JSON.stringify(config));
+    await writeFile(join(options.home, '.qwen/skills/other-skill.txt'), 'user-content');
     await saveManifest(options.home, 'codex-cli', { installed: false });
-    const result = await updateInstalledAdapters(options);
-    assert.deepEqual(result.map(item => ({ id: item.id, status: item.status })), [{ id: 'claude-code', status: 'unchanged' }]);
-    await assert.rejects(stat(join(options.home, '.codex')), { code: 'ENOENT' });
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'uninstalled');
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated', JSON.stringify(results));
+    assert.equal(results.find(item => item.id === 'deepseek-harness')?.status, 'skipped');
+    await assert.rejects(readManifest(options.home, 'qwen-code'), { code: 'ENOENT' });
+    assert.equal(JSON.parse(await readFile(nonDefault.configPath!, 'utf8')).userSetting, 'keep');
+    assert.deepEqual(JSON.parse(await readFile(nonDefault.configPath!, 'utf8')).hooks, {});
+    assert.equal(JSON.parse(await readFile(join(options.home, '.qwen/settings.json'), 'utf8')).mcpServers?.memos, undefined);
+    for (const file of nonDefault.skillFiles!) await assert.rejects(readFile(file.path), { code: 'ENOENT' });
+    assert.equal(await readFile(join(options.home, '.qwen/skills/other-skill.txt'), 'utf8'), 'user-content');
     await assert.rejects(stat(join(options.home, '.cursor')), { code: 'ENOENT' });
-    assert.deepEqual(await readManifest(options.home, 'codex-cli'), { installed: false });
+    assert.ok(await readFile(join(options.home, '.codex/hooks.json')));
+  });
+
+  test('default deployment detects only the configured targets and installs complete Skills and MCP on the first run', async t => {
+    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn']);
+    assert.equal(new Set(defaultAdapterIds).size, defaultAdapterIds.length);
+    for (const commands of [[], ['codex'], ['dsh'], ['codex', 'dsh']]) await t.test(commands.join('+') || 'neither host', async t => {
+      const options = await fixture(t, commands);
+      const results = await deployAdapters(options);
+      assert.equal(results.length, defaultAdapterIds.length);
+      for (const id of defaultAdapterIds) {
+        const profile = getProfile(id), present = commands.includes(profile.command);
+        assert.equal(results.find(item => item.id === id)?.status, present ? 'updated' : 'skipped');
+        if (!present) { await assert.rejects(readManifest(options.home, id), { code: 'ENOENT' }); continue; }
+        const manifest = await readManifest(options.home, id) as any;
+        assert.equal(manifest.mcp.status, 'configured');
+        const config = manifest.codexConfig ?? manifest.mcpConfig;
+        assert.ok((await readFile(config.path, 'utf8')).includes(id));
+        for (const name of ['memos-memory', 'memos-space', 'memos-kb', 'memos-admin']) {
+          assert.equal(await readFile(join(options.home, profile.skillPath, name, 'SKILL.md'), 'utf8'), await readFile(join(root, 'skills', name, 'SKILL.md'), 'utf8'));
+        }
+      }
+    });
+  });
+
+  test('Cursor migrates once at 3564be9, preserving user hooks and rejecting malformed JSON', async t => {
+    const options = await fixture(t, ['agent']), {home} = options;
+    const path = join(home,'.cursor/hooks.json');
+    await mkdir(dirname(path), {recursive:true});
+    await writeFile(path,'{broken');
+    await assert.rejects(installAdapter('cursor-cli',options));
+    assert.equal(await readFile(path,'utf8'),'{broken');
+    await writeFile(path,' \n');
+    await installAdapter('cursor-cli',options);
+    const config = JSON.parse(await readFile(path,'utf8'));
+    assert.equal(config.hooks.beforeMCPExecution.length, 1);
+    assert.match(config.hooks.beforeMCPExecution[0].command, /cursor-cli.*beforeMCPExecution/);
+    config.hooks.stop.push({command:'custom'});
+    await writeFile(path,JSON.stringify(config));
+    for(const version of ['2026.12.04-3564be9','2026.12.05-0123456','grok 2.0.21 [unified]']) {
+      await writeFile(join(home,'bin/agent'), '#!/bin/sh\necho "'+version+'"\n');
+      const results=await deployAdapters(options);
+      assert.ok(['updated','unchanged'].includes(results.find(x=>x.id==='grok-build')!.status), JSON.stringify(results));
+      await assert.rejects(readManifest(home,'cursor-cli'),{code:'ENOENT'});
+      await assert.rejects(installAdapter('cursor-cli',options),/Grok/);
+      assert.deepEqual(JSON.parse(await readFile(path,'utf8')).hooks.stop,[{command:'custom'}]);
+    }
+  });
+
+  test('Viewer reports the Cursor date boundary and prefers a separate legacy CLI alongside Grok', async t => {
+    const options = await fixture(t, ['agent', 'grok', 'cursor-agent']);
+    const bin = join(options.home, 'bin');
+    await writeFile(join(bin, 'grok'), '#!/bin/sh\necho "grok 2.0.21 [unified]"\n');
+    await writeFile(join(bin, 'agent'), '#!/bin/sh\necho "grok 2.0.21 [unified]"\n');
+    for (const [version, support] of [
+      ['2026.11.22-e9042b2', 'range-matched'], ['2026.12.03-fffffff', 'range-matched'],
+      ['2026.12.04-0000000', 'incompatible'], ['2026.12.04-3564be9', 'incompatible'],
+      ['2026.12.05-0123456', 'incompatible'],
+    ]) {
+      await writeFile(join(bin, 'cursor-agent'), '#!/bin/sh\necho "' + version + '"\n');
+      const list = await listAgents(options);
+      const cursor = list.find(agent => agent.id === 'cursor-cli');
+      assert.ok(cursor?.detected, version);
+      assert.equal(cursor.version, version);
+      assert.equal(cursor.versionBefore, '2026.12.04');
+      assert.equal(cursor.support, support);
+      assert.equal(list.find(agent => agent.id === 'grok-build')?.version, 'grok 2.0.21 [unified]');
+    }
+    await rm(join(bin, 'agent'));
+    await rm(join(bin, 'cursor-agent'));
+    assert.equal((await listAgents(options)).some(agent => agent.id === 'cursor-cli'), false);
+  });
+
+  test('Viewer overlaps independent probes and checks both OpenCode profiles once per listing', async t => {
+    const options = await fixture(t, ['grok', 'opencode']);
+    const bin = join(options.home, 'bin'), log = join(bin, 'probes');
+    await writeFile(join(bin, 'grok'), `#!/bin/sh
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  if [ -f "${log}" ]; then echo "grok 2.0.21 [unified]"; exit 0; fi
+  /bin/sleep 0.1
+done
+exit 1
+`);
+    for (const [index, version] of ['1.19.5', '2.3.2'].entries()) {
+      await writeFile(join(bin, 'opencode'), `#!/bin/sh\necho probe >> "${log}"\necho "${version}"\n`);
+      const rows = await listAgents({ ...options, defaultsOnly: true });
+      assert.equal(await readFile(log, 'utf8'), 'probe\n'.repeat(index + 1));
+      assert.equal(rows.find(row => row.id === 'grok-build')?.detected, true);
+      const openCode = rows.filter(row => row.command === 'opencode');
+      assert.deepEqual(openCode.map(row => row.version), [version, version]);
+      assert.deepEqual(openCode.map(row => row.support), index === 0
+        ? ['version-matched', 'unverified'] : ['unverified', 'version-matched']);
+    }
+  });
+
+  test('unified aliases are probed once and never offered as a second installation',async t=>{
+    const options=await fixture(t,['agent']),bin=join(options.home,'bin');
+    const log=join(options.home,'probes');
+    await writeFile(join(bin,'agent'),'#!/bin/sh\necho probe >> "'+log+'"\necho "grok 2.0.21 [unified]"\n');
+    for(const alias of ['cursor-agent','grok'])await symlink('agent',join(bin,alias));
+    const list=await listAgents({home:options.home});
+    assert.equal(await readFile(log,'utf8'),'probe\n');
+    assert.equal(list.find(agent=>agent.id==='cursor-cli')?.support,'incompatible');
+    await assert.rejects(installAdapter('cursor-cli', options), /Grok/);
+    assert.equal(list.find(agent=>agent.id==='grok-build')?.detected,true);
+  });
+
+  test('an unsuccessful Grok migration retains legacy ownership',async t=>{
+    const options=await fixture(t,['agent']);
+    await installAdapter('cursor-cli',options);
+    await writeFile(join(options.home,'bin/agent'),'#!/bin/sh\necho "grok 2.0.21 [unified]"\n');
+    await mkdir(join(options.home,'.grok/hooks'),{recursive:true});
+    await writeFile(join(options.home,'.grok/hooks/memos-project-memory.json'),'{broken');
+    const results=await deployAdapters(options);
+    assert.equal(results.find(r=>r.id==='grok-build')?.status,'failed');
+    assert.ok(await readManifest(options.home,'cursor-cli'));
+  });
+
+  test('new defaults install their host integration, complete Skills and MCP without changing the list', async t => {
+    for (const id of ['claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent']) await t.test(id, async t => {
+      const profile = getProfile(id), options = await fixture(t, [profile.command]);
+      if (id.startsWith('opencode-')) await writeFile(join(options.home, 'bin/opencode'), `#!/bin/sh\nprintf '%s\\n' '${id === 'opencode-v1' ? '1.19.5' : '2.0.26'}'\n`, { mode: 0o755 });
+      const results = await deployAdapters(options);
+      assert.equal(results.find(item => item.id === id)?.status, 'updated', JSON.stringify(results));
+      assert.ok(!results.some(item => item.status === 'failed'), JSON.stringify(results));
+      const record = await readManifest(options.home, id) as any;
+      assert.equal(record.mcp.status, 'configured');
+      for (const name of ['memos-memory', 'memos-space', 'memos-kb', 'memos-admin']) assert.equal(await readFile(join(options.home, profile.skillPath, name, 'SKILL.md'), 'utf8'), await readFile(join(root, 'skills', name, 'SKILL.md'), 'utf8'));
+      if (id.startsWith('opencode-')) {
+        const other = id === 'opencode-v1' ? 'opencode-v2' : 'opencode-v1';
+        assert.equal(results.find(item => item.id === other)?.status, 'skipped');
+        await assert.rejects(readManifest(options.home, other), { code: 'ENOENT' });
+        assert.equal(results.length, defaultAdapterIds.length);
+        assert.equal((await deployAdapters(options)).find(item => item.id === id)?.status, 'unchanged');
+      }
+    });
+  });
+
+  test('deployment neither probes Antigravity nor removes a manual installation', async t => {
+    const options = await fixture(t, ['agy']);
+    const marker = join(options.home, 'probed');
+    await writeFile(join(options.home, 'bin/agy'), `#!/bin/sh\necho probed > "${marker}"\n`);
+    const id = 'antigravity-cli';
+    assert.ok(!(await deployAdapters(options)).some(result => result.id === id));
+    await assert.rejects(stat(join(options.home, '.gemini')), { code: 'ENOENT' });
+    await installAdapter(id, options);
+    const manifest = await readManifest(options.home, id);
+    const hooks = await readFile(manifest.configPath!, 'utf8');
+    assert.ok(!(await deployAdapters(options)).some(result => result.id === id));
+    assert.deepEqual(await readManifest(options.home, id), manifest);
+    assert.equal(await readFile(manifest.configPath!, 'utf8'), hooks);
+    await assert.rejects(stat(marker), { code: 'ENOENT' });
+  });
+
+  test('unsupported OpenCode major versions leave both integrations untouched', async t => {
+    const options = await fixture(t, ['opencode']);
+    await writeFile(join(options.home, 'bin/opencode'), "#!/bin/sh\nprintf '%s\\n' 'opencode 3.0.0'\n", { mode: 0o755 });
+    const results = await deployAdapters(options);
+    for (const id of ['opencode-v1', 'opencode-v2']) {
+      assert.equal(results.find(item => item.id === id)?.status, 'skipped');
+      await assert.rejects(readManifest(options.home, id), { code: 'ENOENT' });
+    }
+  });
+
+  test('desktop defaults configure QwenWork automatically and install Doubao Skills without MCP', { skip: process.platform !== 'darwin' }, async t => {
+    const options = await fixture(t, ['codex']);
+    await writeFile(join(options.home, 'bin/plutil'), "#!/bin/sh\nprintf '%s\\n' '2.3.4'\n", { mode: 0o755 });
+    let results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'doubao-work')?.status, 'updated');
+    assert.equal((await readManifest(options.home, 'doubao-work') as any).mcp, undefined);
+    assert.equal(results.find(item => item.id === 'qwenwork-cn')?.status, 'updated');
+    assert.ok(await readFile(join(options.home, '.qwenworkcn/skills/memos-memory/SKILL.md')));
+    assert.equal((await readManifest(options.home, 'qwenwork-cn') as any).mcpConfig.path, join(options.home, '.qwenworkcn/mcp.json'));
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+    await uninstallAdapter('qwenwork-cn', options);
+    const skillDirectory = join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills');
+    await installAdapter('qwenwork-cn', { ...options, skillDirectory });
+    results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwenwork-cn')?.status, 'unchanged');
+    assert.equal((await readManifest(options.home, 'qwenwork-cn') as any).mcpConfig.path, join(skillDirectory, '../mcp.json'));
+  });
+
+  test('extending the default list alone enables another detected registered host', async t => {
+    const options = await fixture(t, ['qwen']);
+    defaultAdapterIds.push('qwen-code');
+    t.after(() => { defaultAdapterIds.pop(); });
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'updated');
+    assert.equal((await readManifest(options.home, 'qwen-code') as any).mcp.status, 'configured');
+  });
+
+  test('a failed non-default uninstall is reported while independent default installations continue', async t => {
+    const options = await fixture(t);
+    await installAdapter('qwen-code', options);
+    const configPath = join(options.home, '.qwen/settings.json');
+    const config = JSON.parse(await readFile(configPath, 'utf8'));
+    config.mcpServers.memos.command = 'edited-user-command';
+    const edited = JSON.stringify(config);
+    await writeFile(configPath, edited);
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'failed');
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+    assert.equal(await readFile(configPath, 'utf8'), edited);
+    assert.ok(await readManifest(options.home, 'qwen-code'));
+  });
+
+  test('a failing host version command is reported rather than mistaken for an absent host', async t => {
+    const options = await fixture(t, ['codex', 'dsh']);
+    await writeFile(join(options.home, 'bin/codex'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'failed');
+    assert.equal(results.find(item => item.id === 'deepseek-harness')?.status, 'updated');
+  });
+
+  test('non-default shared ownership is removed before refreshing the remaining default Skills', async t => {
+    const options = await fixture(t);
+    await installAdapter('codex-cli', options);
+    const old = await makeOld(options.home, 'codex-cli');
+    await saveManifest(options.home, 'qwen-code', { installed: true, skillFiles: old.manifest.skillFiles });
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'uninstalled');
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+    await assert.rejects(readManifest(options.home, 'qwen-code'), { code: 'ENOENT' });
+    assert.equal(await readFile(old.path, 'utf8'), old.expected);
+  });
+
+  test('failed uninstall retains shared ownership and prevents overwriting its files while unrelated deployment continues', async t => {
+    const options = await fixture(t, ['codex', 'dsh']);
+    await installAdapter('codex-cli', options);
+    const old = await makeOld(options.home, 'codex-cli');
+    const path = join(options.home, 'non-default-mcp.json');
+    const manifest = { installed: true, skillFiles: old.manifest.skillFiles, mcpConfig: { agentType: 'qwen-code', path, format: 'json', keys: ['mcpServers', 'memos'], entry: { command: 'original' } } };
+    await saveManifest(options.home, 'qwen-code', manifest);
+    await writeFile(path, JSON.stringify({ mcpServers: { memos: { command: 'modified' } } }));
+    const before = await readFile(old.path, 'utf8');
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'failed');
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'failed');
+    assert.equal(results.find(item => item.id === 'deepseek-harness')?.status, 'updated');
+    assert.equal(await readFile(old.path, 'utf8'), before);
+    assert.deepEqual(await readManifest(options.home, 'qwen-code'), manifest);
+  });
+
+  test('a default installation rollback preserves its old files and another default host still installs', async t => {
+    const options = await fixture(t, ['codex', 'dsh']);
+    await installAdapter('codex-cli', options);
+    const old = await makeOld(options.home, 'codex-cli');
+    const path = manifestPath(options.home, 'codex-cli');
+    const before = await readFile(path, 'utf8');
+    const target = await fs.realpath(path);
+    const rename = fs.rename; let injected = false;
+    const mock = t.mock.method(fs, 'rename', async (...args: Parameters<typeof fs.rename>) => {
+      if ([path, target].includes(String(args[1])) && !injected) { injected = true; throw new Error('fixture deployment publication failed'); }
+      return rename(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const results = await deployAdapters(options);
+      assert.equal(injected, true);
+      assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'failed');
+      assert.equal(results.find(item => item.id === 'deepseek-harness')?.status, 'updated');
+      assert.equal(await readFile(path, 'utf8'), before);
+      assert.equal(await readFile(old.path, 'utf8'), 'Previously installed MemOS skill.\n');
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+
+  test('unknown recorded adapters are reported and retained rather than silently deleted', async t => {
+    const options = await fixture(t);
+    const manifest = { installed: true, files: [] };
+    await saveManifest(options.home, 'retired-agent', manifest);
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'retired-agent')?.status, 'failed');
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+    assert.deepEqual(await readManifest(options.home, 'retired-agent'), manifest);
+  });
+
+  test('automatic removal archives user-modified Skills and removes their active entry points', async t => {
+    const options = await fixture(t, []);
+    await installAdapter('qwen-code', options);
+    const manifest = await readManifest(options.home, 'qwen-code');
+    const path = manifest.skillFiles![0]!.path;
+    await writeFile(path, 'User-modified Skill');
+    const results = await deployAdapters(options);
+    const removed = results.find(item => item.id === 'qwen-code');
+    assert.equal(removed?.status, 'uninstalled');
+    const backup = join(dirname(path), `SKILL-${manifest.pluginVersion}-customized.md`);
+    assert.ok(removed?.instructions?.some(message => message.includes(backup)));
+    await assert.rejects(lstat(path), { code: 'ENOENT' });
+    assert.equal(await readFile(backup, 'utf8'), 'User-modified Skill');
   });
 
   test('repeated deployment keeps files, install records and hook entries unchanged', async t => {
     const options = await fixture(t);
-    await installAdapter('claude-code', options);
-    await makeOld(options.home, 'claude-code');
-    assert.equal((await updateInstalledAdapters(options))[0]?.status, 'updated');
-    const current = await readManifest(options.home, 'claude-code');
-    const paths = [manifestPath(options.home, 'claude-code'), current.configPath!, ...current.skillFiles!.map(file => file.path)];
+    await installAdapter('codex-cli', options);
+    await makeOld(options.home, 'codex-cli');
+    assert.equal((await deployAdapters(options)).find(item => item.id === 'codex-cli')?.status, 'updated');
+    const current = await readManifest(options.home, 'codex-cli');
+    const paths = [manifestPath(options.home, 'codex-cli'), current.configPath!, ...current.skillFiles!.map(file => file.path)];
     const before = await Promise.all(paths.map(async path => ({ text: await readFile(path, 'utf8'), mtime: (await stat(path, { bigint: true })).mtimeNs })));
-    assert.equal((await updateInstalledAdapters(options))[0]?.status, 'unchanged');
+    assert.equal((await deployAdapters(options)).find(item => item.id === 'codex-cli')?.status, 'unchanged');
     const after = await Promise.all(paths.map(async path => ({ text: await readFile(path, 'utf8'), mtime: (await stat(path, { bigint: true })).mtimeNs })));
     assert.deepEqual(after, before);
   });
 
   test('deployment removes retired owned hook events while preserving unrelated hooks and settings', async t => {
     const options = await fixture(t);
-    await installAdapter('claude-code', options);
-    const manifest = await readManifest(options.home, 'claude-code');
+    await installAdapter('codex-cli', options);
+    const manifest = await readManifest(options.home, 'codex-cli');
     const config = JSON.parse(await readFile(manifest.configPath!, 'utf8'));
     const retired = { hooks: [{ type: 'command', command: 'old-memos-hook' }] };
     const userHook = { hooks: [{ type: 'command', command: 'my-own-hook' }] };
@@ -148,30 +456,30 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     config.hooks.RetiredMemOSEvent = [retired, userHook];
     config.userSetting = 'keep';
     await writeFile(manifest.configPath!, JSON.stringify(config));
-    await saveManifest(options.home, 'claude-code', manifest);
+    await saveManifest(options.home, 'codex-cli', manifest);
 
-    assert.equal((await updateInstalledAdapters(options))[0]?.status, 'updated');
+    assert.equal((await deployAdapters(options)).find(item => item.id === 'codex-cli')?.status, 'updated');
     const current = JSON.parse(await readFile(manifest.configPath!, 'utf8'));
     assert.deepEqual(current.hooks.RetiredMemOSEvent, [userHook]);
     assert.equal(current.userSetting, 'keep');
-    assert.ok(!Object.hasOwn((await readManifest(options.home, 'claude-code')).entries!, 'RetiredMemOSEvent'));
+    assert.ok(!Object.hasOwn((await readManifest(options.home, 'codex-cli')).entries!, 'RetiredMemOSEvent'));
   });
 
   test('retired Skill symlinks are removed without touching their external targets', async t => {
     const options = await fixture(t);
-    await installAdapter('claude-code', options);
+    await installAdapter('qwen-code', options);
     await installAdapter('codex-cli', options);
-    const old = await makeOld(options.home, 'claude-code');
-    await makeOld(options.home, 'codex-cli');
+    const old = await makeOld(options.home, 'codex-cli');
     const target = join(options.home, 'user-original.txt');
     await writeFile(target, 'old-owned');
     const links = [join(dirname(old.path), 'retired-link.md'), join(dirname(old.path), 'retired-broken-link.md')];
     await symlink(target, links[0]!);
     await symlink(join(options.home, 'absent-target.txt'), links[1]!);
     old.manifest.skillFiles!.push(...links.map(path => ({ path, hash: hash('old-owned') })));
-    await saveManifest(options.home, 'claude-code', old.manifest);
-    const results = await updateInstalledAdapters(options);
-    assert.ok(results.every(result => result.status === 'updated'), JSON.stringify(results));
+    await saveManifest(options.home, 'codex-cli', old.manifest);
+    const results = await deployAdapters(options);
+    assert.equal(results.find(item => item.id === 'qwen-code')?.status, 'uninstalled');
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
     assert.equal(await readFile(target, 'utf8'), 'old-owned');
     for (const link of links) {
       await assert.rejects(lstat(link), { code: 'ENOENT' });
@@ -264,7 +572,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   async function put(path: string, text: string | Buffer) { await fs.mkdir(dirname(path), { recursive: true }); await fs.writeFile(path, text); }
   async function memosEntries(root: string) { return (await fs.readdir(root)).filter(name => name === 'memos' || name.startsWith('memos-')).sort(); }
 
-  test('repair fully replaces the four Skills and removes unrecorded legacy Skills and extra files', async t => {
+  test('repair replaces active Skills and archives customized current and unrecorded legacy entries', async t => {
     const f = await fixture(t);
     await put(join(f.root, 'memos-cloud-server/SKILL.md'), 'old standalone cloud Skill');
     await put(join(f.root, 'memos-cloud-server/__pycache__/old.pyc'), Buffer.from([0xff, 0, 0x80]));
@@ -273,14 +581,16 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     await put(join(f.root, 'memos-space/old-helper.py'), 'obsolete helper');
     await put(join(f.root, 'other-skill/SKILL.md'), 'unrelated user Skill');
     await installAdapter('codex-cli', { home: f.home });
-    assert.deepEqual(await memosEntries(f.root), names);
+    assert.deepEqual(await memosEntries(f.root), [...names, 'memos-cloud-server'].sort());
+    await assert.rejects(lstat(join(f.root, 'memos-cloud-server/SKILL.md')), { code: 'ENOENT' });
+    assert.equal(await readFile(join(f.root, 'memos-cloud-server/SKILL-unknown-customized.md'), 'utf8'), 'old standalone cloud Skill');
     assert.equal(await fs.readFile(join(f.root, 'other-skill/SKILL.md'), 'utf8'), 'unrelated user Skill');
     for (const name of names) {
       assert.equal(await fs.readFile(join(f.root, name, 'SKILL.md'), 'utf8'), await fs.readFile(join(bundled, name, 'SKILL.md'), 'utf8'));
       assert.deepEqual((await fs.readdir(join(f.root, name, 'references'))).sort(), (await fs.readdir(join(bundled, name, 'references'))).sort());
     }
     await assert.rejects(fs.stat(join(f.root, 'memos-space/old-helper.py')), { code: 'ENOENT' });
-    assert.equal((await updateInstalledAdapters({ home: f.home }))[0]?.status, 'unchanged');
+    await installAdapter('codex-cli', { home: f.home });
   });
 
   test('a failed repair restores edited Skills, retired directories and binary files with the old manifest', async t => {
@@ -360,7 +670,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   }
 
   for (const id of ['deepseek-harness']) {
-    test(`${id} stays discoverable for repair and preserves subsequent user edits on uninstall`, async t => {
+    test(`${id} stays discoverable for repair and archives subsequent user edits on uninstall`, async t => {
       const options = await fixture(t), profile = getProfile(id);
       const installed = await installAdapter(id, options);
       const skill = installed.files.find(path => path.endsWith('/memos-memory/SKILL.md'))!;
@@ -379,7 +689,9 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
       await writeFile(skill, 'new user edit after repair');
       assert.equal(await isNativeInstalled(profile, options), false);
       await uninstallAdapter(id, options);
-      assert.equal(await readFile(skill, 'utf8'), 'new user edit after repair');
+      await assert.rejects(lstat(skill), { code: 'ENOENT' });
+      const version = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')).version;
+      assert.equal(await readFile(join(dirname(skill), `SKILL-${version}-customized-1.md`), 'utf8'), 'new user edit after repair');
       assert.equal(await adapterInstalled(profile, options), false);
     });
   }

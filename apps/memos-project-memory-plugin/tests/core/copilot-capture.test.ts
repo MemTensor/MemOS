@@ -89,6 +89,33 @@ test('Copilot tool cycles remain in one user round with complete tool results an
   assert.equal(f.service.store.rows('SELECT * FROM turns').length, 1);
 });
 
+test('Copilot reconciles a stale origin against the current interaction and restores native message times', async t => {
+  const f = await fixture(t);
+  await f.prompt('first'); f.answer('first'); await f.hook('agentStop', await f.stop());
+  await f.prompt('second', 'list spaces');
+  const native = f.rows.findLast(row => row.type === 'user.message')!;
+  f.add('assistant.turn_start', { turnId: '0', interactionId: 'second' });
+  f.add('assistant.message', { content: '', originatingMessageId: 'first', interactionId: 'second', turnId: '0',
+    toolRequests: [{ toolCallId: 'list', name: 'memos', arguments: { args: ['space', 'list'] } }] });
+  f.add('tool.execution_complete', { toolCallId: 'list', interactionId: 'second', result: { content: 'result' } });
+  f.add('assistant.turn_end', { turnId: '0' });
+  f.add('assistant.message', { content: 'done', originatingMessageId: 'first', interactionId: 'second' });
+  const stop = await f.stop();
+  const replay = await f.replay(stop);
+  assert.equal(replay.turnKey, 'userPromptTransformed:invocation:second');
+  assert.deepEqual(replay.records?.map(r => r.message?.role), ['user', 'assistant', 'tool', 'assistant']);
+  await f.hook('agentStop', stop);
+  assert.equal(f.service.store.rows('SELECT * FROM copilot_receipts').length, 0);
+  const saved = f.service.store.rows('SELECT message FROM traces ORDER BY id').map(r => JSON.parse(String(r.message)));
+  assert.equal(saved.filter(m => m.role === 'user').length, 2);
+  assert.equal(saved.find(m => m.id === 'second')?.chat_time, native.timestamp);
+  assert.deepEqual(saved.slice(-4).map(m => m.chat_time), replay.records?.map(r => (r.raw as { timestamp: string }).timestamp));
+  const answer = f.rows.findLast(row => row.type === 'assistant.message')!;
+  answer.data = { ...(answer.data as object), interactionId: 'first' };
+  await f.save();
+  await assert.rejects(f.replay(stop), /用户消息归属不匹配/);
+});
+
 test('Copilot uses native invocations for same-millisecond submissions and keeps pre-submit identity aligned with replay', async t => {
   const f = await fixture(t), timestamp = Date.now() + 100;
   await f.prompt('one', 'same question', timestamp); f.answer('one', 'first answer');

@@ -41,7 +41,8 @@ for (const reverse of [false, true]) test(`failed DSH batch layout emits one cal
   assert.equal(messages.filter(message => message.tool_call_id === callId).length, 1);
   for (const body of ['KEEP_QUESTION', 'KEEP_REASONING', 'KEEP_BODY', 'KEEP_RESULT', 'KEEP_FINAL_REASONING', 'KEEP_ANSWER'])
     assert.match(JSON.stringify(messages), new RegExp(body));
-  assert.equal(messages.length, 5);
+  assert.equal(messages.length, reverse ? 5 : 4);
+  if (!reverse) assert.equal(messages[1]!.tool_calls?.length,1);
   const wire = messageRequest('user', { id: 'session', agentType: 'deepseek-harness' }, 'space', messages).messages;
   assert.equal(calls(wire).length, 1);
   assert.ok(wire.filter(message => Array.isArray(message.tool_calls) && message.tool_calls.length).every(message => Array.isArray(message.content)));
@@ -57,4 +58,46 @@ test('different arguments on the same call ID are preserved as conflicting evide
   rows[2]!.raw = { type: 'tool/call', message: rows[2]!.message };
   assert.equal(calls(project(rows)).length, 2);
   assert.equal(calls(project(traces(), 'claude-code')).length, 2, 'other adapters keep their existing projection');
+});
+
+test('an assistant preserves prose, parallel calls, original ID and time through the cloud projection', () => {
+  const row = traces()[1]!;
+  const parts = row.message!.content as any[];
+  parts.push({type:'tool-call',id:'second',name:'read',arguments:{file:'a'}});
+  const original = structuredClone(row);
+  const result = project([row]);
+  assert.equal(result.length,1);
+  assert.equal(result[0]!.id,row.message!.id);
+  assert.equal(result[0]!.chat_time,row.message!.chat_time);
+  assert.equal(result[0]!.content,'KEEP_REASONING\nKEEP_BODY');
+  assert.deepEqual(result[0]!.tool_calls?.map((call:any)=>call.id),[callId,'second']);
+  const wire = messageRequest('user',{id:'session',agentType:'deepseek-harness'},'space',result).messages;
+  assert.deepEqual(wire[0]!.content,[{type:'text',text:result[0]!.content}]);
+  assert.deepEqual(wire[0]!.tool_calls,result[0]!.tool_calls);
+  assert.deepEqual(row,original);
+});
+
+test('raw text results lose only redundant wrappers, with metadata and errors preserved',()=>{
+  const text=JSON.stringify({messages:['a"b','c\\d']});
+  const result=(content:unknown[],extra={})=>{
+    const message={role:'tool',tool_call_id:callId,content,...extra};
+    return project([{...traces()[3]!,raw:{message},message}])[0]!;
+  };
+  const block={type:'text',text};
+  assert.equal(result([block]).content,text);
+  assert.equal(result([block]).tool_call_id,callId);
+  assert.equal(result([block,block]).content,JSON.stringify([block,block]));
+  assert.equal(result([{...block,annotations:{priority:1}}]).content,JSON.stringify([{...block,annotations:{priority:1}}]));
+  assert.deepEqual(JSON.parse(String(result([block],{isError:true}).content)),{is_error:true,content:[block]});
+});
+
+test('interleaved calls keep execution order and separate host messages never coalesce',()=>{
+  const row=traces()[1]!;
+  const parts=row.message!.content as any[];
+  parts.push({type:'text',text:'next'},{type:'tool-call',id:'last',name:'finish',arguments:{}});
+  const messages=project([row,traces()[4]!]);
+  assert.deepEqual(messages.map(m=>[m.content,(m.tool_calls?.[0] as any)?.id]),[
+    ['KEEP_REASONING\nKEEP_BODY',callId],['next','last'],['KEEP_FINAL_REASONING\nKEEP_ANSWER',undefined]
+  ]);
+  assert.equal(new Set(messages.map(m=>m.id)).size,3);
 });

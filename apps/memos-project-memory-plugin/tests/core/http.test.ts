@@ -1,7 +1,8 @@
+import { LOCAL_API_VERSION } from '../../src/runtime/revision.ts';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PluginService, configureAgent } from '../helpers/configured-service.ts';
@@ -9,6 +10,7 @@ import { createLocalServer } from '../../src/server/http.ts';
 import { request, createServer, type Server } from 'node:http';
 import { PluginService as ProductionPluginService } from '../../src/server/service.ts';
 import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
+import { defaultAdapterIds } from '../../src/adapters/registry.ts';
 
 // http
 {
@@ -24,13 +26,13 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
    });
    const address = server.address();
    assert.ok(address && typeof address !== 'string');
-   return { service, base: `http://127.0.0.1:${address.port}` };
+   return { service, dir, base: `http://127.0.0.1:${address.port}` };
   }
 
   test('local API exposes config safely, creates projects, and rejects cross-origin mutations',async t=>{
    const { base } = await fixture(t);
    const health=await (await fetch(base+'/api/health')).json() as any;
-   assert.equal(health.apiVersion,15);assert.equal(health.pid,process.pid);assert.equal(typeof health.runtimeRevision,'string');assert.ok(health.runtimeRevision.length>0);
+   assert.equal(health.apiVersion,LOCAL_API_VERSION);assert.equal(health.pid,process.pid);assert.equal(typeof health.runtimeRevision,'string');assert.ok(health.runtimeRevision.length>0);
    let response=await fetch(base+'/api/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({apiKey:'private-value'})});const config=await response.json() as any;assert.equal(config.keyConfigured,true);assert.equal(config.apiKey,undefined);assert.equal(config.apiKeyLength,13);
    response=await fetch(base+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Demo',root:'/demo'})});assert.equal(response.status,200);
    response=await fetch(base+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://evil.example'},body:JSON.stringify({name:'Other',root:'/other'})});assert.equal(response.status,403);
@@ -38,6 +40,86 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
    assert.equal((await fetch(base+'/')).status,200);
    const translations=await fetch(base+'/i18n.js');assert.equal(translations.status,200);assert.match(translations.headers.get('content-type')??'',/javascript/);
    assert.equal((await fetch(base+'/unknown.js')).status,404);
+  });
+
+  test('Viewer can request only default integrations without narrowing the full adapter list', async t => {
+   const { base, dir } = await fixture(t);
+   const { PATH, HOME } = process.env;
+   t.after(() => {
+    if (PATH === undefined) delete process.env.PATH; else process.env.PATH = PATH;
+    if (HOME === undefined) delete process.env.HOME; else process.env.HOME = HOME;
+   });
+   process.env.HOME = process.env.PATH = dir;
+   const ids = async (query: string) => {
+    const agents = await (await fetch(base + '/api/adapters' + query)).json() as { id: string }[];
+    return agents.map(agent => agent.id);
+   };
+   const all = await ids('');
+   assert.ok(all.includes('qwen-code'));
+   assert.deepEqual(await ids('?defaultsOnly=1'), all.filter(id => defaultAdapterIds.includes(id)));
+  });
+
+  test('unsupported client protocols are rejected before business execution', async t => {
+   const { base, service } = await fixture(t);
+   const count = service.store.rows('SELECT * FROM projects').length;
+   const response = await fetch(base + '/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-memos-api-version': '999' }, body: JSON.stringify({ name: 'Rejected', root: '/rejected' }) });
+   assert.equal(response.status, 426);
+   assert.equal(service.store.rows('SELECT * FROM projects').length, count);
+   const health = await (await fetch(base + '/api/health')).json() as any;
+   assert.deepEqual(health.supportedApiVersions, [LOCAL_API_VERSION, 18]);
+  });
+
+  test('saving a cloud URL persists it and switches subsequent cloud requests including the path prefix', async t => {
+   const { base, service } = await fixture(t);
+   const requests: { url?: string; authorization?: string }[] = [];
+   for (const prefix of ['/first/api', '/replacement/openmem/v1']) {
+    const cloud = createServer((req, res) => {
+     requests.push({ url: req.url, authorization: req.headers.authorization });
+     res.setHeader('Content-Type', 'application/json');
+     res.end(JSON.stringify({ code: 0, data: { space_id: 'fixture-space' } }));
+    });
+    cloud.listen(0, '127.0.0.1'); await once(cloud, 'listening');
+    t.after(() => new Promise<void>(resolve => cloud.close(() => resolve())));
+    const address = cloud.address(); assert.ok(address && typeof address !== 'string');
+    const baseUrl = `http://127.0.0.1:${address.port}${prefix}`;
+    const saved = await fetch(base + '/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl, apiKey: 'fixture-key' }) });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json() as any).baseUrl, baseUrl);
+    assert.equal(JSON.parse(readFileSync(service.config.path, 'utf8')).baseUrl, baseUrl);
+    assert.equal((await (await fetch(base + '/api/config')).json() as any).baseUrl, baseUrl);
+    const probe = await fetch(base + '/api/connection-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ spaceId: 'fixture-space' }) });
+    assert.equal((await probe.json() as any).verified, true);
+    assert.equal(requests.at(-1)!.url, prefix + '/get/space');
+    assert.equal(requests.at(-1)!.authorization, 'Token fixture-key');
+   }
+   assert.equal(requests.length, 2);
+   const previous = service.config.value.baseUrl;
+   const invalid = await fetch(base + '/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: 'file:///tmp/invalid' }) });
+   assert.equal(invalid.status, 400);
+   assert.equal(service.config.value.baseUrl, previous);
+  });
+
+  test('Viewer domain changes append the standard API prefix once on the backend and reach the replacement host', async t => {
+   const { base, service } = await fixture(t);
+   const requests: string[] = [];
+   const cloud = createServer((req, res) => {
+    requests.push(req.url!);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ code: 0, data: { space_id: 'fixture-space' } }));
+   });
+   cloud.listen(0, '127.0.0.1'); await once(cloud, 'listening');
+   t.after(() => new Promise<void>(resolve => cloud.close(() => resolve())));
+   const address = cloud.address(); assert.ok(address && typeof address !== 'string');
+   const domain = `http://127.0.0.1:${address.port}`, complete = domain + '/api/openmem/v1';
+   for (const baseUrl of [domain, domain + '/', domain + '///', complete, complete + '/']) {
+    const saved = await fetch(base + '/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl, apiKey: 'fixture-key' }) });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json() as any).baseUrl, complete);
+    assert.equal(JSON.parse(readFileSync(service.config.path, 'utf8')).baseUrl, complete);
+   }
+   const probe = await fetch(base + '/api/connection-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ spaceId: 'fixture-space' }) });
+   assert.equal((await probe.json() as any).verified, true);
+   assert.deepEqual(requests, ['/api/openmem/v1/get/space']);
   });
 
   test('Viewer overview and session index never compute upload history or read global state', async t => {
@@ -94,10 +176,10 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       return { service, server, base, post };
   }
 
-  test('2 MiB is inclusive; declared and chunked oversized bodies never reach the handler', async t => {
+  test('10 MiB is inclusive; declared and chunked oversized bodies never reach the handler', async t => {
       const { service, base, post } = await fixture(t);
       const calls = t.mock.method(service, 'event', () => ({}));
-      const max = 2 * 1024 * 1024;
+      const max = 10 * 1024 * 1024;
       const exact = JSON.stringify({ text: 'x'.repeat(max - 11) });
       assert.equal(Buffer.byteLength(exact), max);
       assert.equal((await post('/api/events', exact)).status, 200);
@@ -117,38 +199,26 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       assert.equal((await post('/api/events')).status, 200);
   });
 
-  test('sixteen business requests including a reserved hook slot leave GET health responsive and recover after drain', async t => {
+  test('twenty in-flight searches leave business, hook and health endpoints available', async t => {
       const { service, base, post } = await fixture(t);
       let release!: () => void;
       const held = new Promise<void>(resolve => { release = resolve; });
-      let started!: () => void;
-      const allStarted = new Promise<void>(resolve => { started = resolve; });
       let requests = 0;
       t.mock.method(service, 'search', async () => {
-          if (++requests === 15) started();
+          requests++;
           await held;
           return {};
       });
-      let gotEvent!: () => void;
-      const eventStarted = new Promise<void>(resolve => { gotEvent = resolve; });
-      t.mock.method(service, 'event', async () => { gotEvent(); await held; return {}; });
-      const pending = Array.from({ length: 15 }, () => post('/api/search', JSON.stringify({context:'fixture-context',query:'held request'})));
+      const pending = Array.from({ length: 20 }, () => post('/api/search', JSON.stringify({context:'fixture-context',query:'held request'})));
       try {
-          await Promise.race([allStarted, ...pending]);
-          assert.equal(requests, 15);
-          const extra = await fetch(base + '/api/config');
-          assert.equal(extra.status, 503);
-          assert.ok(Number(extra.headers.get('retry-after')) > 0);
-          const hook = post('/api/events');
-          pending.push(hook);
-          await Promise.race([eventStarted, hook.then(response => assert.equal(response.status, 200))]);
-          assert.equal((await fetch(base + '/api/activation')).status, 503);
+          await t.waitFor(() => assert.equal(requests, 20));
+          assert.equal((await fetch(base + '/api/config')).status, 200);
+          assert.equal((await fetch(base + '/api/activation')).status, 200);
           assert.equal((await fetch(base + '/api/health')).status, 200);
       } finally {
           release();
           await Promise.all(pending);
       }
-      assert.equal((await fetch(base + '/api/config')).status, 200);
   });
 }
 
@@ -189,6 +259,11 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       data = { list: spaces };
       assert.deepEqual(await (await get('spaces')).json(), { list: spaces });
       assert.deepEqual(calls.at(-1), { path: '/list/space', body: {} });
+      const before = calls.length;
+      const since = service.spaceAccess.revision;
+      assert.deepEqual(await (await get('access?space_id=space&since=' + since)).json(), {current:true});
+      assert.deepEqual(await (await get('access?space_id=space&since=' + (since + 1))).json(), {current:false});
+      assert.equal(calls.length, before);
 
       const topic = { id: 'topic', topic_name: 'Topic' };
       data = { topic_detail_list: [topic], total: 2, current: 2, pages: 2, size: 1 };
@@ -244,8 +319,10 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
       let reads: string[] = [];
       let switchAccount = false;
       service.personal.execute = async () => ({ ok: true, status: 'SUCCESS', error: null, data: {
-          data: { list: ['c', 'b', 'a', 'b'].map(space_id => ({ space_id, space_name: space_id.toUpperCase() })) },
+          code: 0, data: { list: ['c', 'b', 'a'].map(space_id => ({ space_id, space_name: space_id.toUpperCase() })) },
       } });
+      assert.ok((await service.spaceAccess.refresh()).ok);
+      service.personal.execute = async () => { throw new Error('Viewer pagination must reuse the synchronized inventory'); };
       service.cloud.call = async <T>(_endpoint: string, raw: unknown) => {
           const { space_id, page, size } = raw as { space_id: string; page: number; size: number };
           reads.push(space_id + ':' + page);
@@ -306,7 +383,8 @@ import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
           const endpoint = request.url?.split('/').slice(-2).join('/');
           let data: unknown;
-          if (endpoint === 'get/memory') {
+          if (endpoint === 'list/space') data = ['space-a','space-b','space'].map(space_id => ({ space_id }));
+          else if (endpoint === 'get/memory') {
               reads++;
               if (failedSpace === '*' || failedSpace === body.space_id) {
                   failedSpace = undefined;

@@ -9,7 +9,10 @@ export interface CloudDiagnostic extends CloudFailure {
     lastSeenAt: string;
     occurrences: number;
 }
-const endpoints = ['create/space', 'get/space', 'get/memory', 'search/memory', 'add/message', 'get/status'];
+const endpoints = ['create/space', 'get/space', 'get/memory', 'search/memory', 'add/message', 'get/status',
+    'get/message', 'list/space', 'extract/memory', 'add/feedback', 'delete/memory', 'rerank', 'chat',
+    'create/knowledgebase', 'delete/knowledgebase', 'add/knowledgebase-file', 'get/knowledgebase-file',
+    'delete/knowledgebase-file', 'ping', 'v1/ping/'];
 export class CloudDiagnostics {
     private db: DatabaseSync;
     constructor(db: DatabaseSync, path?: string) {

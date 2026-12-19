@@ -18,6 +18,7 @@ try {
  assert.equal(skillFiles.filter(path=>path.includes('/references/')&&path.endsWith('.md')).length,13);
  assert.ok(!pack.files.some(file=>file.path.startsWith('origin skill/')||file.path.startsWith('tmp_skills/')));
  assert.ok(!pack.files.some(file=>file.path.startsWith('docs/')));
+ assert.ok(!pack.files.some(file=>file.path==='dist/runtime/repair-codex.js'),'Package must not expose the retired manual history scanner');
  const clean=join(root,'clean');await mkdir(clean);
  await exec('npm',['install','--prefix',clean,'--ignore-scripts','--no-audit','--no-fund',join(root,archive)]);
  const pkg=join(clean,'node_modules','memos-project-memory-plugin');
@@ -34,6 +35,11 @@ try {
  const {ensureService}=await import(pathToFileURL(join(pkg,'dist/adapters/_shared/client.js')));
  const url=await ensureService();pid=JSON.parse(await readFile(join(root,'data/service.json'),'utf8')).pid;
  for(const asset of ['/','/app.js','/view.js','/i18n.js','/style.css'])assert.equal((await fetch(url+asset)).status,200);
+ // Exercise the compiled read-only Worker from an installed package, including its relative URL.
+ for(const path of ['/api/session-index','/api/overview','/api/sessions?scope=unassigned']){
+  const response=await fetch(url+path);assert.equal(response.status,200);
+  assert.ok(Array.isArray((await response.json()).sessions));
+ }
  const binDir=join(clean,'node_modules','.bin');
  assert.deepEqual(await readdir(binDir),['memos']);
  assert.deepEqual(metadata.bin,{memos:'dist/cli/index.js'});
@@ -41,7 +47,7 @@ try {
  const cliEnv={...process.env,MEMOS_PM_URL:url,CODEX_THREAD_ID:'',DSH_SESSION_ID:'',RLM_SESSION_ID:'',COPILOT_AGENT_SESSION_ID:'',
   MEMOS_PM_BIND_SESSION:'',MEMOS_PM_BIND_CONTEXT:'',MEMOS_PM_CREATE_CONTEXT:'',MEMOS_PM_SESSION_ID:'',MEMOS_PM_CONVERSATION_ID:'',
   MCP_VM_CONVERSATION_ID:'',DOUBAO_OFFICE_ANSWER_MESSAGE_ID:''};
- for (const [args,status] of [
+ if (!process.argv.includes('--skip-cli')) for (const [args,status] of [
   [['search','package check'],'CONTEXT_MISSING'],[['search','--query','package check'],'CONTEXT_MISSING'],
   [['add','package check'],'CONTEXT_MISSING'],[['space','list'],'CONTEXT_MISSING'],
   [['space','list','--bound'],'INVALID_INPUT'],
@@ -60,10 +66,12 @@ try {
  await installAdapter('codex-cli',{home,cwd:root});
  const codexConfig=await readFile(join(home,'.codex/config.toml'),'utf8');
  assert.match(codexConfig,/\[mcp_servers\.memos\]/);
- assert.match(codexConfig,/dist\/adapters\/codex-cli\/mcp\.js/);
- const {handleCodexMcp}=await import(pathToFileURL(join(pkg,'dist/adapters/codex-cli/mcp.js')));
- const tools=await handleCodexMcp({jsonrpc:'2.0',id:1,method:'tools/list'});
- assert.deepEqual(Object.keys(tools.result.tools[0].inputSchema.properties),['args']);
+ assert.match(codexConfig,/dist\/mcp\/server\.js/);
+ const {handleMcp}=await import(pathToFileURL(join(pkg,'dist/mcp/server.js')));
+ const tools=await handleMcp({jsonrpc:'2.0',id:1,method:'tools/list'});
+ assert.equal(tools.result.tools.length,8);
+ assert.equal(tools.result.tools[0].name,'search_project_memory');
+ assert.ok(tools.result.tools.every(tool=>!Object.hasOwn(tool.inputSchema.properties,'args')));
  await uninstallAdapter('codex-cli',{home,cwd:root});
  assert.doesNotMatch(await readFile(join(home,'.codex/config.toml'),'utf8'),/\[mcp_servers\.memos\]/);
  const qwenwork=await installAdapter('qwenwork-cn',{home,cwd:root,skillDirectory:join(home,'.qwenworkcn/identities','a'.repeat(64),'skills')});
@@ -82,7 +90,7 @@ try {
  const skill=await readFile(skillPath,'utf8');
  assert.match(skill,/memos search/);
  assert.doesNotMatch(skill,/skill-runner|memos-pm/);
- await assert.rejects(exec(cli,['search','package check'],{env:{...cliEnv,MCP_VM_CONVERSATION_ID:'1',DOUBAO_OFFICE_ANSWER_MESSAGE_ID:'2'}}),error=>{
+ if (!process.argv.includes('--skip-cli')) await assert.rejects(exec(cli,['search','package check'],{env:{...cliEnv,MCP_VM_CONVERSATION_ID:'1',DOUBAO_OFFICE_ANSWER_MESSAGE_ID:'2'}}),error=>{
   assert.equal(JSON.parse(error.stdout).status,'CONTEXT_MISSING');return true;
  });
  await uninstallAdapter('doubao-work',{home,cwd:root});

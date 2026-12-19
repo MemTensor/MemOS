@@ -3,12 +3,12 @@ import { Worker } from 'node:worker_threads';
 import type { CodexCaptureOptions } from './codex-capture.ts';
 import type { HistoryReadRequest } from './history-reader.ts';
 import type { Store } from '../storage/store.ts';
-import type { Deliveries, HistoryRecord } from '../storage/deliveries.ts';
+import { retentionMs, type Deliveries, type HistoryRecord, type UploadTarget } from '../storage/deliveries.ts';
 import type { HistoryService, SelectedHistoryTurn } from './history.ts';
 
 interface Job {
     id: number; scopeId: string; spaceId: string; cutoff: string; windowStart: string; turnLimit: number;
-    phase: string; deliveryStatus: string | null; deliveryError: string | null; waitingBytes: number;
+    phase: string; acceptanceUnknown: number; deliveryStatus: string | null; deliveryError: string | null; waitingBytes: number;
 }
 
 /** SQLite owns the selection and last enqueued batch. A session iterator is only a read cache. */
@@ -20,7 +20,7 @@ export class AutomaticHistory {
     private reader?: Worker;
     private current?: Job;
     private options: CodexCaptureOptions & {home?: string};
-    private sessions = new Map<number, {position: number; steps: Generator<string | number>; missing: number}>();
+    private sessions = new Map<number, {position: number; steps: Generator<string | number>; missing: number; startedAt: number}>();
 
     constructor(store: Store, history: HistoryService, deliveries: Deliveries, options: CodexCaptureOptions & {home?: string}) {
         this.options = options;
@@ -41,7 +41,11 @@ export class AutomaticHistory {
             );
             CREATE TEMP TABLE auto_history_records (
                 jobId INTEGER NOT NULL, page INTEGER NOT NULL, records TEXT NOT NULL, PRIMARY KEY(jobId,page)
-            )`);
+            );
+            UPDATE auto_history_jobs SET phase='upload',error=NULL WHERE phase='failed' AND EXISTS(
+                SELECT 1 FROM batch_deliveries d JOIN bindings b ON b.connectionId=d.connectionId AND b.spaceId=d.spaceId
+                WHERE d.batchId=auto_history_jobs.batchId AND d.spaceId=auto_history_jobs.spaceId AND b.objectId=auto_history_jobs.scopeId
+                AND b.boundAt=auto_history_jobs.cutoff AND d.status='blocked' AND d.acceptanceUnknown=1)`);
     }
     private releaseReader() {
         const reader = this.reader;
@@ -85,12 +89,12 @@ export class AutomaticHistory {
         });
     }
 
-    bind<T extends { scopeId: string } | { objectId: string }>(priorScope: string | undefined, spaceId: string, write: () => T): T {
+    bind<T extends { scopeId: string } | { objectId: string }>(priorScope: string | undefined, spaceId: string, write: () => T, backfill = true): T {
         this.store.db.exec('BEGIN IMMEDIATE');
         try {
             const existing = priorScope && this.store.binding(priorScope)?.spaceIds.includes(spaceId);
             const result = write();
-            if (!existing) {
+            if (!existing && backfill) {
                 const scopeId = 'scopeId' in result ? result.scopeId : result.objectId;
                 const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=?', scopeId, spaceId)!;
                 const window = this.store.config!.historyWindow(String(binding.boundAt));
@@ -102,13 +106,9 @@ export class AutomaticHistory {
         } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
     }
 
-    status(scopeId: string) {
-        return this.store.rows('SELECT spaceId,phase,skippedTurns,skippedMessages,error FROM auto_history_jobs WHERE scopeId=? ORDER BY id',scopeId);
-    }
-
-    next(sendingTo?: {scopeId:string; spaceId:string}): Job | undefined {
+    next(sendingTo?: UploadTarget): Job | undefined {
         if (this.closed) return;
-        const candidates = this.store.rows(`SELECT j.*, d.status deliveryStatus,d.error deliveryError
+        const candidates = this.store.rows(`SELECT j.*, d.acceptanceUnknown,d.status deliveryStatus,d.error deliveryError
             FROM auto_history_jobs j JOIN bindings b ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff
             LEFT JOIN batch_deliveries d ON d.batchId=j.batchId AND d.spaceId=j.spaceId AND d.connectionId=b.connectionId
             WHERE b.connectionId=? AND j.phase IN ('scan','upload')
@@ -121,7 +121,7 @@ export class AutomaticHistory {
     }
 
     private valid(job: Job) {
-        if (this.closed) return false;
+        if (this.closed || this.store.suspendedSpaces.has(job.spaceId)) return false;
         const scope = this.store.memory.get(job.scopeId);
         return !!scope && this.store.memory.configured(scope.agentType) && !this.store.config?.value.paused && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
             ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff
@@ -152,6 +152,10 @@ export class AutomaticHistory {
             .run(turns.length ? 'upload' : 'done',skipped,job.id);
     }
 
+    expireSessions() {
+        for (const [id,session] of this.sessions)
+            if (session.startedAt <= Date.now() - retentionMs) this.clearSession(id);
+    }
     private clearSession(id: number) {
         this.sessions.delete(id);
         this.store.db.prepare('DELETE FROM auto_history_records WHERE jobId=?').run(id);
@@ -165,6 +169,7 @@ export class AutomaticHistory {
             const row = read.get(id,page);
             if (!row) return;
             page = Number(row.page);
+            this.store.db.prepare('DELETE FROM auto_history_records WHERE jobId=? AND page=?').run(id,page);
             yield* JSON.parse(String(row.records)) as HistoryRecord[];
         }
     }
@@ -177,6 +182,7 @@ export class AutomaticHistory {
         this.clearSession(job.id);
         const insert = this.store.db.prepare('INSERT INTO auto_history_records(jobId,page,records) VALUES(?,?,?)');
         let skipped = 0;
+        const startedAt = Date.now();
         let firstRead = true;
         for (let start = 0; start < turns.length; start += 32) {
             const group = turns.slice(start,start + 32);
@@ -187,14 +193,14 @@ export class AutomaticHistory {
                     {session:firstRead ? turns : undefined,keys});
                 firstRead = false;
                 return result;
-            });
+            },true);
             assertActive();
             if (part.records.length) insert.run(job.id,start,JSON.stringify(part.records));
             skipped += part.skipped;
         }
         assertActive();
-        const steps = this.deliveries.sessionHistoryBatches(job.scopeId,job.spaceId,turns[0]!.sessionId,this.sessionRecords(job.id));
-        const session = {position,missing:skipped,steps};
+        const steps = this.deliveries.sessionHistoryBatches(job.scopeId,job.spaceId,turns[0]!.sessionId,this.sessionRecords(job.id),true);
+        const session = {position,missing:skipped,steps,startedAt};
         this.sessions.set(job.id,session);
         return session;
     }
@@ -209,7 +215,8 @@ export class AutomaticHistory {
                 if (this.valid(job)) await this.saveSelection(job,selection.turns,selection.skipped);
                 return;
             }
-            if (['expired','failed','blocked','processing-failed'].includes(job.deliveryStatus ?? ''))
+            if (['expired','failed','blocked','processing-failed'].includes(job.deliveryStatus ?? '')
+                && !(job.deliveryStatus === 'blocked' && job.acceptanceUnknown))
                 throw new Error(job.deliveryError || '历史批次上传未完成');
             if (job.deliveryStatus === 'cancelled') this.clearSession(job.id);
             const head = this.store.row('SELECT position FROM auto_history_sessions WHERE jobId=? ORDER BY position LIMIT 1',job.id);

@@ -6,10 +6,10 @@ export const profile: AdapterProfile = {
   "kind": "hook",
   "command": "copilot",
   "versions": [
-    "1.0.112"
+    "1.0.112", "1.0.114"
   ],
   "skillPath": ".copilot/skills",
   "retention": "history",
-  "limitations": ["Some versions may not inject project memory automatically; use the project memory Skill for proactive retrieval when needed."],
+  "limitations": ["Enable native extensions (Copilot --experimental) for the native memos tool and private MCP identity. Project extensions in prompt mode additionally require the host prompt-mode opt-in; the user-scoped installed extension loads across projects."],
   "configPath": ".copilot/hooks/memos-project-memory.json"
 };

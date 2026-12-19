@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 test('HTTP overview delivery accepts pure opening identity and existing task session ID',async t=>{
@@ -11,7 +11,7 @@ test('HTTP overview delivery accepts pure opening identity and existing task ses
  const service=new PluginService(join(home,'data'),{home,codexRoots:[]});
  const server=createLocalServer(service);
  t.after(async()=>{await new Promise<void>(resolve=>server.close(()=>resolve()));await service.stop();await rm(home,{recursive:true,force:true});});
- service.configure({apiKey:'fixture-key'});
+ service.configure({apiKey:'fixture-key'}); accountSpaces(service, 'space');
  service.store.bindProject('Project','/fixture/project','space',service.config.value.baseUrl,'qwen-code');
  service.cloud.call=async endpoint=>{
   assert.equal(endpoint,'get/memory');

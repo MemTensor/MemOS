@@ -2,7 +2,6 @@ import { get_encoding, type Tiktoken } from 'tiktoken';
 import { boundedMessageId } from '../adapters/_shared/transcript.ts';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { cloudMessages } from './message-ids.ts';
 import type { Message } from '../adapters/types.ts';
 
 export const uploadFragmentKey = '_memosUploadFragment';
@@ -17,25 +16,8 @@ export function countUploadText(text: string): number {
     return tokenizer.encode_ordinary(text).length;
 }
 
-function textTokens(value: unknown): number {
-    if (typeof value === 'string') return countUploadText(value);
-    if (Array.isArray(value)) return value.reduce((sum, part) => sum + textTokens(part), 0);
-    if (value && typeof value === 'object') {
-        const block = value as Record<string, unknown>;
-        return textTokens(block.text ?? block.thinking ?? block.content ?? '');
-    }
-    return 0;
-}
-/** Count message prose, reasoning, function names and arguments; routing/JSON syntax is not prose. */
-export function uploadTokens(messages: Message[]): number {
-    return cloudMessages(messages).reduce((sum, message) => sum + textTokens(message.content)
-        + textTokens(message.reasoning_content ?? message.thinking ?? message.reasoning)
-        + (message.tool_calls ?? []).reduce<number>((total, value) => {
-            const call = value as { function?: { name?: string; arguments?: unknown } };
-            const args = call.function?.arguments;
-            return total + textTokens(call.function?.name) + textTokens(typeof args === 'string' ? args : args === undefined ? '' : JSON.stringify(args));
-        }, 0), 0);
-}
+export type UploadBudget = { limit: number; tokens: (messages: Message[]) => number };
+
 export function uploadFragment(message: Message): Fragment | undefined {
     const value = message[uploadFragmentKey];
     return value && typeof value === 'object' ? value as Fragment : undefined;
@@ -47,13 +29,27 @@ function source(message: Message): Fragment {
     return { source: metadata, key: createHash('sha256').update(JSON.stringify(message)).digest('hex'),
         start: 0, end: typeof content === 'string' ? content.length : 0, total: typeof content === 'string' ? content.length : 0 };
 }
-function part(message: Message, text: string, start: number, end: number): Message {
-    const root = source(message), metadata = { ...root.source };
+function part(root: Fragment, text: string, start: number, end: number): Message {
+    const metadata = { ...root.source };
     // A function call occurs once; subsequent fragments carry only its prose continuation.
     if (start > 0) delete metadata.tool_calls;
     const id = root.source.id ?? root.key;
     return { ...metadata, role: String(metadata.role), content: text, id: boundedMessageId(`${id}:upload:${start}-${end}`),
         [uploadFragmentKey]: { ...root, start, end } };
+}
+
+// Retain only the existing fragment key and offsets once the body is gone.
+export function receiptRange(message: Message) {
+    const {key,start,end} = source(message);
+    return {key,start,end};
+}
+export function matchingReceipt(message: Message, start: number, end: number): Message | undefined {
+    const root = source(message);
+    if (start <= root.start && end >= root.end) return message;
+    start = Math.max(root.start,start);
+    end = Math.min(root.end,end);
+    if (start < end && typeof message.content === 'string')
+        return part(root,message.content.slice(start-root.start,end-root.start),start,end);
 }
 
 /** Recover complete source messages from durable receipts, even when pieces arrived in different batches. */
@@ -99,17 +95,17 @@ export function pendingUploadRows<T extends UploadRow>(rows: T[], receipts: Mess
         if (!ranges.length) return [row];
         const missing: T[] = []; let cursor = root.start;
         for (const [start, end] of ranges) {
-            if (start! > cursor) missing.push({ ...row, message: part(message, text.slice(cursor - root.start, start! - root.start), cursor, start!) });
+            if (start! > cursor) missing.push({ ...row, message: part(root, text.slice(cursor - root.start, start! - root.start), cursor, start!) });
             cursor = Math.max(cursor, end!);
         }
-        if (cursor < root.end) missing.push({ ...row, message: part(message, text.slice(cursor - root.start), cursor, root.end) });
+        if (cursor < root.end) missing.push({ ...row, message: part(root, text.slice(cursor - root.start), cursor, root.end) });
         return missing;
     });
 }
 
-function splitRow<T extends UploadRow>(row: T, limit: number): T[] {
+function splitRow<T extends UploadRow>(row: T, { limit, tokens }: UploadBudget): T[] {
     const message = row.message;
-    if (uploadTokens([message]) <= limit) return [row];
+    if (tokens([message]) <= limit) return [row];
     if (typeof message.content !== 'string') throw new Error('Oversized messages require text projection first; the complete trace has been retained');
     const text = message.content, root = source(message), rows: T[] = [];
     const boundaries = [0];
@@ -117,15 +113,20 @@ function splitRow<T extends UploadRow>(row: T, limit: number): T[] {
     let cursor = 0;
     while (cursor < boundaries.length - 1) {
         const start = boundaries[cursor]!;
-        const frame = cloudMessages([part(message, '', root.start + start, root.start + start)])[0]!;
-        const overhead = uploadTokens([frame]) - textTokens(frame.content);
-        const budget = limit - overhead;
-        if (budget <= 0) throw new Error('A tool call exceeds the token limit and cannot be losslessly split into independent calls; the complete trace has been retained');
-        let low = cursor + 1, high = boundaries.length - 1, end = cursor;
+        // A fragment has its own wire ID. Only use the empty frame to seed the search.
+        const frame = part(root, '', root.start + start, root.start + start);
+        const budget = Math.max(1, limit - tokens([frame]));
+        // Probe outward from the current budget instead of re-tokenizing half of the entire remaining transcript.
+        let low = cursor + 1, high = Math.min(boundaries.length - 1, cursor + budget), end = cursor;
+        while (high < boundaries.length - 1 && tokens([part(root, text.slice(start, boundaries[high]), root.start + start, root.start + boundaries[high]!)]) <= limit) {
+            end = high;
+            low = high + 1;
+            high = Math.min(boundaries.length - 1, cursor + (high - cursor) * 2);
+        }
         while (low <= high) {
             const middle = Math.floor((low + high) / 2);
-            const candidate = part(message, text.slice(start, boundaries[middle]), root.start + start, root.start + boundaries[middle]!);
-            if (uploadTokens([candidate]) <= limit) {
+            const candidate = part(root, text.slice(start, boundaries[middle]), root.start + start, root.start + boundaries[middle]!);
+            if (tokens([candidate]) <= limit) {
                 end = middle;
                 low = middle + 1;
             } else high = middle - 1;
@@ -133,18 +134,19 @@ function splitRow<T extends UploadRow>(row: T, limit: number): T[] {
         if (end === cursor) {
             // BPE prefix counts are not monotonic: 删 is two tokens, 删除 is one.
             // Any fitting prefix is bounded by the vocabulary's maximum token byte length.
-            maximumTokenBytes ??= tokenizer!.token_byte_values().reduce((maximum, token) => Math.max(maximum, token.length), 0);
+            tokenizer ??= get_encoding('cl100k_base');
+            maximumTokenBytes ??= tokenizer.token_byte_values().reduce((maximum, token) => Math.max(maximum, token.length), 0);
             let bytes = 0;
             for (let next = cursor + 1; next < boundaries.length; next++) {
                 bytes += Buffer.byteLength(text.slice(boundaries[next - 1], boundaries[next]), 'utf8');
                 if (bytes > budget * maximumTokenBytes) break;
-                const candidate = part(message, text.slice(start, boundaries[next]), root.start + start, root.start + boundaries[next]!);
-                if (uploadTokens([candidate]) <= limit) { end = next; break; }
+                const candidate = part(root, text.slice(start, boundaries[next]), root.start + start, root.start + boundaries[next]!);
+                if (tokens([candidate]) <= limit) { end = next; break; }
             }
         }
         if (end === cursor) throw new Error('Content cannot be losslessly split within the available token limit; the complete trace has been retained');
         const offset = boundaries[end]!;
-        rows.push({ ...row, message: part(message, text.slice(start, offset), root.start + start, root.start + offset) });
+        rows.push({ ...row, message: part(root, text.slice(start, offset), root.start + start, root.start + offset) });
         cursor = end;
     }
     if (!rows.length) throw new Error('A tool call exceeds the token limit; the complete trace has been retained');
@@ -152,8 +154,11 @@ function splitRow<T extends UploadRow>(row: T, limit: number): T[] {
 }
 
 /** Shared lossless packing for live and historical uploads. Keep a call/result group together when it fits. */
-export function splitUploadRows<T extends UploadRow>(rows: T[], limit: number): T[][] {
+export function splitUploadRows<T extends UploadRow>(rows: T[], budget: UploadBudget): T[][] {
+    const { limit, tokens } = budget;
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('The upload token limit must be a positive integer');
+    if (!rows.length) return [];
+    if (tokens(rows.map(row => row.message)) <= limit) return [rows];
     const groups: T[][] = [], pending = new Set<string>(); let group: T[] = [];
     for (const row of rows) {
         group.push(row);
@@ -163,40 +168,35 @@ export function splitUploadRows<T extends UploadRow>(rows: T[], limit: number): 
         if (!pending.size) { groups.push(group); group = []; }
     }
     if (group.length) groups.push(group);
-    const batches: T[][] = []; let batch: T[] = [], size = 0;
-    for (const group of groups) {
-        const units = uploadTokens(group.map(row => row.message)) <= limit ? [group] : group.flatMap(row => splitRow(row, limit).map(piece => [piece]));
-        for (const unit of units) {
-            const count = uploadTokens(unit.map(row => row.message));
-            if (batch.length && size + count > limit) { batches.push(batch); batch = []; size = 0; }
-            batch.push(...unit); size += count;
+    const fits = (part: T[]) => tokens(part.map(row => row.message)) <= limit;
+    const units = groups.flatMap(group => {
+        if (group.length > 1 && groups.length > 1 && fits(group)) return [group];
+        return group.flatMap(row => splitRow(row, budget).map(piece => [piece]));
+    });
+    // Measure complete candidates, never add independently tokenized JSON bodies.
+    // Exponential probes avoid re-encoding every growing prefix of a long turn.
+    const batches: T[][] = [];
+    for (let start = 0; start < units.length;) {
+        let end = start + 1, high = Math.min(units.length, start + 2);
+        while (end < high && fits(units.slice(start, high).flat())) {
+            end = high;
+            high = Math.min(units.length, start + (end - start) * 2);
         }
+        while (end + 1 < high) {
+            const middle = Math.floor((end + high) / 2);
+            if (fits(units.slice(start, middle).flat())) end = middle;
+            else high = middle;
+        }
+        batches.push(units.slice(start, end).flat());
+        start = end;
     }
-    if (batch.length) batches.push(batch);
     return batches;
 }
 
-/** A confirmed server rejection can reveal a stricter effective input budget. */
-export function splitRejectedUpload<T extends UploadRow>(rows: T[], limit: number): T[][] {
-    try {
-        const smaller = splitUploadRows(rows, Math.max(1, Math.min(limit, Math.floor(uploadTokens(rows.map(row => row.message)) / 2))));
-        if (smaller.length > 1) return smaller;
-    } catch {
-        // A smaller estimate must not fragment atomic arguments; try message boundaries instead.
-    }
-    if (rows.length > 1) {
-        const middle = Math.ceil(rows.length / 2);
-        return [rows.slice(0, middle), rows.slice(middle)];
-    }
-    const row = rows[0], text = row?.message.content;
-    if (row && typeof text === 'string') {
-        const points = Array.from(text);
-        if (points.length > 1) {
-            const middle = points.slice(0, Math.ceil(points.length / 2)).join('').length;
-            const root = source(row.message);
-            return [[{ ...row, message: part(row.message, text.slice(0, middle), root.start, root.start + middle) }],
-                [{ ...row, message: part(row.message, text.slice(middle), root.start + middle, root.end) }]];
-        }
-    }
-    throw new Error('The cloud still rejects the smallest independent message or structured tool call; the complete trace and rejection receipt have been retained');
+export function independentCalls(message: Message): Message[] {
+    const {tool_calls, ...prose} = message;
+    if (!tool_calls?.length || tool_calls.length === 1 && !message.content) return [message];
+    return [...(prose.content ? [prose] : []), ...tool_calls.map((call, index) => ({
+        ...prose, id: boundedMessageId(String(message.id) + ':call:' + index), content: '', tool_calls: [call],
+    }))];
 }

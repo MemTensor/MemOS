@@ -52,11 +52,11 @@ test('Claude captures each native message once, waits for Stop flush and uploads
   assert.equal(batch.status, 'accepted'); assert.equal(batch.attempts, 1);
   assert.deepEqual(s.uploads[0]?.space_ids, ['space']);
   assert.deepEqual(s.uploads[0]?.messages, batch.messages.map(message =>
-    message.role === 'assistant' && message.tool_calls?.length ? { ...message, content: [] } : message));
+    message.role === 'assistant' && message.tool_calls?.length ? { ...message, content: message.content ? [{type:'text',text:message.content}] : [] } : message));
   const raw = s.service.store.rows('SELECT id,sourceId,raw,message FROM traces ORDER BY id');
   assert.equal(raw.length, 8); assert.equal(new Set(raw.map(r => r.sourceId)).size, 8);
   assert.equal(batch.messages.filter(m => m.role === 'user').length, 1);
-  assert.deepEqual(batch.messages.map(m => m.role), ['user','assistant','assistant','tool','assistant','tool','assistant','tool','assistant']);
+  assert.deepEqual(batch.messages.map(m => m.role), ['user','assistant','tool','assistant','tool','assistant','tool','assistant']);
   for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','MEMORY_RESULT','memos search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
   assert.match(JSON.stringify(raw), /SKILL_BODY/);
   assert.equal(batch.messages.find(m => m.tool_call_id === 'skill')!.content, 'SKILL_BODY');

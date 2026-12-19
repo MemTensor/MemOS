@@ -1,9 +1,10 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resourceRoot } from '../../runtime/paths.ts';
 
 const skillNames = ['memos-memory', 'memos-space', 'memos-kb', 'memos-admin'] as const;
-const templates = fileURLToPath(new URL('../../../skills/', import.meta.url));
+const templates = fileURLToPath(new URL('skills/', resourceRoot));
 
 export async function skillBundle(root: string) {
   const writes: Array<{path: string; text: string}> = [];

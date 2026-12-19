@@ -1,12 +1,17 @@
+import { MemoryPools } from './search-pool.ts';
+import { createHash } from 'node:crypto';
 import type { Configuration } from '../config/config.ts';
-import { redactCloudText } from './client.ts';
+import { cloudHeaders } from './protocol.ts';
+import { operationFailure, type ErrorDetail } from './errors.ts';
+import { redactCloudText, retryAfter, searchWithRetry, writeOnce, uploadLimitError, type CloudFailure, type CloudBudget } from './client.ts';
 import { cloudMessages } from './message-ids.ts';
 
+export const defaultMessageLimit = 20;
 export interface PersonalResult {
     ok: boolean;
     status: string;
     data: unknown;
-    error: { message: string } | null;
+    error: ErrorDetail | null;
 }
 type Input = Record<string, unknown>;
 type Operation = { path: string; method?: 'GET' | 'POST'; body?: Input; mutation?: boolean };
@@ -18,7 +23,7 @@ const allowed: Record<string, string[]> = {
     search: searchFields,
     list: ['page', 'size', 'include_preference', 'include_tool_memory'],
     show: ['memory_id', 'detail'],
-    messages: ['conversation_id', 'message_limit_number'],
+    messages: ['conversation_id', 'message_limit_number', 'result_ref'],
     add: ['messages', ...identity, 'allow_knowledgebase_ids', 'tags', 'info', 'allow_public', 'async_mode'],
     status: ['task_id'],
     extract: ['messages', 'conversation_id', 'agent_id'],
@@ -50,6 +55,118 @@ function record(value: unknown): value is Input {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 function text(value: unknown): value is string { return typeof value === 'string' && !!value.trim(); }
+export function accountSpaceList(data: unknown): unknown[] | undefined {
+    const payload = record(data) ? data.data : undefined;
+    const list = record(payload) ? payload.list : payload;
+    return Array.isArray(list) ? list : undefined;
+}
+
+// Cloud may project a call-only assistant message as the literal string "[]".
+function hasSourceContent(row: Input): boolean {
+    const value = row.content;
+    if (typeof value === 'string') return !!value.trim() && value.trim() !== '[]';
+    return Array.isArray(value) ? value.length > 0 : value != null;
+}
+// Cloud may render a tool result as assistant text. Recognize the MemOS response
+// envelope only, allowing the cloud text block and one legacy adapter wrapper.
+function historyResult(row: Input): boolean {
+    if (row.role !== 'assistant' && row.role !== 'tool') return false;
+    let value = row.content;
+    for (let depth = 0; depth <= 2; depth++) {
+        if (typeof value === 'string') {
+            if (!/^\s*[\[{]/.test(value)) return false;
+            try { value = JSON.parse(value); }
+            catch {
+                // The first part of an older split result can end inside a JSON string.
+                // Inspect just its header. Never alter the original or unescape arbitrary text.
+                const header = String(value).slice(0, 512);
+                const prefix = '[{"type":"text","text":"';
+                const start = header.startsWith(prefix) ? header.slice(prefix.length).replaceAll('\\"','"') : header;
+                return /^\{"ok":true,"status":"OK","data":\{"conversation_id":"[^"]+","messages":\[/.test(start)
+                    || /^\{"ok":true,"status":"SUCCESS","data":\{[^{}]*"data":\{"message_detail_list":\[/.test(start);
+            }
+        }
+        if (Array.isArray(value) && value.length === 1 && value[0]?.type === 'text') {
+            value = value[0].text;
+            continue;
+        }
+        if (!record(value) || value.ok !== true || !record(value.data)) return false;
+        const data = value.data;
+        if (value.status === 'OK') return text(data.conversation_id) && Array.isArray(data.messages);
+        return value.status === 'SUCCESS' && data.code === 0 && record(data.data)
+            && Array.isArray(data.data.message_detail_list ?? data.data.message_list ?? data.data.messages);
+    }
+    return false;
+}
+function sourceRowId(row: Input): string | number | undefined {
+    for (const id of [row.message_id, row.messageId, row.id])
+        if (text(id) || typeof id === 'number' && Number.isSafeInteger(id)) return id;
+}
+function sourceDigest(row: Input): string {
+    // Keep the exact text and call structure. Space and insertion time vary across copies.
+    return createHash('sha256').update(JSON.stringify([
+        row.content, row.tool_calls, row.function_call, row.arguments, row.reasoning_content, row.reasoning, row.thinking,
+    ])).digest('hex');
+}
+function sourceMessages(payload: Input, conversation: string, reference?: string): boolean {
+    let matched = false;
+    for (const field of ['message_detail_list', 'messages', 'message_list']) {
+        const rows = payload[field];
+        if (!Array.isArray(rows)) continue;
+        const positions = new Map<string, number>();
+        const candidates = new Map<string, Input | Set<string>>();
+        const selected = [];
+        for (const row of rows) {
+            if (!record(row) || !(text(row.chat_time) || Number.isFinite(row.chat_time))) {
+                selected.push(row);
+                continue;
+            }
+            const id = sourceRowId(row);
+            const scope = row.conversation_id ?? conversation;
+            if (id !== undefined) {
+                const key = JSON.stringify([scope, row.chat_time, id]);
+                const index = positions.get(key);
+                if (index !== undefined) {
+                    if (!hasSourceContent(selected[index]) && hasSourceContent(row)) selected[index] = row;
+                    continue;
+                }
+                positions.set(key, selected.length);
+            } else if (text(row.role) && (hasSourceContent(row) || Array.isArray(row.tool_calls) && row.tool_calls.length)) {
+                const key = JSON.stringify([scope, row.chat_time, row.role, row.role_id, row.role_name, row.name,
+                    row.tool_call_id ?? row.toolCallId ?? row.tool_use_id ?? row.call_id]);
+                let prior = candidates.get(key);
+                // Hash only when another ID-less row shares this timestamp and owner.
+                if (!prior) candidates.set(key, row);
+                else {
+                    if (!(prior instanceof Set)) {
+                        prior = new Set([sourceDigest(prior)]);
+                        candidates.set(key, prior);
+                    }
+                    const digest = sourceDigest(row);
+                    if (prior.has(digest)) continue;
+                    prior.add(digest);
+                }
+            }
+            selected.push(row);
+        }
+        payload[field] = selected.flatMap(row => {
+            if (!record(row) || !historyResult(row)) return reference ? [] : [row];
+            const original = typeof row.content === 'string' ? row.content : JSON.stringify(row.content);
+            const identity = [conversation, row.chat_time, row.role];
+            const id = sourceRowId(row);
+            if (id !== undefined) identity.push(id);
+            const digest = createHash('sha256').update(JSON.stringify(identity)).update(original).digest('hex');
+            const result_ref = 'sha256:' + digest;
+            if (reference) {
+                if (reference !== result_ref || matched) return [];
+                matched = true;
+                return [row];
+            }
+            return [{ ...row, content: { type: 'memos_history_result', result_ref, original_bytes: Buffer.byteLength(original) } }];
+        });
+    }
+    return !reference || matched;
+}
 function required(input: Input, ...keys: string[]) {
     for (const key of keys) if (!text(input[key])) throw new Error(`${key} must be a nonempty string`);
 }
@@ -115,23 +232,17 @@ function operation(command: string, input: Input): Operation {
         body.skill_limit_number ??= 6;
     }
     if (command === 'chat') { body.memory_limit_number ??= 9; body.preference_limit_number ??= 9; }
-    if (command === 'messages') body.message_limit_number = Math.min(Number(body.message_limit_number ?? 6), 50);
+    if (command === 'messages') {
+        if (body.result_ref !== undefined && !/^sha256:[a-f0-9]{64}$/.test(String(body.result_ref))) throw new Error('Invalid history result reference');
+        body.message_limit_number = Math.min(Number(body.message_limit_number ?? defaultMessageLimit), 50);
+        delete body.result_ref;
+    }
     if (command === 'extract') body.extraction_types = ['memory', 'preference'];
     if (command === 'rerank') body.model = 'memos-reranker-0.6b';
     if (command === 'kb list-file') { body.page ??= 1; body.page_size ??= 20; }
     return { path: paths[command]!, body, mutation: isPersonalMutation(command) };
 }
 
-class PersonalError extends Error {
-    readonly uncertain: boolean;
-    readonly authentication: boolean;
-    constructor(message: string, uncertain = false, authentication = false) {
-        super(message); this.uncertain = uncertain; this.authentication = authentication;
-    }
-}
-function redact(message: string, apiKey: string): string {
-    return redactCloudText(redactCloudText(message, apiKey), apiKey.trim().replace(/^(?:Token|Bearer)\s+/i, ''));
-}
 function failure(message: string, status = 'UNAVAILABLE'): PersonalResult {
     return { ok: false, status, data: null, error: { message } };
 }
@@ -140,98 +251,131 @@ function failure(message: string, status = 'UNAVAILABLE'): PersonalResult {
 export class PersonalCloud {
     config: Configuration;
     private lifetime = new AbortController();
-    private active = 0;
-    constructor(config: Configuration) { this.config = config; }
-    close() { this.lifetime.abort(); }
+    private report?: (failure: CloudFailure) => void;
+    private readonly pools: MemoryPools;
+    private readonly ownsPool: boolean;
+    constructor(config: Configuration, report?: (failure: CloudFailure) => void, pools?: MemoryPools) {
+        this.pools = pools ?? new MemoryPools();
+        this.ownsPool = !pools;
+        this.config = config;
+        this.report = report;
+    }
+    close() { this.lifetime.abort(); if (this.ownsPool) this.pools.close(); }
 
-    private async send(op: Operation, timeout = 15_000): Promise<unknown> {
-        const { apiKey, baseUrl } = this.config.value;
+    private async send(op: Operation, signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15_000)])): Promise<unknown> {
+        const config = this.config.value;
+        const { apiKey, baseUrl } = config;
         const secret = apiKey.trim();
-        if (!secret) throw new PersonalError('API key is not configured; configure the cloud connection first');
+        if (config.authMode !== 'none' && !secret) throw new Error('API key is not configured; configure the cloud connection first');
         let base: URL;
         try {
             base = new URL(baseUrl);
             if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) throw new Error();
-        } catch { throw new PersonalError('Configure a valid cloud URL through MEMOS_BASE_URL and MEMOS_API_PREFIX'); }
+        } catch { throw new Error('Configure a valid cloud URL through MEMOS_BASE_URL and MEMOS_API_PREFIX'); }
         let path = op.path;
         const prefix = base.pathname.replace(/\/+$/, '');
         if (prefix.endsWith('/v1') && path.startsWith('/v1/')) path = path.slice(3);
         const url = new URL(base.origin + prefix + path);
-        const explicit = /^(Token|Bearer)\s/i.test(secret);
-        const authValues = explicit ? [secret] : ['Token ' + secret, 'Bearer ' + secret];
-        if (this.active >= 4) throw new PersonalError('Cloud service is busy; retry later');
-        this.active++;
+        const method = op.method ?? 'POST';
+        const endpoint = method === 'GET' && path.includes('/get/memory/') ? 'get/memory' : path.replace(/^\//, '');
+        let httpStatus: number | null = null, businessCode: string | number | null = null;
+        let kind: CloudFailure['kind'] = 'network';
+        let retryAfterMs: number | undefined;
         try {
-            const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeout)]);
-            for (const authorization of authValues) {
-                let response: Response;
-                try {
-                    response = await fetch(url, {method: op.method ?? 'POST', headers: {'Content-Type':'application/json', Authorization: authorization},
-                        ...(op.body ? {body:JSON.stringify(op.body)} : {}), redirect:'error', signal});
-                } catch (error) {
-                    throw new PersonalError(error instanceof Error ? error.message : 'Cloud request failed', !!op.mutation);
-                }
-                let raw: string;
-                try { raw = await response.text(); }
-                catch { throw new PersonalError('Failed to read the cloud response', !!op.mutation); }
-                if ([401,403].includes(response.status)) {
-                    if (!explicit && authorization === authValues[0]) continue;
-                    throw new PersonalError('API key is invalid or expired', false, true);
-                }
-                if (!response.ok) throw new PersonalError(`Cloud service HTTP ${response.status}: ${redact(raw,secret).slice(0,2000)}`, !!op.mutation && response.status >= 500);
-                let result: unknown;
-                try { result = JSON.parse(raw); }
-                catch { throw new PersonalError('Cloud response is not valid JSON', !!op.mutation); }
-                if (!record(result)) throw new PersonalError('Invalid cloud response format', !!op.mutation);
-                if (typeof result.code !== 'number') throw new PersonalError('Cloud response lacks a numeric success code', !!op.mutation);
-                if (result.code !== 0) throw new PersonalError('Cloud service error: ' + String(result.message ?? result.msg ?? result.code));
-                const statusQuery = op.path === '/get/status';
-                const payload = record(result.data) ? result.data : {};
-                const status = String(result.status ?? '').toLowerCase();
-                const payloadStatus = String(payload.status ?? '').toLowerCase();
-                if (statusQuery && payload.task_id !== undefined && payload.task_id !== op.body?.task_id)
-                    throw new PersonalError('Returned cloud task_id does not match the query');
-                const failedTask = statusQuery && payloadStatus === 'failed';
-                if (result.success === false && !failedTask || ['error','fail'].includes(status) || status === 'failed' && !failedTask
-                    || !failedTask && (payload.success === false || ['error','failed','fail'].includes(payloadStatus)))
-                    throw new PersonalError('Cloud service error: ' + String(result.message ?? result.msg ?? payload.message ?? payloadStatus ?? status));
-                return result;
+            const headers = cloudHeaders(config), body = op.body ? JSON.stringify(op.body) : undefined;
+            const pool = op.path === paths.search ? this.pools.searches
+                : op.path === paths.add || op.path === paths.feedback ? this.pools.writes : undefined;
+            const response = pool
+                ? await pool.post(url, headers, body, signal)
+                : await fetch(url, {method, headers, body, redirect:'error', signal});
+            httpStatus = response.status;
+            retryAfterMs = retryAfter(response);
+            const raw = await response.text();
+            kind = response.ok ? 'response' : 'http';
+            let result: unknown;
+            try { result = JSON.parse(raw); } catch { /* Never forward a gateway body. */ }
+            if (record(result) && (typeof result.code === 'string' || typeof result.code === 'number')) businessCode = result.code;
+            const description = record(result) ? result.message ?? result.msg : undefined;
+            const detail = typeof description === 'string' ? ': ' + description.slice(0, 2000) : '';
+            if (!response.ok) throw new Error('MemOS ' + endpoint + ' HTTP ' + httpStatus + detail);
+            if (!record(result) || typeof result.code !== 'number') throw new Error('Invalid cloud response format');
+            if (result.code !== 0) {
+                kind = 'business';
+                throw new Error('MemOS ' + endpoint + ' business error ' + result.code + detail);
             }
-            throw new PersonalError('API key is invalid or expired', false, true);
-        } finally { this.active--; }
+            const statusQuery = op.path === '/get/status';
+            const payload = record(result.data) ? result.data : {};
+            const status = String(result.status ?? '').toLowerCase();
+            const payloadStatus = String(payload.status ?? '').toLowerCase();
+            if (statusQuery && payload.task_id !== undefined && payload.task_id !== op.body?.task_id)
+                throw new Error('Returned cloud task_id does not match the query');
+            const failedTask = statusQuery && payloadStatus === 'failed';
+            if (!failedTask && (result.success === false || ['error','fail','failed'].includes(status)
+                || payload.success === false || ['error','failed','fail'].includes(payloadStatus))) {
+                kind = 'business';
+                throw new Error('Cloud service error: ' + String(description ?? payload.message ?? payloadStatus).slice(0, 2000));
+            }
+            return result;
+        } catch (error) {
+            if ((op.path === paths.search && signal.aborted) || (error instanceof Error && ['AbortError','TimeoutError'].includes(error.name))) kind = 'timeout';
+            const limitError = op.path === paths.add ? uploadLimitError(businessCode) : undefined;
+            const uncertain = !!op.mutation && (!!limitError || ['network','timeout','response'].includes(kind)
+                || httpStatus !== null && httpStatus >= 500);
+            const message = redactCloudText(limitError ?? (error instanceof Error ? error.message : 'Cloud request failed'), secret);
+            // Do not persist a personal response body or a detail ID from the URL.
+            this.report?.({endpoint, method, kind, message, httpStatus, businessCode, responseBody:null, context:{}});
+            throw Object.assign(new Error(message), {kind,httpStatus,businessCode,uncertain,retryAfterMs});
+        }
     }
 
-    async execute(command: string, input: Input): Promise<PersonalResult> {
+    async execute(command: string, input: Input, budget: CloudBudget = {}): Promise<PersonalResult> {
         let op: Operation;
         try { op = operation(command,input); }
-        catch (error) { return failure(redact(error instanceof Error ? error.message : 'Invalid input',this.config.value.apiKey), 'INVALID_INPUT'); }
+        catch (error) { return failure(redactCloudText(error instanceof Error ? error.message : 'Invalid input',this.config.value.apiKey), 'INVALID_INPUT'); }
         const secret = this.config.value.apiKey;
         try {
-            const data = await this.send(op);
+            const revision = this.config.revision;
+            const send = (signal: AbortSignal) => {
+                if (revision !== this.config.revision) throw new Error('Cloud connection changed during the request');
+                return this.send(op, signal);
+            };
+            const data = command === 'search' ? await searchWithRetry(this.pools.searches, budget, this.lifetime.signal, send)
+                : command === 'add' || command === 'feedback' ? await writeOnce(this.pools.writes, budget, this.lifetime.signal, send)
+                : await this.send(op);
             const envelope = record(data) ? data : {};
             const payload = record(envelope.data) ? envelope.data : {};
+            if (command === 'messages' && !sourceMessages(record(envelope.data) ? envelope.data : envelope,
+                String(input.conversation_id), input.result_ref as string | undefined))
+                return failure('The referenced result is not in this authorized response. Repeat the source query with the original limit.', 'NOT_FOUND');
             if (command === 'add' || command === 'feedback') {
                 if (!text(payload.task_id)) return {ok:false,status:'UNCERTAIN',data,error:{message:'The cloud returned no valid task_id; check processing outcomes to avoid duplicate submissions'}};
                 return {ok:true,status:'ACCEPTED',data,error:null};
             }
             return {ok:true,status:command === 'status' && payload.status === 'failed' ? 'TASK_FAILED' : 'SUCCESS',data,error:null};
         } catch (error) {
-            return failure(redact(error instanceof Error ? error.message : 'Cloud service is unavailable',secret), error instanceof PersonalError && error.uncertain ? 'UNCERTAIN' : 'UNAVAILABLE');
+            return operationFailure(error, redactCloudText(error instanceof Error ? error.message : 'Cloud service is unavailable', secret), command === 'show');
         }
     }
 
     async probe(): Promise<PersonalResult> {
-        let last = 'Cloud connection verification failed';
+        let last = failure('Cloud connection verification failed');
         for (const op of [
             {path:'/v1/ping/',method:'GET'}, {path:'/ping',method:'GET'},
             {path:'/search/memory',body:{query:'ping',user_id:userId,memory_limit_number:1}},
         ] satisfies Operation[]) {
-            try { return {ok:true,status:'CONNECTED',data:await this.send(op,5000),error:null}; }
-            catch (error) {
-                last = redact(error instanceof Error ? error.message : 'Cloud connection verification failed',this.config.value.apiKey);
-                if (error instanceof PersonalError && error.authentication) break;
+            try {
+                const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5000)]);
+                const revision = this.config.revision;
+                const data = op.path === paths.search ? await this.pools.searches.run(signal, () => {
+                    if (revision !== this.config.revision) throw new Error('Cloud connection changed during the request');
+                    return this.send(op, signal);
+                }) : await this.send(op, signal);
+                return {ok:true,status:'CONNECTED',data,error:null};
+            } catch (error) {
+                last = operationFailure(error, redactCloudText(error instanceof Error ? error.message : 'Cloud connection verification failed',this.config.value.apiKey));
+                if (['UNAUTHENTICATED','FORBIDDEN'].includes(last.status)) break;
             }
         }
-        return failure(last);
+        return last;
     }
 }

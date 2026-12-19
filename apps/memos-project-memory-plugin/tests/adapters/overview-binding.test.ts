@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 import { createHooks } from '../../src/adapters/opencode-v1/extension/index.ts';
 import { createPlugin } from '../../src/adapters/opencode-v2/extension/index.ts';
 import type { Send } from '../../src/adapters/opencode-v1/extension/bridge.ts';
@@ -12,7 +12,7 @@ for (const agentType of ['opencode-v1', 'opencode-v2']) test(`${agentType} proje
     const home = await mkdtemp(join(tmpdir(), 'pm-overview-binding-'));
     const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
     t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ apiKey: 'fixture-key' }); accountSpaces(service, 'A','B','C');
     const project = service.store.bindProject('Project', home, 'A', service.config.value.baseUrl, agentType);
     service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
     let overviewCalls = 0;

@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { Store, PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, Store, PluginService } from '../helpers/configured-service.ts';
 import { Deliveries, type HistoryRecord } from '../../src/storage/deliveries.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { HistoryService } from '../../src/server/history.ts';
 import { parseCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
 import { createServer, type Server } from 'node:http';
 import { createLocalServer } from '../../src/server/http.ts';
-import { uploadTokens } from '../../src/cloud/upload-capacity.ts';
+import { countUploadText } from '../../src/cloud/upload-capacity.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
 // auto-history-batches
@@ -47,6 +47,27 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.equal(store.row("SELECT COUNT(*) n FROM traces WHERE json_type(message,'$.chat_time') IS NOT NULL")!.n, 2);
   });
 
+  for (const kind of ['live', 'history']) test(`Space receipts deduplicate ${kind} messages across rebinds without suppressing a different Space`, t => {
+      const {store, deliveries, scopeId, append, batch} = fixture(t);
+      const first = Array.from({length: 10}, (_, i) => append('old-' + i, 'old ' + i, '2026-12-01T09:00:00.000Z'));
+      const [accepted] = batch(first);
+      store.db.prepare('UPDATE batch_deliveries SET kind=? WHERE batchId=?').run(kind, accepted!);
+      deliveries.update(store.row('SELECT * FROM batch_deliveries WHERE batchId=?', accepted!)!, {status:'accepted', taskId:'confirmed'});
+      const frozen = store.row('SELECT messages FROM batches WHERE id=?', accepted!)!.messages;
+      store.unbind(scopeId, 'A'); store.bind(scopeId, 'A', 'http://fixture');
+      store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run('2026-12-02T00:00:00.000Z', scopeId);
+      const next = Array.from({length: 5}, (_, i) => append('new-' + i, 'new ' + i, '2026-12-01T10:00:00.000Z'));
+      const catalog = [...first, ...next], [remaining] = batch(catalog);
+      assert.deepEqual(JSON.parse(String(store.row('SELECT messages FROM batches WHERE id=?', remaining!)!.messages)).map((m: {content:string}) => m.content), next.map((_, i) => 'new ' + i));
+      assert.deepEqual(batch(catalog), [], 'pending receipts also prevent duplicate queueing');
+      store.bind(scopeId, 'B', 'http://fixture');
+      store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=? AND spaceId=?').run('2026-12-02T00:00:00.000Z', scopeId, 'B');
+      const [other] = [...deliveries.sessionHistoryBatches(scopeId, 'B', 'session', catalog)].filter((id): id is string => typeof id === 'string');
+      assert.equal(JSON.parse(String(store.row('SELECT messages FROM batches WHERE id=?', other!)!.messages)).length, 15);
+      assert.equal(store.row('SELECT messages FROM batches WHERE id=?', accepted!)!.messages, frozen);
+      assert.equal(store.row('SELECT count(*) n FROM traces')!.n, 15);
+  });
+
   test('rebinding distinguishes uncertain attempted sends from confirmed failures and accepted receipts', t => {
       const {store, deliveries, scopeId, append, batch} = fixture(t);
       const at = '2026-12-01T12:00:00.000Z';
@@ -63,12 +84,11 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       store.unbind(scopeId,'A');
       store.bind(scopeId,'A','http://fixture');
       store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run('2026-12-02T00:00:00.000Z',scopeId);
-      assert.throws(()=>batch([sent]),/上传结果未确认/);
-      assert.throws(()=>batch([blocked]),/上传结果未确认/);
+      assert.throws(()=>batch([sent]),/上传结果待核对/);
+      assert.throws(()=>batch([blocked]),/上传结果待核对/);
       assert.equal(batch([retry]).length,1);
       assert.deepEqual(batch([accepted]),[]);
-      assert.equal(deliveries.queueHistory(scopeId,['A'],[sent]),true);
-      assert.equal(store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE status='pending'")!.n,2);
+      assert.equal(store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE status='pending'")!.n,1);
   });
 }
 
@@ -154,16 +174,16 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.deepEqual(result.records.map(record=>[record.nativeSessionId,store.row("SELECT json_extract(message,'$.chat_time') AS time FROM traces WHERE sourceId=?",record.sourceId)?.time]),[
           ['parent',stamp(2)],['parent',stamp(3)],['parent',stamp(4)],['child',stamp(5)],['child',stamp(6)],['parent',stamp(8)]]);
       assert.ok(result.records.every(record => store.row('SELECT isLive FROM traces WHERE sourceId=?',record.sourceId)?.isLive === 0));
-      t.mock.timers.enable({apis:['Date'],now:Date.parse('2027-01-01T00:00:00Z')});
-      await history.scan(scopeId);
+      t.mock.timers.enable({apis:['Date'],now:Date.now()});
       const expired = result.records[0]!;
       store.db.prepare('UPDATE traces SET createdAt=?,isLive=1 WHERE sourceId=?').run('2025-01-01T00:00:00.000Z',expired.sourceId);
       assert.equal(store.expireLiveTraces(new Deliveries(store)),1);
       const retained = await history.materializeSelected(scopeId,selected.turns,stamp(10));
       assert.deepEqual(retained,{records:result.records.slice(1),skipped:0});
-      const explicit = await history.materialize(scopeId);
-      assert.ok(!explicit.some(record => record.sourceId === expired.sourceId));
-      assert.ok(retained.records.every(record => explicit.some(item => record.sourceId === item.sourceId)));
+      assert.equal(store.row('SELECT id FROM traces WHERE sourceId=?',expired.sourceId),undefined);
+      const replay = await history.materializeSelected(scopeId,selected.turns,stamp(10),undefined,undefined,true);
+      assert.deepEqual(replay.records.map(record=>record.sourceId),result.records.map(record=>record.sourceId));
+      assert.equal(replay.records[0]?.replay?.message?.chat_time,stamp(2));
       assert.equal(store.row('SELECT id FROM traces WHERE sourceId=?',expired.sourceId),undefined);
 
   });
@@ -186,13 +206,20 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           {id:'a',type:'message',role:'assistant',sessionId,generation_id,timestamp:time,status:'completed',content:'expired reply'},
       ].map(row=>JSON.stringify(row)).join('\n'));
       t.mock.timers.enable({apis:['Date'],now:Date.parse('2025-05-01T00:00:00.000Z')});
+      store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
+      const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records,true)]
+          .filter(id=>typeof id==='string').flatMap(id=>store.batch(id)!.messages.map(message=>message.content));
+      assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:t:answer'}]),['expired reply']);
+      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'hook'});
       const selected = await history.selectTurns(scopeId,time,time,1);
-      await history.scan(scopeId);
       assert.equal(selected.turns.length,1);
       assert.equal(store.expireLiveTraces(deliveries),1);
       const result = await history.materializeSelected(scopeId,selected.turns,time);
       assert.deepEqual(result,{records:[{nativeSessionId:'s',sourceId:'workbuddy:s:t:user'}],skipped:0});
-      assert.deepEqual(await history.materialize(scopeId),result.records);
+      const replay = await history.materializeSelected(scopeId,selected.turns,time,undefined,undefined,true);
+      assert.deepEqual(queue('S',replay.records),['prompt']);
+      store.bind(scopeId,'other','http://fixture');
+      assert.deepEqual(queue('other',replay.records),['prompt','expired reply']);
       assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:t:user']);
   });
 
@@ -245,7 +272,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
 
 // auto-history-service
 {
-  async function fixture(t: TestContext) {
+  async function fixture(t: TestContext, daysAgo = 1) {
       const dir = await mkdtemp(join(tmpdir(), 'pm-automatic-'));
       const roots = join(dir, 'logs'), root = join(dir, 'project'), data = join(dir, 'data');
       await mkdir(roots); await mkdir(root);
@@ -255,7 +282,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       service.configure({ apiKey:'fixture', uploadMaxTokens:850 });
       const sent: {session:string; messages:any[]; space:string}[] = [];
       let failOnce = false;
-      function mockCloud() {
+      function mockCloud() { accountSpaces(service, 'one','fixture');
           service.cloud.call = async (endpoint, input: any) => {
               switch (endpoint) {
               case 'get/memory': return {topic_detail_list:[]} as any;
@@ -271,7 +298,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       }
       mockCloud();
       const time = (hour:number, second = 0) => {
-          const d=new Date(); d.setUTCDate(d.getUTCDate()-1); d.setUTCHours(hour,0,second,0); return d.toISOString();
+          const d=new Date(); d.setUTCDate(d.getUTCDate()-daysAgo); d.setUTCHours(hour,0,second,0); return d.toISOString();
       };
       for (const [id,hours] of [['A',[9,11]],['B',[10]]] as const) {
           const rows: object[] = [{type:'session_meta',timestamp:time(hours[0]),payload:{id,cwd:root,source:'cli'}}];
@@ -288,6 +315,37 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           bind: (id:string) => service.bindProject({root,agentType:'codex-cli',spaceId:id}),
           failNext(){failOnce=true;},async reopen(){await service.stop();service=open();mockCloud();}};
   }
+
+  test('expired native history survives restart for a new Space only, without restoring traces or retaining accepted bodies',async t=>{
+      const f=await fixture(t,14);
+      f.service.configure({historyLookback:{count:30,unit:'days'}});
+      accountSpaces(f.service,'one','two');
+      const {scopeId}=await f.bind('one');
+      await f.service.sync();
+      const original=f.sent.flatMap(batch=>batch.messages);
+      assert.equal(original.length,6);
+      assert.equal(original[0].chat_time,f.time(9,2));
+      assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,6);
+      f.service.store.db.prepare('UPDATE traces SET createdAt=?').run(new Date(Date.now()-8*86400000).toISOString());
+      await f.service.sync();
+      assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,0);
+      assert.equal(f.service.store.row("SELECT 1 FROM batches WHERE messages<>'[]'"),undefined);
+      await f.reopen();
+      accountSpaces(f.service,'one','two');
+      await f.bind('two');
+      await f.service.sync();
+      assert.deepEqual(f.sent.filter(batch=>batch.space==='two').flatMap(batch=>batch.messages),original);
+      for (const space of ['one','two']) {
+          f.service.unbind(scopeId,space);
+          await f.bind(space);
+          await f.service.sync();
+          assert.equal(f.sent.filter(batch=>batch.space===space).flatMap(batch=>batch.messages).length,6);
+      }
+      assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,0);
+      assert.equal(f.service.store.row("SELECT 1 FROM batches WHERE messages<>'[]'"),undefined);
+      assert.equal(f.service.store.row('SELECT 1 FROM auto_history_records'),undefined);
+      assert.deepEqual(f.service.store.rows('PRAGMA foreign_key_check'),[]);
+  });
 
   test('a job registration error rolls the binding back',async t=>{
       const f=await fixture(t);
@@ -333,6 +391,25 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.ok(batches.length>1 && batches.every(b=>b.space_ids.length===1 && b.space_ids[0]==='fixture'));
   });
 
+  test('an interrupted automatic scan rebuilds its unpublished manifest after restart without a Viewer or explicit sync', async t => {
+      const f = await fixture(t);
+      await f.bind('one');
+      const job = f.service.store.row('SELECT id,phase FROM auto_history_jobs')!;
+      assert.equal(job.phase,'scan');
+      // A crash may leave selection rows that were never published as phase=upload.
+      f.service.store.db.prepare('INSERT INTO auto_history_sessions(jobId,position,turns) VALUES(?,?,?)')
+          .run(Number(job.id),999,'[]');
+      await f.reopen();
+      f.service.start();
+      await t.waitFor(() => assert.equal(f.service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done'),{timeout:10000});
+      assert.equal(f.service.store.row('SELECT COUNT(*) n FROM auto_history_sessions')?.n,0);
+      assert.deepEqual(f.sent.flatMap(batch=>batch.messages.map(message=>message.chat_time)),
+          [f.time(9,2),f.time(9,3),f.time(11,2),f.time(11,3),f.time(10,2),f.time(10,3)]);
+      assert.ok(f.sent.every(batch=>batch.space==='one'));
+      const ids = f.sent.flatMap(batch=>batch.messages.map(message=>message.id));
+      assert.equal(new Set(ids).size,ids.length);
+  });
+
   test('rebinding during a send waits for the earlier receipt and resumes automatically after a definitive rejection', async t => {
       const f = await fixture(t);
       const original = f.service.cloud.call.bind(f.service.cloud);
@@ -360,25 +437,27 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
   });
 }
 
-// history-batching-http
+// automatic-history-batching-restart
 {
-  test('historical sessions are materialized oldest first, one capacity batch at a time, with durable receipts',async t=>{
-   t.mock.timers.enable({apis:['Date'],now:Date.now()});
-   const dir=await mkdtemp(join(tmpdir(),'pm-history-batches-')),sources=join(dir,'sources');await mkdir(sources);
+  test('automatic historical sessions resume after partial upload and restart with ordered batches and durable receipts',async t=>{
+   const dir=await mkdtemp(join(tmpdir(),'pm-history-batches-')),sources=join(dir,'sources'),root=join(dir,'project');
+   await mkdir(sources);await mkdir(root);
+   const day = (offset:number) => new Date(Date.now() - offset * 86400000).toISOString().slice(0,10);
+   const dates = {old:day(2),new:day(1)};
    const row=(type:string,payload:object,time:string)=>JSON.stringify({type,payload,timestamp:time})+'\n';
-   for(const [file,id,date] of [['rollout-a-new.jsonl','new','2021-01-01'],['rollout-z-old.jsonl','old','2020-01-01']]) {
-    let body=row('session_meta',{id,cwd:'/project',source:'cli'},date+'T00:00:00Z')+row('event_msg',{type:'task_started',turn_id:'turn-'+id},date+'T00:00:01Z');
+   for(const [file,id] of [['rollout-a-new.jsonl','new'],['rollout-z-old.jsonl','old']] as const) {
+    const date=dates[id];
+    let body=row('session_meta',{id,cwd:root,source:'cli'},date+'T00:00:00Z')+row('event_msg',{type:'task_started',turn_id:'turn-'+id},date+'T00:00:01Z');
     body+=row('response_item',{type:'message',id:'user-'+id,role:'user',content:id+'甲'.repeat(100)},date+'T00:00:02Z');
     if(id==='old')body+=row('response_item',{type:'message',id:'huge',role:'assistant',content:'大'.repeat(1000)},date+'T00:00:03Z');
     body+=row('response_item',{type:'message',id:'answer-'+id,role:'assistant',content:id+'乙'.repeat(100),phase:'final_answer'},date+'T00:00:04Z')+row('event_msg',{type:'task_complete',turn_id:'turn-'+id},date+'T00:00:05Z');
     await writeFile(join(sources,file),body);
    }
    const data=join(dir,'data');let service=new PluginService(data,{home:dir,codexRoots:[sources]});
-   t.after(async()=>{service.close();await rm(dir,{recursive:true,force:true});});
-   service.configure({apiKey:'fixture-key',uploadMaxTokens:800});
-   const project=service.store.bindProject('Project','/project','A',service.config.value.baseUrl,'codex-cli');
-   await service.history.scan(project.scopeId);
-   assert.equal(service.history.catalog(project.scopeId).length,5,JSON.stringify(service.history.status(project.scopeId)));
+   t.after(async()=>{await service.stop();await rm(dir,{recursive:true,force:true});});
+   service.configure({apiKey:'fixture-key',uploadMaxTokens:800}); accountSpaces(service, 'A','B');
+   const project=await service.bindProject({root,spaceId:'A',agentType:'codex-cli'});
+   assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'scan');
    assert.equal(service.store.rows('SELECT id FROM traces').length,0);
    let pauseAfterFirst = true;
    const imported: string[][] = [];
@@ -392,26 +471,44 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
      return call<T>(endpoint, body);
    };
    service.cloud.call=send;
-   await service.uploadHistory(project.scopeId);
+   await service.sync();
    assert.equal(uploads.length,1);assert.deepEqual(imported,[['old']]);
    assert.equal(service.config.value.paused,true);
-   assert.ok(service.bindingState().find(row=>row.id===project.scopeId)!.history.pending>0);
+   assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'upload');
+   const accepted = service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");
+   assert.equal(accepted.length,1);
    service.store.bind(project.scopeId,'B',service.config.value.baseUrl);
-   service.configure({paused:true});await service.sync();assert.equal(uploads.length,1);
+   const manifest = service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position');
+   await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
+   assert.deepEqual(service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position'),manifest);
+   await service.sync();assert.equal(uploads.length,1);
    service.configure({paused:false});
    await service.sync();
-   assert.equal(uploads.length,4);assert.ok(uploads.every(body=>uploadTokens(body.messages)<=800));
+   assert.equal(uploads.length,4);assert.ok(uploads.every(body=>countUploadText(JSON.stringify(body))<=800));
    assert.deepEqual(uploads.map(body=>String(body.messages[0]!.content).slice(0,3)),['old','大大大','大大大','new']);
    assert.deepEqual(imported,[['old'],['old'],['old'],['new','old']]);
    assert.ok(uploads.every(body=>body.space_ids[0]==='A'));
    assert.equal(service.store.rows('SELECT id FROM traces').length,5);
-   assert.equal(service.deliveries.historyError(project.scopeId),undefined);
-   assert.equal(service.bindingState().find(row=>row.id===project.scopeId)!.history.uploading,false);
-   await service.uploadHistory(project.scopeId);assert.equal(uploads.length,8);
-   assert.equal(service.deliveries.historyPending(project.scopeId,service.history.catalog(project.scopeId)),0);
+   assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done');
+   for (const frozen of accepted) assert.deepEqual(service.store.row('SELECT id,messages,attempts,status FROM batches WHERE id=?',String(frozen.id)),frozen);
+   const messages = uploads.flatMap(body=>body.messages);
+   const originals = [
+     {content:'old'+'甲'.repeat(100),chat_time:dates.old+'T00:00:02.000Z'},
+     {content:'大'.repeat(1000),chat_time:dates.old+'T00:00:03.000Z'},
+     {content:'old'+'乙'.repeat(100),chat_time:dates.old+'T00:00:04.000Z'},
+     {content:'new'+'甲'.repeat(100),chat_time:dates.new+'T00:00:02.000Z'},
+     {content:'new'+'乙'.repeat(100),chat_time:dates.new+'T00:00:04.000Z'},
+   ];
+   assert.equal(messages.map(message=>message.content).join(''),originals.map(message=>message.content).join(''));
+   assert.ok(messages.every(message=>message.chat_time===originals.find(original=>original.content.startsWith(String(message.content).slice(0,4)))?.chat_time));
+   await service.sync();assert.equal(uploads.length,4);
+   service.unbind(project.scopeId,'B');
+   await service.bindProject({root,spaceId:'B',agentType:'codex-cli'});
+   await service.sync();assert.equal(uploads.length,8);
+   assert.ok(uploads.slice(4).every(body=>body.space_ids[0]==='B'));
    const frozen=service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");
-   service.close();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send;
-   await service.history.scan(project.scopeId);await service.uploadHistory(project.scopeId);
+   await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
+   await service.sync();
    assert.equal(uploads.length,8);assert.deepEqual(service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id"),frozen);
   });
 }

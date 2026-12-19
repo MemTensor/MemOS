@@ -33,6 +33,26 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
 
   const all=(node:Node):Node[]=>[node,...node.children.flatMap(all)];
 
+  test('binding relationships render only Agent, project and Space columns', () => {
+    const previous = (globalThis as any).document;
+    (globalThis as any).document = { createElement: (tag: string) => new Node(tag) };
+    try {
+      let opened: unknown;
+      const scope = { id: 'scope', agentType: 'codex-cli', name: '当前项目', root: '/project', spaceIds: ['space'],
+        history: { status: 'ready', pending: 101, canUpload: true, automatic: [{ spaceId: 'space', phase: 'upload' }] } };
+      const table = view.projectBindingTable([scope], [{ agentId: 'codex-cli', name: 'Codex CLI' }], (project: unknown) => { opened = project; }) as Node;
+      const rows = all(table).filter(node => node.tagName === 'tr');
+      assert.deepEqual(rows[0]!.children.map(node => node.text), ['Agent', '项目名称', '已绑定 Space']);
+      assert.equal(rows[1]!.children.length, 3);
+      assert.doesNotMatch(table.text, /历史会话上传|自动补传|上传历史|扫描历史/);
+      const buttons = all(table).filter(node => node.tagName === 'button');
+      assert.equal(buttons.length, 1);
+      buttons[0]!.listeners.click!();
+      assert.equal(opened, scope);
+      assert.equal(view.statusLabel('local_only').toString(), '仅本地保留');
+    } finally { (globalThis as any).document = previous; }
+  });
+
   test('trace cards show the source message time and leave missing times explicit', () => {
     const capture = '2026-12-08T12:00:00Z', chat = '2026-10-01T12:00:00Z';
     const base = { createdAt: capture, message: { role: 'user', content: 'hello' } };
@@ -95,7 +115,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   const filterOptions = {agents:['codex','claude'],agent_names:{codex:'Codex CLI'},projects:[
     {id:'p1',name:'工程',root:'/dev/one',agent_types:['codex']}, {id:'p2',name:'工程',root:'/dev/two',agent_types:['claude']},
   ]};
-  async function harness(handler: (path: string) => unknown) {
+  async function harness(handler: (path: string) => unknown, health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}) {
     const nodes = new Map<string, Element>(), requests: string[] = [];
     const node = (selector: string) => {
       if (!nodes.has(selector)) nodes.set(selector, new Element());
@@ -111,16 +131,33 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const context: any = {...view, document, Date, URLSearchParams, window:{location:{hash:'#memories'}, addEventListener(){}},
       fetch: async (path: string) => {
         requests.push(path);
-        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? {apiVersion:LOCAL_API_VERSION} : path === '/api/memories/filters' ? filterOptions : await handler(path);
+        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? health : path === '/api/memories/filters' ? filterOptions : await handler(path);
         return {ok: true, json: async () => data};
       }};
-    runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery;', context);
+    runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery; globalThis.review = () => { overviewTab="diagnostics"; return loadReviews(); };', context);
     const click = (selector: string, label: string) => {
       const target = node(selector).querySelectorAll('button').find(item => item.textContent.includes(label));
       assert.ok(target, label); return target.click();
     };
-    return {start: context.start, queryAt: context.queryAt, node, requests, click, window: context.window};
+    return {start: context.start, review: context.review, queryAt: context.queryAt, node, requests, click, window: context.window};
   }
+  test('review actions stay local until the user confirms the exact batch', async () => {
+    const h = await harness(path => path === '/api/upload-reviews' ? {queued:2} : {
+      page:1,size:20,total:1,items:[{batchId:'batch-test',connectionId:'owner',agentType:'pi',spaceId:'target',sessionId:'conversation',
+        messageCount:1,tokens:1800,references:[{id:'source-id',role:'assistant'}],enqueuedAt:Date.now(),error:'40305'}]});
+    await h.review();
+    assert.match(h.node('#review-items').textContent,/conversation/);
+    assert.match(h.node('#review-items').textContent,/40305/);
+    assert.match(h.node('#review-items').textContent,/source-id/);
+    h.window.confirm = () => false;
+    await h.click('#review-items','暂不处理');
+    await h.click('#review-items','确认已接收');
+    assert.equal(h.requests.length,1);
+    h.window.confirm = (prompt:string) => prompt.includes('target / batch-test');
+    await h.click('#review-items','确认未接收');
+    assert.deepEqual(h.requests,['/api/upload-reviews?page=1','/api/upload-reviews','/api/upload-reviews?page=1']);
+  });
+
   test('Viewer accepts the current backend API version and loads page data', async () => {
     const h = await harness(() => topics);
     await h.start();
@@ -201,6 +238,44 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     fail = true; await h.node('#refresh-memory-entries').click();
     assert.match(h.node('#memory-entries').textContent, /page=2/);
     assert.match(h.node('#memory-detail-notice').textContent, /云端暂不可用/);
+  });
+
+  test('a manual refresh keeps the current Topic readable when a different Space was revoked', async () => {
+    const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0};
+    const h = await harness(path => {
+      if (path === '/api/memories/spaces') { health.spaceAccessRevision++; return { list: [] }; }
+      if (path.startsWith('/api/memories/access?')) {
+        const query = new URL(path,'http://localhost').searchParams;
+        assert.equal(query.get('space_id'),'space/a');
+        assert.equal(query.get('since'),'0');
+        return {current:true};
+      }
+      return path.includes('/topics?') ? topics : entry('current-' + health.spaceAccessRevision);
+    },health);
+    await h.start(); await h.click('#memory-topics','版本发布');
+    await h.node('#refresh-memory-entries').click();
+    assert.equal(h.node('#memory-dialog').open,true);
+    assert.match(h.node('#memory-entries').textContent,/current-1/);
+  });
+
+  test('manual access refresh closes a revoked Topic and discards a late detail response', async () => {
+    const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0};
+    let finish!: (body: unknown) => void;
+    const h = await harness(path => {
+      if (path === '/api/memories/spaces') { health.spaceAccessRevision++; return { list: [] }; }
+      if (path.startsWith('/api/memories/access?')) return { current:false };
+      if (path.includes('/topics?')) return health.spaceAccessRevision ? page('topic_detail_list',[]) : topics;
+      return new Promise(resolve => { finish = resolve; });
+    },health);
+    await h.start();
+    const pending = h.click('#memory-topics','版本发布');
+    await h.node('#refresh-memory-entries').click();
+    finish(entry('已撤权的内容')); await pending;
+    assert.equal(h.node('#memory-dialog').open, false);
+    assert.doesNotMatch(h.node('#memory-topics').textContent,/版本发布/);
+    assert.equal(h.node('#memory-summary').textContent,'');
+    assert.doesNotMatch(h.node('#memory-entries').textContent,/已撤权的内容/);
+    assert.equal(h.requests.filter(path => path === '/api/memories/spaces').length,1);
   });
 
   test('closing the topic cancels pending results arriving for that dialog instance', async () => {
@@ -316,6 +391,72 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(h.app.selection().page,1);
   });
 
+  test('Cursor shows the exclusive build range and disables only incompatible installation and repair', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const cursor = { id: 'cursor-cli', name: 'Cursor CLI', detected: true, versions: [], versionBefore: '2026.12.04' };
+    const render = async (version: string, support: string, installed: boolean) => {
+      const loading = h.app.renderAgents();
+      h.requests.at(-1)!.finish([{ ...cursor, version, support, installed },
+        { id: 'grok-build', name: 'Grok Build', detected: true, installed: false, versions: ['2.0.21'], support: 'version-matched' }]);
+      await loading;
+      const [card, grok] = h.node('#agent-list').children;
+      assert.match(card!.text, /早于 2026\.12\.04/);
+      assert.equal(grok!.querySelector('button')!.disabled, false);
+      return card!;
+    };
+    const legacy = await render('2026.11.22-e9042b2', 'range-matched', false);
+    assert.match(legacy.text, /符合范围/);
+    assert.equal(legacy.querySelector('button')!.disabled, false);
+    const newer = await render('2026.12.04-3564be9', 'incompatible', false);
+    assert.match(newer.text, /不兼容.*Grok Build/);
+    const install = newer.querySelector('button')!;
+    assert.match(install.text, /安装 MemOS 接入/);
+    assert.equal(install.disabled, true);
+    const before = h.requests.length;
+    install.click();
+    assert.equal(h.requests.length, before);
+    const stale = await render('grok 2.0.21 [unified]', 'incompatible', true);
+    const [update, uninstall] = stale.querySelectorAll('button');
+    assert.equal(update!.disabled, true);
+    assert.match(uninstall!.text, /卸载/);
+    assert.equal(uninstall!.disabled, false);
+  });
+
+  test('Agent cards are usable before Codex authorization and ignore stale responses', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const list = h.node('#agent-list');
+    const render = async (backgroundAuthorization = false) => {
+      const done = h.app.renderAgents({ backgroundAuthorization });
+      h.requests.at(-1)!.finish([{ id: 'codex-cli', installed: true }, { id: 'qwenwork-cn', installed: false }]);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(h.requests.at(-1)!.path, '/api/adapters/codex-cli/authorization');
+      assert.equal(list.children.length, 2);
+      assert.match(list.text, /正在检查授权/);
+      assert.doesNotMatch(list.text, /接入已生效|待授权/);
+      return { done, auth: h.requests.at(-1)! };
+    };
+    const first = await render(true);
+    await first.done; // Page refresh finishes while the authorization request is still pending.
+    const latest = await render();
+    const input = list.querySelector('input')!;
+    input.value = 'custom-directory';
+    latest.auth.finish({status: 'pending'});
+    await latest.done;
+    first.auth.finish({status: 'active'});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(list.text, /待授权/);
+    assert.doesNotMatch(list.text, /接入已生效/);
+    assert.equal(list.querySelector('input'), input);
+    assert.equal(input.value, 'custom-directory');
+    const away = await render();
+    h.app.setPage('sessions');
+    away.auth.finish({status: 'active'});
+    await away.done;
+    assert.doesNotMatch(list.text, /接入已生效/);
+  });
+
   test('Agent installation shows pending and failure at its own card, then changes state after a successful retry', async () => {
     const h = await harness();
     h.app.setPage('agents'); h.app.agentReload();
@@ -324,7 +465,8 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const card = h.node('#agent-list').children[0]!;
     const directory = card.querySelector('input');
     assert.ok(directory, 'first installation must accept the host-provided directory before it exists');
-    directory.value = '/Users/example/.qwenworkcn/identities/' + 'a'.repeat(64) + '/skills';
+    assert.doesNotMatch(card.text, /需手动指定/);
+    directory.value = '  ';
     const install = card.querySelector('button')!;
     const pending = install.click();
     assert.equal(install.disabled, true);
@@ -333,14 +475,14 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(notice.hidden, false);
     assert.match(notice.text, /正在安装/);
     assert.equal(h.requests.at(-1)!.path, '/api/adapters/qwenwork-cn/install');
-    assert.equal(JSON.parse(h.requests.at(-1)!.options.body).skillDirectory, directory.value);
-    h.requests.at(-1)!.finish({ error: '请指定千问办公当前账号的个人 Skill 目录。' }, 400);
+    assert.deepEqual(JSON.parse(h.requests.at(-1)!.options.body), {});
+    h.requests.at(-1)!.finish({ error: 'Cannot identify the current QwenWork account. Specify its personal Skill directory in Viewer.' }, 400);
     await pending;
     assert.equal(install.disabled, false);
     assert.match(notice.text, /失败.*指定/);
     assert.match(notice.className, /error/);
-    assert.ok(directory.value.endsWith('/skills'));
-    directory.value = '/Users/example/.qwenworkcn/identities/' + 'b'.repeat(64) + '/skills';
+    assert.equal(directory.value, '  ');
+    directory.value = '/fixtures/agent-home/.qwenworkcn/identities/' + 'b'.repeat(64) + '/skills';
     const retry = install.click();
     assert.match(notice.text, /正在安装/);
     assert.equal(JSON.parse(h.requests.at(-1)!.options.body).skillDirectory, directory.value);
