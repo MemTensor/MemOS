@@ -220,3 +220,63 @@ def test_experience_rules_cover_branch_specific_evidence_and_merges(
     merge = prompts.EXP_MERGE_EN if lang == "en" else prompts.EXP_MERGE
     assert all(rule in extraction for rule in extract_rules)
     assert all(rule in merge for rule in merge_rules)
+
+
+@pytest.mark.parametrize(
+    ("lang", "comparison", "cost", "quality", "threshold"),
+    [
+        ("zh", "拥有这条记忆与没有这条记忆", "【显著】减少", "【显著】提高", "至少一项有明确依据"),
+        (
+            "en",
+            "with and without this memory",
+            "SIGNIFICANTLY reduce",
+            "SIGNIFICANTLY improve",
+            "at least one",
+        ),
+    ],
+)
+def test_experience_requires_a_material_benefit_before_extraction(
+    lang, comparison, cost, quality, threshold
+):
+    system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
+    instructions, empty_result, _ = system.partition('{"drafts":[]}')
+    assert empty_result
+    for rule in (comparison, cost, quality, threshold):
+        assert rule in instructions
+
+
+@pytest.mark.parametrize(
+    ("lang", "decision", "timeline", "boundary", "feedback", "exclusion", "checks", "discard"),
+    [
+        (
+            "zh",
+            "包括适用范围、例外以及后续变更、撤销或恢复",
+            "成员或 Agent 明确报告、可以核对的项目进展",
+            "先判断信息属于哪类记忆，再判断其复用价值",
+            "③ 人类反馈",
+            "团队决策（decision）或任务进展（timeline）的，一律不得抽取为经验",
+            "## 输出前核验",
+            "复述团队决策（decision）或任务进展（timeline），就删除该草稿",
+        ),
+        (
+            "en",
+            "scope, exceptions and subsequent changes, withdrawals or reinstatements",
+            "verifiable project progress explicitly reported by a member or the Agent",
+            "Identify the memory type before assessing reuse value",
+            "3. Human feedback",
+            "never extract a team decision (decision) or task progress (timeline) as an experience",
+            "## Checks before output",
+            "Discard it if it merely restates a team decision (decision) or task progress (timeline)",
+        ),
+    ],
+    ids=["zh", "en"],
+)
+def test_experience_prompt_distinguishes_team_rules_and_progress(
+    lang, decision, timeline, boundary, feedback, exclusion, checks, discard
+):
+    system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
+    assert decision in system
+    assert timeline in system
+    assert system.index("- experience") < system.index(boundary) < system.index(feedback)
+    assert system.index(feedback) < system.index(exclusion) < system.index(checks)
+    assert discard in system.split(checks)[1]
