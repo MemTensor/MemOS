@@ -9,7 +9,7 @@ import pytest
 from memos.mem_reader.read_multi_modal import detect_lang
 from memos.project_memory import prompts
 from memos.project_memory._experience_language import card_language
-from memos.project_memory.extract import experience
+from memos.project_memory.extract import experience, summary
 from memos.project_memory.extract.episode import extract_episode
 from memos.project_memory.judge import split_prompt
 from memos.project_memory.merge_experience import _merge_replies
@@ -150,3 +150,73 @@ def test_no_language_detection_for_other_memory_types():
             hub, {}, [row("m", "user", "Check the export.")], entry_types={"timeline", "decision"}
         )
     detect.assert_not_called()
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_project_facts_and_member_corrections_are_experience_only(lang):
+    prompt = experience.prompt({"experience_limit": "123"}, lang)
+    merge = prompts.EXP_MERGE if lang == "zh" else prompts.EXP_MERGE_EN
+    assert ("项目知识" if lang == "zh" else "project knowledge") in prompt
+    assert ("人类反馈" if lang == "zh" else "human feedback") in prompt
+    assert "new_card.quote" in merge
+    assert ("依赖关系" if lang == "zh" else "dependencies") in merge
+
+
+@pytest.mark.parametrize("quote", ["检查路由表。", "不存在的方案。"])
+def test_adoption_uses_the_original_proposal_across_windows(quote):
+    messages = [
+        row("m1", "user", "请定位接口。", turn_id="a"),
+        row("m2", "tool", "x" * 280, turn_id="a"),
+        row("m3", "assistant", "第一种，检查路由表。第二种，查看配置文件。", turn_id="a"),
+        row("m4", "user", "按第一个办。", turn_id="b"),
+        row("m5", "assistant", "收到。" + "y" * 240, turn_id="b"),
+    ]
+    carry = "第一种 assistant id=m3 检查路由表。第二种 assistant id=m3 查看配置文件。"
+    draft = {
+        "kind": "experience",
+        "origin": "adopted",
+        "message_id": "m4",
+        "quote": "按第一个办。",
+        "context": [{"message_id": "m3", "quote": quote}],
+        "content": "检查路由表。",
+        "card": {"task": "定位接口", "problem": "查找入口", "apply_steps": "1. 检查路由表。"},
+    }
+    hub = Writer(
+        {"episode_summary": "定位接口。", "carry": carry, "drafts": []},
+        {"episode_summary": "定位接口。", "drafts": [draft]},
+    )
+    result = extract_episode(
+        hub, {"id": "ep"}, messages, input_budget=300, entry_types={"experience"}
+    )
+    assert result["windows_done"] == 2
+    carry_prompt = " ".join(summary.prompt({}).split())
+    assert "short, contiguous verbatim quote" in carry_prompt
+    assert "original message ID" in carry_prompt
+    assert "原消息 ID" in _extraction_prompts(hub)[1]
+    second = hub.inputs(experience.SCOPE)[1]
+    assert second["window"]["carry"] == carry
+    assert "m3" not in {msg["id"] for msg in second["episode"]}
+    if quote == "检查路由表。":
+        assert result["drafts"][0]["context_refs"][0]["message_id"] == "m3"
+    else:
+        assert not result["drafts"]
+
+
+@pytest.mark.parametrize(
+    ("lang", "extract_rules", "merge_rules"),
+    [
+        ("zh", ("识别对象和选择做法", "执行计划"), ("已有的验收标准", "回退方法")),
+        (
+            "en",
+            ("identifying the object", "execution plan"),
+            ("existing acceptance criteria", "fallback procedures"),
+        ),
+    ],
+)
+def test_experience_rules_cover_branch_specific_evidence_and_merges(
+    lang, extract_rules, merge_rules
+):
+    extraction = experience.prompt({"experience_limit": "123"}, lang)
+    merge = prompts.EXP_MERGE_EN if lang == "en" else prompts.EXP_MERGE
+    assert all(rule in extraction for rule in extract_rules)
+    assert all(rule in merge for rule in merge_rules)

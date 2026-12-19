@@ -284,6 +284,12 @@ WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
 ORDER BY episode_id"""
 
 
+STAGED_EPISODE_IDS = f"""SELECT e.id
+FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
+WHERE j.space_id = %s AND {staged_jobs("j")}
+ORDER BY e.last_chat_time DESC, e.id"""
+
+
 READ_STAGED = f"""SELECT {EPISODE_COLUMNS},
        (SELECT COUNT(DISTINCT m.message_seq) FROM messages m
          WHERE m.project_id = sp.project_id
@@ -306,6 +312,7 @@ FROM {EPISODE_FROM}
   LEFT JOIN episodes p ON p.id = e.previous_episode_id
   LEFT JOIN add_jobs pj ON pj.episode_id = p.id
 WHERE j.space_id = %s AND {staged_jobs("j")}
+  AND (%s::text[] IS NULL OR e.id = ANY(%s::text[]))
 ORDER BY e.last_chat_time DESC, e.id LIMIT %s"""
 
 
@@ -828,31 +835,6 @@ DROP_UNFILED_ENTRIES = f"""DELETE FROM project_entries e {_UNFILED_ENTRIES}
   AND e.extra->>'decision_mode' IS DISTINCT FROM 'all'"""
 
 
-LOCK_STAGED_DECISIONS = """SELECT id, content, extra, version,
-       extra->'sources'->0->>'episode_id' AS episode_id
-FROM project_entries
-WHERE space_id = %s AND entry_type = 'decision' AND status = 0 AND topic_ids = '{}'
-  AND extra->>'decision_mode' IS DISTINCT FROM 'all'
-  AND extra->'sources'->0->>'episode_id' = ANY(%s)
-ORDER BY id FOR UPDATE"""
-
-
-ALIAS_UNCHANGED_DECISION = """UPDATE project_entries SET
-    extra = jsonb_set(extra, '{merged_decision_ids}',
-        COALESCE(extra->'merged_decision_ids', '[]'::jsonb) || %s::jsonb),
-    version = version + 1, update_time = clock_timestamp()
-WHERE id = %s AND space_id = %s AND entry_type = 'decision'
-  AND status = 0 AND cardinality(topic_ids) > 0"""
-
-
-BIND_STAGED_DECISIONS = """WITH filed AS (
-    UPDATE project_entries e SET topic_ids = ARRAY[d.topic_id]
-    FROM unnest(%s::text[], %s::text[]) AS d(id, topic_id)
-    WHERE e.id = d.id AND e.space_id = %s RETURNING e.id
-)
-DELETE FROM project_entries WHERE parent_decision_id IN (SELECT id FROM filed)"""
-
-
 _DROP_DRAFTS = ", drafts = '[]'::JSONB"
 
 
@@ -1031,11 +1013,6 @@ def recalled_topics(schema: str) -> str:
     WHERE id = ANY(%s::text[])"""
 
 
-def retry_decisions(schema: str) -> str:
-    return f"""SELECT id, topic_ids FROM {schema}.project_entries
-    WHERE space_id=%s AND entry_type='decision' AND status=0 AND id=ANY(%s::text[])"""
-
-
 def retry_experiences(schema: str) -> str:
     return f"""SELECT id, topic_ids FROM {schema}.project_entries
     WHERE space_id = %s AND entry_type = 'experience'
@@ -1054,10 +1031,12 @@ FROM project_entries WHERE space_id=%s AND entry_type='decision'
 
 EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
 
-# Joined statement IDs have no entry of their own. Resolve them even after a replacement.
-JOINED_DECISION_IDS = """SELECT id, extra->'joined_drafts' AS joined
+# Include rows staged under the former per-Topic ID scheme during a rolling upgrade.
+REPLAYED_DECISION_IDS = """SELECT id, extra->'joined_drafts' AS joined,
+    extra->'sources'->0->>'episode_id' AS episode_id
 FROM project_entries WHERE space_id=%s AND entry_type='decision'
-AND extra->'joined_drafts' ?| %s::text[]"""
+AND (extra->'joined_drafts' ?| %s::text[] OR id=ANY(%s::text[]))"""
+
 
 APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET
 user_ids=%s, topic_ids=%s, extra=extra || %s::jsonb, version=version+1,

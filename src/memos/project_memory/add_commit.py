@@ -50,7 +50,6 @@ from .add_store import (
     load_episode,
     read_space,
 )
-from .config import all_decisions
 from .decision_evidence import assistant_precedes, member_support
 from .decision_status import apply_status
 from .entry_groups import fence_lanes
@@ -188,10 +187,7 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                 row is None
                 or row["witness_episode_id"] != episode["id"]
                 or row["role"] not in _AGENT_ROLES
-                or (
-                    (draft.get("origin") == "adopted" or all_decisions())
-                    and not all(assistant_precedes(row, rows[r["message_id"]]) for r in refs)
-                )
+                or not all(assistant_precedes(row, rows[r["message_id"]]) for r in refs)
                 or not _quote_matches(row, ref, citation.get("quote") or "")
             ):
                 raise DraftWitnessError("Agent citation must quote an Agent message in its Episode")
@@ -201,95 +197,6 @@ def _check_scope(edit: dict, space: str) -> None:
     """A Topic edit stays in the Episodes' Space."""
     if edit["topic"]["space_id"] != space or not edit["episode_ids"]:
         raise EpisodeFenceError("ChangeSet Topic is outside the Episode Space")
-
-
-def _staged_draft(row: dict, episode: dict) -> str | None:
-    """Recover the originating draft for rows staged before origin_draft_id was stored."""
-    if key := row["extra"].get("origin_draft_id"):
-        return key
-    source = row["extra"]["sources"][0]
-    matches = [
-        d["draft_id"]
-        for d in episode["drafts"]
-        if d["kind"] == "decision"
-        and d["content"] == row["content"]
-        and d["quote"] == source.get("quote")
-        and d["source_refs"][0]["message_id"] == source.get("message_id")
-    ]
-    return matches[0] if len(matches) == 1 else None
-
-
-def _alias_unchanged_decision(cursor: Any, space_id: str, old_id: str, target_id: str) -> None:
-    """Keep the staged ID when a speaker reaffirmed a conflict they already supported."""
-    cursor.execute(
-        sql.ALIAS_UNCHANGED_DECISION,
-        (json_value([old_id]), target_id, space_id),
-    )
-    if not cursor.rowcount:
-        raise VersionConflictError("The reaffirmed Decision is no longer available")
-
-
-def _file_staged_decisions(cursor: Any, changes: dict, scoped: dict, batch: TopicChangeSet) -> None:
-    """Keep legacy Decision IDs across Formation without bypassing the merge.
-
-    New conclusions reuse the unfiled row. When the draft joined or revised a different
-    conclusion, that conclusion keeps its own ID and also answers to the staged ID.
-    """
-    moved = [
-        u["episode_id"]
-        for u in changes["staged_updates"]
-        if u["status"] == "moved" and u["episode_id"] in scoped
-    ]
-    if not moved or changes.get("decision_batch") or all_decisions():
-        return
-    decisions = {
-        entry.id: (update.topic_id, entry)
-        for update in batch.updates
-        for entry in update.upsert_entries
-        if entry.entry_type == "decision"
-    }
-    cursor.execute(sql.LOCK_STAGED_DECISIONS, (batch.space_id, moved))
-    renamed: set[str] = set()
-    destinations: dict[str, str] = {}
-    for row in cursor.fetchall():
-        eid = row["episode_id"]
-        did = _staged_draft(row, scoped[eid])
-        written = changes["draft_entries"].get(did)
-        if not written or written.get("episode_id") != eid or written["kind"] != "decision":
-            continue
-        targets = [key for key in written["entries"] if key in decisions]
-        if not targets:
-            if len(written["entries"]) == 1:
-                _alias_unchanged_decision(cursor, batch.space_id, row["id"], written["entries"][0])
-            continue
-        # A draft can affect several decisions. Prefer the one created from that draft.
-        own = next(
-            (k for k in targets if getattr(decisions[k][1].extra, "origin_draft_id", None) == did),
-            None,
-        )
-        topic_id, entry = decisions[own or targets[0]]
-        if own is None:
-            aliases = getattr(entry.extra, "merged_decision_ids", [])
-            entry.extra.merged_decision_ids = list(dict.fromkeys([*aliases, row["id"]]))
-            continue
-        if row["version"] != entry.version or own in renamed:
-            raise VersionConflictError("A staged Decision changed before Formation")
-        entry.id = row["id"]
-        renamed.add(own)
-        destinations[entry.id] = topic_id
-    if destinations:
-        _bind_staged_decisions(cursor, batch, destinations)
-
-
-def _bind_staged_decisions(
-    cursor: Any, batch: TopicChangeSet, destinations: dict[str, str]
-) -> None:
-    # The lane writer updates these locked rows in place, retaining creation times.
-    # S4 rebuilds the provisional history and conflicts from the original drafts.
-    cursor.execute(
-        sql.BIND_STAGED_DECISIONS,
-        (list(destinations), list(destinations.values()), batch.space_id),
-    )
 
 
 def _write_topics(
@@ -382,7 +289,6 @@ def _write_topics(
     ]
     if lanes:
         failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates, committed))
-        _file_staged_decisions(cursor, changeset, scoped, change_set)
     try:
         results = write_change_set(
             cursor,
@@ -638,12 +544,7 @@ def _retag_default_entries(cursor: Any, episode_ids: list[str], topic_id: str) -
 
 
 def _drop_unfiled_entries(cursor: Any, episode_ids: list[str]) -> None:
-    """Remove the searchable stand-ins a staged Episode wrote before it had a Topic.
-
-    Formation merges the Episode's Drafts into its Topic (so a restated rule becomes a
-    conflict or an adoption, not a second active entry); the stand-ins must not survive as
-    duplicates of that merge.
-    """
+    """Clean up temporary rows after Formation. Space-level Decisions retain their IDs."""
     cursor.execute(sql.DROP_UNFILED_ENTRIES, {"episodes": episode_ids})
 
 

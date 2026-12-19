@@ -24,7 +24,7 @@ from memos.project_memory.add_evidence import (
     unwitnessed_tokens,
 )
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.config import all_decisions, enabled_entry_types
+from memos.project_memory.config import enabled_entry_types
 from memos.project_memory.judge import ModelError
 from memos.project_memory.types import time_key
 
@@ -36,6 +36,7 @@ from .common import (
     _anchor_choices,
     _attachment_inputs,
     _bounded_input,
+    _experience_window,
     _input_rows,
     _verify_drafts,
     _windows,
@@ -195,7 +196,7 @@ def _kind(
             schema_error = True
             continue
         schema_error = False
-        if kind == decision.KIND and all_decisions():
+        if kind == decision.KIND:
             raw = decision.expand_rules(raw)
         drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
         if kind == timeline.KIND:
@@ -328,19 +329,19 @@ def _gate_timelines(
     hub: ModelHub, drafts: list[dict], notes: list[dict], samples: dict[str, str]
 ) -> list[dict]:
     """Validate the final text before leaving the Timeline retry loop."""
-    languages = {d["draft_id"]: samples.get(d["source_refs"][0]["message_id"], "") for d in drafts}
-    reasons = {
-        d["draft_id"]: timeline_checks.invalid_content(
-            d["content"], languages[d["draft_id"]], d["quote"]
-        )
-        for d in drafts
-    }
+    reasons = {d["draft_id"]: timeline_checks.invalid_content(d) for d in drafts}
     candidates = [d for d in drafts if not reasons[d["draft_id"]]]
     judge = getattr(hub, "judge", None)
     if judge is not None and candidates:
         answers = judge(
             gates.TIMELINE_SCOPE,
-            gates.timeline_state(candidates, languages),
+            gates.timeline_state(
+                candidates,
+                {
+                    d["draft_id"]: samples.get(d["source_refs"][0]["message_id"], "")
+                    for d in candidates
+                },
+            ),
             gates.timeline_questions(candidates),
         )
         for draft in candidates:
@@ -408,6 +409,7 @@ def extract_episode(
     previous_messages: list[dict] | None = None,
     *,
     input_budget: int = 12000,
+    experience_extra_budget: int = 2_048,
     entry_types: Iterable[str] | None = None,
     checkpoint: dict[str, Any] | None = None,
     on_window: Callable[[dict[str, Any]], None] | None = None,
@@ -491,6 +493,7 @@ def extract_episode(
     summary_text = str(saved.get("episode_summary") or "")
     carry: Any = saved.get("carry")
     truncations: list[str] = list(saved.get("input_truncations") or [])
+    experience_cuts = dict(saved.get("experience_truncations") or {})
     done = int(saved.get("windows_done") or 0)
     partial = saved.get("window") or {}
     kinds = [kind for kind in _KIND_ORDER if kind in enabled]
@@ -511,7 +514,7 @@ def extract_episode(
         "anchors": anchors,
         "agent_notes": agent_notes,
         "aliases": aliases,
-        "truncations": truncations,
+        "truncations": experience_cuts,
         "judge": getattr(hub, "judge", None),
     }
 
@@ -528,6 +531,7 @@ def extract_episode(
             "drafts": jsonable(drafts),
             "draft_notes": jsonable(notes),
             "input_truncations": list(truncations),
+            "experience_truncations": experience_cuts.copy(),
             "dropped_drafts": dropped,
         }
 
@@ -577,7 +581,14 @@ def extract_episode(
             summary_done = bool(held.get("summary_done"))
 
             window_prior = prior if index == 1 else []
-            for message_id in _bounded_input(window_prior, window, input_budget):
+            originals: dict[str, dict[str, str]] = {}
+            removed = _bounded_input(
+                window_prior,
+                window,
+                input_budget,
+                clipped=originals if experience.KIND in enabled else None,
+            )
+            for message_id in removed:
                 if message_id not in truncations:
                     truncations.append(message_id)
             model_inputs = {**base_inputs, "prior": window_prior, "episode": window}
@@ -612,7 +623,7 @@ def extract_episode(
                     continue
                 inputs = task.inputs(choices, previous_summary)
                 visible = {row["id"] for row in task.window.rows}
-                lane = {**verify, "window_ids": visible, "truncations": task.window.clipped}
+                lane = {**verify, "window_ids": visible, "truncations": None}
                 previous_clips = clipped.get(task.kind, [])
                 clipped[task.kind] = list(dict.fromkeys([*previous_clips, *task.window.clipped]))
                 jobs.append((task.key, task.kind, inputs, lane))
@@ -621,6 +632,12 @@ def extract_episode(
             for key, kind, inputs, evidence in jobs:
                 if key in finished:
                     continue
+                if kind == experience.KIND:
+                    experience_window, cuts = _experience_window(
+                        window, originals, experience_extra_budget
+                    )
+                    experience_cuts.update(cuts)
+                    inputs = {**inputs, "episode": experience_window}
                 futures[
                     pool.submit(
                         contextvars.copy_context().run,
@@ -748,7 +765,7 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=set(truncations))
+    _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=experience_cuts)
     drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
     distinct = _distinct_progress(drafts, notes)

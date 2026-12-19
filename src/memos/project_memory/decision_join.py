@@ -7,6 +7,7 @@ from typing import Any
 
 from memos.project_dbs import sql
 from memos.project_dbs.item import EntryStatus
+from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_store import json_value
 from .judge import ModelError
@@ -41,9 +42,27 @@ def validate_joins(
 
 
 def joined_replays(cur: Any, space: str, rows: dict) -> dict[str, str]:
-    """A staged confirmation may be filed later. Resolve it to its original decision."""
-    cur.execute(sql.JOINED_DECISION_IDS, (space, list(rows)))
-    return {key: r["id"] for r in cur.fetchall() for key in r["joined"] if key in rows}
+    """Reuse stored IDs when Formation files confirmations or older staged rows."""
+    from .add_merge import unfiled_topic_id
+
+    # Older unfiled rows used the staging container as their ID namespace.
+    # Require the same originating Episode too. Never match by text alone.
+    container = unfiled_topic_id(space)
+    staged = {
+        stable_entry_id("decision", f"{container}:{row['draft_id']}"): key
+        for key, row in rows.items()
+        if row.get("topic_ids")
+    }
+    cur.execute(sql.REPLAYED_DECISION_IDS, (space, list(rows), list(staged)))
+    replays = {}
+    for stored in cur.fetchall():
+        for key in stored["joined"] or ():
+            if key in rows:
+                replays[key] = stored["id"]
+        key = staged.get(stored["id"])
+        if key and rows[key]["episode_id"] == stored["episode_id"]:
+            replays[key] = stored["id"]
+    return replays
 
 
 def _source_key(source: dict) -> tuple:
@@ -60,12 +79,15 @@ def _combine(root: dict, confirmations: list[dict]) -> dict:
     seen = {_source_key(s) for s in sources if s.get("type") != "supporting"}
     labels = dict(extra.get("user_labels") or {})
     joined = list(extra.get("joined_drafts") or [])
+    evidence = {k: list(extra.get(k) or []) for k in ("citations", "anchor_keys")}
     users, topics = list(root["user_ids"]), list(root["topic_ids"])
     for row in sorted(confirmations, key=lambda r: (time_key(r["chat_time"]), r["id"])):
         joined.append(row["id"])
         users.extend(row["user_ids"])
         topics.extend(row["topic_ids"])
         data = row["extra"]
+        for field, values in evidence.items():
+            values.extend(data.get(field) or [])
         for user, label in data["user_labels"].items():
             labels.setdefault(user, label)
         # Only the confirming member is an owner. Keep their evidence separate from the
@@ -90,7 +112,12 @@ def _combine(root: dict, confirmations: list[dict]) -> dict:
     return {
         "user_ids": list(dict.fromkeys(users)),
         "topic_ids": list(dict.fromkeys(topics)),
-        "extra": {"sources": sources, "user_labels": labels, "joined_drafts": joined},
+        "extra": {
+            "sources": sources,
+            "user_labels": labels,
+            "joined_drafts": joined,
+            **{field: list(dict.fromkeys(values)) for field, values in evidence.items() if values},
+        },
     }
 
 
