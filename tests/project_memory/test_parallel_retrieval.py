@@ -14,7 +14,7 @@ from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
-from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.store import RetrievalStore, RetrievalUnavailableError, Scope
 
 
 TEXT = ("topics", "entries", "message_rows", "episodes")
@@ -36,15 +36,42 @@ def db():
     return db
 
 
-def search(db, embed, filters=None):
+def search_data(db, embed, filters=None):
     service = ProjectRetrieval(RetrievalStore(db), embed)
     try:
-        data = asyncio.run(
+        return asyncio.run(
             service.search(SCOPE, "sample", "session", ["project"], 3, filters=filters)
         )
-        return data["project_mem"]
     finally:
         service.close()
+
+
+def search(db, embed, filters=None):
+    return search_data(db, embed, filters)["project_mem"]
+
+
+def test_successful_empty_reads_are_not_failures(db):
+    for embed in (None, lambda _: VECTOR):
+        data = search_data(db, embed)
+        assert set(data) == {"project_mem"}
+        assert not any(data["project_mem"].values())
+
+
+def test_all_database_reads_aborted_are_not_an_empty_match(db):
+    for kind in TEXT:
+        getattr(db, f"search_{kind}_by_fulltext").side_effect = QueryAbortedError
+    for kind in (*TEXT, "turns"):
+        getattr(db, f"search_{kind}_by_embedding").side_effect = QueryAbortedError
+    with pytest.raises(RetrievalUnavailableError):
+        search_data(db, lambda _: VECTOR)
+
+
+def test_partial_reads_are_reported_even_when_no_rows_match(db):
+    db.search_entries_by_fulltext.side_effect = QueryAbortedError
+    db.search_episodes_by_embedding.side_effect = QueryAbortedError
+    data = search_data(db, lambda _: VECTOR)
+    assert not any(data["project_mem"].values())
+    assert set(data["degraded"]) == {"project", "episodes"}
 
 
 def test_all_nine_queries_overlap_and_only_vectors_wait_for_one_embedding(db, monkeypatch):
@@ -86,7 +113,8 @@ def test_all_nine_queries_overlap_and_only_vectors_wait_for_one_embedding(db, mo
 
 
 def test_unavailable_embedding_keeps_all_fulltext_queries(db):
-    search(db, Mock(side_effect=TimeoutError))
+    data = search_data(db, Mock(side_effect=TimeoutError))
+    assert data["degraded"] == ["vector"]
     for kind in TEXT:
         getattr(db, f"search_{kind}_by_fulltext").assert_called_once()
     for kind in (*TEXT, "turns"):
@@ -118,7 +146,9 @@ def test_failed_vector_queries_keep_text_and_independent_turn_matches(db, episod
         content="sample",
     )
     db.search_turns_by_embedding.return_value = [SimpleNamespace(row=row, score=0.9)]
-    project = search(db, lambda _: VECTOR)
+    data = search_data(db, lambda _: VECTOR)
+    assert set(data["degraded"]) == {"evidence", "episodes"}
+    project = data["project_mem"]
     assert [ep["id"] for ep in project["episodes"]] == ["ep"]
     assert [msg["message_id"] for msg in project["messages"]] == ["m"]
 

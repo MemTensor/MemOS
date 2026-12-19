@@ -44,6 +44,16 @@
               }
             }
           },
+          "500": {
+            "description": "Project retrieval timed out or was unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSearchErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -5222,6 +5232,30 @@
         "type": "object",
         "title": "ProjectSearchData"
       },
+      "ProjectSearchErrorResponse": {
+        "properties": {
+          "code": {
+            "type": "integer",
+            "const": 500,
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "data": {
+            "type": "null",
+            "title": "Data"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "data"
+        ],
+        "title": "ProjectSearchErrorResponse"
+      },
       "ProjectSearchResponse": {
         "properties": {
           "code": {
@@ -5235,6 +5269,14 @@
           },
           "data": {
             "$ref": "#/components/schemas/ProjectSearchData"
+          },
+          "degraded": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Degraded",
+            "description": "Unavailable or incomplete search channels. Omitted for complete results."
           }
         },
         "type": "object",
@@ -5655,6 +5697,14 @@
             ],
             "title": "Data",
             "description": "Response data"
+          },
+          "degraded": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Degraded",
+            "description": "Unavailable or incomplete search channels. Omitted for complete results."
           }
         },
         "type": "object",
