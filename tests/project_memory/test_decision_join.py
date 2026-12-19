@@ -41,11 +41,15 @@ def member(store, space, name, day, text):
     return plan
 
 
+@pytest.mark.parametrize("mode", [None, "legacy"])
 @pytest.mark.parametrize("select", [True, False])
 def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
-    setup, monkeypatch, select
+    setup, monkeypatch, select, mode
 ):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
+    if mode is None:
+        monkeypatch.delenv("PROJECT_MEMORY_DECISION_MODE", raising=False)
+    else:
+        monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(select))
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "8" if select else "0")
     store, _, reader, tenant, space, _ = setup
@@ -245,7 +249,6 @@ def test_concurrent_join_conflict_names_only_the_persisted_target(setup, monkeyp
     from memos.project_memory.entry_groups import refresh_candidates
     from memos.project_memory.entry_progress import _failed_drafts
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
     store, _, _, _, space, _ = setup

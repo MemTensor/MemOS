@@ -14,7 +14,7 @@ import pytest
 
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import Answer, ModelError
 from memos.project_memory.store import RetrievalStore, Scope
 from memos.project_memory.views import budget
 from tests.project_memory.helpers import (
@@ -23,6 +23,7 @@ from tests.project_memory.helpers import (
     extract_reply,
     model_hub,
     project_db_on,
+    status_reply,
 )
 
 
@@ -111,13 +112,8 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     }
                 ]
             }
-        if scope == "dec.update":
-            return {
-                "results": [
-                    {"n": row["n"], "decision_id": None, "same_as": None, "action": "add"}
-                    for row in inputs["new"]
-                ]
-            }
+        if scope == "dec.status":
+            return status_reply(inputs)
         if scope == "episode.metadata":
             return {"summary": "Connection pool", "description": "Connection pool sizing"}
         raise AssertionError(f"Unexpected model operation {scope}")
@@ -219,6 +215,213 @@ def test_flush_closes_open_episodes_and_forms_the_tail_batch(store, project_db):
     assert len(topic["decisions"]) >= 1
     assert second["staged_remaining"] == 0
     assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
+
+
+@pytest.mark.parametrize("wait_seconds", [0, 5])
+def test_flush_publishes_ready_episodes_while_s4_is_pending(
+    store, project_db, monkeypatch, wait_seconds
+):
+    from memos.project_memory import add_runtime
+
+    hub = _staging_hub()
+    runtime = _runtime(store, project_db, hub, formation_count=20)
+    tasks = {}
+    for i in range(11):
+        user = f"worker-{i}"
+        tasks[user] = _add(runtime, user, f"Worker {i} uses {i + 5} pool connections.", run=False)[
+            "task_id"
+        ]
+    ready = set(runtime.acceptance.close_open("test"))
+    assert _drain(runtime) == 44
+    assert len(ready) == store.staged_count("test") == 11
+
+    late = _add(runtime, "late", "Reserve two connections for health checks.", run=False)
+    (pending,) = runtime.acceptance.close_open("test")
+    assert drain(project_db, runtime.steps[:3]) == 3
+    assert store.load_episode(pending)["stage"] == 4
+
+    # A caller's wait budget must never delay work that can already run.
+    clock = Mock(wraps=time)
+    clock.sleep.side_effect = AssertionError("waited for an unrelated Episode")
+    monkeypatch.setattr(add_runtime, "time", clock)
+    result = runtime.flush("test", wait_seconds=wait_seconds)
+    assert result["pending_episode_ids"] == [pending]
+    assert result["formation"]["ran"], result
+    assert set(result["formation"]["moved"]) == ready
+    assert result["staged_remaining"] == 0
+    (topic,) = project_db.list_topics("test", published_only=True, preview_size=20).items
+    assert len(topic.decisions) == 11
+    for user, task in tasks.items():
+        assert runtime.status(task, user)["memory_views"]["project"]["memory_ids"] == [topic.id]
+    assert runtime.status(late["task_id"], "late")["status"] == "running"
+    assert store.load_episode(pending)["stage"] == 4
+
+    assert _drain(runtime) == 1
+    tail = runtime.flush("test")
+    assert tail["pending_episode_ids"] == []
+    assert set(tail["formation"]["moved"]) == {pending}
+    assert tail["staged_remaining"] == 0
+    assert runtime.flush("test")["formation"]["reason"] == "NO_STAGED"
+
+
+def test_flush_wait_stops_at_first_ready_episode(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    runtime = _runtime(store, project_db, _staging_hub())
+    _add(runtime, "first", "Use the first pool.", run=False)
+    _add(runtime, "late", "Use the second pool.", run=False)
+
+    def finish_one(_seconds):
+        _drain(runtime)
+        runtime.acceptance.close_open("test", "conv-late")
+
+    clock = Mock(wraps=time)
+    clock.sleep.side_effect = finish_one
+    monkeypatch.setattr(add_runtime, "time", clock)
+    result = runtime.flush("test", "conv-first", wait_seconds=5)
+    clock.sleep.assert_called_once()
+    assert result["formation"]["ran"]
+    assert set(result["formation"]["moved"]) == set(result["closed_episode_ids"])
+    assert len(result["pending_episode_ids"]) == 1
+    assert result["staged_remaining"] == 0
+
+
+def test_flush_bounds_staged_reads_and_leaves_concurrent_completions_for_next_snapshot(
+    store, project_db, monkeypatch
+):
+    from memos.project_memory import add_runtime
+
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    ready = {ep["id"] for ep in store.read_staged("test")}
+    reads = []
+    read_staged = store.read_staged
+
+    def read(*args, **kwargs):
+        rows = read_staged(*args, **kwargs)
+        reads.append([ep["id"] for ep in rows])
+        return rows
+
+    write = hub.write.side_effect
+
+    def finish_during_first_batch(scope, prompt, inputs):
+        if scope == "episode.formation" and len(reads) == 1:
+            _add(runtime, "late", "Allow a separate admin pool.", run=False)
+            runtime.acceptance.close_open("test")
+            _drain(runtime)
+        return write(scope, prompt, inputs)
+
+    monkeypatch.setattr(store, "read_staged", read)
+    hub.write.side_effect = finish_during_first_batch
+    result = runtime.flush("test")
+    assert list(map(len, reads)) == [1, 1]
+    assert set(result["formation"]["moved"]) == ready
+    assert result["staged_remaining"] == 1
+    assert runtime.flush("test")["staged_remaining"] == 0
+
+
+@pytest.mark.parametrize("keep_first_page", [False, True])
+def test_flush_visits_each_ready_episode_once_across_pages(store, project_db, keep_first_page):
+    hub = _staging_hub()
+    runtime = _runtime(store, project_db, hub)
+    for i in range(52):
+        _add(runtime, f"user-{i}", f"Pool {i} needs {i + 3} connections.", run=False)
+    ready = set(runtime.acceptance.close_open("test"))
+    assert drain(project_db, runtime.steps, limit=220) == 208
+    assert len(ready) == store.staged_count("test") == 52
+
+    write = hub.write.side_effect
+    batches = []
+
+    def record(scope, prompt, inputs):
+        if scope == "episode.formation":
+            batches.append({ep["id"] for ep in inputs["episodes"]})
+            if keep_first_page and len(batches) == 1:
+                return {
+                    "clusters": [],
+                    "remain_staged": [
+                        {"episode_id": eid, "reason": "ambiguous"} for eid in batches[0]
+                    ],
+                }
+            response = write(scope, prompt, inputs)
+            response["clusters"][0]["name"] = f"Pool settings {len(batches)}"
+            return response
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = record
+    result = runtime.flush("test")
+    formation = result["formation"]
+    assert formation["ran"], result
+    assert list(map(len, batches)) == [50, 2]
+    assert batches[0] | batches[1] == ready
+    kept = batches[0] if keep_first_page else set()
+    assert set(formation["moved"]) == ready - kept
+    assert formation["staged"] == len(ready)
+    assert result["staged_remaining"] == len(kept)
+    assert {ep["id"] for ep in store.read_staged("test")} == kept
+    assert all(ep["staged_attempts"] == 0 for ep in store.read_staged("test"))
+    published = project_db.list_topics("test", published_only=True, preview_size=60).items
+    assert set(formation["created_topic_ids"]) == {topic.id for topic in published}
+    assert sum(len(topic.decisions) for topic in published) == len(ready - kept)
+
+
+def test_flush_reports_committed_page_if_next_page_fails(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 2)
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    _add(runtime, "third", "Use a ten second timeout.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    ready = {ep["id"] for ep in store.read_staged("test")}
+    write = hub.write.side_effect
+
+    def fail_tail(scope, prompt, inputs):
+        if scope == "episode.formation" and len(inputs["episodes"]) == 1:
+            raise ModelError("unavailable")
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = fail_tail
+    result = runtime.flush("test")
+    partial = result["formation"]
+    assert not partial["ran"] and partial["reason"] == "FORMATION_MODEL_UNAVAILABLE"
+    assert len(partial["moved"]) == 2
+    assert result["staged_remaining"] == 1
+    assert project_db.list_topics("test", published_only=True).total == 1
+    hub.write.side_effect = write
+    retry = runtime.flush("test")
+    assert set(retry["formation"]["moved"]) == ready - set(partial["moved"])
+    assert retry["staged_remaining"] == 0
+
+
+def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    ready = {ep["id"] for ep in store.read_staged("test")}
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "prepare_merge", Mock(side_effect=ConnectionError))
+        assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
+    assert project_db.list_topics("test").total == 1
+    assert project_db.list_topics("test", published_only=True).total == 0
+
+    _add(runtime, "third", "Set a timeout for new connections.", run=False)
+    ready.update(runtime.acceptance.close_open("test"))
+    _drain(runtime)
+    _add(runtime, "pending", "Reserve one slot for admin access.", run=False)
+    result = runtime.flush("test")
+    assert result["pending_episode_ids"] == result["closed_episode_ids"]
+    assert len(result["pending_episode_ids"]) == 1
+    assert result["formation"]["ran"], result
+    assert set(result["formation"]["moved"]) == ready
+    assert result["staged_remaining"] == 0
+    assert not add_runtime.pending_formation_plans(store, "test")
+    published = project_db.list_topics("test", published_only=True).items
+    assert sum(len(topic.decisions) for topic in published) == 3
+    assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 2
 
 
 def test_quiet_space_forms_staged_episodes_only_after_the_interval(store, project_db):
@@ -332,8 +535,7 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
 
 
 @pytest.mark.parametrize("by_count", [False, True])
-def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch, by_count):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
+def test_formation_preserves_unfiled_decision_ids(store, project_db, by_count):
     runtime = _runtime(store, project_db, _staging_hub(), formation_count=2 if by_count else 10)
     reader = RetrievalStore(project_db)
     scope = Scope(None, ("test",))
@@ -357,15 +559,22 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
     (original,) = decisions()
     assert original["topic_ids"] == []
     key = original["id"]
+    if not by_count:
+        # Simulate a row staged before the switch to Space-based IDs.
+        from memos.project_dbs.postgres_writer import stable_entry_id
+        from memos.project_memory.add_merge import unfiled_topic_id
+
+        with store.transaction() as cur:
+            cur.execute("SELECT drafts FROM add_jobs WHERE drafts <> '[]'::jsonb")
+            (draft,) = cur.fetchone()["drafts"]
+            prior = stable_entry_id("decision", f"{unfiled_topic_id('test')}:{draft['draft_id']}")
+            cur.execute(
+                "UPDATE project_entries SET id=%s, extra=extra - 'decision_mode' - 'origin_draft_id' WHERE id=%s",
+                (prior, key),
+            )
+            key = prior
     created = project_db.get_entry(key).create_time
     assert reader.get(scope, key)["content"] == original["content"]
-    if not by_count:
-        # An in-flight Episode from before the writer recorded the draft's ID.
-        with store.transaction() as cur:
-            cur.execute(
-                "UPDATE project_entries SET extra = extra - 'origin_draft_id' WHERE id = %s",
-                (key,),
-            )
     add("bob", "Use a 30 second pool timeout.")
     if by_count:
         assert runtime.form_due_spaces()
@@ -379,14 +588,13 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, monkeypatch
     assert topic["timeline"] == []
 
 
-def test_formation_combines_staged_decisions_without_losing_either_lookup(store, project_db):
+def test_formation_preserves_the_already_joined_staged_decision(store, project_db):
     hub = _staging_hub()
     base = hub.write.side_effect
 
     def join(scope, prompt, inputs):
-        if scope == "dec.update":
-            (target,) = inputs["decisions"]
-            return {"results": [{"n": 1, "decision_id": target["id"], "same_as": "current"}]}
+        if scope == "dec.status":
+            return status_reply(inputs, "join")
         return base(scope, prompt, inputs)
 
     hub.write.side_effect = join
@@ -394,7 +602,7 @@ def test_formation_combines_staged_decisions_without_losing_either_lookup(store,
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id FROM project_entries WHERE entry_type='decision' AND topic_ids='{}'")
         keys = [r["id"] for r in cur.fetchall()]
-    assert len(keys) == 2
+    assert len(keys) == 1
     assert runtime.flush("test")["formation"]["ran"]
     (topic,) = store.read_topics("test")
     (decision,) = topic["decisions"]
@@ -443,10 +651,11 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
             }
         if scope == "episode.metadata":
             return {"summary": "Connection pool", "description": "Connection pool sizing"}
-        if scope == "dec.update":
-            (target,) = inputs["decisions"]
-            return {"results": [{"n": 1, "decision_id": target["id"], "same_as": None,
-                                 "action": "conflict"}]}  # fmt: skip
+        if scope == "dec.status":
+            if inputs["new_decisions"][0]["content"] != conflict:
+                return status_reply(inputs)
+            root = next(row for row in inputs["existing_decisions"] if row["content"] == original)
+            return status_reply({**inputs, "existing_decisions": [root]}, "conflict")
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -478,7 +687,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert topic_after["id"] == topic_before["id"]
     # Entry lanes alone leave the version alone; the repeated overview bumps nothing either.
     assert topic_after["version"] == topic_before["version"]
-    (decision,) = topic_after["decisions"]
+    decision = next(row for row in topic_after["decisions"] if row["content"] == original)
     assert decision["id"] == topic_before["decisions"][0]["id"]
     assert (decision["content"], decision["user_ids"]) == (original, ["owner"])
     assert decision["sources"][0]["message_id"] == "owner"
@@ -500,27 +709,8 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])
     assert moved["topic_ids"] == [topic_before["id"]]
 
-    # The same speaker can reaffirm the existing conflict without changing the main row.
-    repeat = _runtime(store, project_db, hub, formation_count=10)
-    repeat.accept(
-        SimpleNamespace(
-            user_id="member",
-            space_ids=["test"],
-            messages=[{"message_id": "again", "role": "user", "content": conflict}],
-        )
-    )
-    _drain(repeat)
-    with store.transaction(readonly=True) as cur:
-        cur.execute(
-            "SELECT id FROM project_entries WHERE entry_type='decision' AND topic_ids='{}' AND content=%s",
-            (conflict,),
-        )
-        (repeated,) = cur.fetchall()
-    assert repeat.flush("test")["formation"]["ran"]
-    for key in (staged["id"], repeated["id"]):
-        current = project_db.get_entry(key)
-        assert current is not None and current.id == decision["id"]
-        assert len(current.conflicts) == 1
+    # Formation must not run another judgment for the staged conflict.
+    assert sum(c.args[0] == "dec.status" for c in hub.write.call_args_list) == 3
 
 
 def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, project_db):
@@ -613,6 +803,9 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
 
 def test_extraction_first_parses_attachments_still_pending(store, project_db):
     hub = model_hub()
+    hub.judge.side_effect = lambda scope, state, questions: {
+        key: Answer(key, "yes" if scope == "episode.gate.timeline" else "no") for key in questions
+    }
     episodes = []
 
     def write(scope, _prompt, inputs):
@@ -629,7 +822,7 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
                         "kind": "timeline",
                         "content": "Reviewed a p95 latency chart.",
                         "message_id": message["id"],
-                        "quote": "p95 latency chart",
+                        "quote": "Reviewed a p95 latency chart.",
                         "source_path": "/attachments/0/text",
                     }
                 ],
@@ -640,7 +833,7 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
     runtime = EpisodeAddRuntime(
         store, hub, project_db, RuntimeSettings(),
         queue_settings=QueueSettings(worker=False),
-        image_parser=lambda url, context: "A p95 latency chart",
+        image_parser=lambda url, context: "Reviewed a p95 latency chart.",
     )  # fmt: skip
     runtime.attachments.submit = lambda *args: None  # the background parse never ran
     runtime.accept(_image_request())
@@ -650,7 +843,11 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
     # The description parsed at the start of S2 is extraction input and a citable source.
     (sent,) = episodes[0]["episode"]
     assert sent["attachments"] == [
-        {"source_path": "/attachments/0/text", "name": "image", "text": "A p95 latency chart"}
+        {
+            "source_path": "/attachments/0/text",
+            "name": "image",
+            "text": "Reviewed a p95 latency chart.",
+        }
     ]
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT drafts FROM add_jobs")
@@ -671,6 +868,15 @@ def test_personal_only_content_skips_the_project_path(store):
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM add_jobs WHERE 't-personal' = ANY(task_ids)")
         assert cur.fetchone()["n"] == 0
+
+
+def test_experience_extra_budget_is_independent(monkeypatch):
+    assert RuntimeSettings().experience_extra_budget == 2048
+    monkeypatch.setenv("PROJECT_MEMORY_INPUT_BUDGET", "864")
+    monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_EXTRA_BUDGET", "73")
+    runtime = EpisodeAddRuntime(Mock(), Mock(), Mock())
+    assert runtime.context.input_budget == 864
+    assert runtime.context.experience_extra_budget == 73
 
 
 def test_formation_budget_survives_restarts_and_force_can_resume(store, project_db, monkeypatch):
@@ -720,7 +926,6 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     from memos.project_memory.judge import Answer
     from tests.project_memory.helpers import decision_gate
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
     labels = [

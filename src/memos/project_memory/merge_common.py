@@ -16,8 +16,6 @@ from .types import as_list, time_key
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from .types import DecisionDraft
-
 
 def rejected_keys(judge: Callable, scope: str, state: dict, questions: dict) -> set[str]:
     """Only an explicit no excludes a merge candidate or blocks a proposal."""
@@ -57,17 +55,6 @@ def _timeline_sources(draft: dict, episode: dict) -> list[dict]:
         }
         for message_id in dict.fromkeys(ref["message_id"] for ref in draft["source_refs"])
     ]
-
-
-def draft_source(draft: DecisionDraft, episode: dict) -> dict:
-    """The statement behind a decision change, as a decision source."""
-    return {
-        "conversation_id": episode.get("conversation_id") or "",
-        "message_id": draft.message_id,
-        "quote": draft.quote,
-        "user_ids": list(draft.submitter_ids),
-        "episode_id": episode["id"],
-    }
 
 
 def cited_anchors(citations: Any, *topics: dict) -> Iterator[dict]:

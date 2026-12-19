@@ -148,3 +148,23 @@ def test_attachment_text_becomes_rows_when_parsed(store, project_db):
     # Parsed once: another completion of the same message adds nothing.
     runtime.attachments.close(wait=True)
     assert len(_rows(store)) == 3
+
+
+def test_turn_summary_uses_english_labels_without_changing_the_fallback():
+    from memos.project_memory.add_turns import turn_skeleton
+    from memos.project_memory.add_vectors import SourceVectors
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeLLM
+
+    llm = FakeLLM({"turn_summary": "The pool size was raised."})
+    vectors = SourceVectors(Mock(), Mock(), None, mode="summary", hub=ModelHub(llm=llm))
+    assert vectors._turn_text(list(TURN)) == llm.payload["turn_summary"]
+    system, user = llm.calls[0]
+    assert "language of the user's input" in system["content"]
+    assert user["content"].startswith("Member: Why does the pool time out?")
+    assert "Tools: bash" in user["content"] and "Agent: The pool size" in user["content"]
+
+    llm.payload = {}
+    messages = [{"role": "user", "content": "请保留原文中的成员：标签"}]
+    assert vectors._turn_text(messages) == turn_skeleton(messages)
+    assert llm.calls[-1][1]["content"] == "Member: 请保留原文中的成员：标签"
