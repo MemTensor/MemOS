@@ -22,7 +22,6 @@ setup = db.setup
 @pytest.fixture(autouse=True)
 def enable(monkeypatch):
     # These tests exercise the full-history contract unless a case opts into filtering.
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
@@ -348,14 +347,12 @@ def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
     assert [r["extra"]["sources"][0]["quote"] for r in rows] == [r["content"] for r in rows]
 
 
-@pytest.mark.parametrize("mode", ["all", "legacy"])
-def test_decision_gate_uses_local_ids_without_renaming_drafts(monkeypatch, mode):
+def test_decision_gate_uses_local_ids_without_renaming_drafts():
     from copy import deepcopy
 
     from memos.project_memory.extract.episode import _gate_decisions
     from memos.project_memory.judge import to_answers
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     drafts = [
         {
             "kind": "decision",
@@ -380,9 +377,9 @@ def test_decision_gate_uses_local_ids_without_renaming_drafts(monkeypatch, mode)
         assert scope == "episode.gate.decision"
         assert [d["id"] for d in state["drafts"]] == ["d0", "d1"]
         assert all(d["draft_id"] not in str(questions) for d in drafts if d["kind"] == "decision")
-        kinds = ("statement", "preference", "temporary" if mode == "all" else "authorize")
+        kinds = ("statement", "preference", "temporary")
         assert set(questions) == {f"{kind}:d{i}" for kind in kinds for i in range(2)}
-        yes = {"statement:d0", "authorize:d0", "authorize:d1"}
+        yes = {"statement:d0"}
         return to_answers({k: "yes" if k in yes else "no" for k in reversed(questions)}, questions)
 
     hub = Mock()
@@ -397,8 +394,8 @@ def test_decision_gate_uses_local_ids_without_renaming_drafts(monkeypatch, mode)
     assert notes[0]["reason"] == "not_a_decision_statement"
 
 
-def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(monkeypatch):
-    from memos.project_memory.extract import decision, gates
+def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction():
+    from memos.project_memory.extract import decision
     from memos.project_memory.extract.episode import _gate_decisions
     from memos.project_memory.judge import to_answers
 
@@ -441,10 +438,6 @@ def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(
     assert notes[0]["reason"] == "temporary_instruction"
     hub.judge.assert_called_once()
     assert "actor" in decision.prompt({})
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    assert "temporary:one" not in gates.decision_questions(drafts)
-    assert "source_message" not in gates.decision_state(drafts)["drafts"][0]
-    assert decision.prompt({}) == decision._PROMPT.replace("{decision_limit}", "")
 
 
 def test_source_role_and_independent_rules_survive_a_single_utterance():
@@ -664,10 +657,6 @@ def test_unfiled_decisions_can_fill_the_requested_recall_limit(setup, monkeypatc
         assert count(3) == 3
         search.assert_called_once()
         assert count(8) == 8
-        monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-        search.reset_mock()
-        assert count(8) == 6
-        search.assert_called_once()
     finally:
         reader.close()
 
@@ -725,12 +714,6 @@ def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, sem
     assert [len(h.entries) for h in hits if h.group == "topics"] == [6]
     assert search.call_count == 2
     assert search.call_args.kwargs["entry_types"] == ["decision"]
-
-    # In legacy mode, the matching rule replaces a report in that same Space.
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    hits = recall()
-    assert sum(h.group == "timelines" for h in hits) == 5
-    assert sum(h.group == "decisions" for h in hits) == 1
 
 
 def test_new_objection_invalidates_stale_parent_edit(setup):
@@ -1093,8 +1076,6 @@ def test_full_mixed_topic_reranks_without_adding_slots(setup, monkeypatch):
     monkeypatch.setattr(project, "search_entries_by_fulltext", timeout)
     assert "rule" not in selected()
     monkeypatch.setattr(project, "search_entries_by_fulltext", original)
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    # Legacy uses the same active-rule reservation, without the all-mode MMR pass.
     assert "rule" in selected()
 
 

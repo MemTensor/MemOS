@@ -15,7 +15,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from memos.project_memory.add_evidence import text_at
-from memos.project_memory.config import all_decisions
 from memos.project_memory.decision_evidence import supporting_quotes
 from memos.project_memory.decision_prompts import GATE_QUESTIONS
 from memos.project_memory.extract.timeline_checks import quote_context
@@ -40,23 +39,6 @@ CHATTER_QUESTION = (
     "with no member conclusions, agreed practices, reusable lessons or verifiable progress?"
 )
 
-PREFERENCE_QUESTION = (
-    "`drafts` 里 id 为 `{draft_id}` 的草稿，是说话者个人的偏好、喜好或一次性的主观选择"
-    "（如“我想…”“我喜欢…”“希望…”“这次先用…”），而不是团队要长期遵守的做法、规则或取值吗？"
-)
-# A question, a request for advice, a goal or a wish is not a decision.
-STATEMENT_QUESTION = (
-    "`drafts` 里 id 为 `{draft_id}` 的草稿，是成员给出的确定结论、规则或取值"
-    "（判断、采纳、确认、规定），而不是提问、征询做法、描述目标或提出希望吗？"
-)
-# The member's own words must state the conclusion; an Agent proposal alone authorizes nothing.
-AUTHORIZE_QUESTION = (
-    "`drafts` 里 id 为 `{draft_id}` 的草稿：成员原话（quote）是否明确说出了这条 content 里的结论，"
-    "即确认、采纳、规定或要求团队照做？只是提到相关话题、只执行了相邻的另一件事、"
-    "或该结论只出现在 Agent 回复（agent_quotes）里而成员没有表态时，答 no。"
-    "origin 为 adopted 时，quote 必须是成员明确采纳该 Agent 方案的原话（如“就按这个”“可以”“改为…”）；"
-    "成员只是继续交代别的工作，答 no。"
-)
 # A supported practice may be reusable before it has been verified.
 USABLE_QUESTION = (
     "`drafts` 里 id 为 `{draft_id}` 的经验卡，是否给出了有本段依据、下次可执行的做法或可避开的失败尝试？"
@@ -99,7 +81,7 @@ def _agent_quotes(draft: dict) -> list[str]:
         for item in draft.get("agent_citations") or []
         if isinstance(item, dict)
     ]
-    if draft.get("origin") != "adopted" or not all_decisions():
+    if draft.get("origin") != "adopted":
         return [text[:400] for text in citations[:4]]
     # Only _draft's resolved assistant spans belong here. The member acceptance and
     # reason quotes in the same evidence list are not Agent proposals.
@@ -112,30 +94,22 @@ def _agent_quotes(draft: dict) -> list[str]:
 
 
 def decision_state(drafts: list[dict]) -> dict[str, Any]:
-    full_space = all_decisions()
     # Review the complete length-limited Decision, including trailing exceptions.
-    content_limit = None if full_space else 400
     return {
         "drafts": [
             {
                 "id": draft["draft_id"],
                 "quote": (draft.get("quote") or "")[:_QUESTION_CHARS],
-                "content": (draft.get("content") or "")[:content_limit],
+                "content": draft.get("content") or "",
                 "origin": draft.get("origin") or "member",
+                "source_message": draft.get("message_text") or draft.get("quote"),
                 **(
-                    {
-                        "source_message": draft.get("message_text") or draft.get("quote"),
-                        **(
-                            {"supporting_sources": supporting_quotes(draft)}
-                            if draft.get("supporting_sources")
-                            else {}
-                        ),
-                        "author_name": draft.get("author_name"),
-                        "author_role": draft.get("author_role"),
-                    }
-                    if full_space
+                    {"supporting_sources": supporting_quotes(draft)}
+                    if draft.get("supporting_sources")
                     else {}
                 ),
+                "author_name": draft.get("author_name"),
+                "author_role": draft.get("author_role"),
                 "agent_quotes": _agent_quotes(draft),
             }
             for draft in drafts
@@ -144,39 +118,24 @@ def decision_state(drafts: list[dict]) -> dict[str, Any]:
 
 
 def decision_questions(drafts: list[dict]) -> dict[str, dict[str, Any]]:
-    """Use the admission questions for the configured Decision mode."""
-    templates = (
-        GATE_QUESTIONS
-        if all_decisions()
-        else {
-            "preference": PREFERENCE_QUESTION,
-            "statement": STATEMENT_QUESTION,
-            "authorize": AUTHORIZE_QUESTION,
-        }
-    )
     return {
         f"{key}:{draft['draft_id']}": noul(text.format(draft_id=draft["draft_id"]))
         for draft in drafts
-        for key, text in templates.items()
+        for key, text in GATE_QUESTIONS.items()
     }
 
 
 def drop_decision(answers: dict[str, Answer], draft: dict) -> str | None:
     """The reason a decision draft does not enter memory, or None to keep it."""
     draft_id = draft["draft_id"]
-    full_space = all_decisions()
-    if full_space and answered_yes(answers, f"temporary:{draft_id}", default=False):
+    if answered_yes(answers, f"temporary:{draft_id}", default=False):
         return "temporary_instruction"
     if answered_yes(answers, f"preference:{draft_id}", default=False):
         return "preference"
     # A rewrite or adoption needs affirmative support from the statement judge.
     verbatim = draft.get("origin") != "adopted" and draft.get("content") == draft.get("quote")
-    if not answered_yes(answers, f"statement:{draft_id}", default=not full_space or verbatim):
+    if not answered_yes(answers, f"statement:{draft_id}", default=verbatim):
         return "not_a_decision_statement"
-    if not full_space:
-        answer = answers.get(f"authorize:{draft_id}")
-        if answer is not None and not answer.is_yes:
-            return "member_did_not_authorize"
     return None
 
 

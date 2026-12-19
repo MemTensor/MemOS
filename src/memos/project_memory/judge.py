@@ -34,7 +34,7 @@ import requests
 from memos.context.context import model_log_context
 from memos.llms.usage import CHAT, expect_usage
 
-from .config import all_decisions, jev_configs
+from .config import jev_configs
 from .decision_prompts import CHECK, CHECK_SCOPES
 from .entry_budget import remaining
 from .prompts import JUDGE_LLM
@@ -66,10 +66,6 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.assign": "topic",
     "dec.select": "merge.decision",
     "dec.retained": "merge.decision",
-    "dec.explicit_change": "merge.decision",
-    "dec.same_object": "merge.decision",
-    "dec.relevant": "merge.decision",
-    "dec.gate": "merge.decision",
     "exp.relevant": "merge.experience",
     "exp.gate": "merge.experience",
 }
@@ -272,7 +268,7 @@ class LLMBackend:
         )
         bounded = remaining() is not None
         if bounded:
-            strict = strict or scope in {"dec.status", "dec.update", "episode.metadata"}
+            strict = strict or scope in {"dec.status", "episode.metadata"}
             attempts = 1
         for _ in range(attempts):
             remaining()
@@ -312,7 +308,7 @@ class LLMBackend:
             return to_answers(
                 expand_selection(self._call(scope, system, user), questions), questions
             )
-        if scope in CHECK_SCOPES and all_decisions():
+        if scope in CHECK_SCOPES:
             system = CHECK
             user = to_json_text({"evidence": state, "questions": questions})
         else:
