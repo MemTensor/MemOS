@@ -137,16 +137,25 @@ different tags.
 
 After the ranker hands us a list, an optional LLM round-trip
 (`llm-filter.ts`) prunes items that share surface keywords with the
-query but aren't actually useful. Two safety rails:
+query but aren't actually useful.
 
 - **Few-shot prompt** with explicit `KEEP / DROP` examples + an explicit
   "drop, don't pad" instruction. Bumps `RETRIEVAL_FILTER_PROMPT.version`
   → audit trails attribute hits to the new prompt.
-- **Fail-closed safe cutoff**: if the LLM call throws, the filter
-  applies a tighter mechanical relevance cutoff (`0.7 · topScore`) +
-  `llmFilterMaxKeep` cap, instead of dumping the entire ranked list
-  into the prompt. Always keeps at least 1 item so the agent sees
-  something.
+- **Fallback on filter failure** — Compare pre-MMR relevance against 70% of
+  the highest relevance. Preserve the diversity ranking for ordering and
+  apply `llmFilterMaxKeep` after exclusions. The first MMR selection has no
+  diversity penalty, so its final score cannot serve as a threshold for
+  later selections.
+- **Unanswered questions** — During fallback, omit question-only turns
+  without an answer unless the query asks about previous questions. A user
+  can supply a fact and ask to save it in the same turn, even without
+  punctuation between the value and the request. Such facts remain eligible
+  when the assistant did not reply and the summary repeats the input. When
+  another trace clearly matches the current topic, also omit traces that
+  match only the old question's distinctive terms. This conservative text
+  heuristic can return an empty set. A valid model selection, including an
+  empty one, bypasses these rules.
 
 ## Files
 

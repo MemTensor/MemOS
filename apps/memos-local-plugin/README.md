@@ -223,13 +223,16 @@ curl -fsSL https://raw.githubusercontent.com/MemTensor/MemOS/main/apps/memos-loc
   | bash -s -- --agent dsh --profile web --version 2.0.16
 ```
 
+For DeepSeek Harness Desktop, launch the app once to initialize its profile,
+then quit it. With the matching `dsh` CLI on `PATH`, use `--profile desktop`
+and restart the app after installation. Only Electron can compose the Desktop
+profile, so the installer checks the registered bundle and its patch on disk.
+For Web and other CLI profiles it verifies the composed `memos-local-memory` row.
+
 The installer delegates package ownership and bundle reconciliation to
-`dsh plugin`. If pnpm reports the reviewed build-script set, it enables
-`better-sqlite3`, `esbuild`, `onnxruntime-node`, and `sharp`, explicitly
-disables the unnecessary `protobufjs` and MemOS hint scripts, retries the same
-package spec, and verifies the composed `memos-local-memory` row. Any unknown
-build-script package fails closed for manual review; the installer never uses
-`approve-builds --all`.
+`dsh plugin`. It applies the reviewed pnpm build policy before installation
+and checks SQLite and ONNX CPU support afterward. Unknown pending build scripts
+require manual review.
 
 The temporary pnpm is removed when the installer exits. It is not needed for
 normal `dsh --profile ...` runtime use. Users who later run lower-level

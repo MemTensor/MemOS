@@ -52,6 +52,25 @@ afterEach(async () => {
 });
 
 describe("health() — Overview model display reflects disk config (#1596)", () => {
+  it("shows ChatGPT primary models independently of the fallback fields", async () => {
+    home = await makeTmpHome({ agent: "openclaw", configYaml: `
+llm:
+  provider: chatgpt
+  model: fallback-model
+  chatgpt:
+    model: plan-model
+skillEvolver:
+  provider: chatgpt
+  chatgpt:
+    fallback: false
+` });
+    core = await bootstrapMemoryCore({ agent: "openclaw", home: home.home, config: home.config, pkgVersion: "test" });
+    await core.init();
+    const health = await core.health();
+    expect(health.llm?.model).toBe("plan-model");
+    expect(health.skillEvolver).toMatchObject({ provider: "chatgpt", model: "auto", inherited: false });
+  });
+
   it("returns the embedding/llm/skillEvolver model names exactly as saved on disk", async () => {
     home = await makeTmpHome({
       agent: "openclaw",
