@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from time import monotonic
 from types import SimpleNamespace
 
+from memos.exceptions import MemOSError
 from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
@@ -55,12 +56,17 @@ class EvidenceUnavailableError(LookupError):
     pass
 
 
-@dataclass(frozen=True)
+class RetrievalUnavailableError(MemOSError):
+    """None of the requested reads completed successfully."""
+
+
+@dataclass
 class PendingEmbedding:
-    """One request's query vector and the cutoff for joining parallel reads."""
+    """Per-channel read status with a shared query embedding and deadline."""
 
     read_deadline: float
     future: Future[Vector | None]
+    partial: bool = False
 
 
 _QueryVector = Vector | PendingEmbedding | None
@@ -219,6 +225,21 @@ class _ParallelReads:
             task.result() if task is not None and task in done and not task.cancelled() else None
             for task in reads
         ]
+
+    def check_results(self, text: tuple, vectors: tuple) -> bool:
+        """An empty list is a successful read. None means a read was unavailable."""
+        vector = self.vector
+        if isinstance(vector, PendingEmbedding):
+            # A failed embedding is reported once by the caller, not as a failure
+            # of every channel that successfully fell back to full text.
+            vector = vector.future.result() if vector.future.done() else None
+        results = text + vectors if vector is not None else text
+        if all(result is None for result in results):
+            raise RetrievalUnavailableError("All channel reads failed")
+        partial = any(result is None for result in results)
+        if isinstance(self.vector, PendingEmbedding):
+            self.vector.partial = partial
+        return partial
 
 
 def _match_score(row, semantic):
@@ -789,13 +810,13 @@ class RetrievalStore:
             lexical, semantic_topics, semantic = reads.collect(
                 entries, topic_vectors, entry_vectors
             )
-            text, text_partial = lexical or ([], True)
-            vec, vec_partial = semantic or ([], True)
-            partial = topics is None or semantic_topics is None or text_partial or vec_partial
+            partial = reads.check_results((topics, lexical), (semantic_topics, semantic))
+            text, text_partial = lexical or ([], False)
+            vec, vec_partial = semantic or ([], False)
             hits = self._topics(
                 cur, params, threshold, topics or [], semantic_topics or [], text, vec
             )
-            return hits, partial
+            return hits, partial or text_partial or vec_partial
 
     def _diversify(self, cur, groups, spaces):
         # Bound the pairwise work across the entire request. Only read IDs
@@ -955,17 +976,17 @@ class RetrievalStore:
                 45,
                 semantic=True,
             )
-            lexical = (
-                reads.fulltext(
-                    lambda c: self.db.search_episodes_by_fulltext(
-                        c, spaces, query, limit, filters=filters
-                    ),
-                    100,
-                )
-                or []
+            lexical = reads.fulltext(
+                lambda c: self.db.search_episodes_by_fulltext(
+                    c, spaces, query, limit, filters=filters
+                ),
+                100,
             )
             (semantic,) = reads.collect(vectors)
-        ranked = {hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical}
+            reads.check_results((lexical,), (semantic,))
+        ranked = {
+            hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical or ()
+        }
         for hit in semantic or ():
             if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
                 ranked[hit.episode.id] = (hit.score, hit.episode)
@@ -1011,17 +1032,16 @@ class RetrievalStore:
                 45,
                 semantic=True,
             )
-            lexical = (
-                reads.fulltext(
-                    lambda c: self.db.search_message_rows_by_fulltext(
-                        c, spaces, query, top_k=top_k, filters=filters
-                    ),
-                    240,
-                )
-                or []
+            lexical = reads.fulltext(
+                lambda c: self.db.search_message_rows_by_fulltext(
+                    c, spaces, query, top_k=top_k, filters=filters
+                ),
+                240,
             )
             extra, rows, turn_rows = reads.collect(focused, messages, turns)
-            lexical.extend(extra or [])
+            text = (lexical, extra) if focused is not None else (lexical,)
+            reads.check_results(text, (rows, turn_rows))
+            lexical = (lexical or []) + (extra or [])
             semantic = (rows or []) + (turn_rows or [])
             ranked = {}
             for hits, is_lexical in ((lexical, True), (semantic, False)):
