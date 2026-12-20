@@ -283,11 +283,24 @@ export class InProcessLocalEmbeddingProvider implements EmbeddingProvider {
   }
 }
 
+/**
+ * Transformers leaves its device list empty when the host process has already
+ * registered an ONNX runtime under `globalThis[Symbol.for("onnxruntime")]`:
+ * the dynamic import takes the "runtime provided" branch, so asking for
+ * `device: "cpu"` throws `Unsupported device: "cpu". Should be one of: .`.
+ */
+function isUnsupportedDeviceError(error: unknown): boolean {
+  return (
+    error instanceof Error && error.message.startsWith("Unsupported device:")
+  );
+}
+
 /** Windows native DLLs must remain outside the host process. */
 export class LocalEmbeddingProvider implements EmbeddingProvider {
   readonly name: EmbeddingProviderName = "local";
   private inProcess = new InProcessLocalEmbeddingProvider();
   private isolated?: ReturnType<typeof acquireLocalEmbeddingProcess>;
+  private useIsolated = platform() === "win32";
 
   embed(
     texts: string[],
@@ -295,9 +308,20 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
     ctx: ProviderCallCtx,
   ): Promise<number[][]> {
     if (ctx.signal?.aborted) return Promise.reject(abortReason(ctx.signal));
-    if (platform() !== "win32") return this.inProcess.embed(texts, role, ctx);
-    this.isolated ??= acquireLocalEmbeddingProcess();
-    return this.isolated.embed(texts, ctx);
+    if (this.useIsolated) {
+      this.isolated ??= acquireLocalEmbeddingProcess();
+      return this.isolated.embed(texts, ctx);
+    }
+    return this.inProcess.embed(texts, role, ctx).catch((error: unknown) => {
+      if (!isUnsupportedDeviceError(error)) throw error;
+      // Another module sharing the host process may have injected its own
+      // ONNX runtime (for example a host memory or embedding plugin). The
+      // isolated child starts without that runtime, so retry there and stay
+      // there for this provider.
+      this.useIsolated = true;
+      this.isolated ??= acquireLocalEmbeddingProcess();
+      return this.isolated.embed(texts, ctx);
+    });
   }
 
   async close(): Promise<void> {
