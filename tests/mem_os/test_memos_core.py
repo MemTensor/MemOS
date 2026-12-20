@@ -938,3 +938,63 @@ class TestShareCubeWithUser:
             mos.share_cube_with_user(cube_id="cube-uuid-1234", target_user_id="missing_user")
 
         mock_user_manager.add_user_to_cube.assert_not_called()
+
+
+class TestUpdateTextMemory:
+    """Regression tests for MOSCore.update passing the wrong keyword.
+
+    ``MOSCore.update`` used to call ``text_mem.update(memory_id,
+    memories=...)`` while every non-tree backend declares
+    ``update(memory_id, new_memory)``, so high-level updates raised
+    ``TypeError`` before touching the backend.
+    """
+
+    @staticmethod
+    def _build_mos(backend: str, text_mem):
+        from types import SimpleNamespace
+
+        mos = MOSCore.__new__(MOSCore)
+        mos.user_id = "alice"
+        mos.user_manager = MagicMock()
+        mos.user_manager.validate_user_cube_access.return_value = True
+        mos.mem_cubes = {
+            "cube": SimpleNamespace(
+                config=SimpleNamespace(text_mem=SimpleNamespace(backend=backend)),
+                text_mem=text_mem,
+            )
+        }
+        return mos
+
+    def test_update_forwards_new_memory_to_non_tree_backend(self):
+        received = {}
+
+        def fake_update(memory_id, new_memory):
+            received["memory_id"] = memory_id
+            received["new_memory"] = new_memory
+
+        text_mem = MagicMock()
+        # Bind the real signature so an unexpected keyword still raises TypeError.
+        text_mem.update = fake_update
+        mos = self._build_mos("naive_text", text_mem)
+
+        item = TextualMemoryItem(
+            memory="updated",
+            metadata=TextualMemoryMetadata(user_id="alice"),
+        )
+
+        mos.update("cube", "memory-id", item)
+
+        assert received == {"memory_id": "memory-id", "new_memory": item}
+
+    def test_update_skips_tree_backend(self):
+        text_mem = MagicMock()
+        mos = self._build_mos("tree_text", text_mem)
+
+        item = TextualMemoryItem(
+            memory="updated",
+            metadata=TextualMemoryMetadata(user_id="alice"),
+        )
+
+        mos.update("cube", "memory-id", item)
+
+        text_mem.update.assert_not_called()
